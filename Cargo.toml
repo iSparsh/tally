@@ -4,8 +4,15 @@ members = ["app", "crates/*"]
 
 [workspace.package]
 edition = "2024"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 license = "MIT"
+rust-version = "1.99.1"
+description = "A fast, native file manager for Wayland and X11"
+repository = "https://github.com/iSparsh/tally"
+homepage = "https://github.com/iSparsh/tally"
+authors = ["Tally contributors"]
+keywords = ["file-manager", "wayland", "linux", "rune"]
+categories = ["gui"]
 
 [workspace.dependencies]
 tally-core = { path = "crates/tally-core" }
@@ -15,7 +22,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
 anyhow = "1"
-thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_ignored = "0.1"

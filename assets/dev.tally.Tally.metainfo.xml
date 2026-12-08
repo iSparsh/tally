@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.tally.Tally</id>
+  <name>Tally</name>
+  <summary>A fast, native file manager for Linux</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>Tally is a fast, native file manager for Wayland and X11. It browses
+    local folders, archives, and removable drives, previews images and documents,
+    and includes a keyboard-first command palette with indexed file search.</p>
+    <p>Tally is built in Rust with Rune and ships a small set of desktop
+    integrations for file opening and the xdg-desktop-portal FileChooser.</p>
+    <ul>
+      <li>Tabs, split panes, Miller columns, list and grid views</li>
+      <li>Archive browsing for ZIP, 7z, TAR, GZip, BZip2, XZ, and Zstd</li>
+      <li>Image previews, thumbnails, and folder sizes</li>
+      <li>Removable drive detection, LUKS unlock, mount, unmount, and eject</li>
+      <li>xdg-desktop-portal FileChooser backend</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">dev.tally.Tally.desktop</launchable>
+  <provides>
+    <binary>tally</binary>
+  </provides>
+  <developer id="dev.tally">
+    <name>Tally contributors</name>
+  </developer>
+  <url type="homepage">https://github.com/iSparsh/tally</url>
+  <url type="bugtracker">https://github.com/iSparsh/tally/issues</url>
+  <releases>
+    <release version="0.1.0-alpha.1" date="2026-12-08"/>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

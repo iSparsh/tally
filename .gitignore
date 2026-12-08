@@ -1,3 +1,11 @@
 /target
+/dist
 /shots
 *.png.tmp
+*.tmp
+*.log
+.DS_Store
+.direnv/
+.env
+.idea/
+.vscode/
