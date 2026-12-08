@@ -270,8 +270,5 @@ fn open_drive(s: &mut Ui, drive: Drive) {
         s.navigate(Location::local(mountpoint), true);
         return;
     }
-    match tally_core::mounts::mount(&drive) {
-        Ok(path) => s.navigate(Location::local(path), true),
-        Err(e) => actions::toast(s, "Could not mount drive", Some(e.to_string())),
-    }
+    actions::mount_drive_async(s, drive);
 }

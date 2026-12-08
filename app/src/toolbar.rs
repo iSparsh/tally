@@ -220,7 +220,12 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
         .items_center()
         .radius(k.radius.sm)
         .fill(k.c.layer_01)
-        .on_double_press(|s: &mut Ui| start_edit_location(s));
+        .on_double_press(|s: &mut Ui| start_edit_location(s))
+        .on_press(move |s: &mut Ui| {
+            if s.services.config().general.single_click_location_edit {
+                start_edit_location(s);
+            }
+        });
     for (i, (label, location)) in crumbs.into_iter().enumerate() {
         if i > 0 {
             bar = bar.child(

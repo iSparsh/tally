@@ -189,7 +189,7 @@ pub struct Services {
     pub last_config_check: Mutex<Instant>,
     pub registry: Arc<Registry>,
     inboxes: Mutex<HashMap<u64, VecDeque<Event>>>,
-    waker: Mutex<Option<rune::Waker>>,
+    wakers: Mutex<HashMap<u64, rune::Waker>>,
     images: OnceLock<rune::ImageCache>,
     jobs: Sender<Job>,
     operations: Sender<OperationRequest>,
@@ -360,7 +360,7 @@ impl Services {
             last_config_check: Mutex::new(Instant::now()),
             registry: Arc::new(Registry::new()),
             inboxes: Mutex::new(HashMap::new()),
-            waker: Mutex::new(None),
+            wakers: Mutex::new(HashMap::new()),
             images: OnceLock::new(),
             jobs,
             operations,
@@ -398,18 +398,30 @@ impl Services {
         services
     }
 
-    pub fn attach(&self, waker: rune::Waker) {
-        *self.waker.lock() = Some(waker.clone());
-        self.images.get_or_init(|| rune::ImageCache::new(waker));
+    pub fn attach(&self, window: u64, waker: rune::Waker) {
+        self.wakers.lock().insert(window, waker);
+        self.images.get_or_init(Self::image_waker);
+    }
+
+    fn image_waker() -> rune::ImageCache {
+        rune::ImageCache::new(Arc::new(|| {
+            if let Some(services) = SERVICES.get() {
+                services.wake();
+            }
+        }))
+    }
+
+    pub fn detach(&self, window: u64) {
+        self.wakers.lock().remove(&window);
     }
 
     pub fn images(&self) -> &rune::ImageCache {
-        self.images
-            .get_or_init(|| rune::ImageCache::new(Arc::new(|| {})))
+        self.images.get_or_init(Self::image_waker)
     }
 
     pub fn wake(&self) {
-        if let Some(waker) = self.waker.lock().clone() {
+        let wakers: Vec<rune::Waker> = self.wakers.lock().values().cloned().collect();
+        for waker in wakers {
             waker();
         }
     }

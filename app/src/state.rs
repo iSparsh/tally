@@ -602,6 +602,7 @@ pub struct Ui {
     pub sidebar_section_open: HashMap<String, bool>,
     pub chooser_mode: bool,
     pub window_def: WindowDef,
+    pub title_override: Option<String>,
     pub pending_select: Option<PathBuf>,
     pub drives: Vec<Drive>,
     pub remote_mounts: Vec<(String, String)>,
@@ -695,6 +696,7 @@ impl Ui {
             sidebar_section_open,
             chooser_mode: false,
             window_def: WindowDef::default(),
+            title_override: None,
             pending_select: None,
             drives: Vec::new(),
             remote_mounts: Vec::new(),
@@ -988,7 +990,10 @@ impl Ui {
             def.tabs.push(tab_def);
         }
         self.window_def = def.clone();
-        let title = format!("{} - Tally", self.pane().location.title());
+        let title = self
+            .title_override
+            .clone()
+            .unwrap_or_else(|| format!("{} - Tally", self.pane().location.title()));
         self.services.registry.upsert(WindowInfo {
             id: self.id,
             title,
@@ -1006,7 +1011,27 @@ impl Ui {
         for tab_def in &def.tabs {
             let mut panes = Vec::new();
             for pane_def in &tab_def.panes {
-                let location = Location::from_input(&pane_def.location, None);
+                let mut location = Location::from_input(&pane_def.location, None);
+                let mut pending = Vec::new();
+                if let Location::Local(path) = &location {
+                    if path.is_file() {
+                        if tally_core::archive::format_for(path).is_some()
+                            && config.general.browse_archives
+                        {
+                            location = Location::Archive(ArchiveLocation {
+                                source: path.clone(),
+                                inner: Vec::new(),
+                            });
+                        } else {
+                            pending.push(path.clone());
+                            location = Location::local(
+                                path.parent()
+                                    .unwrap_or_else(|| std::path::Path::new("/"))
+                                    .to_path_buf(),
+                            );
+                        }
+                    }
+                }
                 let id = self.services.registry.next_id() * 16 + panes.len() as u64 + 1;
                 let mut pane = Pane::new(id, location, &config);
                 if let Some(view) = pane_def
@@ -1036,7 +1061,8 @@ impl Ui {
                 if let Some(hidden) = pane_def.show_hidden {
                     pane.show_hidden = hidden;
                 }
-                pane.pending_selection = pane_def.selection.iter().map(PathBuf::from).collect();
+                pending.extend(pane_def.selection.iter().map(PathBuf::from));
+                pane.pending_selection = pending;
                 panes.push(pane);
             }
             if panes.is_empty() {
@@ -1055,6 +1081,9 @@ impl Ui {
         }
         self.tabs = tabs;
         self.active_tab = def.active_tab.min(self.tabs.len() - 1);
+        if let Some(title) = def.title.clone() {
+            self.title_override = Some(title);
+        }
         if let Some(open) = def.show_sidebar {
             self.sidebar_open = open;
         }

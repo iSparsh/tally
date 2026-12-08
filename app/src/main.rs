@@ -174,14 +174,42 @@ fn main() {
     let app = rune::App::new(spec)
         .init(move || Ui::new(initial.clone(), None))
         .keep_running()
-        .on_close(close_window);
+        .on_close(close_window)
+        .on_open_files(open_files)
+        .on_open_url(open_url);
     #[cfg(target_os = "linux")]
     let _ = &services;
     app.run();
 }
 
+fn open_files(s: &mut Ui, paths: &[PathBuf], tx: &mut Tx) {
+    for (index, path) in paths.iter().enumerate() {
+        if index == 0 {
+            actions::go_to_entry(s, path);
+        } else if path.is_dir() {
+            s.add_tab(tally_core::location::Location::local(path.clone()));
+        } else {
+            s.add_tab(tally_core::location::Location::local(
+                path.parent()
+                    .unwrap_or(std::path::Path::new("/"))
+                    .to_path_buf(),
+            ));
+        }
+    }
+    let _ = tx;
+}
+
+fn open_url(s: &mut Ui, url: &str, _tx: &mut Tx) {
+    if let Some(path) = tally_core::location::uri_to_path(url) {
+        actions::go_to_entry(s, &path);
+    } else {
+        s.navigate(tally_core::location::Location::from_input(url, None), true);
+    }
+}
+
 fn close_window(s: &mut Ui, tx: &mut Tx) {
     s.services.registry.remove(s.id);
+    s.services.detach(s.id);
     if s.services.registry.list().is_empty() {
         tx.quit();
     }

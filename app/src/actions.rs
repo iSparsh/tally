@@ -425,6 +425,7 @@ pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) {
 
 pub fn refresh(ui: &mut Ui) {
     ui.start_listing();
+    ui.services.refresh_places(ui.id);
 }
 
 pub fn toggle_hidden(ui: &mut Ui) {
@@ -864,6 +865,25 @@ pub fn zoom_reset(ui: &mut Ui) {
 
 pub fn go_home(ui: &mut Ui) {
     ui.navigate(Location::home(), true);
+}
+
+pub fn mount_drive_async(ui: &mut Ui, drive: tally_core::mounts::Drive) {
+    let services = ui.services.clone();
+    let window = ui.id;
+    std::thread::spawn(move || match tally_core::mounts::mount(&drive) {
+        Ok(path) => services.push_command(crate::services::AppCommand::Action {
+            window: Some(window),
+            action: "navigate".into(),
+            args: serde_json::json!({ "path": path.display().to_string() }),
+            reply: None,
+        }),
+        Err(e) => services.push_command(crate::services::AppCommand::Action {
+            window: Some(window),
+            action: "toast".into(),
+            args: serde_json::json!({ "title": "Could not mount drive", "detail": e.to_string() }),
+            reply: None,
+        }),
+    });
 }
 
 pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {

@@ -10,7 +10,7 @@ use crate::services::{AppCommand, OpEvent, PortalRequest, PortalResponse};
 use crate::state::{ChooserState, Dialog, Pane, Ui};
 
 pub fn setup(s: &mut Ui, waker: Waker) {
-    s.services.attach(waker.clone());
+    s.services.attach(s.id, waker.clone());
     s.update_window_info();
     s.services.registry.focus(s.id);
     if s.services.config().advanced.ipc {
@@ -75,6 +75,8 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
                 .map(|c| c.request.title.clone())
                 .unwrap_or_else(|| "Tally".into());
             tx.set_title(format!("{title} - Tally"));
+        } else if let Some(title) = &s.title_override {
+            tx.set_title(title.clone());
         } else if s.services.config().general.show_folder_in_title {
             tx.set_title(format!("{} - Tally", s.pane().location.title()));
         }
@@ -453,6 +455,32 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .services
                 .submit_operation(s.id, crate::services::Operation::Rename { path, name });
             Ok(serde_json::json!({ "operation": id }))
+        }
+        "toast" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Something went wrong");
+            let detail = args
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            actions::toast(s, title, detail);
+            Ok(Value::Null)
+        }
+        "resolve-conflict" => {
+            let choice = args
+                .get("choice")
+                .and_then(|v| v.as_str())
+                .unwrap_or("keep-both");
+            let choice = match choice {
+                "replace" => tally_core::operations::ConflictChoice::Replace,
+                "skip" => tally_core::operations::ConflictChoice::Skip,
+                "merge" => tally_core::operations::ConflictChoice::Merge,
+                _ => tally_core::operations::ConflictChoice::KeepBoth,
+            };
+            actions::resolve_conflict(s, choice);
+            Ok(Value::Null)
         }
         "properties" => {
             let path = args

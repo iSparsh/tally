@@ -78,6 +78,24 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if ev.is_command('c') && mods.alt {
+        let text = actions::selected_paths(s)
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        tx.copy(text);
+        return true;
+    }
+    if ev.is_command('u') && mods.alt {
+        let text = actions::selected_paths(s)
+            .iter()
+            .map(|p| tally_core::location::file_uri(p))
+            .collect::<Vec<_>>()
+            .join("\n");
+        tx.copy(text);
+        return true;
+    }
     if ev.is_command('c') && !mods.alt {
         copy_to_clipboard(s, false, tx);
         return true;

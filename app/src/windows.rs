@@ -25,6 +25,7 @@ pub fn window_spec(key: impl Into<String>, state: Ui) -> WindowSpec<Ui> {
 
 fn close_window(s: &mut Ui, tx: &mut rune::Tx) {
     s.services.registry.remove(s.id);
+    s.services.detach(s.id);
     if s.services.registry.list().is_empty() {
         tx.quit();
     }
