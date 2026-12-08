@@ -1,13 +1,19 @@
-use rune::{Cx, El, ScrollSpec, col, el, text};
-use rune_kit::Kit;
+use rune::{Cx, El, Icon, ScrollSpec, col, el, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
 use rune_kit::{FileNode, Tree, TreeItem};
+use rune_kit::{IconButton, IconButtonVariant, Kit};
 
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
 
 use crate::actions;
 use crate::state::{Dialog, Ui};
+
+static EJECT: Icon = Icon {
+    name: "eject",
+    view: 16.0,
+    body: r#"<path d="M8 3L12.5 9H3.5L8 3Z" stroke-linejoin="round" stroke="currentColor"/><path d="M4 12.5H12" stroke-linecap="round" stroke="currentColor"/>"#,
+};
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = crate::view::kit_for(s, cx);
@@ -187,7 +193,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .key("sidebar-host")
         .w_full()
         .h_full()
-        .fill(k.c.page)
+        .fill(k.c.bg_deep)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -247,30 +253,65 @@ fn drive_row(k: &Kit, _s: &Ui, drive: &Drive, current: &Location) -> El {
         _ => drive.fstype.clone(),
     };
     let capacity = drive.capacity_ratio();
+    let tip = format!(
+        "{}{}{}",
+        drive.device.display(),
+        drive
+            .mountpoint
+            .as_ref()
+            .map(|p| format!("\nMounted at {}", p.display()))
+            .unwrap_or_default(),
+        drive
+            .fstype
+            .is_empty()
+            .then_some(String::new())
+            .unwrap_or_else(|| format!("\n{}", drive.fstype))
+    );
+    let removable = drive.removable;
+    let mounted = drive.mountpoint.is_some();
+    let eject_target = drive.clone();
     let drive = drive.clone();
-    let mut row = SidebarRow::new(label)
+    let mut bar_row = SidebarRow::new(label)
         .icon(&rune_theme_opencode::icons::CUBE)
         .height(30.0)
         .selected(selected)
         .on_select(move |s: &mut Ui, _| open_drive(s, drive.clone()));
     if capacity.is_none() {
-        row = row.detail(detail);
+        bar_row = bar_row.detail(detail);
     }
+    let mut trail_row = row().gap(4.0).items_center();
+    let mut has_trailing = false;
     if let Some(ratio) = capacity {
         let color = if ratio >= 0.9 {
             k.c.danger.fg
         } else {
             k.c.text_accent
         };
-        let bar = el().w(44.0).h(3.0).radius(2.0).fill(k.c.layer_03).child(
-            el().w(44.0 * ratio.clamp(0.0, 1.0))
-                .h(3.0)
-                .radius(2.0)
-                .fill(color),
+        trail_row = trail_row.child(
+            el().w(44.0).h(3.0).radius(2.0).fill(k.c.layer_03).child(
+                el().w(44.0 * ratio.clamp(0.0, 1.0))
+                    .h(3.0)
+                    .radius(2.0)
+                    .fill(color),
+            ),
         );
-        row = row.trailing(bar);
+        has_trailing = true;
     }
-    row.build(k)
+    if removable && mounted {
+        let target = eject_target;
+        trail_row = trail_row.child(
+            IconButton::new(&EJECT)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Eject drive")
+                .on_press(move |s: &mut Ui| actions::request_eject(s, target.clone()))
+                .build(k),
+        );
+        has_trailing = true;
+    }
+    if has_trailing {
+        bar_row = bar_row.trailing(trail_row);
+    }
+    bar_row.build(k).help(tip)
 }
 
 fn open_drive(s: &mut Ui, drive: Drive) {

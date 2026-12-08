@@ -148,7 +148,7 @@ fn header_cell(
     }
 }
 
-fn list(s: &Ui, pane: &Pane, k: &Kit, config: &Config, focused: bool) -> El {
+fn list(_s: &Ui, pane: &Pane, k: &Kit, config: &Config, focused: bool) -> El {
     if pane.loading && pane.rows.is_empty() {
         return col()
             .w_full()
@@ -163,7 +163,7 @@ fn list(s: &Ui, pane: &Pane, k: &Kit, config: &Config, focused: bool) -> El {
         36.0
     };
     let key_prefix = pane.id;
-    let icon_size = s.icon_size.unwrap_or_else(|| config.list_icon_size());
+    let icon_size = config.list_icon_size();
     let kit = k.clone();
     let cfg = config.clone();
     let rows = col()
@@ -215,6 +215,7 @@ fn list(s: &Ui, pane: &Pane, k: &Kit, config: &Config, focused: bool) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .on_press(|s: &mut Ui| s.pane_mut().clear_selection())
         .on_wheel(move |s: &mut Ui, ev, _| {
             if ev.mods.cmd || ev.mods.ctrl {
                 actions::zoom(s, if ev.dy < 0.0 { 8.0 } else { -8.0 });
@@ -272,15 +273,20 @@ fn list_row(
         .cursor(rune::Cursor::Default)
         .help(path.display().to_string())
         .fill(if selected {
-            k.c.hover
+            k.c.pressed
         } else {
             Color::TRANSPARENT
+        })
+        .opacity(if crate::clipboard::is_cut(&path) {
+            0.55
+        } else {
+            1.0
         })
         .border(
             if is_cursor && focused { 1.0 } else { 0.0 },
             k.c.border_focus,
         )
-        .radius(k.radius.sm)
+        .radius(k.radius.md)
         .on_press_tx({
             let path = path.clone();
             move |s: &mut Ui, tx: &mut Tx| actions::click_entry(s, pane_id, path.clone(), tx.mods())
@@ -412,8 +418,9 @@ fn grid(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, k: &Kit, config: &Config, focused:
     let width = cx
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
         .map_or(900.0, |s| s[0]);
-    let tile_w = (config.views.grid_icon_size + 46.0).max(96.0);
-    let tile_h = config.views.grid_icon_size + 58.0;
+    let base = s.icon_size.unwrap_or(config.views.grid_icon_size);
+    let tile_w = (base + 46.0).max(96.0);
+    let tile_h = base + 58.0;
     let columns = ((width - 16.0).max(tile_w) / (tile_w + 8.0))
         .floor()
         .max(1.0) as usize;
@@ -504,7 +511,7 @@ fn grid_tile(
     let is_cursor = pane.cursor.as_ref() == Some(&path);
     let pane_id = pane.id;
     let kit = k.clone();
-    let icon_size = config.views.grid_icon_size;
+    let icon_size = s.icon_size.unwrap_or(config.views.grid_icon_size);
     let thumb = pane.thumbnails.get(&path).and_then(|i| i.as_ref());
     if thumb.is_none() && !entry.is_dir_like() {
         s.services.request_thumbnail(
@@ -538,9 +545,14 @@ fn grid_tile(
         .radius(k.radius.md)
         .help(path.display().to_string())
         .fill(if selected {
-            k.c.hover
+            k.c.pressed
         } else {
             Color::TRANSPARENT
+        })
+        .opacity(if crate::clipboard::is_cut(&path) {
+            0.55
+        } else {
+            1.0
         })
         .border(
             if is_cursor && focused { 1.0 } else { 0.0 },
@@ -749,6 +761,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, focused: bool) 
     if pane.miller.is_empty() {
         return list(s, pane, &k, config, focused);
     }
+    let icon_size = config.miller_icon_size();
     let mut columns = row().w_full().h_full().min_h(0.0);
     for (index, column) in pane.miller.iter().enumerate() {
         let width = column.width.max(180.0);
@@ -764,7 +777,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, focused: bool) 
                 count,
                 30.0,
                 move |_s: &Ui, i| format!("miller-{pane_id}-{index}-{i}").into(),
-                move |s: &Ui, i| miller_row(s, pane_id, index, i, &kit),
+                move |s: &Ui, i| miller_row(s, pane_id, index, i, &kit, icon_size),
             );
         let list_col = col()
             .w_full()
@@ -774,27 +787,54 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, focused: bool) 
                 stick_bottom: false,
             })
             .child(rows);
+        let active = index + 1 == pane.miller.len();
         columns = columns.child(
             col()
                 .key(format!("miller-{}-{index}", pane.id))
                 .w(width)
+                .min_w(width)
+                .max_w(width)
                 .h_full()
                 .min_h(0.0)
                 .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
                 .child(
-                    text(title)
-                        .font(k.ty.text_xsmall_medium)
-                        .color(k.c.text_muted)
+                    row()
+                        .w_full()
+                        .h(30.0)
                         .px(10.0)
-                        .py(6.0),
+                        .items_center()
+                        .fill(k.c.bg_deep)
+                        .child(
+                            text(title)
+                                .font(k.ty.text_xsmall_medium)
+                                .color(if active {
+                                    k.c.text_base
+                                } else {
+                                    k.c.text_muted
+                                })
+                                .truncate(),
+                        ),
                 )
                 .child(list_col),
         );
     }
-    col().w_full().h_full().min_h(0.0).scroll_x().child(columns)
+    col()
+        .key(format!("miller-{}-scroll", pane.id))
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .scroll_x()
+        .child(columns)
 }
 
-fn miller_row(s: &Ui, pane_id: u64, column_index: usize, index: usize, k: &Kit) -> El {
+fn miller_row(
+    s: &Ui,
+    pane_id: u64,
+    column_index: usize,
+    index: usize,
+    k: &Kit,
+    icon_size: f32,
+) -> El {
     let Some(pane) = s.find_pane(pane_id) else {
         return el();
     };
@@ -805,7 +845,11 @@ fn miller_row(s: &Ui, pane_id: u64, column_index: usize, index: usize, k: &Kit) 
         return el();
     };
     let path = entry.path.clone();
-    let selected = column.selection.as_ref() == Some(&path);
+    let selected = if column_index + 1 == pane.miller.len() {
+        pane.cursor.as_ref() == Some(&path)
+    } else {
+        column.selection.as_ref() == Some(&path)
+    };
     row()
         .key(format!("miller-row-{pane_id}-{column_index}-{index}"))
         .w_full()
@@ -813,8 +857,9 @@ fn miller_row(s: &Ui, pane_id: u64, column_index: usize, index: usize, k: &Kit) 
         .px(8.0)
         .gap(6.0)
         .items_center()
+        .radius(k.radius.md)
         .fill(if selected {
-            k.c.hover
+            k.c.pressed
         } else {
             Color::TRANSPARENT
         })
@@ -827,7 +872,7 @@ fn miller_row(s: &Ui, pane_id: u64, column_index: usize, index: usize, k: &Kit) 
             let path = path.clone();
             move |s: &mut Ui| actions::miller_open(s, path.clone())
         })
-        .child(entry_icon(s, entry, 18.0, false))
+        .child(entry_icon(s, entry, icon_size, false))
         .child(
             text(entry.name.clone())
                 .font(k.ty.ui_compact)
@@ -883,6 +928,7 @@ fn grid_grouped(
     let cfg = config.clone();
     let source = grid_rows.clone();
     let source_key = grid_rows.clone();
+    let heights = grid_rows.clone();
     let rows = col()
         .key(format!("{}-grid-rows", pane.scroll_key_for()))
         .w_full()
@@ -922,7 +968,12 @@ fn grid_grouped(
                     None => el(),
                 }
             },
-        );
+        )
+        .virtual_row_heights(move |_s: &Ui, index| match heights.get(index) {
+            Some(GridRow::Group(_)) => 30.0,
+            Some(GridRow::Tiles(_)) => tile_h + 8.0,
+            None => 0.0,
+        });
     col()
         .key(format!("{}-scroll", pane.scroll_key_for()))
         .w_full()
@@ -931,6 +982,7 @@ fn grid_grouped(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .on_press(|s: &mut Ui| s.pane_mut().clear_selection())
         .on_wheel(move |s: &mut Ui, ev, _| {
             if ev.mods.cmd || ev.mods.ctrl {
                 actions::zoom(s, if ev.dy < 0.0 { 8.0 } else { -8.0 });

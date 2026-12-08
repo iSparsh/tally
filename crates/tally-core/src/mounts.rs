@@ -37,6 +37,14 @@ pub fn drives() -> Vec<Drive> {
     if out.is_empty() {
         out = mount_table_drives();
     }
+    let unlocked: std::collections::HashSet<PathBuf> = out
+        .iter()
+        .filter(|drive| drive.unlocked)
+        .filter_map(|drive| drive.parent_device.clone())
+        .collect();
+    out.retain(|drive| {
+        !(drive.luks && drive.mountpoint.is_none() && unlocked.contains(&drive.device))
+    });
     out.sort_by(|a, b| match (a.removable, b.removable) {
         (false, true) => std::cmp::Ordering::Less,
         (true, false) => std::cmp::Ordering::Greater,
@@ -101,8 +109,10 @@ fn walk_block(block: Block, parent: Option<PathBuf>, out: &mut Vec<Drive>) {
     let fstype = block.fstype.clone().unwrap_or_default();
     let luks = kind == "crypt" || fstype == "crypto_LUKS";
     let size = block.size.unwrap_or(0);
-    let show = matches!(kind.as_str(), "part" | "disk" | "loop" | "crypt")
-        && (mountpoint.is_some() || luks || block.rm.unwrap_or(false) || kind == "part");
+    let system = mountpoint.as_deref().is_some_and(system_mount);
+    let show = !system
+        && matches!(kind.as_str(), "part" | "disk" | "loop" | "crypt")
+        && (mountpoint.is_some() || luks || block.rm.unwrap_or(false));
     if show {
         if let Some(device) = &path {
             let name = block
@@ -110,6 +120,7 @@ fn walk_block(block: Block, parent: Option<PathBuf>, out: &mut Vec<Drive>) {
                 .clone()
                 .filter(|l| !l.is_empty())
                 .or_else(|| block.model.clone().filter(|m| !m.trim().is_empty()))
+                .or_else(|| luks.then(|| "Encrypted volume".to_string()))
                 .unwrap_or_else(|| {
                     device
                         .file_name()
@@ -137,6 +148,20 @@ fn walk_block(block: Block, parent: Option<PathBuf>, out: &mut Vec<Drive>) {
     for child in block.children.unwrap_or_default() {
         walk_block(child, path.clone(), out);
     }
+}
+
+fn system_mount(path: &Path) -> bool {
+    matches!(
+        path.to_str().unwrap_or_default(),
+        "/" | "/home"
+            | "/boot"
+            | "/boot/efi"
+            | "/efi"
+            | "/usr"
+            | "/var"
+            | "/snap"
+            | "/var/lib/docker"
+    ) || path.starts_with("/snap")
 }
 
 fn mount_table_drives() -> Vec<Drive> {
@@ -317,6 +342,19 @@ pub fn power_off(drive: &Drive) -> Result<()> {
     } else {
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim())
     }
+}
+
+pub fn eject(drive: &Drive) -> Result<()> {
+    if let Some(mount) = &drive.mountpoint {
+        let protected = ["/", "/home", "/boot", "/usr", "/var", "/etc"];
+        if protected.iter().any(|p| mount == Path::new(p)) {
+            bail!("this volume holds the running system");
+        }
+    }
+    if drive.mountpoint.is_some() {
+        unmount(drive, false)?;
+    }
+    power_off(drive)
 }
 
 pub fn wait_for_mount(path: &Path, timeout: Duration) -> bool {

@@ -532,6 +532,7 @@ fn copy_tree(
     *done_bytes += copied;
     *done_items += 1;
     copy_permissions(&meta, target);
+    copy_modified(&meta, target);
     ctx.report(Progress {
         operation: "Copy".into(),
         current: source.to_path_buf(),
@@ -544,6 +545,15 @@ fn copy_tree(
     let _ = start;
     let _ = top;
     Ok(())
+}
+
+fn copy_modified(meta: &fs::Metadata, target: &Path) {
+    if let Ok(modified) = meta.modified() {
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(target) {
+            let times = fs::FileTimes::new().set_modified(modified);
+            let _ = file.set_times(times);
+        }
+    }
 }
 
 fn copy_permissions(meta: &fs::Metadata, target: &Path) {

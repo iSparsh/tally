@@ -143,8 +143,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('t') {
         if mods.shift {
-            let location = s.pane().location.clone();
-            s.add_tab(location);
+            s.reopen_tab();
         } else {
             actions::run_command(s, "new-tab");
         }
@@ -265,14 +264,16 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Enter => {
             if let Some(path) = s.pane().cursor.clone() {
-                if mods.shift && mods.ctrl {
+                if mods.ctrl && mods.alt {
+                    actions::open_in_other_pane(s, Location::local(path));
+                } else if mods.shift && mods.ctrl {
                     actions::open_in_new_tab(s, Location::local(path), true);
                 } else if mods.shift {
                     actions::new_window(s, Location::local(path));
                 } else if mods.ctrl {
                     actions::open_in_new_tab(s, Location::local(path), false);
                 } else if mods.alt {
-                    actions::open_in_other_pane(s, Location::local(path));
+                    actions::open_properties(s, path);
                 } else {
                     actions::open_entry(s, path, mods);
                 }
@@ -420,7 +421,17 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     true
                 }
                 tally_core::config::TypingMode::TypeAhead => {
-                    typeahead(s, t);
+                    let now = std::time::Instant::now();
+                    let fresh = s.typeahead_at.is_some_and(|at| {
+                        now.duration_since(at) < std::time::Duration::from_millis(900)
+                    });
+                    if !fresh {
+                        s.typeahead.clear();
+                    }
+                    s.typeahead.push_str(t);
+                    s.typeahead_at = Some(now);
+                    let needle = s.typeahead.clone();
+                    typeahead(s, &needle);
                     true
                 }
             }
@@ -436,12 +447,16 @@ fn typeahead(s: &mut Ui, text: &str) {
     if entries.is_empty() {
         return;
     }
-    let start = pane
+    let current = pane
         .cursor
         .as_ref()
-        .and_then(|c| entries.iter().position(|e| &e.path == c))
-        .map(|i| i + 1)
-        .unwrap_or(0);
+        .and_then(|c| entries.iter().position(|e| &e.path == c));
+    if let Some(index) = current {
+        if entries[index].name.to_lowercase().starts_with(&needle) {
+            return;
+        }
+    }
+    let start = current.map(|i| i + 1).unwrap_or(0);
     for offset in 0..entries.len() {
         let entry = &entries[(start + offset) % entries.len()];
         if entry.name.to_lowercase().starts_with(&needle) {
@@ -454,7 +469,14 @@ fn typeahead(s: &mut Ui, text: &str) {
 
 fn grid_step(s: &Ui) -> isize {
     if s.pane().view == ViewMode::Grid {
-        let width = s.window_size[0] - if s.sidebar_open { s.sidebar_width } else { 0.0 };
+        let width = s.window_size[0]
+            - if s.sidebar_open { s.sidebar_width } else { 0.0 }
+            - if s.preview_open && s.window_size[0] >= 860.0 {
+                s.preview_width
+            } else {
+                0.0
+            }
+            - 16.0;
         let tile = s
             .icon_size
             .unwrap_or(s.services.config().views.grid_icon_size)

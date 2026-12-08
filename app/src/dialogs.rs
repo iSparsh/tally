@@ -203,6 +203,31 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::Compress { .. } => compress(s, cx, layer),
         DialogState::ExtractTo { .. } => extract_to(s, cx, layer),
         DialogState::Unlock { .. } => unlock(s, cx, layer),
+        DialogState::Eject { drive } => {
+            Dialog::new("eject-drive", "Eject Drive")
+                .open(true)
+                .description(format!(
+                    "Remove {} safely. Any open files on it must be closed first.",
+                    drive.name
+                ))
+                .width(440.0)
+                .fit()
+                .footer(footer(
+                    &k,
+                    "Eject",
+                    ButtonVariant::Submit,
+                    {
+                        let drive = drive.clone();
+                        move |s: &mut Ui| {
+                            actions::eject_drive(s, drive.clone());
+                            s.dialog = None;
+                        }
+                    },
+                    |s: &mut Ui| s.dialog = None,
+                ))
+                .on_close(|s: &mut Ui| s.dialog = None)
+                .build(&k, layer);
+        }
         DialogState::OpenWith { .. } => open_with(s, cx, layer),
         DialogState::Scripts { paths } => scripts(s, cx, layer, paths),
         DialogState::Drop { paths, dest } => {

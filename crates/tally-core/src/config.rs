@@ -172,7 +172,7 @@ impl Default for Appearance {
             show_new_folder_button: true,
             show_sort_button: true,
             show_view_switch: true,
-            operations_button: OperationsButton::Always,
+            operations_button: OperationsButton::Busy,
             icon_theme: IconTheme::Tally,
             accent: None,
         }
@@ -290,7 +290,7 @@ impl Default for Views {
             sort_descending: false,
             directories_first: true,
             hidden_last: false,
-            miller_column_width: 260.0,
+            miller_column_width: 240.0,
             miller_show_parents: true,
             expandable_folders: false,
             calculate_folder_sizes: true,

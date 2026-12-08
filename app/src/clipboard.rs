@@ -18,6 +18,16 @@ pub fn has() -> bool {
     CLIP.lock().is_some()
 }
 
+pub fn summary() -> Option<(usize, bool)> {
+    CLIP.lock().as_ref().map(|(paths, cut)| (paths.len(), *cut))
+}
+
+pub fn is_cut(path: &std::path::Path) -> bool {
+    CLIP.lock()
+        .as_ref()
+        .is_some_and(|(paths, cut)| *cut && paths.iter().any(|p| p == path))
+}
+
 pub fn take_matching(paths: &[PathBuf]) -> Option<bool> {
     let mut guard = CLIP.lock();
     let Some((stored, cut)) = guard.as_ref() else {

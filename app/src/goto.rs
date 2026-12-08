@@ -21,52 +21,8 @@ impl GotoState {
 pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, goto: &GotoState) {
     let k = crate::view::kit_for(s, cx);
     let query = goto.edit.text.trim().to_string();
-    let mut entries: Vec<(String, Location, String)> = Vec::new();
-    let recent = s.services.state.lock().recent_decoded(10);
-    for location in recent {
-        if !query.is_empty()
-            && !location
-                .display_path()
-                .to_lowercase()
-                .contains(&query.to_lowercase())
-        {
-            continue;
-        }
-        entries.push((location.title(), location.clone(), "Recent".into()));
-    }
-    for (label, path) in s.user_dirs.places() {
-        entries.push((label, Location::local(path), "Place".into()));
-    }
-    for (label, path) in [
-        ("Config", tally_core::config::config_dir()),
-        ("State", tally_core::config::state_dir()),
-        ("Cache", tally_core::config::cache_dir()),
-        ("Root", std::path::PathBuf::from("/")),
-    ] {
-        entries.push((label.into(), Location::local(path), "System".into()));
-    }
-    for drive in &s.drives {
-        if let Some(mount) = &drive.mountpoint {
-            entries.push((
-                drive.name.clone(),
-                Location::local(mount.clone()),
-                "Drive".into(),
-            ));
-        }
-    }
-    if !query.is_empty() {
-        let location = Location::from_input(&query, s.pane().location.native_path());
-        entries.insert(0, (query.clone(), location, "Open".into()));
-        let (suggestions, _) = crate::runtime::path_suggestions(&query);
-        for path in suggestions.into_iter().take(8) {
-            entries.push((
-                path.clone(),
-                Location::from_input(&path, None),
-                "Path".into(),
-            ));
-        }
-    }
-    entries.truncate(14);
+    let entries = goto_entries(s, &query);
+
     let selected = goto.selected.min(entries.len().saturating_sub(1));
     let field = TextInput::new(&goto.edit)
         .placeholder("Go to a folder or paste a path")
@@ -93,9 +49,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, goto: &GotoState) {
             .px(8.0)
             .gap(8.0)
             .items_center()
-            .radius(k.radius.sm)
+            .radius(k.radius.md)
             .fill(if active {
-                k.c.hover
+                k.c.pressed
             } else {
                 rune::Color::TRANSPARENT
             })
@@ -143,6 +99,56 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, goto: &GotoState) {
     );
 }
 
+fn goto_entries(s: &Ui, query: &str) -> Vec<(String, Location, String)> {
+    let mut entries: Vec<(String, Location, String)> = Vec::new();
+    let recent = s.services.state.lock().recent_decoded(10);
+    for location in recent {
+        if !query.is_empty()
+            && !location
+                .display_path()
+                .to_lowercase()
+                .contains(&query.to_lowercase())
+        {
+            continue;
+        }
+        entries.push((location.title(), location.clone(), "Recent".into()));
+    }
+    for (label, path) in s.user_dirs.places() {
+        entries.push((label, Location::local(path), "Place".into()));
+    }
+    for (label, path) in [
+        ("Config", tally_core::config::config_dir()),
+        ("State", tally_core::config::state_dir()),
+        ("Cache", tally_core::config::cache_dir()),
+        ("Root", std::path::PathBuf::from("/")),
+    ] {
+        entries.push((label.into(), Location::local(path), "System".into()));
+    }
+    for drive in &s.drives {
+        if let Some(mount) = &drive.mountpoint {
+            entries.push((
+                drive.name.clone(),
+                Location::local(mount.clone()),
+                "Drive".into(),
+            ));
+        }
+    }
+    if !query.is_empty() {
+        let location = Location::from_input(&query, s.pane().location.native_path());
+        entries.insert(0, (query.to_owned(), location, "Open".into()));
+        let (suggestions, _) = crate::runtime::path_suggestions(&query);
+        for path in suggestions.into_iter().take(8) {
+            entries.push((
+                path.clone(),
+                Location::from_input(&path, None),
+                "Path".into(),
+            ));
+        }
+    }
+    entries.truncate(14);
+    entries
+}
+
 fn goto_key(s: &mut Ui, ev: &KeyEvent) -> bool {
     let Some(goto) = &mut s.goto else {
         return false;
@@ -167,7 +173,11 @@ fn goto_key(s: &mut Ui, ev: &KeyEvent) -> bool {
 fn run_selected(s: &mut Ui) {
     let Some(goto) = &s.goto else { return };
     let query = goto.edit.text.trim().to_string();
-    let location = Location::from_input(&query, s.pane().location.native_path());
+    let entries = goto_entries(s, &query);
+    let location = entries
+        .get(goto.selected.min(entries.len().saturating_sub(1)))
+        .map(|(_, location, _)| location.clone())
+        .unwrap_or_else(|| Location::from_input(&query, s.pane().location.native_path()));
     s.goto = None;
     if let Location::Local(path) = &location {
         if path.is_file() {

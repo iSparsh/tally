@@ -1,8 +1,8 @@
 use rune::{Cx, El, TextEdit, el, row, text};
-use rune_kit::{IconButton, IconButtonVariant, Kit, TextInput};
+use rune_kit::{IconButton, IconButtonVariant, Kit, PopupItem, PopupList, TextInput};
 use rune_theme_opencode::icons;
 
-use tally_core::config::{TypingMode, ViewMode};
+use tally_core::config::TypingMode;
 use tally_core::location::Location;
 
 use crate::actions;
@@ -15,13 +15,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
     let mut bar = row()
         .key("toolbar")
         .w_full()
-        .h(46.0)
+        .h(40.0)
         .px(8.0)
         .gap(4.0)
         .items_center()
-        .fill(k.c.page)
+        .fill(k.c.bg_deep)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
 
+    let mut display_shown = false;
     for item in &config.appearance.toolbar_order {
         bar = match item {
             tally_core::config::ToolbarItem::Sidebar => {
@@ -117,18 +118,16 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     bar
                 }
             }
-            tally_core::config::ToolbarItem::Sort => {
-                if config.appearance.show_sort_button {
-                    bar.child(crate::menus::sort_trigger(s, &k, layer))
-                } else {
+            tally_core::config::ToolbarItem::Sort | tally_core::config::ToolbarItem::View => {
+                if display_shown {
                     bar
-                }
-            }
-            tally_core::config::ToolbarItem::View => {
-                if config.appearance.show_view_switch {
-                    bar.child(view_switch(s, &k))
                 } else {
-                    bar
+                    display_shown = true;
+                    if config.appearance.show_sort_button || config.appearance.show_view_switch {
+                        bar.child(crate::menus::display_trigger(s, &k, layer))
+                    } else {
+                        bar
+                    }
                 }
             }
             tally_core::config::ToolbarItem::Operations => {
@@ -138,7 +137,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 if visible {
                     let busy = s.jobs.iter().any(|j| j.running);
                     bar.child(
-                        IconButton::new(&icons::OUTLINE_ARROW_UP_RIGHT)
+                        IconButton::new(&icons::TASK)
                             .variant(if busy {
                                 IconButtonVariant::Neutral
                             } else {
@@ -160,6 +159,27 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 bar.child(crate::menus::main_trigger(s, &k, layer))
             }
         };
+    }
+    if s.location_edit.is_some() && !s.location_suggestions.is_empty() {
+        let items: Vec<PopupItem> = s
+            .location_suggestions
+            .iter()
+            .map(|path| PopupItem::new(path.clone(), path.clone()))
+            .collect();
+        PopupList::<Ui>::new("location-complete", "location-edit")
+            .open(true)
+            .width(420.0)
+            .max_height(260.0)
+            .items(items)
+            .on_choose(|s: &mut Ui, id, _| {
+                if let Some(edit) = &mut s.location_edit {
+                    edit.text = id.trim_end_matches('/').to_string();
+                    edit.text.push('/');
+                    edit.anchor = edit.text.len();
+                    edit.focus = edit.text.len();
+                }
+            })
+            .build(&k, layer);
     }
     bar
 }
@@ -221,7 +241,17 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                     .truncate_middle(),
             );
     }
-    let crumbs = s.pane().location.breadcrumbs();
+    let mut crumbs = s.pane().location.breadcrumbs();
+    if crumbs.len() > 3 && s.window_size[0] < 1120.0 {
+        let root = crumbs.first().cloned();
+        let tail = crumbs.split_off(crumbs.len() - 2);
+        crumbs = Vec::new();
+        if let Some((_, location)) = root {
+            crumbs.push(("…".to_string(), location));
+        }
+        crumbs.extend(tail);
+    }
+    let last_crumb = crumbs.len().saturating_sub(1);
     let mut bar = row()
         .key("breadcrumbs")
         .grow(1.0)
@@ -229,7 +259,7 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
         .h(30.0)
         .px(4.0)
         .items_center()
-        .radius(k.radius.sm)
+        .radius(k.radius.md)
         .fill(k.c.layer_01)
         .on_double_press(|s: &mut Ui| start_edit_location(s))
         .on_press(move |s: &mut Ui| {
@@ -243,13 +273,13 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                 rune::icon(&icons::OUTLINE_CHEVRON_RIGHT, 12.0).key(format!("crumb-sep-{i}")),
             );
         }
-        let last = i == 0;
+        let last = i == last_crumb;
         let mut crumb = el()
             .key(format!("crumb-{i}"))
             .h(24.0)
             .px(7.0)
             .center()
-            .radius(k.radius.xs)
+            .radius(k.radius.sm)
             .hover(k.c.hover)
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut Ui| s.navigate(location.clone(), true))
@@ -261,7 +291,7 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                     .max_w(220.0),
             );
         if last {
-            crumb = crumb.fill(k.c.layer_01);
+            crumb = crumb.fill(k.c.pressed);
         }
         bar = bar.child(crumb);
     }
@@ -278,14 +308,20 @@ fn search_field(s: &Ui, k: &Kit) -> El {
         .placeholder(placeholder)
         .leading_icon(&icons::MAGNIFYING_GLASS)
         .clear_button()
-        .trailing(
-            IconButton::new(&icons::SELECTOR)
-                .variant(IconButtonVariant::GhostMuted)
-                .help(match s.search_scope {
-                    TypingMode::Search => "Searching this folder and below",
-                    TypingMode::Filter => "Filtering this folder",
-                    TypingMode::TypeAhead => "Selecting names",
-                })
+        .trailing({
+            let (label, help) = match s.search_scope {
+                TypingMode::Search => ("+ subfolders", "Searching this folder and below"),
+                TypingMode::Filter => ("In folder", "Filtering this folder"),
+                TypingMode::TypeAhead => ("Names", "Selecting names"),
+            };
+            let chip = el()
+                .h(20.0)
+                .px(6.0)
+                .center()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .hover(k.c.hover)
+                .help(help)
                 .on_press(|s: &mut Ui| {
                     let next = match s.search_scope {
                         TypingMode::Search => TypingMode::Filter,
@@ -295,8 +331,13 @@ fn search_field(s: &Ui, k: &Kit) -> El {
                     actions::set_search_scope(s, next);
                     s.search_edit.focused = true;
                 })
-                .build(k),
-        )
+                .child(
+                    text(label)
+                        .font(rune::TextStyle::new(11.0, 530.0))
+                        .color(k.c.text_muted),
+                );
+            chip
+        })
         .on_edit(|s: &mut Ui| &mut s.search_edit)
         .on_change(|s: &mut Ui, _| actions::run_search(s))
         .on_submit(|s: &mut Ui, _| {
@@ -313,34 +354,9 @@ fn search_field(s: &Ui, k: &Kit) -> El {
             }
         })
         .build(k)
-        .grow(1.0)
-        .min_w(180.0)
+        .w(280.0)
+        .min_w(200.0)
         .key("search-field")
-}
-
-fn view_switch(s: &Ui, k: &Kit) -> El {
-    let current = s.pane().view;
-    let button = |view: ViewMode, icon: &'static rune::Icon, label: &'static str| {
-        IconButton::new(icon)
-            .variant(if current == view {
-                IconButtonVariant::Neutral
-            } else {
-                IconButtonVariant::GhostMuted
-            })
-            .help(label)
-            .pressed(current == view)
-            .on_press(move |s: &mut Ui| actions::set_view(s, view))
-            .build(k)
-    };
-    row()
-        .gap(1.0)
-        .child(button(ViewMode::Grid, &icons::DOT_GRID, "Grid"))
-        .child(button(
-            ViewMode::List,
-            &icons::OUTLINE_LIST_CHANGELOG,
-            "List",
-        ))
-        .child(button(ViewMode::Miller, &icons::FILE_TREE, "Columns"))
 }
 
 fn start_edit_location(s: &mut Ui) {
@@ -375,10 +391,9 @@ fn commit_location(s: &mut Ui) {
 
 pub fn status_bar(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = crate::view::kit_for(s, cx);
-    let config = s.services.config();
     let pane = s.pane();
     let selected = pane.selection.len();
-    let total = pane.entries.len();
+    let total = pane.visible_entries().count();
     let selected_size: u64 = pane
         .selected_entries()
         .iter()
@@ -399,6 +414,12 @@ pub fn status_bar(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 tally_core::entry::format_size(selected_size)
             ));
         }
+    }
+    if let Some((count, cut)) = crate::clipboard::summary() {
+        status.push_str(&format!(
+            " · {count} {}",
+            if cut { "cut" } else { "copied" }
+        ));
     }
     if pane.loading {
         status.push_str(" · Reading…");
@@ -421,20 +442,14 @@ pub fn status_bar(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let trailing = free
         .map(|f| format!("{} free", tally_core::entry::format_size(f)))
         .unwrap_or_default();
-    if !config.appearance.always_show_status_bar
-        && selected == 0
-        && !pane.loading
-        && pane.error.is_none()
-        && !trailing.is_empty()
-    {}
     row()
         .key("status")
         .w_full()
         .h(24.0)
-        .px(10.0)
+        .px(8.0)
         .items_center()
         .justify_between()
-        .fill(k.c.page)
+        .fill(k.c.bg_deep)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
         .child(text(status).font(k.ty.text_xsmall).color(k.c.text_muted))
         .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted))

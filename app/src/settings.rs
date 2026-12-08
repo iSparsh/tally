@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
 use rune::{
-    Cx, El, Key, KeyEvent, ScrollSpec, Shortcut, ShortcutError, TextEdit, Tx, col, el, row, text,
+    Cx, El, Key, KeyEvent, ScrollSpec, Shortcut, ShortcutError, TextEdit, TextStyle, Tx, col, el,
+    row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, SegmentedControl, ShortcutRecorder,
-    ShortcutRecorderState, Slider, State, Switch, TextInput,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
+    ShortcutRecorderState, Slider, State, Switch, TextInput, headless, shortcut_rejection_message,
 };
 use rune_theme_opencode::icons;
 
@@ -19,6 +20,22 @@ use crate::actions;
 use crate::services::Services;
 use crate::state::Ui;
 
+const ROW_PX: f32 = 12.0;
+const ROW_PY: f32 = 8.0;
+const ROW_MIN_H: f32 = 48.0;
+const ROW_GAP: f32 = 16.0;
+
+fn title_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        weight: 500.0,
+        ..k.ty.ui_compact
+    }
+}
+
+fn description_style(k: &Kit) -> TextStyle {
+    k.ty.ui.lh(18.0)
+}
+
 pub struct SettingsState {
     pub tab: usize,
     pub search: TextEdit,
@@ -26,6 +43,7 @@ pub struct SettingsState {
     pub log_level: TextEdit,
     pub recorders: HashMap<String, ShortcutRecorderState>,
     pub conflict_owner: HashMap<String, String>,
+    pub saved_at: HashMap<String, std::time::Instant>,
 }
 
 impl SettingsState {
@@ -45,6 +63,7 @@ impl SettingsState {
             log_level: TextEdit::new(config.advanced.log_level.clone()),
             recorders,
             conflict_owner: HashMap::new(),
+            saved_at: HashMap::new(),
         }
     }
 }
@@ -61,18 +80,30 @@ const TABS: &[(&str, &str)] = &[
     ("Advanced", "IPC and logging"),
 ];
 
+const TAB_ICONS: &[&rune::Icon] = &[
+    &icons::SETTINGS_GEAR,
+    &icons::PHOTO,
+    &icons::LAYOUT_LEFT_PARTIAL,
+    &icons::DOT_GRID,
+    &icons::OUTLINE_LIST_CHANGELOG,
+    &icons::OUTLINE_PHOTO,
+    &icons::FOLDER,
+    &icons::KEYBOARD,
+    &icons::SLIDERS,
+];
+
 pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsState) -> El {
     let k = crate::view::kit_for(s, cx);
     let query = settings.search.text.trim().to_lowercase();
 
     let mut nav = col()
         .key("settings-nav")
-        .w(228.0)
+        .w(240.0)
         .h_full()
         .min_h(0.0)
-        .padding(10.0)
+        .padding(8.0)
         .gap(2.0)
-        .fill(k.c.page)
+        .fill(k.c.bg_deep)
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted);
     nav = nav.child(
         row()
@@ -110,20 +141,23 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
     );
 
     let mut nav_list = col().w_full().gap(2.0);
-    for (index, (label, description)) in TABS.iter().enumerate() {
+    for (index, (label, _description)) in TABS.iter().enumerate() {
         let active = query.is_empty() && settings.tab == index;
         nav_list = nav_list.child(
-            col()
+            row()
                 .key(format!("settings-tab-{index}"))
                 .w_full()
-                .padding(8.0)
-                .gap(1.0)
-                .radius(k.radius.sm)
+                .h(32.0)
+                .px(8.0)
+                .gap(8.0)
+                .items_center()
+                .radius(k.radius.md)
                 .fill(if active {
-                    k.c.hover
+                    k.c.layer_02
                 } else {
                     rune::Color::TRANSPARENT
                 })
+                .hover(if active { k.c.layer_02 } else { k.c.hover })
                 .on_press(move |s: &mut Ui| {
                     if let Some(state) = &mut s.settings {
                         state.tab = index;
@@ -133,16 +167,16 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                         }
                     }
                 })
+                .child(rune::icon(TAB_ICONS[index], 16.0).color(if active {
+                    k.c.icon_base
+                } else {
+                    k.c.icon_muted
+                }))
                 .child(text(*label).font(k.ty.ui_compact).color(if active {
                     k.c.text_base
                 } else {
                     k.c.text_muted
-                }))
-                .child(
-                    text(*description)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_faint),
-                ),
+                })),
         );
     }
     nav = nav.child(
@@ -204,18 +238,18 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
             row()
                 .w_full()
                 .justify_center()
-                .px(28.0)
-                .py(22.0)
-                .child(col().w_full().max_w(760.0).gap(8.0).child(content)),
+                .px(32.0)
+                .py(24.0)
+                .child(col().w_full().max_w(720.0).gap(8.0).child(content)),
         );
     row()
         .key("settings")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(k.c.page)
+        .fill(k.c.bg_deep)
         .child(nav)
-        .child(body)
+        .child(body.fill(k.c.bg_base))
         .key_layer(settings_key)
 }
 
@@ -809,15 +843,14 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             .build(k);
         let item_row = row()
             .w_full()
-            .padding(10.0)
-            .gap(8.0)
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .gap(ROW_GAP)
             .items_center()
-            .radius(k.radius.sm)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted)
             .child(
                 text(label.to_owned())
-                    .font(k.ty.ui_compact)
+                    .font(title_style(k))
                     .color(k.c.text_base)
                     .grow(1.0),
             )
@@ -1191,13 +1224,12 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         } else {
             "Move left or right, and set its width."
         };
-        let mut card = col()
+        let mut item = col()
             .w_full()
-            .padding(8.0)
-            .gap(6.0)
-            .radius(k.radius.sm)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted);
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .gap(6.0);
         let mut buttons = row().items_center().gap(2.0);
         let mut left = IconButton::new(&icons::ARROW_LEFT)
             .variant(IconButtonVariant::GhostMuted)
@@ -1217,18 +1249,22 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         };
         buttons = buttons.child(left.build(k)).child(right.build(k)).child(
             text(key.label())
-                .font(k.ty.ui_compact)
+                .font(title_style(k))
                 .color(k.c.text_base)
                 .grow(1.0),
         );
-        card = card.child(buttons);
+        item = item.child(buttons);
         if key != SortKey::Name {
-            card = card.child(
+            item = item.child(
                 row()
                     .items_center()
                     .gap(8.0)
                     .pl(28.0)
-                    .child(text("Width").font(k.ty.text_xsmall).color(k.c.text_muted))
+                    .child(
+                        text("Width")
+                            .font(description_style(k))
+                            .color(k.c.text_muted),
+                    )
                     .child(
                         Slider::new(format!("col-width-{}", key.id()), width)
                             .range(0.0..=400.0)
@@ -1247,7 +1283,7 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                     ),
             );
         }
-        p.custom(key.label(), description, card);
+        p.custom(key.label(), description, item);
     }
     p.finish()
 }
@@ -1328,8 +1364,12 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         "Thumbnail cache",
         "Clear generated previews on disk.",
         row()
-            .gap(8.0)
-            .pt(4.0)
+            .w_full()
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .gap(ROW_GAP)
+            .items_center()
             .child(
                 Button::new("Clear thumbnail cache")
                     .variant(ButtonVariant::Ghost)
@@ -1350,7 +1390,7 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                     "{} on disk",
                     tally_core::entry::format_size(tally_core::thumbnails::cache_size())
                 ))
-                .font(k.ty.text_xsmall)
+                .font(description_style(k))
                 .color(k.c.text_muted),
             ),
     );
@@ -1500,82 +1540,124 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         let current = effective_shortcut(&config, command);
         let change_id = command.id;
         let access_id = command.id.to_owned();
-        let clear_id = command.id;
-        let unassignable = current.is_none();
+        let _ = current;
 
-        let mut clear = IconButton::new(&icons::CLOSE)
+        let customized = config.keybinds.contains_key(command.id);
+        let default = default_shortcut(command);
+        let show_reset = customized && default.is_some();
+        let reset_id = command.id;
+        let reset_default = default.clone();
+        let reset = IconButton::new(&icons::OUTLINE_ROTATE_CLOCKWISE)
             .variant(IconButtonVariant::GhostMuted)
-            .help(if unassignable {
-                "No shortcut"
-            } else {
-                "Clear shortcut"
-            });
-        clear = if unassignable {
-            clear.state(State::Disabled)
-        } else {
-            clear.on_press(move |s: &mut Ui| clear_shortcut(s, clear_id))
-        };
-
-        let control = row()
-            .items_start()
-            .gap(4.0)
-            .child(
-                ShortcutRecorder::new(
-                    format!("shortcut-{}", command.id),
-                    recorder,
-                    move |s: &mut Ui| {
-                        s.settings
-                            .as_mut()
-                            .unwrap()
-                            .recorders
-                            .get_mut(&access_id)
-                            .unwrap()
-                    },
-                )
-                .label(command.label)
-                .width(210.0)
-                .allow_unmodified()
-                .on_change(move |s: &mut Ui, next, _tx| assign_shortcut(s, change_id, next))
-                .error_message(move |error, chord| match (&owner, chord) {
-                    (Some(owner), Some(chord)) => {
-                        format!("{} is used by {}.", chord.keycaps().join(" "), owner)
+            .control_size(ControlSize::Small)
+            .help("Reset to default shortcut")
+            .on_press(move |s: &mut Ui| {
+                s.services.update_config(move |config| {
+                    config.keybinds.remove(reset_id);
+                });
+                if let Some(state) = s.settings.as_mut() {
+                    state.conflict_owner.remove(reset_id);
+                    if let Some(recorder) = state.recorders.get_mut(reset_id) {
+                        recorder.finish_change(reset_default.clone(), Ok(()));
                     }
-                    _ => rune_kit::shortcut_error_message(error, chord),
-                })
-                .build(k),
+                }
+            });
+
+        let labels = recorder.keycaps();
+        let face = if labels.is_empty() {
+            if recorder.is_recording() {
+                row().h(28.0).px(8.0).center().child(
+                    text("Press keys…")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.border_focus),
+                )
+            } else {
+                crate::keycaps::placeholder(k, "Off")
+            }
+        } else {
+            crate::keycaps::tray(
+                k,
+                format!("keys-{}", command.id),
+                crate::keycaps::KeySize::Small,
+                &labels,
             )
-            .child(
-                el().key(format!("clear-{}", command.id))
-                    .child(clear.build(k)),
+        };
+        let visual = row()
+            .key(format!("shortcut-{}", command.id))
+            .role("button")
+            .label(command.label)
+            .min_w(120.0)
+            .min_h(26.0)
+            .padding(2.0)
+            .radius(k.radius.md)
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .focus_ring(2.0, 0.0, k.c.border_focus)
+            .child(face);
+        let recorder_el = headless::ShortcutRecorder::new(
+            format!("shortcut-{}", command.id),
+            recorder,
+            visual,
+            move |s: &mut Ui| {
+                s.settings
+                    .as_mut()
+                    .unwrap()
+                    .recorders
+                    .get_mut(&access_id)
+                    .unwrap()
+            },
+        )
+        .label(command.label)
+        .allow_unmodified(true)
+        .on_change(move |s: &mut Ui, next, _tx| assign_shortcut(s, change_id, next))
+        .build();
+        let saved = settings
+            .saved_at
+            .get(command.id)
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1400));
+        let mut control = row().items_center().gap(4.0);
+        if show_reset {
+            control = control.child(
+                el().key(format!("reset-{}", command.id))
+                    .child(reset.build(k)),
             );
+        }
+        control = control.child(recorder_el);
+        if saved {
+            control = control.child(rune::icon(&icons::CHECK_SMALL, 16.0).color(k.c.success.fg));
+        }
+        if let Some(rejection) = recorder.rejection() {
+            let copy = match (&owner, recorder.refused()) {
+                (Some(owner), Some(chord)) => {
+                    format!("{} is used by {}.", chord.keycaps().join(" "), owner)
+                }
+                _ => shortcut_rejection_message(rejection, recorder.refused()),
+            };
+            control = control.child(
+                text(copy)
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.danger.fg)
+                    .wrap(),
+            );
+        }
 
         p.custom(
             command.label,
             &format!("{} shortcut. Record a chord or clear it.", command.category),
             row()
                 .w_full()
-                .padding(10.0)
-                .gap(10.0)
-                .items_start()
-                .radius(k.radius.sm)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_muted)
+                .min_h(ROW_MIN_H)
+                .px(ROW_PX)
+                .py(ROW_PY)
+                .gap(ROW_GAP)
+                .items_center()
                 .child(
-                    col()
-                        .gap(1.0)
+                    text(command.label.to_owned())
+                        .font(title_style(k))
+                        .color(k.c.text_base)
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(
-                            text(command.label.to_owned())
-                                .font(k.ty.ui_compact)
-                                .color(k.c.text_base)
-                                .wrap(),
-                        )
-                        .child(
-                            text(command.category.to_owned())
-                                .font(k.ty.text_xsmall)
-                                .color(k.c.text_faint),
-                        ),
+                        .wrap(),
                 )
                 .child(control),
         );
@@ -1677,9 +1759,12 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         "Configuration file",
         "Open the folder holding config.toml.",
         row()
+            .w_full()
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .gap(ROW_GAP)
             .items_center()
-            .gap(8.0)
-            .pt(4.0)
             .child(
                 Button::new("Open config.toml")
                     .variant(ButtonVariant::Ghost)
@@ -1693,7 +1778,7 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             )
             .child(
                 text(s.services.config_path().display().to_string())
-                    .font(k.ty.text_xsmall)
+                    .font(description_style(k))
                     .color(k.c.text_muted),
             ),
     );
@@ -1709,11 +1794,30 @@ fn heading(k: &Kit, title: &str) -> El {
 }
 
 fn section_heading(k: &Kit, title: &str) -> El {
-    row().w_full().pt(10.0).pb(1.0).child(
+    row().w_full().pt(12.0).pb(2.0).child(
         text(title.to_owned())
-            .font(k.ty.text_xsmall)
-            .color(k.c.text_muted),
+            .font(title_style(k))
+            .color(k.c.text_base),
     )
+}
+
+fn row_text(k: &Kit, title: &str, description: &str) -> El {
+    col()
+        .gap(2.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            text(title.to_owned())
+                .font(title_style(k))
+                .color(k.c.text_base)
+                .wrap(),
+        )
+        .child(
+            text(description.to_owned())
+                .font(description_style(k))
+                .color(k.c.text_muted)
+                .wrap(),
+        )
 }
 
 fn toggle_row(
@@ -1725,82 +1829,35 @@ fn toggle_row(
 ) -> El {
     row()
         .w_full()
-        .padding(10.0)
-        .gap(10.0)
+        .min_h(ROW_MIN_H)
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(ROW_GAP)
         .items_center()
-        .radius(k.radius.sm)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(
-            col()
-                .gap(1.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text(title.to_owned())
-                        .font(k.ty.ui_compact)
-                        .color(k.c.text_base)
-                        .wrap(),
-                )
-                .child(
-                    text(description.to_owned())
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .wrap(),
-                ),
-        )
+        .child(row_text(k, title, description))
         .child(Switch::new(value).on_toggle(toggle).build(k))
 }
 
 fn choice_row(k: &Kit, title: &str, description: &str, control: El) -> El {
     row()
         .w_full()
-        .padding(10.0)
-        .gap(10.0)
+        .min_h(ROW_MIN_H)
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(ROW_GAP)
         .items_center()
-        .radius(k.radius.sm)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(
-            col()
-                .gap(1.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text(title.to_owned())
-                        .font(k.ty.ui_compact)
-                        .color(k.c.text_base)
-                        .wrap(),
-                )
-                .child(
-                    text(description.to_owned())
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .wrap(),
-                ),
-        )
+        .child(row_text(k, title, description))
         .child(control)
 }
 
 fn field_row(k: &Kit, title: &str, description: &str, field: El) -> El {
     col()
         .w_full()
-        .padding(10.0)
-        .gap(6.0)
-        .radius(k.radius.sm)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(
-            text(title.to_owned())
-                .font(k.ty.ui_compact)
-                .color(k.c.text_base),
-        )
-        .child(
-            text(description.to_owned())
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .wrap(),
-        )
+        .min_h(ROW_MIN_H)
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(ROW_GAP)
+        .child(row_text(k, title, description))
         .child(field)
 }
 
@@ -1821,15 +1878,14 @@ fn slider_row(
     };
     row()
         .w_full()
-        .padding(10.0)
-        .gap(10.0)
+        .min_h(ROW_MIN_H)
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(ROW_GAP)
         .items_center()
-        .radius(k.radius.sm)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
         .child(
             text(title.to_owned())
-                .font(k.ty.ui_compact)
+                .font(title_style(k))
                 .color(k.c.text_base)
                 .grow(1.0)
                 .min_w(0.0)
@@ -1838,7 +1894,7 @@ fn slider_row(
         .child(
             row().w(96.0).justify_end().child(
                 text(shown.clone())
-                    .font(k.ty.text_xsmall)
+                    .font(description_style(k))
                     .color(k.c.text_muted),
             ),
         )
@@ -1932,20 +1988,11 @@ fn assign_shortcut(
     });
     if let Some(state) = ui.settings.as_mut() {
         state.conflict_owner.remove(id);
+        state
+            .saved_at
+            .insert(id.to_owned(), std::time::Instant::now());
     }
     Ok(())
-}
-
-fn clear_shortcut(ui: &mut Ui, id: &'static str) {
-    ui.services.update_config(|config| {
-        config.keybinds.insert(id.to_owned(), Vec::new());
-    });
-    if let Some(state) = ui.settings.as_mut() {
-        state.conflict_owner.remove(id);
-        if let Some(recorder) = state.recorders.get_mut(id) {
-            recorder.finish_change(None, Ok(()));
-        }
-    }
 }
 
 fn column_order(config: &Config) -> Vec<SortKey> {
@@ -2075,8 +2122,19 @@ impl<'a> Panel<'a> {
         if self.section_rows.is_empty() {
             return;
         }
+        let mut card = col()
+            .w_full()
+            .radius(self.k.radius.lg)
+            .fill(self.k.c.layer_01);
+        for (index, entry) in self.section_rows.drain(..).enumerate() {
+            if index > 0 {
+                card = card.child(el().w_full().h(1.0).fill(self.k.c.border_muted));
+            }
+            card = card.child(entry);
+        }
         self.rows.push(section_heading(self.k, title));
-        self.rows.append(&mut self.section_rows);
+        self.rows
+            .push(self.k.elevate(card, &self.k.elevation.raised));
     }
 
     fn finish(mut self) -> Option<El> {

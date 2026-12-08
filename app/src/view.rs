@@ -1,6 +1,6 @@
-use rune::{Cx, El, col, el, row, text};
+use rune::{Cx, El, ScrollSpec, col, el, row, text};
 use rune_kit::shell::{SplitPane, TabItem, TabOverflow, TabStrip};
-use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode::{icons, kit};
 
 use tally_core::config::ColorScheme;
@@ -37,12 +37,14 @@ fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
         return kit;
     }
     let mut custom = kit(dark).clone();
-    let color = rune_theme_opencode::scale(accent, dark, 9);
-    custom.c.bg_accent = color;
-    custom.c.text_accent = color;
-    custom.c.icon_accent = color;
-    custom.c.border_focus = color;
-    custom.c.border_active = color;
+    let bg = rune_theme_opencode::scale(accent, dark, 9);
+    let ink = rune_theme_opencode::scale(accent, dark, if dark { 11 } else { 9 });
+    let focus = rune_theme_opencode::scale(accent, dark, if dark { 11 } else { 9 });
+    custom.c.bg_accent = bg;
+    custom.c.text_accent = ink;
+    custom.c.icon_accent = ink;
+    custom.c.border_focus = focus;
+    custom.c.border_active = bg;
     let leaked: &'static Kit = Box::leak(Box::new(custom));
     cache.insert((dark, accent.to_string()), leaked);
     leaked
@@ -130,7 +132,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(k.c.page)
+        .fill(k.c.bg_deep)
         .child(tab_bar)
         .child(toolbar)
         .child(content)
@@ -154,17 +156,17 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .fill(rune::Color::BLACK.alpha(0.45))
+                .fill(k.c.scrim)
                 .on_press(|s: &mut Ui| s.sidebar_open = false),
         );
         let sidebar = crate::sidebar::view(s, cx);
         layer.push(
             col()
                 .key("drawer")
-                .absolute(0.0, 84.0)
-                .w(248.0)
-                .h((s.window_size[1] - 108.0).max(200.0))
-                .fill(k.c.page)
+                .absolute(0.0, 76.0)
+                .w(264.0)
+                .h((s.window_size[1] - 100.0).max(200.0))
+                .fill(k.c.bg_deep)
                 .border(1.0, k.c.border_muted)
                 .shadow(16.0, 40.0, k.c.scrim.alpha(0.4))
                 .child(sidebar),
@@ -230,6 +232,7 @@ fn tab_bar(s: &Ui, k: &Kit) -> El {
         .collect();
     let add = IconButton::new(&icons::PLUS)
         .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
         .help("New tab")
         .shortcut("Ctrl+T")
         .on_press(|s: &mut Ui| {
@@ -240,12 +243,11 @@ fn tab_bar(s: &Ui, k: &Kit) -> El {
     let strip = TabStrip::new("tabs", rune_kit::shell::TabOrientation::Horizontal)
         .tabs(items)
         .active(Some(active_id.as_str()))
-        .row_height(34.0)
-        .gap(2.0)
+        .row_height(28.0)
+        .gap(6.0)
         .overflow(TabOverflow::HORIZONTAL_DEFAULT)
         .trailing_action(add)
-        .trailing_width(34.0)
-        .fill(k.c.page)
+        .trailing_width(28.0)
         .on_select(|s: &mut Ui, id, _| {
             if let Ok(index) = id.parse::<usize>() {
                 s.active_tab = index.min(s.tabs.len().saturating_sub(1));
@@ -257,15 +259,18 @@ fn tab_bar(s: &Ui, k: &Kit) -> El {
                 s.close_tab(index);
             }
         })
-        .on_double_click(|s: &mut Ui, _, _| actions::show_settings(s, None))
+        .on_double_click(|s: &mut Ui, _, _| {
+            let location = s.pane().location.clone();
+            s.add_tab(location);
+        })
         .build(k);
     row()
         .key("tab-bar")
         .w_full()
-        .h(38.0)
-        .px(6.0)
+        .h(36.0)
+        .px(8.0)
         .items_center()
-        .fill(k.c.page)
+        .fill(k.c.bg_deep)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(strip)
 }
@@ -364,13 +369,11 @@ fn operations_popover(s: &Ui, k: &Kit) -> El {
             (s.window_size[1] - 320.0).max(48.0),
         )
         .w(width)
-        .max_h(300.0)
+        .max_h(360.0)
         .padding(10.0)
         .gap(8.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .shadow(12.0, 32.0, k.c.scrim.alpha(0.4));
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01);
     card = card.child(
         row()
             .w_full()
@@ -396,6 +399,9 @@ fn operations_popover(s: &Ui, k: &Kit) -> El {
                 .color(k.c.text_muted),
         );
     }
+    let mut job_list = col().w_full().gap(10.0).max_h(260.0).scroll(ScrollSpec {
+        stick_bottom: false,
+    });
     for job in s.jobs.iter().rev() {
         let running = job.running;
         let paused = job.paused;
@@ -413,6 +419,11 @@ fn operations_popover(s: &Ui, k: &Kit) -> El {
                 "{} · {}",
                 report.summary(),
                 tally_core::entry::format_size(report.bytes)
+            ),
+            None if running => format!(
+                "{}% · {}",
+                (progress * 100.0).round() as i32,
+                tally_core::entry::format_size(job.progress.done_bytes)
             ),
             None => tally_core::entry::format_size(job.progress.done_bytes),
         };
@@ -433,13 +444,29 @@ fn operations_popover(s: &Ui, k: &Kit) -> El {
                     .child(text(summary).font(k.ty.text_xsmall).color(k.c.text_muted)),
             )
             .child(
-                el().w_full().h(3.0).radius(2.0).fill(k.c.layer_03).child(
+                el().w_full().h(4.0).radius(2.0).fill(k.c.layer_03).child(
                     el().w((width - 20.0) * progress)
-                        .h(3.0)
+                        .h(4.0)
                         .radius(2.0)
                         .fill(k.c.text_accent),
                 ),
             );
+        if running && job.report.is_none() {
+            let current = job
+                .progress
+                .current
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !current.is_empty() {
+                item = item.child(
+                    text(current)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_faint)
+                        .truncate_middle(),
+                );
+            }
+        }
         let controls = row()
             .gap(4.0)
             .justify_end()
@@ -463,9 +490,10 @@ fn operations_popover(s: &Ui, k: &Kit) -> El {
         if running {
             item = item.child(controls);
         }
-        card = card.child(item);
+        job_list = job_list.child(item);
     }
-    card
+    card = card.child(job_list);
+    k.elevate(card, &k.elevation.floating)
 }
 
 fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {

@@ -5,6 +5,7 @@ mod dialogs;
 mod glance;
 mod goto;
 mod ipc;
+mod keycaps;
 mod keys;
 mod menus;
 mod palette;

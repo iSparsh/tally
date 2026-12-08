@@ -89,6 +89,7 @@ pub struct Pane {
     pub scroll_to_cursor: bool,
     pub pending_selection: Vec<PathBuf>,
     pub archive_password: Option<String>,
+    pub miller_scroll_end: bool,
 }
 
 impl Pane {
@@ -124,6 +125,7 @@ impl Pane {
             scroll_to_cursor: false,
             pending_selection: Vec::new(),
             archive_password: None,
+            miller_scroll_end: false,
         };
         pane.rebuild_rows();
         pane
@@ -345,7 +347,7 @@ impl Pane {
             return;
         };
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        self.selection = visible[start..=end].iter().cloned().collect();
+        self.selection.extend(visible[start..=end].iter().cloned());
         self.cursor = Some(path);
         self.scroll_to_cursor = true;
     }
@@ -383,6 +385,17 @@ impl Pane {
             .into_iter()
             .filter(|p| !self.selection.contains(p))
             .collect();
+        if self.selection.is_empty() {
+            self.cursor = None;
+            self.anchor = None;
+        } else if self
+            .cursor
+            .as_ref()
+            .is_none_or(|c| !self.selection.contains(c))
+        {
+            self.cursor = self.selection.iter().next().cloned();
+            self.anchor = self.cursor.clone();
+        }
     }
 
     pub fn clear_search_state(&mut self) {
@@ -395,6 +408,7 @@ impl Pane {
 
     pub fn clear_selection(&mut self) {
         self.selection.clear();
+        self.cursor = None;
         self.anchor = None;
     }
 
@@ -576,6 +590,9 @@ pub enum Dialog {
         edit: TextEdit,
         error: Option<String>,
     },
+    Eject {
+        drive: Drive,
+    },
     OpenWith {
         paths: Vec<PathBuf>,
     },
@@ -673,6 +690,9 @@ pub struct Ui {
     pub open_with_apps: Vec<tally_core::xdg::AppEntry>,
     pub window_size: [f32; 2],
     pub last_frame_size: [f32; 2],
+    pub typeahead: String,
+    pub typeahead_at: Option<Instant>,
+    pub closed_tabs: Vec<Location>,
 }
 
 impl Ui {
@@ -771,6 +791,9 @@ impl Ui {
                 config.appearance.window_height,
             ],
             last_frame_size: [0.0, 0.0],
+            typeahead: String::new(),
+            typeahead_at: None,
+            closed_tabs: Vec::new(),
         };
         ui.start_listing();
         ui
@@ -795,6 +818,23 @@ impl Ui {
     pub fn start_listing(&mut self) {
         let config = self.services.config();
         let id = self.id;
+        if self
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.panes.iter())
+            .any(|pane| pane.search.is_some())
+        {
+            self.search_open = false;
+            self.search_edit.replace_text("");
+            self.search_edit.focused = false;
+            for tab in &mut self.tabs {
+                for pane in &mut tab.panes {
+                    if pane.search.is_some() {
+                        pane.clear_search_state();
+                    }
+                }
+            }
+        }
         let pane_ids: Vec<u64> = self
             .tabs
             .iter()
@@ -897,6 +937,10 @@ impl Ui {
         if let Some(select) = select {
             self.pending_select = Some(select);
         }
+        self.search_open = false;
+        self.search_edit.replace_text("");
+        self.search_edit.focused = false;
+        self.focus = FocusArea::View;
         let pane = self.pane_mut();
         if push {
             if pane.history_index + 1 < pane.history.len() {
@@ -924,6 +968,7 @@ impl Ui {
         pane.clear_search_state();
         pane.filter = None;
         pane.miller.clear();
+        pane.miller_scroll_end = true;
         pane.loading = true;
         let config_limit = config.advanced.recent_locations;
         let recent = {
@@ -957,6 +1002,7 @@ impl Ui {
         pane.clear_search_state();
         pane.filter = None;
         pane.miller.clear();
+        pane.miller_scroll_end = true;
         self.start_listing();
         self.update_window_info();
     }
@@ -978,6 +1024,7 @@ impl Ui {
         pane.clear_search_state();
         pane.filter = None;
         pane.miller.clear();
+        pane.miller_scroll_end = true;
         self.start_listing();
         self.update_window_info();
     }
@@ -1002,9 +1049,22 @@ impl Ui {
         if self.tabs.len() <= 1 {
             return;
         }
+        if let Some(tab) = self.tabs.get(index) {
+            self.closed_tabs.push(tab.panes[0].location.clone());
+            if self.closed_tabs.len() > 20 {
+                self.closed_tabs.remove(0);
+            }
+        }
         self.tabs.remove(index);
         self.active_tab = self.active_tab.min(self.tabs.len() - 1);
         self.update_window_info();
+    }
+
+    pub fn reopen_tab(&mut self) {
+        let Some(location) = self.closed_tabs.pop() else {
+            return;
+        };
+        self.add_tab(location);
     }
 
     pub fn toggle_split(&mut self) {

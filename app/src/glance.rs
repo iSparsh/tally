@@ -9,7 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use rune::{Cx, El, Key, KeyEvent, Player, PlayerState, SurfaceFit, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ImageZoom, Kit, Preview, PreviewFrame, Progress, Spinner};
+use rune_kit::{
+    Button, ButtonVariant, IconButton, IconButtonVariant, ImageZoom, Kit, Preview, PreviewFrame,
+    Progress, Spinner,
+};
 use rune_theme_opencode::icons;
 
 use tally_core::Entry;
@@ -441,7 +444,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
     let kind = facts.kind.unwrap_or_else(|| kind_of(entry, None));
     let leading = title_bar(&k, entry);
     let info = meta_line(s, entry, &facts);
-    let trailing = text(info)
+    let trailing = text(info.clone())
         .font(k.ty.text_xsmall)
         .color(k.c.text_muted)
         .max_lines(1);
@@ -501,6 +504,39 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
                 let el = el()
                     .key("glance-image")
                     .pixels_fit(image.pixels(), SurfaceFit::Fit);
+                let total = s.pane().visible_entries().count();
+                let mut arrows = row().gap(2.0).items_center();
+                if total > 1 {
+                    arrows = arrows
+                        .child(
+                            IconButton::new(&icons::OUTLINE_ARROW_LEFT)
+                                .variant(IconButtonVariant::GhostMuted)
+                                .help("Previous (←)")
+                                .disabled(glance.index == 0)
+                                .on_press(|s: &mut Ui| step(s, -1))
+                                .build(&k)
+                                .focusable(false),
+                        )
+                        .child(
+                            IconButton::new(&icons::OUTLINE_ARROW_RIGHT)
+                                .variant(IconButtonVariant::GhostMuted)
+                                .help("Next (→)")
+                                .disabled(glance.index + 1 >= total)
+                                .on_press(|s: &mut Ui| step(s, 1))
+                                .build(&k)
+                                .focusable(false),
+                        );
+                }
+                let image_trailing = row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        text(entry.name.clone())
+                            .font(k.ty.text_small_medium)
+                            .color(k.c.text_base)
+                            .max_lines(1),
+                    )
+                    .child(text(info).font(k.ty.text_xsmall).color(k.c.text_muted));
                 let mut preview =
                     Preview::new(|s: &mut Ui| &mut s.glance.as_mut().unwrap().zoom, *size, el)
                         .on_close(|s, tx| actions::close_glance(s, tx))
@@ -515,8 +551,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
                             }
                             _ => false,
                         })
-                        .leading(leading)
-                        .trailing(trailing);
+                        .leading(arrows)
+                        .trailing(image_trailing);
                 if s.glance.as_ref().is_some_and(|g| g.show_details) {
                     preview = preview.trailing(details_card(s, &k, &facts));
                 }
@@ -696,7 +732,7 @@ fn audio_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn title_bar(k: &Kit, entry: &Entry) -> El {
     row().gap(8.0).child(
         text(entry.name.clone())
-            .font(k.ty.small_medium)
+            .font(k.ty.text_small_medium)
             .color(k.c.text_base)
             .max_lines(1),
     )

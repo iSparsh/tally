@@ -103,6 +103,12 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                 if let Some(p) = s.find_pane_mut(pane) {
                     p.apply_listing(listing, &config);
                 }
+                if let Some(p) = s.find_pane_mut(pane) {
+                    if p.miller_scroll_end {
+                        p.miller_scroll_end = false;
+                        tx.scroll_to_x(format!("miller-{pane}-scroll"), 1_000_000.0);
+                    }
+                }
                 if let Some(p) = s.find_pane(pane) {
                     if let (Location::Archive(a), Some(error)) = (&p.location, &p.error) {
                         if s.dialog.is_none() && error.to_ascii_lowercase().contains("password") {
@@ -184,7 +190,9 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                         });
                         if missing {
                             let first = p.visible_entries().next().map(|entry| entry.path.clone());
-                            p.cursor = first;
+                            p.cursor = first.clone();
+                            p.anchor = first.clone();
+                            p.selection = first.into_iter().collect();
                         }
                     }
                 }

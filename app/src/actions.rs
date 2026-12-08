@@ -13,12 +13,7 @@ use crate::services::Operation;
 use crate::state::{Dialog, FocusArea, Glance, GlanceContent, PendingArchive, Ui};
 
 pub fn selected_paths(ui: &Ui) -> Vec<PathBuf> {
-    let pane = ui.pane();
-    if !pane.selection.is_empty() {
-        pane.selection.iter().cloned().collect()
-    } else {
-        pane.cursor.clone().into_iter().collect()
-    }
+    ui.pane().selection.iter().cloned().collect()
 }
 
 pub fn sort_by(ui: &mut Ui, key: SortKey) {
@@ -228,7 +223,10 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
         return;
     };
     if let Some(path) = &target {
-        if !pane.selection.contains(path) {
+        if pane.selection.contains(path) {
+            pane.cursor = Some(path.clone());
+            pane.anchor = Some(path.clone());
+        } else {
             pane.select_only(path.clone());
         }
     } else {
@@ -888,16 +886,49 @@ pub fn mount_drive_async(ui: &mut Ui, drive: tally_core::mounts::Drive) {
     let services = ui.services.clone();
     let window = ui.id;
     std::thread::spawn(move || match tally_core::mounts::mount(&drive) {
-        Ok(path) => services.push_command(crate::services::AppCommand::Action {
-            window: Some(window),
-            action: "navigate".into(),
-            args: serde_json::json!({ "path": path.display().to_string() }),
-            reply: None,
-        }),
+        Ok(path) => {
+            services.refresh_places(window);
+            services.push_command(crate::services::AppCommand::Action {
+                window: Some(window),
+                action: "navigate".into(),
+                args: serde_json::json!({ "path": path.display().to_string() }),
+                reply: None,
+            })
+        }
         Err(e) => services.push_command(crate::services::AppCommand::Action {
             window: Some(window),
             action: "toast".into(),
             args: serde_json::json!({ "title": "Could not mount drive", "detail": e.to_string() }),
+            reply: None,
+        }),
+    });
+}
+
+pub fn request_eject(ui: &mut Ui, drive: tally_core::mounts::Drive) {
+    if ui.services.config().general.confirm_drive_removal {
+        ui.dialog = Some(Dialog::Eject { drive });
+    } else {
+        eject_drive(ui, drive);
+    }
+}
+
+pub fn eject_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
+    let services = ui.services.clone();
+    let window = ui.id;
+    std::thread::spawn(move || match tally_core::mounts::eject(&drive) {
+        Ok(()) => {
+            services.refresh_places(window);
+            services.push_command(crate::services::AppCommand::Action {
+                window: Some(window),
+                action: "toast".into(),
+                args: serde_json::json!({ "title": "Drive ejected", "detail": drive.name }),
+                reply: None,
+            });
+        }
+        Err(e) => services.push_command(crate::services::AppCommand::Action {
+            window: Some(window),
+            action: "toast".into(),
+            args: serde_json::json!({ "title": "Could not eject drive", "detail": e.to_string() }),
             reply: None,
         }),
     });
@@ -1165,6 +1196,11 @@ pub fn confirm_extract_to(ui: &mut Ui) {
         return;
     };
     let dest = PathBuf::from(path.text.trim());
+    let dest = if dest.exists() {
+        tally_core::operations::unique_path(&dest)
+    } else {
+        dest
+    };
     let archive = archive.clone();
     let members = members.clone();
     let password = match &ui.pane().location {
@@ -1443,6 +1479,7 @@ pub fn confirm_unlock(ui: &mut Ui) {
     match tally_core::mounts::unlock(&drive, &passphrase) {
         Ok(path) => {
             ui.dialog = None;
+            ui.services.refresh_places(ui.id);
             ui.navigate(Location::local(path), true);
         }
         Err(e) => {

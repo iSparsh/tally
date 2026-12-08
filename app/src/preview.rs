@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use parking_lot::Mutex;
-use rune::{Cx, El, col, el, row, text};
+use rune::{Cx, El, ScrollSpec, col, el, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode::icons;
 
@@ -77,7 +77,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(k.c.page)
+        .fill(k.c.bg_deep)
         .child(head);
     if selected.len() > 1 {
         body = body.child(
@@ -153,12 +153,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 config.views.folder_size_limit,
             );
         }
-        let visual = el()
-            .size(thumb_size, (thumb_size * 0.56).max(96.0))
-            .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .center()
-            .child(rune::icon(&icons::FOLDER, (thumb_size * 0.36).min(88.0)));
+        let visual = k.elevate(
+            el().size(thumb_size, (thumb_size * 0.56).max(96.0))
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .center()
+                .child(rune::icon(&icons::FOLDER, (thumb_size * 0.36).min(88.0))),
+            &k.elevation.raised,
+        );
         let mut facts = Vec::new();
         if let Some(items) = items {
             push_fact(
@@ -200,23 +202,33 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
         );
-        body = body.child(
-            col()
-                .w_full()
-                .gap(10.0)
-                .child(col().w_full().padding(12.0).child(visual))
-                .child(
+        let content = col()
+            .w_full()
+            .gap(10.0)
+            .child(col().w_full().padding(12.0).child(visual))
+            .child(
+                col().w_full().px(12.0).gap(2.0).child(
                     text(entry.name.clone())
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .max_lines(2),
-                )
+                ),
+            )
+            .child(col().w_full().padding(12.0).gap(8.0).children(facts));
+        body = body.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
                 .child(
-                    text(entry.type_label())
-                        .font(k.ty.text_small)
-                        .color(k.c.text_muted),
+                    el().w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(content),
                 )
-                .child(col().w_full().padding(12.0).gap(8.0).children(facts))
                 .child(open_actions(&k, entry.clone())),
         );
         return body;
@@ -238,18 +250,24 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     }
     let (visual_w, visual_h) = visual_size(info, thumb_size);
     let visual = if let Some(image) = thumb {
-        el().size(visual_w, visual_h)
-            .radius(k.radius.md)
-            .clip_rounded(k.radius.md)
-            .fill(k.c.layer_01)
-            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+        k.elevate(
+            el().size(visual_w, visual_h)
+                .radius(k.radius.md)
+                .clip_rounded(k.radius.md)
+                .fill(k.c.layer_01)
+                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+            &k.elevation.raised,
+        )
     } else {
         let icon: &'static rune::Icon = icon_for(&entry);
-        el().size(visual_w, visual_h)
-            .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .center()
-            .child(rune::icon(icon, (visual_h * 0.38).min(88.0)))
+        k.elevate(
+            el().size(visual_w, visual_h)
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .center()
+                .child(rune::icon(icon, (visual_h * 0.38).min(88.0))),
+            &k.elevation.raised,
+        )
     };
 
     let mut rows = Vec::new();
@@ -344,23 +362,33 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             }
         }
     }
-    body = body.child(
-        col()
-            .w_full()
-            .gap(10.0)
-            .child(col().w_full().padding(12.0).child(visual))
-            .child(
+    let content = col()
+        .w_full()
+        .gap(10.0)
+        .child(col().w_full().padding(12.0).child(visual))
+        .child(
+            col().w_full().px(12.0).gap(2.0).child(
                 text(entry.name.clone())
                     .font(k.ty.ui_medium)
                     .color(k.c.text_base)
                     .max_lines(2),
-            )
+            ),
+        )
+        .child(col().w_full().padding(12.0).gap(8.0).children(rows));
+    body = body.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
             .child(
-                text(entry.type_label())
-                    .font(k.ty.text_small)
-                    .color(k.c.text_muted),
+                el().w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(content),
             )
-            .child(col().w_full().padding(12.0).gap(8.0).children(rows))
             .child(open_actions(&k, entry.clone())),
     );
     body
@@ -368,21 +396,37 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
 
 fn open_actions(k: &Kit, entry: Entry) -> El {
     row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
         .gap(6.0)
-        .pt(6.0)
-        .child(
-            rune_kit::Button::new("Quick Look")
-                .variant(rune_kit::ButtonVariant::Ghost)
-                .on_press(|s: &mut Ui| actions::open_glance(s))
-                .build(k),
-        )
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
         .child(
             rune_kit::Button::new("Open")
-                .variant(rune_kit::ButtonVariant::Neutral)
+                .variant(rune_kit::ButtonVariant::Submit)
                 .on_press(move |s: &mut Ui| {
                     actions::open_entry(s, entry.path.clone(), Default::default())
                 })
                 .build(k),
+        )
+        .child(
+            IconButton::new(&icons::OUTLINE_EYE)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Quick Look")
+                .shortcut("Space")
+                .on_press(|s: &mut Ui| actions::open_glance(s))
+                .build(k),
+        )
+        .child(
+            text("Space")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_faint)
+                .px(5.0)
+                .h(18.0)
+                .center()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02),
         )
 }
 

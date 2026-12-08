@@ -950,15 +950,44 @@ impl Services {
                     operation: "Rename".into(),
                     ..OpReport::default()
                 };
+                let sources: HashSet<PathBuf> =
+                    pairs.iter().map(|(from, _)| from.clone()).collect();
+                let mut staged = Vec::new();
+                for (index, (from, to)) in pairs.iter().enumerate() {
+                    if to.exists() && !sources.contains(to) {
+                        report
+                            .failed
+                            .push((from.clone(), "a file of that name already exists".into()));
+                        continue;
+                    }
+                    let temp = from
+                        .parent()
+                        .unwrap_or(Path::new("/"))
+                        .join(format!(".tally-rename-{}-{index}", std::process::id()));
+                    match std::fs::rename(from, &temp) {
+                        Ok(()) => staged.push((from.clone(), temp, to.clone())),
+                        Err(e) => report.failed.push((from.clone(), e.to_string())),
+                    }
+                }
                 let mut done = Vec::new();
-                for (from, to) in pairs {
-                    match std::fs::rename(&from, &to) {
+                for (from, temp, to) in staged {
+                    if to.exists() {
+                        let _ = std::fs::rename(&temp, &from);
+                        report
+                            .failed
+                            .push((from, "a file of that name already exists".into()));
+                        continue;
+                    }
+                    match std::fs::rename(&temp, &to) {
                         Ok(()) => {
                             report.succeeded += 1;
                             report.items += 1;
                             done.push((from, to));
                         }
-                        Err(e) => report.failed.push((from, e.to_string())),
+                        Err(e) => {
+                            let _ = std::fs::rename(&temp, &from);
+                            report.failed.push((from, e.to_string()));
+                        }
                     }
                 }
                 if !done.is_empty() {

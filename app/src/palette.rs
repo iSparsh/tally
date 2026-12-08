@@ -1,5 +1,5 @@
 use rune::{Cx, El, Key, KeyEvent, ScrollSpec, col, el, row, text};
-use rune_kit::TextInput;
+use rune_kit::{Kit, TextInput};
 
 use tally_core::location::Location;
 
@@ -56,12 +56,13 @@ fn matches(s: &Ui, query: &str) -> Vec<Match> {
         for (label, index) in [
             ("General", 0usize),
             ("Appearance", 1),
-            ("Views", 2),
-            ("List Columns", 3),
-            ("Thumbnails", 4),
-            ("File Picker", 5),
-            ("Keybinds", 6),
-            ("Advanced", 7),
+            ("Toolbar", 2),
+            ("Views", 3),
+            ("List Columns", 4),
+            ("Thumbnails", 5),
+            ("File Picker", 6),
+            ("Keybinds", 7),
+            ("Advanced", 8),
         ] {
             if label.to_lowercase().contains(&query) {
                 out.push(Match {
@@ -123,10 +124,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .on_key(|s: &mut Ui, ev, _| palette_key(s, ev))
         .build(&k);
     let mut body = col()
-        .w(660.0)
-        .max_h(500.0)
-        .padding(10.0)
-        .gap(8.0)
+        .w(680.0)
+        .max_h(600.0)
+        .padding(6.0)
+        .gap(4.0)
         .child(field);
     let mut list = col()
         .w_full()
@@ -134,7 +135,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .max_h(390.0);
+        .max_h(500.0);
     if matches.is_empty() {
         list = list.child(
             text("No matching commands")
@@ -143,17 +144,29 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
                 .padding(8.0),
         );
     }
+    let mut last_category = "";
     for (index, item) in matches.iter().enumerate() {
+        if item.category != last_category {
+            last_category = &item.category;
+            list = list.child(
+                text(item.category.clone())
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_faint)
+                    .px(8.0)
+                    .pt(8.0)
+                    .pb(2.0),
+            );
+        }
         let active = index == selected;
         let row = row()
             .w_full()
-            .h(36.0)
+            .h(32.0)
             .px(8.0)
             .gap(8.0)
             .items_center()
-            .radius(k.radius.sm)
+            .radius(k.radius.md)
             .fill(if active {
-                k.c.hover
+                k.c.pressed
             } else {
                 rune::Color::TRANSPARENT
             })
@@ -168,16 +181,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
                     .grow(1.0)
                     .truncate(),
             )
-            .child(
-                text(item.category.clone())
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_faint),
-            )
-            .child(
-                text(item.shortcut.clone())
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted),
-            );
+            .child(shortcut_chips(k, &item.shortcut));
         list = list.child(row);
     }
     body = body.child(list);
@@ -189,16 +193,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             .fill(k.c.scrim)
             .on_press(|s: &mut Ui| s.palette = None),
     );
-    layer.push(
-        body.absolute(
-            ((s.window_size[0] - 660.0) / 2.0).max(8.0),
-            (s.window_size[1] * 0.12).max(28.0),
-        )
-        .radius(k.radius.lg)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .shadow(16.0, 48.0, k.c.scrim.alpha(0.4)),
-    );
+    let panel = body.radius(10.0).clip_rounded(10.0).fill(k.c.layer_01);
+    layer.push(k.elevate(panel, &k.elevation.overlay).absolute(
+        ((s.window_size[0] - 680.0) / 2.0).max(8.0),
+        (s.window_size[1] * 0.1).max(24.0),
+    ));
 }
 
 fn palette_key(s: &mut Ui, ev: &KeyEvent) -> bool {
@@ -259,4 +258,21 @@ fn run_match(s: &mut Ui, query: &str, index: usize) {
     } else if let Some(tab) = settings {
         actions::show_settings(s, Some(tab));
     }
+}
+
+fn shortcut_chips(k: &Kit, shortcut: &str) -> El {
+    let mut row = row().gap(3.0).items_center();
+    for part in shortcut.split('+').filter(|part| !part.is_empty()) {
+        row = row.child(
+            text(part.to_owned())
+                .font(rune::TextStyle::new(11.0, 530.0))
+                .color(k.c.text_faint)
+                .h(18.0)
+                .px(5.0)
+                .center()
+                .radius(4.0)
+                .fill(k.c.layer_02),
+        );
+    }
+    row
 }
