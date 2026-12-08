@@ -154,7 +154,7 @@ impl Default for Appearance {
             center_tabs: false,
             always_show_status_bar: false,
             compact_menus: true,
-            context_menu_icons: true,
+            context_menu_icons: false,
             show_close_buttons: true,
             show_sidebar: true,
             sidebar_width: 232.0,

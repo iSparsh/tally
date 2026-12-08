@@ -193,9 +193,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         layer.push(
             col()
                 .key("drawer")
-                .absolute(0.0, 76.0)
+                .absolute(0.0, 78.0)
                 .w(264.0)
-                .h((s.window_size[1] - 100.0).max(200.0))
+                .h((s.window_size[1] - 102.0).max(200.0))
                 .fill(k.c.bg_deep)
                 .border(1.0, k.c.border_muted)
                 .shadow(16.0, 40.0, k.c.scrim.alpha(0.4))
@@ -575,6 +575,6 @@ fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     }
     layer.push(card.absolute(
         (s.window_size[0] - 360.0).max(8.0),
-        (s.window_size[1] - 16.0 - 60.0 * s.toasts.len() as f32).max(40.0),
+        (s.window_size[1] - 32.0 - 60.0 * s.toasts.len() as f32).max(40.0),
     ));
 }

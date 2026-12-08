@@ -800,7 +800,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, focused: bool) 
                 .child(
                     row()
                         .w_full()
-                        .h(30.0)
+                        .h(28.0)
                         .px(10.0)
                         .items_center()
                         .fill(k.c.bg_deep)
@@ -853,11 +853,12 @@ fn miller_row(
     row()
         .key(format!("miller-row-{pane_id}-{column_index}-{index}"))
         .w_full()
-        .h(30.0)
+        .h(28.0)
         .px(8.0)
         .gap(6.0)
         .items_center()
         .radius(k.radius.md)
+        .hover(k.c.hover)
         .fill(if selected {
             k.c.pressed
         } else {

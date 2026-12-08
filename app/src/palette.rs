@@ -193,10 +193,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             .fill(k.c.scrim)
             .on_press(|s: &mut Ui| s.palette = None),
     );
-    let panel = body.radius(10.0).clip_rounded(10.0).fill(k.c.layer_01);
+    let panel = body.radius(10.0).clip_rounded(10.0).fill(k.c.bg_base);
     layer.push(k.elevate(panel, &k.elevation.overlay).absolute(
         ((s.window_size[0] - 680.0) / 2.0).max(8.0),
-        (s.window_size[1] * 0.1).max(24.0),
+        (s.window_size[1] * 0.15).max(24.0),
     ));
 }
 
@@ -266,12 +266,12 @@ fn shortcut_chips(k: &Kit, shortcut: &str) -> El {
         row = row.child(
             text(part.to_owned())
                 .font(rune::TextStyle::new(11.0, 530.0))
-                .color(k.c.text_faint)
+                .color(k.c.text_muted)
                 .h(18.0)
                 .px(5.0)
                 .center()
                 .radius(4.0)
-                .fill(k.c.layer_02),
+                .fill(k.c.layer_03),
         );
     }
     row
