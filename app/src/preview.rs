@@ -77,7 +77,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(k.c.bg_deep)
+        .fill(k.c.bg_base)
         .child(head);
     if selected.len() > 1 {
         body = body.child(

@@ -50,6 +50,23 @@ fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
     leaked
 }
 
+fn panel(k: &Kit, child: El) -> El {
+    k.elevate(
+        col()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .radius(10.0)
+            .clip_rounded(10.0)
+            .fill(k.c.bg_base)
+            .border(1.0, k.c.border_muted)
+            .child(child),
+        &k.elevation.raised,
+    )
+    .mr(8.0)
+    .mb(8.0)
+}
+
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = kit_for(s, cx);
     let _config = s.services.config();
@@ -60,8 +77,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     } else {
         crate::toolbar::view(s, cx, &mut layer)
     };
-    let content = if let Some(settings) = &s.settings {
-        crate::settings::view(s, cx, &mut layer, settings)
+    let content_el = if let Some(settings) = &s.settings {
+        panel(&k, crate::settings::view(s, cx, &mut layer, settings))
     } else if s.chooser.is_some() {
         chooser(s, cx)
     } else {
@@ -91,8 +108,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .key("preview-split")
                 .min_second(220.0)
                 .min_first(320.0)
-                .divider_width(1.0)
-                .divider_color(k.c.border_muted)
+                .divider_width(12.0)
+                .divider_color(k.c.bg_deep)
                 .on_change(|s: &mut Ui, ratio| {
                     let width = (s.window_size[0]
                         - if s.sidebar_open { s.sidebar_width } else { 0.0 })
@@ -101,7 +118,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 })
                 .build(&k);
         }
-        let mut row_body = row().w_full().grow(1.0).min_h(0.0).fill(k.c.bg_base);
+        let inner = panel(&k, inner);
+        let mut row_body = row().w_full().grow(1.0).min_h(0.0).fill(k.c.bg_deep);
         if let Some(sidebar) = sidebar {
             let ratio = (s.sidebar_width / s.window_size[0].max(600.0)).clamp(0.12, 0.45);
             row_body = row_body.child(
@@ -127,6 +145,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     } else {
         crate::toolbar::status_bar(s, cx)
     };
+    let content = content_el;
     let body = col()
         .key("tally-root")
         .w_full()
