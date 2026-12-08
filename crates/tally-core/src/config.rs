@@ -58,6 +58,7 @@ pub struct General {
     pub show_folder_in_title: bool,
     pub use_native_frame: bool,
     pub open_archives_in_place: bool,
+    pub palette_search: PaletteSearch,
 }
 
 impl Default for General {
@@ -80,8 +81,17 @@ impl Default for General {
             show_folder_in_title: true,
             use_native_frame: true,
             open_archives_in_place: true,
+            palette_search: PaletteSearch::Home,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaletteSearch {
+    Folder,
+    Home,
+    Computer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

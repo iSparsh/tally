@@ -12,7 +12,8 @@ use rune_theme_opencode::icons;
 
 use tally_core::config::{
     ActivationMode, ColorScheme, Config, DateFormat, Density, DropAction, FilenameTruncation,
-    IconTheme, OperationsButton, ThumbnailPolicy, TimeFormat, ToolbarItem, TypingMode, ViewMode,
+    IconTheme, OperationsButton, PaletteSearch, ThumbnailPolicy, TimeFormat, ToolbarItem,
+    TypingMode, ViewMode,
 };
 use tally_core::entry::{GroupKey, SortKey};
 
@@ -387,6 +388,31 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
                 c.general.open_archives_in_place = !c.general.open_archives_in_place
             })
         },
+    );
+
+    p.section("Command palette");
+    p.choice(
+        "Search files from",
+        "Where the palette looks when you type a file name.",
+        SegmentedControl::new(
+            &["This folder", "Home", "Computer"],
+            Some(match c.palette_search {
+                PaletteSearch::Folder => 0,
+                PaletteSearch::Home => 1,
+                PaletteSearch::Computer => 2,
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.general.palette_search = match i {
+                    0 => PaletteSearch::Folder,
+                    2 => PaletteSearch::Computer,
+                    _ => PaletteSearch::Home,
+                }
+            })
+        })
+        .build(k),
     );
 
     p.section("Tabs and windows");
