@@ -120,18 +120,19 @@ minutes.
 sudo make install
 ```
 
-This installs `tally`, the desktop entry, icon, AppStream metadata, D-Bus
-services, systemd user unit, and the xdg-desktop-portal backend under
-`/usr/local`. Refresh the desktop caches:
+This installs `tally` to `/usr/local/bin` and its desktop entry, icon,
+AppStream metadata, D-Bus services, systemd user unit, and xdg-desktop-portal
+backend under `/usr/local/share` and `/usr/local/lib`.
+
+`/usr/local/bin` is normally on `PATH`, so log out and back in and Tally appears
+in the application launcher. If the launcher keeps an old cache, refresh it:
 
 ```sh
 sudo update-desktop-database /usr/local/share/applications
 sudo gtk-update-icon-cache -f /usr/local/share/icons/hicolor
-systemctl --user daemon-reload
 ```
 
-Log out and back in, or restart your desktop shell. Tally then appears in the
-application launcher.
+`systemctl --user daemon-reload` is only needed for the portal service.
 
 ### User-local
 
@@ -164,7 +165,7 @@ Alpha releases are source archives. Download the source tarball for a tag from
 [GitHub Releases](https://github.com/iSparsh/tally/releases), or clone the tag:
 
 ```sh
-git clone --branch v0.1.0-alpha.1 https://github.com/iSparsh/tally.git
+git clone --branch v0.1.0-alpha.2 https://github.com/iSparsh/tally.git
 cd tally
 cargo build --release --locked
 ```
