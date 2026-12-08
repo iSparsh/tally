@@ -100,16 +100,26 @@ fn lsblk_drives() -> Vec<Drive> {
 fn walk_block(block: Block, parent: Option<PathBuf>, out: &mut Vec<Drive>) {
     let path = block.path.clone().map(PathBuf::from);
     let kind = block.kind.clone().unwrap_or_default();
-    let mountpoint = block.mountpoints.as_ref().and_then(|m| {
-        m.iter()
-            .flatten()
-            .find(|p| !p.starts_with('['))
-            .map(PathBuf::from)
-    });
+    let mounts: Vec<PathBuf> = block
+        .mountpoints
+        .as_ref()
+        .map(|m| {
+            m.iter()
+                .flatten()
+                .filter(|p| !p.starts_with('['))
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mountpoint = mounts
+        .iter()
+        .find(|p| !system_mount(p))
+        .or_else(|| mounts.first())
+        .cloned();
     let fstype = block.fstype.clone().unwrap_or_default();
     let luks = kind == "crypt" || fstype == "crypto_LUKS";
     let size = block.size.unwrap_or(0);
-    let system = mountpoint.as_deref().is_some_and(system_mount);
+    let system = mounts.iter().any(|p| system_mount(p));
     let show = !system
         && matches!(kind.as_str(), "part" | "disk" | "loop" | "crypt")
         && (mountpoint.is_some() || luks || block.rm.unwrap_or(false));
@@ -119,8 +129,13 @@ fn walk_block(block: Block, parent: Option<PathBuf>, out: &mut Vec<Drive>) {
                 .label
                 .clone()
                 .filter(|l| !l.is_empty())
+                .or_else(|| {
+                    mountpoint
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .filter(|p| p != "/")
+                })
                 .or_else(|| block.model.clone().filter(|m| !m.trim().is_empty()))
-                .or_else(|| luks.then(|| "Encrypted volume".to_string()))
                 .unwrap_or_else(|| {
                     device
                         .file_name()
@@ -154,6 +169,8 @@ fn system_mount(path: &Path) -> bool {
     matches!(
         path.to_str().unwrap_or_default(),
         "/" | "/home"
+            | "/root"
+            | "/srv"
             | "/boot"
             | "/boot/efi"
             | "/efi"
@@ -161,7 +178,10 @@ fn system_mount(path: &Path) -> bool {
             | "/var"
             | "/snap"
             | "/var/lib/docker"
-    ) || path.starts_with("/snap")
+    ) || path.starts_with("/var/")
+        || path.starts_with("/usr/")
+        || path.starts_with("/boot/")
+        || path.starts_with("/snap")
 }
 
 fn mount_table_drives() -> Vec<Drive> {
@@ -183,10 +203,7 @@ fn mount_table_drives() -> Vec<Drive> {
         let (used, free) = capacity(&mountpoint);
         out.push(Drive {
             device: PathBuf::from(device),
-            name: mountpoint
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| mount.clone()),
+            name: mount.clone(),
             mountpoint: Some(mountpoint),
             fstype: fstype.to_string(),
             size: used.unwrap_or(0) + free.unwrap_or(0),
@@ -231,24 +248,6 @@ pub fn capacity(path: &Path) -> (Option<u64>, Option<u64>) {
         }
     }
     (None, None)
-}
-
-pub fn root_drive() -> Drive {
-    let (used, free) = capacity(Path::new("/"));
-    Drive {
-        device: PathBuf::from("/"),
-        name: "File System".into(),
-        mountpoint: Some(PathBuf::from("/")),
-        fstype: "root".into(),
-        size: used.unwrap_or(0) + free.unwrap_or(0),
-        removable: false,
-        read_only: false,
-        luks: false,
-        unlocked: true,
-        parent_device: None,
-        used,
-        free,
-    }
 }
 
 pub fn mount(drive: &Drive) -> Result<PathBuf> {

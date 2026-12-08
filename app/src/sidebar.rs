@@ -9,6 +9,12 @@ use tally_core::mounts::Drive;
 use crate::actions;
 use crate::state::{Dialog, Ui};
 
+static LOCK: Icon = Icon {
+    name: "lock",
+    view: 16.0,
+    body: r#"<rect x="3.5" y="7" width="9" height="6.5" rx="1" stroke="currentColor"/><path d="M5.5 7V5.5C5.5 4.11929 6.61929 3 8 3C9.38071 3 10.5 4.11929 10.5 5.5V7" stroke-linecap="round" stroke="currentColor"/>"#,
+};
+
 static EJECT: Icon = Icon {
     name: "eject",
     view: 16.0,
@@ -86,6 +92,15 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     places = places.row(nav_row_selected(
         &k,
         s,
+        "File System",
+        &rune_theme_opencode::icons::CUBE,
+        &Location::local("/"),
+        current,
+        30.0,
+    ));
+    places = places.row(nav_row_selected(
+        &k,
+        s,
         "Recent",
         &rune_theme_opencode::icons::OUTLINE_ROTATE_CLOCKWISE,
         &Location::Recent,
@@ -139,10 +154,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         sidebar = sidebar.section(pins);
     }
 
-    if config.appearance.show_drives {
+    if config.appearance.show_drives && !s.drives.is_empty() {
         let mut drives = SidebarSection::new("Drives").key("drives");
-        let root = tally_core::mounts::root_drive();
-        drives = drives.row(drive_row(&k, s, &root, current));
         for drive in &s.drives {
             drives = drives.row(drive_row(&k, s, drive, current));
         }
@@ -239,17 +252,14 @@ fn drive_row(k: &Kit, _s: &Ui, drive: &Drive, current: &Location) -> El {
         .mountpoint
         .as_ref()
         .is_some_and(|p| current.native_path().is_some_and(|c| c == p));
-    let label = if drive.mountpoint.is_some() {
-        drive.name.clone()
-    } else {
-        format!("{} (unmounted)", drive.name)
-    };
+    let label = drive.name.clone();
     let detail = match (drive.used, drive.free) {
         (Some(used), Some(free)) if drive.mountpoint.is_some() => {
             let used_gb = used as f64 / 1e9;
             let free_gb = free as f64 / 1e9;
             format!("{used_gb:.0} / {:.0} GB", used_gb + free_gb)
         }
+        _ if drive.mountpoint.is_none() => "Not mounted".to_string(),
         _ => drive.fstype.clone(),
     };
     let capacity = drive.capacity_ratio();
@@ -271,8 +281,13 @@ fn drive_row(k: &Kit, _s: &Ui, drive: &Drive, current: &Location) -> El {
     let mounted = drive.mountpoint.is_some();
     let eject_target = drive.clone();
     let drive = drive.clone();
+    let icon = if drive.luks && drive.mountpoint.is_none() {
+        &LOCK
+    } else {
+        &rune_theme_opencode::icons::CUBE
+    };
     let mut bar_row = SidebarRow::new(label)
-        .icon(&rune_theme_opencode::icons::CUBE)
+        .icon(icon)
         .height(30.0)
         .selected(selected)
         .on_select(move |s: &mut Ui, _| open_drive(s, drive.clone()));
