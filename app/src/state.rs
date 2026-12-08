@@ -224,6 +224,11 @@ impl Pane {
             let first = self.visible_entries().next().map(|e| e.path.clone());
             self.cursor = first;
         }
+        if self.selection.is_empty() {
+            if let Some(cursor) = self.cursor.clone() {
+                self.selection.insert(cursor);
+            }
+        }
         if self.view == ViewMode::Miller {
             let width = config.views.miller_column_width;
             let ordered: Vec<Entry> = self
@@ -376,6 +381,11 @@ impl Pane {
         if self.cursor.is_none() {
             let first = self.visible_entries().next().map(|e| e.path.clone());
             self.cursor = first;
+        }
+        if self.selection.is_empty() {
+            if let Some(cursor) = self.cursor.clone() {
+                self.selection.insert(cursor);
+            }
         }
     }
 
