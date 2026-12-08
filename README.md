@@ -4,28 +4,61 @@
 
 <h1 align="center">Tally</h1>
 
-<p align="center">A fast, native file manager for Wayland and X11.</p>
+<p align="center">A fast, native file manager for Wayland and X11, built with
+<a href="https://github.com/anomalyco/rune">Rune</a>.</p>
 
 > **Alpha.** Tally is under active development. Expect rough edges, and back up
 > anything important before using it for bulk file operations.
 
-Tally is a Linux file manager built in Rust with
-[Rune](https://github.com/anomalyco/rune). It browses local folders, archives,
-and removable drives, previews images and documents, and ships a command palette
-with indexed file search.
+Tally is a Linux file manager built around a GPU-rendered interface, a light UI
+thread, and native desktop standards. It is inspired by
+[Luciole](https://github.com/noctalia-dev/luciole) for its Linux and Wayland
+focus and by [File Pilot](https://filepilot.tech/) for several interaction ideas.
+
+## Why Tally
+
+1. A beautiful, GPU-rendered interface powered by Rune.
+2. A light hot path: file operations run off the UI thread so the interface
+   reacts without delays, with parallelism inside the process.
+3. Native interfaces and protocol support through XDG and freedesktop
+   specifications, caches, and standards, including the ability to act as the
+   default file manager, file picker, and chooser.
+4. A snappy feel that stays out of the way and does not overstep the boundaries
+   of being a file manager.
 
 ## Features
 
-- Native Wayland and X11 window with a compact, keyboard-first layout.
-- Tabs, split panes, Miller columns, list and grid views.
-- Command palette with grouped commands, settings, paths, recent locations, and
-  FFF-powered file search that honors `.gitignore` and `.ignore`.
-- Async file search in the current folder.
-- Archive browsing and extraction for ZIP, 7z, TAR, GZip, BZip2, XZ, and Zstd.
-- Image and document previews, thumbnails, and folder sizes.
-- Removable drive detection, LUKS unlock, mount, unmount, and eject.
-- xdg-desktop-portal FileChooser backend and `org.freedesktop.FileManager1`.
-- Configurable keybinds, toolbar, views, columns, and appearance.
+1. **Browsing:** grid, list, and optional Miller columns, with tabs, separate
+   windows, split view, adjustable zoom, sortable detail columns, and type or
+   modified-date grouping.
+2. **Navigation and search:** clickable breadcrumbs, path completion, recursive
+   filename search, and instant filtering of the current folder.
+3. **Thumbnails and previews:** images, video, text, and PDF pages, plus file and
+   media metadata. Glance previews open from Space on supported files with a
+   floating, interactive preview.
+4. **File operations:** copy, move, links, batch rename, folder merging,
+   conflict choices, Trash and restoration, with Undo and Redo for most actions.
+5. **Archives:** browse, create, and extract, with password prompts for encrypted
+   formats.
+6. **Places:** an adaptive sidebar with shared bookmarks, mounted drives, LUKS
+   unlock prompts, and optional folder trees.
+7. **File picker:** a portal backend that provides Tally's Open and Save dialogs
+   to other applications.
+8. **Desktop integration:** SFTP, SMB, and WebDAV locations, Open With, terminal
+   actions, and custom scripts.
+9. **Configuration:** built-in settings, live-reloaded TOML, icon themes, and
+   configurable colors.
+10. **Command palette:** common or powerful commands, file paths, settings, and
+    operations from one place.
+11. **Agent support and IPC:** a window definition format and lean IPC for
+    agent-driven workflows.
+
+See [FEATURES.md](FEATURES.md) for the full list.
+
+## Look and feel
+
+Tally uses the OpenCode Rune theme and kit: Rune buttons, panes, fonts, and
+surfaces are used throughout instead of custom one-off controls.
 
 ## Requirements
 
@@ -76,24 +109,54 @@ cargo build --release --locked
 ./target/release/tally
 ```
 
-The first build fetches Rune from Git and can take several minutes.
+The first build fetches the pinned Rune revision from Git and can take several
+minutes.
 
-To install the binary and desktop integration into `/usr/local`:
+## Install and launcher integration
+
+### System-wide
 
 ```sh
 sudo make install
 ```
 
-For a user-local install:
+This installs `tally`, the desktop entry, icon, AppStream metadata, D-Bus
+services, systemd user unit, and the xdg-desktop-portal backend under
+`/usr/local`. Refresh the desktop caches:
+
+```sh
+sudo update-desktop-database /usr/local/share/applications
+sudo gtk-update-icon-cache -f /usr/local/share/icons/hicolor
+systemctl --user daemon-reload
+```
+
+Log out and back in, or restart your desktop shell. Tally then appears in the
+application launcher.
+
+### User-local
 
 ```sh
 make install PREFIX="$HOME/.local"
+update-desktop-database "$HOME/.local/share/applications"
+gtk-update-icon-cache -f "$HOME/.local/share/icons/hicolor"
+systemctl --user daemon-reload
 ```
 
-`make install` installs the binary, desktop entry, icon, AppStream metadata,
-D-Bus services, systemd user unit, and the xdg-desktop-portal backend.
+The desktop entry uses `TryExec=tally`, so `$HOME/.local/bin` must be on the
+graphical session's `PATH`. Add it to your shell profile and log out and back
+in:
 
-Uninstall with `sudo make uninstall` (or the same `PREFIX` you installed with).
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Uninstall with `sudo make uninstall` or the same `PREFIX` you installed with.
+
+### Default file manager
+
+```sh
+xdg-mime default dev.tally.Tally.desktop inode/directory
+```
 
 ## Releases
 
