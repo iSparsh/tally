@@ -67,6 +67,18 @@ fn panel(k: &Kit, child: El) -> El {
     .mb(8.0)
 }
 
+fn pane_surface(k: &Kit, child: El) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_muted)
+        .child(child)
+}
+
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = kit_for(s, cx);
     let _config = s.services.config();
@@ -88,9 +100,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         } else {
             None
         };
-        let panes = tab_panes(s, cx);
+        let panes = pane_surface(&k, tab_panes(s, cx));
         let preview = if s.preview_open && s.window_size[0] >= 860.0 {
-            Some(crate::preview::view(s, cx))
+            Some(pane_surface(&k, crate::preview::view(s, cx)))
         } else {
             None
         };
@@ -104,11 +116,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         let mut inner = panes;
         if let Some(preview) = preview {
             let ratio = (1.0 - (s.preview_width / content_width)).clamp(0.35, 0.92);
-            inner = SplitPane::horizontal(ratio, inner, preview)
+            inner = SplitPane::horizontal(ratio, inner, pane(&k, preview))
                 .key("preview-split")
                 .min_second(220.0)
                 .min_first(320.0)
-                .divider_width(12.0)
+                .divider_width(14.0)
                 .divider_color(k.c.bg_deep)
                 .on_change(|s: &mut Ui, ratio| {
                     let width = (s.window_size[0]
@@ -118,7 +130,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 })
                 .build(&k);
         }
-        let inner = panel(&k, inner);
         let mut row_body = row().w_full().grow(1.0).min_h(0.0).fill(k.c.bg_deep);
         if let Some(sidebar) = sidebar {
             let ratio = (s.sidebar_width / s.window_size[0].max(600.0)).clamp(0.12, 0.45);
@@ -294,20 +305,38 @@ fn tab_bar(s: &Ui, k: &Kit) -> El {
         .child(strip)
 }
 
+fn pane(k: &Kit, child: El) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_muted)
+        .child(child)
+}
+
 fn tab_panes(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = kit_for(s, cx);
     let tab = s.tab();
-    let first = crate::browser::browser(s, cx, tab.panes[0].id, tab.active == 0);
+    let first = pane(
+        &k,
+        crate::browser::browser(s, cx, tab.panes[0].id, tab.active == 0),
+    );
     if tab.panes.len() == 1 {
         return first;
     }
-    let second = crate::browser::browser(s, cx, tab.panes[1].id, tab.active == 1);
+    let second = pane(
+        &k,
+        crate::browser::browser(s, cx, tab.panes[1].id, tab.active == 1),
+    );
     SplitPane::horizontal(tab.split_ratio, first, second)
         .key("pane-split")
         .min_first(260.0)
         .min_second(260.0)
-        .divider_width(2.0)
-        .divider_color(k.c.border_muted)
+        .divider_width(14.0)
+        .divider_color(k.c.bg_deep)
         .active_color(k.c.border_focus)
         .on_change(|s: &mut Ui, ratio| s.tab_mut().split_ratio = ratio.clamp(0.2, 0.8))
         .build(&k)

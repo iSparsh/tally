@@ -153,15 +153,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 config.views.folder_size_limit,
             );
         }
-        let visual = k.elevate(
-            el().size(thumb_size, (thumb_size * 0.56).max(96.0))
-                .radius(k.radius.md)
-                .fill(k.c.layer_01)
-                .center()
-                .child(rune::icon(&icons::FOLDER, (thumb_size * 0.36).min(88.0))),
-            &k.elevation.raised,
-        );
         let mut facts = Vec::new();
+        push_fact(&mut facts, &k, "Kind", "Folder".into());
         if let Some(items) = items {
             push_fact(
                 &mut facts,
@@ -195,6 +188,23 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         push_fact(
             &mut facts,
             &k,
+            "Created",
+            format_time(
+                entry.created,
+                config.views.date_format,
+                config.views.time_format,
+            ),
+        );
+        push_fact(
+            &mut facts,
+            &k,
+            "Owner",
+            format!("{} · {}", entry.owner(), entry.group()),
+        );
+        push_fact(&mut facts, &k, "Permissions", entry.permissions());
+        push_fact(
+            &mut facts,
+            &k,
             "Location",
             entry
                 .path
@@ -205,14 +215,20 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         let content = col()
             .w_full()
             .gap(10.0)
-            .child(col().w_full().padding(12.0).child(visual))
             .child(
-                col().w_full().px(12.0).gap(2.0).child(
-                    text(entry.name.clone())
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .max_lines(2),
-                ),
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .pt(12.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(rune::icon(&icons::FOLDER, 24.0).color(k.c.icon_muted))
+                    .child(
+                        text(entry.name.clone())
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .max_lines(2),
+                    ),
             )
             .child(col().w_full().padding(12.0).gap(8.0).children(facts));
         body = body.child(
@@ -282,6 +298,23 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             config.views.time_format,
         ),
     );
+    push_fact(
+        &mut rows,
+        &k,
+        "Created",
+        format_time(
+            entry.created,
+            config.views.date_format,
+            config.views.time_format,
+        ),
+    );
+    push_fact(
+        &mut rows,
+        &k,
+        "Owner",
+        format!("{} · {}", entry.owner(), entry.group()),
+    );
+    push_fact(&mut rows, &k, "Permissions", entry.permissions());
     push_fact(
         &mut rows,
         &k,
