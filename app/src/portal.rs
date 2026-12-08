@@ -265,5 +265,3 @@ fn serve(with_file_manager: bool) -> Result<()> {
 pub fn run_daemon() -> Result<()> {
     serve(false)
 }
-
-fn _unused(_: PathBuf) {}

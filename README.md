@@ -95,26 +95,19 @@ D-Bus services, systemd user unit, and the xdg-desktop-portal backend.
 
 Uninstall with `sudo make uninstall` (or the same `PREFIX` you installed with).
 
-## Prebuilt release
+## Releases
 
-Download the latest tarball from
-[GitHub Releases](https://github.com/iSparsh/tally/releases), then:
-
-```sh
-tar xf tally-*-x86_64-unknown-linux-gnu.tar.gz
-cd tally-*
-./install.sh
-```
-
-Set `PREFIX` to choose an install prefix:
+Alpha releases are source archives. Download the source tarball for a tag from
+[GitHub Releases](https://github.com/iSparsh/tally/releases), or clone the tag:
 
 ```sh
-PREFIX="$HOME/.local" ./install.sh
+git clone --branch v0.1.0-alpha.1 https://github.com/iSparsh/tally.git
+cd tally
+cargo build --release --locked
 ```
 
-The release tarball contains a prebuilt `tally` binary for x86_64 Linux, built
-against glibc 2.35 (Ubuntu 22.04). Build from source if your distribution is
-older or uses a different CPU architecture.
+The Cargo build fetches the pinned Rune revision, so the first build needs
+network access.
 
 ## Run
 

@@ -5,7 +5,7 @@ DATADIR ?= $(PREFIX)/share
 SYSTEMD_USER_DIR ?= $(PREFIX)/lib/systemd/user
 APPID := dev.tally.Tally
 
-.PHONY: all build check test fmt install uninstall package clean
+.PHONY: all build check test fmt install uninstall clean
 
 all: build
 
@@ -47,9 +47,5 @@ uninstall:
 	rm -f "$(DESTDIR)$(DATADIR)/doc/tally/LICENSE"
 	rm -f "$(DESTDIR)$(DATADIR)/doc/tally/README.md"
 
-package:
-	./scripts/package-release.sh
-
 clean:
 	cargo clean
-	rm -rf dist

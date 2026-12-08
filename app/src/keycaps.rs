@@ -8,16 +8,11 @@ const TRAY_PADDING: f32 = 3.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum KeySize {
     Small,
-    #[allow(dead_code)]
-    Large,
 }
 
 impl KeySize {
     pub const fn height(self) -> f32 {
-        match self {
-            Self::Small => 22.0,
-            Self::Large => 28.0,
-        }
+        22.0
     }
 
     pub const fn min_width(self) -> f32 {
@@ -25,10 +20,7 @@ impl KeySize {
     }
 
     fn skirt(self) -> f32 {
-        match self {
-            Self::Small => 1.5,
-            Self::Large => 2.0,
-        }
+        1.5
     }
 
     fn travel(self) -> f32 {
@@ -36,24 +28,15 @@ impl KeySize {
     }
 
     fn face_radius(self, k: &Kit) -> f32 {
-        match self {
-            Self::Small => k.radius.sm,
-            Self::Large => k.radius.sm + 1.0,
-        }
+        k.radius.sm
     }
 
     pub fn legend(self, k: &Kit) -> TextStyle {
-        match self {
-            Self::Small => k.ty.small.lh(14.0),
-            Self::Large => k.ty.ui_compact,
-        }
+        k.ty.small.lh(14.0)
     }
 
     pub const fn face_padding(self) -> f32 {
-        match self {
-            Self::Small => 6.0,
-            Self::Large => 8.0,
-        }
+        6.0
     }
 }
 
