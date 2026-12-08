@@ -32,9 +32,15 @@ pub fn sort_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .pressed(open)
         .on_press(|s: &mut Ui| s.menus.sort_open = !s.menus.sort_open)
         .build(k);
+    let padding = if s.services.config().appearance.compact_menus {
+        3.0
+    } else {
+        8.0
+    };
     let mut menu = Menu::new("sort-menu")
         .trigger(button)
         .open(open)
+        .padding(padding)
         .min_width(220.0)
         .on_close(|s: &mut Ui| s.menus.sort_open = false)
         .group_label("Sort by");
@@ -121,9 +127,15 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .pressed(open)
         .on_press(|s: &mut Ui| s.menus.main_open = !s.menus.main_open)
         .build(k);
+    let padding = if s.services.config().appearance.compact_menus {
+        3.0
+    } else {
+        8.0
+    };
     let mut menu = Menu::new("main-menu")
         .trigger(button)
         .open(open)
+        .padding(padding)
         .min_width(240.0)
         .on_close(|s: &mut Ui| s.menus.main_open = false);
     menu = menu
@@ -229,9 +241,12 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     };
     let point = context.point;
     let target = context.target.clone();
+    let compact = s.services.config().appearance.compact_menus;
+    let icons_on = s.services.config().appearance.context_menu_icons;
     let mut menu = Menu::new("context-menu")
         .open(true)
         .at(point.x, point.y)
+        .padding(if compact { 3.0 } else { 8.0 })
         .min_width(230.0)
         .on_close(|s: &mut Ui| s.context_menu = None);
     if let Some(path) = target.clone() {
@@ -297,22 +312,32 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 "Open"
             };
             menu = menu
-                .item(MenuItem::new(open_label).icon(&icons::ENTER).on_select({
-                    let path = path.clone();
-                    move |s: &mut Ui| {
-                        actions::open_entry(s, path.clone(), Default::default());
-                        s.context_menu = None;
-                    }
-                }))
-                .item(
-                    MenuItem::new("Quick Look")
-                        .shortcut("Space")
-                        .icon(&icons::OUTLINE_EYE)
-                        .on_select(|s: &mut Ui| {
-                            actions::open_glance(s);
+                .item({
+                    let mut item = MenuItem::new(open_label).on_select({
+                        let path = path.clone();
+                        move |s: &mut Ui| {
+                            actions::open_entry(s, path.clone(), Default::default());
                             s.context_menu = None;
-                        }),
-                )
+                        }
+                    });
+                    if icons_on {
+                        item = item.icon(&icons::ENTER);
+                    }
+                    item
+                })
+                .item({
+                    let mut item =
+                        MenuItem::new("Quick Look")
+                            .shortcut("Space")
+                            .on_select(|s: &mut Ui| {
+                                actions::open_glance(s);
+                                s.context_menu = None;
+                            });
+                    if icons_on {
+                        item = item.icon(&icons::OUTLINE_EYE);
+                    }
+                    item
+                })
                 .item(MenuItem::new("Open With…").on_select(|s: &mut Ui| {
                     actions::open_with_dialog(s);
                     s.context_menu = None;
@@ -512,15 +537,18 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         }
     } else {
         menu = menu
-            .item(
-                MenuItem::new("New Folder")
+            .item({
+                let mut item = MenuItem::new("New Folder")
                     .shortcut("Ctrl+Shift+N")
-                    .icon(&icons::FOLDER_ADD_LEFT)
                     .on_select(|s: &mut Ui| {
                         actions::new_folder(s);
                         s.context_menu = None;
-                    }),
-            )
+                    });
+                if icons_on {
+                    item = item.icon(&icons::FOLDER_ADD_LEFT);
+                }
+                item
+            })
             .item(
                 MenuItem::new("New File")
                     .shortcut("Ctrl+Alt+N")

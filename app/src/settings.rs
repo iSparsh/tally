@@ -563,15 +563,6 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         },
     );
     p.toggle(
-        "Center tabs",
-        "Group tabs in the middle of the bar.",
-        c.center_tabs,
-        |s: &mut Ui| {
-            s.services
-                .update_config(|c| c.appearance.center_tabs = !c.appearance.center_tabs)
-        },
-    );
-    p.toggle(
         "Always show status bar",
         "Keep item counts and free space visible.",
         c.always_show_status_bar,

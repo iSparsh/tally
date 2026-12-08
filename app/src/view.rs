@@ -225,7 +225,7 @@ fn tab_bar(s: &Ui, k: &Kit) -> El {
         .map(|(i, tab)| {
             TabItem::new(i.to_string(), tab.title())
                 .icon(&icons::FOLDER)
-                .closable(s.tabs.len() > 1)
+                .closable(config.appearance.show_close_buttons && s.tabs.len() > 1)
         })
         .collect();
     let add = IconButton::new(&icons::PLUS)
