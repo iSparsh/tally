@@ -103,8 +103,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         .min_h(0.0)
         .padding(8.0)
         .gap(2.0)
-        .fill(k.c.bg_deep)
-        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted);
+        .fill(k.c.bg_deep);
     nav = nav.child(
         row()
             .w_full()

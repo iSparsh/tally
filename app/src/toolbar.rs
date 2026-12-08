@@ -19,8 +19,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         .px(8.0)
         .gap(4.0)
         .items_center()
-        .fill(k.c.bg_deep)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
+        .fill(k.c.bg_deep);
 
     let mut display_shown = false;
     for item in &config.appearance.toolbar_order {
@@ -450,7 +449,6 @@ pub fn status_bar(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .items_center()
         .justify_between()
         .fill(k.c.bg_deep)
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
         .child(text(status).font(k.ty.text_xsmall).color(k.c.text_muted))
         .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted))
 }

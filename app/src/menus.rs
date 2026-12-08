@@ -50,6 +50,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .trigger(button)
         .open(open)
         .padding(padding)
+        .inner_border(0.0)
         .min_width(220.0)
         .on_close(|s: &mut Ui| {
             s.menus.display_open = false;
@@ -196,6 +197,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .trigger(button)
         .open(open)
         .padding(padding)
+        .inner_border(0.0)
         .min_width(220.0)
         .on_close(|s: &mut Ui| s.menus.main_open = false);
     menu = menu
@@ -308,6 +310,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         .at(point.x + 2.0, point.y + 2.0)
         .padding(if compact { 2.0 } else { 6.0 })
         .min_width(200.0)
+        .inner_border(0.0)
         .on_close(|s: &mut Ui| s.context_menu = None);
     if let Some(path) = target.clone() {
         let entry = s.pane().entry(&path).cloned();

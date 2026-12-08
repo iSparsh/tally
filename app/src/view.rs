@@ -59,24 +59,11 @@ fn panel(k: &Kit, child: El) -> El {
             .radius(10.0)
             .clip_rounded(10.0)
             .fill(k.c.bg_base)
-            .border(1.0, k.c.border_muted)
             .child(child),
         &k.elevation.raised,
     )
     .mr(8.0)
     .mb(8.0)
-}
-
-fn pane_surface(k: &Kit, child: El) -> El {
-    col()
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .radius(10.0)
-        .clip_rounded(10.0)
-        .fill(k.c.bg_base)
-        .border(1.0, k.c.border_muted)
-        .child(child)
 }
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
@@ -100,9 +87,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         } else {
             None
         };
-        let panes = pane_surface(&k, tab_panes(s, cx));
+        let panes = tab_panes(s, cx);
         let preview = if s.preview_open && s.window_size[0] >= 860.0 {
-            Some(pane_surface(&k, crate::preview::view(s, cx)))
+            Some(crate::preview::view(s, cx))
         } else {
             None
         };
@@ -139,7 +126,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     .min_first(160.0)
                     .min_second(360.0)
                     .divider_width(1.0)
-                    .divider_color(k.c.border_muted)
+                    .divider_color(k.c.bg_deep)
                     .on_change(|s: &mut Ui, ratio| {
                         s.sidebar_width = (ratio * s.window_size[0].max(600.0)).clamp(160.0, 400.0)
                     })
@@ -197,7 +184,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .w(264.0)
                 .h((s.window_size[1] - 102.0).max(200.0))
                 .fill(k.c.bg_deep)
-                .border(1.0, k.c.border_muted)
                 .shadow(16.0, 40.0, k.c.scrim.alpha(0.4))
                 .child(sidebar),
         );
@@ -301,7 +287,6 @@ fn tab_bar(s: &Ui, k: &Kit) -> El {
         .px(8.0)
         .items_center()
         .fill(k.c.bg_deep)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(strip)
 }
 
@@ -313,7 +298,6 @@ fn pane(k: &Kit, child: El) -> El {
         .radius(10.0)
         .clip_rounded(10.0)
         .fill(k.c.bg_base)
-        .border(1.0, k.c.border_muted)
         .child(child)
 }
 
