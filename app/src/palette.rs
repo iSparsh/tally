@@ -27,10 +27,25 @@ enum Entry {
 
 struct Match {
     label: String,
+    detail: String,
     category: String,
     shortcut: String,
     entry: Entry,
     score: u32,
+}
+
+fn location_label(location: &Location) -> String {
+    match location {
+        Location::Archive(a) => {
+            let mut path = a.source.to_string_lossy().into_owned();
+            for segment in &a.inner {
+                path.push('/');
+                path.push_str(segment);
+            }
+            path
+        }
+        other => other.display_path(),
+    }
 }
 
 fn matches(s: &Ui, query: &str) -> Vec<Match> {
@@ -45,6 +60,7 @@ fn matches(s: &Ui, query: &str) -> Vec<Match> {
         if score > 0 {
             out.push(Match {
                 label: command.label.to_owned(),
+                detail: String::new(),
                 category: command.category.to_owned(),
                 shortcut: command.shortcut.to_owned(),
                 entry: Entry::Command(index),
@@ -67,6 +83,7 @@ fn matches(s: &Ui, query: &str) -> Vec<Match> {
             if label.to_lowercase().contains(&query) {
                 out.push(Match {
                     label: format!("Settings: {label}"),
+                    detail: String::new(),
                     category: "Settings".into(),
                     shortcut: String::new(),
                     entry: Entry::Settings(index),
@@ -83,6 +100,7 @@ fn matches(s: &Ui, query: &str) -> Vec<Match> {
     {
         out.push(Match {
             label: format!("Go to {}", query),
+            detail: String::new(),
             category: "Path".into(),
             shortcut: String::new(),
             entry: Entry::Navigate(path),
@@ -90,15 +108,39 @@ fn matches(s: &Ui, query: &str) -> Vec<Match> {
         });
     }
     for location in s.services.state.lock().recent_decoded(8) {
-        let name = location.display_path();
+        let name = location_label(&location);
         let score = if query.is_empty() {
             500
         } else {
             tally_core::search::fuzzy_score(&name, &query).unwrap_or(0)
         };
         if score > 0 {
+            let detail = match &location {
+                Location::Local(path) => path
+                    .parent()
+                    .map(tally_core::location::display_local)
+                    .unwrap_or_default(),
+                Location::Archive(a) => match a.inner.split_last() {
+                    Some((_, rest)) => {
+                        let mut parent = tally_core::location::display_local(&a.source);
+                        if !rest.is_empty() {
+                            parent.push('/');
+                            parent.push_str(&rest.join("/"));
+                        }
+                        parent
+                    }
+                    None => a
+                        .source
+                        .parent()
+                        .map(tally_core::location::display_local)
+                        .unwrap_or_default(),
+                },
+                Location::Remote { uri, .. } => uri.clone(),
+                _ => String::new(),
+            };
             out.push(Match {
-                label: name,
+                label: location.title(),
+                detail,
                 category: "Recent".into(),
                 shortcut: String::new(),
                 entry: Entry::Navigate(location),
@@ -107,6 +149,18 @@ fn matches(s: &Ui, query: &str) -> Vec<Match> {
         }
     }
     out.sort_by_key(|m| std::cmp::Reverse(m.score));
+    let mut order: Vec<String> = Vec::new();
+    for item in &out {
+        if !order.contains(&item.category) {
+            order.push(item.category.clone());
+        }
+    }
+    out.sort_by_key(|m| {
+        order
+            .iter()
+            .position(|c| *c == m.category)
+            .unwrap_or(usize::MAX)
+    });
     out.truncate(16);
     out
 }
@@ -178,6 +232,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
                 text(item.label.clone())
                     .font(k.ty.ui_compact)
                     .color(k.c.text_base)
+                    .max_w(340.0)
+                    .truncate(),
+            )
+            .child(
+                text(item.detail.clone())
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_faint)
                     .grow(1.0)
                     .truncate(),
             )
