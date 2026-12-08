@@ -89,16 +89,10 @@ pub fn persist_view(ui: &Ui) {
 }
 
 fn build_miller(ui: &mut Ui) {
+    let config = ui.services.config();
     let pane = ui.pane_mut();
     if pane.miller.is_empty() {
-        pane.miller.push(crate::state::MillerColumn {
-            id: crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            location: pane.location.clone(),
-            entries: pane.entries.clone(),
-            selection: pane.cursor.clone(),
-            width: 260.0,
-            loading: false,
-        });
+        pane.init_miller(&config);
     }
 }
 
@@ -152,7 +146,8 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
             next.inner.push(entry.name.clone());
             ui.navigate(Location::Archive(next), true);
         } else {
-            match archive::extract_member_to_temp(a, &entry.name, None) {
+            let password = ui.pane().archive_password.as_deref();
+            match archive::extract_member_to_temp(a, &entry.name, password) {
                 Ok(temp) => {
                     if archive::format_for(&temp).is_some() && config.general.browse_archives {
                         ui.navigate(
@@ -340,6 +335,10 @@ pub fn trash_selection(ui: &mut Ui) {
     if paths.is_empty() {
         return;
     }
+    if ui.pane().location.is_remote() || paths.iter().any(|p| p.to_string_lossy().contains("://")) {
+        delete_selection(ui);
+        return;
+    }
     let id = ui
         .services
         .submit_operation(ui.id, Operation::Trash { paths });
@@ -355,6 +354,19 @@ pub fn delete_selection(ui: &mut Ui) {
         paths,
         permanent: true,
     });
+}
+
+fn paste_destination(ui: &Ui) -> Option<PathBuf> {
+    ui.pane()
+        .location
+        .native_path()
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            ui.pane()
+                .location
+                .is_remote()
+                .then(|| PathBuf::from(ui.pane().location.uri()))
+        })
 }
 
 pub fn copy_selection(ui: &mut Ui, cut: bool) {
@@ -409,8 +421,8 @@ fn tx_paste_from_os(ui: &mut Ui) {
 }
 
 pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) {
-    let Some(dest) = ui.pane().location.native_path().map(Path::to_path_buf) else {
-        toast(ui, "Paste needs a local folder", None);
+    let Some(dest) = paste_destination(ui) else {
+        toast(ui, "Paste needs a folder", None);
         return;
     };
     let op = if cut {
@@ -603,6 +615,7 @@ pub fn miller_click(ui: &mut Ui, column_location: Location, path: PathBuf) {
             show_hidden,
             config.views.show_backups,
             config.advanced.follow_symlinks,
+            None,
         );
     }
     ui.update_window_info();
@@ -632,13 +645,14 @@ pub fn extract_here(ui: &mut Ui) {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Extracted".into());
         let folder = tally_core::operations::unique_path(&dest.join(stem));
+        let password = ui.pane().archive_password.clone();
         let id = ui.services.submit_operation(
             ui.id,
             Operation::Extract {
                 archive: a.source,
                 members: (!members.is_empty()).then_some(members),
                 dest: folder,
-                password: None,
+                password,
             },
         );
         track_job(ui, id, "Extract");
@@ -729,14 +743,14 @@ pub fn run_search(ui: &mut Ui) {
     match scope {
         TypingMode::Filter => {
             let pane = ui.pane_mut();
+            pane.clear_search_state();
             pane.filter = Some(query);
-            pane.search = None;
             pane.rebuild_rows();
         }
         TypingMode::TypeAhead => {
             let pane = ui.pane_mut();
+            pane.clear_search_state();
             pane.filter = Some(query);
-            pane.search = None;
             pane.rebuild_rows();
         }
         TypingMode::Search => {
@@ -752,6 +766,8 @@ pub fn run_search(ui: &mut Ui) {
                 } else {
                     pane.entries.clear();
                 }
+                pane.rows.clear();
+                pane.order.clear();
                 pane.generation += 1;
                 let generation = pane.generation;
                 pane.search = Some(crate::state::SearchView {
@@ -775,6 +791,7 @@ pub fn run_search(ui: &mut Ui) {
                         show_hidden,
                         show_backups: config.views.show_backups,
                         follow_links: true,
+                        archive_password: None,
                     },
                     max_results: 20_000,
                     max_depth: 0,
@@ -1150,6 +1167,10 @@ pub fn confirm_extract_to(ui: &mut Ui) {
     let dest = PathBuf::from(path.text.trim());
     let archive = archive.clone();
     let members = members.clone();
+    let password = match &ui.pane().location {
+        Location::Archive(a) if a.source == archive => ui.pane().archive_password.clone(),
+        _ => None,
+    };
     ui.dialog = None;
     if dest.as_os_str().is_empty() {
         return;
@@ -1160,7 +1181,7 @@ pub fn confirm_extract_to(ui: &mut Ui) {
             archive,
             members,
             dest,
-            password: None,
+            password,
         },
     );
     track_job(ui, id, "Extract");
@@ -1222,21 +1243,35 @@ pub fn confirm_archive_password(ui: &mut Ui) {
         return;
     };
     let password = edit.text.clone();
-    let pending = match action {
+    match action {
         PendingArchive::Extract {
             archive,
             members,
             dest,
-        } => Operation::Extract {
-            archive: archive.clone(),
-            members: members.clone(),
-            dest: dest.clone(),
-            password: Some(password),
-        },
-    };
-    ui.dialog = None;
-    let id = ui.services.submit_operation(ui.id, pending);
-    track_job(ui, id, "Extract");
+        } => {
+            let pending = Operation::Extract {
+                archive: archive.clone(),
+                members: members.clone(),
+                dest: dest.clone(),
+                password: Some(password),
+            };
+            ui.dialog = None;
+            let id = ui.services.submit_operation(ui.id, pending);
+            track_job(ui, id, "Extract");
+        }
+        PendingArchive::Browse { pane, source } => {
+            let pane_id = *pane;
+            let source = source.clone();
+            ui.dialog = None;
+            if let Some(pane) = ui.find_pane_mut(pane_id) {
+                if matches!(&pane.location, Location::Archive(a) if a.source == source) {
+                    pane.archive_password = Some(password);
+                }
+            }
+            let config = ui.services.config();
+            ui.start_pane_listing(pane_id, &config);
+        }
+    }
 }
 
 pub fn drop_files(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, files: &[PathBuf]) {
@@ -1834,7 +1869,7 @@ pub fn run_command(ui: &mut Ui, id: &str) {
             }
         }
         "settings" => show_settings(ui, None),
-        "shortcuts" => show_settings(ui, Some(6)),
+        "shortcuts" => show_settings(ui, Some(7)),
         "palette" => ui.palette = Some(crate::palette::PaletteState::new()),
         "quit" => ui.services.push_command(crate::services::AppCommand::Quit),
         _ => {}
@@ -1904,6 +1939,21 @@ pub fn accept_chooser(ui: &mut Ui) {
         ui.tabs = tabs;
         ui.active_tab = active.min(ui.tabs.len().saturating_sub(1));
     }
+}
+
+pub fn save_layout(ui: &Ui) {
+    let sidebar = ui.sidebar_width;
+    let preview = ui.preview_width;
+    let size = ui.window_size;
+    ui.services.update_config_silent(move |c| {
+        c.appearance.sidebar_width = sidebar;
+        c.appearance.preview_width = preview;
+        if size[0] >= 560.0 && size[1] >= 380.0 {
+            c.appearance.window_width = size[0];
+            c.appearance.window_height = size[1];
+        }
+    });
+    ui.services.save_config();
 }
 
 pub fn new_window(ui: &mut Ui, location: Location) {

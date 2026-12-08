@@ -8,7 +8,7 @@ use crossbeam_channel::Sender;
 use crate::entry::Entry;
 use crate::listing::ListOptions;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SearchOptions {
     pub list: ListOptions,
     pub max_results: usize,

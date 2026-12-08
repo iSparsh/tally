@@ -208,7 +208,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             MenuItem::new("Keyboard shortcuts")
                 .shortcut("F1")
                 .on_select(|s: &mut Ui| {
-                    actions::show_settings(s, Some(6));
+                    actions::show_settings(s, Some(7));
                     s.menus.main_open = false;
                 }),
         )

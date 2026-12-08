@@ -23,6 +23,10 @@ pub fn setup(s: &mut Ui, waker: Waker) {
 
 pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if s.window_size != s.last_frame_size {
+        s.last_frame_size = s.window_size;
+        changed = true;
+    }
     let events = s.services.drain(s.id);
     for event in events {
         changed = true;
@@ -99,6 +103,19 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                 if let Some(p) = s.find_pane_mut(pane) {
                     p.apply_listing(listing, &config);
                 }
+                if let Some(p) = s.find_pane(pane) {
+                    if let (Location::Archive(a), Some(error)) = (&p.location, &p.error) {
+                        if s.dialog.is_none() && error.to_ascii_lowercase().contains("password") {
+                            s.dialog = Some(Dialog::Password {
+                                action: crate::state::PendingArchive::Browse {
+                                    pane: p.id,
+                                    source: a.source.clone(),
+                                },
+                                edit: rune::TextEdit::new(""),
+                            });
+                        }
+                    }
+                }
                 if s.find_pane(pane).is_some_and(|p| {
                     matches!(
                         p.sort.key,
@@ -162,6 +179,13 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                             p.entries = search.results.clone();
                         }
                         p.rebuild_rows();
+                        let missing = p.cursor.as_ref().is_none_or(|cursor| {
+                            !p.entries.iter().any(|entry| &entry.path == cursor)
+                        });
+                        if missing {
+                            let first = p.visible_entries().next().map(|entry| entry.path.clone());
+                            p.cursor = first;
+                        }
                     }
                 }
             }
@@ -368,6 +392,7 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
             pane.selection = paths.iter().map(PathBuf::from).collect();
             pane.cursor = paths.first().map(PathBuf::from);
             pane.anchor = pane.cursor.clone();
+            s.update_window_info();
             Ok(serde_json::json!({ "selected": paths.len() }))
         }
         "open" => {
@@ -583,6 +608,7 @@ fn begin_chooser(
         pane.show_hidden,
         config.views.show_backups,
         true,
+        None,
     );
     let old_active = s.active_tab;
     let old_tabs = std::mem::replace(&mut s.tabs, vec![crate::state::Tab::new(pane)]);

@@ -100,7 +100,7 @@ fn list_header(s: &Ui, k: &Kit, config: &Config) -> El {
     }
     if pane.search.is_some() || pane.location.is_recent() {
         header = header.child(
-            el().w(280.0).child(
+            el().grow(1.0).min_w(140.0).child(
                 text("Location")
                     .font(k.ty.text_xsmall_medium)
                     .color(k.c.text_muted),
@@ -179,7 +179,8 @@ fn list(s: &Ui, pane: &Pane, k: &Kit, config: &Config, focused: bool) -> El {
                     Some(Row::Group(label)) => format!("g{i}-{label}").into(),
                     Some(Row::Entry(index)) => format!(
                         "e{}",
-                        pane.map(|p| p.entries[*index].path.to_string_lossy().into_owned())
+                        pane.and_then(|p| p.entries.get(*index))
+                            .map(|e| e.path.to_string_lossy().into_owned())
                             .unwrap_or_default()
                     )
                     .into(),
@@ -362,7 +363,7 @@ fn list_row(
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         r = r.child(
-            el().w(280.0).child(
+            el().grow(1.0).min_w(140.0).child(
                 text(parent)
                     .font(k.ty.text_small)
                     .color(k.c.text_muted)
@@ -745,65 +746,94 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
 
 fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, focused: bool) -> El {
     let k = crate::view::kit_for(s, cx);
-    let mut columns = row().w_full().h_full().min_h(0.0);
     if pane.miller.is_empty() {
         return list(s, pane, &k, config, focused);
     }
+    let mut columns = row().w_full().h_full().min_h(0.0);
     for (index, column) in pane.miller.iter().enumerate() {
         let width = column.width.max(180.0);
-        let column_el = col()
-            .key(format!("miller-{}-{index}", pane.id))
-            .w(width)
-            .h_full()
+        let title = column.location.title();
+        let count = column.entries.len();
+        let pane_id = pane.id;
+        let kit = k.clone();
+        let rows = col()
+            .key(format!("miller-{}-{index}-rows", pane.id))
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                count,
+                30.0,
+                move |_s: &Ui, i| format!("miller-{pane_id}-{index}-{i}").into(),
+                move |s: &Ui, i| miller_row(s, pane_id, index, i, &kit),
+            );
+        let list_col = col()
+            .w_full()
+            .grow(1.0)
             .min_h(0.0)
-            .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
-            .child(
-                text(column.location.title())
-                    .font(k.ty.text_xsmall_medium)
-                    .color(k.c.text_muted)
-                    .px(10.0)
-                    .py(6.0),
-            );
-        let mut list_col = col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-        for entry in &column.entries {
-            let path = entry.path.clone();
-            let selected = column.selection.as_ref() == Some(&path);
-            list_col = list_col.child(
-                row()
-                    .key(format!("miller-{}-{}", column.location.uri(), entry.name))
-                    .w_full()
-                    .h(30.0)
-                    .px(8.0)
-                    .gap(6.0)
-                    .items_center()
-                    .fill(if selected {
-                        k.c.hover
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .on_press({
-                        let location = column.location.clone();
-                        let path = path.clone();
-                        move |s: &mut Ui| actions::miller_click(s, location.clone(), path.clone())
-                    })
-                    .on_double_press({
-                        let path = path.clone();
-                        move |s: &mut Ui| actions::miller_open(s, path.clone())
-                    })
-                    .child(entry_icon(s, entry, config.miller_icon_size(), false))
-                    .child(
-                        text(entry.name.clone())
-                            .font(k.ty.ui_compact)
-                            .color(k.c.text_base)
-                            .truncate(),
-                    ),
-            );
-        }
-        columns = columns.child(column_el.child(list_col));
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(rows);
+        columns = columns.child(
+            col()
+                .key(format!("miller-{}-{index}", pane.id))
+                .w(width)
+                .h_full()
+                .min_h(0.0)
+                .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
+                .child(
+                    text(title)
+                        .font(k.ty.text_xsmall_medium)
+                        .color(k.c.text_muted)
+                        .px(10.0)
+                        .py(6.0),
+                )
+                .child(list_col),
+        );
     }
-    columns
+    col().w_full().h_full().min_h(0.0).scroll_x().child(columns)
+}
+
+fn miller_row(s: &Ui, pane_id: u64, column_index: usize, index: usize, k: &Kit) -> El {
+    let Some(pane) = s.find_pane(pane_id) else {
+        return el();
+    };
+    let Some(column) = pane.miller.get(column_index) else {
+        return el();
+    };
+    let Some(entry) = column.entries.get(index) else {
+        return el();
+    };
+    let path = entry.path.clone();
+    let selected = column.selection.as_ref() == Some(&path);
+    row()
+        .key(format!("miller-row-{pane_id}-{column_index}-{index}"))
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .fill(if selected {
+            k.c.hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press({
+            let location = column.location.clone();
+            let path = path.clone();
+            move |s: &mut Ui| actions::miller_click(s, location.clone(), path.clone())
+        })
+        .on_double_press({
+            let path = path.clone();
+            move |s: &mut Ui| actions::miller_open(s, path.clone())
+        })
+        .child(entry_icon(s, entry, 18.0, false))
+        .child(
+            text(entry.name.clone())
+                .font(k.ty.ui_compact)
+                .color(k.c.text_base)
+                .truncate(),
+        )
 }
 
 enum GridRow {
@@ -917,7 +947,9 @@ fn archive_banner(_s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
     let Location::Archive(a) = &pane.location else {
         return None;
     };
-    let catalog = tally_core::archive::catalog(&a.source).ok()?;
+    let catalog =
+        tally_core::archive::catalog_with_password(&a.source, pane.archive_password.as_deref())
+            .ok()?;
     let files = catalog.members.iter().filter(|m| !m.is_dir).count();
     let label = format!(
         "{} · {} · {} files · {}",

@@ -22,134 +22,145 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         .fill(k.c.page)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
 
-    if config.appearance.show_sidebar_button {
-        bar = bar.child(
-            IconButton::new(&icons::SIDEBAR)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Toggle sidebar")
-                .shortcut("F9")
-                .pressed(s.sidebar_open)
-                .on_press(|s: &mut Ui| actions::toggle_sidebar(s))
-                .build(&k),
-        );
-    }
-    bar = bar
-        .child(
-            IconButton::new(&icons::OUTLINE_ARROW_LEFT)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Back")
-                .shortcut("Alt+Left")
-                .disabled(pane.history_index == 0)
-                .on_press(|s: &mut Ui| s.go_back())
-                .build(&k),
-        )
-        .child(
-            IconButton::new(&icons::OUTLINE_ARROW_RIGHT)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Forward")
-                .shortcut("Alt+Right")
-                .disabled(pane.history_index + 1 >= pane.history.len())
-                .on_press(|s: &mut Ui| s.go_forward())
-                .build(&k),
-        );
-    if config.appearance.show_parent_button {
-        bar = bar.child(
-            IconButton::new(&icons::ARROW_UP)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Parent folder")
-                .shortcut("Alt+Up")
-                .on_press(|s: &mut Ui| s.go_up())
-                .build(&k),
-        );
-    }
-
-    bar = bar.child(location_bar(s, &k));
-    if s.location_edit.is_some() && !s.location_suggestions.is_empty() {
-        let items: Vec<rune_kit::PopupItem> = s
-            .location_suggestions
-            .iter()
-            .map(|path| rune_kit::PopupItem::new(path.clone(), path.clone()))
-            .collect();
-        rune_kit::PopupList::<Ui>::new("location-complete", "location-edit")
-            .open(true)
-            .width(420.0)
-            .max_height(260.0)
-            .items(items)
-            .on_choose(|s: &mut Ui, id, _| {
-                if let Some(edit) = &mut s.location_edit {
-                    edit.text = id.trim_end_matches('/').to_string();
-                    edit.text.push('/');
-                    edit.anchor = edit.text.len();
-                    edit.focus = edit.text.len();
+    for item in &config.appearance.toolbar_order {
+        bar = match item {
+            tally_core::config::ToolbarItem::Sidebar => {
+                if config.appearance.show_sidebar_button {
+                    bar.child(
+                        IconButton::new(&icons::SIDEBAR)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .help("Toggle sidebar")
+                            .shortcut("F9")
+                            .pressed(s.sidebar_open)
+                            .on_press(|s: &mut Ui| actions::toggle_sidebar(s))
+                            .build(&k),
+                    )
+                } else {
+                    bar
                 }
-            })
-            .build(&k, layer);
-    }
-
-    if s.search_open {
-        bar = bar.child(search_field(s, &k));
-    } else {
-        bar = bar.child(
-            IconButton::new(&icons::MAGNIFYING_GLASS)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Search files")
-                .shortcut("Ctrl+F")
-                .on_press(|s: &mut Ui| {
-                    s.search_open = true;
-                    s.focus = FocusArea::Search;
-                    s.search_edit.focused = true;
-                })
-                .build(&k),
-        );
-    }
-
-    if config.appearance.show_new_folder_button {
-        bar = bar.child(
-            IconButton::new(&icons::FOLDER_ADD_LEFT)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("New folder")
-                .shortcut("Ctrl+Shift+N")
-                .on_press(|s: &mut Ui| actions::new_folder(s))
-                .build(&k),
-        );
-    }
-
-    if pane.location.is_trash() {
-        bar = bar.child(
-            IconButton::new(&icons::TRASH)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Empty Trash")
-                .on_press(|s: &mut Ui| actions::empty_trash(s))
-                .build(&k),
-        );
-    }
-    if config.appearance.show_sort_button {
-        bar = bar.child(crate::menus::sort_trigger(s, &k, layer));
-    }
-    if config.appearance.show_view_switch {
-        bar = bar.child(view_switch(s, &k));
-    }
-    if s.jobs.iter().any(|j| j.running)
-        || config.appearance.operations_button != tally_core::config::OperationsButton::Never
-    {
-        let busy = s.jobs.iter().any(|j| j.running);
-        bar = bar.child(
-            IconButton::new(&icons::OUTLINE_ARROW_UP_RIGHT)
-                .variant(if busy {
-                    IconButtonVariant::Neutral
+            }
+            tally_core::config::ToolbarItem::Back => bar.child(
+                IconButton::new(&icons::OUTLINE_ARROW_LEFT)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .help("Back")
+                    .shortcut("Alt+Left")
+                    .disabled(pane.history_index == 0)
+                    .on_press(|s: &mut Ui| s.go_back())
+                    .build(&k),
+            ),
+            tally_core::config::ToolbarItem::Forward => bar.child(
+                IconButton::new(&icons::OUTLINE_ARROW_RIGHT)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .help("Forward")
+                    .shortcut("Alt+Right")
+                    .disabled(pane.history_index + 1 >= pane.history.len())
+                    .on_press(|s: &mut Ui| s.go_forward())
+                    .build(&k),
+            ),
+            tally_core::config::ToolbarItem::Parent => {
+                if config.appearance.show_parent_button {
+                    bar.child(
+                        IconButton::new(&icons::ARROW_UP)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .help("Parent folder")
+                            .shortcut("Alt+Up")
+                            .on_press(|s: &mut Ui| s.go_up())
+                            .build(&k),
+                    )
                 } else {
-                    IconButtonVariant::GhostMuted
-                })
-                .help(if busy {
-                    "File operations running"
+                    bar
+                }
+            }
+            tally_core::config::ToolbarItem::Location => bar.child(location_bar(s, &k)),
+            tally_core::config::ToolbarItem::Search => {
+                if s.search_open {
+                    bar.child(search_field(s, &k))
                 } else {
-                    "File operations"
-                })
-                .on_press(|s: &mut Ui| s.operations_open = !s.operations_open)
-                .build(&k),
-        );
+                    bar.child(
+                        IconButton::new(&icons::MAGNIFYING_GLASS)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .help("Search files")
+                            .shortcut("Ctrl+F")
+                            .on_press(|s: &mut Ui| {
+                                s.search_open = true;
+                                s.focus = FocusArea::Search;
+                                s.search_edit.focused = true;
+                            })
+                            .build(&k),
+                    )
+                }
+            }
+            tally_core::config::ToolbarItem::NewFolder => {
+                if config.appearance.show_new_folder_button {
+                    bar.child(
+                        IconButton::new(&icons::FOLDER_ADD_LEFT)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .help("New folder")
+                            .shortcut("Ctrl+Shift+N")
+                            .on_press(|s: &mut Ui| actions::new_folder(s))
+                            .build(&k),
+                    )
+                } else {
+                    bar
+                }
+            }
+            tally_core::config::ToolbarItem::EmptyTrash => {
+                if pane.location.is_trash() {
+                    bar.child(
+                        IconButton::new(&icons::TRASH)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .help("Empty Trash")
+                            .on_press(|s: &mut Ui| actions::empty_trash(s))
+                            .build(&k),
+                    )
+                } else {
+                    bar
+                }
+            }
+            tally_core::config::ToolbarItem::Sort => {
+                if config.appearance.show_sort_button {
+                    bar.child(crate::menus::sort_trigger(s, &k, layer))
+                } else {
+                    bar
+                }
+            }
+            tally_core::config::ToolbarItem::View => {
+                if config.appearance.show_view_switch {
+                    bar.child(view_switch(s, &k))
+                } else {
+                    bar
+                }
+            }
+            tally_core::config::ToolbarItem::Operations => {
+                let visible = s.jobs.iter().any(|j| j.running)
+                    || config.appearance.operations_button
+                        != tally_core::config::OperationsButton::Never;
+                if visible {
+                    let busy = s.jobs.iter().any(|j| j.running);
+                    bar.child(
+                        IconButton::new(&icons::OUTLINE_ARROW_UP_RIGHT)
+                            .variant(if busy {
+                                IconButtonVariant::Neutral
+                            } else {
+                                IconButtonVariant::GhostMuted
+                            })
+                            .help(if busy {
+                                "File operations running"
+                            } else {
+                                "File operations"
+                            })
+                            .on_press(|s: &mut Ui| s.operations_open = !s.operations_open)
+                            .build(&k),
+                    )
+                } else {
+                    bar
+                }
+            }
+            tally_core::config::ToolbarItem::Menu => {
+                bar.child(crate::menus::main_trigger(s, &k, layer))
+            }
+        };
     }
-    bar = bar.child(crate::menus::main_trigger(s, &k, layer));
     bar
 }
 

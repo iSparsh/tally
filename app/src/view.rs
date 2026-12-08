@@ -16,10 +16,36 @@ pub fn kit_for(s: &Ui, cx: &mut Cx<Ui>) -> &'static Kit {
         ColorScheme::Auto => cx.system_dark(),
     };
     cx.reduced_motion(config.appearance.reduce_animations);
-    let k = kit(dark);
+    let k = match config.appearance.accent.as_deref() {
+        Some(accent) if !accent.is_empty() => accent_kit(accent, dark),
+        _ => kit(dark),
+    };
     cx.foreground(k.c.text_base);
     cx.focus_ring(2.0, 2.0, k.c.border_focus);
     k
+}
+
+fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(bool, String), &'static Kit>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    if let Some(kit) = cache.get(&(dark, accent.to_string())) {
+        return kit;
+    }
+    let mut custom = kit(dark).clone();
+    let color = rune_theme_opencode::scale(accent, dark, 9);
+    custom.c.bg_accent = color;
+    custom.c.text_accent = color;
+    custom.c.icon_accent = color;
+    custom.c.border_focus = color;
+    custom.c.border_active = color;
+    let leaked: &'static Kit = Box::leak(Box::new(custom));
+    cache.insert((dark, accent.to_string()), leaked);
+    leaked
 }
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
@@ -113,7 +139,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             let size = [rect[2], rect[3]];
             if (s.window_size[0] - size[0]).abs() > 0.5 || (s.window_size[1] - size[1]).abs() > 0.5
             {
+                let was_narrow = s.window_size[0] < 760.0;
                 s.window_size = size;
+                if !was_narrow && s.window_size[0] < 760.0 {
+                    s.sidebar_open = false;
+                }
+                s.services.wake();
             }
         });
 

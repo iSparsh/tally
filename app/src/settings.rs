@@ -11,7 +11,7 @@ use rune_theme_opencode::icons;
 
 use tally_core::config::{
     ActivationMode, ColorScheme, Config, DateFormat, Density, DropAction, FilenameTruncation,
-    IconTheme, OperationsButton, ThumbnailPolicy, TimeFormat, TypingMode, ViewMode,
+    IconTheme, OperationsButton, ThumbnailPolicy, TimeFormat, ToolbarItem, TypingMode, ViewMode,
 };
 use tally_core::entry::{GroupKey, SortKey};
 
@@ -52,6 +52,7 @@ impl SettingsState {
 const TABS: &[(&str, &str)] = &[
     ("General", "Opening, typing, drops"),
     ("Appearance", "Theme, panes, chrome"),
+    ("Toolbar", "Buttons and order"),
     ("Views", "Mode, zoom, sorting"),
     ("List Columns", "Details and widths"),
     ("Thumbnails", "Policy and cache"),
@@ -251,11 +252,12 @@ fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState
     match index {
         0 => general(s, k, query, settings),
         1 => appearance(s, k, query),
-        2 => views(s, k, query),
-        3 => columns(s, k, query),
-        4 => thumbnails(s, k, query),
-        5 => chooser(s, k, query),
-        6 => keybinds(s, k, query, settings),
+        2 => toolbar(s, k, query),
+        3 => views(s, k, query),
+        4 => columns(s, k, query),
+        5 => thumbnails(s, k, query),
+        6 => chooser(s, k, query),
+        7 => keybinds(s, k, query, settings),
         _ => advanced(s, k, query, settings),
     }
 }
@@ -512,6 +514,11 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         .build(k),
     );
     p.choice(
+        "Accent",
+        "Tints selection, focus and links.",
+        accent_swatches(&s.services.config(), k, k.dark),
+    );
+    p.choice(
         "Icon theme",
         "Tally's own file badges or the desktop theme.",
         SegmentedControl::new(
@@ -762,6 +769,72 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 .update_config(move |c| c.appearance.preview_width = value);
         },
     );
+    p.finish()
+}
+
+fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
+    let order = s.services.config().appearance.toolbar_order.clone();
+    let mut p = Panel::new(k, query);
+    p.section("Order");
+    for (index, item) in order.iter().enumerate() {
+        let label = match item {
+            ToolbarItem::Sidebar => "Sidebar",
+            ToolbarItem::Back => "Back",
+            ToolbarItem::Forward => "Forward",
+            ToolbarItem::Parent => "Parent folder",
+            ToolbarItem::Location => "Location",
+            ToolbarItem::Search => "Search",
+            ToolbarItem::NewFolder => "New folder",
+            ToolbarItem::EmptyTrash => "Empty Trash",
+            ToolbarItem::Sort => "Sort",
+            ToolbarItem::View => "View",
+            ToolbarItem::Operations => "Operations",
+            ToolbarItem::Menu => "Menu",
+        };
+        let item = *item;
+        let up = IconButton::new(&icons::ARROW_UP)
+            .variant(IconButtonVariant::GhostMuted)
+            .help("Move up")
+            .disabled(index == 0)
+            .on_press(move |s: &mut Ui| {
+                s.services.update_config(move |c| {
+                    if index > 0 {
+                        c.appearance.toolbar_order.swap(index, index - 1);
+                    }
+                })
+            })
+            .build(k);
+        let down = IconButton::new(&icons::ARROW_DOWN_TO_LINE)
+            .variant(IconButtonVariant::GhostMuted)
+            .help("Move down")
+            .disabled(index + 1 >= order.len())
+            .on_press(move |s: &mut Ui| {
+                s.services.update_config(move |c| {
+                    if index + 1 < c.appearance.toolbar_order.len() {
+                        c.appearance.toolbar_order.swap(index, index + 1);
+                    }
+                })
+            })
+            .build(k);
+        let item_row = row()
+            .w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .items_center()
+            .radius(k.radius.sm)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted)
+            .child(
+                text(label.to_owned())
+                    .font(k.ty.ui_compact)
+                    .color(k.c.text_base)
+                    .grow(1.0),
+            )
+            .child(up)
+            .child(down);
+        let _ = item;
+        p.custom(label, "Move this toolbar button", item_row);
+    }
     p.finish()
 }
 
@@ -2023,4 +2096,40 @@ impl<'a> Panel<'a> {
             Some(col().w_full().gap(8.0).children(self.rows))
         }
     }
+}
+
+fn accent_swatches(config: &Config, k: &Kit, dark: bool) -> El {
+    let current = config
+        .appearance
+        .accent
+        .clone()
+        .unwrap_or_else(|| "ember".into());
+    let names = [
+        "ember", "blue", "mint", "coral", "lilac", "yuzu", "solaris", "apple",
+    ];
+    let mut row = row().gap(8.0).items_center().py(2.0);
+    for name in names {
+        let color = rune_theme_opencode::scale(name, dark, 9);
+        let selected = current == name;
+        row = row.child(
+            el().key(format!("accent-{name}"))
+                .size(22.0, 22.0)
+                .radius(11.0)
+                .fill(color)
+                .border(
+                    if selected { 2.0 } else { 1.0 },
+                    if selected {
+                        k.c.text_base
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .on_press(move |s: &mut Ui| {
+                    let name = name.to_string();
+                    s.services
+                        .update_config(move |c| c.appearance.accent = Some(name));
+                }),
+        );
+    }
+    row
 }

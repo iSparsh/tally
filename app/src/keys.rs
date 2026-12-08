@@ -42,7 +42,11 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.dialog.is_some() {
         if matches!(&ev.key, Key::Escape) {
-            s.dialog = None;
+            if matches!(s.dialog, Some(crate::state::Dialog::Conflict { .. })) {
+                actions::resolve_conflict(s, tally_core::operations::ConflictChoice::Skip);
+            } else {
+                s.dialog = None;
+            }
             return true;
         }
         return false;
@@ -366,7 +370,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Tab => false,
         Key::Function(1) => {
-            actions::show_settings(s, Some(6));
+            actions::show_settings(s, Some(7));
             true
         }
         Key::Function(2) => {

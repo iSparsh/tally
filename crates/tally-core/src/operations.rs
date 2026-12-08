@@ -123,6 +123,9 @@ impl OpReport {
 }
 
 pub fn copy(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpReport {
+    if paths.iter().any(|p| is_remote(p)) || is_remote(destination) {
+        return gio_transfer(paths, destination, false, ctx);
+    }
     let start = Instant::now();
     let mut report = OpReport {
         operation: "Copy".into(),
@@ -193,6 +196,9 @@ pub fn copy(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpReport 
 }
 
 pub fn move_paths(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpReport {
+    if paths.iter().any(|p| is_remote(p)) || is_remote(destination) {
+        return gio_transfer(paths, destination, true, ctx);
+    }
     let start = Instant::now();
     let mut report = OpReport {
         operation: "Move".into(),
@@ -282,7 +288,17 @@ pub fn move_paths(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpR
 }
 
 pub fn create_dir(parent: &Path, name: &str) -> Result<PathBuf> {
-    let path = parent.join(valid_name(name)?);
+    let name = valid_name(name)?;
+    if parent.to_string_lossy().contains("://") {
+        let uri = format!(
+            "{}/{}",
+            parent.to_string_lossy().trim_end_matches('/'),
+            name
+        );
+        run_gio(&["mkdir", &uri]).map_err(anyhow::Error::msg)?;
+        return Ok(PathBuf::from(uri));
+    }
+    let path = parent.join(name);
     fs::create_dir(&path)?;
     Ok(path)
 }
@@ -316,6 +332,10 @@ pub fn rename_one(path: &Path, new_name: &str) -> Result<PathBuf> {
     let new_name = valid_name(new_name)?;
     let dest = parent.join(&new_name);
     if dest == path {
+        return Ok(dest);
+    }
+    if path.to_string_lossy().contains("://") {
+        run_gio(&["rename", &path.to_string_lossy(), &new_name]).map_err(anyhow::Error::msg)?;
         return Ok(dest);
     }
     if dest.symlink_metadata().is_ok() {
@@ -928,4 +948,69 @@ mod merge_tests {
         assert!(dst.join("src/new.txt").exists());
         assert!(dst.join("old.txt").exists());
     }
+}
+
+fn is_remote(path: &Path) -> bool {
+    path.to_string_lossy().contains("://")
+}
+
+fn run_gio(args: &[&str]) -> Result<(), String> {
+    let output = std::process::Command::new("gio")
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let text = String::from_utf8_lossy(&output.stderr);
+        Err(if text.trim().is_empty() {
+            "the remote operation failed".into()
+        } else {
+            text.trim().to_string()
+        })
+    }
+}
+
+fn gio_transfer(paths: &[PathBuf], destination: &Path, move_it: bool, ctx: &OpContext) -> OpReport {
+    let start = Instant::now();
+    let mut report = OpReport {
+        operation: if move_it {
+            "Move".into()
+        } else {
+            "Copy".into()
+        },
+        ..OpReport::default()
+    };
+    let verb = if move_it { "move" } else { "copy" };
+    let destination_uri = destination.to_string_lossy().into_owned();
+    for source in paths {
+        if !ctx.wait_here() {
+            report.cancelled = true;
+            break;
+        }
+        let source_uri = source.to_string_lossy().into_owned();
+        match run_gio(&[verb, &source_uri, &destination_uri]) {
+            Ok(()) => {
+                report.succeeded += 1;
+                report.items += 1;
+                if move_it {
+                    report.moved.push((
+                        source.clone(),
+                        destination.join(source.file_name().unwrap_or_default()),
+                    ));
+                } else {
+                    report.copied.push((
+                        source.clone(),
+                        destination.join(source.file_name().unwrap_or_default()),
+                    ));
+                    report
+                        .created
+                        .push(destination.join(source.file_name().unwrap_or_default()));
+                }
+            }
+            Err(e) => report.failed.push((source.clone(), e)),
+        }
+    }
+    report.elapsed = start.elapsed();
+    report
 }

@@ -88,6 +88,7 @@ pub struct Pane {
     pub sizes_requested: HashSet<PathBuf>,
     pub scroll_to_cursor: bool,
     pub pending_selection: Vec<PathBuf>,
+    pub archive_password: Option<String>,
 }
 
 impl Pane {
@@ -122,9 +123,72 @@ impl Pane {
             sizes_requested: HashSet::new(),
             scroll_to_cursor: false,
             pending_selection: Vec::new(),
+            archive_password: None,
         };
         pane.rebuild_rows();
         pane
+    }
+
+    pub fn init_miller(&mut self, config: &Config) {
+        self.miller.clear();
+        let width = config.views.miller_column_width;
+        if config.views.miller_show_parents && self.location.is_native() {
+            let crumbs = self.location.breadcrumbs();
+            let skip = if self
+                .location
+                .native_path()
+                .is_some_and(|p| !p.starts_with(dirs::home_dir().unwrap_or_default()))
+            {
+                1
+            } else {
+                0
+            };
+            for (_, location) in crumbs.into_iter().skip(skip) {
+                let Some(path) = location.native_path() else {
+                    continue;
+                };
+                let Ok(mut entries) = tally_core::listing::list_local(
+                    path,
+                    tally_core::listing::ListOptions {
+                        show_hidden: self.show_hidden,
+                        show_backups: config.views.show_backups,
+                        follow_links: true,
+                        archive_password: None,
+                    },
+                ) else {
+                    continue;
+                };
+                tally_core::entry::sort_entries(&mut entries, self.sort);
+                self.miller.push(MillerColumn {
+                    id: self.id + self.miller.len() as u64,
+                    location,
+                    entries,
+                    selection: None,
+                    width,
+                    loading: false,
+                });
+            }
+        }
+        let ordered: Vec<Entry> = self
+            .order
+            .iter()
+            .filter_map(|i| self.entries.get(*i))
+            .cloned()
+            .collect();
+        if self
+            .miller
+            .last()
+            .is_none_or(|column| column.location != self.location)
+        {
+            self.miller.push(MillerColumn {
+                id: self.id + self.miller.len() as u64,
+                location: self.location.clone(),
+                entries: ordered,
+                selection: self.cursor.clone(),
+                width,
+                loading: false,
+            });
+        }
     }
 
     pub fn apply_listing(&mut self, listing: Listing, config: &Config) {
@@ -182,14 +246,7 @@ impl Pane {
                     });
                 }
             } else {
-                self.miller.push(MillerColumn {
-                    id: self.id,
-                    location: self.location.clone(),
-                    entries: ordered,
-                    selection: self.cursor.clone(),
-                    width,
-                    loading: false,
-                });
+                self.init_miller(config);
             }
         }
         self.request_thumbs(config);
@@ -537,6 +594,10 @@ pub enum PendingArchive {
         members: Option<Vec<String>>,
         dest: PathBuf,
     },
+    Browse {
+        pane: u64,
+        source: PathBuf,
+    },
 }
 
 pub struct Glance {
@@ -611,6 +672,7 @@ pub struct Ui {
     pub folder_tree: Option<TreeModel<FileNode<()>>>,
     pub open_with_apps: Vec<tally_core::xdg::AppEntry>,
     pub window_size: [f32; 2],
+    pub last_frame_size: [f32; 2],
 }
 
 impl Ui {
@@ -668,7 +730,7 @@ impl Ui {
             tabs: vec![Tab::new(pane)],
             active_tab: 0,
             focus: FocusArea::View,
-            sidebar_open: config.appearance.show_sidebar,
+            sidebar_open: config.appearance.show_sidebar && config.appearance.window_width >= 760.0,
             sidebar_width: config.appearance.sidebar_width,
             preview_open: config.appearance.show_preview,
             preview_width: config.appearance.preview_width,
@@ -704,7 +766,11 @@ impl Ui {
             user_dirs: tally_core::xdg::UserDirs::default(),
             folder_tree: None,
             open_with_apps: Vec::new(),
-            window_size: [1200.0, 800.0],
+            window_size: [
+                config.appearance.window_width,
+                config.appearance.window_height,
+            ],
+            last_frame_size: [0.0, 0.0],
         };
         ui.start_listing();
         ui
@@ -769,6 +835,9 @@ impl Ui {
         let show_hidden = pane.show_hidden;
         let show_backups = config.views.show_backups;
         let follow = config.advanced.follow_symlinks;
+        let archive_password = self
+            .find_pane(pane_id)
+            .and_then(|p| p.archive_password.clone());
         self.services.start_listing(
             self.id,
             pane_id,
@@ -777,6 +846,7 @@ impl Ui {
             show_hidden,
             show_backups,
             follow,
+            archive_password,
         );
     }
 
@@ -837,6 +907,13 @@ impl Ui {
         } else if let Some(current) = pane.history.get_mut(pane.history_index) {
             *current = location.clone();
         }
+        let keep_password = matches!(
+            (&pane.location, &location),
+            (Location::Archive(a), Location::Archive(b)) if a.source == b.source
+        );
+        if !keep_password {
+            pane.archive_password = None;
+        }
         pane.location = location.clone();
         pane.entries.clear();
         pane.rows.clear();
@@ -869,7 +946,12 @@ impl Ui {
             return;
         }
         pane.history_index -= 1;
-        pane.location = pane.history[pane.history_index].clone();
+        let target = pane.history[pane.history_index].clone();
+        if !matches!((&pane.location, &target), (Location::Archive(a), Location::Archive(b)) if a.source == b.source)
+        {
+            pane.archive_password = None;
+        }
+        pane.location = target;
         pane.selection.clear();
         pane.cursor = None;
         pane.clear_search_state();
@@ -885,7 +967,12 @@ impl Ui {
             return;
         }
         pane.history_index += 1;
-        pane.location = pane.history[pane.history_index].clone();
+        let target = pane.history[pane.history_index].clone();
+        if !matches!((&pane.location, &target), (Location::Archive(a), Location::Archive(b)) if a.source == b.source)
+        {
+            pane.archive_password = None;
+        }
+        pane.location = target;
         pane.selection.clear();
         pane.cursor = None;
         pane.clear_search_state();
@@ -955,6 +1042,7 @@ impl Ui {
             show_preview: Some(self.preview_open),
             preview_width: Some(self.preview_width),
             size: Some(self.window_size),
+            title: self.title_override.clone(),
             ..WindowDef::default()
         };
         for tab in &self.tabs {

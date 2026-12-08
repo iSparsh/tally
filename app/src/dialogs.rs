@@ -23,6 +23,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::NewFolder { edit, parent } => {
             let edit_el = TextInput::new(edit)
                 .label("Folder name")
+                .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::NewFolder { edit, .. }) => edit,
                     _ => unreachable!(),
@@ -48,6 +49,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::NewFile { edit, parent } => {
             let edit_el = TextInput::new(edit)
                 .label("File name")
+                .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::NewFile { edit, .. }) => edit,
                     _ => unreachable!(),
@@ -73,6 +75,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::Rename { edit, original, .. } => {
             let edit_el = TextInput::new(edit)
                 .label(format!("Rename {original}"))
+                .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::Rename { edit, .. }) => edit,
                     _ => unreachable!(),
@@ -168,10 +171,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::Password { action, edit } => {
             let title = match action {
                 PendingArchive::Extract { .. } => "Archive Password",
+                PendingArchive::Browse { .. } => "Archive Password",
             };
             let edit_el = TextInput::new(edit)
                 .secure()
                 .label("Password")
+                .placeholder("Password")
+                .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::Password { edit, .. }) => edit,
                     _ => unreachable!(),
@@ -179,6 +185,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .on_submit(|s: &mut Ui, _| actions::confirm_archive_password(s))
                 .build(&k);
             Dialog::new("archive-password", title)
+                .open(true)
                 .description("This archive is encrypted.")
                 .width(420.0)
                 .fit()
@@ -481,6 +488,7 @@ fn conflict_dialog(
         )
         .footer(buttons)
         .click_outside(false)
+        .on_close(|s: &mut Ui| actions::resolve_conflict(s, ConflictChoice::Skip))
         .build(&k, layer);
 }
 
@@ -501,6 +509,7 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         .child(
             TextInput::new(find)
                 .label("Find")
+                .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::BatchRename { find, .. }) => find,
                     _ => unreachable!(),
@@ -595,10 +604,12 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         .child(
             TextInput::new(name)
                 .label("Archive name")
+                .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::Compress { name, .. }) => name,
                     _ => unreachable!(),
                 })
+                .on_submit(|s: &mut Ui, _| actions::confirm_compress(s))
                 .build(&k),
         )
         .child(text("Format").font(k.ty.text_xsmall).color(k.c.text_muted))
@@ -684,10 +695,12 @@ fn extract_to(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let body = col().w_full().gap(10.0).child(
         TextInput::new(path)
             .label("Extract to folder")
+            .autofocus()
             .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                 Some(DialogState::ExtractTo { path, .. }) => path,
                 _ => unreachable!(),
             })
+            .on_submit(|s: &mut Ui, _| actions::confirm_extract_to(s))
             .build(&k),
     );
     Dialog::new("extract-to", "Extract To")
@@ -723,10 +736,12 @@ fn unlock(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             TextInput::new(edit)
                 .secure()
                 .label("Passphrase")
+                .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::Unlock { edit, .. }) => edit,
                     _ => unreachable!(),
                 })
+                .on_submit(|s: &mut Ui, _| actions::confirm_unlock(s))
                 .build(&k),
         );
     if let Some(error) = error {

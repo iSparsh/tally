@@ -3,11 +3,12 @@ use std::path::Path;
 use crate::entry::Entry;
 use crate::location::Location;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListOptions {
     pub show_hidden: bool,
     pub show_backups: bool,
     pub follow_links: bool,
+    pub archive_password: Option<String>,
 }
 
 impl Default for ListOptions {
@@ -16,6 +17,7 @@ impl Default for ListOptions {
             show_hidden: false,
             show_backups: true,
             follow_links: true,
+            archive_password: None,
         }
     }
 }
@@ -115,6 +117,7 @@ mod tests {
                 show_hidden: true,
                 show_backups: true,
                 follow_links: true,
+                archive_password: None,
             },
         )
         .unwrap();

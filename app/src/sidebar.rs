@@ -1,4 +1,4 @@
-use rune::{Cx, El, ScrollSpec, col, text};
+use rune::{Cx, El, ScrollSpec, col, el, text};
 use rune_kit::Kit;
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
 use rune_kit::{FileNode, Tree, TreeItem};
@@ -246,15 +246,31 @@ fn drive_row(k: &Kit, _s: &Ui, drive: &Drive, current: &Location) -> El {
         }
         _ => drive.fstype.clone(),
     };
+    let capacity = drive.capacity_ratio();
     let drive = drive.clone();
-    let button = SidebarRow::new(label)
+    let mut row = SidebarRow::new(label)
         .icon(&rune_theme_opencode::icons::CUBE)
         .height(30.0)
         .selected(selected)
-        .detail(detail)
-        .on_select(move |s: &mut Ui, _| open_drive(s, drive.clone()))
-        .build(k);
-    button
+        .on_select(move |s: &mut Ui, _| open_drive(s, drive.clone()));
+    if capacity.is_none() {
+        row = row.detail(detail);
+    }
+    if let Some(ratio) = capacity {
+        let color = if ratio >= 0.9 {
+            k.c.danger.fg
+        } else {
+            k.c.text_accent
+        };
+        let bar = el().w(44.0).h(3.0).radius(2.0).fill(k.c.layer_03).child(
+            el().w(44.0 * ratio.clamp(0.0, 1.0))
+                .h(3.0)
+                .radius(2.0)
+                .fill(color),
+        );
+        row = row.trailing(bar);
+    }
+    row.build(k)
 }
 
 fn open_drive(s: &mut Ui, drive: Drive) {

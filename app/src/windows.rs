@@ -3,9 +3,10 @@ use rune::{AppSpec, WindowSpec};
 use crate::state::Ui;
 
 pub fn spec() -> AppSpec<Ui> {
+    let appearance = tally_core::config::Config::load().config.appearance;
     AppSpec {
         title: "Tally",
-        size: (1180.0, 760.0),
+        size: (appearance.window_width, appearance.window_height),
         min_size: Some((560.0, 380.0)),
         init: || Ui::new(None, None),
         view: crate::view::view,
@@ -24,6 +25,7 @@ pub fn window_spec(key: impl Into<String>, state: Ui) -> WindowSpec<Ui> {
 }
 
 fn close_window(s: &mut Ui, tx: &mut rune::Tx) {
+    crate::actions::save_layout(s);
     s.services.registry.remove(s.id);
     s.services.detach(s.id);
     if s.services.registry.list().is_empty() {

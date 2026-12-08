@@ -20,7 +20,7 @@ pub fn start(_services: Arc<crate::services::Services>) {
     std::thread::Builder::new()
         .name("tally-portal".into())
         .spawn(move || {
-            if let Err(e) = serve() {
+            if let Err(e) = serve(true) {
                 tracing::debug!("FileChooser portal backend: {e}");
             }
         })
@@ -240,7 +240,7 @@ fn connect_or_launch() -> Result<UnixStream> {
     bail!("Tally did not start")
 }
 
-fn serve() -> Result<()> {
+fn serve(with_file_manager: bool) -> Result<()> {
     let connection =
         zbus::blocking::Connection::session().context("connecting to the session bus")?;
     connection
@@ -248,12 +248,14 @@ fn serve() -> Result<()> {
         .at("/org/freedesktop/portal/desktop", FileChooser)
         .context("exporting FileChooser")?;
     connection.request_name("org.freedesktop.impl.portal.desktop.tally")?;
-    let services = crate::services::Services::global();
-    connection
-        .object_server()
-        .at("/org/freedesktop/FileManager1", FileManager { services })
-        .context("exporting FileManager1")?;
-    let _ = connection.request_name("org.freedesktop.FileManager1");
+    if with_file_manager {
+        let services = crate::services::Services::global();
+        connection
+            .object_server()
+            .at("/org/freedesktop/FileManager1", FileManager { services })
+            .context("exporting FileManager1")?;
+        let _ = connection.request_name("org.freedesktop.FileManager1");
+    }
     tracing::debug!("FileChooser portal backend ready");
     loop {
         std::thread::sleep(Duration::from_secs(3600));
@@ -261,7 +263,7 @@ fn serve() -> Result<()> {
 }
 
 pub fn run_daemon() -> Result<()> {
-    serve()
+    serve(false)
 }
 
 fn _unused(_: PathBuf) {}

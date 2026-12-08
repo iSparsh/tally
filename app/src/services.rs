@@ -353,6 +353,11 @@ impl Services {
         let state = State::load();
         let (jobs, receive) = unbounded::<Job>();
         let (operations, operation_rx) = unbounded::<OperationRequest>();
+        let count = if config.advanced.listing_workers > 0 {
+            config.advanced.listing_workers.clamp(1, 16)
+        } else {
+            available_parallelism().clamp(2, 6)
+        };
         let services = Arc::new(Services {
             config: RwLock::new(config),
             state: Mutex::new(state),
@@ -373,7 +378,6 @@ impl Services {
             history_pending: Mutex::new(HashMap::new()),
             commands: Mutex::new(VecDeque::new()),
         });
-        let count = available_parallelism().clamp(2, 6);
         for _ in 0..count {
             let rx = receive.clone();
             let services = services.clone();
@@ -492,11 +496,13 @@ impl Services {
         show_hidden: bool,
         show_backups: bool,
         follow_links: bool,
+        archive_password: Option<String>,
     ) {
         let opts = ListOptions {
             show_hidden,
             show_backups,
             follow_links,
+            archive_password,
         };
         let _ = self.jobs.send(Job::List {
             window,

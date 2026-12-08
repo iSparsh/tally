@@ -128,6 +128,10 @@ pub fn format_for(path: &Path) -> Option<ArchiveFormat> {
 }
 
 pub fn catalog(path: &Path) -> Result<Arc<Catalog>> {
+    catalog_with_password(path, None)
+}
+
+pub fn catalog_with_password(path: &Path, password: Option<&str>) -> Result<Arc<Catalog>> {
     let modified = path.metadata().and_then(|m| m.modified()).ok();
     let len = path.metadata().map(|m| m.len()).unwrap_or(0);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -136,7 +140,7 @@ pub fn catalog(path: &Path) -> Result<Arc<Catalog>> {
             return Ok(catalog.clone());
         }
     }
-    let catalog = Arc::new(read_catalog(path, modified)?);
+    let catalog = Arc::new(read_catalog(path, modified, password)?);
     cache
         .lock()
         .unwrap()
@@ -144,7 +148,11 @@ pub fn catalog(path: &Path) -> Result<Arc<Catalog>> {
     Ok(catalog)
 }
 
-fn read_catalog(path: &Path, modified: Option<SystemTime>) -> Result<Catalog> {
+fn read_catalog(
+    path: &Path,
+    modified: Option<SystemTime>,
+    password: Option<&str>,
+) -> Result<Catalog> {
     let format = format_for(path).context("not an archive")?;
     let compressed_size = path.metadata().map(|m| m.len()).unwrap_or(0);
     let members = match format {
@@ -161,7 +169,7 @@ fn read_catalog(path: &Path, modified: Option<SystemTime>) -> Result<Catalog> {
                 index: 0,
             }]
         }
-        ArchiveFormat::SevenZip | ArchiveFormat::Rar => read_seven(path)?,
+        ArchiveFormat::SevenZip | ArchiveFormat::Rar => read_seven(path, password)?,
         _ => unreachable!(),
     };
     let encrypted = members.iter().any(|m| m.encrypted);
@@ -245,17 +253,24 @@ fn read_tar(path: &Path, format: ArchiveFormat) -> Result<Vec<Member>> {
     Ok(out)
 }
 
-fn read_seven(path: &Path) -> Result<Vec<Member>> {
+fn read_seven(path: &Path, password: Option<&str>) -> Result<Vec<Member>> {
     let Some(seven) = super::xdg::which("7z")
         .or_else(|| super::xdg::which("7zz"))
         .or_else(|| super::xdg::which("7za"))
     else {
         bail!("7-Zip is needed to open this archive");
     };
-    let output = std::process::Command::new(seven)
-        .arg("l")
-        .arg("-slt")
-        .arg("-p")
+    let mut command = std::process::Command::new(seven);
+    command.arg("l").arg("-slt");
+    match password {
+        Some(password) => {
+            command.arg(format!("-p{password}"));
+        }
+        None => {
+            command.arg("-p");
+        }
+    }
+    let output = command
         .arg(path)
         .stdin(std::process::Stdio::null())
         .output()
@@ -352,7 +367,7 @@ fn normalize_member(name: &str) -> String {
 }
 
 pub fn list_folder(location: &ArchiveLocation, opts: ListOptions) -> Result<Vec<Entry>> {
-    let catalog = catalog(&location.source)?;
+    let catalog = catalog_with_password(&location.source, opts.archive_password.as_deref())?;
     let prefix = location.inner.join("/");
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
     for member in &catalog.members {
@@ -452,7 +467,7 @@ pub fn extract_member_to_temp(
     name: &str,
     password: Option<&str>,
 ) -> Result<PathBuf> {
-    let catalog = catalog(&location.source)?;
+    let catalog = catalog_with_password(&location.source, password)?;
     let member =
         find_member(&catalog, &location.inner, name).context("the archive member is missing")?;
     if member.is_dir {
@@ -493,7 +508,7 @@ pub fn read_member_text(
     password: Option<&str>,
     max: usize,
 ) -> Result<String> {
-    let catalog = catalog(&location.source)?;
+    let catalog = catalog_with_password(&location.source, password)?;
     let member =
         find_member(&catalog, &location.inner, name).context("the archive member is missing")?;
     match catalog.format {
@@ -547,7 +562,7 @@ pub fn extract(
     password: Option<&str>,
     ctx: &OpContext,
 ) -> Result<OpReport> {
-    let catalog = catalog(path)?;
+    let catalog = catalog_with_password(path, password)?;
     extract_into(&catalog, members, dest, password, ctx)
 }
 
@@ -1042,9 +1057,34 @@ mod seven_tests {
             .unwrap();
         assert!(status.success());
         let catalog = catalog(&archive).unwrap();
-        for m in &catalog.members {
-            println!("{} dir={}", m.path, m.is_dir);
-        }
         assert!(catalog.members.iter().any(|m| m.path == "src" && m.is_dir));
+    }
+
+    #[test]
+    fn encrypted_seven_zip_opens_with_password() {
+        if crate::xdg::which("7z").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.txt"), "alpha").unwrap();
+        let archive = dir.path().join("secret.7z");
+        let status = std::process::Command::new("7z")
+            .args(["a", "-psecret", "-mhe=on"])
+            .arg(&archive)
+            .arg(dir.path().join("src"))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(catalog(&archive).is_err());
+        let catalog = catalog_with_password(&archive, Some("secret")).unwrap();
+        assert!(catalog.members.iter().any(|m| m.path == "src/a.txt"));
+        let out = dir.path().join("out");
+        extract(&archive, None, &out, Some("secret"), &OpContext::default()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out.join("src/a.txt")).unwrap(),
+            "alpha"
+        );
     }
 }
