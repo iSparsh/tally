@@ -1794,7 +1794,7 @@ fn heading(k: &Kit, title: &str) -> El {
 }
 
 fn section_heading(k: &Kit, title: &str) -> El {
-    row().w_full().pt(12.0).pb(2.0).child(
+    row().w_full().pt(24.0).pb(2.0).child(
         text(title.to_owned())
             .font(title_style(k))
             .color(k.c.text_base),
@@ -2122,10 +2122,7 @@ impl<'a> Panel<'a> {
         if self.section_rows.is_empty() {
             return;
         }
-        let mut card = col()
-            .w_full()
-            .radius(self.k.radius.lg)
-            .fill(self.k.c.layer_01);
+        let mut card = col().w_full().radius(10.0).fill(self.k.c.layer_01);
         for (index, entry) in self.section_rows.drain(..).enumerate() {
             if index > 0 {
                 card = card.child(el().w_full().h(1.0).fill(self.k.c.border_muted));
