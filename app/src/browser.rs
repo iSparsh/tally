@@ -250,11 +250,10 @@ fn list_row(
     k: &Kit,
     config: &Config,
     icon_size: f32,
-    focused: bool,
+    _focused: bool,
 ) -> El {
     let path = entry.path.clone();
     let selected = pane.selection.contains(&path);
-    let is_cursor = pane.cursor.as_ref() == Some(&path);
     let pane_id = pane.id;
     let kit = k.clone();
     let mut r = row()
@@ -282,10 +281,6 @@ fn list_row(
         } else {
             1.0
         })
-        .border(
-            if is_cursor && focused { 1.0 } else { 0.0 },
-            k.c.border_focus,
-        )
         .radius(k.radius.md)
         .on_press_tx({
             let path = path.clone();
@@ -504,11 +499,10 @@ fn grid_tile(
     config: &Config,
     width: f32,
     height: f32,
-    focused: bool,
+    _focused: bool,
 ) -> El {
     let path = entry.path.clone();
     let selected = pane.selection.contains(&path);
-    let is_cursor = pane.cursor.as_ref() == Some(&path);
     let pane_id = pane.id;
     let kit = k.clone();
     let icon_size = s.icon_size.unwrap_or(config.views.grid_icon_size);
@@ -554,10 +548,6 @@ fn grid_tile(
         } else {
             1.0
         })
-        .border(
-            if is_cursor && focused { 1.0 } else { 0.0 },
-            k.c.border_focus,
-        )
         .cursor(rune::Cursor::Default)
         .on_press_tx({
             let path = path.clone();
