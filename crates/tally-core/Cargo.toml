@@ -1,0 +1,34 @@
+[package]
+name = "tally-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+serde_ignored.workspace = true
+dirs.workspace = true
+walkdir.workspace = true
+jwalk.workspace = true
+chrono.workspace = true
+crossbeam-channel.workspace = true
+percent-encoding.workspace = true
+mime_guess.workspace = true
+infer.workspace = true
+image.workspace = true
+md5.workspace = true
+zip.workspace = true
+tar.workspace = true
+flate2.workspace = true
+bzip2.workspace = true
+xz2.workspace = true
+zstd.workspace = true
+quick-xml.workspace = true
+shlex.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

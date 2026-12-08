@@ -1,0 +1,37 @@
+use rune::{AppSpec, WindowSpec};
+
+use crate::state::Ui;
+
+pub fn spec() -> AppSpec<Ui> {
+    AppSpec {
+        title: "Tally",
+        size: (1180.0, 760.0),
+        min_size: Some((560.0, 380.0)),
+        init: || Ui::new(None, None),
+        view: crate::view::view,
+        scenes: &[],
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        setup: Some(crate::runtime::setup),
+        poll: Some(crate::runtime::poll),
+        on_key: Some(crate::keys::on_key),
+    }
+}
+
+pub fn window_spec(key: impl Into<String>, state: Ui) -> WindowSpec<Ui> {
+    let app = rune::App::new(spec()).on_close(close_window).keep_running();
+    WindowSpec::from_app(key, app).state(state)
+}
+
+fn close_window(s: &mut Ui, tx: &mut rune::Tx) {
+    s.services.registry.remove(s.id);
+    if s.services.registry.list().is_empty() {
+        tx.quit();
+    }
+}
+
+pub fn open_new_window(s: &Ui, location: tally_core::location::Location) {
+    let key = format!("tally-window-{}", s.services.registry.next_id());
+    let state = Ui::new(Some(location), None);
+    let _ = rune::open_window(window_spec(key, state));
+}

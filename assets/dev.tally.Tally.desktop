@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Tally
+Comment=A fast, native file manager
+Exec=tally %U
+Icon=dev.tally.Tally
+Terminal=false
+Categories=System;FileManager;
+MimeType=inode/directory;application/zip;application/x-tar;application/x-7z-compressed;application/vnd.rar;application/gzip;application/x-bzip2;application/x-xz;application/zstd;
+Keywords=files;folders;browse;
+StartupNotify=true
+DBusActivatable=false

@@ -1,0 +1,2026 @@
+use std::collections::HashMap;
+
+use rune::{
+    Cx, El, Key, KeyEvent, ScrollSpec, Shortcut, ShortcutError, TextEdit, Tx, col, el, row, text,
+};
+use rune_kit::{
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, SegmentedControl, ShortcutRecorder,
+    ShortcutRecorderState, Slider, State, Switch, TextInput,
+};
+use rune_theme_opencode::icons;
+
+use tally_core::config::{
+    ActivationMode, ColorScheme, Config, DateFormat, Density, DropAction, FilenameTruncation,
+    IconTheme, OperationsButton, ThumbnailPolicy, TimeFormat, TypingMode, ViewMode,
+};
+use tally_core::entry::{GroupKey, SortKey};
+
+use crate::actions;
+use crate::services::Services;
+use crate::state::Ui;
+
+pub struct SettingsState {
+    pub tab: usize,
+    pub search: TextEdit,
+    pub terminal: TextEdit,
+    pub log_level: TextEdit,
+    pub recorders: HashMap<String, ShortcutRecorderState>,
+    pub conflict_owner: HashMap<String, String>,
+}
+
+impl SettingsState {
+    pub fn new() -> SettingsState {
+        let config = Services::global().config();
+        let mut recorders = HashMap::new();
+        for command in actions::COMMANDS {
+            recorders.insert(
+                command.id.to_owned(),
+                ShortcutRecorderState::new(effective_shortcut(&config, command)),
+            );
+        }
+        SettingsState {
+            tab: 0,
+            search: TextEdit::new(""),
+            terminal: TextEdit::new(config.general.terminal_command.clone()),
+            log_level: TextEdit::new(config.advanced.log_level.clone()),
+            recorders,
+            conflict_owner: HashMap::new(),
+        }
+    }
+}
+
+const TABS: &[(&str, &str)] = &[
+    ("General", "Opening, typing, drops"),
+    ("Appearance", "Theme, panes, chrome"),
+    ("Views", "Mode, zoom, sorting"),
+    ("List Columns", "Details and widths"),
+    ("Thumbnails", "Policy and cache"),
+    ("File Picker", "Portal chooser"),
+    ("Keybinds", "Keyboard shortcuts"),
+    ("Advanced", "IPC and logging"),
+];
+
+pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsState) -> El {
+    let k = crate::view::kit_for(s, cx);
+    let query = settings.search.text.trim().to_lowercase();
+
+    let mut nav = col()
+        .key("settings-nav")
+        .w(228.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(10.0)
+        .gap(2.0)
+        .fill(k.c.page)
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted);
+    nav = nav.child(
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .px(4.0)
+            .pb(8.0)
+            .child(text("Settings").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(
+                IconButton::new(&icons::CLOSE)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .help("Close settings")
+                    .on_press(|s: &mut Ui| s.settings = None)
+                    .build(&k),
+            ),
+    );
+    nav = nav.child(
+        el().key("settings-search").w_full().pb(6.0).child(
+            TextInput::new(&settings.search)
+                .width(None)
+                .placeholder("Search settings")
+                .leading_icon(&icons::MAGNIFYING_GLASS)
+                .clear_button()
+                .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().search)
+                .on_action(|s: &mut Ui, tx| {
+                    if let Some(state) = &mut s.settings {
+                        state.search.replace_text("");
+                        state.search.focused = true;
+                    }
+                    tx.focus("settings-search", true);
+                })
+                .build(&k),
+        ),
+    );
+
+    let mut nav_list = col().w_full().gap(2.0);
+    for (index, (label, description)) in TABS.iter().enumerate() {
+        let active = query.is_empty() && settings.tab == index;
+        nav_list = nav_list.child(
+            col()
+                .key(format!("settings-tab-{index}"))
+                .w_full()
+                .padding(8.0)
+                .gap(1.0)
+                .radius(k.radius.sm)
+                .fill(if active {
+                    k.c.hover
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut Ui| {
+                    if let Some(state) = &mut s.settings {
+                        state.tab = index;
+                        if !state.search.text.is_empty() {
+                            state.search.replace_text("");
+                            state.search.focused = false;
+                        }
+                    }
+                })
+                .child(text(*label).font(k.ty.ui_compact).color(if active {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                }))
+                .child(
+                    text(*description)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_faint),
+                ),
+        );
+    }
+    nav = nav.child(
+        col()
+            .key("settings-nav-list")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(nav_list),
+    );
+
+    let content = if query.is_empty() {
+        let (label, _) = TABS[settings.tab.min(TABS.len() - 1)];
+        let mut block = col().w_full().gap(8.0).child(heading(&k, label));
+        if let Some(body) = tab_body(settings.tab, s, &k, "", settings) {
+            block = block.child(body);
+        }
+        block
+    } else {
+        let mut results = col().w_full().gap(14.0);
+        let mut found = 0;
+        for (index, (label, _)) in TABS.iter().enumerate() {
+            if let Some(body) = tab_body(index, s, &k, &query, settings) {
+                found += 1;
+                results = results.child(
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(text(*label).font(k.ty.ui_compact).color(k.c.text_muted))
+                        .child(body),
+                );
+            }
+        }
+        if found == 0 {
+            results = results.child(
+                text(format!(
+                    "No settings match \u{201c}{}\u{201d}",
+                    settings.search.text.trim()
+                ))
+                .font(k.ty.ui_compact)
+                .color(k.c.text_muted),
+            );
+        }
+        results
+    };
+
+    let body = col()
+        .key("settings-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            row()
+                .w_full()
+                .justify_center()
+                .px(28.0)
+                .py(22.0)
+                .child(col().w_full().max_w(760.0).gap(8.0).child(content)),
+        );
+    row()
+        .key("settings")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(k.c.page)
+        .child(nav)
+        .child(body)
+        .key_layer(settings_key)
+}
+
+fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods.cmd
+        && !ev.mods.alt
+        && !ev.mods.logo
+        && !ev.mods.shift
+        && matches!(&ev.key, Key::Text(t) if t == "f")
+    {
+        tx.focus("settings-search", true);
+        return true;
+    }
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd {
+        return false;
+    }
+    let Key::Text(t) = &ev.key else { return false };
+    if t.is_empty() {
+        return false;
+    }
+    let Some(state) = s.settings.as_mut() else {
+        return false;
+    };
+    let at = state.search.text.len();
+    state.search.text.push_str(t);
+    state.search.anchor = at + t.len();
+    state.search.focus = at + t.len();
+    state.search.focused = true;
+    tx.focus("settings-search", true);
+    true
+}
+
+fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
+    match index {
+        0 => general(s, k, query, settings),
+        1 => appearance(s, k, query),
+        2 => views(s, k, query),
+        3 => columns(s, k, query),
+        4 => thumbnails(s, k, query),
+        5 => chooser(s, k, query),
+        6 => keybinds(s, k, query, settings),
+        _ => advanced(s, k, query, settings),
+    }
+}
+
+fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
+    let c = &s.services.config().general;
+    let mut p = Panel::new(k, query);
+
+    p.section("Opening");
+    p.choice(
+        "Open items with",
+        "Single click opens immediately; double click selects first.",
+        SegmentedControl::new(
+            &["Single click", "Double click"],
+            Some(if c.activation == ActivationMode::SingleClick {
+                0
+            } else {
+                1
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.general.activation = if i == 0 {
+                    ActivationMode::SingleClick
+                } else {
+                    ActivationMode::DoubleClick
+                }
+            })
+        })
+        .build(k),
+    );
+    p.choice(
+        "When typing",
+        "What plain text in the file view does.",
+        SegmentedControl::new(
+            &["Search", "Filter", "Select"],
+            Some(match c.typing {
+                TypingMode::Search => 0,
+                TypingMode::Filter => 1,
+                TypingMode::TypeAhead => 2,
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.general.typing = match i {
+                    0 => TypingMode::Search,
+                    1 => TypingMode::Filter,
+                    _ => TypingMode::TypeAhead,
+                }
+            })
+        })
+        .build(k),
+    );
+    p.choice(
+        "When dropping files",
+        "Modifiers override this per drag.",
+        SegmentedControl::new(
+            &["Ask", "Copy", "Move"],
+            Some(match c.drop_action {
+                DropAction::Menu => 0,
+                DropAction::Copy => 1,
+                DropAction::Move => 2,
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.general.drop_action = match i {
+                    0 => DropAction::Menu,
+                    1 => DropAction::Copy,
+                    _ => DropAction::Move,
+                }
+            })
+        })
+        .build(k),
+    );
+    p.toggle(
+        "Browse archives in Tally",
+        "Opening a ZIP, TAR or 7z shows its contents.",
+        c.browse_archives,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.general.browse_archives = !c.general.browse_archives)
+        },
+    );
+    p.toggle(
+        "Open archives in place",
+        "Browse an archive where it sits instead of a copy.",
+        c.open_archives_in_place,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.general.open_archives_in_place = !c.general.open_archives_in_place
+            })
+        },
+    );
+
+    p.section("Tabs and windows");
+    p.toggle(
+        "Switch to new folder tabs",
+        "Disabled keeps the current tab in front.",
+        c.switch_to_new_tab,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.general.switch_to_new_tab = !c.general.switch_to_new_tab)
+        },
+    );
+    p.toggle(
+        "Keep everything in one window",
+        "Launching with a path adds a tab instead.",
+        c.single_window,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.general.single_window = !c.general.single_window)
+        },
+    );
+    p.toggle(
+        "Restore tabs on launch",
+        "Bring back the tabs and folders from last time.",
+        c.restore_last_window,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.general.restore_last_window = !c.general.restore_last_window)
+        },
+    );
+
+    p.section("Files and deletion");
+    p.toggle(
+        "Confirm permanent deletion",
+        "Always ask before removing for good.",
+        c.confirm_permanent_deletion,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.general.confirm_permanent_deletion = !c.general.confirm_permanent_deletion
+            })
+        },
+    );
+    p.toggle(
+        "Confirm drive removal",
+        "Ask before unmounting or ejecting.",
+        c.confirm_drive_removal,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.general.confirm_drive_removal = !c.general.confirm_drive_removal
+            })
+        },
+    );
+    p.toggle(
+        "Show permanent delete",
+        "Also offer Delete Permanently beside Trash.",
+        c.show_permanent_deletion,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.general.show_permanent_deletion = !c.general.show_permanent_deletion
+            })
+        },
+    );
+    p.toggle(
+        "Remember opened files",
+        "Add them to the shared recent files list.",
+        c.remember_recent,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.general.remember_recent = !c.general.remember_recent)
+        },
+    );
+
+    p.section("Paths and window");
+    p.toggle(
+        "Always show full path",
+        "Use an editable path instead of breadcrumbs.",
+        c.always_show_full_path,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.general.always_show_full_path = !c.general.always_show_full_path
+            })
+        },
+    );
+    p.toggle(
+        "Click path to edit",
+        "A single click turns the path into an editor.",
+        c.single_click_location_edit,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.general.single_click_location_edit = !c.general.single_click_location_edit
+            })
+        },
+    );
+    p.toggle(
+        "Show folder in title",
+        "Put the current folder in the window title.",
+        c.show_folder_in_title,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.general.show_folder_in_title = !c.general.show_folder_in_title)
+        },
+    );
+    p.toggle(
+        "Use native window frame",
+        "Let the desktop draw the title bar and borders.",
+        c.use_native_frame,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.general.use_native_frame = !c.general.use_native_frame)
+        },
+    );
+
+    p.section("Commands");
+    p.field(
+        "Terminal",
+        "Command used for Open Terminal and Run in Terminal.",
+        el().key("settings-terminal").w_full().child(
+            TextInput::new(&settings.terminal)
+                .width(None)
+                .placeholder("$TERMINAL")
+                .label("Terminal command")
+                .reveal_caret_on_focus(true)
+                .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().terminal)
+                .on_submit(|s: &mut Ui, _| commit_terminal(s))
+                .on_blur(|s: &mut Ui, _| commit_terminal(s))
+                .build(k),
+        ),
+    );
+    p.finish()
+}
+
+fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
+    let c = &s.services.config().appearance;
+    let mut p = Panel::new(k, query);
+
+    p.section("Theme");
+    p.choice(
+        "Color scheme",
+        "Auto follows the desktop.",
+        SegmentedControl::new(
+            &["Auto", "Dark", "Light"],
+            Some(match c.color_scheme {
+                ColorScheme::Auto => 0,
+                ColorScheme::Dark => 1,
+                ColorScheme::Light => 2,
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.appearance.color_scheme = match i {
+                    0 => ColorScheme::Auto,
+                    1 => ColorScheme::Dark,
+                    _ => ColorScheme::Light,
+                }
+            })
+        })
+        .build(k),
+    );
+    p.choice(
+        "Icon theme",
+        "Tally's own file badges or the desktop theme.",
+        SegmentedControl::new(
+            &["Tally", "System"],
+            Some(if c.icon_theme == IconTheme::Tally {
+                0
+            } else {
+                1
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.appearance.icon_theme = if i == 0 {
+                    IconTheme::Tally
+                } else {
+                    IconTheme::System
+                }
+            })
+        })
+        .build(k),
+    );
+    p.toggle(
+        "Reduce animations",
+        "Fades and motion land at once.",
+        c.reduce_animations,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.reduce_animations = !c.appearance.reduce_animations)
+        },
+    );
+
+    p.section("Chrome");
+    p.toggle(
+        "Always show tab bar",
+        "Keep it visible with a single tab.",
+        c.always_show_tab_bar,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.appearance.always_show_tab_bar = !c.appearance.always_show_tab_bar
+            })
+        },
+    );
+    p.toggle(
+        "Center tabs",
+        "Group tabs in the middle of the bar.",
+        c.center_tabs,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.center_tabs = !c.appearance.center_tabs)
+        },
+    );
+    p.toggle(
+        "Always show status bar",
+        "Keep item counts and free space visible.",
+        c.always_show_status_bar,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.appearance.always_show_status_bar = !c.appearance.always_show_status_bar
+            })
+        },
+    );
+    p.toggle(
+        "Compact menus",
+        "Trim padding inside menus.",
+        c.compact_menus,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.compact_menus = !c.appearance.compact_menus)
+        },
+    );
+    p.toggle(
+        "Icons in context menus",
+        "Show a glyph beside each menu action.",
+        c.context_menu_icons,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.appearance.context_menu_icons = !c.appearance.context_menu_icons
+            })
+        },
+    );
+    p.toggle(
+        "Show close buttons",
+        "Keep tab close buttons visible.",
+        c.show_close_buttons,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.appearance.show_close_buttons = !c.appearance.show_close_buttons
+            })
+        },
+    );
+    p.choice(
+        "Operations button",
+        "When the background activity button appears.",
+        SegmentedControl::new(
+            &["Always", "Busy", "Never"],
+            Some(match c.operations_button {
+                OperationsButton::Always => 0,
+                OperationsButton::Busy => 1,
+                OperationsButton::Never => 2,
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.appearance.operations_button = match i {
+                    0 => OperationsButton::Always,
+                    1 => OperationsButton::Busy,
+                    _ => OperationsButton::Never,
+                }
+            })
+        })
+        .build(k),
+    );
+
+    p.section("Toolbar");
+    p.toggle(
+        "Sidebar button",
+        "Show the sidebar toggle.",
+        c.show_sidebar_button,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.appearance.show_sidebar_button = !c.appearance.show_sidebar_button
+            })
+        },
+    );
+    p.toggle(
+        "Parent folder button",
+        "Show the up button.",
+        c.show_parent_button,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.appearance.show_parent_button = !c.appearance.show_parent_button
+            })
+        },
+    );
+    p.toggle(
+        "New folder button",
+        "Show Create Folder in the toolbar.",
+        c.show_new_folder_button,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.appearance.show_new_folder_button = !c.appearance.show_new_folder_button
+            })
+        },
+    );
+    p.toggle(
+        "Sort button",
+        "Show the sort control.",
+        c.show_sort_button,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.show_sort_button = !c.appearance.show_sort_button)
+        },
+    );
+    p.toggle(
+        "View switch",
+        "Show Grid, List and Columns buttons.",
+        c.show_view_switch,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.show_view_switch = !c.appearance.show_view_switch)
+        },
+    );
+
+    p.section("Sidebar and preview");
+    p.toggle(
+        "Show sidebar",
+        "Dock the Places sidebar.",
+        c.show_sidebar,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.show_sidebar = !c.appearance.show_sidebar);
+            s.sidebar_open = !s.sidebar_open;
+        },
+    );
+    p.toggle(
+        "Show folder tree",
+        "Nest folders under their parent in the sidebar.",
+        c.sidebar_tree,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.sidebar_tree = !c.appearance.sidebar_tree);
+            s.folder_tree = None;
+            actions::ensure_folder_tree(s);
+        },
+    );
+    p.toggle(
+        "Show drives",
+        "List disks and removable media.",
+        c.show_drives,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.show_drives = !c.appearance.show_drives)
+        },
+    );
+    p.toggle(
+        "Show network",
+        "List Network and mounted remote folders.",
+        c.show_network,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.show_network = !c.appearance.show_network)
+        },
+    );
+    p.toggle(
+        "Show recent",
+        "Show recent folders in the sidebar.",
+        c.show_recent,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.show_recent = !c.appearance.show_recent)
+        },
+    );
+    p.slider(
+        "sidebar-width",
+        "Sidebar width",
+        160.0,
+        400.0,
+        c.sidebar_width,
+        " pt",
+        |s: &mut Ui, value| {
+            s.sidebar_width = value;
+            s.services
+                .update_config(move |c| c.appearance.sidebar_width = value);
+        },
+    );
+    p.toggle(
+        "Show preview",
+        "Dock the side preview pane.",
+        c.show_preview,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.show_preview = !c.appearance.show_preview);
+            s.preview_open = !s.preview_open;
+        },
+    );
+    p.slider(
+        "preview-width",
+        "Preview width",
+        208.0,
+        800.0,
+        c.preview_width,
+        " pt",
+        |s: &mut Ui, value| {
+            s.preview_width = value;
+            s.services
+                .update_config(move |c| c.appearance.preview_width = value);
+        },
+    );
+    p.finish()
+}
+
+fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
+    let c = &s.services.config().views;
+    let mut p = Panel::new(k, query);
+
+    p.section("Mode");
+    p.choice(
+        "Default view",
+        "New tabs start in this mode.",
+        SegmentedControl::new(
+            &["Grid", "List", "Columns"],
+            Some(match c.view_mode {
+                ViewMode::Grid => 0,
+                ViewMode::List => 1,
+                ViewMode::Miller => 2,
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.views.view_mode = match i {
+                    0 => ViewMode::Grid,
+                    1 => ViewMode::List,
+                    _ => ViewMode::Miller,
+                }
+            })
+        })
+        .build(k),
+    );
+    p.choice(
+        "Density",
+        "Row and tile spacing.",
+        SegmentedControl::new(
+            &["Compact", "Comfortable"],
+            Some(if c.density == Density::Compact { 0 } else { 1 }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.views.density = if i == 0 {
+                    Density::Compact
+                } else {
+                    Density::Comfortable
+                }
+            })
+        })
+        .build(k),
+    );
+    p.toggle(
+        "Remember view per folder",
+        "Each folder keeps its view and sorting.",
+        c.remember_folder_views,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.remember_folder_views = !c.views.remember_folder_views)
+        },
+    );
+
+    p.section("Entries");
+    p.toggle(
+        "Show hidden files",
+        "Dotfiles and hidden folders.",
+        c.show_hidden,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.show_hidden = !c.views.show_hidden);
+            let hidden = !s.pane().show_hidden;
+            s.pane_mut().show_hidden = hidden;
+            s.start_listing();
+        },
+    );
+    p.toggle(
+        "Show backup files",
+        "Names ending in a tilde.",
+        c.show_backups,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.show_backups = !c.views.show_backups)
+        },
+    );
+    p.toggle(
+        "Folders first",
+        "Sort folders ahead of files.",
+        c.directories_first,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.directories_first = !c.views.directories_first)
+        },
+    );
+    p.toggle(
+        "Hidden files last",
+        "Sort shown hidden items after visible ones.",
+        c.hidden_last,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.hidden_last = !c.views.hidden_last)
+        },
+    );
+    p.toggle(
+        "Expandable folders",
+        "Let folders open inside the list.",
+        c.expandable_folders,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.expandable_folders = !c.views.expandable_folders)
+        },
+    );
+    p.toggle(
+        "Show emblems",
+        "Mark links, mounts and special files.",
+        c.show_emblems,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.show_emblems = !c.views.show_emblems)
+        },
+    );
+
+    p.section("Labels");
+    p.choice(
+        "Group by",
+        "Type groups or date groups in List and Grid.",
+        SegmentedControl::new(
+            &["None", "Type", "Date"],
+            Some(match c.group_by {
+                GroupKey::None => 0,
+                GroupKey::Type => 1,
+                GroupKey::Modified => 2,
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.views.group_by = match i {
+                    0 => GroupKey::None,
+                    1 => GroupKey::Type,
+                    _ => GroupKey::Modified,
+                }
+            })
+        })
+        .build(k),
+    );
+    p.choice(
+        "Long names",
+        "Shorten in the middle or at the end.",
+        SegmentedControl::new(
+            &["Middle", "End"],
+            Some(if c.filename_truncation == FilenameTruncation::Middle {
+                0
+            } else {
+                1
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.views.filename_truncation = if i == 0 {
+                    FilenameTruncation::Middle
+                } else {
+                    FilenameTruncation::End
+                }
+            })
+        })
+        .build(k),
+    );
+    p.choice(
+        "Dates",
+        "File timestamps in lists and previews.",
+        SegmentedControl::new(
+            &["ISO", "Friendly", "Relative"],
+            Some(match c.date_format {
+                DateFormat::Iso => 0,
+                DateFormat::Friendly => 1,
+                DateFormat::Relative => 2,
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.views.date_format = match i {
+                    0 => DateFormat::Iso,
+                    1 => DateFormat::Friendly,
+                    _ => DateFormat::Relative,
+                }
+            })
+        })
+        .build(k),
+    );
+    p.choice(
+        "Clock",
+        "24-hour or 12-hour time.",
+        SegmentedControl::new(
+            &["24-hour", "12-hour"],
+            Some(if c.time_format == TimeFormat::H24 {
+                0
+            } else {
+                1
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.views.time_format = if i == 0 {
+                    TimeFormat::H24
+                } else {
+                    TimeFormat::H12
+                }
+            })
+        })
+        .build(k),
+    );
+    p.toggle(
+        "Size caption",
+        "Show the Size word above values.",
+        c.show_size_caption,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.show_size_caption = !c.views.show_size_caption)
+        },
+    );
+    p.toggle(
+        "Type caption",
+        "Show the Type word above values.",
+        c.show_type_caption,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.show_type_caption = !c.views.show_type_caption)
+        },
+    );
+    p.toggle(
+        "Modified caption",
+        "Show the Modified word above values.",
+        c.show_modified_caption,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.show_modified_caption = !c.views.show_modified_caption)
+        },
+    );
+
+    p.section("Sizing");
+    p.slider(
+        "grid-icon-size",
+        "Grid icon size",
+        32.0,
+        256.0,
+        c.grid_icon_size,
+        " pt",
+        |s: &mut Ui, value| {
+            s.icon_size = Some(value);
+            s.services
+                .update_config(move |c| c.views.grid_icon_size = value);
+        },
+    );
+    p.slider(
+        "list-icon-size",
+        "List icon size",
+        0.0,
+        128.0,
+        c.list_icon_size,
+        " pt",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.views.list_icon_size = value);
+        },
+    );
+    p.slider(
+        "miller-icon-size",
+        "Columns icon size",
+        0.0,
+        128.0,
+        c.miller_icon_size,
+        " pt",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.views.miller_icon_size = value);
+        },
+    );
+    p.slider(
+        "miller-column-width",
+        "Columns column width",
+        160.0,
+        640.0,
+        c.miller_column_width,
+        " pt",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.views.miller_column_width = value);
+        },
+    );
+    p.toggle(
+        "Show parent columns",
+        "Keep parent folders visible in Columns.",
+        c.miller_show_parents,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.miller_show_parents = !c.views.miller_show_parents)
+        },
+    );
+    p.toggle(
+        "Calculate folder sizes",
+        "Count and measure folders in the background.",
+        c.calculate_folder_sizes,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.views.calculate_folder_sizes = !c.views.calculate_folder_sizes)
+        },
+    );
+    p.slider(
+        "folder-size-limit",
+        "Folder size scan limit",
+        10_000.0,
+        2_000_000.0,
+        c.folder_size_limit as f32,
+        " items",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.views.folder_size_limit = value as u64);
+        },
+    );
+    p.finish()
+}
+
+fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
+    let config = s.services.config();
+    let c = &config.columns;
+    let order = column_order(&config);
+    let mut p = Panel::new(k, query);
+
+    p.section("Visible columns");
+    for key in [
+        SortKey::Type,
+        SortKey::Size,
+        SortKey::Modified,
+        SortKey::Accessed,
+        SortKey::Created,
+        SortKey::Owner,
+        SortKey::Group,
+        SortKey::Permissions,
+        SortKey::Location,
+        SortKey::Items,
+    ] {
+        let visible = c.visible(key);
+        p.toggle(
+            key.label(),
+            "Show this detail column in List view.",
+            visible,
+            move |s: &mut Ui| {
+                s.services.update_config(move |c| {
+                    let next = !c.columns.visible(key);
+                    c.columns.set_visible(key, next);
+                });
+            },
+        );
+    }
+
+    p.section("Order");
+    for (position, key) in order.iter().copied().enumerate() {
+        let width = c.width(key);
+        let row_key = key;
+        let description = if key == SortKey::Name {
+            "Fixed first column."
+        } else {
+            "Move left or right, and set its width."
+        };
+        let mut card = col()
+            .w_full()
+            .padding(8.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted);
+        let mut buttons = row().items_center().gap(2.0);
+        let mut left = IconButton::new(&icons::ARROW_LEFT)
+            .variant(IconButtonVariant::GhostMuted)
+            .help("Move left");
+        left = if position > 0 {
+            left.on_press(move |s: &mut Ui| move_column(s, row_key, -1))
+        } else {
+            left.state(State::Disabled)
+        };
+        let mut right = IconButton::new(&icons::ARROW_RIGHT)
+            .variant(IconButtonVariant::GhostMuted)
+            .help("Move right");
+        right = if position + 1 < order.len() {
+            right.on_press(move |s: &mut Ui| move_column(s, row_key, 1))
+        } else {
+            right.state(State::Disabled)
+        };
+        buttons = buttons.child(left.build(k)).child(right.build(k)).child(
+            text(key.label())
+                .font(k.ty.ui_compact)
+                .color(k.c.text_base)
+                .grow(1.0),
+        );
+        card = card.child(buttons);
+        if key != SortKey::Name {
+            card = card.child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .pl(28.0)
+                    .child(text("Width").font(k.ty.text_xsmall).color(k.c.text_muted))
+                    .child(
+                        Slider::new(format!("col-width-{}", key.id()), width)
+                            .range(0.0..=400.0)
+                            .step(4.0)
+                            .width(160.0)
+                            .value_text(if width <= 0.0 {
+                                "Auto".to_owned()
+                            } else {
+                                format!("{width:.0}")
+                            })
+                            .on_change(move |s: &mut Ui, value, _| {
+                                s.services
+                                    .update_config(move |c| c.columns.set_width(row_key, value))
+                            })
+                            .build(k),
+                    ),
+            );
+        }
+        p.custom(key.label(), description, card);
+    }
+    p.finish()
+}
+
+fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
+    let c = &s.services.config().thumbnails;
+    let mut p = Panel::new(k, query);
+
+    p.section("Policy");
+    p.choice(
+        "Show thumbnails",
+        "Shared freedesktop cache, then built-in decoders.",
+        SegmentedControl::new(
+            &["Never", "Local", "All"],
+            Some(match c.policy {
+                ThumbnailPolicy::Never => 0,
+                ThumbnailPolicy::Local => 1,
+                ThumbnailPolicy::All => 2,
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.thumbnails.policy = match i {
+                    0 => ThumbnailPolicy::Never,
+                    1 => ThumbnailPolicy::Local,
+                    _ => ThumbnailPolicy::All,
+                }
+            })
+        })
+        .build(k),
+    );
+    p.toggle(
+        "Video frames",
+        "Generate a still for video files.",
+        c.show_video,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.thumbnails.show_video = !c.thumbnails.show_video)
+        },
+    );
+    p.toggle(
+        "PDF first page",
+        "Render the first page when poppler is installed.",
+        c.show_pdf,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.thumbnails.show_pdf = !c.thumbnails.show_pdf)
+        },
+    );
+
+    p.section("Size and cache");
+    p.slider(
+        "thumbnail-source-limit",
+        "Source size limit",
+        1.0,
+        512.0,
+        c.max_file_mib as f32,
+        " MiB",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.thumbnails.max_file_mib = value as u64);
+        },
+    );
+    p.slider(
+        "thumbnail-cache-size",
+        "Cache budget",
+        64.0,
+        8192.0,
+        c.cache_mib as f32,
+        " MiB",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.thumbnails.cache_mib = value as u64);
+        },
+    );
+    p.custom(
+        "Thumbnail cache",
+        "Clear generated previews on disk.",
+        row()
+            .gap(8.0)
+            .pt(4.0)
+            .child(
+                Button::new("Clear thumbnail cache")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut Ui| match tally_core::thumbnails::clear_cache() {
+                        Ok(n) => actions::toast(
+                            s,
+                            "Thumbnail cache cleared",
+                            Some(format!("{n} files removed")),
+                        ),
+                        Err(e) => {
+                            actions::toast(s, "Could not clear the cache", Some(e.to_string()))
+                        }
+                    })
+                    .build(k),
+            )
+            .child(
+                text(format!(
+                    "{} on disk",
+                    tally_core::entry::format_size(tally_core::thumbnails::cache_size())
+                ))
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted),
+            ),
+    );
+    p.finish()
+}
+
+fn chooser(s: &Ui, k: &Kit, query: &str) -> Option<El> {
+    let c = &s.services.config().chooser;
+    let mut p = Panel::new(k, query);
+
+    p.section("Start");
+    p.choice(
+        "Start folder",
+        "Where Open and Save start without a suggestion.",
+        SegmentedControl::new(
+            &["Home", "Last"],
+            Some(match c.start_folder {
+                tally_core::config::ChooserStart::Home => 0,
+                _ => 1,
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.chooser.start_folder = if i == 0 {
+                    tally_core::config::ChooserStart::Home
+                } else {
+                    tally_core::config::ChooserStart::Last
+                }
+            })
+        })
+        .build(k),
+    );
+    p.choice(
+        "Picker view",
+        "Kept apart from the browser's view.",
+        SegmentedControl::new(
+            &["Grid", "List", "Columns"],
+            Some(match c.view_mode {
+                ViewMode::Grid => 0,
+                ViewMode::List => 1,
+                _ => 2,
+            }),
+        )
+        .fit()
+        .on_pick(|s: &mut Ui, i, _| {
+            s.services.update_config(move |c| {
+                c.chooser.view_mode = match i {
+                    0 => ViewMode::Grid,
+                    1 => ViewMode::List,
+                    _ => ViewMode::Miller,
+                }
+            })
+        })
+        .build(k),
+    );
+    p.toggle(
+        "Preview in pickers",
+        "Show the side preview in Open and Save windows.",
+        c.show_preview,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.chooser.show_preview = !c.chooser.show_preview)
+        },
+    );
+    p.toggle(
+        "Show hidden files",
+        "Keep hidden entries visible in pickers.",
+        c.show_hidden,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.chooser.show_hidden = !c.chooser.show_hidden)
+        },
+    );
+
+    p.section("Sorting");
+    p.toggle(
+        "Folders first",
+        "Sort folders ahead of files in pickers.",
+        c.directories_first,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.chooser.directories_first = !c.chooser.directories_first)
+        },
+    );
+    p.toggle(
+        "Hidden files last",
+        "Sort hidden entries after the rest.",
+        c.hidden_last,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.chooser.hidden_last = !c.chooser.hidden_last)
+        },
+    );
+    p.toggle(
+        "Descending",
+        "Sort from Z to A and largest first.",
+        c.sort_descending,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.chooser.sort_descending = !c.chooser.sort_descending)
+        },
+    );
+
+    p.section("Sizing");
+    p.slider(
+        "chooser-grid-icon-size",
+        "Grid icon size",
+        32.0,
+        256.0,
+        c.grid_icon_size,
+        " pt",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.chooser.grid_icon_size = value);
+        },
+    );
+    p.slider(
+        "chooser-list-icon-size",
+        "List icon size",
+        0.0,
+        128.0,
+        c.list_icon_size,
+        " pt",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.chooser.list_icon_size = value);
+        },
+    );
+    p.finish()
+}
+
+fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
+    let config = s.services.config();
+    let mut p = Panel::new(k, query);
+    let mut category = "";
+
+    for command in actions::COMMANDS {
+        if command.category != category {
+            category = command.category;
+            p.section(category);
+        }
+        let Some(recorder) = settings.recorders.get(command.id) else {
+            continue;
+        };
+        let owner = settings.conflict_owner.get(command.id).cloned();
+        let current = effective_shortcut(&config, command);
+        let change_id = command.id;
+        let access_id = command.id.to_owned();
+        let clear_id = command.id;
+        let unassignable = current.is_none();
+
+        let mut clear = IconButton::new(&icons::CLOSE)
+            .variant(IconButtonVariant::GhostMuted)
+            .help(if unassignable {
+                "No shortcut"
+            } else {
+                "Clear shortcut"
+            });
+        clear = if unassignable {
+            clear.state(State::Disabled)
+        } else {
+            clear.on_press(move |s: &mut Ui| clear_shortcut(s, clear_id))
+        };
+
+        let control = row()
+            .items_start()
+            .gap(4.0)
+            .child(
+                ShortcutRecorder::new(
+                    format!("shortcut-{}", command.id),
+                    recorder,
+                    move |s: &mut Ui| {
+                        s.settings
+                            .as_mut()
+                            .unwrap()
+                            .recorders
+                            .get_mut(&access_id)
+                            .unwrap()
+                    },
+                )
+                .label(command.label)
+                .width(210.0)
+                .allow_unmodified()
+                .on_change(move |s: &mut Ui, next, _tx| assign_shortcut(s, change_id, next))
+                .error_message(move |error, chord| match (&owner, chord) {
+                    (Some(owner), Some(chord)) => {
+                        format!("{} is used by {}.", chord.keycaps().join(" "), owner)
+                    }
+                    _ => rune_kit::shortcut_error_message(error, chord),
+                })
+                .build(k),
+            )
+            .child(
+                el().key(format!("clear-{}", command.id))
+                    .child(clear.build(k)),
+            );
+
+        p.custom(
+            command.label,
+            &format!("{} shortcut. Record a chord or clear it.", command.category),
+            row()
+                .w_full()
+                .padding(10.0)
+                .gap(10.0)
+                .items_start()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    col()
+                        .gap(1.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(command.label.to_owned())
+                                .font(k.ty.ui_compact)
+                                .color(k.c.text_base)
+                                .wrap(),
+                        )
+                        .child(
+                            text(command.category.to_owned())
+                                .font(k.ty.text_xsmall)
+                                .color(k.c.text_faint),
+                        ),
+                )
+                .child(control),
+        );
+    }
+    p.finish()
+}
+
+fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
+    let c = &s.services.config().advanced;
+    let mut p = Panel::new(k, query);
+
+    p.section("System");
+    p.toggle(
+        "Agent IPC",
+        "Let scripts and agents drive Tally over the local socket.",
+        c.ipc,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.advanced.ipc = !c.advanced.ipc)
+        },
+    );
+    p.toggle(
+        "Follow symlinks in listings",
+        "Classify links by their target.",
+        c.follow_symlinks,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.advanced.follow_symlinks = !c.advanced.follow_symlinks)
+        },
+    );
+    p.slider(
+        "recent-locations",
+        "Recent locations",
+        1.0,
+        30.0,
+        c.recent_locations as f32,
+        "",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.advanced.recent_locations = value as usize);
+        },
+    );
+
+    p.section("Workers");
+    p.slider(
+        "listing-workers",
+        "Listing workers",
+        0.0,
+        32.0,
+        c.listing_workers as f32,
+        "",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.advanced.listing_workers = value as usize);
+        },
+    );
+    p.slider(
+        "thumbnail-workers",
+        "Thumbnail workers",
+        0.0,
+        32.0,
+        c.thumbnail_workers as f32,
+        "",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.advanced.thumbnail_workers = value as usize);
+        },
+    );
+    p.slider(
+        "search-workers",
+        "Search workers",
+        0.0,
+        32.0,
+        c.search_workers as f32,
+        "",
+        |s: &mut Ui, value| {
+            s.services
+                .update_config(move |c| c.advanced.search_workers = value as usize);
+        },
+    );
+
+    p.section("Logging");
+    p.field(
+        "Log level",
+        "Journal priority when run under systemd. Leave empty for info.",
+        el().key("settings-log-level").w_full().child(
+            TextInput::new(&settings.log_level)
+                .width(None)
+                .placeholder("info")
+                .label("Log level")
+                .reveal_caret_on_focus(true)
+                .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().log_level)
+                .on_submit(|s: &mut Ui, _| commit_log_level(s))
+                .on_blur(|s: &mut Ui, _| commit_log_level(s))
+                .build(k),
+        ),
+    );
+    p.custom(
+        "Configuration file",
+        "Open the folder holding config.toml.",
+        row()
+            .items_center()
+            .gap(8.0)
+            .pt(4.0)
+            .child(
+                Button::new("Open config.toml")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut Ui| {
+                        let path = s.services.config_path();
+                        let _ = tally_core::xdg::open_default(
+                            path.parent().unwrap_or(std::path::Path::new("/")),
+                        );
+                    })
+                    .build(k),
+            )
+            .child(
+                text(s.services.config_path().display().to_string())
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted),
+            ),
+    );
+    p.finish()
+}
+
+fn heading(k: &Kit, title: &str) -> El {
+    col().w_full().gap(1.0).pb(2.0).child(
+        text(title.to_owned())
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base),
+    )
+}
+
+fn section_heading(k: &Kit, title: &str) -> El {
+    row().w_full().pt(10.0).pb(1.0).child(
+        text(title.to_owned())
+            .font(k.ty.text_xsmall)
+            .color(k.c.text_muted),
+    )
+}
+
+fn toggle_row(
+    k: &Kit,
+    title: &str,
+    description: &str,
+    value: bool,
+    toggle: impl Fn(&mut Ui) + 'static,
+) -> El {
+    row()
+        .w_full()
+        .padding(10.0)
+        .gap(10.0)
+        .items_center()
+        .radius(k.radius.sm)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(
+            col()
+                .gap(1.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(title.to_owned())
+                        .font(k.ty.ui_compact)
+                        .color(k.c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text(description.to_owned())
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(Switch::new(value).on_toggle(toggle).build(k))
+}
+
+fn choice_row(k: &Kit, title: &str, description: &str, control: El) -> El {
+    row()
+        .w_full()
+        .padding(10.0)
+        .gap(10.0)
+        .items_center()
+        .radius(k.radius.sm)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(
+            col()
+                .gap(1.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(title.to_owned())
+                        .font(k.ty.ui_compact)
+                        .color(k.c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text(description.to_owned())
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(control)
+}
+
+fn field_row(k: &Kit, title: &str, description: &str, field: El) -> El {
+    col()
+        .w_full()
+        .padding(10.0)
+        .gap(6.0)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(
+            text(title.to_owned())
+                .font(k.ty.ui_compact)
+                .color(k.c.text_base),
+        )
+        .child(
+            text(description.to_owned())
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(field)
+}
+
+fn slider_row(
+    k: &Kit,
+    key: &str,
+    title: &str,
+    min: f32,
+    max: f32,
+    value: f32,
+    unit: &str,
+    on_change: impl Fn(&mut Ui, f32) + 'static,
+) -> El {
+    let shown = if value <= 0.0 && min <= 0.0 {
+        "Auto".to_owned()
+    } else {
+        format!("{value:.0}{unit}")
+    };
+    row()
+        .w_full()
+        .padding(10.0)
+        .gap(10.0)
+        .items_center()
+        .radius(k.radius.sm)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(
+            text(title.to_owned())
+                .font(k.ty.ui_compact)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            row().w(96.0).justify_end().child(
+                text(shown.clone())
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted),
+            ),
+        )
+        .child(
+            Slider::new(key.to_owned(), value)
+                .range(min..=max)
+                .width(180.0)
+                .value_text(shown)
+                .on_change(move |s: &mut Ui, value, _| on_change(s, value))
+                .build(k),
+        )
+}
+
+fn commit_terminal(s: &mut Ui) {
+    let value = s
+        .settings
+        .as_ref()
+        .map(|state| state.terminal.text.trim().to_owned())
+        .unwrap_or_default();
+    if s.services.config().general.terminal_command != value {
+        s.services
+            .update_config(move |config| config.general.terminal_command = value);
+    }
+}
+
+fn commit_log_level(s: &mut Ui) {
+    let value = s
+        .settings
+        .as_ref()
+        .map(|state| state.log_level.text.trim().to_owned())
+        .unwrap_or_default();
+    if s.services.config().advanced.log_level != value {
+        s.services
+            .update_config(move |config| config.advanced.log_level = value);
+    }
+}
+
+fn effective_shortcut(config: &Config, command: &actions::Command) -> Option<Shortcut> {
+    match config.keybinds.get(command.id) {
+        Some(bindings) => bindings.first().and_then(|value| value.parse().ok()),
+        None => default_shortcut(command),
+    }
+}
+
+fn default_shortcut(command: &actions::Command) -> Option<Shortcut> {
+    if command.shortcut.is_empty() {
+        None
+    } else {
+        command.shortcut.parse().ok()
+    }
+}
+
+fn assign_shortcut(
+    ui: &mut Ui,
+    id: &'static str,
+    next: Option<&Shortcut>,
+) -> Result<(), ShortcutError> {
+    let next = next.cloned();
+    let config = ui.services.config();
+    if let Some(shortcut) = &next {
+        for command in actions::COMMANDS {
+            if command.id == id {
+                continue;
+            }
+            if effective_shortcut(&config, command).as_ref() == Some(shortcut) {
+                if let Some(state) = ui.settings.as_mut() {
+                    state
+                        .conflict_owner
+                        .insert(id.to_owned(), command.label.to_owned());
+                }
+                return Err(ShortcutError::Conflict);
+            }
+        }
+    }
+    let Some(command) = actions::COMMANDS.iter().find(|command| command.id == id) else {
+        return Err(ShortcutError::InvalidAccelerator(id.to_owned()));
+    };
+    let default = default_shortcut(command);
+    ui.services.update_config(move |config| match &next {
+        None => {
+            config.keybinds.insert(id.to_owned(), Vec::new());
+        }
+        Some(shortcut) if Some(shortcut) == default.as_ref() => {
+            config.keybinds.remove(id);
+        }
+        Some(shortcut) => {
+            config
+                .keybinds
+                .insert(id.to_owned(), vec![shortcut.to_string()]);
+        }
+    });
+    if let Some(state) = ui.settings.as_mut() {
+        state.conflict_owner.remove(id);
+    }
+    Ok(())
+}
+
+fn clear_shortcut(ui: &mut Ui, id: &'static str) {
+    ui.services.update_config(|config| {
+        config.keybinds.insert(id.to_owned(), Vec::new());
+    });
+    if let Some(state) = ui.settings.as_mut() {
+        state.conflict_owner.remove(id);
+        if let Some(recorder) = state.recorders.get_mut(id) {
+            recorder.finish_change(None, Ok(()));
+        }
+    }
+}
+
+fn column_order(config: &Config) -> Vec<SortKey> {
+    const ALL: [SortKey; 11] = [
+        SortKey::Name,
+        SortKey::Type,
+        SortKey::Size,
+        SortKey::Modified,
+        SortKey::Accessed,
+        SortKey::Created,
+        SortKey::Owner,
+        SortKey::Group,
+        SortKey::Permissions,
+        SortKey::Location,
+        SortKey::Items,
+    ];
+    let mut order = Vec::with_capacity(ALL.len());
+    for key in config.columns.order.iter().copied().chain(ALL) {
+        if ALL.contains(&key) && !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    order
+}
+
+fn move_column(ui: &mut Ui, key: SortKey, delta: isize) {
+    ui.services.update_config(move |config| {
+        let mut order = column_order(config);
+        let Some(position) = order.iter().position(|entry| *entry == key) else {
+            return;
+        };
+        let target = position as isize + delta;
+        if target < 0 || target >= order.len() as isize {
+            return;
+        }
+        order.swap(position, target as usize);
+        config.columns.order = order;
+    });
+}
+
+struct Panel<'a> {
+    k: &'a Kit,
+    query: &'a str,
+    rows: Vec<El>,
+    section: Option<&'static str>,
+    section_rows: Vec<El>,
+}
+
+impl<'a> Panel<'a> {
+    fn new(k: &'a Kit, query: &'a str) -> Panel<'a> {
+        Panel {
+            k,
+            query,
+            rows: Vec::new(),
+            section: None,
+            section_rows: Vec::new(),
+        }
+    }
+
+    fn section(&mut self, title: &'static str) {
+        self.flush();
+        self.section = Some(title);
+    }
+
+    fn toggle(
+        &mut self,
+        title: &str,
+        description: &str,
+        value: bool,
+        toggle: impl Fn(&mut Ui) + 'static,
+    ) {
+        if self.hit(title, description) {
+            self.section_rows
+                .push(toggle_row(self.k, title, description, value, toggle));
+        }
+    }
+
+    fn choice(&mut self, title: &str, description: &str, control: El) {
+        if self.hit(title, description) {
+            self.section_rows
+                .push(choice_row(self.k, title, description, control));
+        }
+    }
+
+    fn slider(
+        &mut self,
+        key: &str,
+        title: &str,
+        min: f32,
+        max: f32,
+        value: f32,
+        unit: &str,
+        on_change: impl Fn(&mut Ui, f32) + 'static,
+    ) {
+        if self.hit(title, title) {
+            self.section_rows.push(slider_row(
+                self.k, key, title, min, max, value, unit, on_change,
+            ));
+        }
+    }
+
+    fn field(&mut self, title: &str, description: &str, field: El) {
+        if self.hit(title, description) {
+            self.section_rows
+                .push(field_row(self.k, title, description, field));
+        }
+    }
+
+    fn custom(&mut self, title: &str, description: &str, row: El) {
+        if self.hit(title, description) {
+            self.section_rows.push(row);
+        }
+    }
+
+    fn hit(&self, title: &str, description: &str) -> bool {
+        if self.query.is_empty() {
+            return true;
+        }
+        title.to_lowercase().contains(self.query) || description.to_lowercase().contains(self.query)
+    }
+
+    fn flush(&mut self) {
+        let Some(title) = self.section.take() else {
+            self.section_rows.clear();
+            return;
+        };
+        if self.section_rows.is_empty() {
+            return;
+        }
+        self.rows.push(section_heading(self.k, title));
+        self.rows.append(&mut self.section_rows);
+    }
+
+    fn finish(mut self) -> Option<El> {
+        self.flush();
+        if self.rows.is_empty() {
+            None
+        } else {
+            Some(col().w_full().gap(8.0).children(self.rows))
+        }
+    }
+}

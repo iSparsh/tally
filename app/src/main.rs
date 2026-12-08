@@ -1,0 +1,225 @@
+mod actions;
+mod browser;
+mod clipboard;
+mod dialogs;
+mod glance;
+mod goto;
+mod ipc;
+mod keys;
+mod menus;
+mod palette;
+mod portal;
+mod preview;
+mod runtime;
+mod services;
+mod settings;
+mod sidebar;
+mod state;
+mod toolbar;
+mod view;
+mod windows;
+
+use std::path::PathBuf;
+
+use rune::Tx;
+use tally_core::location::Location;
+
+use crate::services::Services;
+use crate::state::Ui;
+
+fn main() {
+    init_logging();
+    let extra = rune::extra_args();
+    let mut args: Vec<String> = extra.to_vec();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+    if args.first().map(String::as_str) == Some("help") {
+        print_help();
+        return;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("tally {}", tally_core::version());
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "config") {
+        if args.get(pos + 1).map(String::as_str) == Some("validate") {
+            let path = args
+                .get(pos + 2)
+                .map(PathBuf::from)
+                .unwrap_or_else(tally_core::config::Config::path);
+            let diagnostics = tally_core::config::Config::validate(&path);
+            if diagnostics.is_empty() {
+                println!("{}: ok", path.display());
+            } else {
+                for d in diagnostics {
+                    println!("{:?}: {}: {}", d.severity, d.path, d.message);
+                }
+            }
+            return;
+        }
+    }
+    if args.iter().any(|a| a == "--portal-only" || a == "--portal") {
+        if let Err(e) = portal::run_daemon() {
+            eprintln!("tally portal: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--describe") {
+        match ipc::describe() {
+            Ok(value) => println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_default()
+            ),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--action" || a == "-a") {
+        let Some(action) = args.get(pos + 1).cloned() else {
+            eprintln!("missing action id");
+            std::process::exit(2);
+        };
+        let json = args
+            .iter()
+            .position(|a| a == "--args")
+            .and_then(|p| args.get(p + 1))
+            .cloned();
+        let args_value = json
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or(serde_json::Value::Null);
+        match ipc::action(&action, &args_value) {
+            Ok(value) => println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_default()
+            ),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--apply-window") {
+        let Some(json) = args.get(pos + 1) else {
+            eprintln!("missing window definition");
+            std::process::exit(2);
+        };
+        match ipc::apply_window(json) {
+            Ok(()) => println!("ok"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--ipc-json") {
+        let Some(json) = args.get(pos + 1) else {
+            eprintln!("missing request");
+            std::process::exit(2);
+        };
+        match ipc::raw(json) {
+            Ok(value) => println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_default()
+            ),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let new_window = args.iter().any(|a| a == "--new-window" || a == "-n");
+    args.retain(|a| !a.starts_with("--new-window") && a != "-n" && a != "--no-portal");
+    let initial_input = args.iter().find(|a| !a.starts_with('-')).cloned();
+    let initial = initial_input
+        .as_deref()
+        .map(|s| Location::from_input(s, None));
+
+    if initial.is_none() && !new_window {
+        if ipc::focus().is_ok() {
+            return;
+        }
+    }
+    if initial.is_some() || new_window {
+        let request = if new_window {
+            let def = tally_core::agent::WindowDef::single(
+                initial
+                    .as_ref()
+                    .map(|l| l.display_path())
+                    .unwrap_or_else(|| "~".into()),
+            );
+            ipc::open_window(&def)
+        } else if let Some(input) = initial_input.as_deref() {
+            ipc::action("navigate", &serde_json::json!({ "path": input }))
+        } else {
+            ipc::focus()
+        };
+        if request.is_ok() {
+            return;
+        }
+    }
+
+    let services = Services::global();
+    let spec = windows::spec();
+    let app = rune::App::new(spec)
+        .init(move || Ui::new(initial.clone(), None))
+        .keep_running()
+        .on_close(close_window);
+    #[cfg(target_os = "linux")]
+    let _ = &services;
+    app.run();
+}
+
+fn close_window(s: &mut Ui, tx: &mut Tx) {
+    s.services.registry.remove(s.id);
+    if s.services.registry.list().is_empty() {
+        tx.quit();
+    }
+}
+
+fn init_logging() {
+    use tracing_subscriber::EnvFilter;
+    let configured = tally_core::config::Config::load().config.advanced.log_level;
+    let fallback = format!("tally={configured},rune=warn");
+    let filter = std::env::var("RUST_LOG").unwrap_or(fallback);
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new(filter))
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_target(false)
+        .try_init();
+}
+
+fn print_help() {
+    println!(
+        "Tally {}\n\
+         A fast, native Wayland file manager.\n\n\
+         USAGE:\n\
+           tally [PATH]\n\
+           tally --new-window [PATH]\n\
+           tally --describe\n\
+           tally --action <id> [--args <json>]\n\
+           tally --apply-window <json>\n\
+           tally --ipc-json <json>\n\
+           tally config validate [FILE]\n\
+           tally --portal-only\n\n\
+         FLAGS:\n\
+           -n, --new-window   Open PATH in a new window\n\
+           --describe         Print the running windows as JSON\n\
+           --action <id>      Run a command in the focused window\n\
+           --apply-window     Replace a window from a JSON definition\n\
+           --ipc-json         Send a raw JSON request over the local socket\n\
+           --portal-only      Run the xdg-desktop-portal FileChooser backend\n",
+        tally_core::version()
+    );
+}

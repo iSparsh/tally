@@ -1,0 +1,533 @@
+use rune::{Key, KeyEvent, TextEdit, Tx};
+use tally_core::config::ViewMode;
+use tally_core::location::Location;
+
+use crate::actions;
+use crate::state::{FocusArea, Ui};
+
+pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let mods = ev.mods;
+    if s.chooser.is_some() && matches!(&ev.key, Key::Escape) {
+        actions::cancel_chooser(s);
+        return true;
+    }
+    if s.glance.is_some() {
+        return match &ev.key {
+            Key::Text(t) if t == " " || matches!(&ev.key, Key::Escape) => {
+                if matches!(&ev.key, Key::Escape) {
+                    actions::close_glance(s, tx);
+                } else {
+                    actions::close_glance(s, tx);
+                }
+                true
+            }
+            Key::Left => {
+                actions::glance_step(s, -1);
+                true
+            }
+            Key::Right => {
+                actions::glance_step(s, 1);
+                true
+            }
+            _ => false,
+        };
+    }
+    if s.palette.is_some() || s.goto.is_some() {
+        if matches!(&ev.key, Key::Escape) {
+            s.palette = None;
+            s.goto = None;
+            return true;
+        }
+        return false;
+    }
+    if s.dialog.is_some() {
+        if matches!(&ev.key, Key::Escape) {
+            s.dialog = None;
+            return true;
+        }
+        return false;
+    }
+    if s.context_menu.is_some() {
+        if matches!(&ev.key, Key::Escape) {
+            s.context_menu = None;
+            return true;
+        }
+    }
+    if s.settings.is_some() {
+        if matches!(&ev.key, Key::Escape) {
+            s.settings = None;
+            return true;
+        }
+        return false;
+    }
+    if any_shortcut_cleared(s, ev, tx) {
+        return true;
+    }
+    if let Some(handled) = configured_shortcut(s, ev, tx) {
+        return handled;
+    }
+    if ev.is_command('q') {
+        tx.quit();
+        return true;
+    }
+    if ev.is_command('z') {
+        if mods.shift {
+            actions::run_command(s, "redo");
+        } else {
+            actions::run_command(s, "undo");
+        }
+        return true;
+    }
+    if ev.is_command('c') && !mods.alt {
+        copy_to_clipboard(s, false, tx);
+        return true;
+    }
+    if ev.is_command('x') && !mods.alt {
+        copy_to_clipboard(s, true, tx);
+        return true;
+    }
+    if ev.is_command('v') && !mods.alt {
+        paste_from_clipboard(s, tx);
+        return true;
+    }
+    if ev.is_command('a') && !mods.alt {
+        s.pane_mut().select_all();
+        return true;
+    }
+    if ev.is_command('i') && mods.shift {
+        s.pane_mut().invert_selection();
+        return true;
+    }
+    if ev.is_command('h') && !mods.shift {
+        actions::toggle_hidden(s);
+        return true;
+    }
+    if ev.is_command('f') && !mods.shift {
+        s.search_open = true;
+        s.search_edit.focused = true;
+        s.focus = FocusArea::Search;
+        return true;
+    }
+    if ev.is_command('l') && !mods.shift {
+        s.location_edit = Some({
+            let mut edit = TextEdit::new(s.pane().location.display_path());
+            edit.anchor = 0;
+            edit.focus = edit.text.len();
+            edit.focused = true;
+            edit
+        });
+        s.focus = FocusArea::Location;
+        return true;
+    }
+    if ev.is_command('t') {
+        if mods.shift {
+            let location = s.pane().location.clone();
+            s.add_tab(location);
+        } else {
+            actions::run_command(s, "new-tab");
+        }
+        return true;
+    }
+    if ev.is_command('w') {
+        if mods.alt {
+            let tab = s.tab_mut();
+            if tab.panes.len() > 1 {
+                tab.panes.truncate(1);
+                tab.active = 0;
+            }
+        } else {
+            actions::run_command(s, "close-tab");
+        }
+        return true;
+    }
+    if ev.is_command('n') {
+        if mods.shift {
+            actions::new_folder(s);
+        } else if mods.alt {
+            actions::new_file(s);
+        } else {
+            actions::run_command(s, "new-window");
+        }
+        return true;
+    }
+    if ev.is_command('p') {
+        if mods.shift {
+            s.goto = Some(crate::goto::GotoState::new());
+        } else {
+            s.palette = Some(crate::palette::PaletteState::new());
+        }
+        return true;
+    }
+    if ev.is_command('1') {
+        actions::set_view(s, ViewMode::Grid);
+        return true;
+    }
+    if ev.is_command('2') {
+        actions::set_view(s, ViewMode::List);
+        return true;
+    }
+    if ev.is_command('3') {
+        actions::set_view(s, ViewMode::Miller);
+        return true;
+    }
+    if ev.is_command('=') || ev.is_command('+') {
+        actions::zoom(s, 16.0);
+        return true;
+    }
+    if ev.is_command('-') {
+        actions::zoom(s, -16.0);
+        return true;
+    }
+    if ev.is_command('0') {
+        actions::zoom_reset(s);
+        return true;
+    }
+    if ev.is_command(',') {
+        actions::show_settings(s, None);
+        return true;
+    }
+    if ev.is_command(' ') {
+        actions::open_glance(s);
+        return true;
+    }
+    if mods.alt {
+        match &ev.key {
+            Key::Left => {
+                s.go_back();
+                return true;
+            }
+            Key::Right => {
+                s.go_forward();
+                return true;
+            }
+            Key::Up => {
+                s.go_up();
+                return true;
+            }
+            Key::Home => {
+                actions::go_home(s);
+                return true;
+            }
+            Key::Enter => {
+                if mods.ctrl {
+                    if let Some(path) = s.pane().cursor.clone() {
+                        actions::open_in_other_pane(s, Location::local(path));
+                    }
+                } else if let Some(path) = s.pane().cursor.clone() {
+                    actions::open_properties(s, path);
+                }
+                return true;
+            }
+            Key::Text(t) if t.chars().next().is_some_and(|c| c.is_ascii_digit()) => {
+                let n = t.chars().next().unwrap().to_digit(10).unwrap_or(0) as usize;
+                if n >= 1 && n <= s.tabs.len() {
+                    s.active_tab = n - 1;
+                    s.update_window_info();
+                }
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if mods.ctrl && !mods.alt {
+        if matches!(&ev.key, Key::Tab) {
+            if mods.shift {
+                s.active_tab = (s.active_tab + s.tabs.len() - 1) % s.tabs.len();
+            } else {
+                s.active_tab = (s.active_tab + 1) % s.tabs.len();
+            }
+            s.update_window_info();
+            return true;
+        }
+    }
+    match &ev.key {
+        Key::Enter => {
+            if let Some(path) = s.pane().cursor.clone() {
+                if mods.shift && mods.ctrl {
+                    actions::open_in_new_tab(s, Location::local(path), true);
+                } else if mods.shift {
+                    actions::new_window(s, Location::local(path));
+                } else if mods.ctrl {
+                    actions::open_in_new_tab(s, Location::local(path), false);
+                } else if mods.alt {
+                    actions::open_in_other_pane(s, Location::local(path));
+                } else {
+                    actions::open_entry(s, path, mods);
+                }
+            }
+            true
+        }
+        Key::Text(t) if t == " " => {
+            actions::open_glance(s);
+            true
+        }
+        Key::Escape => {
+            if s.search_open {
+                actions::clear_search(s);
+            } else if !s.pane().selection.is_empty() {
+                s.pane_mut().clear_selection();
+            } else {
+                s.focus = FocusArea::View;
+            }
+            true
+        }
+        Key::Delete => {
+            if mods.shift {
+                actions::delete_selection(s);
+            } else {
+                actions::trash_selection(s);
+            }
+            true
+        }
+        Key::Backspace => {
+            s.go_up();
+            true
+        }
+        Key::Left => {
+            if s.focus == FocusArea::View && matches!(s.pane().view, ViewMode::Miller) {
+                s.go_up();
+                true
+            } else if s.focus == FocusArea::View && matches!(s.pane().view, ViewMode::Grid) {
+                s.pane_mut().move_cursor(-1, mods.shift);
+                true
+            } else {
+                false
+            }
+        }
+        Key::Right => {
+            if matches!(s.pane().view, ViewMode::Miller) {
+                if let Some(path) = s.pane().cursor.clone() {
+                    if s.pane().entry(&path).is_some_and(|e| e.is_dir_like()) {
+                        actions::open_entry(s, path, mods);
+                        return true;
+                    }
+                }
+                false
+            } else if s.focus == FocusArea::View && matches!(s.pane().view, ViewMode::Grid) {
+                s.pane_mut().move_cursor(1, mods.shift);
+                true
+            } else {
+                false
+            }
+        }
+        Key::Up => {
+            if s.focus == FocusArea::View {
+                let step = -grid_step(s);
+                s.pane_mut().move_cursor(step, mods.shift);
+                true
+            } else {
+                false
+            }
+        }
+        Key::Down => {
+            if s.focus == FocusArea::View {
+                let step = grid_step(s);
+                s.pane_mut().move_cursor(step, mods.shift);
+                true
+            } else {
+                false
+            }
+        }
+        Key::Home => {
+            s.pane_mut().move_cursor(isize::MIN / 2, mods.shift);
+            true
+        }
+        Key::End => {
+            s.pane_mut().move_cursor(isize::MAX / 2, mods.shift);
+            true
+        }
+        Key::PageDown => {
+            let step = grid_step(s) * 10;
+            s.pane_mut().move_cursor(step, mods.shift);
+            true
+        }
+        Key::PageUp => {
+            let step = grid_step(s) * 10;
+            s.pane_mut().move_cursor(-step, mods.shift);
+            true
+        }
+        Key::Tab => false,
+        Key::Function(1) => {
+            actions::show_settings(s, Some(6));
+            true
+        }
+        Key::Function(2) => {
+            actions::start_rename(s);
+            true
+        }
+        Key::Function(3) => {
+            s.toggle_split();
+            true
+        }
+        Key::Function(4) => {
+            if let Some(path) = s.pane().location.native_path().map(|p| p.to_path_buf()) {
+                actions::open_terminal(s, path);
+            }
+            true
+        }
+        Key::Function(5) => {
+            actions::refresh(s);
+            true
+        }
+        Key::Function(6) => {
+            s.switch_pane();
+            true
+        }
+        Key::Function(8) => {
+            actions::toggle_preview(s);
+            true
+        }
+        Key::Function(9) => {
+            actions::toggle_sidebar(s);
+            true
+        }
+        Key::Text(t)
+            if !mods.cmd && !mods.ctrl && !mods.alt && t.chars().all(|c| !c.is_control()) =>
+        {
+            let config = s.services.config();
+            match config.general.typing {
+                tally_core::config::TypingMode::Search | tally_core::config::TypingMode::Filter => {
+                    s.search_scope = config.general.typing;
+                    s.search_open = true;
+                    s.search_edit.text.push_str(t);
+                    s.search_edit.anchor = s.search_edit.text.len();
+                    s.search_edit.focus = s.search_edit.text.len();
+                    s.search_edit.focused = true;
+                    s.focus = FocusArea::Search;
+                    actions::run_search(s);
+                    true
+                }
+                tally_core::config::TypingMode::TypeAhead => {
+                    typeahead(s, t);
+                    true
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+fn typeahead(s: &mut Ui, text: &str) {
+    let needle = text.to_lowercase();
+    let pane = s.pane();
+    let entries: Vec<_> = pane.visible_entries().cloned().collect();
+    if entries.is_empty() {
+        return;
+    }
+    let start = pane
+        .cursor
+        .as_ref()
+        .and_then(|c| entries.iter().position(|e| &e.path == c))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    for offset in 0..entries.len() {
+        let entry = &entries[(start + offset) % entries.len()];
+        if entry.name.to_lowercase().starts_with(&needle) {
+            let path = entry.path.clone();
+            s.pane_mut().select_only(path);
+            break;
+        }
+    }
+}
+
+fn grid_step(s: &Ui) -> isize {
+    if s.pane().view == ViewMode::Grid {
+        let width = s.window_size[0] - if s.sidebar_open { s.sidebar_width } else { 0.0 };
+        let tile = s
+            .icon_size
+            .unwrap_or(s.services.config().views.grid_icon_size)
+            + 54.0;
+        ((width / tile).floor() as isize).max(1)
+    } else {
+        1
+    }
+}
+
+fn copy_to_clipboard(s: &mut Ui, cut: bool, tx: &mut Tx) {
+    actions::copy_selection_tx(s, cut, tx);
+}
+
+fn paste_from_clipboard(s: &mut Ui, tx: &mut Tx) {
+    if crate::clipboard::has() {
+        actions::paste(s);
+        return;
+    }
+    tx.read_clipboard(|s: &mut Ui, content, _| {
+        let files = content.files();
+        if !files.is_empty() {
+            let cut = crate::clipboard::take_matching(files).unwrap_or(false);
+            actions::paste_paths(s, files.to_vec(), cut);
+            return;
+        }
+        if let Some(image) = content.image() {
+            let Some(parent) = s.pane().location.native_path().map(|p| p.to_path_buf()) else {
+                actions::toast(s, "Paste needs a local folder", None);
+                return;
+            };
+            let path = tally_core::operations::unique_path(&parent.join("Pasted image.png"));
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Pasted image.png".into());
+            let id = s.services.submit_operation(
+                s.id,
+                crate::services::Operation::CreateFile {
+                    parent,
+                    name,
+                    contents: image.png().to_vec(),
+                },
+            );
+            actions::track_job(s, id, "Paste Image");
+            return;
+        }
+        if crate::clipboard::has() {
+            actions::paste(s);
+        }
+    });
+}
+
+fn configured_shortcut(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
+    let config = s.services.config();
+    if config.keybinds.is_empty() {
+        return None;
+    }
+    let bindings: Vec<(String, Vec<String>)> = config
+        .keybinds
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (id, chords) in bindings {
+        for chord in chords {
+            let Ok(chord) = rune::Chord::parse(&chord) else {
+                continue;
+            };
+            if chord.matches_tx(ev, tx) {
+                match id.as_str() {
+                    "copy" => actions::copy_selection_tx(s, false, tx),
+                    "cut" => actions::copy_selection_tx(s, true, tx),
+                    "paste" => paste_from_clipboard(s, tx),
+                    _ => actions::run_command(s, &id),
+                }
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
+fn any_shortcut_cleared(s: &Ui, ev: &KeyEvent, tx: &Tx) -> bool {
+    let config = s.services.config();
+    for (id, chords) in &config.keybinds {
+        if !chords.is_empty() {
+            continue;
+        }
+        if let Some(default) = actions::default_shortcut(id) {
+            if let Ok(chord) = rune::Chord::parse(default) {
+                if chord.matches_tx(ev, tx) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,1073 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crossbeam_channel::Sender;
+use rune::{Image, Player, TextEdit};
+use rune_kit::{FileNode, ImageZoom, TreeModel};
+use tally_core::agent::WindowDef;
+use tally_core::archive::{ArchiveFormat, Compression};
+use tally_core::config::{Config, ViewMode};
+use tally_core::entry::{Entry, GroupKey, Sort, SortKey};
+use tally_core::listing::Listing;
+use tally_core::location::{ArchiveLocation, Location};
+use tally_core::mounts::Drive;
+use tally_core::operations::{Conflict, ConflictChoice};
+use tally_core::state::FolderView;
+use tally_core::thumbnails::MediaInfo;
+
+use crate::services::{JobView, PortalRequest, PortalResponse, Services, WindowInfo};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusArea {
+    View,
+    Location,
+    Search,
+}
+
+#[derive(Clone, Debug)]
+pub enum Row {
+    Group(String),
+    Entry(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct MillerColumn {
+    pub id: u64,
+    pub location: Location,
+    pub entries: Vec<Entry>,
+    pub selection: Option<PathBuf>,
+    pub width: f32,
+    pub loading: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchView {
+    pub results: Vec<Entry>,
+    pub scanned: usize,
+    pub done: bool,
+    pub generation: u64,
+    pub loading: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RenameState {
+    pub edit: TextEdit,
+    pub target: PathBuf,
+    pub original: String,
+}
+
+pub struct Pane {
+    pub id: u64,
+    pub location: Location,
+    pub history: Vec<Location>,
+    pub history_index: usize,
+    pub entries: Vec<Entry>,
+    pub order: Vec<usize>,
+    pub rows: Vec<Row>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub generation: u64,
+    pub view: ViewMode,
+    pub sort: Sort,
+    pub group: GroupKey,
+    pub show_hidden: bool,
+    pub selection: BTreeSet<PathBuf>,
+    pub cursor: Option<PathBuf>,
+    pub anchor: Option<PathBuf>,
+    pub scroll_key: String,
+    pub rename: Option<RenameState>,
+    pub filter: Option<String>,
+    pub search: Option<SearchView>,
+    pub search_backup: Option<Vec<Entry>>,
+    pub miller: Vec<MillerColumn>,
+    pub thumbnails: HashMap<PathBuf, Option<Image>>,
+    pub requested_thumbs: HashSet<PathBuf>,
+    pub folder_sizes: HashMap<PathBuf, (Option<u64>, Option<u64>)>,
+    pub sizes_requested: HashSet<PathBuf>,
+    pub scroll_to_cursor: bool,
+    pub pending_selection: Vec<PathBuf>,
+}
+
+impl Pane {
+    pub fn new(id: u64, location: Location, config: &Config) -> Pane {
+        let mut pane = Pane {
+            id,
+            location: location.clone(),
+            history: vec![location],
+            history_index: 0,
+            entries: Vec::new(),
+            order: Vec::new(),
+            rows: Vec::new(),
+            loading: true,
+            error: None,
+            generation: 1,
+            view: config.views.view_mode,
+            sort: config.sort(),
+            group: config.views.group_by,
+            show_hidden: config.views.show_hidden,
+            selection: BTreeSet::new(),
+            cursor: None,
+            anchor: None,
+            scroll_key: format!("pane-{id}-scroll"),
+            rename: None,
+            filter: None,
+            search: None,
+            search_backup: None,
+            miller: Vec::new(),
+            thumbnails: HashMap::new(),
+            requested_thumbs: HashSet::new(),
+            folder_sizes: HashMap::new(),
+            sizes_requested: HashSet::new(),
+            scroll_to_cursor: false,
+            pending_selection: Vec::new(),
+        };
+        pane.rebuild_rows();
+        pane
+    }
+
+    pub fn apply_listing(&mut self, listing: Listing, config: &Config) {
+        self.loading = false;
+        self.error = listing.error.clone();
+        self.entries = listing.entries;
+        if let Some(cursor) = self.cursor.clone() {
+            if !self.entries.iter().any(|e| e.path == cursor) {
+                self.cursor = None;
+            }
+        }
+        self.selection
+            .retain(|p| self.entries.iter().any(|e| &e.path == p));
+        if !self.pending_selection.is_empty() {
+            self.selection = self
+                .pending_selection
+                .iter()
+                .filter(|p| self.entries.iter().any(|e| &e.path == *p))
+                .cloned()
+                .collect();
+            self.cursor = self
+                .pending_selection
+                .first()
+                .filter(|p| self.entries.iter().any(|e| &e.path == *p))
+                .cloned();
+            self.anchor = self.cursor.clone();
+            self.pending_selection.clear();
+        }
+        self.rebuild_rows();
+        if self.cursor.is_none() {
+            let first = self.visible_entries().next().map(|e| e.path.clone());
+            self.cursor = first;
+        }
+        if self.view == ViewMode::Miller {
+            let width = config.views.miller_column_width;
+            let ordered: Vec<Entry> = self
+                .order
+                .iter()
+                .filter_map(|i| self.entries.get(*i))
+                .cloned()
+                .collect();
+            if let Some(last) = self.miller.last_mut() {
+                if last.location == self.location {
+                    last.entries = ordered.clone();
+                    last.selection = self.cursor.clone();
+                    last.loading = false;
+                } else {
+                    self.miller.push(MillerColumn {
+                        id: self.id + self.miller.len() as u64,
+                        location: self.location.clone(),
+                        entries: ordered,
+                        selection: self.cursor.clone(),
+                        width,
+                        loading: false,
+                    });
+                }
+            } else {
+                self.miller.push(MillerColumn {
+                    id: self.id,
+                    location: self.location.clone(),
+                    entries: ordered,
+                    selection: self.cursor.clone(),
+                    width,
+                    loading: false,
+                });
+            }
+        }
+        self.request_thumbs(config);
+        self.request_sizes(config);
+    }
+
+    pub fn rebuild_rows(&mut self) {
+        if self.search.is_some() {
+            self.order = (0..self.entries.len()).collect();
+            self.rows = self.order.iter().copied().map(Row::Entry).collect();
+            return;
+        }
+        let mut indices: Vec<usize> = (0..self.entries.len()).collect();
+        if let Some(filter) = &self.filter {
+            let needle = filter.to_lowercase();
+            indices.retain(|&i| self.entries[i].name.to_lowercase().contains(&needle));
+        }
+        let sort = self.sort;
+        indices.sort_by(|&a, &b| compare_entries(&self.entries[a], &self.entries[b], sort));
+        self.order = indices.clone();
+        self.rows.clear();
+        if self.group == GroupKey::None {
+            self.rows.extend(indices.into_iter().map(Row::Entry));
+        } else {
+            let ordered: Vec<Entry> = indices.iter().map(|&i| self.entries[i].clone()).collect();
+            let groups =
+                tally_core::entry::group_entries(&ordered, self.group, chrono::Local::now());
+            for group in groups {
+                if group.indices.is_empty() {
+                    continue;
+                }
+                self.rows.push(Row::Group(group.label));
+                for i in group.indices {
+                    self.rows.push(Row::Entry(indices[i]));
+                }
+            }
+        }
+    }
+
+    pub fn visible_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.rows.iter().filter_map(|row| match row {
+            Row::Entry(i) => self.entries.get(*i),
+            Row::Group(_) => None,
+        })
+    }
+
+    pub fn scroll_key_for(&self) -> String {
+        format!("{}-{}", self.scroll_key, self.generation)
+    }
+
+    pub fn entry(&self, path: &PathBuf) -> Option<&Entry> {
+        self.entries.iter().find(|e| &e.path == path)
+    }
+
+    pub fn selected_entries(&self) -> Vec<&Entry> {
+        self.entries
+            .iter()
+            .filter(|e| self.selection.contains(&e.path))
+            .collect()
+    }
+
+    pub fn cursor_entry(&self) -> Option<&Entry> {
+        self.cursor.as_ref().and_then(|p| self.entry(p))
+    }
+
+    pub fn select_only(&mut self, path: PathBuf) {
+        self.selection.clear();
+        self.selection.insert(path.clone());
+        self.cursor = Some(path.clone());
+        self.anchor = Some(path);
+        self.scroll_to_cursor = true;
+    }
+
+    pub fn toggle_select(&mut self, path: PathBuf) {
+        if self.selection.contains(&path) {
+            self.selection.remove(&path);
+        } else {
+            self.selection.insert(path.clone());
+        }
+        self.cursor = Some(path.clone());
+        self.anchor = Some(path);
+        self.scroll_to_cursor = true;
+    }
+
+    pub fn select_range_to(&mut self, path: PathBuf) {
+        let visible: Vec<PathBuf> = self.visible_entries().map(|e| e.path.clone()).collect();
+        let Some(anchor) = self.anchor.clone().or_else(|| self.cursor.clone()) else {
+            self.select_only(path);
+            return;
+        };
+        let Some(a) = visible.iter().position(|p| p == &anchor) else {
+            self.select_only(path);
+            return;
+        };
+        let Some(b) = visible.iter().position(|p| p == &path) else {
+            return;
+        };
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        self.selection = visible[start..=end].iter().cloned().collect();
+        self.cursor = Some(path);
+        self.scroll_to_cursor = true;
+    }
+
+    pub fn move_cursor(&mut self, delta: isize, extend: bool) {
+        let visible: Vec<PathBuf> = self.visible_entries().map(|e| e.path.clone()).collect();
+        if visible.is_empty() {
+            return;
+        }
+        let current = self
+            .cursor
+            .as_ref()
+            .and_then(|c| visible.iter().position(|p| p == c))
+            .unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, visible.len() as isize - 1) as usize;
+        let path = visible[next].clone();
+        if extend {
+            self.select_range_to(path);
+        } else {
+            self.select_only(path);
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection = self.visible_entries().map(|e| e.path.clone()).collect();
+        if self.cursor.is_none() {
+            let first = self.visible_entries().next().map(|e| e.path.clone());
+            self.cursor = first;
+        }
+    }
+
+    pub fn invert_selection(&mut self) {
+        let all: Vec<PathBuf> = self.visible_entries().map(|e| e.path.clone()).collect();
+        self.selection = all
+            .into_iter()
+            .filter(|p| !self.selection.contains(p))
+            .collect();
+    }
+
+    pub fn clear_search_state(&mut self) {
+        self.search = None;
+        if let Some(entries) = self.search_backup.take() {
+            self.entries = entries;
+        }
+        self.rebuild_rows();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.anchor = None;
+    }
+
+    pub fn request_thumbs(&mut self, config: &Config) {
+        if !matches!(self.view, ViewMode::Grid | ViewMode::Miller) {
+            return;
+        }
+        let _policy = config.thumbnails.policy;
+        for entry in self.entries.iter() {
+            if entry.is_dir_like() || self.requested_thumbs.contains(&entry.path) {
+                continue;
+            }
+            self.requested_thumbs.insert(entry.path.clone());
+        }
+    }
+
+    pub fn request_sizes(&mut self, config: &Config) {
+        if !config.views.calculate_folder_sizes {
+            return;
+        }
+        for entry in &self.entries {
+            if entry.is_dir_like() && !self.sizes_requested.contains(&entry.path) {
+                self.sizes_requested.insert(entry.path.clone());
+            }
+        }
+    }
+
+    pub fn view_folder_state(&self, config: &Config) -> FolderView {
+        FolderView {
+            view_mode: match self.view {
+                ViewMode::Grid => "grid".into(),
+                ViewMode::List => "list".into(),
+                ViewMode::Miller => "miller".into(),
+            },
+            sort_by: self.sort.key,
+            descending: self.sort.descending,
+            group_by: self.group,
+            show_hidden: self.show_hidden,
+            miller_width: config.views.miller_column_width,
+        }
+    }
+}
+
+pub fn compare_entries(a: &Entry, b: &Entry, sort: Sort) -> std::cmp::Ordering {
+    if sort.directories_first {
+        let da = a.is_dir_like();
+        let db = b.is_dir_like();
+        if da != db {
+            return if da {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+        }
+    }
+    if sort.hidden_last {
+        let ha = a.hidden;
+        let hb = b.hidden;
+        if ha != hb {
+            return if ha {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            };
+        }
+    }
+    let order = match sort.key {
+        SortKey::Name => tally_core::entry::natural_cmp(&a.name, &b.name),
+        SortKey::Type => tally_core::entry::natural_cmp(&a.type_label(), &b.type_label()),
+        SortKey::Size => a
+            .size_or_folder()
+            .unwrap_or(0)
+            .cmp(&b.size_or_folder().unwrap_or(0)),
+        SortKey::Modified => a.modified.cmp(&b.modified),
+        SortKey::Accessed => a.accessed.cmp(&b.accessed),
+        SortKey::Created => a.created.cmp(&b.created),
+        SortKey::Owner => tally_core::entry::natural_cmp(&a.owner(), &b.owner()),
+        SortKey::Group => tally_core::entry::natural_cmp(&a.group(), &b.group()),
+        SortKey::Permissions => tally_core::entry::natural_cmp(&a.permissions(), &b.permissions()),
+        SortKey::Location => {
+            tally_core::entry::natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy())
+        }
+        SortKey::Items => a
+            .folder_items
+            .unwrap_or(0)
+            .cmp(&b.folder_items.unwrap_or(0)),
+    };
+    if sort.descending {
+        order.reverse()
+    } else {
+        order
+    }
+}
+
+pub struct Tab {
+    pub panes: Vec<Pane>,
+    pub active: usize,
+    pub split_ratio: f32,
+}
+
+impl Tab {
+    pub fn new(pane: Pane) -> Tab {
+        Tab {
+            panes: vec![pane],
+            active: 0,
+            split_ratio: 0.5,
+        }
+    }
+
+    pub fn active_pane(&self) -> &Pane {
+        &self.panes[self.active.min(self.panes.len() - 1)]
+    }
+
+    pub fn active_pane_mut(&mut self) -> &mut Pane {
+        let index = self.active.min(self.panes.len() - 1);
+        &mut self.panes[index]
+    }
+
+    pub fn title(&self) -> String {
+        self.active_pane().location.title()
+    }
+}
+
+pub enum Dialog {
+    NewFolder {
+        edit: TextEdit,
+        parent: Location,
+    },
+    NewFile {
+        edit: TextEdit,
+        parent: Location,
+    },
+    Rename {
+        edit: TextEdit,
+        target: PathBuf,
+        original: String,
+    },
+    BatchRename {
+        find: TextEdit,
+        replace: TextEdit,
+        regex: bool,
+        keep_ext: bool,
+    },
+    ConfirmDelete {
+        paths: Vec<PathBuf>,
+        permanent: bool,
+    },
+    EmptyTrash {
+        count: usize,
+        size: u64,
+    },
+    Properties {
+        entry: Entry,
+        info: Option<MediaInfo>,
+    },
+    Conflict {
+        conflict: Conflict,
+        apply_to_all: bool,
+    },
+    Password {
+        action: PendingArchive,
+        edit: TextEdit,
+    },
+    Compress {
+        name: TextEdit,
+        format: ArchiveFormat,
+        compression: Compression,
+        password: TextEdit,
+        sources: Vec<PathBuf>,
+        error: Option<String>,
+    },
+    ExtractTo {
+        path: TextEdit,
+        archive: PathBuf,
+        members: Option<Vec<String>>,
+    },
+    Unlock {
+        drive: Drive,
+        edit: TextEdit,
+        error: Option<String>,
+    },
+    OpenWith {
+        paths: Vec<PathBuf>,
+    },
+    Scripts {
+        paths: Vec<PathBuf>,
+    },
+    Drop {
+        paths: Vec<PathBuf>,
+        dest: PathBuf,
+    },
+}
+
+pub enum PendingArchive {
+    Extract {
+        archive: PathBuf,
+        members: Option<Vec<String>>,
+        dest: PathBuf,
+    },
+}
+
+pub struct Glance {
+    pub entry: Entry,
+    pub index: usize,
+    pub zoom: ImageZoom,
+    pub content: GlanceContent,
+    pub player: Option<Player>,
+    pub show_details: bool,
+}
+
+pub enum GlanceContent {
+    Loading,
+    Image { image: Image, size: [f32; 2] },
+    Text(String),
+    Video,
+    Error(String),
+}
+
+pub struct ToastState {
+    pub title: String,
+    pub detail: Option<String>,
+    pub created: Instant,
+}
+
+pub struct ChooserState {
+    pub request: PortalRequest,
+    pub reply: Sender<PortalResponse>,
+    pub name: TextEdit,
+}
+
+pub struct Ui {
+    pub id: u64,
+    pub services: Arc<Services>,
+    pub tabs: Vec<Tab>,
+    pub active_tab: usize,
+    pub focus: FocusArea,
+    pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub preview_open: bool,
+    pub preview_width: f32,
+    pub location_edit: Option<TextEdit>,
+    pub location_suggestions: Vec<String>,
+    pub location_suggestion: Option<String>,
+    pub search_edit: TextEdit,
+    pub search_open: bool,
+    pub search_scope: tally_core::config::TypingMode,
+    pub palette: Option<crate::palette::PaletteState>,
+    pub goto: Option<crate::goto::GotoState>,
+    pub glance: Option<Glance>,
+    pub dialog: Option<Dialog>,
+    pub context_menu: Option<crate::menus::ContextMenuState>,
+    pub menus: crate::menus::Menus,
+    pub settings: Option<crate::settings::SettingsState>,
+    pub operations_open: bool,
+    pub jobs: Vec<JobView>,
+    pub conflicts: Vec<(u64, Conflict, Sender<ConflictChoice>, bool)>,
+    pub conflict_default: Option<ConflictChoice>,
+    pub toasts: Vec<ToastState>,
+    pub chooser: Option<ChooserState>,
+    pub chooser_saved_tabs: Option<(Vec<Tab>, usize)>,
+    pub icon_size: Option<f32>,
+    pub sidebar_section_open: HashMap<String, bool>,
+    pub chooser_mode: bool,
+    pub window_def: WindowDef,
+    pub pending_select: Option<PathBuf>,
+    pub drives: Vec<Drive>,
+    pub remote_mounts: Vec<(String, String)>,
+    pub bookmarks: Vec<tally_core::xdg::Bookmark>,
+    pub user_dirs: tally_core::xdg::UserDirs,
+    pub folder_tree: Option<TreeModel<FileNode<()>>>,
+    pub open_with_apps: Vec<tally_core::xdg::AppEntry>,
+    pub window_size: [f32; 2],
+}
+
+impl Ui {
+    pub fn new(initial: Option<Location>, chooser: Option<ChooserState>) -> Ui {
+        let services = Services::global();
+        let config = services.config();
+        let id = services.registry.next_id();
+        let (location, pending_selection) = match initial {
+            Some(Location::Local(path)) if path.is_file() => {
+                if let Some(_) = tally_core::archive::format_for(&path) {
+                    if services.config().general.browse_archives {
+                        (
+                            Location::Archive(ArchiveLocation {
+                                source: path,
+                                inner: Vec::new(),
+                            }),
+                            None,
+                        )
+                    } else {
+                        (
+                            Location::local(
+                                path.parent()
+                                    .unwrap_or_else(|| std::path::Path::new("/"))
+                                    .to_path_buf(),
+                            ),
+                            Some(path),
+                        )
+                    }
+                } else {
+                    (
+                        Location::local(
+                            path.parent()
+                                .unwrap_or_else(|| std::path::Path::new("/"))
+                                .to_path_buf(),
+                        ),
+                        Some(path),
+                    )
+                }
+            }
+            Some(other) => (other, None),
+            None => (Location::home(), None),
+        };
+        let mut sidebar_section_open = HashMap::new();
+        sidebar_section_open.insert("recent".into(), false);
+        sidebar_section_open.insert("places".into(), true);
+        sidebar_section_open.insert("drives".into(), true);
+        sidebar_section_open.insert("remote".into(), true);
+        let mut pane = Pane::new(id * 16 + 1, location, &config);
+        if let Some(path) = pending_selection {
+            pane.pending_selection.push(path);
+        }
+        let mut ui = Ui {
+            id,
+            services,
+            tabs: vec![Tab::new(pane)],
+            active_tab: 0,
+            focus: FocusArea::View,
+            sidebar_open: config.appearance.show_sidebar,
+            sidebar_width: config.appearance.sidebar_width,
+            preview_open: config.appearance.show_preview,
+            preview_width: config.appearance.preview_width,
+            location_edit: None,
+            location_suggestions: Vec::new(),
+            location_suggestion: None,
+            search_edit: TextEdit::new(""),
+            search_open: false,
+            search_scope: config.general.typing,
+            palette: None,
+            goto: None,
+            glance: None,
+            dialog: None,
+            context_menu: None,
+            menus: crate::menus::Menus::default(),
+            settings: None,
+            operations_open: false,
+            jobs: Vec::new(),
+            conflicts: Vec::new(),
+            conflict_default: None,
+            toasts: Vec::new(),
+            chooser,
+            chooser_saved_tabs: None,
+            icon_size: None,
+            sidebar_section_open,
+            chooser_mode: false,
+            window_def: WindowDef::default(),
+            pending_select: None,
+            drives: Vec::new(),
+            remote_mounts: Vec::new(),
+            bookmarks: Vec::new(),
+            user_dirs: tally_core::xdg::UserDirs::default(),
+            folder_tree: None,
+            open_with_apps: Vec::new(),
+            window_size: [1200.0, 800.0],
+        };
+        ui.start_listing();
+        ui
+    }
+
+    pub fn pane(&self) -> &Pane {
+        self.tabs[self.active_tab].active_pane()
+    }
+
+    pub fn pane_mut(&mut self) -> &mut Pane {
+        self.tabs[self.active_tab].active_pane_mut()
+    }
+
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active_tab]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    pub fn start_listing(&mut self) {
+        let config = self.services.config();
+        let id = self.id;
+        let pane_ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .flat_map(|t| t.panes.iter().map(|p| p.id))
+            .collect();
+        for pane_id in pane_ids {
+            self.start_pane_listing(pane_id, &config);
+        }
+        let _ = id;
+    }
+
+    pub fn start_pane_listing(&mut self, pane_id: u64, config: &Config) {
+        let saved = if config.views.remember_folder_views {
+            let uri = self.find_pane(pane_id).map(|p| p.location.uri());
+            uri.and_then(|uri| self.services.state.lock().folder_views.get(&uri).cloned())
+        } else {
+            None
+        };
+        let Some(pane) = self.find_pane_mut(pane_id) else {
+            return;
+        };
+        if let Some(view) = saved {
+            pane.view = match view.view_mode.as_str() {
+                "grid" => ViewMode::Grid,
+                "miller" => ViewMode::Miller,
+                _ => ViewMode::List,
+            };
+            pane.sort.key = view.sort_by;
+            pane.sort.descending = view.descending;
+            pane.group = view.group_by;
+            pane.show_hidden = view.show_hidden;
+        }
+        pane.loading = true;
+        pane.error = None;
+        pane.generation += 1;
+        let generation = pane.generation;
+        let location = pane.location.clone();
+        let show_hidden = pane.show_hidden;
+        let show_backups = config.views.show_backups;
+        let follow = config.advanced.follow_symlinks;
+        self.services.start_listing(
+            self.id,
+            pane_id,
+            generation,
+            location,
+            show_hidden,
+            show_backups,
+            follow,
+        );
+    }
+
+    pub fn find_pane_mut(&mut self, pane_id: u64) -> Option<&mut Pane> {
+        for tab in &mut self.tabs {
+            if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == pane_id) {
+                return Some(pane);
+            }
+        }
+        None
+    }
+
+    pub fn find_pane(&self, pane_id: u64) -> Option<&Pane> {
+        for tab in &self.tabs {
+            if let Some(pane) = tab.panes.iter().find(|p| p.id == pane_id) {
+                return Some(pane);
+            }
+        }
+        None
+    }
+
+    pub fn navigate(&mut self, location: Location, push: bool) {
+        let config = self.services.config();
+        let (location, select) = match &location {
+            Location::Local(path) if path.is_file() => {
+                if tally_core::archive::format_for(path).is_some() && config.general.browse_archives
+                {
+                    (
+                        Location::Archive(ArchiveLocation {
+                            source: path.clone(),
+                            inner: Vec::new(),
+                        }),
+                        None,
+                    )
+                } else {
+                    (
+                        Location::local(
+                            path.parent()
+                                .unwrap_or_else(|| std::path::Path::new("/"))
+                                .to_path_buf(),
+                        ),
+                        Some(path.clone()),
+                    )
+                }
+            }
+            _ => (location, None),
+        };
+        if let Some(select) = select {
+            self.pending_select = Some(select);
+        }
+        let pane = self.pane_mut();
+        if push {
+            if pane.history_index + 1 < pane.history.len() {
+                pane.history.truncate(pane.history_index + 1);
+            }
+            pane.history.push(location.clone());
+            pane.history_index = pane.history.len() - 1;
+        } else if let Some(current) = pane.history.get_mut(pane.history_index) {
+            *current = location.clone();
+        }
+        pane.location = location.clone();
+        pane.entries.clear();
+        pane.rows.clear();
+        pane.order.clear();
+        pane.selection.clear();
+        pane.cursor = None;
+        pane.anchor = None;
+        pane.clear_search_state();
+        pane.filter = None;
+        pane.miller.clear();
+        pane.loading = true;
+        let config_limit = config.advanced.recent_locations;
+        let recent = {
+            let mut state = self.services.state.lock();
+            state.remember_location(&location, config_limit);
+            state.recent_locations.clone()
+        };
+        let _ = recent;
+        self.services.save_state();
+        if self.window_size[0] < 760.0 {
+            self.sidebar_open = false;
+        }
+        self.start_listing();
+        self.update_window_info();
+    }
+
+    pub fn go_back(&mut self) {
+        let pane = self.pane_mut();
+        if pane.history_index == 0 {
+            return;
+        }
+        pane.history_index -= 1;
+        pane.location = pane.history[pane.history_index].clone();
+        pane.selection.clear();
+        pane.cursor = None;
+        pane.clear_search_state();
+        pane.filter = None;
+        pane.miller.clear();
+        self.start_listing();
+        self.update_window_info();
+    }
+
+    pub fn go_forward(&mut self) {
+        let pane = self.pane_mut();
+        if pane.history_index + 1 >= pane.history.len() {
+            return;
+        }
+        pane.history_index += 1;
+        pane.location = pane.history[pane.history_index].clone();
+        pane.selection.clear();
+        pane.cursor = None;
+        pane.clear_search_state();
+        pane.filter = None;
+        pane.miller.clear();
+        self.start_listing();
+        self.update_window_info();
+    }
+
+    pub fn go_up(&mut self) {
+        if let Some(parent) = self.pane().location.parent() {
+            self.navigate(parent, true);
+        }
+    }
+
+    pub fn add_tab(&mut self, location: Location) {
+        let config = self.services.config();
+        let id = self.services.registry.next_id() * 16 + self.tabs.len() as u64 + 2;
+        let pane = Pane::new(id, location, &config);
+        self.tabs.push(Tab::new(pane));
+        self.active_tab = self.tabs.len() - 1;
+        self.start_listing();
+        self.update_window_info();
+    }
+
+    pub fn close_tab(&mut self, index: usize) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        self.tabs.remove(index);
+        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        self.update_window_info();
+    }
+
+    pub fn toggle_split(&mut self) {
+        let config = self.services.config();
+        let new_id = self.services.registry.next_id() * 16 + 9;
+        let tab = self.tab_mut();
+        if tab.panes.len() == 1 {
+            let location = tab.panes[0].location.clone();
+            let mut pane = Pane::new(new_id, location, &config);
+            pane.selection.clear();
+            tab.panes.push(pane);
+            tab.active = 1;
+            self.start_listing();
+        } else {
+            tab.panes.truncate(1);
+            tab.active = 0;
+        }
+        self.update_window_info();
+    }
+
+    pub fn switch_pane(&mut self) {
+        let tab = self.tab_mut();
+        if tab.panes.len() > 1 {
+            tab.active = (tab.active + 1) % tab.panes.len();
+        }
+        self.update_window_info();
+    }
+
+    pub fn update_window_info(&mut self) {
+        let mut def = WindowDef {
+            tabs: Vec::new(),
+            active_tab: self.active_tab,
+            show_sidebar: Some(self.sidebar_open),
+            sidebar_width: Some(self.sidebar_width),
+            show_preview: Some(self.preview_open),
+            preview_width: Some(self.preview_width),
+            size: Some(self.window_size),
+            ..WindowDef::default()
+        };
+        for tab in &self.tabs {
+            let mut tab_def = tally_core::agent::TabDef {
+                panes: Vec::new(),
+                active_pane: tab.active,
+                split: (tab.panes.len() > 1).then_some(tab.split_ratio),
+            };
+            for pane in &tab.panes {
+                tab_def.panes.push(tally_core::agent::PaneDef {
+                    location: pane.location.display_path(),
+                    view: Some(
+                        match pane.view {
+                            ViewMode::Grid => "grid",
+                            ViewMode::List => "list",
+                            ViewMode::Miller => "miller",
+                        }
+                        .into(),
+                    ),
+                    sort: Some(pane.sort.key.id().into()),
+                    descending: Some(pane.sort.descending),
+                    group: Some(pane.group.id().into()),
+                    show_hidden: Some(pane.show_hidden),
+                    selection: pane
+                        .selection
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect(),
+                    scroll: None,
+                    miller_depth: None,
+                });
+            }
+            def.tabs.push(tab_def);
+        }
+        self.window_def = def.clone();
+        let title = format!("{} - Tally", self.pane().location.title());
+        self.services.registry.upsert(WindowInfo {
+            id: self.id,
+            title,
+            definition: def,
+            active_location: self.pane().location.uri(),
+            active_pane: self.pane().location.title(),
+            focused: self.services.registry.focused() == Some(self.id),
+        });
+    }
+
+    pub fn apply_def(&mut self, def: WindowDef) {
+        let def = def.normalized();
+        let config = self.services.config();
+        let mut tabs = Vec::new();
+        for tab_def in &def.tabs {
+            let mut panes = Vec::new();
+            for pane_def in &tab_def.panes {
+                let location = Location::from_input(&pane_def.location, None);
+                let id = self.services.registry.next_id() * 16 + panes.len() as u64 + 1;
+                let mut pane = Pane::new(id, location, &config);
+                if let Some(view) = pane_def
+                    .view
+                    .as_deref()
+                    .and_then(tally_core::agent::parse_view)
+                {
+                    pane.view = view;
+                }
+                if let Some(sort) = pane_def
+                    .sort
+                    .as_deref()
+                    .and_then(tally_core::agent::parse_sort)
+                {
+                    pane.sort.key = sort;
+                }
+                if let Some(desc) = pane_def.descending {
+                    pane.sort.descending = desc;
+                }
+                if let Some(group) = pane_def
+                    .group
+                    .as_deref()
+                    .and_then(tally_core::agent::parse_group)
+                {
+                    pane.group = group;
+                }
+                if let Some(hidden) = pane_def.show_hidden {
+                    pane.show_hidden = hidden;
+                }
+                pane.pending_selection = pane_def.selection.iter().map(PathBuf::from).collect();
+                panes.push(pane);
+            }
+            if panes.is_empty() {
+                continue;
+            }
+            let mut tab = Tab {
+                panes,
+                active: tab_def.active_pane,
+                split_ratio: tab_def.split.unwrap_or(0.5),
+            };
+            tab.active = tab.active.min(tab.panes.len() - 1);
+            tabs.push(tab);
+        }
+        if tabs.is_empty() {
+            return;
+        }
+        self.tabs = tabs;
+        self.active_tab = def.active_tab.min(self.tabs.len() - 1);
+        if let Some(open) = def.show_sidebar {
+            self.sidebar_open = open;
+        }
+        if let Some(width) = def.sidebar_width {
+            self.sidebar_width = width;
+        }
+        if let Some(open) = def.show_preview {
+            self.preview_open = open;
+        }
+        if let Some(width) = def.preview_width {
+            self.preview_width = width;
+        }
+        self.start_listing();
+        self.update_window_info();
+    }
+}

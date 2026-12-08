@@ -1,0 +1,250 @@
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use tally_core::agent::{ActionSpec, WindowDef};
+use tally_core::ipc::{Request, Response, read_line, socket_path, write_line};
+
+use crate::services::{AppCommand, Services};
+
+static STARTED: OnceLock<()> = OnceLock::new();
+
+pub fn start(services: std::sync::Arc<Services>) {
+    if STARTED.set(()).is_err() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("tally-ipc".into())
+        .spawn(move || {
+            let path = socket_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+            let _ = std::fs::remove_file(&path);
+            let listener = match UnixListener::bind(&path) {
+                Ok(listener) => listener,
+                Err(e) => {
+                    tracing::warn!("IPC socket {}: {e}", path.display());
+                    return;
+                }
+            };
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let services = services.clone();
+                std::thread::spawn(move || {
+                    let _ = serve(stream, services);
+                });
+            }
+            let _ = std::fs::remove_file(path);
+        })
+        .ok();
+}
+
+fn serve(mut stream: UnixStream, services: std::sync::Arc<Services>) -> Result<()> {
+    let request = read_line(&stream)?;
+    let response = dispatch(request, &services);
+    write_line(&mut stream, &response)?;
+    Ok(())
+}
+
+fn dispatch(request: Request, services: &Services) -> Response {
+    let id = request.id;
+    let result = match request.method.as_str() {
+        "ping" => Ok(json!({ "tally": tally_core::version() })),
+        "describe" => Ok(describe_value(services)),
+        "windows.list" | "window.list" => {
+            Ok(serde_json::to_value(services.registry.list()).unwrap_or(Value::Null))
+        }
+        "window.get" => {
+            let target = request
+                .params
+                .get("window")
+                .and_then(Value::as_u64)
+                .or_else(|| services.registry.focused())
+                .unwrap_or(0);
+            services
+                .registry
+                .get(target)
+                .map(|w| serde_json::to_value(w).unwrap_or(Value::Null))
+                .ok_or_else(|| "no such window".to_string())
+        }
+        "window.set" => {
+            let def: Result<WindowDef, String> = match request.params.get("definition") {
+                Some(value) => serde_json::from_value(value.clone()).map_err(|e| e.to_string()),
+                None => serde_json::from_value(request.params.clone()).map_err(|e| e.to_string()),
+            };
+            match def {
+                Ok(def) => {
+                    let window = request
+                        .params
+                        .get("window")
+                        .and_then(Value::as_u64)
+                        .or_else(|| services.registry.focused())
+                        .unwrap_or(0);
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    services.push_command(AppCommand::SetWindow {
+                        window,
+                        def,
+                        reply: Some(tx),
+                    });
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(Ok(())) => Ok(json!({ "window": window })),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err("the window did not answer".into()),
+                    }
+                }
+                Err(e) => Err(format!("invalid window definition: {e}")),
+            }
+        }
+        "window.open" => {
+            let def: Result<WindowDef, String> = match request.params.get("definition") {
+                Some(value) => serde_json::from_value(value.clone()).map_err(|e| e.to_string()),
+                None => serde_json::from_value(request.params.clone()).map_err(|e| e.to_string()),
+            };
+            match def {
+                Ok(def) => {
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    services.push_command(AppCommand::OpenWindow {
+                        def,
+                        reply: Some(tx),
+                    });
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(Ok(id)) => Ok(json!({ "window": id })),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err("Tally did not open a window".into()),
+                    }
+                }
+                Err(e) => Err(format!("invalid window definition: {e}")),
+            }
+        }
+        "chooser.open" => {
+            let request: crate::services::PortalRequest =
+                match serde_json::from_value(request.params.clone()) {
+                    Ok(request) => request,
+                    Err(e) => return Response::err(id, format!("invalid chooser request: {e}")),
+                };
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            services.push_command(AppCommand::Chooser { request, reply: tx });
+            match rx.recv_timeout(Duration::from_secs(86_400)) {
+                Ok(response) => Ok(serde_json::to_value(response).unwrap_or(Value::Null)),
+                Err(_) => Err("the chooser did not answer".into()),
+            }
+        }
+        "window.focus" => {
+            let window = request.params.get("window").and_then(Value::as_u64);
+            services.push_command(AppCommand::Focus { window });
+            Ok(Value::Null)
+        }
+        "action" | "command" => {
+            let action = request
+                .params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let args = request.params.get("args").cloned().unwrap_or(Value::Null);
+            let window = request
+                .params
+                .get("window")
+                .and_then(Value::as_u64)
+                .or_else(|| services.registry.focused());
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            services.push_command(AppCommand::Action {
+                window,
+                action: action.clone(),
+                args,
+                reply: Some(tx),
+            });
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("the window did not answer".into()),
+            }
+        }
+        other => Err(format!("unknown method `{other}`")),
+    };
+    match result {
+        Ok(result) => Response::ok(id, result),
+        Err(error) => Response::err(id, error),
+    }
+}
+
+fn describe_value(services: &Services) -> Value {
+    let actions: Vec<ActionSpec> = crate::actions::COMMANDS
+        .iter()
+        .map(|c| ActionSpec {
+            id: c.id.into(),
+            label: c.label.into(),
+            category: c.category.into(),
+            shortcut: (!c.shortcut.is_empty()).then(|| c.shortcut.to_string()),
+            args: None,
+        })
+        .collect();
+    json!({
+        "app": "tally",
+        "version": tally_core::version(),
+        "windows": services.registry.list(),
+        "actions": actions,
+        "socket": socket_path(),
+    })
+}
+
+fn request(method: &str, params: Value) -> Result<Value> {
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    let response =
+        tally_core::ipc::send_request(&Request::new(id, method, params), Duration::from_secs(15))?;
+    if response.ok {
+        Ok(response.result.unwrap_or(Value::Null))
+    } else {
+        bail!(
+            "{}",
+            response.error.unwrap_or_else(|| "request failed".into())
+        )
+    }
+}
+
+pub fn describe() -> Result<Value> {
+    request("describe", Value::Null)
+}
+
+pub fn action(action: &str, args: &Value) -> Result<Value> {
+    request("action", json!({ "action": action, "args": args }))
+}
+
+pub fn apply_window(json_text: &str) -> Result<()> {
+    let def: WindowDef =
+        serde_json::from_str(json_text).context("parsing the window definition")?;
+    request("window.set", json!({ "definition": def }))?;
+    Ok(())
+}
+
+pub fn open_window(def: &WindowDef) -> Result<Value> {
+    request("window.open", json!({ "definition": def }))
+}
+
+pub fn focus() -> Result<Value> {
+    request("window.focus", Value::Null)
+}
+
+pub fn raw(text: &str) -> Result<Value> {
+    let value: Value = serde_json::from_str(text).context("parsing the request")?;
+    let method = value
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("action")
+        .to_string();
+    let params = value
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| value.clone());
+    request(&method, params)
+}

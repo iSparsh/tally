@@ -1,0 +1,1912 @@
+use std::path::{Path, PathBuf};
+
+use rune::{Mods, PointerPress, TextEdit, Tx};
+use tally_core::archive::{self, ArchiveFormat, Compression};
+use tally_core::config::{ActivationMode, TypingMode, ViewMode};
+use tally_core::entry::{GroupKey, SortKey};
+use tally_core::location::{ArchiveLocation, Location};
+use tally_core::operations::ConflictChoice;
+use tally_core::search::SearchOptions;
+
+use crate::menus::ContextMenuState;
+use crate::services::Operation;
+use crate::state::{Dialog, FocusArea, Glance, GlanceContent, PendingArchive, Ui};
+
+pub fn selected_paths(ui: &Ui) -> Vec<PathBuf> {
+    let pane = ui.pane();
+    if !pane.selection.is_empty() {
+        pane.selection.iter().cloned().collect()
+    } else {
+        pane.cursor.clone().into_iter().collect()
+    }
+}
+
+pub fn sort_by(ui: &mut Ui, key: SortKey) {
+    {
+        let pane = ui.pane_mut();
+        if pane.sort.key == key {
+            pane.sort.descending = !pane.sort.descending;
+        } else {
+            pane.sort.key = key;
+            pane.sort.descending = false;
+        }
+        pane.rebuild_rows();
+    }
+    ensure_sizes(ui);
+    persist_view(ui);
+    ui.update_window_info();
+}
+
+pub fn ensure_sizes(ui: &mut Ui) {
+    let config = ui.services.config();
+    if !config.views.calculate_folder_sizes {
+        return;
+    }
+    let key = ui.pane().sort.key;
+    if key != SortKey::Size && key != SortKey::Items {
+        return;
+    }
+    let dirs: Vec<PathBuf> = ui
+        .pane()
+        .entries
+        .iter()
+        .filter(|e| e.is_dir_like())
+        .map(|e| e.path.clone())
+        .collect();
+    for path in dirs {
+        ui.services
+            .request_folder_size(ui.id, path, config.views.folder_size_limit);
+    }
+}
+
+pub fn set_group(ui: &mut Ui, group: GroupKey) {
+    let pane = ui.pane_mut();
+    pane.group = group;
+    pane.rebuild_rows();
+    persist_view(ui);
+    ui.update_window_info();
+}
+
+pub fn set_view(ui: &mut Ui, view: ViewMode) {
+    ui.pane_mut().view = view;
+    if view == ViewMode::Miller {
+        build_miller(ui);
+    }
+    persist_view(ui);
+    ui.update_window_info();
+}
+
+pub fn persist_view(ui: &Ui) {
+    let config = ui.services.config();
+    if config.views.remember_folder_views {
+        let state = ui.pane().view_folder_state(&config);
+        ui.services
+            .state
+            .lock()
+            .set_folder_view(&ui.pane().location, state);
+        ui.services.save_state();
+    }
+}
+
+fn build_miller(ui: &mut Ui) {
+    let pane = ui.pane_mut();
+    if pane.miller.is_empty() {
+        pane.miller.push(crate::state::MillerColumn {
+            id: crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            location: pane.location.clone(),
+            entries: pane.entries.clone(),
+            selection: pane.cursor.clone(),
+            width: 260.0,
+            loading: false,
+        });
+    }
+}
+
+pub fn click_entry(ui: &mut Ui, pane_id: u64, path: PathBuf, mods: Mods) {
+    let config = ui.services.config();
+    ui.focus = FocusArea::View;
+    let Some(pane) = ui.find_pane_mut(pane_id) else {
+        return;
+    };
+    let was_selected = pane.selection.contains(&path);
+    if mods.cmd || mods.ctrl {
+        pane.toggle_select(path.clone());
+    } else if mods.shift {
+        pane.select_range_to(path.clone());
+    } else {
+        pane.select_only(path.clone());
+    }
+    if config.general.activation == ActivationMode::SingleClick && !was_selected {
+        let path = path.clone();
+        open_entry(ui, path, mods);
+    }
+    ui.update_window_info();
+}
+
+pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
+    let config = ui.services.config();
+    let pane = ui.pane();
+    let location = pane.location.clone();
+    let entry = pane.entries.iter().find(|e| e.path == path).cloned();
+    let Some(entry) = entry else { return };
+    if ui.chooser.is_some() {
+        if entry.is_dir_like() {
+            ui.navigate(Location::local(entry.path.clone()), true);
+        } else {
+            ui.pane_mut().select_only(entry.path.clone());
+            accept_chooser(ui);
+        }
+        return;
+    }
+    if location.is_trash() {
+        if let Err(e) = tally_core::trash::restore_entry(&entry) {
+            toast(ui, "Could not restore", Some(e.to_string()));
+        } else {
+            ui.start_listing();
+        }
+        return;
+    }
+    if let Location::Archive(a) = &location {
+        if entry.is_dir_like() {
+            let mut next = a.clone();
+            next.inner.push(entry.name.clone());
+            ui.navigate(Location::Archive(next), true);
+        } else {
+            match archive::extract_member_to_temp(a, &entry.name, None) {
+                Ok(temp) => {
+                    if archive::format_for(&temp).is_some() && config.general.browse_archives {
+                        ui.navigate(
+                            Location::Archive(ArchiveLocation {
+                                source: temp,
+                                inner: Vec::new(),
+                            }),
+                            true,
+                        );
+                    } else {
+                        open_file(ui, &temp);
+                    }
+                }
+                Err(e) => toast(ui, "Could not open", Some(e.to_string())),
+            }
+        }
+        return;
+    }
+    if entry.is_dir_like() {
+        if location.is_remote() {
+            let uri = entry.path.to_string_lossy().into_owned();
+            ui.navigate(
+                Location::Remote {
+                    label: tally_core::location::remote_label(&uri),
+                    uri,
+                },
+                true,
+            );
+        } else {
+            ui.navigate(Location::local(entry.path.clone()), true);
+        }
+        return;
+    }
+    if config.general.browse_archives && archive::format_for(&entry.path).is_some() {
+        ui.navigate(
+            Location::Archive(ArchiveLocation {
+                source: entry.path.clone(),
+                inner: Vec::new(),
+            }),
+            true,
+        );
+        return;
+    }
+    if location.is_remote() {
+        let uri = entry.path.to_string_lossy().into_owned();
+        if let Err(e) = tally_core::xdg::open_uri(&uri) {
+            toast(ui, "Could not open", Some(e.to_string()));
+        }
+        return;
+    }
+    let path = entry.real_path.clone().unwrap_or(entry.path.clone());
+    open_file(ui, &path);
+}
+
+fn open_file(ui: &mut Ui, path: &Path) {
+    let config = ui.services.config();
+    if config.general.remember_recent {
+        let _ = tally_core::recent::add(path);
+    }
+    if let Err(e) = tally_core::xdg::open_default(path) {
+        toast(
+            ui,
+            "Could not open",
+            Some(format!("{}: {e}", path.display())),
+        );
+    }
+}
+
+pub fn go_to_entry(ui: &mut Ui, path: &Path) {
+    let Some(parent) = path.parent() else { return };
+    ui.navigate(Location::local(parent.to_path_buf()), true);
+    ui.pending_select = Some(path.to_path_buf());
+}
+
+pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: PointerPress) {
+    ui.focus = FocusArea::View;
+    let Some(pane) = ui.find_pane_mut(pane_id) else {
+        return;
+    };
+    if let Some(path) = &target {
+        if !pane.selection.contains(path) {
+            pane.select_only(path.clone());
+        }
+    } else {
+        pane.clear_selection();
+    }
+    ui.context_menu = Some(ContextMenuState { point, target });
+}
+
+pub fn begin_drag(ui: &mut Ui, pane_id: u64, path: PathBuf) {
+    if let Some(pane) = ui.find_pane_mut(pane_id) {
+        if !pane.selection.contains(&path) {
+            pane.select_only(path);
+        }
+    }
+}
+
+pub fn commit_rename(ui: &mut Ui) {
+    let Some(pane) = ui.find_pane(ui.pane().id) else {
+        return;
+    };
+    let Some(rename) = &pane.rename else { return };
+    let name = rename.edit.text.trim().to_string();
+    let target = rename.target.clone();
+    if name.is_empty() || name == rename.original {
+        ui.pane_mut().rename = None;
+        return;
+    }
+    let op = Operation::Rename {
+        path: target.clone(),
+        name,
+    };
+    let id = ui.services.submit_operation(ui.id, op);
+    ui.pane_mut().rename = None;
+    track_job(ui, id, "Rename");
+}
+
+pub fn cancel_rename(ui: &mut Ui) {
+    ui.pane_mut().rename = None;
+}
+
+pub fn start_rename(ui: &mut Ui) {
+    let Some(entry) = ui.pane().cursor_entry().cloned() else {
+        tracing::warn!("rename: no cursor");
+        return;
+    };
+    if ui.pane().selection.len() > 1 {
+        let paths = selected_paths(ui);
+        ui.dialog = Some(Dialog::BatchRename {
+            find: TextEdit::new(""),
+            replace: TextEdit::new(""),
+            regex: false,
+            keep_ext: true,
+        });
+        let _ = paths;
+        return;
+    }
+    let name = entry.name.clone();
+    let stem_len = name.rfind('.').filter(|i| *i > 0).unwrap_or(name.len());
+    let mut edit = TextEdit::new(name.clone());
+    edit.anchor = 0;
+    edit.focus = stem_len;
+    edit.focused = true;
+    if ui.pane().view == ViewMode::List {
+        ui.pane_mut().rename = Some(crate::state::RenameState {
+            edit,
+            target: entry.path,
+            original: name,
+        });
+    } else {
+        ui.dialog = Some(Dialog::Rename {
+            edit,
+            target: entry.path,
+            original: name,
+        });
+    }
+}
+
+pub fn new_folder(ui: &mut Ui) {
+    let location = ui.pane().location.clone();
+    if !location.is_native() {
+        toast(ui, "New folders need a local folder", None);
+        return;
+    }
+    ui.dialog = Some(Dialog::NewFolder {
+        edit: TextEdit::new("New Folder"),
+        parent: location,
+    });
+}
+
+pub fn new_file(ui: &mut Ui) {
+    let location = ui.pane().location.clone();
+    if !location.is_native() {
+        toast(ui, "New files need a local folder", None);
+        return;
+    }
+    ui.dialog = Some(Dialog::NewFile {
+        edit: TextEdit::new("Untitled"),
+        parent: location,
+    });
+}
+
+pub fn trash_selection(ui: &mut Ui) {
+    let paths = selected_paths(ui);
+    if paths.is_empty() {
+        return;
+    }
+    let id = ui
+        .services
+        .submit_operation(ui.id, Operation::Trash { paths });
+    track_job(ui, id, "Move to Trash");
+}
+
+pub fn delete_selection(ui: &mut Ui) {
+    let paths = selected_paths(ui);
+    if paths.is_empty() {
+        return;
+    }
+    ui.dialog = Some(Dialog::ConfirmDelete {
+        paths,
+        permanent: true,
+    });
+}
+
+pub fn copy_selection(ui: &mut Ui, cut: bool) {
+    let paths = selected_paths(ui);
+    if paths.is_empty() {
+        return;
+    }
+    crate::clipboard::set(ui, paths, cut);
+}
+
+pub fn copy_selection_tx(ui: &mut Ui, cut: bool, tx: &mut Tx) {
+    let paths = selected_paths(ui);
+    if paths.is_empty() {
+        return;
+    }
+    crate::clipboard::set(ui, paths.clone(), cut);
+    tx.copy_rich(rune::ClipboardContent::default().with_files(paths));
+}
+
+pub fn paste(ui: &mut Ui) {
+    let Some((paths, cut)) = crate::clipboard::take(ui) else {
+        tx_paste_from_os(ui);
+        return;
+    };
+    let Some(dest) = ui.pane().location.native_path().map(Path::to_path_buf) else {
+        toast(ui, "Paste needs a local folder", None);
+        return;
+    };
+    let op = if cut {
+        Operation::Move { paths, dest }
+    } else {
+        Operation::Copy { paths, dest }
+    };
+    let label = if cut { "Move" } else { "Copy" };
+    let id = ui.services.submit_operation(ui.id, op);
+    track_job(ui, id, label);
+}
+
+fn tx_paste_from_os(ui: &mut Ui) {
+    let Some(dest) = ui.pane().location.native_path().map(Path::to_path_buf) else {
+        return;
+    };
+    let window = ui.id;
+    ui.services
+        .push_command(crate::services::AppCommand::Action {
+            window: Some(window),
+            action: "paste-os".into(),
+            args: serde_json::Value::Null,
+            reply: None,
+        });
+    let _ = dest;
+}
+
+pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) {
+    let Some(dest) = ui.pane().location.native_path().map(Path::to_path_buf) else {
+        toast(ui, "Paste needs a local folder", None);
+        return;
+    };
+    let op = if cut {
+        Operation::Move { paths, dest }
+    } else {
+        Operation::Copy { paths, dest }
+    };
+    let label = if cut { "Move" } else { "Copy" };
+    let id = ui.services.submit_operation(ui.id, op);
+    track_job(ui, id, label);
+}
+
+pub fn refresh(ui: &mut Ui) {
+    ui.start_listing();
+}
+
+pub fn toggle_hidden(ui: &mut Ui) {
+    let hidden = !ui.pane().show_hidden;
+    ui.pane_mut().show_hidden = hidden;
+    ui.start_listing();
+}
+
+pub fn zoom(ui: &mut Ui, delta: f32) {
+    let config = ui.services.config();
+    match ui.pane().view {
+        ViewMode::Grid => {
+            let current = ui.icon_size.unwrap_or(config.views.grid_icon_size);
+            ui.icon_size = Some((current + delta).clamp(32.0, 256.0));
+        }
+        ViewMode::List => {
+            let current = if config.views.list_icon_size > 0.0 {
+                config.views.list_icon_size
+            } else {
+                config.list_icon_size()
+            };
+            let next = (current + delta).clamp(16.0, 96.0);
+            ui.services
+                .update_config(move |c| c.views.list_icon_size = next);
+        }
+        ViewMode::Miller => {
+            let current = if config.views.miller_icon_size > 0.0 {
+                config.views.miller_icon_size
+            } else {
+                config.miller_icon_size()
+            };
+            let next = (current + delta).clamp(16.0, 64.0);
+            ui.services
+                .update_config(move |c| c.views.miller_icon_size = next);
+        }
+    }
+}
+
+pub fn open_glance(ui: &mut Ui) {
+    let Some(entry) = ui.pane().cursor_entry().cloned() else {
+        return;
+    };
+    let index = ui
+        .pane()
+        .entries
+        .iter()
+        .position(|e| e.path == entry.path)
+        .unwrap_or(0);
+    let request = crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let content = if entry.is_dir_like() {
+        GlanceContent::Error("Folders have no preview".into())
+    } else if entry
+        .path
+        .to_string_lossy()
+        .to_lowercase()
+        .ends_with(".pdf")
+    {
+        GlanceContent::Loading
+    } else {
+        let mime = tally_core::xdg::detect_mime(&entry.path);
+        if mime.starts_with("text/")
+            || mime.contains("json")
+            || mime.contains("toml")
+            || mime.contains("xml")
+            || mime.contains("shellscript")
+        {
+            match tally_core::thumbnails::read_text_preview(&entry.path, 512 * 1024) {
+                Ok(text) => GlanceContent::Text(text),
+                Err(e) => GlanceContent::Error(e.to_string()),
+            }
+        } else if mime.starts_with("video/") {
+            GlanceContent::Video
+        } else {
+            GlanceContent::Loading
+        }
+    };
+    ui.glance = Some(Glance {
+        entry,
+        index,
+        zoom: rune_kit::ImageZoom::new(),
+        content,
+        player: None,
+        show_details: false,
+    });
+    crate::glance::request_preview(ui, request);
+}
+
+pub fn close_glance(ui: &mut Ui, tx: &mut Tx) {
+    if let Some(glance) = &mut ui.glance {
+        if glance.zoom.zoomed() {
+            glance.zoom.fit(tx);
+            return;
+        }
+    }
+    ui.glance = None;
+}
+
+pub fn glance_step(ui: &mut Ui, delta: isize) {
+    let Some(glance) = &ui.glance else { return };
+    let entries = &ui.pane().entries;
+    if entries.is_empty() {
+        return;
+    }
+    let next = (glance.index as isize + delta).clamp(0, entries.len() as isize - 1) as usize;
+    if next == glance.index {
+        return;
+    }
+    let entry = entries[next].clone();
+    let request = crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let content = match &glance.content {
+        GlanceContent::Text(_) => {
+            match tally_core::thumbnails::read_text_preview(&entry.path, 512 * 1024) {
+                Ok(text) => GlanceContent::Text(text),
+                Err(_) => GlanceContent::Loading,
+            }
+        }
+        _ => GlanceContent::Loading,
+    };
+    ui.glance = Some(Glance {
+        entry,
+        index: next,
+        zoom: rune_kit::ImageZoom::new(),
+        content,
+        player: None,
+        show_details: false,
+    });
+    crate::glance::request_preview(ui, request);
+}
+
+pub fn miller_click(ui: &mut Ui, column_location: Location, path: PathBuf) {
+    let config = ui.services.config();
+    let pane_id = ui.pane().id;
+    let location = Location::local(path.clone());
+    let request = if let Some(pane) = ui.find_pane_mut(pane_id) {
+        let position = pane
+            .miller
+            .iter()
+            .position(|c| c.location == column_location)
+            .unwrap_or(0);
+        pane.miller.truncate(position + 1);
+        if let Some(column) = pane.miller.get_mut(position) {
+            column.selection = Some(path.clone());
+        }
+        pane.cursor = Some(path.clone());
+        pane.selection.clear();
+        pane.selection.insert(path.clone());
+        if path.is_dir() {
+            let id = crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            pane.miller.push(crate::state::MillerColumn {
+                id,
+                location: location.clone(),
+                entries: Vec::new(),
+                selection: None,
+                width: config.views.miller_column_width,
+                loading: true,
+            });
+            pane.location = location.clone();
+            pane.entries.clear();
+            pane.selection.clear();
+            pane.cursor = None;
+            pane.rebuild_rows();
+            Some((id, pane.show_hidden))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((id, show_hidden)) = request {
+        ui.services.start_listing(
+            ui.id,
+            id,
+            1,
+            location,
+            show_hidden,
+            config.views.show_backups,
+            config.advanced.follow_symlinks,
+        );
+    }
+    ui.update_window_info();
+}
+
+pub fn miller_open(ui: &mut Ui, path: PathBuf) {
+    if !path.is_dir() {
+        open_entry(ui, path, Mods::default());
+    }
+}
+
+pub fn extract_here(ui: &mut Ui) {
+    if let Location::Archive(a) = ui.pane().location.clone() {
+        let members: Vec<String> = if ui.pane().selection.is_empty() {
+            Vec::new()
+        } else {
+            ui.pane()
+                .selection
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect()
+        };
+        let dest = a.source.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let stem = a
+            .source
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Extracted".into());
+        let folder = tally_core::operations::unique_path(&dest.join(stem));
+        let id = ui.services.submit_operation(
+            ui.id,
+            Operation::Extract {
+                archive: a.source,
+                members: (!members.is_empty()).then_some(members),
+                dest: folder,
+                password: None,
+            },
+        );
+        track_job(ui, id, "Extract");
+        return;
+    }
+    let paths = selected_paths(ui);
+    for path in paths {
+        if archive::format_for(&path).is_none() {
+            continue;
+        }
+        let dest = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Extracted".into());
+        let folder = tally_core::operations::unique_path(&dest.join(stem));
+        let id = ui.services.submit_operation(
+            ui.id,
+            Operation::Extract {
+                archive: path,
+                members: None,
+                dest: folder,
+                password: None,
+            },
+        );
+        track_job(ui, id, "Extract");
+    }
+}
+
+pub fn compress_dialog(ui: &mut Ui) {
+    let paths = selected_paths(ui);
+    if paths.is_empty() {
+        return;
+    }
+    let name = archive::suggested_name(&paths);
+    ui.dialog = Some(Dialog::Compress {
+        name: TextEdit::new(name),
+        format: ArchiveFormat::Zip,
+        compression: Compression::Balanced,
+        password: TextEdit::new(""),
+        sources: paths,
+        error: None,
+    });
+}
+
+pub fn track_job(ui: &mut Ui, id: u64, label: &str) {
+    ui.jobs.push(crate::services::JobView {
+        id,
+        label: label.to_string(),
+        progress: Default::default(),
+        running: true,
+        paused: false,
+        report: None,
+    });
+    ui.jobs.retain(|j| j.running || j.report.is_some());
+    if ui.jobs.len() > 12 {
+        ui.jobs.remove(0);
+    }
+}
+
+pub fn toast(ui: &mut Ui, title: &str, detail: Option<String>) {
+    ui.toasts.push(crate::state::ToastState {
+        title: title.into(),
+        detail,
+        created: std::time::Instant::now(),
+    });
+    ui.toasts.truncate(4);
+}
+
+pub fn set_search_scope(ui: &mut Ui, scope: TypingMode) {
+    ui.search_scope = scope;
+    if ui.search_edit.text.trim().is_empty() {
+        ui.pane_mut().filter = None;
+        return;
+    }
+    run_search(ui);
+}
+
+pub fn run_search(ui: &mut Ui) {
+    let query = ui.search_edit.text.trim().to_string();
+    let scope = ui.search_scope;
+    if query.is_empty() {
+        ui.pane_mut().filter = None;
+        ui.pane_mut().search = None;
+        ui.pane_mut().rebuild_rows();
+        return;
+    }
+    match scope {
+        TypingMode::Filter => {
+            let pane = ui.pane_mut();
+            pane.filter = Some(query);
+            pane.search = None;
+            pane.rebuild_rows();
+        }
+        TypingMode::TypeAhead => {
+            let pane = ui.pane_mut();
+            pane.filter = Some(query);
+            pane.search = None;
+            pane.rebuild_rows();
+        }
+        TypingMode::Search => {
+            let config = ui.services.config();
+            let (root_path, pane_id, generation, show_hidden, root) = {
+                let pane = ui.pane_mut();
+                let root = pane.location.clone();
+                let Some(root_path) = root.native_path().map(Path::to_path_buf) else {
+                    return;
+                };
+                if pane.search_backup.is_none() {
+                    pane.search_backup = Some(std::mem::take(&mut pane.entries));
+                } else {
+                    pane.entries.clear();
+                }
+                pane.generation += 1;
+                let generation = pane.generation;
+                pane.search = Some(crate::state::SearchView {
+                    results: Vec::new(),
+                    scanned: 0,
+                    done: false,
+                    generation,
+                    loading: true,
+                });
+                (root_path, pane.id, generation, pane.show_hidden, root)
+            };
+            let _ = root;
+            ui.services.start_search(
+                ui.id,
+                pane_id,
+                generation,
+                root_path,
+                query,
+                SearchOptions {
+                    list: tally_core::listing::ListOptions {
+                        show_hidden,
+                        show_backups: config.views.show_backups,
+                        follow_links: true,
+                    },
+                    max_results: 20_000,
+                    max_depth: 0,
+                },
+            );
+        }
+    }
+}
+
+pub fn clear_search(ui: &mut Ui) {
+    ui.search_edit = TextEdit::new("");
+    ui.search_open = false;
+    let pane = ui.pane_mut();
+    pane.filter = None;
+    pane.clear_search_state();
+}
+
+pub fn show_settings(ui: &mut Ui, tab: Option<usize>) {
+    let mut state = ui
+        .settings
+        .take()
+        .unwrap_or_else(crate::settings::SettingsState::new);
+    if let Some(tab) = tab {
+        state.tab = tab;
+    }
+    ui.settings = Some(state);
+}
+
+pub fn ensure_folder_tree(ui: &mut Ui) {
+    if ui.folder_tree.is_some() || !ui.services.config().appearance.sidebar_tree {
+        return;
+    }
+    let Some(home) = dirs::home_dir() else { return };
+    let mut paths: Vec<(String, ())> = vec![(home.to_string_lossy().into_owned(), ())];
+    for entry in walkdir::WalkDir::new(&home)
+        .max_depth(3)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .take(900)
+    {
+        if entry.path() == home || !entry.file_type().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        paths.push((entry.path().to_string_lossy().into_owned(), ()));
+    }
+    let mut tree = rune_kit::FileTree::new().build(paths);
+    let current = ui
+        .pane()
+        .location
+        .native_path()
+        .map(|p| p.to_string_lossy().into_owned());
+    if let Some(current) = current {
+        tree.expand_to(&current);
+        tree.select(&current);
+    }
+    ui.folder_tree = Some(tree);
+}
+
+pub fn toggle_sidebar(ui: &mut Ui) {
+    ui.sidebar_open = !ui.sidebar_open;
+    let open = ui.sidebar_open;
+    ui.services
+        .update_config(|c| c.appearance.show_sidebar = open);
+}
+
+pub fn toggle_preview(ui: &mut Ui) {
+    ui.preview_open = !ui.preview_open;
+    let open = ui.preview_open;
+    ui.services
+        .update_config(|c| c.appearance.show_preview = open);
+}
+
+pub fn zoom_reset(ui: &mut Ui) {
+    ui.icon_size = None;
+    match ui.pane().view {
+        ViewMode::List => ui.services.update_config(|c| c.views.list_icon_size = 0.0),
+        ViewMode::Miller => ui
+            .services
+            .update_config(|c| c.views.miller_icon_size = 0.0),
+        ViewMode::Grid => {}
+    }
+}
+
+pub fn go_home(ui: &mut Ui) {
+    ui.navigate(Location::home(), true);
+}
+
+pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {
+    let mut bookmarks = tally_core::xdg::read_bookmarks();
+    let uri = tally_core::location::file_uri(&path);
+    if let Some(index) = bookmarks.iter().position(|b| b.uri == uri) {
+        bookmarks.remove(index);
+        actions_toast(ui, "Unpinned", Some(path.display().to_string()));
+    } else {
+        bookmarks.push(tally_core::xdg::Bookmark {
+            uri,
+            label: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+        });
+        actions_toast(ui, "Pinned to sidebar", Some(path.display().to_string()));
+    }
+    match tally_core::xdg::write_bookmarks(&bookmarks) {
+        Ok(()) => ui.bookmarks = bookmarks,
+        Err(e) => toast(ui, "Could not update bookmarks", Some(e.to_string())),
+    }
+}
+
+fn actions_toast(ui: &mut Ui, title: &str, detail: Option<String>) {
+    toast(ui, title, detail);
+}
+
+pub fn confirm_new_folder(ui: &mut Ui) {
+    let Some(Dialog::NewFolder { edit, parent }) = &ui.dialog else {
+        return;
+    };
+    let name = edit.text.trim().to_string();
+    let Some(path) = parent.native_path().map(Path::to_path_buf) else {
+        return;
+    };
+    if name.is_empty() {
+        return;
+    }
+    ui.dialog = None;
+    let id = ui
+        .services
+        .submit_operation(ui.id, Operation::CreateDir { parent: path, name });
+    track_job(ui, id, "New Folder");
+}
+
+pub fn confirm_new_file(ui: &mut Ui) {
+    let Some(Dialog::NewFile { edit, parent }) = &ui.dialog else {
+        return;
+    };
+    let name = edit.text.trim().to_string();
+    let Some(path) = parent.native_path().map(Path::to_path_buf) else {
+        return;
+    };
+    if name.is_empty() {
+        return;
+    }
+    ui.dialog = None;
+    let id = ui.services.submit_operation(
+        ui.id,
+        Operation::CreateFile {
+            parent: path,
+            name,
+            contents: Vec::new(),
+        },
+    );
+    track_job(ui, id, "New File");
+}
+
+pub fn confirm_rename(ui: &mut Ui) {
+    let Some(Dialog::Rename {
+        edit,
+        target,
+        original,
+        ..
+    }) = &ui.dialog
+    else {
+        return;
+    };
+    let name = edit.text.trim().to_string();
+    let target = target.clone();
+    let original = original.clone();
+    ui.dialog = None;
+    if name.is_empty() || name == original {
+        return;
+    }
+    let id = ui
+        .services
+        .submit_operation(ui.id, Operation::Rename { path: target, name });
+    track_job(ui, id, "Rename");
+}
+
+pub fn confirm_delete(ui: &mut Ui, permanent: bool) {
+    let paths = match &ui.dialog {
+        Some(Dialog::ConfirmDelete { paths, .. }) => paths.clone(),
+        _ => return,
+    };
+    ui.dialog = None;
+    if paths.is_empty() {
+        return;
+    }
+    let op = if permanent {
+        Operation::Delete { paths }
+    } else {
+        Operation::Trash { paths }
+    };
+    let id = ui.services.submit_operation(ui.id, op);
+    track_job(ui, id, if permanent { "Delete" } else { "Move to Trash" });
+}
+
+pub fn confirm_batch_rename(ui: &mut Ui) {
+    let Some(Dialog::BatchRename {
+        find,
+        replace,
+        regex,
+        keep_ext,
+    }) = &ui.dialog
+    else {
+        return;
+    };
+    let find = find.text.clone();
+    let replace = replace.text.clone();
+    let regex_mode = *regex;
+    let keep_ext = *keep_ext;
+    let selected: Vec<PathBuf> = ui.pane().selection.iter().cloned().collect();
+    ui.dialog = None;
+    let mut pairs = Vec::new();
+    for path in selected {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let (stem, ext) = if keep_ext {
+            match name.rfind('.') {
+                Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+                _ => (name.clone(), String::new()),
+            }
+        } else {
+            (name.clone(), String::new())
+        };
+        let renamed = if regex_mode {
+            match regex::Regex::new(&find) {
+                Ok(re) => re.replace_all(&stem, replace.as_str()).into_owned(),
+                Err(e) => {
+                    toast(ui, "Invalid regular expression", Some(e.to_string()));
+                    return;
+                }
+            }
+        } else if find.is_empty() {
+            stem.clone()
+        } else {
+            stem.replace(&find, &replace)
+        };
+        let new_name = format!("{renamed}{ext}");
+        if new_name != name {
+            if let Some(parent) = path.parent().map(Path::to_path_buf) {
+                pairs.push((path, parent.join(new_name)));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    let id = ui
+        .services
+        .submit_operation(ui.id, Operation::BatchRename { pairs });
+    track_job(ui, id, "Batch Rename");
+}
+
+pub fn open_properties(ui: &mut Ui, path: PathBuf) {
+    let Some(entry) = ui.pane().entry(&path).cloned() else {
+        return;
+    };
+    let info = if entry.is_dir_like() {
+        None
+    } else {
+        Some(tally_core::thumbnails::media_info(&entry.path))
+    };
+    ui.dialog = Some(Dialog::Properties { entry, info });
+}
+
+pub fn open_with_dialog(ui: &mut Ui) {
+    let paths = selected_paths(ui);
+    if paths.is_empty() {
+        return;
+    }
+    let apps = tally_core::xdg::apps_for(&paths[0], &tally_core::xdg::desktop_entries());
+    ui.open_with_apps = apps;
+    ui.dialog = Some(Dialog::OpenWith { paths });
+}
+
+pub fn open_terminal(ui: &mut Ui, path: PathBuf) {
+    let config = ui.services.config();
+    if let Err(e) = tally_core::xdg::open_terminal(&path, &config.general.terminal_command) {
+        toast(ui, "Could not open a terminal", Some(e.to_string()));
+    }
+}
+
+pub fn restore_selection(ui: &mut Ui) {
+    let entries: Vec<tally_core::Entry> =
+        ui.pane().selected_entries().into_iter().cloned().collect();
+    for entry in entries {
+        if let Err(e) = tally_core::trash::restore_entry(&entry) {
+            toast(ui, "Could not restore", Some(e.to_string()));
+        }
+    }
+    ui.start_listing();
+}
+
+pub fn empty_trash(ui: &mut Ui) {
+    let items = tally_core::trash::list_items().unwrap_or_default();
+    let size: u64 = items.iter().map(|i| i.size).sum();
+    ui.dialog = Some(Dialog::EmptyTrash {
+        count: items.len(),
+        size,
+    });
+}
+
+pub fn extract_to_dialog(ui: &mut Ui) {
+    if let Location::Archive(a) = ui.pane().location.clone() {
+        let stem = a
+            .source
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Extracted".into());
+        let dest = a.source.parent().unwrap_or(Path::new("/")).join(stem);
+        let members: Vec<String> = ui
+            .pane()
+            .selection
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        ui.dialog = Some(Dialog::ExtractTo {
+            path: TextEdit::new(dest.display().to_string()),
+            archive: a.source,
+            members: (!members.is_empty()).then_some(members),
+        });
+        return;
+    }
+    let paths = selected_paths(ui);
+    let Some(path) = paths.first().cloned() else {
+        return;
+    };
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Extracted".into());
+    let dest = path.parent().unwrap_or(Path::new("/")).join(stem);
+    ui.dialog = Some(Dialog::ExtractTo {
+        path: TextEdit::new(dest.display().to_string()),
+        archive: path,
+        members: None,
+    });
+}
+
+pub fn confirm_extract_to(ui: &mut Ui) {
+    let Some(Dialog::ExtractTo {
+        path,
+        archive,
+        members,
+    }) = &ui.dialog
+    else {
+        return;
+    };
+    let dest = PathBuf::from(path.text.trim());
+    let archive = archive.clone();
+    let members = members.clone();
+    ui.dialog = None;
+    if dest.as_os_str().is_empty() {
+        return;
+    }
+    let id = ui.services.submit_operation(
+        ui.id,
+        Operation::Extract {
+            archive,
+            members,
+            dest,
+            password: None,
+        },
+    );
+    track_job(ui, id, "Extract");
+}
+
+pub fn confirm_compress(ui: &mut Ui) {
+    let Some(Dialog::Compress {
+        name,
+        format,
+        compression,
+        password,
+        sources,
+        ..
+    }) = &ui.dialog
+    else {
+        return;
+    };
+    let name = name.text.trim().to_string();
+    let format = *format;
+    let compression = *compression;
+    let password = (!password.text.is_empty()).then(|| password.text.clone());
+    let sources = sources.clone();
+    let Some(parent) = ui.pane().location.native_path().map(Path::to_path_buf) else {
+        toast(ui, "Compress needs a local folder", None);
+        return;
+    };
+    if name.is_empty() {
+        return;
+    }
+    let suffix = match format {
+        ArchiveFormat::Zip => ".zip",
+        ArchiveFormat::Tar => ".tar",
+        ArchiveFormat::TarGz => ".tar.gz",
+        ArchiveFormat::SevenZip => ".7z",
+        _ => ".zip",
+    };
+    let name = if name.ends_with(suffix) {
+        name
+    } else {
+        format!("{name}{suffix}")
+    };
+    let dest = parent.join(name);
+    ui.dialog = None;
+    let id = ui.services.submit_operation(
+        ui.id,
+        Operation::Compress {
+            sources,
+            dest,
+            format,
+            compression,
+            password,
+        },
+    );
+    track_job(ui, id, "Compress");
+}
+
+pub fn confirm_archive_password(ui: &mut Ui) {
+    let Some(Dialog::Password { action, edit }) = &ui.dialog else {
+        return;
+    };
+    let password = edit.text.clone();
+    let pending = match action {
+        PendingArchive::Extract {
+            archive,
+            members,
+            dest,
+        } => Operation::Extract {
+            archive: archive.clone(),
+            members: members.clone(),
+            dest: dest.clone(),
+            password: Some(password),
+        },
+    };
+    ui.dialog = None;
+    let id = ui.services.submit_operation(ui.id, pending);
+    track_job(ui, id, "Extract");
+}
+
+pub fn drop_files(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, files: &[PathBuf]) {
+    if files.is_empty() {
+        return;
+    }
+    let Some(pane) = ui.find_pane(pane_id) else {
+        return;
+    };
+    let dest = target
+        .filter(|p| p.is_dir())
+        .or_else(|| pane.location.native_path().map(Path::to_path_buf));
+    let Some(dest) = dest else {
+        toast(ui, "Drops need a local folder", None);
+        return;
+    };
+    match ui.services.config().general.drop_action {
+        tally_core::config::DropAction::Menu => {
+            ui.dialog = Some(Dialog::Drop {
+                paths: files.to_vec(),
+                dest,
+            })
+        }
+        tally_core::config::DropAction::Copy => {
+            let id = ui.services.submit_operation(
+                ui.id,
+                Operation::Copy {
+                    paths: files.to_vec(),
+                    dest,
+                },
+            );
+            track_job(ui, id, "Copy");
+        }
+        tally_core::config::DropAction::Move => {
+            let id = ui.services.submit_operation(
+                ui.id,
+                Operation::Move {
+                    paths: files.to_vec(),
+                    dest,
+                },
+            );
+            track_job(ui, id, "Move");
+        }
+    }
+}
+
+pub fn confirm_drop(ui: &mut Ui, copy: bool) {
+    let Some(Dialog::Drop { paths, dest }) = &ui.dialog else {
+        return;
+    };
+    let paths = paths.clone();
+    let dest = dest.clone();
+    ui.dialog = None;
+    let op = if copy {
+        Operation::Copy { paths, dest }
+    } else {
+        Operation::Move { paths, dest }
+    };
+    let id = ui.services.submit_operation(ui.id, op);
+    track_job(ui, id, if copy { "Copy" } else { "Move" });
+}
+
+pub fn run_program(ui: &mut Ui, path: PathBuf, terminal: bool) {
+    let config = ui.services.config();
+    let result = if terminal {
+        tally_core::xdg::run_in_terminal(&path, &config.general.terminal_command)
+    } else {
+        tally_core::xdg::run_program(&path)
+    };
+    if let Err(e) = result {
+        toast(
+            ui,
+            if terminal {
+                "Could not run in a terminal"
+            } else {
+                "Could not run the program"
+            },
+            Some(e.to_string()),
+        );
+    }
+}
+
+pub fn create_link(ui: &mut Ui, hard: bool) {
+    let paths = selected_paths(ui);
+    let mut ops = Vec::new();
+    for target in paths {
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "item".into());
+        let parent = target.parent().unwrap_or(Path::new("/"));
+        let link = tally_core::operations::unique_path(&parent.join(format!("{name} (link)")));
+        ops.push(Operation::CreateLink { target, link, hard });
+    }
+    if ops.is_empty() {
+        return;
+    }
+    for op in ops {
+        let id = ui.services.submit_operation(ui.id, op);
+        track_job(ui, id, "Create Link");
+    }
+}
+
+pub fn remove_recent(ui: &mut Ui) {
+    let paths = selected_paths(ui);
+    if let Err(e) = tally_core::recent::remove(&paths) {
+        toast(ui, "Could not update recent files", Some(e.to_string()));
+    }
+    ui.start_listing();
+}
+
+pub fn clear_recent(ui: &mut Ui) {
+    if let Err(e) = tally_core::recent::clear() {
+        toast(ui, "Could not clear recent files", Some(e.to_string()));
+    }
+    ui.start_listing();
+}
+
+pub fn open_scripts_dialog(ui: &mut Ui) {
+    let paths = selected_paths(ui);
+    ui.dialog = Some(Dialog::Scripts { paths });
+}
+
+pub fn open_scripts_folder(ui: &mut Ui) {
+    let dir = tally_core::xdg::scripts_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = tally_core::xdg::open_default(&dir);
+    let _ = ui;
+}
+
+pub fn run_custom_script(ui: &mut Ui, script: tally_core::xdg::Script, paths: Vec<PathBuf>) {
+    let cwd = ui
+        .pane()
+        .location
+        .native_path()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
+    if let Err(e) = tally_core::xdg::run_script(&script, &paths, &cwd) {
+        toast(ui, "Could not run the script", Some(e.to_string()));
+    }
+}
+
+pub fn confirm_empty_trash(ui: &mut Ui) {
+    ui.dialog = None;
+    let id = ui.services.submit_operation(ui.id, Operation::EmptyTrash);
+    track_job(ui, id, "Empty Trash");
+}
+
+pub fn resolve_conflict(ui: &mut Ui, choice: ConflictChoice) {
+    let apply = match &ui.dialog {
+        Some(Dialog::Conflict { apply_to_all, .. }) => *apply_to_all,
+        _ => false,
+    };
+    if apply {
+        ui.conflict_default = Some(choice);
+    }
+    for (_, _, reply, _) in ui.conflicts.drain(..) {
+        let _ = reply.send(choice);
+    }
+    ui.dialog = None;
+}
+
+pub fn confirm_unlock(ui: &mut Ui) {
+    let Some(Dialog::Unlock { drive, edit, .. }) = &ui.dialog else {
+        return;
+    };
+    let drive = drive.clone();
+    let passphrase = edit.text.clone();
+    match tally_core::mounts::unlock(&drive, &passphrase) {
+        Ok(path) => {
+            ui.dialog = None;
+            ui.navigate(Location::local(path), true);
+        }
+        Err(e) => {
+            if let Some(Dialog::Unlock { error, .. }) = &mut ui.dialog {
+                *error = Some(e.to_string());
+            }
+        }
+    }
+}
+
+pub struct Command {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub category: &'static str,
+    pub shortcut: &'static str,
+}
+
+pub const COMMANDS: &[Command] = &[
+    Command {
+        id: "back",
+        label: "Back",
+        category: "Navigation",
+        shortcut: "Alt+Left",
+    },
+    Command {
+        id: "forward",
+        label: "Forward",
+        category: "Navigation",
+        shortcut: "Alt+Right",
+    },
+    Command {
+        id: "up",
+        label: "Parent folder",
+        category: "Navigation",
+        shortcut: "Alt+Up",
+    },
+    Command {
+        id: "home",
+        label: "Home folder",
+        category: "Navigation",
+        shortcut: "Alt+Home",
+    },
+    Command {
+        id: "refresh",
+        label: "Refresh",
+        category: "Navigation",
+        shortcut: "F5",
+    },
+    Command {
+        id: "goto",
+        label: "Go to location",
+        category: "Navigation",
+        shortcut: "Ctrl+Shift+P",
+    },
+    Command {
+        id: "search",
+        label: "Search files",
+        category: "Navigation",
+        shortcut: "Ctrl+F",
+    },
+    Command {
+        id: "edit-location",
+        label: "Edit location",
+        category: "Navigation",
+        shortcut: "Ctrl+L",
+    },
+    Command {
+        id: "new-tab",
+        label: "New tab",
+        category: "Tabs",
+        shortcut: "Ctrl+T",
+    },
+    Command {
+        id: "close-tab",
+        label: "Close tab",
+        category: "Tabs",
+        shortcut: "Ctrl+W",
+    },
+    Command {
+        id: "next-tab",
+        label: "Next tab",
+        category: "Tabs",
+        shortcut: "Ctrl+Tab",
+    },
+    Command {
+        id: "previous-tab",
+        label: "Previous tab",
+        category: "Tabs",
+        shortcut: "Ctrl+Shift+Tab",
+    },
+    Command {
+        id: "split",
+        label: "Toggle split view",
+        category: "Tabs",
+        shortcut: "F3",
+    },
+    Command {
+        id: "close-pane",
+        label: "Close pane",
+        category: "Tabs",
+        shortcut: "Ctrl+Alt+W",
+    },
+    Command {
+        id: "switch-pane",
+        label: "Switch pane",
+        category: "Tabs",
+        shortcut: "F6",
+    },
+    Command {
+        id: "new-window",
+        label: "New window",
+        category: "Windows",
+        shortcut: "Ctrl+N",
+    },
+    Command {
+        id: "open",
+        label: "Open",
+        category: "Files",
+        shortcut: "Return",
+    },
+    Command {
+        id: "glance",
+        label: "Quick Look",
+        category: "Files",
+        shortcut: "Space",
+    },
+    Command {
+        id: "open-with",
+        label: "Open with…",
+        category: "Files",
+        shortcut: "",
+    },
+    Command {
+        id: "open-terminal",
+        label: "Open terminal here",
+        category: "Files",
+        shortcut: "F4",
+    },
+    Command {
+        id: "rename",
+        label: "Rename",
+        category: "Files",
+        shortcut: "F2",
+    },
+    Command {
+        id: "new-folder",
+        label: "New folder",
+        category: "Files",
+        shortcut: "Ctrl+Shift+N",
+    },
+    Command {
+        id: "new-file",
+        label: "New file",
+        category: "Files",
+        shortcut: "Ctrl+Alt+N",
+    },
+    Command {
+        id: "cut",
+        label: "Cut",
+        category: "Files",
+        shortcut: "Ctrl+X",
+    },
+    Command {
+        id: "copy",
+        label: "Copy",
+        category: "Files",
+        shortcut: "Ctrl+C",
+    },
+    Command {
+        id: "paste",
+        label: "Paste",
+        category: "Files",
+        shortcut: "Ctrl+V",
+    },
+    Command {
+        id: "trash",
+        label: "Move to Trash",
+        category: "Files",
+        shortcut: "Delete",
+    },
+    Command {
+        id: "delete",
+        label: "Delete permanently",
+        category: "Files",
+        shortcut: "Shift+Delete",
+    },
+    Command {
+        id: "properties",
+        label: "Properties",
+        category: "Files",
+        shortcut: "Alt+Return",
+    },
+    Command {
+        id: "compress",
+        label: "Compress…",
+        category: "Archives",
+        shortcut: "",
+    },
+    Command {
+        id: "extract-here",
+        label: "Extract here",
+        category: "Archives",
+        shortcut: "",
+    },
+    Command {
+        id: "extract-to",
+        label: "Extract to…",
+        category: "Archives",
+        shortcut: "",
+    },
+    Command {
+        id: "select-all",
+        label: "Select all",
+        category: "Selection",
+        shortcut: "Ctrl+A",
+    },
+    Command {
+        id: "invert-selection",
+        label: "Invert selection",
+        category: "Selection",
+        shortcut: "Ctrl+Shift+I",
+    },
+    Command {
+        id: "clear-selection",
+        label: "Clear selection",
+        category: "Selection",
+        shortcut: "Escape",
+    },
+    Command {
+        id: "hidden",
+        label: "Show hidden files",
+        category: "View",
+        shortcut: "Ctrl+H",
+    },
+    Command {
+        id: "grid",
+        label: "Grid view",
+        category: "View",
+        shortcut: "Ctrl+1",
+    },
+    Command {
+        id: "list",
+        label: "List view",
+        category: "View",
+        shortcut: "Ctrl+2",
+    },
+    Command {
+        id: "miller",
+        label: "Columns view",
+        category: "View",
+        shortcut: "Ctrl+3",
+    },
+    Command {
+        id: "zoom-in",
+        label: "Zoom in",
+        category: "View",
+        shortcut: "Ctrl+Plus",
+    },
+    Command {
+        id: "zoom-out",
+        label: "Zoom out",
+        category: "View",
+        shortcut: "Ctrl+Minus",
+    },
+    Command {
+        id: "zoom-reset",
+        label: "Reset zoom",
+        category: "View",
+        shortcut: "Ctrl+0",
+    },
+    Command {
+        id: "sidebar",
+        label: "Toggle sidebar",
+        category: "View",
+        shortcut: "F9",
+    },
+    Command {
+        id: "preview",
+        label: "Toggle preview",
+        category: "View",
+        shortcut: "F8",
+    },
+    Command {
+        id: "undo",
+        label: "Undo",
+        category: "History",
+        shortcut: "Ctrl+Z",
+    },
+    Command {
+        id: "redo",
+        label: "Redo",
+        category: "History",
+        shortcut: "Ctrl+Shift+Z",
+    },
+    Command {
+        id: "settings",
+        label: "Settings",
+        category: "App",
+        shortcut: "Ctrl+,",
+    },
+    Command {
+        id: "shortcuts",
+        label: "Keyboard shortcuts",
+        category: "App",
+        shortcut: "F1",
+    },
+    Command {
+        id: "palette",
+        label: "Command palette",
+        category: "App",
+        shortcut: "Ctrl+P",
+    },
+    Command {
+        id: "quit",
+        label: "Quit Tally",
+        category: "App",
+        shortcut: "Ctrl+Q",
+    },
+];
+
+pub fn default_shortcut(id: &str) -> Option<&'static str> {
+    COMMANDS
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.shortcut)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn run_command(ui: &mut Ui, id: &str) {
+    match id {
+        "back" => ui.go_back(),
+        "forward" => ui.go_forward(),
+        "up" => ui.go_up(),
+        "home" => go_home(ui),
+        "refresh" => refresh(ui),
+        "goto" => ui.goto = Some(crate::goto::GotoState::new()),
+        "search" => {
+            ui.search_open = true;
+            ui.search_edit.focused = true;
+            ui.focus = FocusArea::Search;
+        }
+        "edit-location" => {
+            ui.location_edit = Some(TextEdit::new(ui.pane().location.display_path()));
+            ui.focus = FocusArea::Location;
+        }
+        "new-tab" => {
+            let location = ui.pane().location.clone();
+            ui.add_tab(location);
+        }
+        "close-tab" => ui.close_tab(ui.active_tab),
+        "next-tab" => {
+            ui.active_tab = (ui.active_tab + 1) % ui.tabs.len();
+            ui.update_window_info();
+        }
+        "previous-tab" => {
+            ui.active_tab = (ui.active_tab + ui.tabs.len() - 1) % ui.tabs.len();
+            ui.update_window_info();
+        }
+        "split" => ui.toggle_split(),
+        "close-pane" => {
+            let tab = ui.tab_mut();
+            if tab.panes.len() > 1 {
+                tab.panes.truncate(1);
+                tab.active = 0;
+            }
+            ui.update_window_info();
+        }
+        "switch-pane" => ui.switch_pane(),
+        "new-window" => new_window(ui, ui.pane().location.clone()),
+        "open" => {
+            if let Some(path) = ui.pane().cursor.clone() {
+                open_entry(ui, path, Default::default());
+            }
+        }
+        "glance" => open_glance(ui),
+        "open-with" => open_with_dialog(ui),
+        "open-terminal" => {
+            if let Some(path) = ui.pane().location.native_path().map(Path::to_path_buf) {
+                open_terminal(ui, path);
+            }
+        }
+        "rename" => start_rename(ui),
+        "new-folder" => new_folder(ui),
+        "new-file" => new_file(ui),
+        "cut" => copy_selection(ui, true),
+        "copy" => copy_selection(ui, false),
+        "paste" => paste(ui),
+        "trash" => trash_selection(ui),
+        "delete" => delete_selection(ui),
+        "properties" => {
+            if let Some(path) = ui.pane().cursor.clone() {
+                open_properties(ui, path);
+            }
+        }
+        "compress" => compress_dialog(ui),
+        "extract-here" => extract_here(ui),
+        "extract-to" => extract_to_dialog(ui),
+        "select-all" => ui.pane_mut().select_all(),
+        "invert-selection" => ui.pane_mut().invert_selection(),
+        "clear-selection" => ui.pane_mut().clear_selection(),
+        "hidden" => toggle_hidden(ui),
+        "grid" => set_view(ui, ViewMode::Grid),
+        "list" => set_view(ui, ViewMode::List),
+        "miller" => set_view(ui, ViewMode::Miller),
+        "zoom-in" => zoom(ui, 16.0),
+        "zoom-out" => zoom(ui, -16.0),
+        "zoom-reset" => zoom_reset(ui),
+        "sidebar" => toggle_sidebar(ui),
+        "preview" => toggle_preview(ui),
+        "undo" => {
+            if let Some(id) = ui
+                .services
+                .submit_history(ui.id, crate::services::HistoryDirection::Undo)
+            {
+                track_job(ui, id, "Undo");
+            }
+        }
+        "redo" => {
+            if let Some(id) = ui
+                .services
+                .submit_history(ui.id, crate::services::HistoryDirection::Redo)
+            {
+                track_job(ui, id, "Redo");
+            }
+        }
+        "settings" => show_settings(ui, None),
+        "shortcuts" => show_settings(ui, Some(6)),
+        "palette" => ui.palette = Some(crate::palette::PaletteState::new()),
+        "quit" => ui.services.push_command(crate::services::AppCommand::Quit),
+        _ => {}
+    }
+}
+
+pub fn cancel_chooser(ui: &mut Ui) {
+    if let Some(chooser) = ui.chooser.take() {
+        let _ = chooser.reply.send(crate::services::PortalResponse {
+            cancelled: true,
+            uris: Vec::new(),
+            choices: Vec::new(),
+        });
+        ui.chooser_mode = false;
+        if let Some((tabs, active)) = ui.chooser_saved_tabs.take() {
+            ui.tabs = tabs;
+            ui.active_tab = active.min(ui.tabs.len().saturating_sub(1));
+        }
+    }
+}
+
+pub fn accept_chooser(ui: &mut Ui) {
+    let Some(chooser) = ui.chooser.take() else {
+        return;
+    };
+    let current = ui.pane().location.clone();
+    let mut uris: Vec<String> = if chooser.request.directory {
+        let selected = ui.pane().selection.iter().find(|p| p.is_dir()).cloned();
+        vec![selected.map_or_else(|| current.uri(), |p| tally_core::location::file_uri(&p))]
+    } else if chooser.request.multiple {
+        ui.pane()
+            .selection
+            .iter()
+            .filter(|p| !p.is_dir())
+            .map(|p| tally_core::location::file_uri(p))
+            .collect()
+    } else {
+        let path = ui
+            .pane()
+            .selection
+            .iter()
+            .find(|p| !p.is_dir())
+            .cloned()
+            .or_else(|| ui.pane().cursor.clone());
+        path.iter()
+            .filter(|p| !p.is_dir())
+            .map(|p| tally_core::location::file_uri(p))
+            .collect()
+    };
+    if chooser.request.save {
+        let name = chooser.name.text.trim();
+        if !name.is_empty() {
+            let path = current.native_path().unwrap_or(Path::new("/")).join(name);
+            uris = vec![tally_core::location::file_uri(&path)];
+        }
+    }
+    if chooser.request.directory && uris.is_empty() {
+        uris = vec![current.uri()];
+    }
+    let _ = chooser.reply.send(crate::services::PortalResponse {
+        cancelled: false,
+        uris,
+        choices: Vec::new(),
+    });
+    ui.chooser_mode = false;
+    if let Some((tabs, active)) = ui.chooser_saved_tabs.take() {
+        ui.tabs = tabs;
+        ui.active_tab = active.min(ui.tabs.len().saturating_sub(1));
+    }
+}
+
+pub fn new_window(ui: &mut Ui, location: Location) {
+    if ui.services.config().general.single_window {
+        ui.add_tab(location);
+    } else {
+        crate::windows::open_new_window(ui, location);
+    }
+}
+
+pub fn open_in_other_pane(ui: &mut Ui, location: Location) {
+    if ui.tab().panes.len() == 1 {
+        ui.toggle_split();
+    }
+    ui.tab_mut().active = (ui.tab().active + 1) % ui.tab().panes.len();
+    ui.navigate(location, true);
+}
+
+pub fn open_in_new_tab(ui: &mut Ui, location: Location, background: bool) {
+    let current = ui.active_tab;
+    ui.add_tab(location);
+    if background {
+        ui.active_tab = current;
+        ui.update_window_info();
+    }
+}

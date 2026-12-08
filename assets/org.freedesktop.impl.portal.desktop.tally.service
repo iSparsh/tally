@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.tally
+Exec=tally --portal-only
+SystemdService=tally-portal.service
