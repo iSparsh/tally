@@ -146,6 +146,33 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                 }
             }
         }
+        crate::services::Event::PaletteSearch { generation, event } => {
+            let near = s
+                .pane()
+                .location
+                .native_path()
+                .map(|path| path.to_path_buf());
+            if let Some(palette) = s.palette.as_mut() {
+                if palette.generation == generation {
+                    match event {
+                        tally_core::search::SearchEvent::Batch(mut entries) => {
+                            palette.files.append(&mut entries);
+                            crate::palette::sort_files(&mut palette.files, near.as_deref());
+                            palette.files.truncate(crate::palette::STREAM_LIMIT);
+                        }
+                        tally_core::search::SearchEvent::Done { .. } => {
+                            palette.files_done = true;
+                            palette.files_loading = false;
+                        }
+                        tally_core::search::SearchEvent::Failed(_) => {
+                            palette.files_done = true;
+                            palette.files_loading = false;
+                        }
+                        tally_core::search::SearchEvent::Progress { .. } => {}
+                    }
+                }
+            }
+        }
         crate::services::Event::Search {
             pane,
             generation,

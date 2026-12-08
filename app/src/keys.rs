@@ -34,6 +34,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.palette.is_some() || s.goto.is_some() {
         if matches!(&ev.key, Key::Escape) {
+            s.services.cancel_palette_search();
             s.palette = None;
             s.goto = None;
             return true;
@@ -175,7 +176,9 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if mods.shift {
             s.goto = Some(crate::goto::GotoState::new());
         } else {
-            s.palette = Some(crate::palette::PaletteState::new());
+            s.palette = Some(crate::palette::PaletteState::new(
+                s.services.config().general.palette_search,
+            ));
         }
         return true;
     }

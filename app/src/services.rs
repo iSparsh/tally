@@ -36,6 +36,10 @@ pub enum Event {
         generation: u64,
         event: SearchEvent,
     },
+    PaletteSearch {
+        generation: u64,
+        event: SearchEvent,
+    },
     Thumbnail {
         path: PathBuf,
         large: bool,
@@ -197,6 +201,7 @@ pub struct Services {
     thumb_done: Mutex<HashSet<(PathBuf, bool)>>,
     size_done: Mutex<HashSet<PathBuf>>,
     searches: Mutex<HashMap<u64, SearchControl>>,
+    palette_search: Mutex<Option<SearchControl>>,
     op_controls: Mutex<HashMap<u64, OpControl>>,
     pub history: Mutex<History>,
     history_pending: Mutex<HashMap<u64, (HistoryDirection, HistoryAction)>>,
@@ -373,6 +378,7 @@ impl Services {
             thumb_done: Mutex::new(HashSet::new()),
             size_done: Mutex::new(HashSet::new()),
             searches: Mutex::new(HashMap::new()),
+            palette_search: Mutex::new(None),
             op_controls: Mutex::new(HashMap::new()),
             history: Mutex::new(History::default()),
             history_pending: Mutex::new(HashMap::new()),
@@ -588,6 +594,45 @@ impl Services {
             })
             .ok();
         control
+    }
+
+    pub fn start_palette_search(
+        &self,
+        window: u64,
+        generation: u64,
+        root: PathBuf,
+        query: String,
+        opts: SearchOptions,
+    ) {
+        let control = SearchControl::default();
+        if let Some(previous) = self.palette_search.lock().replace(control.clone()) {
+            previous.cancel();
+        }
+        let services = SERVICES.get().cloned().unwrap_or_else(Services::global);
+        let cancel = control.cancel.clone();
+        std::thread::Builder::new()
+            .name("tally-palette-search".into())
+            .spawn(move || {
+                let (tx, rx) = unbounded();
+                let worker = std::thread::spawn(move || {
+                    search::run(root, query, opts, SearchControl { cancel }, tx)
+                });
+                while let Ok(event) = rx.recv() {
+                    let done = matches!(event, SearchEvent::Done { .. } | SearchEvent::Failed(_));
+                    services.push(window, Event::PaletteSearch { generation, event });
+                    if done {
+                        break;
+                    }
+                }
+                let _ = worker.join();
+            })
+            .ok();
+    }
+
+    pub fn cancel_palette_search(&self) {
+        if let Some(control) = self.palette_search.lock().take() {
+            control.cancel();
+        }
     }
 
     pub fn cancel_search(&self, pane: u64) {

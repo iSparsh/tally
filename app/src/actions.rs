@@ -793,6 +793,8 @@ pub fn run_search(ui: &mut Ui) {
                     },
                     max_results: 20_000,
                     max_depth: 0,
+                    skip: Vec::new(),
+                    priority: Vec::new(),
                 },
             );
         }
@@ -1809,6 +1811,11 @@ pub fn default_shortcut(id: &str) -> Option<&'static str> {
 }
 
 pub fn run_command(ui: &mut Ui, id: &str) {
+    {
+        let mut state = ui.services.state.lock();
+        state.remember_command(id, 8);
+    }
+    ui.services.save_state();
     match id {
         "back" => ui.go_back(),
         "forward" => ui.go_forward(),
@@ -1907,7 +1914,11 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         }
         "settings" => show_settings(ui, None),
         "shortcuts" => show_settings(ui, Some(7)),
-        "palette" => ui.palette = Some(crate::palette::PaletteState::new()),
+        "palette" => {
+            ui.palette = Some(crate::palette::PaletteState::new(
+                ui.services.config().general.palette_search,
+            ))
+        }
         "quit" => ui.services.push_command(crate::services::AppCommand::Quit),
         _ => {}
     }

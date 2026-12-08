@@ -16,6 +16,7 @@ pub struct State {
     pub sidebar_hidden: Vec<String>,
     pub sidebar_separators: BTreeMap<String, String>,
     pub recent_locations: Vec<String>,
+    pub recent_commands: Vec<String>,
     pub last_chooser_folder: Option<String>,
     pub folder_views: BTreeMap<String, FolderView>,
     pub column_widths: BTreeMap<String, f32>,
@@ -30,6 +31,7 @@ impl Default for State {
             sidebar_hidden: Vec::new(),
             sidebar_separators: BTreeMap::new(),
             recent_locations: Vec::new(),
+            recent_commands: Vec::new(),
             last_chooser_folder: None,
             folder_views: BTreeMap::new(),
             column_widths: BTreeMap::new(),
@@ -111,6 +113,12 @@ impl State {
         self.recent_locations.retain(|l| l != &uri);
         self.recent_locations.insert(0, uri);
         self.recent_locations.truncate(limit.max(1));
+    }
+
+    pub fn remember_command(&mut self, id: &str, limit: usize) {
+        self.recent_commands.retain(|c| c != id);
+        self.recent_commands.insert(0, id.to_string());
+        self.recent_commands.truncate(limit.max(1));
     }
 
     pub fn recent_decoded(&self, limit: usize) -> Vec<Location> {

@@ -248,7 +248,9 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             MenuItem::new("Command palette")
                 .shortcut("Ctrl+P")
                 .on_select(|s: &mut Ui| {
-                    s.palette = Some(crate::palette::PaletteState::new());
+                    s.palette = Some(crate::palette::PaletteState::new(
+                        s.services.config().general.palette_search,
+                    ));
                     s.menus.main_open = false;
                 }),
         )

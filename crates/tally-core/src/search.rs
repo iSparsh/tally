@@ -13,6 +13,8 @@ pub struct SearchOptions {
     pub list: ListOptions,
     pub max_results: usize,
     pub max_depth: usize,
+    pub skip: Vec<PathBuf>,
+    pub priority: Vec<PathBuf>,
 }
 
 impl Default for SearchOptions {
@@ -21,6 +23,8 @@ impl Default for SearchOptions {
             list: ListOptions::default(),
             max_results: 20_000,
             max_depth: 0,
+            skip: Vec::new(),
+            priority: Vec::new(),
         }
     }
 }
@@ -67,9 +71,31 @@ pub fn run(
     let mut scanned = 0usize;
     let mut batch = Vec::new();
     let mut found = 0usize;
+    let skip = opts.skip.clone();
+    let priority = opts.priority.clone();
     let walker = jwalk::WalkDir::new(&root)
         .skip_hidden(!opts.list.show_hidden)
         .follow_links(opts.list.follow_links)
+        .process_read_dir(move |_, _, _, children| {
+            children.retain(|child| match child {
+                Ok(entry) => !skip.iter().any(|skipped| entry.path() == *skipped),
+                Err(_) => true,
+            });
+            children.sort_by_key(|child| match child {
+                Ok(entry) => {
+                    let path = entry.path();
+                    if priority
+                        .iter()
+                        .any(|near| near.starts_with(&path) || path.starts_with(near))
+                    {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(_) => 2,
+            });
+        })
         .max_depth(if opts.max_depth == 0 {
             usize::MAX
         } else {
