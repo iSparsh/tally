@@ -317,14 +317,20 @@ fn restart_files(s: &mut Ui) {
                 .collect(),
             _ => Vec::new(),
         },
-        priority: match scope {
-            PaletteSearch::Computer => near.into_iter().collect(),
-            _ => Vec::new(),
-        },
+        priority: near.into_iter().collect(),
+        respect_ignore: true,
     };
     let window = s.id;
     s.services
         .start_palette_search(window, generation, root, query, opts);
+}
+
+pub fn open(s: &mut Ui) {
+    let scope = s.services.config().general.palette_search;
+    s.palette = Some(PaletteState::new(scope));
+    if let Some(root) = search_root(s, scope) {
+        s.services.prewarm_palette_index(root);
+    }
 }
 
 pub fn query_changed(s: &mut Ui) {
@@ -335,13 +341,19 @@ pub fn query_changed(s: &mut Ui) {
 }
 
 pub fn cycle_scope(s: &mut Ui) {
-    if let Some(palette) = s.palette.as_mut() {
+    let scope = if let Some(palette) = s.palette.as_mut() {
         palette.scope = match palette.scope {
             PaletteSearch::Folder => PaletteSearch::Home,
             PaletteSearch::Home => PaletteSearch::Computer,
             PaletteSearch::Computer => PaletteSearch::Folder,
         };
         palette.selected = 0;
+        palette.scope
+    } else {
+        return;
+    };
+    if let Some(root) = search_root(s, scope) {
+        s.services.prewarm_palette_index(root);
     }
     restart_files(s);
 }
@@ -433,7 +445,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
     for (index, item) in matches.iter().enumerate() {
         if item.category != last_category {
             last_category = &item.category;
-            list = list.child(section(k, item.category.clone()));
+            list = list.child(section(
+                k,
+                format!("palette-section-{}", item.category),
+                item.category.clone(),
+            ));
         }
         let active = index == selected;
         let row = row()
@@ -471,7 +487,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         list = list.child(row);
     }
     if !files.is_empty() || palette.files_loading {
-        list = list.child(section(k, "Files".into()));
+        list = list.child(section(k, "palette-section-files".into(), "Files".into()));
     }
     for (offset, entry) in files.iter().enumerate() {
         let index = matches.len() + offset;
@@ -557,9 +573,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
     ));
 }
 
-fn section(k: &Kit, label: String) -> El {
-    text(label.clone())
-        .key(format!("palette-section-{label}"))
+fn section(k: &Kit, key: String, label: String) -> El {
+    text(label)
+        .key(key)
         .font(k.ty.text_xsmall)
         .color(k.c.text_faint)
         .px(8.0)

@@ -176,9 +176,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if mods.shift {
             s.goto = Some(crate::goto::GotoState::new());
         } else {
-            s.palette = Some(crate::palette::PaletteState::new(
-                s.services.config().general.palette_search,
-            ));
+            crate::palette::open(s);
         }
         return true;
     }

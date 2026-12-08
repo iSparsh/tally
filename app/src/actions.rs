@@ -795,6 +795,7 @@ pub fn run_search(ui: &mut Ui) {
                     max_depth: 0,
                     skip: Vec::new(),
                     priority: Vec::new(),
+                    respect_ignore: true,
                 },
             );
         }
@@ -1914,11 +1915,7 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         }
         "settings" => show_settings(ui, None),
         "shortcuts" => show_settings(ui, Some(7)),
-        "palette" => {
-            ui.palette = Some(crate::palette::PaletteState::new(
-                ui.services.config().general.palette_search,
-            ))
-        }
+        "palette" => crate::palette::open(ui),
         "quit" => ui.services.push_command(crate::services::AppCommand::Quit),
         _ => {}
     }

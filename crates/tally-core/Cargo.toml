@@ -13,6 +13,7 @@ serde_ignored.workspace = true
 dirs.workspace = true
 walkdir.workspace = true
 jwalk.workspace = true
+ignore.workspace = true
 chrono.workspace = true
 crossbeam-channel.workspace = true
 percent-encoding.workspace = true

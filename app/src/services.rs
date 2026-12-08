@@ -7,6 +7,11 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::{Sender, unbounded};
 use parking_lot::{Mutex, RwLock};
 
+use fff_search::{
+    FFFMode, FilePicker, FilePickerOptions, FuzzySearchOptions, PaginationArgs, QueryParser,
+    SharedFilePicker, SharedFrecency,
+};
+
 use tally_core::agent::WindowDef;
 use tally_core::archive::{self, ArchiveFormat, Compression};
 use tally_core::config::{Config, ThumbnailPolicy};
@@ -23,6 +28,11 @@ use tally_core::trash;
 use walkdir;
 
 pub static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+const PALETTE_INDEX_CACHE: usize = 4;
+const PALETTE_INDEX_WAIT: Duration = Duration::from_secs(8);
+const PALETTE_INDEX_POLL: Duration = Duration::from_millis(150);
+const PALETTE_INDEX_LIMIT: usize = 200;
 
 #[derive(Debug)]
 pub enum Event {
@@ -202,6 +212,7 @@ pub struct Services {
     size_done: Mutex<HashSet<PathBuf>>,
     searches: Mutex<HashMap<u64, SearchControl>>,
     palette_search: Mutex<Option<SearchControl>>,
+    palette_indexes: Mutex<Vec<(PathBuf, SharedFilePicker)>>,
     op_controls: Mutex<HashMap<u64, OpControl>>,
     pub history: Mutex<History>,
     history_pending: Mutex<HashMap<u64, (HistoryDirection, HistoryAction)>>,
@@ -379,6 +390,7 @@ impl Services {
             size_done: Mutex::new(HashSet::new()),
             searches: Mutex::new(HashMap::new()),
             palette_search: Mutex::new(None),
+            palette_indexes: Mutex::new(Vec::new()),
             op_controls: Mutex::new(HashMap::new()),
             history: Mutex::new(History::default()),
             history_pending: Mutex::new(HashMap::new()),
@@ -596,6 +608,134 @@ impl Services {
         control
     }
 
+    fn palette_index(&self, root: &Path) -> Option<SharedFilePicker> {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let mut indexes = self.palette_indexes.lock();
+        if let Some((_, picker)) = indexes.iter().find(|(path, _)| path == &root) {
+            return Some(picker.clone());
+        }
+        let shared = SharedFilePicker::default();
+        let options = FilePickerOptions {
+            base_path: root.to_string_lossy().into_owned(),
+            mode: FFFMode::Neovim,
+            watch: true,
+            enable_fs_root_scanning: true,
+            enable_home_dir_scanning: true,
+            ..FilePickerOptions::default()
+        };
+        if let Err(error) =
+            FilePicker::new_with_shared_state(shared.clone(), SharedFrecency::default(), options)
+        {
+            tracing::warn!("palette index for {}: {error}", root.display());
+            return None;
+        }
+        indexes.push((root, shared.clone()));
+        while indexes.len() > PALETTE_INDEX_CACHE {
+            indexes.remove(0);
+        }
+        Some(shared)
+    }
+
+    pub fn prewarm_palette_index(&self, root: PathBuf) {
+        if root == Path::new("/") {
+            return;
+        }
+        let services = SERVICES.get().cloned().unwrap_or_else(Services::global);
+        std::thread::spawn(move || {
+            services.palette_index(&root);
+        });
+    }
+
+    fn run_indexed_palette(
+        &self,
+        window: u64,
+        generation: u64,
+        root: &Path,
+        query: &str,
+        opts: &SearchOptions,
+        cancel: &AtomicBool,
+    ) -> bool {
+        let Some(shared) = self.palette_index(root) else {
+            return false;
+        };
+        let deadline = Instant::now() + PALETTE_INDEX_WAIT;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return true;
+            }
+            if shared.wait_for_scan(PALETTE_INDEX_POLL) || Instant::now() >= deadline {
+                break;
+            }
+        }
+        let Ok(guard) = shared.read() else {
+            return false;
+        };
+        let Some(picker) = guard.as_ref() else {
+            return false;
+        };
+        let parser = QueryParser::default();
+        let parsed = parser.parse(query);
+        let found = picker.fuzzy_search_mixed(
+            &parsed,
+            None,
+            FuzzySearchOptions {
+                max_threads: 0,
+                current_file: None,
+                pagination: PaginationArgs {
+                    offset: 0,
+                    limit: opts.max_results.min(PALETTE_INDEX_LIMIT),
+                },
+                ..FuzzySearchOptions::default()
+            },
+        );
+        let total = found.items.len();
+        let mut entries = Vec::new();
+        for (rank, item) in found.items.iter().enumerate() {
+            let path = match item {
+                fff_search::MixedItemRef::File(file) => {
+                    file.absolute_path(picker, picker.base_path())
+                }
+                fff_search::MixedItemRef::Dir(dir) => {
+                    picker.base_path().join(dir.relative_path(picker))
+                }
+            };
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !opts.list.show_backups && name.ends_with('~') {
+                continue;
+            }
+            if !opts.list.show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let mut entry = tally_core::entry::Entry::from_path(&path, opts.list.follow_links);
+            entry.path = path;
+            entry.folder_items = Some((total - rank) as u64 * 1000);
+            entries.push(entry);
+        }
+        if !entries.is_empty() {
+            self.push(
+                window,
+                Event::PaletteSearch {
+                    generation,
+                    event: SearchEvent::Batch(entries),
+                },
+            );
+        }
+        self.push(
+            window,
+            Event::PaletteSearch {
+                generation,
+                event: SearchEvent::Done {
+                    scanned: found.total_files,
+                    elapsed: Duration::ZERO,
+                },
+            },
+        );
+        true
+    }
+
     pub fn start_palette_search(
         &self,
         window: u64,
@@ -613,6 +753,15 @@ impl Services {
         std::thread::Builder::new()
             .name("tally-palette-search".into())
             .spawn(move || {
+                if root != Path::new("/")
+                    && services
+                        .run_indexed_palette(window, generation, &root, &query, &opts, &cancel)
+                {
+                    return;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let (tx, rx) = unbounded();
                 let worker = std::thread::spawn(move || {
                     search::run(root, query, opts, SearchControl { cancel }, tx)

@@ -15,6 +15,7 @@ pub struct SearchOptions {
     pub max_depth: usize,
     pub skip: Vec<PathBuf>,
     pub priority: Vec<PathBuf>,
+    pub respect_ignore: bool,
 }
 
 impl Default for SearchOptions {
@@ -25,6 +26,7 @@ impl Default for SearchOptions {
             max_depth: 0,
             skip: Vec::new(),
             priority: Vec::new(),
+            respect_ignore: false,
         }
     }
 }
@@ -52,6 +54,148 @@ impl SearchControl {
     }
 }
 
+struct Scan<'a> {
+    query: &'a str,
+    opts: &'a SearchOptions,
+    control: &'a SearchControl,
+    events: &'a Sender<SearchEvent>,
+    scanned: usize,
+    batch: Vec<Entry>,
+    found: usize,
+}
+
+impl Scan<'_> {
+    fn consider(&mut self, path: &Path, name: &str) -> bool {
+        self.scanned += 1;
+        if self.scanned % 512 == 0 {
+            let _ = self.events.send(SearchEvent::Progress {
+                scanned: self.scanned,
+            });
+        }
+        if !self.opts.list.show_backups && name.ends_with('~') {
+            return false;
+        }
+        let Some(score) = fuzzy_score(name, self.query) else {
+            return false;
+        };
+        if !self.opts.list.show_hidden && name.starts_with('.') {
+            return false;
+        }
+        let mut entry = Entry::from_path(path, self.opts.list.follow_links);
+        entry.hidden = name.starts_with('.');
+        entry.path = path.to_path_buf();
+        entry.folder_items = Some(score as u64);
+        self.batch.push(entry);
+        self.found += 1;
+        if self.batch.len() >= 128 {
+            self.flush();
+        }
+        self.found >= self.opts.max_results
+    }
+
+    fn flush(&mut self) {
+        if !self.batch.is_empty() {
+            let _ = self
+                .events
+                .send(SearchEvent::Batch(std::mem::take(&mut self.batch)));
+        }
+    }
+
+    fn finish(mut self, started: Instant) {
+        self.flush();
+        let _ = self.events.send(SearchEvent::Done {
+            scanned: self.scanned,
+            elapsed: started.elapsed(),
+        });
+    }
+
+    fn walk_jwalk(&mut self, root: &Path) -> bool {
+        let skip = self.opts.skip.clone();
+        let priority = self.opts.priority.clone();
+        let max_depth = if self.opts.max_depth == 0 {
+            usize::MAX
+        } else {
+            self.opts.max_depth
+        };
+        let walker = jwalk::WalkDir::new(root)
+            .skip_hidden(!self.opts.list.show_hidden)
+            .follow_links(self.opts.list.follow_links)
+            .process_read_dir(move |_, _, _, children| {
+                children.retain(|child| match child {
+                    Ok(entry) => !skip.iter().any(|skipped| entry.path() == *skipped),
+                    Err(_) => true,
+                });
+                children.sort_by_key(|child| match child {
+                    Ok(entry) => {
+                        let path = entry.path();
+                        if priority
+                            .iter()
+                            .any(|near| near.starts_with(&path) || path.starts_with(near))
+                        {
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    Err(_) => 2,
+                });
+            })
+            .max_depth(max_depth)
+            .into_iter()
+            .filter_map(|entry| entry.ok());
+        for item in walker {
+            if self.control.cancelled() {
+                return true;
+            }
+            let path = item.path();
+            if path == root {
+                continue;
+            }
+            let name = item.file_name().to_string_lossy();
+            if self.consider(&path, &name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn walk_ignore(&mut self, root: &Path, skip: &[PathBuf]) -> bool {
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder
+            .hidden(!self.opts.list.show_hidden)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .ignore(true)
+            .parents(true)
+            .follow_links(self.opts.list.follow_links)
+            .max_depth(Some(if self.opts.max_depth == 0 {
+                usize::MAX
+            } else {
+                self.opts.max_depth
+            }));
+        let skip = skip.to_vec();
+        builder.filter_entry(move |entry| !skip.iter().any(|skipped| entry.path() == skipped));
+        for item in builder.build() {
+            if self.control.cancelled() {
+                return true;
+            }
+            let Ok(item) = item else {
+                continue;
+            };
+            if item.depth() == 0 {
+                continue;
+            }
+            let path = item.path();
+            let name = item.file_name().to_string_lossy();
+            if self.consider(path, &name) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub fn run(
     root: PathBuf,
     query: String,
@@ -68,90 +212,36 @@ pub fn run(
         });
         return;
     }
-    let mut scanned = 0usize;
-    let mut batch = Vec::new();
-    let mut found = 0usize;
-    let skip = opts.skip.clone();
-    let priority = opts.priority.clone();
-    let walker = jwalk::WalkDir::new(&root)
-        .skip_hidden(!opts.list.show_hidden)
-        .follow_links(opts.list.follow_links)
-        .process_read_dir(move |_, _, _, children| {
-            children.retain(|child| match child {
-                Ok(entry) => !skip.iter().any(|skipped| entry.path() == *skipped),
-                Err(_) => true,
-            });
-            children.sort_by_key(|child| match child {
-                Ok(entry) => {
-                    let path = entry.path();
-                    if priority
-                        .iter()
-                        .any(|near| near.starts_with(&path) || path.starts_with(near))
-                    {
-                        0
-                    } else {
-                        1
-                    }
-                }
-                Err(_) => 2,
-            });
-        })
-        .max_depth(if opts.max_depth == 0 {
-            usize::MAX
-        } else {
-            opts.max_depth
-        })
-        .into_iter()
-        .filter_map(|entry| entry.ok());
-    for item in walker {
-        if control.cancelled() {
-            if !batch.is_empty() {
-                let _ = events.send(SearchEvent::Batch(std::mem::take(&mut batch)));
+    let mut scan = Scan {
+        query: &query,
+        opts: &opts,
+        control: &control,
+        events: &events,
+        scanned: 0,
+        batch: Vec::new(),
+        found: 0,
+    };
+    if opts.respect_ignore {
+        let mut skip = opts.skip.clone();
+        let near = opts.priority.iter().find(|near| {
+            near.as_path() != root.as_path() && near.starts_with(&root) && near.exists()
+        });
+        if let Some(near) = near {
+            if scan.walk_ignore(near, &opts.skip) {
+                scan.finish(started);
+                return;
             }
-            let _ = events.send(SearchEvent::Done {
-                scanned,
-                elapsed: started.elapsed(),
-            });
+            skip.push(near.clone());
+        }
+        if scan.walk_ignore(&root, &skip) {
+            scan.finish(started);
             return;
         }
-        scanned += 1;
-        if scanned % 512 == 0 {
-            let _ = events.send(SearchEvent::Progress { scanned });
-        }
-        let path = item.path();
-        if path == root {
-            continue;
-        }
-        let name = item.file_name().to_string_lossy();
-        if !opts.list.show_backups && name.ends_with('~') {
-            continue;
-        }
-        let Some(score) = fuzzy_score(&name, &query) else {
-            continue;
-        };
-        if !opts.list.show_hidden && name.starts_with('.') {
-            continue;
-        }
-        let mut entry = Entry::from_path(&path, opts.list.follow_links);
-        entry.hidden = name.starts_with('.');
-        entry.path = path.clone();
-        entry.folder_items = Some(score as u64);
-        batch.push(entry);
-        found += 1;
-        if batch.len() >= 128 {
-            let _ = events.send(SearchEvent::Batch(std::mem::take(&mut batch)));
-        }
-        if found >= opts.max_results {
-            break;
-        }
+    } else if scan.walk_jwalk(&root) {
+        scan.finish(started);
+        return;
     }
-    if !batch.is_empty() {
-        let _ = events.send(SearchEvent::Batch(batch));
-    }
-    let _ = events.send(SearchEvent::Done {
-        scanned,
-        elapsed: started.elapsed(),
-    });
+    scan.finish(started);
 }
 
 pub fn fuzzy_score(name: &str, query: &str) -> Option<u32> {
@@ -266,5 +356,47 @@ mod integration_tests {
         }
         names.sort();
         assert_eq!(names, vec!["alpha.txt", "alphabet.md"]);
+    }
+
+    fn names_in(dir: &Path, respect_ignore: bool) -> Vec<String> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        run(
+            dir.to_path_buf(),
+            "txt".into(),
+            SearchOptions {
+                respect_ignore,
+                ..SearchOptions::default()
+            },
+            SearchControl::default(),
+            tx,
+        );
+        let mut names = Vec::new();
+        while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
+            if let SearchEvent::Batch(entries) = event {
+                names.extend(entries.into_iter().map(|e| e.name));
+            }
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn gitignored_paths_are_skipped_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(dir.path().join("visible.txt"), "a").unwrap();
+        std::fs::write(dir.path().join("node_modules/pkg/ignored.txt"), "b").unwrap();
+
+        assert_eq!(names_in(dir.path(), true), vec!["visible.txt"]);
+        assert_eq!(
+            names_in(dir.path(), false),
+            vec!["ignored.txt", "visible.txt"]
+        );
+        assert_eq!(
+            names_in(&dir.path().join("node_modules/pkg"), true),
+            vec!["ignored.txt"]
+        );
     }
 }
