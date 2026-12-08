@@ -20,15 +20,23 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     if pane.view == ViewMode::Miller {
         return miller(s, cx, pane, &config, focused);
     }
+    let columns = if pane.view == ViewMode::List {
+        let width = cx
+            .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
+            .map_or(760.0, |size| size[0]);
+        fitted_columns(&config, width)
+    } else {
+        Vec::new()
+    };
     let header = if pane.view == ViewMode::List {
-        list_header(s, &k, &config)
+        list_header(s, &k, &config, &columns)
     } else {
         el()
     };
     let body = if pane.view == ViewMode::Grid {
         grid(s, cx, pane, &k, &config, focused)
     } else {
-        list(s, pane, &k, &config, focused)
+        list(s, pane, &k, &config, &columns, focused)
     };
     let archive = archive_banner(s, pane, &k).map_or_else(el, |e| e);
     col()
@@ -43,7 +51,24 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         .child(body)
 }
 
-fn list_header(s: &Ui, k: &Kit, config: &Config) -> El {
+fn fitted_columns(config: &Config, width: f32) -> Vec<SortKey> {
+    let mut available = (width - 16.0 - 160.0).max(0.0);
+    let mut columns = Vec::new();
+    for key in config.columns.visible_columns() {
+        if key == SortKey::Name {
+            continue;
+        }
+        let column = config.columns.width(key).max(48.0) + 8.0;
+        if column > available {
+            break;
+        }
+        available -= column;
+        columns.push(key);
+    }
+    columns
+}
+
+fn list_header(s: &Ui, k: &Kit, config: &Config, columns: &[SortKey]) -> El {
     let pane = s.pane();
     let mut header = row()
         .key("list-header")
@@ -63,12 +88,7 @@ fn list_header(s: &Ui, k: &Kit, config: &Config) -> El {
         true,
     );
     header = header.child(name);
-    for key in config
-        .columns
-        .visible_columns()
-        .into_iter()
-        .filter(|k| *k != SortKey::Name)
-    {
+    for key in columns.iter().copied() {
         let width = config.columns.width(key).max(48.0);
         let cell = el()
             .w(width)
@@ -148,7 +168,7 @@ fn header_cell(
     }
 }
 
-fn list(_s: &Ui, pane: &Pane, k: &Kit, config: &Config, focused: bool) -> El {
+fn list(_s: &Ui, pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], focused: bool) -> El {
     if pane.loading && pane.rows.is_empty() {
         return col()
             .w_full()
@@ -166,6 +186,7 @@ fn list(_s: &Ui, pane: &Pane, k: &Kit, config: &Config, focused: bool) -> El {
     let icon_size = config.list_icon_size();
     let kit = k.clone();
     let cfg = config.clone();
+    let cols = columns.to_vec();
     let rows = col()
         .key(format!("{}-rows", pane.scroll_key_for()))
         .w_full()
@@ -197,6 +218,7 @@ fn list(_s: &Ui, pane: &Pane, k: &Kit, config: &Config, focused: bool) -> El {
                         &pane.entries[*index],
                         &kit,
                         &cfg,
+                        &cols,
                         icon_size,
                         focused,
                     ),
@@ -249,6 +271,7 @@ fn list_row(
     entry: &Entry,
     k: &Kit,
     config: &Config,
+    columns: &[SortKey],
     icon_size: f32,
     _focused: bool,
 ) -> El {
@@ -336,12 +359,7 @@ fn list_row(
         .child(entry_icon(s, entry, icon_size, false))
         .child(name_text(entry, k, config));
     r = r.child(name_cell);
-    for key in config
-        .columns
-        .visible_columns()
-        .into_iter()
-        .filter(|k| *k != SortKey::Name)
-    {
+    for key in columns.iter().copied() {
         let width = config.columns.width(key).max(48.0);
         r = r.child(
             el().w(width).child(
@@ -749,7 +767,7 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
 fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, focused: bool) -> El {
     let k = crate::view::kit_for(s, cx);
     if pane.miller.is_empty() {
-        return list(s, pane, &k, config, focused);
+        return list(s, pane, &k, config, &[], focused);
     }
     let icon_size = config.miller_icon_size();
     let mut columns = row().w_full().h_full().min_h(0.0);
