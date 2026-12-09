@@ -36,4 +36,7 @@ regex.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
+image.workspace = true
+tar.workspace = true
 tempfile = "3"

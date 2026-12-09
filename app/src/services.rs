@@ -64,6 +64,10 @@ pub enum Event {
         path: PathBuf,
         result: Result<String, String>,
     },
+    Picture {
+        path: PathBuf,
+        result: Result<tally_core::worker::Rgba, String>,
+    },
     Media {
         path: PathBuf,
         info: MediaInfo,
@@ -216,6 +220,11 @@ enum Job {
     Thumb(ThumbJob),
     Size(SizeJob),
     Text(TextJob),
+    Picture {
+        window: u64,
+        path: PathBuf,
+        px: u32,
+    },
     Media {
         window: u64,
         path: PathBuf,
@@ -616,6 +625,10 @@ impl Services {
             path,
             max_bytes,
         }));
+    }
+
+    pub fn request_picture(&self, window: u64, path: PathBuf, px: u32) {
+        let _ = self.jobs.send(Job::Picture { window, path, px });
     }
 
     pub fn request_media_info(&self, window: u64, path: PathBuf) {
@@ -1087,6 +1100,13 @@ impl Services {
                         result,
                     },
                 );
+            }
+            Job::Picture { window, path, px } => {
+                let result = guarded(|| {
+                    tally_core::worker::decode_image(&path, px).map_err(|e| e.to_string())
+                })
+                .and_then(|result| result);
+                self.push(window, Event::Picture { path, result });
             }
             Job::Media { window, path } => {
                 let info = guarded(|| thumbnails::media_info(&path)).unwrap_or_default();

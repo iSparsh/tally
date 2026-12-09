@@ -1,16 +1,18 @@
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, bail};
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use anyhow::{Context, Result};
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ImageFormat, Limits};
 
 use crate::config::ThumbnailPolicy;
 use crate::location::file_uri;
 use crate::process::{self, PROBE_STDOUT_BYTES};
 use crate::safe_fs;
+use crate::worker::{self, Rgba};
 
 pub const NORMAL: u32 = 256;
 pub const LARGE: u32 = 512;
@@ -26,6 +28,7 @@ const TOOL_STDOUT_BYTES: usize = 64 * 1024;
 const THUMBNAILER_CONFIG_BYTES: usize = 64 * 1024;
 const VIDEO_SEEK: &str = "00:00:01";
 const PROBE_BYTES: &str = "10000000";
+const JPEG_QUALITY: u8 = 90;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const SANDBOX_DIR_PREFIX: &str = ".sandbox";
 const SANDBOX_INPUT: &str = "/tmp/input";
@@ -139,36 +142,12 @@ pub fn thumbnail(
     }
 }
 
-fn image_limits() -> Limits {
+pub fn image_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_alloc = Some(IMAGE_MAX_ALLOC);
     limits.max_image_width = Some(IMAGE_MAX_SIDE);
     limits.max_image_height = Some(IMAGE_MAX_SIDE);
     limits
-}
-
-fn image_reader(path: &Path) -> Result<ImageReader<BufReader<fs::File>>> {
-    let file = safe_fs::open_regular(path)?;
-    Ok(ImageReader::new(BufReader::new(file)).with_guessed_format()?)
-}
-
-pub fn image_dimensions(path: &Path) -> Result<(u32, u32)> {
-    let mut reader = image_reader(path)?;
-    reader.limits(image_limits());
-    reader.into_dimensions().context("reading the image header")
-}
-
-pub fn decode_image(path: &Path) -> Result<DynamicImage> {
-    let (width, height) = image_dimensions(path)?;
-    if width > IMAGE_MAX_SIDE
-        || height > IMAGE_MAX_SIDE
-        || u64::from(width) * u64::from(height) > IMAGE_MAX_PIXELS
-    {
-        bail!("the image is too large to preview");
-    }
-    let mut reader = image_reader(path)?;
-    reader.limits(image_limits());
-    reader.decode().context("decoding the image")
 }
 
 fn prepare_output(path: &Path, large: bool) -> Result<PathBuf> {
@@ -179,16 +158,40 @@ fn prepare_output(path: &Path, large: bool) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn generate_image(path: &Path, large: bool) -> Result<Option<PathBuf>> {
-    let image = decode_image(path)?;
-    let size = if large { LARGE } else { NORMAL };
-    let thumb = image.thumbnail(size, size);
-    let out = prepare_output(path, large)?;
-    safe_fs::write_atomic(&out, |file| {
-        let mut writer = std::io::BufWriter::new(file);
-        thumb.write_to(&mut writer, ImageFormat::Png)?;
+pub fn write_rgba(rgba: Rgba, out: &Path) -> Result<()> {
+    let jpeg = out
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    let image = image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.pixels)
+        .context("the decoded image has the wrong size")?;
+    safe_fs::write_atomic(out, |file| {
+        let mut writer = BufWriter::new(file);
+        if jpeg {
+            let rgb = DynamicImage::ImageRgba8(image).into_rgb8();
+            JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY).encode_image(&rgb)?;
+        } else {
+            image.write_to(&mut writer, ImageFormat::Png)?;
+        }
+        writer.flush()?;
         Ok(())
-    })?;
+    })
+}
+
+pub fn settle(temp: &Path, out: &Path, max_px: u32) -> bool {
+    let settled = fs::symlink_metadata(temp)
+        .is_ok_and(|m| m.is_file() && m.len() <= THUMBNAIL_MAX_BYTES)
+        && worker::decode_image(temp, max_px)
+            .and_then(|rgba| write_rgba(rgba, out))
+            .is_ok();
+    let _ = fs::remove_file(temp);
+    settled
+}
+
+fn generate_image(path: &Path, large: bool) -> Result<Option<PathBuf>> {
+    let size = if large { LARGE } else { NORMAL };
+    let rgba = worker::decode_image(path, size)?;
+    let out = prepare_output(path, large)?;
+    write_rgba(rgba, &out)?;
     Ok(Some(out))
 }
 
@@ -205,9 +208,7 @@ fn generate_video(path: &Path, large: bool) -> Result<Option<PathBuf>> {
             .arg(&temp)
             .args(["-s", &size.to_string(), "-q", "8", "-f"]);
         let ran = process::run_limited(&mut command, process::TOOL_TIMEOUT, TOOL_STDOUT_BYTES);
-        if ran.is_ok_and(|o| o.status.success())
-            && safe_fs::publish_temp(&temp, &out, THUMBNAIL_MAX_BYTES)
-        {
+        if ran.is_ok_and(|o| o.status.success()) && settle(&temp, &out, size) {
             return Ok(Some(out));
         }
         let _ = fs::remove_file(&temp);
@@ -231,9 +232,7 @@ fn generate_video(path: &Path, large: bool) -> Result<Option<PathBuf>> {
             .args(["-frames:v", "1", "-vf", &format!("scale={size}:-2")])
             .arg(&temp);
         let ran = process::run_limited(&mut command, process::TOOL_TIMEOUT, TOOL_STDOUT_BYTES);
-        if ran.is_ok_and(|o| o.status.success())
-            && safe_fs::publish_temp(&temp, &out, THUMBNAIL_MAX_BYTES)
-        {
+        if ran.is_ok_and(|o| o.status.success()) && settle(&temp, &out, size) {
             return Ok(Some(out));
         }
         let _ = fs::remove_file(&temp);
@@ -264,9 +263,7 @@ fn generate_pdf(path: &Path, large: bool) -> Result<Option<PathBuf>> {
         .arg(process::path_arg(path))
         .arg(&prefix);
     let ran = process::run_limited(&mut command, process::TOOL_TIMEOUT, TOOL_STDOUT_BYTES);
-    if ran.is_ok_and(|o| o.status.success())
-        && safe_fs::publish_temp(&temp, &out, THUMBNAIL_MAX_BYTES)
-    {
+    if ran.is_ok_and(|o| o.status.success()) && settle(&temp, &out, size) {
         return Ok(Some(out));
     }
     let _ = fs::remove_file(&temp);
@@ -422,8 +419,7 @@ fn installed_thumbnailer(path: &Path, large: bool) -> Result<Option<PathBuf>> {
             };
             let work = safe_fs::create_private_dir(root, SANDBOX_DIR_PREFIX)?;
             let produced = run_thumbnailer(&bwrap, &exec, path, size, &work);
-            let published = matches!(&produced, Ok(Some(file))
-                if safe_fs::publish_temp(file, &out, THUMBNAIL_MAX_BYTES));
+            let published = matches!(&produced, Ok(Some(file)) if settle(file, &out, size));
             let _ = fs::remove_dir_all(&work);
             if published {
                 return Ok(Some(out));
@@ -459,7 +455,7 @@ pub fn media_info(path: &Path) -> MediaInfo {
         ..MediaInfo::default()
     };
     if mime.starts_with("image/") {
-        if let Ok((w, h)) = image_dimensions(path) {
+        if let Ok((w, h)) = worker::image_size(path) {
             info.width = Some(w);
             info.height = Some(h);
         }
@@ -687,11 +683,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wide = dir.path().join("wide.png");
         write_png(&wide, IMAGE_MAX_SIDE + 1, 1);
-        assert!(decode_image(&wide).is_err());
-        let fine = dir.path().join("fine.png");
-        write_png(&fine, 64, 32);
-        assert_eq!(decode_image(&fine).unwrap().width(), 64);
-        assert_eq!(image_dimensions(&fine).unwrap(), (64, 32));
+        assert!(worker::decode_image(&wide, LARGE).is_err());
+    }
+
+    #[test]
+    fn tool_output_is_redrawn_before_it_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".temp.png");
+        write_png(&temp, 1024, 512);
+        let out = dir.path().join("thumb.png");
+        assert!(settle(&temp, &out, NORMAL));
+        assert!(!temp.exists());
+        assert_eq!(image::image_dimensions(&out).unwrap(), (256, 128));
+        fs::write(&temp, "not an image").unwrap();
+        let rejected = dir.path().join("rejected.jpg");
+        assert!(!settle(&temp, &rejected, NORMAL));
+        assert!(!rejected.exists() && !temp.exists());
     }
 
     fn bwrap_usable() -> Option<PathBuf> {

@@ -22,6 +22,7 @@ use rune_theme_opencode::icons;
 use tally_core::Entry;
 use tally_core::entry::format_size;
 use tally_core::thumbnails::MediaInfo;
+use tally_core::worker::Rgba;
 
 use crate::actions;
 use crate::services::NEXT_ID;
@@ -41,8 +42,6 @@ const ARROW_GAP: f32 = 4.0;
 const ARTWORK_PX: u32 = 512;
 const TEXT_MAX_BYTES: usize = 512 * 1024;
 const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
-const IMAGE_MAX_SIDE: u32 = 16_384;
-const IMAGE_MAX_PIXELS: u64 = 100_000_000;
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_STDOUT_BYTES: usize = 64 * 1024;
 const PDF_ERROR: &str = "Could not render this page";
@@ -311,21 +310,30 @@ fn pdf_px(window: [f32; 2]) -> u32 {
 }
 
 fn prepare_image(ui: &mut Ui, entry: &Entry) {
-    let path = entry.path.clone();
-    let limits = rune::ImageLimits::new()
-        .with_max_source_side(IMAGE_MAX_SIDE)
-        .with_max_source_pixels(IMAGE_MAX_PIXELS);
-    let image = ui.services.images().file_scaled_with_limits(
-        &path,
-        preview_px(ui.window_size),
-        1.0,
-        limits,
-    );
-    if let Some(glance) = &mut ui.glance
-        && glance.entry.path == path
-    {
-        glance.content = GlanceContent::Image { image };
+    let loading = ui.glance.as_ref().is_some_and(|glance| {
+        glance.entry.path == entry.path && matches!(glance.content, GlanceContent::Loading)
+    });
+    if loading {
+        let px = preview_px(ui.window_size).round() as u32;
+        ui.services.request_picture(ui.id, entry.path.clone(), px);
     }
+}
+
+pub fn on_picture(ui: &mut Ui, path: &Path, result: Result<Rgba, String>) {
+    let Some(glance) = &mut ui.glance else { return };
+    if glance.entry.path != path {
+        return;
+    }
+    glance.content = match result {
+        Ok(rgba) => GlanceContent::Image {
+            image: ui
+                .services
+                .images()
+                .rgba(rgba.width, rgba.height, rgba.pixels),
+        },
+        Err(e) => GlanceContent::Error(e),
+    };
+    ui.services.wake();
 }
 
 fn natural_size(info: Option<&MediaInfo>, shown: &rune::Image) -> [f32; 2] {
@@ -1357,11 +1365,7 @@ fn render_pdf_page(path: &Path, stamp: Stamp, page: u32, px: u32) -> Result<Path
         .arg(&prefix);
     let ran = tally_core::process::run_limited(&mut command, PDF_RENDER_TIMEOUT, TOOL_STDOUT_BYTES);
     let rendered = ran.is_ok_and(|output| output.status.success())
-        && tally_core::safe_fs::publish_temp(
-            &temp,
-            &out,
-            tally_core::thumbnails::THUMBNAIL_MAX_BYTES,
-        );
+        && tally_core::thumbnails::settle(&temp, &out, px);
     if rendered {
         Ok(out)
     } else {
@@ -1414,11 +1418,7 @@ fn extract_artwork(path: &Path, stamp: Stamp) -> Option<PathBuf> {
         TOOL_STDOUT_BYTES,
     );
     let produced = ran.is_ok_and(|output| output.status.success())
-        && tally_core::safe_fs::publish_temp(
-            &temp,
-            &out,
-            tally_core::thumbnails::THUMBNAIL_MAX_BYTES,
-        );
+        && tally_core::thumbnails::settle(&temp, &out, ARTWORK_PX);
     if !produced {
         let _ = std::fs::remove_file(&temp);
     }

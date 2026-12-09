@@ -1,0 +1,369 @@
+use std::fs::File;
+use std::io::{Cursor, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use image::ImageReader;
+use serde::{Deserialize, Serialize};
+
+use crate::archive::{self, ArchiveFormat, Member};
+use crate::process::{self, Limits};
+use crate::safe_fs;
+use crate::thumbnails;
+
+pub const FLAG: &str = "--preview-worker";
+pub const IMAGE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const SIZE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const LIST_TIMEOUT: Duration = Duration::from_secs(40);
+pub const CPU_SECONDS: u64 = 30;
+pub const DATA_BYTES: u64 = 2 << 30;
+pub const OPEN_FILES: u64 = 32;
+pub const LIST_OUTPUT_BYTES: usize = 64 << 20;
+const HEADER_BYTES: usize = 8;
+const ERROR_CHARS: usize = 160;
+const STOPPED: &str = "The preview helper stopped while reading this file";
+
+const SYS_CREATE_RULESET: libc::c_long = 444;
+const SYS_RESTRICT_SELF: libc::c_long = 446;
+const CREATE_RULESET_VERSION: u32 = 1;
+const FS_ACCESS_BITS: [(i64, u32); 4] = [(1, 13), (2, 14), (3, 15), (5, 16)];
+const NET_ACCESS_ALL: u64 = 0b11;
+const SCOPE_ALL: u64 = 0b11;
+const NET_ABI: i64 = 4;
+const SCOPE_ABI: i64 = 6;
+
+pub type Decoder = fn(&[u8], u32) -> Result<Rgba>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rgba {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl Rgba {
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>, max_px: u32) -> Result<Rgba> {
+        let fits = (1..=max_px).contains(&width) && (1..=max_px).contains(&height);
+        if !fits || pixels.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+            bail!("the decoded image has the wrong size");
+        }
+        Ok(Rgba {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    fn encode(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER_BYTES + self.pixels.len());
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.pixels);
+        out
+    }
+
+    fn decode(mut bytes: Vec<u8>, max_px: u32) -> Result<Rgba> {
+        if bytes.len() < HEADER_BYTES {
+            bail!("the decoded image has the wrong size");
+        }
+        let width = u32::from_le_bytes(bytes[0..4].try_into()?);
+        let height = u32::from_le_bytes(bytes[4..8].try_into()?);
+        bytes.drain(..HEADER_BYTES);
+        Rgba::new(width, height, bytes, max_px)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum Job {
+    Image(u32),
+    Size,
+    List(ArchiveFormat),
+}
+
+impl Job {
+    fn timeout(self) -> Duration {
+        match self {
+            Job::Image(_) => IMAGE_TIMEOUT,
+            Job::Size => SIZE_TIMEOUT,
+            Job::List(_) => LIST_TIMEOUT,
+        }
+    }
+
+    fn max_output(self) -> usize {
+        match self {
+            Job::Image(px) => HEADER_BYTES + (px as usize).pow(2) * 4,
+            Job::Size => HEADER_BYTES,
+            Job::List(_) => LIST_OUTPUT_BYTES,
+        }
+    }
+
+    fn perform(self, input: File, decode: Decoder) -> Result<Vec<u8>> {
+        match self {
+            Job::Image(px) => Ok(decode(&read_capped(input)?, px)?.encode()),
+            Job::Size => {
+                let (w, h) = header_size(&read_capped(input)?)?;
+                Ok([w.to_le_bytes(), h.to_le_bytes()].concat())
+            }
+            Job::List(format) => Ok(serde_json::to_vec(&archive::read_members(input, format)?)?),
+        }
+    }
+}
+
+static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn enable(program: impl Into<PathBuf>) {
+    let _ = PROGRAM.set(program.into());
+}
+
+pub fn limits() -> Limits {
+    Limits {
+        cpu_seconds: Some(CPU_SECONDS),
+        data_bytes: Some(DATA_BYTES),
+        file_bytes: Some(0),
+        open_files: OPEN_FILES,
+        nice: process::NICE,
+    }
+}
+
+fn run(job: Job, path: &Path) -> Result<Vec<u8>> {
+    let input = safe_fs::open_regular(path)?;
+    match PROGRAM.get() {
+        Some(program) => run_program(program, job, input),
+        None => job.perform(input, decode_builtin),
+    }
+}
+
+fn run_program(program: &Path, job: Job, input: File) -> Result<Vec<u8>> {
+    let mut command = Command::new(program);
+    command.arg(FLAG).arg(serde_json::to_string(&job)?);
+    let output = process::run_with_input(
+        &mut command,
+        &limits(),
+        job.timeout(),
+        job.max_output(),
+        Stdio::from(input),
+    )
+    .map_err(|e| anyhow::anyhow!("{STOPPED}: {e}"))?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    if output.status.code().is_none() {
+        bail!(STOPPED);
+    }
+    let message: String = String::from_utf8_lossy(&output.stderr)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(ERROR_CHARS)
+        .collect();
+    if message.is_empty() {
+        bail!(STOPPED);
+    }
+    bail!(message)
+}
+
+pub fn decode_image(path: &Path, max_px: u32) -> Result<Rgba> {
+    Rgba::decode(run(Job::Image(max_px), path)?, max_px)
+}
+
+pub fn image_size(path: &Path) -> Result<(u32, u32)> {
+    let bytes = run(Job::Size, path)?;
+    let size = <[u8; HEADER_BYTES]>::try_from(bytes.as_slice()).context("reading the size")?;
+    let width = u32::from_le_bytes(size[0..4].try_into()?);
+    let height = u32::from_le_bytes(size[4..8].try_into()?);
+    Ok((width, height))
+}
+
+pub fn archive_members(path: &Path, format: ArchiveFormat) -> Result<Vec<Member>> {
+    let bytes = run(Job::List(format), path)?;
+    let members: Vec<Member> = serde_json::from_slice(&bytes).context("reading the listing")?;
+    if members.len() as u64 > archive::MAX_ENTRIES {
+        bail!("the archive has too many files to list");
+    }
+    Ok(members)
+}
+
+fn read_capped(input: File) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    input
+        .take(thumbnails::IMAGE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > thumbnails::IMAGE_MAX_BYTES {
+        bail!("the image is too large to preview");
+    }
+    Ok(bytes)
+}
+
+fn header_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(thumbnails::image_limits());
+    reader.into_dimensions().context("reading the image header")
+}
+
+pub fn decode_builtin(bytes: &[u8], max_px: u32) -> Result<Rgba> {
+    let (width, height) = header_size(bytes)?;
+    if u64::from(width) * u64::from(height) > thumbnails::IMAGE_MAX_PIXELS {
+        bail!("the image is too large to preview");
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(thumbnails::image_limits());
+    let image = reader.decode().context("decoding the image")?;
+    let image = if image.width().max(image.height()) > max_px {
+        image.thumbnail(max_px, max_px)
+    } else {
+        image
+    };
+    let rgba = image.into_rgba8();
+    Rgba::new(rgba.width(), rgba.height(), rgba.into_raw(), max_px)
+}
+
+#[repr(C)]
+struct RulesetAttr {
+    fs: u64,
+    net: u64,
+    scoped: u64,
+}
+
+pub fn lockdown() -> Result<bool> {
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            bail!(std::io::Error::last_os_error());
+        }
+    }
+    let abi = unsafe {
+        libc::syscall(
+            SYS_CREATE_RULESET,
+            std::ptr::null::<RulesetAttr>(),
+            0usize,
+            CREATE_RULESET_VERSION,
+        )
+    };
+    if abi < 1 {
+        return Ok(false);
+    }
+    let bits = FS_ACCESS_BITS
+        .iter()
+        .rev()
+        .find(|(since, _)| abi >= *since)
+        .map_or(13, |(_, bits)| *bits);
+    let attr = RulesetAttr {
+        fs: (1u64 << bits) - 1,
+        net: if abi >= NET_ABI { NET_ACCESS_ALL } else { 0 },
+        scoped: if abi >= SCOPE_ABI { SCOPE_ALL } else { 0 },
+    };
+    let size = if abi >= SCOPE_ABI {
+        size_of_val(&attr)
+    } else if abi >= NET_ABI {
+        2 * size_of::<u64>()
+    } else {
+        size_of::<u64>()
+    };
+    let fd = unsafe { libc::syscall(SYS_CREATE_RULESET, &attr, size, 0u32) };
+    if fd < 0 {
+        bail!(std::io::Error::last_os_error());
+    }
+    let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    if unsafe { libc::syscall(SYS_RESTRICT_SELF, ruleset.as_raw_fd(), 0u32) } != 0 {
+        bail!(std::io::Error::last_os_error());
+    }
+    Ok(true)
+}
+
+pub fn serve(args: &[String], decode: Decoder) -> i32 {
+    let outcome = (|| -> Result<Vec<u8>> {
+        let job: Job = serde_json::from_str(args.first().context("no job was given")?)?;
+        let input = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+        lockdown()?;
+        job.perform(input, decode)
+    })();
+    match outcome {
+        Ok(bytes) => {
+            let mut out = std::io::stdout().lock();
+            if out.write_all(&bytes).and_then(|()| out.flush()).is_err() {
+                return 1;
+            }
+            0
+        }
+        Err(e) => {
+            eprint!("{e:#}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    fn png(dir: &Path, width: u32, height: u32) -> PathBuf {
+        let path = dir.join("picture.png");
+        image::RgbaImage::new(width, height).save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_locked_down_process_cannot_open_files_or_run_programs() {
+        let mut command = Command::new("/bin/true");
+        unsafe {
+            command.pre_exec(move || {
+                if !lockdown().map_err(std::io::Error::other)? {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
+                }
+                let fd = libc::open(c"/etc/passwd".as_ptr(), libc::O_RDONLY);
+                if fd >= 0 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+                }
+                Ok(())
+            });
+        }
+        let error = command.spawn().map(|mut child| child.wait()).unwrap_err();
+        match error.raw_os_error() {
+            Some(libc::ENOSYS) => eprintln!("landlock is not available here"),
+            Some(code) => assert_eq!(code, libc::EACCES, "{error}"),
+            None => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn decoded_pixels_are_checked_against_their_size() {
+        assert!(Rgba::new(2, 2, vec![0; 16], 4).is_ok());
+        assert!(Rgba::new(2, 2, vec![0; 15], 4).is_err());
+        assert!(Rgba::new(8, 1, vec![0; 32], 4).is_err());
+        assert!(Rgba::decode(vec![255; 12], 4).is_err());
+    }
+
+    #[test]
+    fn images_shrink_to_the_requested_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let rgba = decode_image(&png(dir.path(), 300, 150), 100).unwrap();
+        assert_eq!((rgba.width, rgba.height), (100, 50));
+        assert_eq!(image_size(&png(dir.path(), 30, 20)).unwrap(), (30, 20));
+    }
+
+    #[test]
+    fn a_helper_that_crashes_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper");
+        std::fs::write(&helper, "#!/bin/sh\nkill -SEGV $$\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let input = File::open(png(dir.path(), 4, 4)).unwrap();
+        let error = run_program(&helper, Job::Image(64), input).unwrap_err();
+        assert_eq!(error.to_string(), STOPPED);
+    }
+
+    #[test]
+    fn a_helper_that_reports_a_failure_passes_it_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper");
+        std::fs::write(&helper, "#!/bin/sh\nprintf 'bad\\033[2Jfile' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let input = File::open(png(dir.path(), 4, 4)).unwrap();
+        let error = run_program(&helper, Job::Size, input).unwrap_err();
+        assert_eq!(error.to_string(), "bad[2Jfile");
+    }
+}
