@@ -6,6 +6,7 @@ use rune_theme_opencode::icons;
 
 use tally_core::entry::{GroupKey, SortKey};
 use tally_core::location::Location;
+use tally_core::mounts::Drive;
 
 use crate::actions;
 use crate::state::Ui;
@@ -21,6 +22,7 @@ pub struct Menus {
 pub struct ContextMenuState {
     pub point: PointerPress,
     pub target: Option<PathBuf>,
+    pub drive: Option<Drive>,
 }
 
 pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -240,7 +242,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             MenuItem::new("Go to location…")
                 .shortcut("Ctrl+Shift+P")
                 .on_select(|s: &mut Ui| {
-                    s.goto = Some(crate::goto::GotoState::new());
+                    crate::palette::open_folders(s);
                     s.menus.main_open = false;
                 }),
         )
@@ -297,11 +299,68 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     menu.build(k, layer)
 }
 
+fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: Drive) {
+    let compact = s.services.config().appearance.compact_menus;
+    let locked = drive.luks && drive.mountpoint.is_none();
+    let mut menu = Menu::new("drive-menu")
+        .open(true)
+        .at(point.x + 2.0, point.y + 2.0)
+        .padding(if compact { 2.0 } else { 6.0 })
+        .min_width(200.0)
+        .inner_border(0.0)
+        .on_close(|s: &mut Ui| s.context_menu = None);
+    let open_label = if locked {
+        "Unlock"
+    } else if drive.mountpoint.is_some() {
+        "Open"
+    } else {
+        "Mount"
+    };
+    menu = menu.item(MenuItem::new(open_label).on_select({
+        let drive = drive.clone();
+        move |s: &mut Ui| {
+            s.context_menu = None;
+            crate::sidebar::open_drive(s, drive.clone());
+        }
+    }));
+    if let Some(mountpoint) = drive.mountpoint.clone() {
+        menu = menu.item(
+            MenuItem::new("Open in New Tab").on_select(move |s: &mut Ui| {
+                actions::open_in_new_tab(s, Location::local(mountpoint.clone()), false);
+                s.context_menu = None;
+            }),
+        );
+    }
+    if drive.can_unmount() || drive.can_eject() {
+        menu = menu.separator();
+    }
+    if drive.can_unmount() {
+        menu = menu.item(MenuItem::new("Unmount").on_select({
+            let drive = drive.clone();
+            move |s: &mut Ui| {
+                s.context_menu = None;
+                actions::unmount_drive(s, drive.clone());
+            }
+        }));
+    }
+    if drive.can_eject() {
+        menu = menu.item(MenuItem::new("Eject").on_select(move |s: &mut Ui| {
+            s.context_menu = None;
+            actions::request_eject(s, drive.clone());
+        }));
+    }
+    menu.build(k, layer);
+}
+
 pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     let Some(context) = &s.context_menu else {
         return;
     };
     let point = context.point;
+    if let Some(drive) = context.drive.clone() {
+        drive_menu(s, k, layer, point, drive);
+        return;
+    }
     let target = context.target.clone();
     let compact = s.services.config().appearance.compact_menus;
     let icons_on = s.services.config().appearance.context_menu_icons;
@@ -470,8 +529,8 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     MenuItem::new("Rename")
                         .shortcut("F2")
                         .on_select(|s: &mut Ui| {
-                            actions::start_rename(s);
                             s.context_menu = None;
+                            actions::start_rename(s);
                         }),
                 )
                 .item(MenuItem::new("Create Link").on_select(|s: &mut Ui| {
@@ -623,8 +682,8 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 let mut item = MenuItem::new("New Folder")
                     .shortcut("Ctrl+Shift+N")
                     .on_select(|s: &mut Ui| {
-                        actions::new_folder(s);
                         s.context_menu = None;
+                        actions::new_folder(s);
                     });
                 if icons_on {
                     item = item.icon(&icons::FOLDER_ADD_LEFT);
@@ -635,8 +694,8 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 MenuItem::new("New File")
                     .shortcut("Ctrl+Alt+N")
                     .on_select(|s: &mut Ui| {
-                        actions::new_file(s);
                         s.context_menu = None;
+                        actions::new_file(s);
                     }),
             )
             .item(

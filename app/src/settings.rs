@@ -25,6 +25,8 @@ const ROW_PX: f32 = 12.0;
 const ROW_PY: f32 = 8.0;
 const ROW_MIN_H: f32 = 48.0;
 const ROW_GAP: f32 = 16.0;
+const HIGHLIGHT_HOLD: std::time::Duration = std::time::Duration::from_millis(1500);
+const HIGHLIGHT_FADE: rune::Spring = rune::tok::motion::CALM;
 
 fn title_style(k: &Kit) -> TextStyle {
     TextStyle {
@@ -45,6 +47,7 @@ pub struct SettingsState {
     pub recorders: HashMap<String, ShortcutRecorderState>,
     pub conflict_owner: HashMap<String, String>,
     pub saved_at: HashMap<String, std::time::Instant>,
+    pub highlight: Option<(String, std::time::Instant)>,
 }
 
 impl SettingsState {
@@ -65,6 +68,7 @@ impl SettingsState {
             recorders,
             conflict_owner: HashMap::new(),
             saved_at: HashMap::new(),
+            highlight: None,
         }
     }
 }
@@ -93,8 +97,97 @@ const TAB_ICONS: &[&rune::Icon] = &[
     &icons::SLIDERS,
 ];
 
+#[derive(Clone)]
+pub struct SettingItem {
+    pub tab: usize,
+    pub title: String,
+    pub description: String,
+    pub key: String,
+}
+
+impl SettingItem {
+    pub fn tab_label(&self) -> &'static str {
+        TABS[self.tab.min(TABS.len() - 1)].0
+    }
+}
+
+type CachedIndex = (std::sync::Arc<Config>, std::rc::Rc<Vec<SettingItem>>);
+
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<Vec<SettingItem>>> = const { std::cell::RefCell::new(None) };
+    static CAPTURE_TAB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FLASH: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static INDEX: std::cell::RefCell<Option<CachedIndex>> = const { std::cell::RefCell::new(None) };
+}
+
+fn setting_key(tab: usize, title: &str) -> String {
+    let slug: String = title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("setting-{tab}-{slug}")
+}
+
+pub fn setting_index(s: &Ui) -> std::rc::Rc<Vec<SettingItem>> {
+    let config = s.services.config();
+    if let Some(cached) = INDEX.with(|i| {
+        i.borrow()
+            .as_ref()
+            .filter(|(c, _)| std::sync::Arc::ptr_eq(c, &config))
+            .map(|(_, items)| items.clone())
+    }) {
+        return cached;
+    }
+    let state = SettingsState::new();
+    let k = rune_theme_opencode::kit(true);
+    CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    for tab in 0..TABS.len() {
+        let _ = tab_body(tab, s, k, "", &state);
+    }
+    let items = std::rc::Rc::new(CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default());
+    INDEX.with(|i| *i.borrow_mut() = Some((config, items.clone())));
+    items
+}
+
+pub fn reveal(s: &mut Ui, item: &SettingItem, tx: &mut Tx) {
+    actions::show_settings(s, Some(item.tab));
+    if let Some(state) = s.settings.as_mut() {
+        if !state.search.text.is_empty() {
+            state.search.replace_text("");
+            state.search.focused = false;
+        }
+        state.highlight = Some((item.key.clone(), std::time::Instant::now()));
+    }
+    tx.scroll_center(item.key.clone());
+}
+
+pub fn poll(s: &mut Ui, tx: &mut Tx) -> bool {
+    let Some(state) = s.settings.as_mut() else {
+        return false;
+    };
+    let Some((_, at)) = &state.highlight else {
+        return false;
+    };
+    let age = at.elapsed();
+    if age >= HIGHLIGHT_HOLD {
+        state.highlight = None;
+        tx.color_motion(HIGHLIGHT_FADE);
+        true
+    } else {
+        tx.wake_after(HIGHLIGHT_HOLD - age);
+        false
+    }
+}
+
 pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsState) -> El {
     let k = crate::view::kit_for(s, cx);
+    FLASH.with(|f| *f.borrow_mut() = settings.highlight.as_ref().map(|(key, _)| key.clone()));
     let query = settings.search.text.trim().to_lowercase();
 
     let mut nav = col()
@@ -118,7 +211,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                     .variant(IconButtonVariant::GhostMuted)
                     .help("Close settings")
                     .on_press(|s: &mut Ui| s.settings = None)
-                    .build(&k),
+                    .build(k),
             ),
     );
     nav = nav.child(
@@ -136,7 +229,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                     }
                     tx.focus("settings-search", true);
                 })
-                .build(&k),
+                .build(k),
         ),
     );
 
@@ -193,8 +286,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
 
     let content = if query.is_empty() {
         let (label, _) = TABS[settings.tab.min(TABS.len() - 1)];
-        let mut block = col().w_full().gap(8.0).child(heading(&k, label));
-        if let Some(body) = tab_body(settings.tab, s, &k, "", settings) {
+        let mut block = col().w_full().gap(8.0).child(heading(k, label));
+        if let Some(body) = tab_body(settings.tab, s, k, "", settings) {
             block = block.child(body);
         }
         block
@@ -202,7 +295,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         let mut results = col().w_full().gap(14.0);
         let mut found = 0;
         for (index, (label, _)) in TABS.iter().enumerate() {
-            if let Some(body) = tab_body(index, s, &k, &query, settings) {
+            if let Some(body) = tab_body(index, s, k, &query, settings) {
                 found += 1;
                 results = results.child(
                     col()
@@ -283,6 +376,7 @@ fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
+    CAPTURE_TAB.with(|t| t.set(index));
     match index {
         0 => general(s, k, query, settings),
         1 => appearance(s, k, query),
@@ -349,21 +443,23 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
     );
     p.choice(
         "When dropping files",
-        "Modifiers override this per drag.",
+        "Auto moves on the same disk and copies across disks. Ctrl copies, Shift moves.",
         SegmentedControl::new(
-            &["Ask", "Copy", "Move"],
+            &["Auto", "Ask", "Copy", "Move"],
             Some(match c.drop_action {
-                DropAction::Menu => 0,
-                DropAction::Copy => 1,
-                DropAction::Move => 2,
+                DropAction::Auto => 0,
+                DropAction::Menu => 1,
+                DropAction::Copy => 2,
+                DropAction::Move => 3,
             }),
         )
         .fit()
         .on_pick(|s: &mut Ui, i, _| {
             s.services.update_config(move |c| {
                 c.general.drop_action = match i {
-                    0 => DropAction::Menu,
-                    1 => DropAction::Copy,
+                    0 => DropAction::Auto,
+                    1 => DropAction::Menu,
+                    2 => DropAction::Copy,
                     _ => DropAction::Move,
                 }
             })
@@ -658,6 +754,15 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             s.services.update_config(|c| {
                 c.appearance.show_close_buttons = !c.appearance.show_close_buttons
             })
+        },
+    );
+    p.toggle(
+        "Window close button",
+        "Show a close button at the top right.",
+        c.show_window_close,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.appearance.show_window_close = !c.appearance.show_window_close)
         },
     );
     p.choice(
@@ -1886,6 +1991,7 @@ fn field_row(k: &Kit, title: &str, description: &str, field: El) -> El {
         .child(field)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn slider_row(
     k: &Kit,
     key: &str,
@@ -2089,19 +2195,20 @@ impl<'a> Panel<'a> {
         value: bool,
         toggle: impl Fn(&mut Ui) + 'static,
     ) {
-        if self.hit(title, description) {
-            self.section_rows
-                .push(toggle_row(self.k, title, description, value, toggle));
+        if let Some(key) = self.admit(title, description) {
+            let row = toggle_row(self.k, title, description, value, toggle);
+            self.push_row(key, row);
         }
     }
 
     fn choice(&mut self, title: &str, description: &str, control: El) {
-        if self.hit(title, description) {
-            self.section_rows
-                .push(choice_row(self.k, title, description, control));
+        if let Some(key) = self.admit(title, description) {
+            let row = choice_row(self.k, title, description, control);
+            self.push_row(key, row);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn slider(
         &mut self,
         key: &str,
@@ -2112,24 +2219,63 @@ impl<'a> Panel<'a> {
         unit: &str,
         on_change: impl Fn(&mut Ui, f32) + 'static,
     ) {
-        if self.hit(title, title) {
-            self.section_rows.push(slider_row(
-                self.k, key, title, min, max, value, unit, on_change,
-            ));
+        if let Some(row_key) = self.admit(title, "") {
+            let row = slider_row(self.k, key, title, min, max, value, unit, on_change);
+            self.push_row(row_key, row);
         }
     }
 
     fn field(&mut self, title: &str, description: &str, field: El) {
-        if self.hit(title, description) {
-            self.section_rows
-                .push(field_row(self.k, title, description, field));
+        if let Some(key) = self.admit(title, description) {
+            let row = field_row(self.k, title, description, field);
+            self.push_row(key, row);
         }
     }
 
     fn custom(&mut self, title: &str, description: &str, row: El) {
-        if self.hit(title, description) {
-            self.section_rows.push(row);
+        if let Some(key) = self.admit(title, description) {
+            self.push_row(key, row);
         }
+    }
+
+    fn admit(&mut self, title: &str, description: &str) -> Option<String> {
+        let tab = CAPTURE_TAB.with(|t| t.get());
+        let key = setting_key(tab, title);
+        let capturing = CAPTURE.with(|c| {
+            let mut c = c.borrow_mut();
+            match c.as_mut() {
+                Some(items) => {
+                    items.push(SettingItem {
+                        tab,
+                        title: title.to_owned(),
+                        description: description.to_owned(),
+                        key: key.clone(),
+                    });
+                    true
+                }
+                None => false,
+            }
+        });
+        if capturing || !self.hit(title, description) {
+            return None;
+        }
+        Some(key)
+    }
+
+    fn push_row(&mut self, key: String, row: El) {
+        let flashing = FLASH.with(|f| f.borrow().as_deref() == Some(key.as_str()));
+        self.section_rows.push(
+            col()
+                .key(key)
+                .w_full()
+                .radius(self.k.radius.md)
+                .fill(if flashing {
+                    self.k.selection()
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .child(row),
+        );
     }
 
     fn hit(&self, title: &str, description: &str) -> bool {

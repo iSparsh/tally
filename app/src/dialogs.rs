@@ -1,15 +1,126 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use rune::{Cx, El, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, Kit, SegmentedControl, TextInput};
-use rune_theme_opencode::icons;
+use rune::{Cx, El, Key, KeyEvent, ScrollSpec, col, el, row, text};
+use rune_kit::{
+    Button, ButtonVariant, Callout, Checkbox, DescriptionList, Dialog, Kit, ListRow,
+    SegmentedControl, TextInput,
+};
+use rune_theme_opencode::{file_icons, icons};
 
-use tally_core::archive::ArchiveFormat;
+use tally_core::archive::{ArchiveFormat, Compression};
 use tally_core::entry::{format_size, format_time};
 use tally_core::operations::ConflictChoice;
+use tally_core::xdg::AppEntry;
 
 use crate::actions;
-use crate::state::{Dialog as DialogState, PendingArchive, Ui};
+use crate::state::{Dialog as DialogState, Ui};
+
+const WIDTH_NARROW: f32 = 400.0;
+const WIDTH_WIDE: f32 = 520.0;
+const GAP: f32 = 12.0;
+const GAP_TIGHT: f32 = 8.0;
+const GAP_LABEL: f32 = 4.0;
+const SECTION_GAP: f32 = 16.0;
+const HEADER_ICON: f32 = 40.0;
+const APP_ICON: f32 = 24.0;
+const LIST_MAX_HEIGHT: f32 = 312.0;
+const LABEL_WIDTH: f32 = 96.0;
+const SUMMARY_NAMES: usize = 3;
+
+fn close(s: &mut Ui) {
+    s.dialog = None;
+}
+
+fn base(key: &str, title: &str, width: f32) -> Dialog {
+    Dialog::new(key.to_owned(), title.to_owned())
+        .open(true)
+        .width(width)
+        .fit()
+        .body_padded(true)
+        .on_close(close)
+}
+
+fn cancel_button(k: &Kit) -> El {
+    Button::new("Cancel")
+        .variant(ButtonVariant::Neutral)
+        .on_press(close)
+        .build(k)
+}
+
+fn action_button(
+    k: &Kit,
+    label: &str,
+    variant: ButtonVariant,
+    enabled: bool,
+    on_press: impl Fn(&mut Ui) + 'static,
+) -> El {
+    Button::new(label.to_owned())
+        .variant(variant)
+        .on_press(on_press)
+        .build(k)
+        .disabled(!enabled)
+}
+
+fn footer(buttons: Vec<El>) -> El {
+    let mut footer = row().w_full().justify_end().items_center().gap(GAP_TIGHT);
+    for button in buttons {
+        footer = footer.child(button);
+    }
+    footer
+}
+
+fn confirm_footer(
+    k: &Kit,
+    label: &str,
+    variant: ButtonVariant,
+    enabled: bool,
+    on_press: impl Fn(&mut Ui) + 'static,
+) -> El {
+    footer(vec![
+        cancel_button(k),
+        action_button(k, label, variant, enabled, on_press),
+    ])
+}
+
+fn body() -> El {
+    col().w_full().gap(GAP)
+}
+
+fn body_text(k: &Kit, value: impl Into<String>) -> El {
+    text(value.into())
+        .font(k.ty.ui)
+        .color(k.c.text_base)
+        .max_lines(3)
+}
+
+fn muted_text(k: &Kit, value: impl Into<String>) -> El {
+    text(value.into())
+        .font(k.ty.text_small)
+        .color(k.c.text_muted)
+        .max_lines(3)
+}
+
+fn labeled(k: &Kit, label: &str, child: El) -> El {
+    col()
+        .w_full()
+        .gap(GAP_LABEL)
+        .child(
+            text(label.to_owned())
+                .font(k.ty.text_small)
+                .color(k.c.text_muted),
+        )
+        .child(child)
+}
+
+fn error_callout(k: &Kit, message: &str) -> El {
+    Callout::danger().description(message.to_owned()).build(k)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let Some(dialog) = &s.dialog else {
@@ -20,162 +131,66 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     };
     let k = crate::view::kit_for(s, cx);
     match dialog {
-        DialogState::NewFolder { edit, parent } => {
-            let edit_el = TextInput::new(edit)
-                .label("Folder name")
-                .autofocus()
-                .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
-                    Some(DialogState::NewFolder { edit, .. }) => edit,
-                    _ => unreachable!(),
-                })
-                .on_submit(|s: &mut Ui, _| actions::confirm_new_folder(s))
-                .build(&k);
-            Dialog::new("new-folder", "New Folder")
-                .open(true)
-                .description(format!("in {}", parent.display_path()))
-                .width(420.0)
-                .fit()
-                .child(edit_el)
-                .footer(footer(
-                    &k,
-                    "Create",
-                    ButtonVariant::Submit,
-                    |s: &mut Ui| actions::confirm_new_folder(s),
-                    |s: &mut Ui| s.dialog = None,
-                ))
-                .on_close(|s: &mut Ui| s.dialog = None)
-                .build(&k, layer);
-        }
-        DialogState::NewFile { edit, parent } => {
-            let edit_el = TextInput::new(edit)
-                .label("File name")
-                .autofocus()
-                .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
-                    Some(DialogState::NewFile { edit, .. }) => edit,
-                    _ => unreachable!(),
-                })
-                .on_submit(|s: &mut Ui, _| actions::confirm_new_file(s))
-                .build(&k);
-            Dialog::new("new-file", "New File")
-                .open(true)
-                .description(format!("in {}", parent.display_path()))
-                .width(420.0)
-                .fit()
-                .child(edit_el)
-                .footer(footer(
-                    &k,
-                    "Create",
-                    ButtonVariant::Submit,
-                    |s: &mut Ui| actions::confirm_new_file(s),
-                    |s: &mut Ui| s.dialog = None,
-                ))
-                .on_close(|s: &mut Ui| s.dialog = None)
-                .build(&k, layer);
-        }
-        DialogState::Rename { edit, original, .. } => {
-            let edit_el = TextInput::new(edit)
-                .label(format!("Rename {original}"))
-                .autofocus()
-                .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
-                    Some(DialogState::Rename { edit, .. }) => edit,
-                    _ => unreachable!(),
-                })
-                .on_submit(|s: &mut Ui, _| actions::confirm_rename(s))
-                .build(&k);
-            Dialog::new("rename", "Rename")
-                .open(true)
-                .width(440.0)
-                .fit()
-                .child(edit_el)
-                .footer(footer(
-                    &k,
-                    "Rename",
-                    ButtonVariant::Submit,
-                    |s: &mut Ui| actions::confirm_rename(s),
-                    |s: &mut Ui| s.dialog = None,
-                ))
-                .on_close(|s: &mut Ui| s.dialog = None)
-                .build(&k, layer);
-        }
         DialogState::BatchRename { .. } => batch_rename(s, cx, layer),
         DialogState::ConfirmDelete { paths, permanent } => {
-            let title = if *permanent {
-                "Delete Permanently"
-            } else {
-                "Move to Trash"
-            };
-            let names = paths
-                .iter()
-                .take(6)
-                .map(|p| {
-                    p.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| p.display().to_string())
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let more = if paths.len() > 6 {
-                format!(" and {} more", paths.len() - 6)
-            } else {
-                String::new()
-            };
-            let description = if *permanent {
-                format!("{names}{more} will be removed permanently. This cannot be undone.")
-            } else {
-                format!("{names}{more} will be moved to Trash. You can undo this.")
-            };
             let permanent = *permanent;
-            Dialog::new("confirm-delete", title)
-                .description(description)
-                .width(460.0)
-                .fit()
+            let summary = summarize(paths);
+            let (title, label, detail) = if permanent {
+                ("Delete Permanently", "Delete", "This can't be undone.")
+            } else {
+                ("Move to Trash", "Trash", "You can undo this.")
+            };
+            let variant = if permanent {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Submit
+            };
+            base("confirm-delete", title, WIDTH_NARROW)
+                .child(
+                    body()
+                        .child(body_text(k, summary))
+                        .child(muted_text(k, detail)),
+                )
                 .footer(confirm_footer(
-                    &k,
-                    if permanent { "Delete" } else { "Trash" },
-                    permanent,
+                    k,
+                    label,
+                    variant,
+                    true,
                     move |s: &mut Ui| actions::confirm_delete(s, permanent),
-                    |s: &mut Ui| s.dialog = None,
                 ))
-                .on_close(|s: &mut Ui| s.dialog = None)
-                .build(&k, layer);
+                .build(k, layer);
         }
         DialogState::EmptyTrash { count, size } => {
-            let description = if *count == 0 {
-                "Trash is already empty.".to_string()
+            let empty = *count == 0;
+            let content = if empty {
+                body().child(body_text(k, "Trash is empty."))
             } else {
-                format!(
-                    "{count} items ({}) will be removed permanently. This cannot be undone.",
-                    format_size(*size)
-                )
+                body()
+                    .child(body_text(
+                        k,
+                        format!("{count} items, {}", format_size(*size)),
+                    ))
+                    .child(muted_text(k, "This can't be undone."))
             };
-            Dialog::new("empty-trash", "Empty Trash")
-                .open(true)
-                .description(description)
-                .width(440.0)
-                .fit()
+            base("empty-trash", "Empty Trash", WIDTH_NARROW)
+                .child(content)
                 .footer(confirm_footer(
-                    &k,
+                    k,
                     "Empty Trash",
-                    *count > 0,
-                    |s: &mut Ui| actions::confirm_empty_trash(s),
-                    |s: &mut Ui| s.dialog = None,
+                    ButtonVariant::Danger,
+                    !empty,
+                    actions::confirm_empty_trash,
                 ))
-                .on_close(|s: &mut Ui| s.dialog = None)
-                .build(&k, layer);
+                .build(k, layer);
         }
-        DialogState::Properties { entry, info } => properties(s, &k, layer, entry, info.as_ref()),
+        DialogState::Properties { entry, info } => properties(s, k, layer, entry, info.as_ref()),
         DialogState::Conflict {
             conflict,
             apply_to_all,
         } => conflict_dialog(s, cx, layer, conflict, *apply_to_all),
-        DialogState::Password { action, edit } => {
-            let title = match action {
-                PendingArchive::Extract { .. } => "Archive Password",
-                PendingArchive::Browse { .. } => "Archive Password",
-            };
-            let edit_el = TextInput::new(edit)
+        DialogState::Password { edit, .. } => {
+            let input = TextInput::new(edit)
                 .secure()
-                .label("Password")
                 .placeholder("Password")
                 .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
@@ -183,137 +198,101 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     _ => unreachable!(),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_archive_password(s))
-                .build(&k);
-            Dialog::new("archive-password", title)
-                .open(true)
-                .description("This archive is encrypted.")
-                .width(420.0)
-                .fit()
-                .child(edit_el)
-                .footer(footer(
-                    &k,
+                .build(k);
+            base("archive-password", "Archive Password", WIDTH_NARROW)
+                .child(body().child(input))
+                .footer(confirm_footer(
+                    k,
                     "Unlock",
                     ButtonVariant::Submit,
-                    |s: &mut Ui| actions::confirm_archive_password(s),
-                    |s: &mut Ui| s.dialog = None,
+                    true,
+                    actions::confirm_archive_password,
                 ))
-                .on_close(|s: &mut Ui| s.dialog = None)
-                .build(&k, layer);
+                .build(k, layer);
         }
         DialogState::Compress { .. } => compress(s, cx, layer),
         DialogState::ExtractTo { .. } => extract_to(s, cx, layer),
         DialogState::Unlock { .. } => unlock(s, cx, layer),
         DialogState::Eject { drive } => {
-            Dialog::new("eject-drive", "Eject Drive")
-                .open(true)
-                .description(format!(
-                    "Remove {} safely. Any open files on it must be closed first.",
-                    drive.name
-                ))
-                .width(440.0)
-                .fit()
-                .footer(footer(
-                    &k,
+            let drive = drive.clone();
+            let content = body()
+                .child(body_text(k, drive.name.clone()))
+                .child(muted_text(k, "Close any open files first."));
+            base("eject-drive", "Eject Drive", WIDTH_NARROW)
+                .child(content)
+                .footer(confirm_footer(
+                    k,
                     "Eject",
                     ButtonVariant::Submit,
-                    {
-                        let drive = drive.clone();
-                        move |s: &mut Ui| {
-                            actions::eject_drive(s, drive.clone());
-                            s.dialog = None;
-                        }
+                    true,
+                    move |s: &mut Ui| {
+                        actions::eject_drive(s, drive.clone());
+                        s.dialog = None;
                     },
-                    |s: &mut Ui| s.dialog = None,
                 ))
-                .on_close(|s: &mut Ui| s.dialog = None)
-                .build(&k, layer);
+                .build(k, layer);
         }
         DialogState::OpenWith { .. } => open_with(s, cx, layer),
         DialogState::Scripts { paths } => scripts(s, cx, layer, paths),
         DialogState::Drop { paths, dest } => {
-            Dialog::new("drop", "Move or Copy")
-                .open(true)
-                .description(format!("{} items into {}", paths.len(), dest.display()))
-                .width(430.0)
-                .fit()
-                .footer(
-                    row()
-                        .w_full()
-                        .justify_end()
-                        .gap(8.0)
-                        .child(
-                            Button::new("Cancel")
-                                .variant(ButtonVariant::Ghost)
-                                .on_press(|s: &mut Ui| s.dialog = None)
-                                .build(&k),
-                        )
-                        .child(
-                            Button::new("Copy")
-                                .variant(ButtonVariant::Neutral)
-                                .on_press(|s: &mut Ui| actions::confirm_drop(s, true))
-                                .build(&k),
-                        )
-                        .child(
-                            Button::new("Move")
-                                .variant(ButtonVariant::Submit)
-                                .on_press(|s: &mut Ui| actions::confirm_drop(s, false))
-                                .build(&k),
-                        ),
-                )
-                .on_close(|s: &mut Ui| s.dialog = None)
-                .build(&k, layer);
+            let content = body().child(body_text(k, summarize(paths))).child(
+                text(format!("to {}", dest.display()))
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted)
+                    .truncate_middle(),
+            );
+            base("drop", "Copy or Move", WIDTH_NARROW)
+                .child(content)
+                .footer(footer(vec![
+                    cancel_button(k),
+                    action_button(k, "Copy", ButtonVariant::Neutral, true, |s: &mut Ui| {
+                        actions::confirm_drop(s, true)
+                    }),
+                    action_button(k, "Move", ButtonVariant::Submit, true, |s: &mut Ui| {
+                        actions::confirm_drop(s, false)
+                    }),
+                ]))
+                .build(k, layer);
         }
     }
 }
 
-fn footer(
-    k: &Kit,
-    action: &str,
-    variant: ButtonVariant,
-    on_action: impl Fn(&mut Ui) + 'static,
-    on_cancel: impl Fn(&mut Ui) + Clone + 'static,
-) -> El {
-    let cancel = Button::new("Cancel")
-        .variant(ButtonVariant::Ghost)
-        .on_press(on_cancel.clone())
-        .build(k);
-    let submit = Button::new(action)
-        .variant(variant)
-        .on_press(on_action)
-        .build(k);
-    row()
-        .w_full()
-        .justify_end()
-        .gap(8.0)
-        .child(cancel)
-        .child(submit)
+fn summarize(paths: &[PathBuf]) -> String {
+    let names = paths
+        .iter()
+        .take(SUMMARY_NAMES)
+        .map(|p| file_name(p))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > SUMMARY_NAMES {
+        format!("{names} and {} more", paths.len() - SUMMARY_NAMES)
+    } else {
+        names
+    }
 }
 
-fn confirm_footer(
-    k: &Kit,
-    action: &str,
-    danger: bool,
-    on_action: impl Fn(&mut Ui) + 'static,
-    on_cancel: impl Fn(&mut Ui) + Clone + 'static,
-) -> El {
-    let cancel = Button::new("Cancel")
-        .variant(ButtonVariant::Ghost)
-        .on_press(on_cancel)
-        .build(k);
-    let submit = Button::new(action)
-        .variant(if danger {
-            ButtonVariant::Danger
-        } else {
-            ButtonVariant::Submit
-        })
-        .on_press(on_action)
-        .build(k);
-    row()
-        .w_full()
-        .justify_end()
-        .gap(8.0)
-        .child(cancel)
-        .child(submit)
+fn entry_icon(entry: &tally_core::Entry, size: f32) -> El {
+    let icon = if entry.is_dir_like() {
+        file_icons::folder(&entry.name, false)
+    } else if entry.is_symlink() {
+        file_icons::file("link")
+    } else {
+        file_icons::file(&entry.name)
+    };
+    rune::icon(icon, size)
+}
+
+fn divider(k: &Kit) -> El {
+    el().w_full().h(1.0).fill(k.c.border_muted)
+}
+
+fn list() -> DescriptionList {
+    DescriptionList::new()
+        .label_width(LABEL_WIDTH)
+        .selectable(true)
+        .control_size(rune_kit::ControlSize::Regular)
+        .row_gap(GAP_TIGHT)
+        .column_gap(GAP)
 }
 
 fn properties(
@@ -324,125 +303,101 @@ fn properties(
     info: Option<&tally_core::thumbnails::MediaInfo>,
 ) {
     let config = s.services.config();
-    let mut body = col().w_full().gap(8.0);
-    body = body
+    let time = |t| format_time(t, config.views.date_format, config.views.time_format);
+    let pending = || "Calculating…".to_string();
+
+    let header = row()
+        .w_full()
+        .gap(GAP)
+        .items_center()
+        .child(entry_icon(entry, HEADER_ICON))
         .child(
-            text(entry.name.clone())
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base),
-        )
-        .child(fact(k, "Kind", entry.type_label()))
-        .child(fact(
-            k,
-            "Size",
-            if entry.is_dir_like() {
-                entry
-                    .folder_size
-                    .map(format_size)
-                    .unwrap_or_else(|| "Calculating…".into())
-            } else {
-                format_size(entry.size)
-            },
-        ))
-        .child(fact(
-            k,
-            "Modified",
-            format_time(
-                entry.modified,
-                config.views.date_format,
-                config.views.time_format,
-            ),
-        ))
-        .child(fact(
-            k,
-            "Accessed",
-            format_time(
-                entry.accessed,
-                config.views.date_format,
-                config.views.time_format,
-            ),
-        ))
-        .child(fact(
-            k,
-            "Created",
-            format_time(
-                entry.created,
-                config.views.date_format,
-                config.views.time_format,
-            ),
-        ))
-        .child(fact(
-            k,
-            "Permissions",
-            format!("{} ({:o})", entry.permissions(), entry.mode & 0o777),
-        ))
-        .child(fact(
-            k,
-            "Owner",
-            format!("{}:{}", entry.owner(), entry.group()),
-        ))
-        .child(fact(k, "Location", entry.path.display().to_string()));
-    if let Some(target) = &entry.link_target {
-        body = body.child(fact(k, "Link target", target.display().to_string()));
-    }
-    if let Some(info) = info {
-        if let (Some(w), Some(h)) = (info.width, info.height) {
-            body = body.child(fact(k, "Dimensions", format!("{w} × {h} px")));
-        }
-        if let Some(pages) = info.pages {
-            body = body.child(fact(k, "Pages", pages.to_string()));
-        }
-        if let Some(duration) = info.duration {
-            body = body.child(fact(k, "Duration", format!("{:.1}s", duration)));
-        }
-        if let Some(codec) = &info.codec {
-            body = body.child(fact(k, "Codec", codec.clone()));
-        }
-    }
+            col()
+                .grow(1.0)
+                .gap(GAP_LABEL)
+                .child(
+                    text(entry.name.clone())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate_middle(),
+                )
+                .child(
+                    text(entry.type_label())
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                ),
+        );
+
+    let mut general = list().item(
+        "Size",
+        if entry.is_dir_like() {
+            entry.folder_size.map(format_size).unwrap_or_else(pending)
+        } else {
+            format_size(entry.size)
+        },
+    );
     if entry.is_dir_like() {
-        body = body.child(fact(
-            k,
+        general = general.item(
             "Items",
             entry
                 .folder_items
                 .map(|n| n.to_string())
-                .unwrap_or_else(|| "Calculating…".into()),
-        ));
+                .unwrap_or_else(pending),
+        );
     }
-    Dialog::new("properties", "Properties")
-        .open(true)
-        .width(520.0)
-        .fit()
-        .child(body)
-        .footer(
-            row().w_full().justify_end().child(
-                Button::new("Close")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(|s: &mut Ui| s.dialog = None)
-                    .build(k),
-            ),
-        )
-        .on_close(|s: &mut Ui| s.dialog = None)
-        .build(k, layer);
-}
+    if let Some(info) = info {
+        if let (Some(w), Some(h)) = (info.width, info.height) {
+            general = general.item("Dimensions", format!("{w} × {h} px"));
+        }
+        if let Some(pages) = info.pages {
+            general = general.item("Pages", pages.to_string());
+        }
+        if let Some(duration) = info.duration {
+            general = general.item("Duration", format!("{duration:.1}s"));
+        }
+        if let Some(codec) = &info.codec {
+            general = general.item("Codec", codec.clone());
+        }
+    }
+    general = general.item_mono("Location", entry.path.display().to_string());
+    if let Some(target) = &entry.link_target {
+        general = general.item_mono("Link target", target.display().to_string());
+    }
 
-fn fact(k: &Kit, label: &str, value: String) -> El {
-    row()
+    let dates = list()
+        .item("Modified", time(entry.modified))
+        .item("Accessed", time(entry.accessed))
+        .item("Created", time(entry.created));
+
+    let access = list()
+        .item_mono(
+            "Permissions",
+            format!("{} ({:o})", entry.permissions(), entry.mode & 0o777),
+        )
+        .item("Owner", format!("{}:{}", entry.owner(), entry.group()));
+
+    let content = col()
         .w_full()
-        .gap(10.0)
-        .child(
-            text(label.to_owned())
-                .w(96.0)
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted),
-        )
-        .child(
-            text(value)
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_base)
-                .grow(1.0)
-                .max_lines(3),
-        )
+        .gap(SECTION_GAP)
+        .child(header)
+        .child(divider(k))
+        .child(general.build(k))
+        .child(divider(k))
+        .child(dates.build(k))
+        .child(divider(k))
+        .child(access.build(k));
+
+    base("properties", "Properties", WIDTH_WIDE)
+        .body_scrollable(true)
+        .child(content)
+        .footer(footer(vec![
+            Button::new("Close")
+                .variant(ButtonVariant::Neutral)
+                .on_press(close)
+                .build(k),
+        ]))
+        .build(k, layer);
 }
 
 fn conflict_dialog(
@@ -453,68 +408,86 @@ fn conflict_dialog(
     apply_all: bool,
 ) {
     let k = crate::view::kit_for(s, cx);
-    let source = conflict
-        .source
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let source = file_name(&conflict.source);
     let dest = conflict
         .destination
         .parent()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let body = col().w_full().gap(12.0).child(
-        text(format!("“{source}” already exists in {dest}."))
-            .font(k.ty.ui)
-            .color(k.c.text_base)
-            .max_lines(3),
-    );
-    let buttons = row()
-        .w_full()
-        .justify_end()
-        .gap(8.0)
+    let title = if conflict.is_dir {
+        "Merge this folder?"
+    } else {
+        "Replace this file?"
+    };
+    let content = body()
         .child(
-            Button::new("Skip")
-                .variant(ButtonVariant::Ghost)
-                .on_press(move |s: &mut Ui| actions::resolve_conflict(s, ConflictChoice::Skip))
-                .build(&k),
+            row()
+                .w_full()
+                .gap(GAP)
+                .items_center()
+                .child(rune::icon(
+                    if conflict.is_dir {
+                        file_icons::folder(&source, false)
+                    } else {
+                        file_icons::file(&source)
+                    },
+                    HEADER_ICON,
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(GAP_LABEL)
+                        .child(
+                            text(source.clone())
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate_middle(),
+                        )
+                        .child(
+                            text(format!("already in {dest}"))
+                                .font(k.ty.text_small)
+                                .color(k.c.text_muted)
+                                .truncate_middle(),
+                        ),
+                ),
         )
-        .child(
-            Button::new("Keep Both")
-                .variant(ButtonVariant::Neutral)
-                .on_press(move |s: &mut Ui| actions::resolve_conflict(s, ConflictChoice::KeepBoth))
-                .build(&k),
-        )
-        .child(if conflict.is_dir {
-            Button::new("Merge")
-                .variant(ButtonVariant::Submit)
-                .on_press(move |s: &mut Ui| actions::resolve_conflict(s, ConflictChoice::Merge))
-                .build(&k)
-        } else {
-            Button::new("Replace")
-                .variant(ButtonVariant::Danger)
-                .on_press(move |s: &mut Ui| actions::resolve_conflict(s, ConflictChoice::Replace))
-                .build(&k)
-        });
-    Dialog::new("conflict", "Replace this item?")
-        .open(true)
-        .width(480.0)
-        .fit()
-        .child(body)
         .child(
             Checkbox::new(apply_all)
-                .label("Apply to all remaining conflicts")
+                .label("Do this for all conflicts")
                 .on_toggle(|s: &mut Ui| {
                     if let Some(DialogState::Conflict { apply_to_all, .. }) = &mut s.dialog {
                         *apply_to_all = !*apply_to_all;
                     }
                 })
-                .build(&k),
-        )
-        .footer(buttons)
+                .build(k),
+        );
+    let primary = if conflict.is_dir {
+        action_button(k, "Merge", ButtonVariant::Submit, true, |s: &mut Ui| {
+            actions::resolve_conflict(s, ConflictChoice::Merge)
+        })
+    } else {
+        action_button(k, "Replace", ButtonVariant::Danger, true, |s: &mut Ui| {
+            actions::resolve_conflict(s, ConflictChoice::Replace)
+        })
+    };
+    base("conflict", title, WIDTH_WIDE)
+        .child(content)
+        .footer(footer(vec![
+            action_button(k, "Skip", ButtonVariant::Neutral, true, |s: &mut Ui| {
+                actions::resolve_conflict(s, ConflictChoice::Skip)
+            }),
+            action_button(
+                k,
+                "Keep Both",
+                ButtonVariant::Neutral,
+                true,
+                |s: &mut Ui| actions::resolve_conflict(s, ConflictChoice::KeepBoth),
+            ),
+            primary,
+        ]))
         .click_outside(false)
         .on_close(|s: &mut Ui| actions::resolve_conflict(s, ConflictChoice::Skip))
-        .build(&k, layer);
+        .build(k, layer);
 }
 
 fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
@@ -528,9 +501,7 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     else {
         return;
     };
-    let body = col()
-        .w_full()
-        .gap(10.0)
+    let content = body()
         .child(
             TextInput::new(find)
                 .label("Find")
@@ -539,20 +510,22 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     Some(DialogState::BatchRename { find, .. }) => find,
                     _ => unreachable!(),
                 })
-                .build(&k),
+                .on_submit(|s: &mut Ui, _| actions::confirm_batch_rename(s))
+                .build(k),
         )
         .child(
             TextInput::new(replace)
-                .label("Replace")
+                .label("Replace with")
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::BatchRename { replace, .. }) => replace,
                     _ => unreachable!(),
                 })
-                .build(&k),
+                .on_submit(|s: &mut Ui, _| actions::confirm_batch_rename(s))
+                .build(k),
         )
         .child(
             row()
-                .gap(12.0)
+                .gap(SECTION_GAP)
                 .child(
                     Checkbox::new(*regex)
                         .label("Regular expression")
@@ -561,7 +534,7 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                                 *regex = !*regex;
                             }
                         })
-                        .build(&k),
+                        .build(k),
                 )
                 .child(
                     Checkbox::new(*keep_ext)
@@ -571,28 +544,20 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                                 *keep_ext = !*keep_ext;
                             }
                         })
-                        .build(&k),
+                        .build(k),
                 ),
-        )
-        .child(
-            text(format!("{} items selected", s.pane().selection.len()))
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
         );
-    Dialog::new("batch-rename", "Batch Rename")
-        .open(true)
-        .width(500.0)
-        .fit()
-        .child(body)
-        .footer(footer(
-            &k,
+    base("batch-rename", "Rename Items", WIDTH_WIDE)
+        .description(format!("{} items selected", s.pane().selection.len()))
+        .child(content)
+        .footer(confirm_footer(
+            k,
             "Rename",
             ButtonVariant::Submit,
-            |s: &mut Ui| actions::confirm_batch_rename(s),
-            |s: &mut Ui| s.dialog = None,
+            true,
+            actions::confirm_batch_rename,
         ))
-        .on_close(|s: &mut Ui| s.dialog = None)
-        .build(&k, layer);
+        .build(k, layer);
 }
 
 fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
@@ -610,7 +575,6 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     };
     let formats = ["Zip", "Tar", "Tar.gz", "7z"];
     let format_index = match format {
-        ArchiveFormat::Zip => 0,
         ArchiveFormat::Tar => 1,
         ArchiveFormat::TarGz => 2,
         ArchiveFormat::SevenZip => 3,
@@ -618,27 +582,27 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     };
     let presets = ["Fast", "Balanced", "Max", "None"];
     let preset_index = match compression {
-        tally_core::archive::Compression::Fast => 0,
-        tally_core::archive::Compression::Balanced => 1,
-        tally_core::archive::Compression::Maximum => 2,
-        tally_core::archive::Compression::None => 3,
+        Compression::Fast => 0,
+        Compression::Balanced => 1,
+        Compression::Maximum => 2,
+        Compression::None => 3,
     };
-    let body = col()
-        .w_full()
-        .gap(10.0)
+    let mut content = body()
         .child(
             TextInput::new(name)
-                .label("Archive name")
+                .label("Name")
                 .autofocus()
+                .select_all_on_focus(true)
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::Compress { name, .. }) => name,
                     _ => unreachable!(),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_compress(s))
-                .build(&k),
+                .build(k),
         )
-        .child(text("Format").font(k.ty.text_xsmall).color(k.c.text_muted))
-        .child(
+        .child(labeled(
+            k,
+            "Format",
             SegmentedControl::new(&formats, Some(format_index))
                 .on_pick(|s: &mut Ui, index, _| {
                     if let Some(DialogState::Compress { format, .. }) = &mut s.dialog {
@@ -650,98 +614,78 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                         };
                     }
                 })
-                .build(&k),
-        )
-        .child(
-            text("Compression")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted),
-        )
-        .child(
+                .build(k),
+        ))
+        .child(labeled(
+            k,
+            "Compression",
             SegmentedControl::new(&presets, Some(preset_index))
                 .on_pick(|s: &mut Ui, index, _| {
                     if let Some(DialogState::Compress { compression, .. }) = &mut s.dialog {
                         *compression = match index {
-                            0 => tally_core::archive::Compression::Fast,
-                            1 => tally_core::archive::Compression::Balanced,
-                            2 => tally_core::archive::Compression::Maximum,
-                            _ => tally_core::archive::Compression::None,
+                            0 => Compression::Fast,
+                            1 => Compression::Balanced,
+                            2 => Compression::Maximum,
+                            _ => Compression::None,
                         };
                     }
                 })
-                .build(&k),
-        )
+                .build(k),
+        ))
         .child(
             TextInput::new(password)
                 .secure()
-                .placeholder("Password (optional)")
+                .label("Password")
+                .placeholder("Optional")
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::Compress { password, .. }) => password,
                     _ => unreachable!(),
                 })
-                .build(&k),
-        )
-        .child(
-            text(format!("{} items selected", sources.len()))
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
+                .on_submit(|s: &mut Ui, _| actions::confirm_compress(s))
+                .build(k),
         );
-    let body = if let Some(error) = error {
-        body.child(
-            rune_kit::Callout::new()
-                .variant(rune_kit::CalloutVariant::Danger)
-                .description(error.clone())
-                .build(&k),
-        )
-    } else {
-        body
-    };
-    Dialog::new("compress", "Compress")
-        .open(true)
-        .width(500.0)
-        .fit()
-        .child(body)
-        .footer(footer(
-            &k,
+    if let Some(error) = error {
+        content = content.child(error_callout(k, error));
+    }
+    base("compress", "Compress", WIDTH_WIDE)
+        .description(format!("{} items", sources.len()))
+        .child(content)
+        .footer(confirm_footer(
+            k,
             "Compress",
             ButtonVariant::Submit,
-            |s: &mut Ui| actions::confirm_compress(s),
-            |s: &mut Ui| s.dialog = None,
+            true,
+            actions::confirm_compress,
         ))
-        .on_close(|s: &mut Ui| s.dialog = None)
-        .build(&k, layer);
+        .build(k, layer);
 }
 
 fn extract_to(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let k = crate::view::kit_for(s, cx);
-    let Some(DialogState::ExtractTo { path, .. }) = &s.dialog else {
+    let Some(DialogState::ExtractTo { path, archive, .. }) = &s.dialog else {
         return;
     };
-    let body = col().w_full().gap(10.0).child(
-        TextInput::new(path)
-            .label("Extract to folder")
-            .autofocus()
-            .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
-                Some(DialogState::ExtractTo { path, .. }) => path,
-                _ => unreachable!(),
-            })
-            .on_submit(|s: &mut Ui, _| actions::confirm_extract_to(s))
-            .build(&k),
-    );
-    Dialog::new("extract-to", "Extract To")
-        .open(true)
-        .width(480.0)
-        .fit()
-        .child(body)
-        .footer(footer(
-            &k,
+    let input = TextInput::new(path)
+        .label("Folder")
+        .autofocus()
+        .select_all_on_focus(true)
+        .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
+            Some(DialogState::ExtractTo { path, .. }) => path,
+            _ => unreachable!(),
+        })
+        .on_submit(|s: &mut Ui, _| actions::confirm_extract_to(s))
+        .build(k);
+    base("extract-to", "Extract", WIDTH_WIDE)
+        .description(file_name(archive))
+        .child(body().child(input))
+        .footer(confirm_footer(
+            k,
             "Extract",
             ButtonVariant::Submit,
-            |s: &mut Ui| actions::confirm_extract_to(s),
-            |s: &mut Ui| s.dialog = None,
+            true,
+            actions::confirm_extract_to,
         ))
-        .on_close(|s: &mut Ui| s.dialog = None)
-        .build(&k, layer);
+        .build(k, layer);
 }
 
 fn unlock(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
@@ -749,154 +693,214 @@ fn unlock(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let Some(DialogState::Unlock { drive, edit, error }) = &s.dialog else {
         return;
     };
-    let mut body = col()
-        .w_full()
-        .gap(10.0)
-        .child(
-            text(format!("Unlock {}", drive.name))
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base),
-        )
-        .child(
-            TextInput::new(edit)
-                .secure()
-                .label("Passphrase")
-                .autofocus()
-                .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
-                    Some(DialogState::Unlock { edit, .. }) => edit,
-                    _ => unreachable!(),
-                })
-                .on_submit(|s: &mut Ui, _| actions::confirm_unlock(s))
-                .build(&k),
-        );
+    let mut content = body().child(
+        TextInput::new(edit)
+            .secure()
+            .placeholder("Passphrase")
+            .autofocus()
+            .invalid(error.is_some())
+            .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
+                Some(DialogState::Unlock { edit, .. }) => edit,
+                _ => unreachable!(),
+            })
+            .on_submit(|s: &mut Ui, _| actions::confirm_unlock(s))
+            .build(k),
+    );
     if let Some(error) = error {
-        body = body.child(
-            rune_kit::Callout::new()
-                .variant(rune_kit::CalloutVariant::Danger)
-                .description(error.clone())
-                .build(&k),
-        );
+        content = content.child(error_callout(k, error));
     }
-    Dialog::new("unlock-drive", "Unlock Drive")
-        .open(true)
-        .width(440.0)
-        .fit()
-        .child(body)
-        .footer(footer(
-            &k,
+    base("unlock-drive", "Unlock Drive", WIDTH_NARROW)
+        .description(drive.name.clone())
+        .child(content)
+        .footer(confirm_footer(
+            k,
             "Unlock",
             ButtonVariant::Submit,
-            |s: &mut Ui| actions::confirm_unlock(s),
-            |s: &mut Ui| s.dialog = None,
+            true,
+            actions::confirm_unlock,
         ))
-        .on_close(|s: &mut Ui| s.dialog = None)
-        .build(&k, layer);
+        .build(k, layer);
+}
+
+fn filtered_apps(s: &Ui) -> Vec<AppEntry> {
+    let query = s.open_with_filter.text.trim().to_lowercase();
+    s.open_with_apps
+        .iter()
+        .filter(|app| {
+            query.is_empty()
+                || app.name.to_lowercase().contains(&query)
+                || app
+                    .comment
+                    .as_deref()
+                    .is_some_and(|c| c.to_lowercase().contains(&query))
+        })
+        .cloned()
+        .collect()
+}
+
+fn dismiss_open_with(s: &mut Ui) {
+    s.open_with_filter = rune::TextEdit::new("");
+    s.open_with_selected = 0;
+    s.dialog = None;
+}
+
+fn launch_app(s: &mut Ui, app: &AppEntry) {
+    let paths = match &s.dialog {
+        Some(DialogState::OpenWith { paths }) => paths.clone(),
+        _ => return,
+    };
+    if let Err(e) = tally_core::xdg::launch_app(app, &paths, None) {
+        actions::toast(s, "Could not open", Some(e.to_string()));
+    }
+    dismiss_open_with(s);
+}
+
+fn open_selected(s: &mut Ui) {
+    let apps = filtered_apps(s);
+    let index = s.open_with_selected.min(apps.len().saturating_sub(1));
+    if let Some(app) = apps.get(index) {
+        launch_app(s, app);
+    }
+}
+
+fn open_with_key(s: &mut Ui, ev: &KeyEvent) -> bool {
+    let count = filtered_apps(s).len();
+    match &ev.key {
+        Key::Down => {
+            s.open_with_selected = (s.open_with_selected + 1).min(count.saturating_sub(1));
+            true
+        }
+        Key::Up => {
+            s.open_with_selected = s.open_with_selected.saturating_sub(1);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn app_icon_el(s: &Ui, name: Option<&str>) -> El {
+    if let Some(name) = name {
+        let image = s
+            .services
+            .images()
+            .themed_icon(&[name], None, APP_ICON, 2.0);
+        if !image.is_not_found() {
+            return el()
+                .size(APP_ICON, APP_ICON)
+                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit);
+        }
+    }
+    el().size(APP_ICON, APP_ICON)
+        .child(rune::icon(&icons::TERMINAL, APP_ICON - 4.0))
 }
 
 fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let k = crate::view::kit_for(s, cx);
-    let Some(DialogState::OpenWith { paths }) = &s.dialog else {
+    if !matches!(s.dialog, Some(DialogState::OpenWith { .. })) {
         return;
+    }
+    let apps = filtered_apps(s);
+    let selected = s.open_with_selected.min(apps.len().saturating_sub(1));
+
+    let search = TextInput::new(&s.open_with_filter)
+        .placeholder("Search applications")
+        .leading_icon(&icons::MAGNIFYING_GLASS)
+        .autofocus()
+        .on_edit(|s: &mut Ui| &mut s.open_with_filter)
+        .on_change(|s: &mut Ui, _| s.open_with_selected = 0)
+        .on_key(|s: &mut Ui, ev, _| open_with_key(s, ev))
+        .on_submit(|s: &mut Ui, _| open_selected(s))
+        .build(k);
+
+    let mut rows = col().w_full().gap(2.0);
+    for (index, app) in apps.iter().enumerate() {
+        let is_default = s.open_with_default.as_deref() == Some(app.id.as_str());
+        let mut item = ListRow::new(app.name.clone())
+            .key(format!("app-{}", app.id))
+            .leading(app_icon_el(s, app.icon.as_deref()))
+            .selected(index == selected)
+            .on_press({
+                let app = app.clone();
+                move |s: &mut Ui| launch_app(s, &app)
+            });
+        if let Some(comment) = app.comment.as_ref().filter(|c| **c != app.name) {
+            item = item.description(comment.clone());
+        }
+        if is_default {
+            item = item
+                .trailing_accessory(text("Default").font(k.ty.text_xsmall).color(k.c.text_faint));
+        }
+        rows = rows.child(item.build(k));
+    }
+    let list = if apps.is_empty() {
+        col()
+            .w_full()
+            .h(LIST_MAX_HEIGHT / 2.0)
+            .items_center()
+            .justify_center()
+            .child(muted_text(k, "No matching applications"))
+    } else {
+        rows.scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .max_h(LIST_MAX_HEIGHT)
     };
-    let apps = s.open_with_apps.clone();
-    let mut list = col().w_full().gap(2.0);
-    let mut found = false;
-    for app in apps {
-        found = true;
-        let paths = paths.clone();
-        let app_name = app.name.clone();
-        let app_comment = app
-            .comment
-            .clone()
-            .filter(|c| c != &app.name)
-            .unwrap_or_default();
-        let app_icon = app.icon.clone();
-        list = list.child(
-            row()
-                .w_full()
-                .h(36.0)
-                .px(10.0)
-                .gap(8.0)
-                .items_center()
-                .radius(k.radius.sm)
-                .hover(k.c.hover)
-                .on_press(move |s: &mut Ui| {
-                    if let Err(e) = tally_core::xdg::launch_app(&app, &paths, None) {
-                        actions::toast(s, "Could not open", Some(e.to_string()));
-                    }
-                    s.dialog = None;
-                })
-                .child(app_icon_el(s, app_icon.as_deref()))
-                .child(text(app_name).font(k.ty.ui_compact).color(k.c.text_base))
-                .child(
-                    text(app_comment)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .grow(1.0),
-                ),
-        );
-    }
-    if !found {
-        list = list.child(
-            text("No applications found")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
-        );
-    }
-    Dialog::new("open-with", "Open With")
-        .open(true)
-        .width(520.0)
-        .height(420.0)
-        .body_scrollable(true)
-        .child(list)
-        .footer(
-            row().w_full().justify_end().child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Ui| s.dialog = None)
-                    .build(&k),
-            ),
-        )
-        .on_close(|s: &mut Ui| s.dialog = None)
-        .build(&k, layer);
+
+    let primary = action_button(
+        k,
+        "Open",
+        ButtonVariant::Submit,
+        !apps.is_empty(),
+        open_selected,
+    );
+    base("open-with", "Open With", WIDTH_WIDE)
+        .child(body().child(search).child(list))
+        .footer(footer(vec![
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(dismiss_open_with)
+                .build(k),
+            primary,
+        ]))
+        .on_close(dismiss_open_with)
+        .build(k, layer);
 }
 
 fn scripts(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, paths: &[PathBuf]) {
     let k = crate::view::kit_for(s, cx);
     let scripts = tally_core::xdg::scripts();
-    let mut list = col().w_full().gap(2.0);
-    if scripts.is_empty() {
-        list = list
-            .child(text("No scripts yet").font(k.ty.ui_compact).color(k.c.text_base))
-            .child(text("Put executable scripts in ~/.local/share/tally/scripts; they receive the selected paths as arguments.").font(k.ty.text_xsmall).color(k.c.text_muted).max_lines(3));
-    }
-    for script in scripts {
-        let paths = paths.to_vec();
-        let label = script.name.clone();
-        list = list.child(
-            row()
-                .w_full()
-                .h(36.0)
-                .px(10.0)
-                .gap(8.0)
-                .items_center()
-                .radius(k.radius.sm)
-                .hover(k.c.hover)
-                .on_press(move |s: &mut Ui| {
-                    actions::run_custom_script(s, script.clone(), paths.clone());
-                    s.dialog = None;
-                })
-                .child(rune::icon(&icons::TERMINAL, 16.0))
-                .child(text(label).font(k.ty.ui_compact).color(k.c.text_base)),
-        );
-    }
-    Dialog::new("scripts", "Scripts")
-        .open(true)
-        .width(520.0)
-        .height(380.0)
-        .body_scrollable(true)
-        .child(list)
+    let content = if scripts.is_empty() {
+        col()
+            .w_full()
+            .h(LIST_MAX_HEIGHT / 2.0)
+            .gap(GAP_TIGHT)
+            .items_center()
+            .justify_center()
+            .child(body_text(k, "No scripts yet"))
+            .child(muted_text(k, "Add executable files to the scripts folder."))
+    } else {
+        let mut rows = col().w_full().gap(2.0);
+        for script in scripts {
+            let paths = paths.to_vec();
+            let label = script.name.clone();
+            rows = rows.child(
+                ListRow::new(label.clone())
+                    .key(format!("script-{label}"))
+                    .leading(rune::icon(&icons::TERMINAL, APP_ICON - 4.0))
+                    .on_press(move |s: &mut Ui| {
+                        actions::run_custom_script(s, script.clone(), paths.clone());
+                        s.dialog = None;
+                    })
+                    .build(k),
+            );
+        }
+        rows.scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .max_h(LIST_MAX_HEIGHT)
+    };
+    base("scripts", "Scripts", WIDTH_WIDE)
+        .child(content)
         .footer(
             row()
                 .w_full()
@@ -905,28 +909,15 @@ fn scripts(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, paths: &[PathBuf]) {
                 .child(
                     Button::new("Open Scripts Folder")
                         .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut Ui| actions::open_scripts_folder(s))
-                        .build(&k),
+                        .on_press(actions::open_scripts_folder)
+                        .build(k),
                 )
                 .child(
                     Button::new("Close")
                         .variant(ButtonVariant::Neutral)
-                        .on_press(|s: &mut Ui| s.dialog = None)
-                        .build(&k),
+                        .on_press(close)
+                        .build(k),
                 ),
         )
-        .on_close(|s: &mut Ui| s.dialog = None)
-        .build(&k, layer);
-}
-
-fn app_icon_el(s: &Ui, name: Option<&str>) -> El {
-    if let Some(name) = name {
-        let image = s.services.images().themed_icon(&[name], None, 18.0, 2.0);
-        if !image.is_not_found() {
-            return el()
-                .size(18.0, 18.0)
-                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit);
-        }
-    }
-    rune::icon(&icons::TERMINAL, 16.0)
+        .build(k, layer);
 }

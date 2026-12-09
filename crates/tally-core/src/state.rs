@@ -134,10 +134,10 @@ impl State {
     }
 
     pub fn set_folder_view(&mut self, location: &Location, view: FolderView) {
-        if self.folder_views.len() > 4096 {
-            if let Some(key) = self.folder_views.keys().next().cloned() {
-                self.folder_views.remove(&key);
-            }
+        if self.folder_views.len() > 4096
+            && let Some(key) = self.folder_views.keys().next().cloned()
+        {
+            self.folder_views.remove(&key);
         }
         self.folder_views.insert(location.uri(), view);
     }

@@ -18,6 +18,7 @@ use crate::state::Ui;
 const PANE_MAX: f32 = 296.0;
 const THUMB_MIN: f32 = 120.0;
 const FACT_LABEL_W: f32 = 74.0;
+const HEADER_HEIGHT: f32 = 28.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
@@ -56,14 +57,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     };
     let mut head = row()
         .w_full()
-        .h(36.0)
+        .h(HEADER_HEIGHT)
         .px(10.0)
         .items_center()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
     head = head.child(
         text("Preview")
-            .font(k.ty.small_medium)
+            .font(k.ty.text_xsmall_medium)
             .color(k.c.text_muted),
     );
     head = head.child(
@@ -71,7 +72,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             .variant(IconButtonVariant::GhostMuted)
             .help("Hide preview")
             .on_press(|s: &mut Ui| actions::toggle_preview(s))
-            .build(&k),
+            .build(k),
     );
     let mut body = col()
         .w_full()
@@ -130,14 +131,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .w_full()
                 .padding(12.0)
                 .gap(10.0)
-                .child(error_card(&k, "Can't read this item", error))
+                .child(error_card(k, "Can't read this item", error))
                 .child(
                     text(entry.name.clone())
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .max_lines(2),
                 )
-                .child(fact_row(&k, "Location", entry.path.display().to_string())),
+                .child(fact_row(k, "Location", entry.path.display().to_string())),
         );
         return body;
     }
@@ -154,11 +155,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             );
         }
         let mut facts = Vec::new();
-        push_fact(&mut facts, &k, "Kind", "Folder".into());
+        push_fact(&mut facts, k, "Kind", "Folder".into());
         if let Some(items) = items {
             push_fact(
                 &mut facts,
-                &k,
+                k,
                 "Items",
                 if items == 0 {
                     "Empty".into()
@@ -171,13 +172,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         }
         push_fact(
             &mut facts,
-            &k,
+            k,
             "Size",
             size.map(format_size).unwrap_or_default(),
         );
         push_fact(
             &mut facts,
-            &k,
+            k,
             "Modified",
             format_time(
                 entry.modified,
@@ -187,7 +188,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         );
         push_fact(
             &mut facts,
-            &k,
+            k,
             "Created",
             format_time(
                 entry.created,
@@ -197,14 +198,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         );
         push_fact(
             &mut facts,
-            &k,
+            k,
             "Owner",
             format!("{} · {}", entry.owner(), entry.group()),
         );
-        push_fact(&mut facts, &k, "Permissions", entry.permissions());
+        push_fact(&mut facts, k, "Permissions", entry.permissions());
         push_fact(
             &mut facts,
-            &k,
+            k,
             "Location",
             entry
                 .path
@@ -232,20 +233,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             )
             .child(col().w_full().padding(12.0).gap(8.0).children(facts));
         body = body.child(
-            col()
-                .w_full()
+            el().w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(
-                    el().w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(content),
-                )
-                .child(open_actions(&k, entry.clone())),
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(content),
         );
         return body;
     }
@@ -287,10 +281,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     };
 
     let mut rows = Vec::new();
-    push_fact(&mut rows, &k, "Size", format_size(entry.size));
+    push_fact(&mut rows, k, "Size", format_size(entry.size));
     push_fact(
         &mut rows,
-        &k,
+        k,
         "Modified",
         format_time(
             entry.modified,
@@ -300,7 +294,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     );
     push_fact(
         &mut rows,
-        &k,
+        k,
         "Created",
         format_time(
             entry.created,
@@ -310,14 +304,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     );
     push_fact(
         &mut rows,
-        &k,
+        k,
         "Owner",
         format!("{} · {}", entry.owner(), entry.group()),
     );
-    push_fact(&mut rows, &k, "Permissions", entry.permissions());
+    push_fact(&mut rows, k, "Permissions", entry.permissions());
     push_fact(
         &mut rows,
-        &k,
+        k,
         "Location",
         entry
             .path
@@ -327,7 +321,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     );
     push_fact(
         &mut rows,
-        &k,
+        k,
         "Kind",
         info.map(|info| info.mime.clone())
             .or_else(|| entry.mime.clone())
@@ -338,7 +332,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         if !audio {
             push_fact(
                 &mut rows,
-                &k,
+                k,
                 "Dimensions",
                 match (info.width, info.height) {
                     (Some(w), Some(h)) => format!("{w} × {h}"),
@@ -348,13 +342,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         }
         push_fact(
             &mut rows,
-            &k,
+            k,
             "Duration",
             info.duration.map(format_duration).unwrap_or_default(),
         );
         push_fact(
             &mut rows,
-            &k,
+            k,
             "Codec",
             info.codec
                 .clone()
@@ -364,7 +358,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         );
         push_fact(
             &mut rows,
-            &k,
+            k,
             "Pages",
             info.pages
                 .filter(|pages| *pages > 0)
@@ -379,7 +373,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         );
         push_fact(
             &mut rows,
-            &k,
+            k,
             "Bitrate",
             info.bitrate
                 .filter(|bitrate| *bitrate > 0)
@@ -388,11 +382,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         );
     }
     if let Some(target) = &entry.link_target {
-        push_fact(&mut rows, &k, "Target", target.display().to_string());
-        if let Some(resolved) = probe.as_ref().and_then(|probe| probe.resolved.clone()) {
-            if resolved != *target {
-                push_fact(&mut rows, &k, "Resolved", resolved.display().to_string());
-            }
+        push_fact(&mut rows, k, "Target", target.display().to_string());
+        if let Some(resolved) = probe.as_ref().and_then(|probe| probe.resolved.clone())
+            && resolved != *target
+        {
+            push_fact(&mut rows, k, "Resolved", resolved.display().to_string());
         }
     }
     let content = col()
@@ -409,58 +403,15 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         )
         .child(col().w_full().padding(12.0).gap(8.0).children(rows));
     body = body.child(
-        col()
-            .w_full()
+        el().w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(
-                el().w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(content),
-            )
-            .child(open_actions(&k, entry.clone())),
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(content),
     );
     body
-}
-
-fn open_actions(k: &Kit, entry: Entry) -> El {
-    row()
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(6.0)
-        .items_center()
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
-        .child(
-            rune_kit::Button::new("Open")
-                .variant(rune_kit::ButtonVariant::Submit)
-                .on_press(move |s: &mut Ui| {
-                    actions::open_entry(s, entry.path.clone(), Default::default())
-                })
-                .build(k),
-        )
-        .child(
-            IconButton::new(&icons::OUTLINE_EYE)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Quick Look")
-                .shortcut("Space")
-                .on_press(|s: &mut Ui| actions::open_glance(s))
-                .build(k),
-        )
-        .child(
-            text("Space")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_faint)
-                .px(5.0)
-                .h(18.0)
-                .center()
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02),
-        )
 }
 
 fn probe_for(s: &Ui, entry: &Entry) -> Option<Probe> {
@@ -470,10 +421,10 @@ fn probe_for(s: &Ui, entry: &Entry) -> Option<Probe> {
     };
     {
         let cache = cache().lock();
-        if let Some(probe) = cache.get(&entry.path) {
-            if probe.stamp == stamp {
-                return Some(probe.clone());
-            }
+        if let Some(probe) = cache.get(&entry.path)
+            && probe.stamp == stamp
+        {
+            return Some(probe.clone());
         }
     }
     let mut waiting = pending().lock();

@@ -66,7 +66,7 @@ impl Default for General {
         Self {
             activation: ActivationMode::DoubleClick,
             typing: TypingMode::Search,
-            drop_action: DropAction::Menu,
+            drop_action: DropAction::Auto,
             browse_archives: true,
             confirm_permanent_deletion: true,
             confirm_drive_removal: true,
@@ -112,6 +112,7 @@ pub enum TypingMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DropAction {
+    Auto,
     Menu,
     Copy,
     Move,
@@ -131,6 +132,7 @@ pub struct Appearance {
     pub compact_menus: bool,
     pub context_menu_icons: bool,
     pub show_close_buttons: bool,
+    pub show_window_close: bool,
     pub show_sidebar: bool,
     pub sidebar_width: f32,
     pub window_width: f32,
@@ -166,6 +168,7 @@ impl Default for Appearance {
             compact_menus: true,
             context_menu_icons: false,
             show_close_buttons: true,
+            show_window_close: true,
             show_sidebar: true,
             sidebar_width: 232.0,
             window_width: 1180.0,
@@ -183,7 +186,7 @@ impl Default for Appearance {
             show_sort_button: true,
             show_view_switch: true,
             operations_button: OperationsButton::Busy,
-            icon_theme: IconTheme::Tally,
+            icon_theme: IconTheme::System,
             accent: None,
         }
     }
@@ -281,7 +284,7 @@ impl Default for Views {
     fn default() -> Self {
         Self {
             view_mode: ViewMode::List,
-            remember_folder_views: false,
+            remember_folder_views: true,
             grid_icon_size: 96.0,
             list_icon_size: 0.0,
             miller_icon_size: 0.0,

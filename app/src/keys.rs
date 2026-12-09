@@ -13,12 +13,12 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.glance.is_some() {
         return match &ev.key {
-            Key::Text(t) if t == " " || matches!(&ev.key, Key::Escape) => {
-                if matches!(&ev.key, Key::Escape) {
-                    actions::close_glance(s, tx);
-                } else {
-                    actions::close_glance(s, tx);
-                }
+            Key::Escape => {
+                actions::close_glance(s, tx);
+                true
+            }
+            Key::Text(t) if t == " " => {
+                actions::close_glance(s, tx);
                 true
             }
             Key::Left => {
@@ -32,11 +32,17 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => false,
         };
     }
-    if s.palette.is_some() || s.goto.is_some() {
+    if s.palette.is_some() {
         if matches!(&ev.key, Key::Escape) {
-            s.services.cancel_palette_search();
-            s.palette = None;
-            s.goto = None;
+            crate::palette::close(s, tx);
+            return true;
+        }
+        if ev.is_command('p') {
+            if mods.shift {
+                crate::palette::open_folders(s);
+            } else {
+                crate::palette::open(s);
+            }
             return true;
         }
         return false;
@@ -52,14 +58,17 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if s.context_menu.is_some() {
-        if matches!(&ev.key, Key::Escape) {
-            s.context_menu = None;
-            return true;
-        }
+    if s.inline_edit.is_some() {
+        return false;
     }
-    if s.settings.is_some() {
-        if matches!(&ev.key, Key::Escape) {
+    if s.context_menu.is_some() && matches!(&ev.key, Key::Escape) {
+        s.context_menu = None;
+        return true;
+    }
+    if let Some(settings) = &s.settings {
+        let recording = settings.recorders.values().any(|r| r.is_recording());
+        if matches!(&ev.key, Key::Escape) || (!recording && command_shortcut(s, ev, tx, "settings"))
+        {
             s.settings = None;
             return true;
         }
@@ -174,7 +183,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('p') {
         if mods.shift {
-            s.goto = Some(crate::goto::GotoState::new());
+            crate::palette::open_folders(s);
         } else {
             crate::palette::open(s);
         }
@@ -251,16 +260,14 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    if mods.ctrl && !mods.alt {
-        if matches!(&ev.key, Key::Tab) {
-            if mods.shift {
-                s.active_tab = (s.active_tab + s.tabs.len() - 1) % s.tabs.len();
-            } else {
-                s.active_tab = (s.active_tab + 1) % s.tabs.len();
-            }
-            s.update_window_info();
-            return true;
+    if mods.ctrl && !mods.alt && matches!(&ev.key, Key::Tab) {
+        if mods.shift {
+            s.active_tab = (s.active_tab + s.tabs.len() - 1) % s.tabs.len();
+        } else {
+            s.active_tab = (s.active_tab + 1) % s.tabs.len();
         }
+        s.update_window_info();
+        return true;
     }
     match &ev.key {
         Key::Enter => {
@@ -275,6 +282,10 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     actions::open_in_new_tab(s, Location::local(path), false);
                 } else if mods.alt {
                     actions::open_properties(s, path);
+                } else if matches!(s.pane().view, ViewMode::Miller)
+                    && s.pane().entry(&path).is_some_and(|e| e.is_dir_like())
+                {
+                    actions::miller_right(s);
                 } else {
                     actions::open_entry(s, path, mods);
                 }
@@ -309,7 +320,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Left => {
             if s.focus == FocusArea::View && matches!(s.pane().view, ViewMode::Miller) {
-                s.go_up();
+                actions::miller_left(s);
                 true
             } else if s.focus == FocusArea::View && matches!(s.pane().view, ViewMode::Grid) {
                 s.pane_mut().move_cursor(-1, mods.shift);
@@ -320,13 +331,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Right => {
             if matches!(s.pane().view, ViewMode::Miller) {
-                if let Some(path) = s.pane().cursor.clone() {
-                    if s.pane().entry(&path).is_some_and(|e| e.is_dir_like()) {
-                        actions::open_entry(s, path, mods);
-                        return true;
-                    }
-                }
-                false
+                actions::miller_right(s)
             } else if s.focus == FocusArea::View && matches!(s.pane().view, ViewMode::Grid) {
                 s.pane_mut().move_cursor(1, mods.shift);
                 true
@@ -452,10 +457,10 @@ fn typeahead(s: &mut Ui, text: &str) {
         .cursor
         .as_ref()
         .and_then(|c| entries.iter().position(|e| &e.path == c));
-    if let Some(index) = current {
-        if entries[index].name.to_lowercase().starts_with(&needle) {
-            return;
-        }
+    if let Some(index) = current
+        && entries[index].name.to_lowercase().starts_with(&needle)
+    {
+        return;
     }
     let start = current.map(|i| i + 1).unwrap_or(0);
     for offset in 0..entries.len() {
@@ -476,13 +481,11 @@ fn grid_step(s: &Ui) -> isize {
                 s.preview_width
             } else {
                 0.0
-            }
-            - 16.0;
-        let tile = s
+            };
+        let icon = s
             .icon_size
-            .unwrap_or(s.services.config().views.grid_icon_size)
-            + 54.0;
-        ((width / tile).floor() as isize).max(1)
+            .unwrap_or(s.services.config().views.grid_icon_size);
+        crate::browser::grid_layout(width, icon).columns as isize
     } else {
         1
     }
@@ -560,18 +563,32 @@ fn configured_shortcut(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     None
 }
 
+fn command_shortcut(s: &Ui, ev: &KeyEvent, tx: &Tx, id: &str) -> bool {
+    let config = s.services.config();
+    let chords: Vec<String> = match config.keybinds.get(id) {
+        Some(chords) => chords.clone(),
+        None => actions::default_shortcut(id)
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
+    };
+    chords
+        .iter()
+        .filter_map(|chord| rune::Chord::parse(chord).ok())
+        .any(|chord| chord.matches_tx(ev, tx))
+}
+
 fn any_shortcut_cleared(s: &Ui, ev: &KeyEvent, tx: &Tx) -> bool {
     let config = s.services.config();
     for (id, chords) in &config.keybinds {
         if !chords.is_empty() {
             continue;
         }
-        if let Some(default) = actions::default_shortcut(id) {
-            if let Ok(chord) = rune::Chord::parse(default) {
-                if chord.matches_tx(ev, tx) {
-                    return true;
-                }
-            }
+        if let Some(default) = actions::default_shortcut(id)
+            && let Ok(chord) = rune::Chord::parse(default)
+            && chord.matches_tx(ev, tx)
+        {
+            return true;
         }
     }
     false

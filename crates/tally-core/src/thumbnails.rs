@@ -276,13 +276,12 @@ pub fn media_info(path: &Path) -> MediaInfo {
         ..MediaInfo::default()
     };
     if mime.starts_with("image/") {
-        if let Ok(reader) = ImageReader::open(path) {
-            if let Ok(reader) = reader.with_guessed_format() {
-                if let Ok((w, h)) = reader.into_dimensions() {
-                    info.width = Some(w);
-                    info.height = Some(h);
-                }
-            }
+        if let Ok(reader) = ImageReader::open(path)
+            && let Ok(reader) = reader.with_guessed_format()
+            && let Ok((w, h)) = reader.into_dimensions()
+        {
+            info.width = Some(w);
+            info.height = Some(h);
         }
         info.format = path
             .extension()

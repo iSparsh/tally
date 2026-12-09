@@ -1,15 +1,160 @@
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
-use rune::{Align, Color, Cx, El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Kit, Spinner};
+use rune::{
+    Align, Anim, Color, Cx, DropFeedback, El, GrowthSpec, ScrollSpec, Tx, col, el, row, text,
+};
+use rune_kit::{Kit, Spinner, TextInput};
 use rune_theme_opencode::file_icons;
 
-use tally_core::config::{Config, ViewMode};
-use tally_core::entry::{Entry, SortKey, format_size, format_time};
+use tally_core::config::{Config, Density, IconTheme, ViewMode};
+use tally_core::entry::{Entry, EntryKind, SortKey, format_size, format_time};
 use tally_core::location::Location;
 
 use crate::actions;
-use crate::state::{Pane, Row, Ui};
+use crate::state::{InlineEdit, InlineKind, Pane, Row, SpringTarget, Ui};
+
+pub const GRID_SIZES: [f32; 8] = [48.0, 64.0, 80.0, 96.0, 128.0, 160.0, 192.0, 256.0];
+pub const LIST_ICON_RANGE: (f32, f32) = (16.0, 64.0);
+pub const MILLER_ICON_RANGE: (f32, f32) = (16.0, 64.0);
+pub const WHEEL_ZOOM_STEP: f32 = 8.0;
+
+const ROW_HEIGHT_COMPACT: f32 = 28.0;
+const ROW_HEIGHT_COMFORTABLE: f32 = 36.0;
+const ROW_ICON_PADDING: f32 = 8.0;
+const GROUP_HEADER_HEIGHT: f32 = 32.0;
+const COLUMN_HEADER_HEIGHT: f32 = 28.0;
+const MILLER_MIN_WIDTH: f32 = 180.0;
+const MILLER_SPINNER_SIZE: f32 = 16.0;
+const ROW_PAD_X: f32 = 8.0;
+const ROW_GAP: f32 = 8.0;
+const GRID_PAD: f32 = 8.0;
+const GRID_GAP: f32 = 8.0;
+const TILE_MIN_WIDTH: f32 = 96.0;
+const TILE_EXTRA_WIDTH: f32 = 32.0;
+const TILE_LABEL_HEIGHT: f32 = 60.0;
+const TILE_PAD: f32 = 6.0;
+const TILE_ICON_GLYPH_SCALE: f32 = 0.62;
+const TILE_ICON_GLYPH_MAX: f32 = 64.0;
+const SYSTEM_ICON_SCALE: f32 = 2.0;
+const CUT_OPACITY: f32 = 0.55;
+const ROW_INPUT_INSET: f32 = 2.0;
+const TILE_INPUT_HEIGHT: f32 = 28.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct GridLayout {
+    pub columns: usize,
+    pub tile_w: f32,
+    pub tile_h: f32,
+}
+
+fn snap4(value: f32) -> f32 {
+    (value / 4.0).ceil() * 4.0
+}
+
+pub fn row_height(density: Density, icon: f32) -> f32 {
+    let base = if density == Density::Compact {
+        ROW_HEIGHT_COMPACT
+    } else {
+        ROW_HEIGHT_COMFORTABLE
+    };
+    snap4(base.max(icon + ROW_ICON_PADDING))
+}
+
+pub fn grid_layout(width: f32, icon: f32) -> GridLayout {
+    let min_w = snap4((icon + TILE_EXTRA_WIDTH).max(TILE_MIN_WIDTH));
+    let available = (width - GRID_PAD * 2.0).max(min_w);
+    let columns = (((available + GRID_GAP) / (min_w + GRID_GAP)).floor() as usize).max(1);
+    let tile_w = ((available - GRID_GAP * (columns - 1) as f32) / columns as f32).floor();
+    GridLayout {
+        columns,
+        tile_w,
+        tile_h: snap4(icon + TILE_LABEL_HEIGHT),
+    }
+}
+
+fn wheel_zoom(ev_dy: f32) -> f32 {
+    if ev_dy < 0.0 {
+        WHEEL_ZOOM_STEP
+    } else {
+        -WHEEL_ZOOM_STEP
+    }
+}
+
+fn hoverable(k: &Kit, e: El) -> El {
+    k.interactive(e.hover_group().hover_motion(Anim::INSTANT, Anim::INSTANT))
+}
+
+fn is_drop_target(s: &Ui, path: &Path) -> bool {
+    matches!(&s.spring, Some((SpringTarget::Folder(p), _)) if p == path)
+}
+
+fn drag_item(s: &Ui, pane_id: u64, path: &Path, backing: Color) -> Option<rune::DragItem> {
+    let pane = s.find_pane(pane_id)?;
+    let mut item = rune::DragItem::new();
+    if pane.selection.contains(path) {
+        for p in &pane.selection {
+            item = item.file(p);
+        }
+    } else {
+        item = item.file(path);
+    }
+    Some(item.within_app().allow_move().opaque(backing))
+}
+
+fn single_drag_item(path: &Path, backing: Color) -> rune::DragItem {
+    rune::DragItem::new()
+        .file(path)
+        .within_app()
+        .allow_move()
+        .opaque(backing)
+}
+
+fn folder_drop(e: El, pane_id: u64, target: PathBuf) -> El {
+    let refuse = target.clone();
+    let hover = target.clone();
+    let feedback = target.clone();
+    e.on_drop_files(move |s: &mut Ui, files, tx| {
+        actions::drop_files(s, pane_id, Some(target.clone()), files, tx.drag_mods())
+    })
+    .accepts_drag(move |_: &Ui, paths| {
+        !paths
+            .iter()
+            .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
+    })
+    .on_drop_hover(move |s: &mut Ui, over, tx: &mut Tx| {
+        actions::spring_hover(s, SpringTarget::Folder(hover.clone()), over, tx)
+    })
+    .drop_feedback(move |s: &Ui, info| actions::drop_feedback(s, &feedback, info))
+}
+
+fn background_drop(e: El, pane_id: u64, current: Option<PathBuf>) -> El {
+    let feedback = current.clone();
+    e.on_drop_files(move |s: &mut Ui, files, tx| {
+        actions::drop_files(s, pane_id, None, files, tx.drag_mods())
+    })
+    .accepts_drag(move |_: &Ui, paths| {
+        let Some(current) = &current else {
+            return true;
+        };
+        !paths.iter().all(|p| p.parent() == Some(current.as_path()))
+    })
+    .drop_feedback(move |s: &Ui, info| match &feedback {
+        Some(dest) => actions::drop_feedback(s, dest, info),
+        None => DropFeedback::none(),
+    })
+}
+
+fn context_handler(
+    pane_id: u64,
+    path: PathBuf,
+) -> impl Fn(&mut Ui, rune::PointerPress, &mut Tx) + Clone + 'static {
+    move |s, point, _| actions::context_for(s, pane_id, Some(path.clone()), point)
+}
+
+fn current_folder(pane: &Pane) -> Option<PathBuf> {
+    pane.location.native_path().map(Path::to_path_buf)
+}
 
 pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     let config = s.services.config();
@@ -29,25 +174,42 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         Vec::new()
     };
     let header = if pane.view == ViewMode::List {
-        list_header(s, &k, &config, &columns)
+        list_header(s, k, &config, &columns)
     } else {
         el()
     };
     let body = if pane.view == ViewMode::Grid {
-        grid(s, cx, pane, &k, &config, focused)
+        grid(s, cx, pane, k, &config, focused)
     } else {
-        list(s, pane, &k, &config, &columns, focused)
+        list(s, pane, k, &config, &columns, focused)
     };
-    let archive = archive_banner(s, pane, &k).map_or_else(el, |e| e);
+    let archive = archive_banner(s, pane, k).unwrap_or_else(el);
+    let draft = draft_inline(s, pane).map_or_else(el, |inline| {
+        if pane.view == ViewMode::Grid {
+            let layout = grid_layout(
+                cx.layout_size(&format!("{}-scroll", pane.scroll_key_for()))
+                    .map_or(900.0, |size| size[0]),
+                grid_icon_size(s, &config),
+            );
+            draft_tile(s, inline, k, grid_icon_size(s, &config), layout)
+        } else {
+            let icon_size = config.list_icon_size();
+            let height = row_height(config.views.density, icon_size);
+            draft_row(s, inline, k, icon_size, height)
+        }
+    });
     col()
         .key(format!("browser-{pane_id}"))
         .w_full()
         .h_full()
         .min_h(0.0)
         .fill(k.c.bg_base)
-        .on_drop_files(move |s: &mut Ui, files, _| actions::drop_files(s, pane_id, None, files))
+        .on_drop_files(move |s: &mut Ui, files, tx| {
+            actions::drop_files(s, pane_id, None, files, tx.drag_mods())
+        })
         .child(archive)
         .child(header)
+        .child(draft)
         .child(body)
 }
 
@@ -73,9 +235,9 @@ fn list_header(s: &Ui, k: &Kit, config: &Config, columns: &[SortKey]) -> El {
     let mut header = row()
         .key("list-header")
         .w_full()
-        .h(28.0)
-        .px(8.0)
-        .gap(8.0)
+        .h(COLUMN_HEADER_HEIGHT)
+        .px(ROW_PAD_X)
+        .gap(ROW_GAP)
         .items_center()
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
         .fill(k.c.bg_base);
@@ -120,7 +282,7 @@ fn list_header(s: &Ui, k: &Kit, config: &Config, columns: &[SortKey]) -> El {
     }
     if pane.search.is_some() || pane.location.is_recent() {
         header = header.child(
-            el().grow(1.0).min_w(140.0).child(
+            row().grow(1.0).min_w(140.0).h_full().items_center().child(
                 text("Location")
                     .font(k.ty.text_xsmall_medium)
                     .color(k.c.text_muted),
@@ -170,20 +332,17 @@ fn header_cell(
 
 fn list(_s: &Ui, pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], focused: bool) -> El {
     if pane.loading && pane.rows.is_empty() {
-        return col()
-            .w_full()
-            .h_full()
-            .center()
-            .child(Spinner::new().size(18.0).build(k));
+        return col().w_full().h_full().center().child(
+            Spinner::new()
+                .size(18.0)
+                .build(k)
+                .time_scale(1.0 / crate::view::ANIMATION_SPEED),
+        );
     }
     let count = pane.rows.len();
-    let row_height = if config.views.density == tally_core::config::Density::Compact {
-        29.0
-    } else {
-        36.0
-    };
-    let key_prefix = pane.id;
     let icon_size = config.list_icon_size();
+    let height = row_height(config.views.density, icon_size);
+    let key_prefix = pane.id;
     let kit = k.clone();
     let cfg = config.clone();
     let cols = columns.to_vec();
@@ -193,7 +352,7 @@ fn list(_s: &Ui, pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], foc
         .growth(GrowthSpec::default())
         .virtual_rows(
             count,
-            row_height,
+            height,
             move |s: &Ui, i| {
                 let pane = s.find_pane(key_prefix);
                 match pane.and_then(|p| p.rows.get(i)) {
@@ -220,40 +379,50 @@ fn list(_s: &Ui, pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], foc
                         &cfg,
                         &cols,
                         icon_size,
+                        height,
                         focused,
                     ),
                     None => el(),
                 }
             },
-        );
+        )
+        .virtual_row_heights(move |s: &Ui, i| {
+            match s.find_pane(key_prefix).and_then(|p| p.rows.get(i)) {
+                Some(Row::Group(_)) => GROUP_HEADER_HEIGHT,
+                _ => height,
+            }
+        });
     if pane.rows.is_empty() && !pane.loading {
         return empty_state(pane, k);
     }
-    col()
-        .key(format!("{}-scroll", pane.scroll_key_for()))
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .on_press(|s: &mut Ui| s.pane_mut().clear_selection())
-        .on_wheel(move |s: &mut Ui, ev, _| {
-            if ev.mods.cmd || ev.mods.ctrl {
-                actions::zoom(s, if ev.dy < 0.0 { 8.0 } else { -8.0 });
-                true
-            } else {
-                false
-            }
-        })
-        .on_drop_files(move |s: &mut Ui, files, _| actions::drop_files(s, key_prefix, None, files))
-        .child(rows)
+    background_drop(
+        col()
+            .key(format!("{}-scroll", pane.scroll_key_for()))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .on_press(|s: &mut Ui| s.pane_mut().clear_selection())
+            .on_wheel(move |s: &mut Ui, ev, _| {
+                if ev.mods.cmd || ev.mods.ctrl {
+                    actions::zoom(s, wheel_zoom(ev.dy));
+                    true
+                } else {
+                    false
+                }
+            }),
+        key_prefix,
+        current_folder(pane),
+    )
+    .child(rows)
 }
 
 fn group_header(label: &str, k: &Kit) -> El {
     col()
         .w_full()
-        .h(30.0)
+        .h(GROUP_HEADER_HEIGHT)
         .justify_end()
         .px(10.0)
         .gap(2.0)
@@ -265,6 +434,7 @@ fn group_header(label: &str, k: &Kit) -> El {
         .child(el().h(1.0).w_full().fill(k.c.border_muted))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_row(
     s: &Ui,
     pane: &Pane,
@@ -273,96 +443,88 @@ fn list_row(
     config: &Config,
     columns: &[SortKey],
     icon_size: f32,
+    height: f32,
     _focused: bool,
 ) -> El {
     let path = entry.path.clone();
     let selected = pane.selection.contains(&path);
     let pane_id = pane.id;
-    let kit = k.clone();
-    let mut r = row()
-        .key(format!("{}-row", path.to_string_lossy()))
-        .w_full()
-        .h(
-            if config.views.density == tally_core::config::Density::Compact {
-                29.0
-            } else {
-                36.0
-            },
-        )
-        .px(8.0)
-        .gap(8.0)
-        .items_center()
-        .cursor(rune::Cursor::Default)
-        .help(path.display().to_string())
-        .fill(if selected {
-            k.c.pressed
-        } else {
-            Color::TRANSPARENT
-        })
-        .opacity(if crate::clipboard::is_cut(&path) {
-            0.55
-        } else {
-            1.0
-        })
-        .radius(k.radius.md)
-        .on_press_tx({
-            let path = path.clone();
-            move |s: &mut Ui, tx: &mut Tx| actions::click_entry(s, pane_id, path.clone(), tx.mods())
-        })
-        .on_double_press_tx({
-            let path = path.clone();
-            move |s: &mut Ui, tx: &mut Tx| actions::open_entry(s, path.clone(), tx.mods())
-        })
-        .on_secondary_press({
-            let path = path.clone();
-            move |s: &mut Ui, point, _| actions::context_for(s, pane_id, Some(path.clone()), point)
-        })
-        .on_drag({
-            let path = path.clone();
-            move |s: &mut Ui, drag, _| {
-                if drag.phase == rune::Phase::Down {
-                    actions::begin_drag(s, pane_id, path.clone());
-                }
-            }
-        })
-        .on_drop_files({
-            let path = path.clone();
-            move |s: &mut Ui, files, _| actions::drop_files(s, pane_id, Some(path.clone()), files)
-        })
-        .drag_out({
-            let path = path.clone();
-            move |s: &Ui| {
-                let pane = s.find_pane(pane_id)?;
-                let mut item = rune::DragItem::new();
-                if pane.selection.contains(&path) && pane.selection.len() > 1 {
-                    for p in &pane.selection {
-                        item = item.file(p);
-                    }
-                } else {
-                    item = item.file(&path);
-                }
-                Some(item.opaque(kit.c.bg_base))
-            }
-        });
+    let backing = k.c.bg_base;
+    let dropping = entry.is_dir_like() && is_drop_target(s, &path);
+    let press = {
+        let path = path.clone();
+        move |s: &mut Ui, tx: &mut Tx| actions::click_entry(s, pane_id, path.clone(), tx.mods())
+    };
+    let open = {
+        let path = path.clone();
+        move |s: &mut Ui, tx: &mut Tx| actions::open_entry(s, path.clone(), tx.mods())
+    };
+    let context = context_handler(pane_id, path.clone());
+    let mut r = hoverable(
+        k,
+        row()
+            .key(format!("{}-row", path.to_string_lossy()))
+            .w_full()
+            .h(height)
+            .px(ROW_PAD_X)
+            .gap(ROW_GAP)
+            .items_center()
+            .cursor(rune::Cursor::Default)
+            .help(path.display().to_string())
+            .radius(k.radius.md),
+    )
+    .fill(if selected || dropping {
+        k.c.pressed
+    } else {
+        Color::TRANSPARENT
+    })
+    .opacity(if crate::clipboard::is_cut(&path) {
+        CUT_OPACITY
+    } else {
+        1.0
+    })
+    .on_press_tx(press.clone())
+    .on_double_press_tx(open.clone())
+    .on_secondary_press(context.clone());
+    if dropping {
+        r = r.border(1.0, k.c.border_focus);
+    }
+    if entry.is_dir_like() {
+        r = folder_drop(r, pane_id, path.clone());
+    }
     if entry.is_dir_like()
-        && pane.folder_sizes.get(&path).is_none()
+        && !pane.folder_sizes.contains_key(&path)
         && config.views.calculate_folder_sizes
     {
         s.services
             .request_folder_size(s.id, path.clone(), config.views.folder_size_limit);
     }
-    let name_cell = row()
-        .grow(1.0)
-        .min_w(120.0)
-        .gap(8.0)
+    let item = row()
+        .key(format!("{}-item", path.to_string_lossy()))
+        .gap(ROW_GAP)
         .items_center()
-        .child(entry_icon(s, entry, icon_size, false))
-        .child(name_text(entry, k, config));
+        .shrink()
+        .cursor(rune::Cursor::Default)
+        .on_press_tx(press)
+        .on_double_press_tx(open)
+        .on_secondary_press(context)
+        .drag_out({
+            let path = path.clone();
+            move |s: &Ui| drag_item(s, pane_id, &path, backing)
+        })
+        .child(entry_icon(s, entry, icon_size, false));
+    let item = match renaming(s, pane_id, &path) {
+        Some(inline) => item
+            .grow(1.0)
+            .child(inline_input(inline, k, height - ROW_INPUT_INSET * 2.0).grow(1.0)),
+        None => item.child(name_text(entry, k, config).shrink()),
+    };
+    let name_cell = row().grow(1.0).min_w(120.0).items_center().child(item);
     r = r.child(name_cell);
     for key in columns.iter().copied() {
         let width = config.columns.width(key).max(48.0);
         r = r.child(
-            el().w(width).child(
+            row().w(width).items_center().child(
                 text(detail_value(entry, key))
                     .font(k.ty.text_small)
                     .color(k.c.text_muted)
@@ -382,7 +544,7 @@ fn list_row(
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         r = r.child(
-            el().grow(1.0).min_w(140.0).child(
+            row().grow(1.0).min_w(140.0).items_center().child(
                 text(parent)
                     .font(k.ty.text_small)
                     .color(k.c.text_muted)
@@ -390,23 +552,86 @@ fn list_row(
             ),
         );
     }
-    if pane.rename.as_ref().is_some_and(|r| r.target == path) {
-        r = r.child(
-            rune_kit::TextInput::new(&pane.rename.as_ref().unwrap().edit)
-                .on_edit(|s: &mut Ui| &mut s.pane_mut().rename.as_mut().unwrap().edit)
-                .on_submit(|s: &mut Ui, _| actions::commit_rename(s))
-                .on_key(|s: &mut Ui, ev, _| {
-                    if matches!(&ev.key, rune::Key::Escape) {
-                        actions::cancel_rename(s);
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .build(k),
-        );
-    }
     r
+}
+
+fn renaming<'a>(s: &'a Ui, pane_id: u64, path: &Path) -> Option<&'a InlineEdit> {
+    s.inline_edit.as_ref().filter(|inline| {
+        inline.pane == pane_id && matches!(&inline.kind, InlineKind::Rename(p) if p == path)
+    })
+}
+
+fn inline_input(inline: &InlineEdit, k: &Kit, height: f32) -> El {
+    TextInput::new(&inline.edit)
+        .width(None)
+        .height(height)
+        .autofocus()
+        .on_edit(|s: &mut Ui| match &mut s.inline_edit {
+            Some(inline) => &mut inline.edit,
+            None => &mut s.inline_scratch,
+        })
+        .on_submit(|s: &mut Ui, _| actions::commit_inline_edit(s))
+        .on_focus_change(|s: &mut Ui, focused, _| {
+            if !focused {
+                actions::commit_inline_edit(s);
+            }
+        })
+        .on_key(|s: &mut Ui, ev, _| {
+            if matches!(&ev.key, rune::Key::Escape) {
+                actions::cancel_inline_edit(s);
+                true
+            } else {
+                false
+            }
+        })
+        .build(k)
+}
+
+fn draft_entry(inline: &InlineEdit) -> Entry {
+    let mut entry = Entry::from_path("/", false);
+    entry.name = inline.edit.text.clone();
+    entry.kind = if matches!(inline.kind, InlineKind::NewFile) {
+        EntryKind::File
+    } else {
+        EntryKind::Dir
+    };
+    entry
+}
+
+fn draft_inline<'a>(s: &'a Ui, pane: &Pane) -> Option<&'a InlineEdit> {
+    s.inline_edit
+        .as_ref()
+        .filter(|inline| inline.pane == pane.id && !matches!(inline.kind, InlineKind::Rename(_)))
+}
+
+fn draft_row(s: &Ui, inline: &InlineEdit, k: &Kit, icon_size: f32, height: f32) -> El {
+    row()
+        .key("inline-draft")
+        .w_full()
+        .h(height)
+        .px(ROW_PAD_X)
+        .gap(ROW_GAP)
+        .items_center()
+        .child(entry_icon(s, &draft_entry(inline), icon_size, false))
+        .child(inline_input(inline, k, height - ROW_INPUT_INSET * 2.0).grow(1.0))
+}
+
+fn draft_tile(s: &Ui, inline: &InlineEdit, k: &Kit, icon_size: f32, layout: GridLayout) -> El {
+    row().w_full().px(GRID_PAD).py(GRID_GAP / 2.0).child(
+        col()
+            .key("inline-draft")
+            .size(layout.tile_w, layout.tile_h)
+            .padding(TILE_PAD)
+            .gap(TILE_PAD)
+            .center()
+            .child(el().size(icon_size, icon_size).center().child(entry_icon(
+                s,
+                &draft_entry(inline),
+                icon_size,
+                true,
+            )))
+            .child(inline_input(inline, k, TILE_INPUT_HEIGHT)),
+    )
 }
 
 fn name_text(entry: &Entry, k: &Kit, config: &Config) -> El {
@@ -420,31 +645,59 @@ fn name_text(entry: &Entry, k: &Kit, config: &Config) -> El {
     t
 }
 
+fn grid_scroll(pane: &Pane) -> El {
+    background_drop(
+        col()
+            .key(format!("{}-scroll", pane.scroll_key_for()))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .on_press(|s: &mut Ui| s.pane_mut().clear_selection())
+            .on_wheel(move |s: &mut Ui, ev, _| {
+                if ev.mods.cmd || ev.mods.ctrl {
+                    actions::zoom(s, wheel_zoom(ev.dy));
+                    true
+                } else {
+                    false
+                }
+            }),
+        pane.id,
+        current_folder(pane),
+    )
+}
+
+fn tile_row(layout: GridLayout) -> El {
+    row()
+        .w_full()
+        .h(layout.tile_h + GRID_GAP)
+        .px(GRID_PAD)
+        .gap(GRID_GAP)
+        .justify_center()
+        .items_start()
+}
+
 fn grid(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, k: &Kit, config: &Config, focused: bool) -> El {
     if pane.loading && pane.entries.is_empty() {
-        return col()
-            .w_full()
-            .h_full()
-            .center()
-            .child(Spinner::new().size(18.0).build(k));
+        return col().w_full().h_full().center().child(
+            Spinner::new()
+                .size(18.0)
+                .build(k)
+                .time_scale(1.0 / crate::view::ANIMATION_SPEED),
+        );
     }
     let width = cx
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
         .map_or(900.0, |s| s[0]);
-    let base = s.icon_size.unwrap_or(config.views.grid_icon_size);
-    let tile_w = (base + 46.0).max(96.0);
-    let tile_h = base + 58.0;
-    let columns = ((width - 16.0).max(tile_w) / (tile_w + 8.0))
-        .floor()
-        .max(1.0) as usize;
+    let layout = grid_layout(width, grid_icon_size(s, config));
+    let columns = layout.columns;
     if pane.group != tally_core::entry::GroupKey::None {
-        return grid_grouped(
-            s, pane, k, config, pane.id, tile_w, tile_h, columns, focused,
-        );
+        return grid_grouped(s, pane, k, config, layout, focused);
     }
     let count = pane.order.len();
     let row_count = count.div_ceil(columns);
-    let pane_id = pane.id;
     let key_prefix = pane.id;
     let kit = k.clone();
     let cfg = config.clone();
@@ -454,7 +707,7 @@ fn grid(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, k: &Kit, config: &Config, focused:
         .growth(GrowthSpec::default())
         .virtual_rows(
             row_count,
-            tile_h + 8.0,
+            layout.tile_h + GRID_GAP,
             move |s: &Ui, row_index| {
                 let pane = s.find_pane(key_prefix);
                 let first = pane
@@ -469,18 +722,11 @@ fn grid(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, k: &Kit, config: &Config, focused:
             },
             move |s: &Ui, row_index| {
                 let pane = s.find_pane(key_prefix).expect("pane");
-                let mut r = row()
-                    .w_full()
-                    .h(tile_h + 8.0)
-                    .px(8.0)
-                    .gap(8.0)
-                    .items_start();
+                let mut r = tile_row(layout);
                 for col_index in 0..columns {
                     let index = row_index * columns + col_index;
                     if let Some(entry) = pane.order.get(index).and_then(|i| pane.entries.get(*i)) {
-                        r = r.child(grid_tile(
-                            s, pane, entry, &kit, &cfg, tile_w, tile_h, focused,
-                        ));
+                        r = r.child(grid_tile(s, pane, entry, &kit, &cfg, layout, focused));
                     }
                 }
                 r
@@ -489,24 +735,11 @@ fn grid(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, k: &Kit, config: &Config, focused:
     if count == 0 && !pane.loading {
         return empty_state(pane, k);
     }
-    col()
-        .key(format!("{}-scroll", pane.scroll_key_for()))
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .on_wheel(move |s: &mut Ui, ev, _| {
-            if ev.mods.cmd || ev.mods.ctrl {
-                actions::zoom(s, if ev.dy < 0.0 { 8.0 } else { -8.0 });
-                true
-            } else {
-                false
-            }
-        })
-        .on_drop_files(move |s: &mut Ui, files, _| actions::drop_files(s, pane_id, None, files))
-        .child(rows)
+    grid_scroll(pane).child(rows)
+}
+
+fn grid_icon_size(s: &Ui, config: &Config) -> f32 {
+    s.icon_size.unwrap_or(config.views.grid_icon_size)
 }
 
 fn grid_tile(
@@ -515,15 +748,15 @@ fn grid_tile(
     entry: &Entry,
     k: &Kit,
     config: &Config,
-    width: f32,
-    height: f32,
+    layout: GridLayout,
     _focused: bool,
 ) -> El {
     let path = entry.path.clone();
     let selected = pane.selection.contains(&path);
     let pane_id = pane.id;
-    let kit = k.clone();
-    let icon_size = s.icon_size.unwrap_or(config.views.grid_icon_size);
+    let backing = k.c.bg_base;
+    let icon_size = grid_icon_size(s, config);
+    let dropping = entry.is_dir_like() && is_drop_target(s, &path);
     let thumb = pane.thumbnails.get(&path).and_then(|i| i.as_ref());
     if thumb.is_none() && !entry.is_dir_like() {
         s.services.request_thumbnail(
@@ -536,7 +769,7 @@ fn grid_tile(
         );
     }
     if entry.is_dir_like()
-        && pane.folder_sizes.get(&path).is_none()
+        && !pane.folder_sizes.contains_key(&path)
         && config.views.calculate_folder_sizes
     {
         s.services
@@ -548,77 +781,69 @@ fn grid_tile(
             .clip_rounded(k.radius.md)
             .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
     });
-    let mut tile = col()
-        .key(format!("tile-{}", path.to_string_lossy()))
-        .size(width, height)
-        .padding(6.0)
-        .gap(6.0)
-        .center()
-        .radius(k.radius.md)
-        .help(path.display().to_string())
-        .fill(if selected {
-            k.c.pressed
-        } else {
-            Color::TRANSPARENT
-        })
-        .opacity(if crate::clipboard::is_cut(&path) {
-            0.55
-        } else {
-            1.0
-        })
-        .cursor(rune::Cursor::Default)
-        .on_press_tx({
-            let path = path.clone();
-            move |s: &mut Ui, tx: &mut Tx| actions::click_entry(s, pane_id, path.clone(), tx.mods())
-        })
-        .on_double_press_tx({
-            let path = path.clone();
-            move |s: &mut Ui, tx: &mut Tx| actions::open_entry(s, path.clone(), tx.mods())
-        })
-        .on_secondary_press({
-            let path = path.clone();
-            move |s: &mut Ui, point, _| actions::context_for(s, pane_id, Some(path.clone()), point)
-        })
-        .on_drop_files({
-            let path = path.clone();
-            move |s: &mut Ui, files, _| actions::drop_files(s, pane_id, Some(path.clone()), files)
-        })
-        .drag_out({
-            let path = path.clone();
-            move |s: &Ui| {
-                let pane = s.find_pane(pane_id)?;
-                let mut item = rune::DragItem::new();
-                if pane.selection.contains(&path) && pane.selection.len() > 1 {
-                    for p in &pane.selection {
-                        item = item.file(p);
-                    }
-                } else {
-                    item = item.file(&path);
-                }
-                Some(item.opaque(kit.c.bg_base))
-            }
-        });
+    let mut tile = hoverable(
+        k,
+        col()
+            .key(format!("tile-{}", path.to_string_lossy()))
+            .size(layout.tile_w, layout.tile_h)
+            .padding(TILE_PAD)
+            .gap(TILE_PAD)
+            .center()
+            .radius(k.radius.md)
+            .help(path.display().to_string()),
+    )
+    .fill(if selected || dropping {
+        k.c.pressed
+    } else {
+        Color::TRANSPARENT
+    })
+    .opacity(if crate::clipboard::is_cut(&path) {
+        CUT_OPACITY
+    } else {
+        1.0
+    })
+    .cursor(rune::Cursor::Default)
+    .on_press_tx({
+        let path = path.clone();
+        move |s: &mut Ui, tx: &mut Tx| actions::click_entry(s, pane_id, path.clone(), tx.mods())
+    })
+    .on_double_press_tx({
+        let path = path.clone();
+        move |s: &mut Ui, tx: &mut Tx| actions::open_entry(s, path.clone(), tx.mods())
+    })
+    .on_secondary_press(context_handler(pane_id, path.clone()))
+    .drag_out({
+        let path = path.clone();
+        move |s: &Ui| drag_item(s, pane_id, &path, backing)
+    });
+    if dropping {
+        tile = tile.border(1.0, k.c.border_focus);
+    }
+    if entry.is_dir_like() {
+        tile = folder_drop(tile, pane_id, path.clone());
+    }
     let visual = if let Some(image) = image {
         image
     } else {
-        el().size(icon_size, icon_size).center().child(entry_icon(
-            s,
-            entry,
-            (icon_size * 0.62).min(64.0),
-            true,
-        ))
+        el().size(icon_size, icon_size)
+            .center()
+            .child(entry_icon(s, entry, icon_size, true))
     };
     tile = tile.child(visual);
     let mut label = text(entry.name.clone())
         .font(k.ty.text_small)
         .color(k.c.text_base)
         .center()
+        .w_full()
         .max_lines(2);
     label = match config.views.filename_truncation {
         tally_core::config::FilenameTruncation::Middle => label.truncate_middle(),
         tally_core::config::FilenameTruncation::End => label,
     };
-    tile = tile.child(label);
+    tile = match renaming(s, pane_id, &path) {
+        Some(inline) => tile.child(inline_input(inline, k, TILE_INPUT_HEIGHT)),
+        None => tile.child(label),
+    };
     if pane.search.is_some() {
         let parent = entry
             .path
@@ -659,32 +884,95 @@ fn grid_tile(
     tile
 }
 
-fn entry_icon(s: &Ui, entry: &Entry, size: f32, _large: bool) -> El {
-    if s.services.config().appearance.icon_theme == tally_core::config::IconTheme::System {
-        let names: Vec<&str> = if entry.is_dir_like() {
-            vec!["folder", "inode-directory"]
-        } else if entry.is_symlink() {
-            vec!["emblem-symbolic-link", "text-x-generic"]
-        } else {
-            match entry.mime.as_deref().unwrap_or("") {
-                mime if mime.starts_with("image/") => vec!["image-x-generic", "text-x-generic"],
-                mime if mime.starts_with("video/") => vec!["video-x-generic", "text-x-generic"],
-                mime if mime.starts_with("audio/") => vec!["audio-x-generic", "text-x-generic"],
-                "application/pdf" => vec!["application-pdf", "x-office-document", "text-x-generic"],
-                "application/zip"
-                | "application/x-tar"
-                | "application/x-7z-compressed"
-                | "application/vnd.rar" => vec!["package-x-generic", "text-x-generic"],
-                _ => vec!["text-x-generic"],
+static USER_DIRS: OnceLock<tally_core::xdg::UserDirs> = OnceLock::new();
+
+fn special_folder_icons(path: &Path) -> &'static [&'static str] {
+    let dirs = USER_DIRS.get_or_init(tally_core::xdg::UserDirs::load);
+    if path == dirs.home {
+        return &["user-home", "folder-home"];
+    }
+    let matches = |dir: &Option<PathBuf>| dir.as_deref() == Some(path);
+    if matches(&dirs.desktop) {
+        &["user-desktop", "folder-desktop"]
+    } else if matches(&dirs.documents) {
+        &["folder-documents"]
+    } else if matches(&dirs.downloads) {
+        &["folder-download", "folder-downloads"]
+    } else if matches(&dirs.music) {
+        &["folder-music"]
+    } else if matches(&dirs.pictures) {
+        &["folder-pictures"]
+    } else if matches(&dirs.videos) {
+        &["folder-videos"]
+    } else if matches(&dirs.public) {
+        &["folder-publicshare"]
+    } else if matches(&dirs.templates) {
+        &["folder-templates"]
+    } else {
+        &[]
+    }
+}
+
+fn system_icon_names(entry: &Entry) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if entry.is_dir_like() {
+        names.extend(
+            special_folder_icons(&entry.path)
+                .iter()
+                .map(|n| (*n).to_owned()),
+        );
+        names.push("folder".into());
+        names.push("inode-directory".into());
+        return names;
+    }
+    if let Some(mime) = entry.mime.as_deref().filter(|m| !m.is_empty()) {
+        names.push(mime.replace('/', "-"));
+        let major = mime.split('/').next().unwrap_or("");
+        match major {
+            "image" | "video" | "audio" | "text" | "font" => {
+                names.push(format!("{major}-x-generic"))
             }
-        };
-        let image = s.services.images().themed_icon(&names, None, size, 2.0);
+            _ => {}
+        }
+        if mime == "application/pdf" || mime.contains("document") || mime.contains("office") {
+            names.push("x-office-document".into());
+        }
+        if mime.contains("zip")
+            || mime.contains("tar")
+            || mime.contains("compress")
+            || mime.contains("rar")
+            || mime.contains("7z")
+        {
+            names.push("package-x-generic".into());
+        }
+        if mime.starts_with("application/") || mime.starts_with("inode/") {
+            names.push("application-x-generic".into());
+        }
+    }
+    names.push("text-x-generic".into());
+    names
+}
+
+fn entry_icon(s: &Ui, entry: &Entry, size: f32, tile: bool) -> El {
+    if s.services.config().appearance.icon_theme == IconTheme::System {
+        let names = system_icon_names(entry);
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let side = size.round();
+        let image = s
+            .services
+            .images()
+            .themed_icon(&refs, None, side, SYSTEM_ICON_SCALE);
         if !image.is_not_found() {
             return el()
-                .size(size, size)
+                .size(side, side)
                 .pixels_fit(image.pixels(), rune::SurfaceFit::Fit);
         }
     }
+    let size = if tile {
+        (size * TILE_ICON_GLYPH_SCALE).min(TILE_ICON_GLYPH_MAX)
+    } else {
+        size
+    };
     let icon = if entry.is_dir_like() {
         file_icons::folder(&entry.name, false)
     } else if entry.is_symlink() {
@@ -764,38 +1052,67 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
         .child(text(message).font(k.ty.ui).color(k.c.text_muted))
 }
 
-fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, focused: bool) -> El {
+fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, _focused: bool) -> El {
     let k = crate::view::kit_for(s, cx);
-    if pane.miller.is_empty() {
-        return list(s, pane, &k, config, &[], focused);
-    }
     let icon_size = config.miller_icon_size();
+    let height = row_height(config.views.density, icon_size);
+    let count = pane.miller.len().max(1);
+    let active_index = pane.miller_active.min(count - 1);
     let mut columns = row().w_full().h_full().min_h(0.0);
-    for (index, column) in pane.miller.iter().enumerate() {
-        let width = column.width.max(180.0);
-        let title = column.location.title();
-        let count = column.entries.len();
+    for index in 0..count {
+        let column = pane.miller.get(index);
+        let active = index == active_index;
+        let width = column
+            .map_or(config.views.miller_column_width, |c| c.width)
+            .max(MILLER_MIN_WIDTH);
+        let location = column.map_or_else(|| pane.location.clone(), |c| c.location.clone());
+        let row_count = miller_len(pane, index, active);
+        let loading = if active {
+            pane.loading
+        } else {
+            column.is_some_and(|c| c.loading)
+        };
         let pane_id = pane.id;
         let kit = k.clone();
-        let rows = col()
-            .key(format!("miller-{}-{index}-rows", pane.id))
-            .w_full()
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                count,
-                30.0,
-                move |_s: &Ui, i| format!("miller-{pane_id}-{index}-{i}").into(),
-                move |s: &Ui, i| miller_row(s, pane_id, index, i, &kit, icon_size),
-            );
-        let list_col = col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(rows);
-        let active = index + 1 == pane.miller.len();
+        let body = if loading && row_count == 0 {
+            col().w_full().grow(1.0).center().child(
+                Spinner::new()
+                    .size(MILLER_SPINNER_SIZE)
+                    .build(k)
+                    .time_scale(1.0 / crate::view::ANIMATION_SPEED),
+            )
+        } else {
+            let rows = col()
+                .key(format!("miller-{}-{index}-rows", pane.id))
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    row_count,
+                    height,
+                    move |_s: &Ui, i| format!("miller-{pane_id}-{index}-{i}").into(),
+                    move |s: &Ui, i| miller_row(s, pane_id, index, i, &kit, icon_size, height),
+                );
+            background_drop(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .on_wheel(move |s: &mut Ui, ev, _| {
+                        if ev.mods.cmd || ev.mods.ctrl {
+                            actions::zoom(s, wheel_zoom(ev.dy));
+                            true
+                        } else {
+                            false
+                        }
+                    }),
+                pane_id,
+                location.native_path().map(Path::to_path_buf),
+            )
+            .child(rows)
+        };
         columns = columns.child(
             col()
                 .key(format!("miller-{}-{index}", pane.id))
@@ -808,12 +1125,12 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, focused: bool) 
                 .child(
                     row()
                         .w_full()
-                        .h(28.0)
+                        .h(COLUMN_HEADER_HEIGHT)
                         .px(10.0)
                         .items_center()
                         .fill(k.c.bg_deep)
                         .child(
-                            text(title)
+                            text(location.title())
                                 .font(k.ty.text_xsmall_medium)
                                 .color(if active {
                                     k.c.text_base
@@ -823,7 +1140,12 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, focused: bool) 
                                 .truncate(),
                         ),
                 )
-                .child(list_col),
+                .child(
+                    draft_inline(s, pane)
+                        .filter(|_| active)
+                        .map_or_else(el, |inline| draft_row(s, inline, k, icon_size, height)),
+                )
+                .child(body),
         );
     }
     col()
@@ -835,6 +1157,26 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, focused: bool) 
         .child(columns)
 }
 
+fn miller_len(pane: &Pane, column_index: usize, active: bool) -> usize {
+    if active {
+        pane.order.len()
+    } else {
+        pane.miller
+            .get(column_index)
+            .map_or(0, |column| column.entries.len())
+    }
+}
+
+fn miller_entry(pane: &Pane, column_index: usize, active: bool, index: usize) -> Option<&Entry> {
+    if active {
+        pane.order.get(index).and_then(|i| pane.entries.get(*i))
+    } else {
+        pane.miller
+            .get(column_index)
+            .and_then(|column| column.entries.get(index))
+    }
+}
+
 fn miller_row(
     s: &Ui,
     pane_id: u64,
@@ -842,52 +1184,86 @@ fn miller_row(
     index: usize,
     k: &Kit,
     icon_size: f32,
+    height: f32,
 ) -> El {
     let Some(pane) = s.find_pane(pane_id) else {
         return el();
     };
-    let Some(column) = pane.miller.get(column_index) else {
-        return el();
-    };
-    let Some(entry) = column.entries.get(index) else {
+    let active = column_index == pane.miller_active.min(pane.miller.len().saturating_sub(1));
+    let Some(entry) = miller_entry(pane, column_index, active, index) else {
         return el();
     };
     let path = entry.path.clone();
-    let selected = if column_index + 1 == pane.miller.len() {
-        pane.cursor.as_ref() == Some(&path)
+    let backing = k.c.bg_base;
+    let dropping = entry.is_dir_like() && is_drop_target(s, &path);
+    let selected = if active {
+        pane.selection.contains(&path)
     } else {
-        column.selection.as_ref() == Some(&path)
+        pane.miller
+            .get(column_index)
+            .is_some_and(|column| column.selection.as_ref() == Some(&path))
     };
-    row()
-        .key(format!("miller-row-{pane_id}-{column_index}-{index}"))
-        .w_full()
-        .h(28.0)
-        .px(8.0)
+    let location = pane
+        .miller
+        .get(column_index)
+        .map_or_else(|| pane.location.clone(), |column| column.location.clone());
+    let press = {
+        let path = path.clone();
+        move |s: &mut Ui| actions::miller_click(s, pane_id, location.clone(), path.clone())
+    };
+    let open = {
+        let path = path.clone();
+        move |s: &mut Ui| actions::miller_open(s, path.clone())
+    };
+    let mut r = hoverable(
+        k,
+        row()
+            .key(format!("miller-row-{pane_id}-{column_index}-{index}"))
+            .w_full()
+            .h(height)
+            .px(ROW_PAD_X)
+            .items_center()
+            .radius(k.radius.md),
+    )
+    .fill(if dropping || (selected && active) {
+        k.c.pressed
+    } else if selected {
+        k.c.hover
+    } else {
+        Color::TRANSPARENT
+    })
+    .on_press(press.clone())
+    .on_double_press(open.clone());
+    if dropping {
+        r = r.border(1.0, k.c.border_focus);
+    }
+    if entry.is_dir_like() {
+        r = folder_drop(r, pane_id, path.clone());
+    }
+    let item = row()
         .gap(6.0)
         .items_center()
-        .radius(k.radius.md)
-        .hover(k.c.hover)
-        .fill(if selected {
-            k.c.pressed
-        } else {
-            Color::TRANSPARENT
-        })
-        .on_press({
-            let location = column.location.clone();
+        .shrink()
+        .on_press(press)
+        .on_double_press(open)
+        .drag_out({
             let path = path.clone();
-            move |s: &mut Ui| actions::miller_click(s, location.clone(), path.clone())
+            move |_: &Ui| Some(single_drag_item(&path, backing))
         })
-        .on_double_press({
-            let path = path.clone();
-            move |s: &mut Ui| actions::miller_open(s, path.clone())
-        })
-        .child(entry_icon(s, entry, icon_size, false))
-        .child(
+        .child(entry_icon(s, entry, icon_size, false));
+    let item = match renaming(s, pane_id, &path) {
+        Some(inline) => item
+            .grow(1.0)
+            .child(inline_input(inline, k, height - ROW_INPUT_INSET * 2.0).grow(1.0)),
+        None => item.child(
             text(entry.name.clone())
                 .font(k.ty.ui_compact)
                 .color(k.c.text_base)
-                .truncate(),
-        )
+                .truncate()
+                .shrink(),
+        ),
+    };
+    r.child(item)
 }
 
 enum GridRow {
@@ -925,13 +1301,10 @@ fn grid_grouped(
     pane: &Pane,
     k: &Kit,
     config: &Config,
-    pane_id: u64,
-    tile_w: f32,
-    tile_h: f32,
-    columns: usize,
+    layout: GridLayout,
     focused: bool,
 ) -> El {
-    let grid_rows = Arc::new(build_grid_rows(pane, columns));
+    let grid_rows = Arc::new(build_grid_rows(pane, layout.columns));
     let key_prefix = pane.id;
     let kit = k.clone();
     let cfg = config.clone();
@@ -944,7 +1317,7 @@ fn grid_grouped(
         .growth(GrowthSpec::default())
         .virtual_rows(
             grid_rows.len(),
-            tile_h + 8.0,
+            layout.tile_h + GRID_GAP,
             move |_s: &Ui, index| match source_key.get(index) {
                 Some(GridRow::Group(label)) => format!("gg{index}-{label}").into(),
                 Some(GridRow::Tiles(items)) => {
@@ -956,20 +1329,13 @@ fn grid_grouped(
                 let pane = s.find_pane(key_prefix).expect("pane");
                 match source.get(index) {
                     Some(GridRow::Group(label)) => {
-                        row().w_full().px(8.0).child(group_header(label, &kit))
+                        row().w_full().px(GRID_PAD).child(group_header(label, &kit))
                     }
                     Some(GridRow::Tiles(items)) => {
-                        let mut r = row()
-                            .w_full()
-                            .h(tile_h + 8.0)
-                            .px(8.0)
-                            .gap(8.0)
-                            .items_start();
+                        let mut r = tile_row(layout);
                         for item in items {
                             if let Some(entry) = pane.entries.get(*item) {
-                                r = r.child(grid_tile(
-                                    s, pane, entry, &kit, &cfg, tile_w, tile_h, focused,
-                                ));
+                                r = r.child(grid_tile(s, pane, entry, &kit, &cfg, layout, focused));
                             }
                         }
                         r
@@ -979,29 +1345,11 @@ fn grid_grouped(
             },
         )
         .virtual_row_heights(move |_s: &Ui, index| match heights.get(index) {
-            Some(GridRow::Group(_)) => 30.0,
-            Some(GridRow::Tiles(_)) => tile_h + 8.0,
+            Some(GridRow::Group(_)) => GROUP_HEADER_HEIGHT,
+            Some(GridRow::Tiles(_)) => layout.tile_h + GRID_GAP,
             None => 0.0,
         });
-    col()
-        .key(format!("{}-scroll", pane.scroll_key_for()))
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .on_press(|s: &mut Ui| s.pane_mut().clear_selection())
-        .on_wheel(move |s: &mut Ui, ev, _| {
-            if ev.mods.cmd || ev.mods.ctrl {
-                actions::zoom(s, if ev.dy < 0.0 { 8.0 } else { -8.0 });
-                true
-            } else {
-                false
-            }
-        })
-        .on_drop_files(move |s: &mut Ui, files, _| actions::drop_files(s, pane_id, None, files))
-        .child(rows)
+    grid_scroll(pane).child(rows)
 }
 
 fn archive_banner(_s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {

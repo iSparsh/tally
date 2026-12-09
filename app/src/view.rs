@@ -8,6 +8,22 @@ use tally_core::config::ColorScheme;
 use crate::actions;
 use crate::state::Ui;
 
+pub const ANIMATION_SPEED: f32 = 4.0;
+const SPLIT_GUTTER: f32 = 12.0;
+
+pub fn tab_bar_shown(s: &Ui) -> bool {
+    s.chooser.is_none() && (s.services.config().appearance.always_show_tab_bar || s.tabs.len() > 1)
+}
+
+pub fn window_close(k: &Kit) -> El {
+    IconButton::new(&icons::CLOSE)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Close window")
+        .on_press_tx(|_: &mut Ui, tx| tx.close_window())
+        .build(k)
+}
+
 pub fn kit_for(s: &Ui, cx: &mut Cx<Ui>) -> &'static Kit {
     let config = s.services.config();
     let dark = match config.appearance.color_scheme {
@@ -16,6 +32,8 @@ pub fn kit_for(s: &Ui, cx: &mut Cx<Ui>) -> &'static Kit {
         ColorScheme::Auto => cx.system_dark(),
     };
     cx.reduced_motion(config.appearance.reduce_animations);
+    cx.time_scale(ANIMATION_SPEED);
+    cx.keyboard_focus_only();
     let k = match config.appearance.accent.as_deref() {
         Some(accent) if !accent.is_empty() => accent_kit(accent, dark),
         _ => kit(dark),
@@ -54,7 +72,6 @@ fn panel(k: &Kit, child: El) -> El {
     k.elevate(
         col()
             .w_full()
-            .h_full()
             .min_h(0.0)
             .radius(10.0)
             .clip_rounded(10.0)
@@ -64,20 +81,22 @@ fn panel(k: &Kit, child: El) -> El {
     )
     .mr(8.0)
     .mb(8.0)
+    .grow(1.0)
+    .min_h(0.0)
 }
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = kit_for(s, cx);
     let _config = s.services.config();
     let mut layer: Vec<El> = Vec::new();
-    let tab_bar = tab_bar(s, &k);
+    let tab_bar = tab_bar(s, k);
     let toolbar = if s.settings.is_some() {
         el().h(0.0)
     } else {
         crate::toolbar::view(s, cx, &mut layer)
     };
     let content_el = if let Some(settings) = &s.settings {
-        panel(&k, crate::settings::view(s, cx, &mut layer, settings))
+        panel(k, crate::settings::view(s, cx, &mut layer, settings))
     } else if s.chooser.is_some() {
         chooser(s, cx)
     } else {
@@ -103,11 +122,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         let mut inner = panes;
         if let Some(preview) = preview {
             let ratio = (1.0 - (s.preview_width / content_width)).clamp(0.35, 0.92);
-            inner = SplitPane::horizontal(ratio, inner, pane(&k, preview))
+            inner = SplitPane::horizontal(ratio, inner, pane(k, preview))
                 .key("preview-split")
                 .min_second(220.0)
                 .min_first(320.0)
-                .divider_width(14.0)
+                .divider_width(SPLIT_GUTTER)
                 .divider_color(k.c.bg_deep)
                 .on_change(|s: &mut Ui, ratio| {
                     let width = (s.window_size[0]
@@ -115,7 +134,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     .max(400.0);
                     s.preview_width = ((1.0 - ratio) * width).clamp(208.0_f32, 800.0);
                 })
-                .build(&k);
+                .build(k);
         }
         let mut row_body = row().w_full().grow(1.0).min_h(0.0).fill(k.c.bg_deep);
         if let Some(sidebar) = sidebar {
@@ -130,7 +149,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     .on_change(|s: &mut Ui, ratio| {
                         s.sidebar_width = (ratio * s.window_size[0].max(600.0)).clamp(160.0, 400.0)
                     })
-                    .build(&k),
+                    .build(k),
             );
         } else {
             row_body = row_body.child(inner);
@@ -188,16 +207,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .child(sidebar),
         );
     }
-    crate::menus::context_menu(s, &k, &mut layer);
+    crate::menus::context_menu(s, k, &mut layer);
     crate::dialogs::view(s, cx, &mut layer);
     if let Some(palette) = &s.palette {
         crate::palette::view(s, cx, &mut layer, palette);
     }
-    if let Some(goto) = &s.goto {
-        crate::goto::view(s, cx, &mut layer, goto);
-    }
     if s.operations_open {
-        layer.push(operations_popover(s, &k));
+        layer.push(operations_popover(s, k));
     }
     if s.glance.is_some() {
         layer.push(
@@ -206,13 +222,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .w_full()
                 .h_full()
                 .fill(k.c.scrim)
+                .transition(crate::glance::scrim_transition(k))
                 .on_press(|s: &mut Ui| s.glance = None),
         );
         if let Some(glance) = crate::glance::view(s, cx) {
             layer.push(glance);
         }
     }
-    toasts(s, &k, &mut layer);
+    toasts(s, k, &mut layer);
     rune_kit::root(body, layer)
 }
 
@@ -232,7 +249,7 @@ fn tab_bar(s: &Ui, k: &Kit) -> El {
             );
     }
     let config = s.services.config();
-    if !config.appearance.always_show_tab_bar && s.tabs.len() == 1 {
+    if !tab_bar_shown(s) {
         return el().h(0.0);
     }
     let active_id = s.active_tab.to_string();
@@ -286,8 +303,10 @@ fn tab_bar(s: &Ui, k: &Kit) -> El {
         .h(36.0)
         .px(8.0)
         .items_center()
+        .gap(4.0)
         .fill(k.c.bg_deep)
-        .child(strip)
+        .child(el().grow(1.0).min_w(0.0).child(strip))
+        .children(config.appearance.show_window_close.then(|| window_close(k)))
 }
 
 fn pane(k: &Kit, child: El) -> El {
@@ -305,25 +324,25 @@ fn tab_panes(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = kit_for(s, cx);
     let tab = s.tab();
     let first = pane(
-        &k,
+        k,
         crate::browser::browser(s, cx, tab.panes[0].id, tab.active == 0),
     );
     if tab.panes.len() == 1 {
         return first;
     }
     let second = pane(
-        &k,
+        k,
         crate::browser::browser(s, cx, tab.panes[1].id, tab.active == 1),
     );
     SplitPane::horizontal(tab.split_ratio, first, second)
         .key("pane-split")
         .min_first(260.0)
         .min_second(260.0)
-        .divider_width(14.0)
+        .divider_width(SPLIT_GUTTER)
         .divider_color(k.c.bg_deep)
         .active_color(k.c.border_focus)
         .on_change(|s: &mut Ui, ratio| s.tab_mut().split_ratio = ratio.clamp(0.2, 0.8))
-        .build(&k)
+        .build(k)
 }
 
 fn chooser(s: &Ui, cx: &mut Cx<Ui>) -> El {
@@ -337,7 +356,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>) -> El {
             .label("File name")
             .on_edit(|s: &mut Ui| &mut s.chooser.as_mut().unwrap().name)
             .on_submit(|s: &mut Ui, _| actions::accept_chooser(s))
-            .build(&k)
+            .build(k)
     } else {
         el()
     };
@@ -370,13 +389,13 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>) -> El {
             Button::new("Cancel")
                 .variant(ButtonVariant::Ghost)
                 .on_press(|s: &mut Ui| actions::cancel_chooser(s))
-                .build(&k),
+                .build(k),
         )
         .child(
             Button::new(if chooser.request.save { "Save" } else { "Open" })
                 .variant(ButtonVariant::Submit)
                 .on_press(|s: &mut Ui| actions::accept_chooser(s))
-                .build(&k),
+                .build(k),
         );
     col()
         .key("chooser")

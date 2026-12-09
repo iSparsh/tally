@@ -158,18 +158,14 @@ pub fn copy(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpReport 
         let wanted = destination.join(name);
         let (target, choice) = resolve_destination(source, &wanted, true, &mut report, ctx);
         let Some(target) = target else { continue };
-        match choice {
-            ConflictChoice::Skip => {
-                report.skipped += 1;
-                continue;
-            }
-            _ => {}
+        if choice == ConflictChoice::Skip {
+            report.skipped += 1;
+            continue;
         }
         let result = copy_tree(
             source,
             &target,
             ctx,
-            &mut report,
             &mut done_bytes,
             &mut done_items,
             total,
@@ -222,15 +218,14 @@ pub fn move_paths(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpR
                 .push((source.clone(), "has no file name".into()));
             continue;
         };
-        if source.is_dir() {
-            if let (Ok(from), Ok(to)) = (source.canonicalize(), destination.canonicalize()) {
-                if to.starts_with(&from) {
-                    report
-                        .failed
-                        .push((source.clone(), "cannot move a folder into itself".into()));
-                    continue;
-                }
-            }
+        if source.is_dir()
+            && let (Ok(from), Ok(to)) = (source.canonicalize(), destination.canonicalize())
+            && to.starts_with(&from)
+        {
+            report
+                .failed
+                .push((source.clone(), "cannot move a folder into itself".into()));
+            continue;
         }
         let wanted = destination.join(name);
         if source == &wanted {
@@ -255,7 +250,6 @@ pub fn move_paths(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpR
                 source,
                 &target,
                 ctx,
-                &mut report,
                 &mut bytes,
                 &mut items,
                 estimate_size(source),
@@ -440,7 +434,6 @@ fn copy_tree(
     source: &Path,
     target: &Path,
     ctx: &OpContext,
-    report: &mut OpReport,
     done_bytes: &mut u64,
     done_items: &mut u64,
     total_bytes: u64,
@@ -495,7 +488,6 @@ fn copy_tree(
                             &child.path(),
                             &unique_path(&child_target),
                             ctx,
-                            report,
                             done_bytes,
                             done_items,
                             total_bytes,
@@ -514,7 +506,6 @@ fn copy_tree(
                 &child.path(),
                 &child_target,
                 ctx,
-                report,
                 done_bytes,
                 done_items,
                 total_bytes,
@@ -548,11 +539,11 @@ fn copy_tree(
 }
 
 fn copy_modified(meta: &fs::Metadata, target: &Path) {
-    if let Ok(modified) = meta.modified() {
-        if let Ok(file) = fs::OpenOptions::new().write(true).open(target) {
-            let times = fs::FileTimes::new().set_modified(modified);
-            let _ = file.set_times(times);
-        }
+    if let Ok(modified) = meta.modified()
+        && let Ok(file) = fs::OpenOptions::new().write(true).open(target)
+    {
+        let times = fs::FileTimes::new().set_modified(modified);
+        let _ = file.set_times(times);
     }
 }
 
@@ -622,7 +613,7 @@ fn same_device(a: &Path, b: &Path) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
         let dev = |p: &Path| p.parent().and_then(|p| p.metadata().ok()).map(|m| m.dev());
-        return dev(a) == dev(b);
+        dev(a) == dev(b)
     }
     #[cfg(not(unix))]
     {
@@ -666,10 +657,10 @@ pub fn estimate_size(path: &Path) -> u64 {
             .into_iter()
             .flatten()
         {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    total += meta.len();
-                }
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                total += meta.len();
             }
         }
         return total;
@@ -724,7 +715,6 @@ impl HistoryAction {
                         from,
                         to,
                         ctx,
-                        &mut report,
                         &mut bytes,
                         &mut items,
                         0,
@@ -810,7 +800,7 @@ impl HistoryAction {
         }
     }
 
-    pub fn reverse(&self, ctx: &OpContext) -> Result<OpReport> {
+    pub fn reverse(&self) -> Result<OpReport> {
         match self {
             HistoryAction::Copy { pairs } => {
                 let mut report = OpReport {
@@ -887,7 +877,7 @@ impl HistoryAction {
             HistoryAction::Batch(actions) => {
                 let mut report = OpReport::default();
                 for action in actions.iter().rev() {
-                    let r = action.reverse(ctx)?;
+                    let r = action.reverse()?;
                     report.succeeded += r.succeeded;
                     report.failed.extend(r.failed);
                 }

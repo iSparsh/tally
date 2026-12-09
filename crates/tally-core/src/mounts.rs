@@ -13,6 +13,7 @@ pub struct Drive {
     pub fstype: String,
     pub size: u64,
     pub removable: bool,
+    pub protected: bool,
     pub read_only: bool,
     pub luks: bool,
     pub unlocked: bool,
@@ -22,6 +23,23 @@ pub struct Drive {
 }
 
 impl Drive {
+    pub fn subtitle(&self) -> String {
+        self.parent_device
+            .as_ref()
+            .filter(|_| self.luks)
+            .unwrap_or(&self.device)
+            .display()
+            .to_string()
+    }
+
+    pub fn can_unmount(&self) -> bool {
+        self.mountpoint.is_some() && !self.protected
+    }
+
+    pub fn can_eject(&self) -> bool {
+        self.removable && !self.protected
+    }
+
     pub fn capacity_ratio(&self) -> Option<f32> {
         let (used, free) = (self.used?, self.free?);
         if used + free == 0 {
@@ -70,6 +88,7 @@ struct Block {
     rm: Option<bool>,
     ro: Option<bool>,
     model: Option<String>,
+    hotplug: Option<bool>,
     children: Option<Vec<Block>>,
 }
 
@@ -79,7 +98,7 @@ fn lsblk_drives() -> Vec<Drive> {
             "-J",
             "-b",
             "-o",
-            "NAME,PATH,LABEL,UUID,FSTYPE,SIZE,TYPE,MOUNTPOINTS,RM,RO,MODEL",
+            "NAME,PATH,LABEL,UUID,FSTYPE,SIZE,TYPE,MOUNTPOINTS,RM,RO,MODEL,HOTPLUG",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -111,77 +130,73 @@ fn walk_block(block: Block, parent: Option<PathBuf>, out: &mut Vec<Drive>) {
                 .collect()
         })
         .unwrap_or_default();
-    let mountpoint = mounts
-        .iter()
-        .find(|p| !system_mount(p))
-        .or_else(|| mounts.first())
-        .cloned();
+    let mountpoint = if mounts.iter().any(|p| p == Path::new("/")) {
+        Some(PathBuf::from("/"))
+    } else {
+        mounts.iter().find(|p| !system_mount(p)).cloned()
+    };
     let fstype = block.fstype.clone().unwrap_or_default();
     let luks = kind == "crypt" || fstype == "crypto_LUKS";
     let size = block.size.unwrap_or(0);
-    let system = mounts.iter().any(|p| system_mount(p));
-    let show = !system
+    let only_system = !mounts.is_empty() && mountpoint.is_none();
+    let removable = block.rm.unwrap_or(false) || block.hotplug.unwrap_or(false);
+    let show = !only_system
         && matches!(kind.as_str(), "part" | "disk" | "loop" | "crypt")
-        && (mountpoint.is_some() || luks || block.rm.unwrap_or(false));
-    if show {
-        if let Some(device) = &path {
-            let name = block
-                .label
-                .clone()
-                .filter(|l| !l.is_empty())
-                .or_else(|| {
-                    mountpoint
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .filter(|p| p != "/")
-                })
-                .or_else(|| block.model.clone().filter(|m| !m.trim().is_empty()))
-                .unwrap_or_else(|| {
-                    device
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                });
-            let (used, free) = mountpoint.as_deref().map(capacity).unwrap_or((None, None));
-            out.push(Drive {
-                device: device.clone(),
-                name,
-                mountpoint: mountpoint.clone(),
-                fstype,
-                size,
-                removable: block.rm.unwrap_or(false),
-                read_only: block.ro.unwrap_or(false)
-                    || mountpoint.as_deref().is_some_and(read_only_mount),
-                luks,
-                unlocked: luks && mountpoint.is_some(),
-                parent_device: parent.clone(),
-                used,
-                free,
+        && (mountpoint.is_some() || luks || (removable && !fstype.is_empty()));
+    if show && let Some(device) = &path {
+        let name = block
+            .label
+            .clone()
+            .filter(|l| !l.is_empty())
+            .or_else(|| mountpoint.as_ref().map(|p| p.display().to_string()))
+            .or_else(|| block.model.clone().filter(|m| !m.trim().is_empty()))
+            .unwrap_or_else(|| {
+                device
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             });
-        }
+        let (used, free) = mountpoint.as_deref().map(capacity).unwrap_or((None, None));
+        out.push(Drive {
+            device: device.clone(),
+            name,
+            mountpoint: mountpoint.clone(),
+            fstype,
+            size,
+            removable,
+            protected: mounts.iter().any(|p| protected_mount(p)),
+            read_only: block.ro.unwrap_or(false)
+                || mountpoint.as_deref().is_some_and(read_only_mount),
+            luks,
+            unlocked: luks && mountpoint.is_some(),
+            parent_device: parent.clone(),
+            used,
+            free,
+        });
     }
     for child in block.children.unwrap_or_default() {
         walk_block(child, path.clone(), out);
     }
 }
 
+const SYSTEM_ROOTS: [&str; 7] = ["boot", "efi", "usr", "var", "snap", "srv", "root"];
+const PROTECTED_ROOTS: [&str; 13] = [
+    "home", "root", "boot", "efi", "usr", "var", "etc", "bin", "sbin", "lib", "lib32", "lib64",
+    "opt",
+];
+
+fn first_component(path: &Path) -> Option<&str> {
+    path.components()
+        .nth(1)
+        .and_then(|c| c.as_os_str().to_str())
+}
+
 fn system_mount(path: &Path) -> bool {
-    matches!(
-        path.to_str().unwrap_or_default(),
-        "/" | "/home"
-            | "/root"
-            | "/srv"
-            | "/boot"
-            | "/boot/efi"
-            | "/efi"
-            | "/usr"
-            | "/var"
-            | "/snap"
-            | "/var/lib/docker"
-    ) || path.starts_with("/var/")
-        || path.starts_with("/usr/")
-        || path.starts_with("/boot/")
-        || path.starts_with("/snap")
+    first_component(path).is_some_and(|c| SYSTEM_ROOTS.contains(&c))
+}
+
+fn protected_mount(path: &Path) -> bool {
+    path == Path::new("/") || first_component(path).is_some_and(|c| PROTECTED_ROOTS.contains(&c))
 }
 
 fn mount_table_drives() -> Vec<Drive> {
@@ -208,6 +223,7 @@ fn mount_table_drives() -> Vec<Drive> {
             fstype: fstype.to_string(),
             size: used.unwrap_or(0) + free.unwrap_or(0),
             removable: mount.starts_with("/media/") || mount.starts_with("/run/media/"),
+            protected: protected_mount(Path::new(&mount)),
             read_only: false,
             luks: false,
             unlocked: false,
@@ -228,6 +244,13 @@ fn read_only_mount(path: &Path) -> bool {
         }
     }
     false
+}
+
+pub fn writable(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|cpath| unsafe { libc::access(cpath.as_ptr(), libc::W_OK) == 0 })
 }
 
 pub fn capacity(path: &Path) -> (Option<u64>, Option<u64>) {
@@ -344,11 +367,10 @@ pub fn power_off(drive: &Drive) -> Result<()> {
 }
 
 pub fn eject(drive: &Drive) -> Result<()> {
-    if let Some(mount) = &drive.mountpoint {
-        let protected = ["/", "/home", "/boot", "/usr", "/var", "/etc"];
-        if protected.iter().any(|p| mount == Path::new(p)) {
-            bail!("this volume holds the running system");
-        }
+    if let Some(mount) = &drive.mountpoint
+        && protected_mount(mount)
+    {
+        bail!("this volume holds the running system");
     }
     if drive.mountpoint.is_some() {
         unmount(drive, false)?;
@@ -414,5 +436,22 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].name, "USB");
         assert!(out[0].removable);
+    }
+
+    #[test]
+    fn root_luks_is_shown_and_boot_is_hidden() {
+        let json = r#"{"blockdevices":[{"path":"/dev/nvme0n1","type":"disk","mountpoints":[],"children":[
+            {"path":"/dev/nvme0n1p1","type":"part","fstype":"vfat","size":10,"mountpoints":["/boot"]},
+            {"path":"/dev/nvme0n1p2","type":"part","fstype":"crypto_LUKS","size":10,"mountpoints":[],"children":[
+              {"path":"/dev/mapper/luks-x","type":"crypt","fstype":"btrfs","size":10,"mountpoints":["/root","/home","/"]}]}]}]}"#;
+        let parsed: Lsblk = serde_json::from_str(json).unwrap();
+        let mut out = Vec::new();
+        for b in parsed.blockdevices {
+            walk_block(b, None, &mut out);
+        }
+        let root = out.iter().find(|d| d.name == "/").unwrap();
+        assert_eq!(root.subtitle(), "/dev/nvme0n1p2");
+        assert!(!root.can_unmount());
+        assert!(!out.iter().any(|d| d.device == Path::new("/dev/nvme0n1p1")));
     }
 }

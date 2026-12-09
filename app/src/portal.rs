@@ -191,7 +191,7 @@ fn strings_value(values: Vec<String>) -> OwnedValue {
         .map(zbus::zvariant::Value::from)
         .collect();
     OwnedValue::try_from(zbus::zvariant::Value::from(values))
-        .unwrap_or_else(|_| OwnedValue::try_from(0u32).expect("owned value"))
+        .unwrap_or_else(|_| OwnedValue::from(0u32))
 }
 
 fn forward(request: PortalRequest) -> Result<crate::services::PortalResponse> {
@@ -216,7 +216,7 @@ fn forward(request: PortalRequest) -> Result<crate::services::PortalResponse> {
         );
     }
     let value = response.result.unwrap_or(serde_json::Value::Null);
-    Ok(serde_json::from_value(value).context("reading the chooser result")?)
+    serde_json::from_value(value).context("reading the chooser result")
 }
 
 fn connect_or_launch() -> Result<UnixStream> {
