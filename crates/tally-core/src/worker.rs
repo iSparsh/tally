@@ -23,6 +23,9 @@ pub const CPU_SECONDS: u64 = 30;
 pub const DATA_BYTES: u64 = 2 << 30;
 pub const OPEN_FILES: u64 = 32;
 pub const LIST_OUTPUT_BYTES: usize = 64 << 20;
+pub const ANIMATION_TIMEOUT: Duration = Duration::from_secs(60);
+pub const ANIMATION_MAX_BYTES: usize = 128 << 20;
+pub const ANIMATION_MAX_FRAMES: usize = 1000;
 const HEADER_BYTES: usize = 8;
 const ERROR_CHARS: usize = 160;
 const STOPPED: &str = "The preview helper stopped while reading this file";
@@ -36,50 +39,102 @@ const SCOPE_ALL: u64 = 0b11;
 const NET_ABI: i64 = 4;
 const SCOPE_ABI: i64 = 6;
 
-pub type Decoder = fn(&[u8], u32) -> Result<Rgba>;
+pub type Decoder = fn(&[u8], u32, bool) -> Result<Rgba>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rgba {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+    pub delays_ms: Vec<u32>,
 }
 
 impl Rgba {
     pub fn new(width: u32, height: u32, pixels: Vec<u8>, max_px: u32) -> Result<Rgba> {
+        Rgba::animated(width, height, pixels, Vec::new(), max_px)
+    }
+
+    pub fn animated(
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        delays_ms: Vec<u32>,
+        max_px: u32,
+    ) -> Result<Rgba> {
         let fits = (1..=max_px).contains(&width) && (1..=max_px).contains(&height);
-        if !fits || pixels.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        let frames = delays_ms.len().max(1) as u64;
+        let frame_bytes = u64::from(width) * u64::from(height) * 4;
+        let total = frame_bytes * frames;
+        let within = delays_ms.len() <= ANIMATION_MAX_FRAMES
+            && (frames == 1 || total <= ANIMATION_MAX_BYTES as u64);
+        if !fits || !within || pixels.len() as u64 != total {
             bail!("the decoded image has the wrong size");
         }
         Ok(Rgba {
             width,
             height,
             pixels,
+            delays_ms,
         })
     }
 
+    pub fn frame_count(&self) -> usize {
+        self.delays_ms.len().max(1)
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+
+    pub fn frame(&self, index: usize) -> &[u8] {
+        let size = self.frame_bytes();
+        &self.pixels[index * size..(index + 1) * size]
+    }
+
+    pub fn into_first_frame(mut self) -> Rgba {
+        self.pixels.truncate(self.frame_bytes());
+        self.delays_ms.clear();
+        self
+    }
+
     fn encode(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_BYTES + self.pixels.len());
+        let mut out =
+            Vec::with_capacity(HEADER_BYTES + 4 + 4 * self.delays_ms.len() + self.pixels.len());
         out.extend_from_slice(&self.width.to_le_bytes());
         out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&(self.delays_ms.len() as u32).to_le_bytes());
+        for delay in &self.delays_ms {
+            out.extend_from_slice(&delay.to_le_bytes());
+        }
         out.extend_from_slice(&self.pixels);
         out
     }
 
     fn decode(mut bytes: Vec<u8>, max_px: u32) -> Result<Rgba> {
-        if bytes.len() < HEADER_BYTES {
+        let word = |bytes: &[u8], at: usize| -> Result<u32> {
+            let slice = bytes
+                .get(at..at + 4)
+                .context("the decoded image has the wrong size")?;
+            Ok(u32::from_le_bytes(slice.try_into()?))
+        };
+        let width = word(&bytes, 0)?;
+        let height = word(&bytes, 4)?;
+        let count = word(&bytes, 8)? as usize;
+        if count > ANIMATION_MAX_FRAMES {
             bail!("the decoded image has the wrong size");
         }
-        let width = u32::from_le_bytes(bytes[0..4].try_into()?);
-        let height = u32::from_le_bytes(bytes[4..8].try_into()?);
-        bytes.drain(..HEADER_BYTES);
-        Rgba::new(width, height, bytes, max_px)
+        let delays_ms = (0..count)
+            .map(|i| word(&bytes, 12 + 4 * i))
+            .collect::<Result<Vec<u32>>>()?;
+        bytes.drain(..12 + 4 * count);
+        Rgba::animated(width, height, bytes, delays_ms, max_px)
     }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum Job {
     Image(u32),
+    Animation(u32),
     Size,
     List(ArchiveFormat),
 }
@@ -88,14 +143,17 @@ impl Job {
     fn timeout(self) -> Duration {
         match self {
             Job::Image(_) => IMAGE_TIMEOUT,
+            Job::Animation(_) => ANIMATION_TIMEOUT,
             Job::Size => SIZE_TIMEOUT,
             Job::List(_) => LIST_TIMEOUT,
         }
     }
 
     fn max_output(self) -> usize {
+        let header = 12 + 4 * ANIMATION_MAX_FRAMES;
         match self {
-            Job::Image(px) => HEADER_BYTES + (px as usize).pow(2) * 4,
+            Job::Image(px) => header + (px as usize).pow(2) * 4,
+            Job::Animation(px) => header + ((px as usize).pow(2) * 4).max(ANIMATION_MAX_BYTES),
             Job::Size => HEADER_BYTES,
             Job::List(_) => LIST_OUTPUT_BYTES,
         }
@@ -103,7 +161,10 @@ impl Job {
 
     fn perform(self, input: File, decode: Decoder) -> Result<Vec<u8>> {
         match self {
-            Job::Image(px) => Ok(decode(&read_capped(input)?, px)?.encode()),
+            Job::Image(px) => Ok(decode(&read_capped(input)?, px, false)?
+                .into_first_frame()
+                .encode()),
+            Job::Animation(px) => Ok(decode(&read_capped(input)?, px, true)?.encode()),
             Job::Size => {
                 let (w, h) = header_size(&read_capped(input)?)?;
                 Ok([w.to_le_bytes(), h.to_le_bytes()].concat())
@@ -169,6 +230,10 @@ pub fn decode_image(path: &Path, max_px: u32) -> Result<Rgba> {
     Rgba::decode(run(Job::Image(max_px), path)?, max_px)
 }
 
+pub fn decode_animation(path: &Path, max_px: u32) -> Result<Rgba> {
+    Rgba::decode(run(Job::Animation(max_px), path)?, max_px)
+}
+
 pub fn image_size(path: &Path) -> Result<(u32, u32)> {
     let bytes = run(Job::Size, path)?;
     let size = <[u8; HEADER_BYTES]>::try_from(bytes.as_slice()).context("reading the size")?;
@@ -203,7 +268,7 @@ fn header_size(bytes: &[u8]) -> Result<(u32, u32)> {
     reader.into_dimensions().context("reading the image header")
 }
 
-pub fn decode_builtin(bytes: &[u8], max_px: u32) -> Result<Rgba> {
+pub fn decode_builtin(bytes: &[u8], max_px: u32, _animate: bool) -> Result<Rgba> {
     let (width, height) = header_size(bytes)?;
     if u64::from(width) * u64::from(height) > thumbnails::IMAGE_MAX_PIXELS {
         bail!("the image is too large to preview");
@@ -335,6 +400,14 @@ mod tests {
         assert!(Rgba::new(2, 2, vec![0; 15], 4).is_err());
         assert!(Rgba::new(8, 1, vec![0; 32], 4).is_err());
         assert!(Rgba::decode(vec![255; 12], 4).is_err());
+        assert!(Rgba::animated(2, 2, vec![0; 32], vec![40, 40], 4).is_ok());
+        assert!(Rgba::animated(2, 2, vec![0; 16], vec![40, 40], 4).is_err());
+        let moving = Rgba::animated(1, 1, vec![1, 1, 1, 1, 2, 2, 2, 2], vec![30, 50], 4).unwrap();
+        assert_eq!(moving.frame(1), &[2, 2, 2, 2]);
+        assert_eq!(Rgba::decode(moving.clone().encode(), 4).unwrap(), moving);
+        let mut lying = Rgba::new(1, 1, vec![0; 4], 4).unwrap().encode();
+        lying[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Rgba::decode(lying, 4).is_err());
     }
 
     #[test]

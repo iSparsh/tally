@@ -66,7 +66,7 @@ pub enum Event {
     },
     Picture {
         path: PathBuf,
-        result: Result<tally_core::worker::Rgba, String>,
+        result: Result<crate::decoder::Shown, String>,
     },
     Media {
         path: PathBuf,
@@ -1103,7 +1103,9 @@ impl Services {
             }
             Job::Picture { window, path, px } => {
                 let result = guarded(|| {
-                    tally_core::worker::decode_image(&path, px).map_err(|e| e.to_string())
+                    tally_core::worker::decode_animation(&path, px)
+                        .and_then(crate::decoder::shown)
+                        .map_err(|e| e.to_string())
                 })
                 .and_then(|result| result);
                 self.push(window, Event::Picture { path, result });

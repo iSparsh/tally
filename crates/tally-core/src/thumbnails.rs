@@ -162,6 +162,7 @@ pub fn write_rgba(rgba: Rgba, out: &Path) -> Result<()> {
     let jpeg = out
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    let rgba = rgba.into_first_frame();
     let image = image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.pixels)
         .context("the decoded image has the wrong size")?;
     safe_fs::write_atomic(out, |file| {

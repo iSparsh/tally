@@ -78,3 +78,27 @@ fn archives_are_listed_by_the_helper() {
     std::fs::write(&fake, "not a zip").unwrap();
     assert!(archive::catalog(&fake).is_err());
 }
+
+#[test]
+fn animations_cross_the_helper_with_their_frames() {
+    helper();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spin.gif");
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(File::create(&path).unwrap());
+        let frames = [[255, 0, 0, 255], [0, 0, 255, 255]].map(|color| {
+            image::Frame::from_parts(
+                image::RgbaImage::from_pixel(40, 20, image::Rgba(color)),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(50, 1),
+            )
+        });
+        encoder.encode_frames(frames).unwrap();
+    }
+    let moving = worker::decode_animation(&path, 20).unwrap();
+    assert_eq!((moving.width, moving.height), (20, 10));
+    assert_eq!(moving.delays_ms, [50, 50]);
+    assert_eq!(&moving.frame(1)[..4], &[0, 0, 255, 255]);
+    assert_eq!(worker::decode_image(&path, 20).unwrap().frame_count(), 1);
+}

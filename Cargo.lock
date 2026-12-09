@@ -4421,6 +4421,7 @@ dependencies = [
  "image",
  "notify",
  "parking_lot",
+ "png",
  "regex",
  "rune",
  "rune-kit",

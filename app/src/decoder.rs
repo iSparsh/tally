@@ -1,10 +1,31 @@
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use tally_core::thumbnails::{IMAGE_MAX_ALLOC, IMAGE_MAX_PIXELS, IMAGE_MAX_SIDE};
-use tally_core::worker::Rgba;
+use tally_core::worker::{ANIMATION_MAX_BYTES, ANIMATION_MAX_FRAMES, Rgba};
 
-fn limits() -> rune::ImageLimits {
+const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+const GIF_MAGIC: &[u8] = b"GIF8";
+const RIFF_MAGIC: &[u8] = b"RIFF";
+const WEBP_MAGIC: &[u8] = b"WEBP";
+const WEBP_ANIMATION: &[u8] = b"ANIM";
+const APNG_CONTROL: &[u8] = b"acTL";
+const PNG_DATA: &[u8] = b"IDAT";
+const WEBP_HEADER_SCAN: usize = 256;
+const BOM: char = '\u{feff}';
+const STREAM_OVER: u64 = 64 << 20;
+const MIN_DELAY_MS: u32 = 20;
+const MS_PER_SECOND: f64 = 1000.0;
+const LOOP_FOREVER: u32 = 0;
+
+#[derive(Debug)]
+pub enum Shown {
+    Still(Rgba),
+    Animated(Vec<u8>),
+}
+
+fn still_limits() -> rune::ImageLimits {
     rune::ImageLimits::new()
         .with_max_source_side(IMAGE_MAX_SIDE)
         .with_max_source_pixels(IMAGE_MAX_PIXELS)
@@ -12,8 +33,15 @@ fn limits() -> rune::ImageLimits {
         .with_first_frame_only(true)
 }
 
-const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
-const BOM: char = '\u{feff}';
+pub fn motion_limits() -> rune::ImageLimits {
+    rune::ImageLimits::new()
+        .with_max_alloc(IMAGE_MAX_ALLOC)
+        .with_stream_animations_over(STREAM_OVER)
+}
+
+fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+    bytes.windows(needle.len()).position(|w| w == needle)
+}
 
 fn looks_like_svg(bytes: &[u8]) -> bool {
     bytes.starts_with(GZIP_MAGIC)
@@ -23,15 +51,161 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
             .starts_with('<')
 }
 
-pub fn decode(bytes: &[u8], max_px: u32) -> Result<Rgba> {
+fn may_move(bytes: &[u8]) -> bool {
+    if bytes.starts_with(GIF_MAGIC) {
+        return true;
+    }
+    if bytes.starts_with(RIFF_MAGIC) && bytes.get(8..12) == Some(WEBP_MAGIC) {
+        return find(&bytes[..bytes.len().min(WEBP_HEADER_SCAN)], WEBP_ANIMATION).is_some();
+    }
+    bytes.starts_with(PNG_MAGIC)
+        && find(bytes, APNG_CONTROL).is_some_and(|at| find(bytes, PNG_DATA).is_none_or(|d| at < d))
+}
+
+pub fn decode(bytes: &[u8], max_px: u32, animate: bool) -> Result<Rgba> {
     if looks_like_svg(bytes) {
         let (width, height, pixels) =
-            rune::image::svg_rgba(bytes, max_px).map_err(|e| anyhow::anyhow!("{e}"))?;
+            rune::image::svg_rgba(bytes, max_px).map_err(|e| anyhow!("{e}"))?;
         return Rgba::new(width, height, pixels, max_px);
     }
+    if animate
+        && may_move(bytes)
+        && let Ok(Some(moving)) = decode_motion(bytes, max_px)
+    {
+        return Ok(moving);
+    }
     let cache = rune::ImageCache::new(Arc::new(|| {}));
-    let image = cache.load_scaled_with_limits(bytes.to_vec(), max_px as f32, 1.0, limits());
-    image.wait().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let image = cache.load_scaled_with_limits(bytes.to_vec(), max_px as f32, 1.0, still_limits());
+    image.wait().map_err(|e| anyhow!("{e}"))?;
     let (width, height, pixels) = image.to_rgba().context("decoding the image")?;
     Rgba::new(width, height, pixels, max_px)
+}
+
+fn frame_size(width: u32, height: u32, max_px: u32, frames: usize) -> (u32, u32) {
+    let (w, h) = rune::image::scaled_dimensions(width, height, max_px);
+    let budget = (ANIMATION_MAX_BYTES / frames) as f64;
+    let bytes = f64::from(w) * f64::from(h) * 4.0;
+    if bytes <= budget {
+        return (w, h);
+    }
+    let scale = (budget / bytes).sqrt();
+    let shrink = |side: u32| ((f64::from(side) * scale).floor() as u32).max(1);
+    (shrink(w), shrink(h))
+}
+
+fn decode_motion(bytes: &[u8], max_px: u32) -> Result<Option<Rgba>> {
+    let cache = rune::ImageCache::new(Arc::new(|| {}));
+    let image = cache.load_with_limits(bytes.to_vec(), motion_limits());
+    image.wait().map_err(|e| anyhow!("{e}"))?;
+    let Some(ends) = image.frame_ends().filter(|ends| ends.len() > 1) else {
+        return Ok(None);
+    };
+    let ends: Vec<f64> = ends.iter().copied().take(ANIMATION_MAX_FRAMES).collect();
+    let [width, height] = image.size().context("decoding the image")?;
+    let (w, h) = frame_size(width, height, max_px, ends.len());
+    let mut pixels = Vec::with_capacity(w as usize * h as usize * 4 * ends.len());
+    for index in 0..ends.len() {
+        let frame = image.frame_rgba(index).context("decoding a frame")?;
+        let rgba = if (frame.width, frame.height) == (w, h) {
+            frame.rgba
+        } else {
+            rune::image::downsample_rgba(frame.width, frame.height, frame.rgba, w, h)
+                .map_err(|e| anyhow!("{e}"))?
+                .2
+        };
+        pixels.extend_from_slice(&rgba);
+    }
+    let mut start = 0.0;
+    let delays = ends
+        .iter()
+        .map(|end| {
+            let delay = ((end - start) * MS_PER_SECOND).round() as u32;
+            start = *end;
+            delay.max(MIN_DELAY_MS)
+        })
+        .collect();
+    Rgba::animated(w, h, pixels, delays, max_px).map(Some)
+}
+
+pub fn apng(rgba: &Rgba) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, rgba.width, rgba.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fastest);
+    encoder.set_animated(rgba.frame_count() as u32, LOOP_FOREVER)?;
+    let mut writer = encoder.write_header()?;
+    for (index, delay) in rgba.delays_ms.iter().enumerate() {
+        let delay = u16::try_from(*delay).unwrap_or(u16::MAX);
+        writer.set_frame_delay(delay, MS_PER_SECOND as u16)?;
+        writer.write_image_data(rgba.frame(index))?;
+    }
+    writer.finish()?;
+    Ok(out)
+}
+
+pub fn shown(rgba: Rgba) -> Result<Shown> {
+    if rgba.frame_count() > 1 {
+        return Ok(Shown::Animated(apng(&rgba)?));
+    }
+    Ok(Shown::Still(rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gif(frames: &[[u8; 4]], side: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+            encoder
+                .set_repeat(image::codecs::gif::Repeat::Infinite)
+                .unwrap();
+            let frames = frames.iter().map(|color| {
+                let buffer = image::RgbaImage::from_pixel(
+                    u32::from(side),
+                    u32::from(side),
+                    image::Rgba(*color),
+                );
+                image::Frame::from_parts(buffer, 0, 0, image::Delay::from_numer_denom_ms(80, 1))
+            });
+            encoder.encode_frames(frames).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn animations_keep_every_frame_and_its_timing() {
+        let bytes = gif(&[[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]], 64);
+        let moving = decode(&bytes, 32, true).unwrap();
+        assert_eq!((moving.width, moving.height), (32, 32));
+        assert_eq!(moving.delays_ms, [80, 80, 80]);
+        assert_eq!(&moving.frame(1)[..4], &[0, 0, 255, 255]);
+        let still = decode(&bytes, 32, false).unwrap();
+        assert_eq!(still.frame_count(), 1);
+    }
+
+    #[test]
+    fn long_animations_shrink_to_fit_the_budget() {
+        let (w, h) = frame_size(4000, 2000, 3200, ANIMATION_MAX_FRAMES);
+        assert!(
+            u64::from(w) * u64::from(h) * 4 * ANIMATION_MAX_FRAMES as u64
+                <= ANIMATION_MAX_BYTES as u64
+        );
+        assert_eq!(w / h, 2);
+    }
+
+    #[test]
+    fn replayed_frames_play_back_as_an_animation() {
+        let bytes = gif(&[[255, 0, 0, 255], [0, 0, 255, 255]], 16);
+        let Shown::Animated(apng) = shown(decode(&bytes, 16, true).unwrap()).unwrap() else {
+            panic!("expected an animation");
+        };
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let image = cache.load_with_limits(apng, motion_limits());
+        image.wait().unwrap();
+        assert_eq!(image.frame_count(), 2);
+        assert_eq!(image.frame_ends().unwrap(), [0.08, 0.16]);
+    }
 }

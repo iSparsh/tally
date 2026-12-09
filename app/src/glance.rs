@@ -22,7 +22,8 @@ use rune_theme_opencode::icons;
 use tally_core::Entry;
 use tally_core::entry::format_size;
 use tally_core::thumbnails::MediaInfo;
-use tally_core::worker::Rgba;
+
+use crate::decoder::Shown;
 
 use crate::actions;
 use crate::services::NEXT_ID;
@@ -319,17 +320,23 @@ fn prepare_image(ui: &mut Ui, entry: &Entry) {
     }
 }
 
-pub fn on_picture(ui: &mut Ui, path: &Path, result: Result<Rgba, String>) {
+pub fn on_picture(ui: &mut Ui, path: &Path, result: Result<Shown, String>) {
     let Some(glance) = &mut ui.glance else { return };
     if glance.entry.path != path {
         return;
     }
     glance.content = match result {
-        Ok(rgba) => GlanceContent::Image {
+        Ok(Shown::Still(rgba)) => GlanceContent::Image {
             image: ui
                 .services
                 .images()
                 .rgba(rgba.width, rgba.height, rgba.pixels),
+        },
+        Ok(Shown::Animated(apng)) => GlanceContent::Image {
+            image: ui
+                .services
+                .images()
+                .load_with_limits(apng, crate::decoder::motion_limits()),
         },
         Err(e) => GlanceContent::Error(e),
     };
