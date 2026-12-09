@@ -271,6 +271,17 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                 crate::glance::on_thumbnail(s, &path, &result);
             }
         }
+        crate::services::Event::Text { path, result } => {
+            crate::glance::on_text(s, &path, result);
+        }
+        crate::services::Event::Media { path, info } => {
+            if let Some(Dialog::Properties { entry, info: slot }) = &mut s.dialog
+                && entry.path == path
+            {
+                *slot = Some(info);
+            }
+        }
+        crate::services::Event::Member { result } => actions::open_extracted(s, result),
         crate::services::Event::Places {
             drives,
             remote,
@@ -427,7 +438,10 @@ fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
                 s.update_window_info();
             }
         }
-        AppCommand::Quit => tx.quit(),
+        AppCommand::Quit => {
+            tally_core::archive::cleanup_temp();
+            tx.quit()
+        }
     }
 }
 

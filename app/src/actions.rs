@@ -141,20 +141,9 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
             next.inner.push(entry.name.clone());
             ui.navigate(Location::Archive(next));
         } else {
-            let password = ui.pane().archive_password.as_deref();
-            match archive::extract_member_to_temp(a, &entry.name, password) {
-                Ok(temp) => {
-                    if archive::format_for(&temp).is_some() && config.general.browse_archives {
-                        ui.navigate(Location::Archive(ArchiveLocation {
-                            source: temp,
-                            inner: Vec::new(),
-                        }));
-                    } else {
-                        open_file(ui, &temp);
-                    }
-                }
-                Err(e) => toast(ui, "Could not open", Some(e.to_string())),
-            }
+            let password = ui.pane().archive_password.clone();
+            ui.services
+                .request_member(ui.id, a.clone(), entry.name.clone(), password);
         }
         return;
     }
@@ -186,6 +175,23 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
     }
     let path = entry.real_path.clone().unwrap_or(entry.path.clone());
     open_file(ui, &path);
+}
+
+pub fn open_extracted(ui: &mut Ui, result: Result<PathBuf, String>) {
+    match result {
+        Ok(temp) => {
+            if archive::format_for(&temp).is_some() && ui.services.config().general.browse_archives
+            {
+                ui.navigate(Location::Archive(ArchiveLocation {
+                    source: temp,
+                    inner: Vec::new(),
+                }));
+            } else {
+                open_file(ui, &temp);
+            }
+        }
+        Err(e) => toast(ui, "Could not open", Some(e)),
+    }
 }
 
 fn open_file(ui: &mut Ui, path: &Path) {
@@ -554,18 +560,7 @@ pub fn open_glance(ui: &mut Ui) {
     {
         GlanceContent::Loading
     } else {
-        let mime = tally_core::xdg::detect_mime(&entry.path);
-        if mime.starts_with("text/")
-            || mime.contains("json")
-            || mime.contains("toml")
-            || mime.contains("xml")
-            || mime.contains("shellscript")
-        {
-            match tally_core::thumbnails::read_text_preview(&entry.path, 512 * 1024) {
-                Ok(text) => GlanceContent::Text(text),
-                Err(e) => GlanceContent::Error(e.to_string()),
-            }
-        } else if mime.starts_with("video/") {
+        if tally_core::xdg::detect_mime(&entry.path).starts_with("video/") {
             GlanceContent::Video
         } else {
             GlanceContent::Loading
@@ -603,20 +598,11 @@ pub fn glance_step(ui: &mut Ui, delta: isize) {
     }
     let entry = entries[next].clone();
     let request = crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let content = match &glance.content {
-        GlanceContent::Text(_) => {
-            match tally_core::thumbnails::read_text_preview(&entry.path, 512 * 1024) {
-                Ok(text) => GlanceContent::Text(text),
-                Err(_) => GlanceContent::Loading,
-            }
-        }
-        _ => GlanceContent::Loading,
-    };
     ui.glance = Some(Glance {
         entry,
         index: next,
         zoom: rune_kit::ImageZoom::new(),
-        content,
+        content: GlanceContent::Loading,
         player: None,
     });
     crate::glance::request_preview(ui, request);
@@ -1209,12 +1195,10 @@ pub fn open_properties(ui: &mut Ui, path: PathBuf) {
     let Some(entry) = ui.pane().entry(&path).cloned() else {
         return;
     };
-    let info = if entry.is_dir_like() {
-        None
-    } else {
-        Some(tally_core::thumbnails::media_info(&entry.path))
-    };
-    ui.dialog = Some(Dialog::Properties { entry, info });
+    if !entry.is_dir_like() {
+        ui.services.request_media_info(ui.id, entry.path.clone());
+    }
+    ui.dialog = Some(Dialog::Properties { entry, info: None });
 }
 
 pub fn open_with_dialog(ui: &mut Ui) {

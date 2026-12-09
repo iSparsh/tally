@@ -6,6 +6,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::location::{Location, file_uri, uri_to_path};
 
+const MIME_SNIFF_BYTES: usize = 4096;
+
 #[derive(Clone, Debug, Default)]
 pub struct UserDirs {
     pub home: PathBuf,
@@ -339,14 +341,10 @@ pub fn detect_mime(path: &Path) -> String {
     if path.is_dir() {
         return "inode/directory".into();
     }
-    if let Ok(mut file) = std::fs::File::open(path) {
-        use std::io::Read;
-        let mut buf = [0u8; 4096];
-        if let Ok(n) = file.read(&mut buf)
-            && let Some(kind) = infer::get(&buf[..n])
-        {
-            return kind.mime_type().to_string();
-        }
+    if let Ok(buf) = crate::safe_fs::read_prefix(path, MIME_SNIFF_BYTES)
+        && let Some(kind) = infer::get(&buf)
+    {
+        return kind.mime_type().to_string();
     }
     mime_guess::from_path(path)
         .first_or_octet_stream()

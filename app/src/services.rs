@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -16,17 +17,18 @@ use tally_core::agent::WindowDef;
 use tally_core::archive::{self, ArchiveFormat, Compression};
 use tally_core::config::{Config, ThumbnailPolicy};
 use tally_core::listing::{self, ListOptions};
-use tally_core::location::Location;
+use tally_core::location::{ArchiveLocation, Location};
 use tally_core::operations::{
     self, Conflict, ConflictChoice, HistoryAction, OpContext, OpReport, Progress,
 };
 use tally_core::search::{self, SearchControl, SearchEvent, SearchOptions};
 use tally_core::state::State;
-use tally_core::thumbnails;
+use tally_core::thumbnails::{self, MediaInfo};
 use tally_core::trash;
 
 pub static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+pub const PANIC_MESSAGE: &str = "Tally could not read this file safely";
 const PALETTE_INDEX_CACHE: usize = 4;
 const PALETTE_INDEX_WAIT: Duration = Duration::from_secs(8);
 const PALETTE_INDEX_POLL: Duration = Duration::from_millis(150);
@@ -57,6 +59,17 @@ pub enum Event {
         path: PathBuf,
         size: Option<u64>,
         items: Option<u64>,
+    },
+    Text {
+        path: PathBuf,
+        result: Result<String, String>,
+    },
+    Media {
+        path: PathBuf,
+        info: MediaInfo,
+    },
+    Member {
+        result: Result<PathBuf, String>,
     },
     Op {
         id: u64,
@@ -173,6 +186,19 @@ struct ThumbJob {
     local: bool,
 }
 
+struct TextJob {
+    window: u64,
+    path: PathBuf,
+    max_bytes: usize,
+}
+
+struct MemberJob {
+    window: u64,
+    location: ArchiveLocation,
+    name: String,
+    password: Option<String>,
+}
+
 struct SizeJob {
     window: u64,
     path: PathBuf,
@@ -189,6 +215,16 @@ enum Job {
     },
     Thumb(ThumbJob),
     Size(SizeJob),
+    Text(TextJob),
+    Media {
+        window: u64,
+        path: PathBuf,
+    },
+    Member(MemberJob),
+}
+
+pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|_| PANIC_MESSAGE.to_string())
 }
 
 struct OperationRequest {
@@ -213,6 +249,7 @@ pub struct Services {
     thumb_pending: Mutex<HashSet<(PathBuf, bool)>>,
     thumb_done: Mutex<HashSet<(PathBuf, bool)>>,
     size_done: Mutex<HashSet<PathBuf>>,
+    member_pending: Mutex<HashSet<(PathBuf, Vec<String>, String)>>,
     searches: Mutex<HashMap<u64, SearchControl>>,
     palette_search: Mutex<Option<SearchControl>>,
     palette_indexes: Mutex<Vec<(PathBuf, SharedFilePicker)>>,
@@ -393,6 +430,7 @@ impl Services {
             thumb_pending: Mutex::new(HashSet::new()),
             thumb_done: Mutex::new(HashSet::new()),
             size_done: Mutex::new(HashSet::new()),
+            member_pending: Mutex::new(HashSet::new()),
             searches: Mutex::new(HashMap::new()),
             palette_search: Mutex::new(None),
             palette_indexes: Mutex::new(Vec::new()),
@@ -408,7 +446,7 @@ impl Services {
                 .name("tally-files".into())
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
-                        services.run_job(job);
+                        let _ = guarded(|| services.run_job(job));
                     }
                 })
                 .expect("file worker");
@@ -569,6 +607,41 @@ impl Services {
             policy,
             max_mib,
             local,
+        }));
+    }
+
+    pub fn request_text(&self, window: u64, path: PathBuf, max_bytes: usize) {
+        let _ = self.jobs.send(Job::Text(TextJob {
+            window,
+            path,
+            max_bytes,
+        }));
+    }
+
+    pub fn request_media_info(&self, window: u64, path: PathBuf) {
+        let _ = self.jobs.send(Job::Media { window, path });
+    }
+
+    pub fn request_member(
+        &self,
+        window: u64,
+        location: ArchiveLocation,
+        name: String,
+        password: Option<String>,
+    ) {
+        let key = (
+            location.source.clone(),
+            location.inner.clone(),
+            name.clone(),
+        );
+        if !self.member_pending.lock().insert(key) {
+            return;
+        }
+        let _ = self.jobs.send(Job::Member(MemberJob {
+            window,
+            location,
+            name,
+            password,
         }));
     }
 
@@ -956,7 +1029,11 @@ impl Services {
                 location,
                 opts,
             } => {
-                let listing = listing::list(&location, opts);
+                let listing = guarded(|| listing::list(&location, opts)).unwrap_or_else(|e| {
+                    let mut failed = tally_core::listing::Listing::empty(location.clone());
+                    failed.error = Some(e);
+                    failed
+                });
                 self.push(
                     window,
                     Event::Listed {
@@ -967,9 +1044,11 @@ impl Services {
                 );
             }
             Job::Thumb(job) => {
-                let result =
+                let result = guarded(|| {
                     thumbnails::thumbnail(&job.path, job.large, job.policy, job.max_mib, job.local)
-                        .map_err(|e| e.to_string());
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|result| result);
                 self.thumb_pending
                     .lock()
                     .remove(&(job.path.clone(), job.large));
@@ -984,7 +1063,8 @@ impl Services {
                 );
             }
             Job::Size(job) => {
-                let (size, items) = folder_size(&job.path, job.limit);
+                let (size, items) =
+                    guarded(|| folder_size(&job.path, job.limit)).unwrap_or((None, None));
                 self.push(
                     job.window,
                     Event::FolderSize {
@@ -993,6 +1073,41 @@ impl Services {
                         items,
                     },
                 );
+            }
+            Job::Text(job) => {
+                let result = guarded(|| {
+                    thumbnails::read_text_preview(&job.path, job.max_bytes)
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|result| result);
+                self.push(
+                    job.window,
+                    Event::Text {
+                        path: job.path,
+                        result,
+                    },
+                );
+            }
+            Job::Media { window, path } => {
+                let info = guarded(|| thumbnails::media_info(&path)).unwrap_or_default();
+                self.push(window, Event::Media { path, info });
+            }
+            Job::Member(job) => {
+                let result = guarded(|| {
+                    archive::extract_member_to_temp(
+                        &job.location,
+                        &job.name,
+                        job.password.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .and_then(|result| result);
+                self.member_pending.lock().remove(&(
+                    job.location.source,
+                    job.location.inner,
+                    job.name,
+                ));
+                self.push(job.window, Event::Member { result });
             }
         }
     }
@@ -1360,4 +1475,34 @@ fn folder_size(path: &Path, limit: u64) -> (Option<u64>, Option<u64>) {
         }
     }
     (Some(total), Some(items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_job_reports_instead_of_unwinding() {
+        let failed: Result<u32, String> = guarded(|| panic!("decoder blew up"));
+        assert_eq!(failed.unwrap_err(), PANIC_MESSAGE);
+        assert_eq!(guarded(|| 7).unwrap(), 7);
+    }
+
+    #[test]
+    fn workers_keep_serving_after_a_panic() {
+        let (tx, rx) = unbounded::<Option<u32>>();
+        let (done_tx, done_rx) = unbounded::<u32>();
+        let worker = std::thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                if let Ok(value) = guarded(|| job.expect("bad file")) {
+                    done_tx.send(value).unwrap();
+                }
+            }
+        });
+        tx.send(None).unwrap();
+        tx.send(Some(5)).unwrap();
+        drop(tx);
+        worker.join().unwrap();
+        assert_eq!(done_rx.try_iter().collect::<Vec<_>>(), vec![5]);
+    }
 }

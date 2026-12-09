@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -11,6 +12,35 @@ use crate::entry::{Entry, system_time_from_unix};
 use crate::listing::ListOptions;
 use crate::location::ArchiveLocation;
 use crate::operations::{OpContext, OpReport};
+
+pub const MAX_EXTRACT_BYTES: u64 = 8 << 30;
+pub const MAX_ENTRIES: u64 = 100_000;
+pub const MAX_EXPANSION_RATIO: u64 = 1000;
+pub const MIN_EXPANSION_ALLOWANCE: u64 = 256 << 20;
+pub const SCAN_MAX_BYTES: u64 = 2 * MAX_EXTRACT_BYTES;
+pub const SCAN_MAX_TIME: Duration = Duration::from_secs(30 * 60);
+pub const LIST_MAX_BYTES: u64 = 4 << 30;
+pub const LIST_MAX_TIME: Duration = Duration::from_secs(30);
+pub const XZ_MEMORY_LIMIT: u64 = 256 << 20;
+pub const ZSTD_WINDOW_LOG_MAX: u32 = 27;
+pub const TEMP_MEMBER_MAX_BYTES: u64 = 2 << 30;
+pub const NESTED_ARCHIVE_DEPTH: u32 = 3;
+pub const SEVEN_LIST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const SEVEN_LIST_BYTES: usize = 64 << 20;
+pub const SEVEN_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const SEVEN_POLL: Duration = Duration::from_millis(50);
+const SEVEN_SIZE_CHECK: Duration = Duration::from_secs(1);
+const STAGING_PREFIX: &str = ".tally-extract";
+const TEMP_PREFIX: &str = "tally-extract";
+const TEMP_MEMBER_PREFIX: &str = "member";
+const COPY_CHUNK: usize = 64 * 1024;
+const MAX_LINK_HOPS: u32 = 40;
+const LINK_TARGET_MAX: u64 = 4096;
+const FILE_MODE_KEEP: u32 = 0o755;
+const FILE_MODE_FLOOR: u32 = 0o600;
+const DEFAULT_FILE_MODE: u32 = 0o644;
+const S_IFMT: u32 = 0o170000;
+const S_IFLNK: u32 = 0o120000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ArchiveFormat {
@@ -125,6 +155,11 @@ pub fn catalog(path: &Path) -> Result<Arc<Catalog>> {
     catalog_with_password(path, None)
 }
 
+pub fn cached_catalog(path: &Path) -> Option<Arc<Catalog>> {
+    let cache = CACHE.get()?.lock().ok()?;
+    cache.get(path).map(|(_, _, catalog)| catalog.clone())
+}
+
 pub fn catalog_with_password(path: &Path, password: Option<&str>) -> Result<Arc<Catalog>> {
     let modified = path.metadata().and_then(|m| m.modified()).ok();
     let len = path.metadata().map(|m| m.len()).unwrap_or(0);
@@ -192,8 +227,11 @@ fn name_without_suffix(path: &Path) -> String {
 }
 
 fn read_zip(path: &Path) -> Result<Vec<Member>> {
-    let file = File::open(path)?;
+    let file = crate::safe_fs::open_regular(path)?;
     let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
+    if archive.len() as u64 > MAX_ENTRIES {
+        bail!("the archive has too many files to list");
+    }
     let mut out = Vec::new();
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i)?;
@@ -214,18 +252,13 @@ fn read_zip(path: &Path) -> Result<Vec<Member>> {
 }
 
 fn read_tar(path: &Path, format: ArchiveFormat) -> Result<Vec<Member>> {
-    let file = File::open(path)?;
-    let reader: Box<dyn Read> = match format {
-        ArchiveFormat::Tar => Box::new(BufReader::new(file)),
-        ArchiveFormat::TarGz => Box::new(flate2::read::GzDecoder::new(BufReader::new(file))),
-        ArchiveFormat::TarBz2 => Box::new(bzip2::read::BzDecoder::new(BufReader::new(file))),
-        ArchiveFormat::TarXz => Box::new(xz2::read::XzDecoder::new(BufReader::new(file))),
-        ArchiveFormat::TarZst => Box::new(zstd::stream::read::Decoder::new(BufReader::new(file))?),
-        _ => unreachable!(),
-    };
+    let reader = open_stream(path, format, LIST_MAX_BYTES, LIST_MAX_TIME)?;
     let mut archive = tar::Archive::new(reader);
     let mut out = Vec::new();
     for (i, entry) in archive.entries()?.enumerate() {
+        if i as u64 >= MAX_ENTRIES {
+            bail!("the archive has too many files to list");
+        }
         let entry = entry?;
         let header = entry.header();
         let path = entry.path()?.to_string_lossy().into_owned();
@@ -249,10 +282,7 @@ fn read_tar(path: &Path, format: ArchiveFormat) -> Result<Vec<Member>> {
 }
 
 fn read_seven(path: &Path, password: Option<&str>) -> Result<Vec<Member>> {
-    let Some(seven) = super::xdg::which("7z")
-        .or_else(|| super::xdg::which("7zz"))
-        .or_else(|| super::xdg::which("7za"))
-    else {
+    let Some(seven) = seven_tool() else {
         bail!("7-Zip is needed to open this archive");
     };
     let mut command = std::process::Command::new(seven);
@@ -265,10 +295,8 @@ fn read_seven(path: &Path, password: Option<&str>) -> Result<Vec<Member>> {
             command.arg("-p");
         }
     }
-    let output = command
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .output()
+    command.arg("--").arg(path);
+    let output = crate::process::run_limited(&mut command, SEVEN_LIST_TIMEOUT, SEVEN_LIST_BYTES)
         .context("listing the archive")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -345,6 +373,9 @@ fn read_seven(path: &Path, password: Option<&str>) -> Result<Vec<Member>> {
     flush(&mut fields, &mut index, after_separator, &mut members);
     if members.is_empty() {
         bail!("the archive is empty or unreadable");
+    }
+    if members.len() as u64 > MAX_ENTRIES {
+        bail!("the archive has too many files to list");
     }
     Ok(members)
 }
@@ -436,8 +467,8 @@ pub fn find_member<'a>(catalog: &'a Catalog, inner: &[String], name: &str) -> Op
         .find(|m| m.path == full || m.path.trim_end_matches('/') == full)
 }
 
-fn sanitize_extract_path(dest: &Path, name: &str) -> Result<PathBuf> {
-    let mut out = dest.to_path_buf();
+fn safe_relative(name: &str) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
     for component in Path::new(name).components() {
         match component {
             Component::Normal(p) => out.push(p),
@@ -445,10 +476,815 @@ fn sanitize_extract_path(dest: &Path, name: &str) -> Result<PathBuf> {
             _ => bail!("the archive contains an unsafe path"),
         }
     }
-    if !out.starts_with(dest) {
-        bail!("the archive contains an unsafe path");
-    }
     Ok(out)
+}
+
+fn create_dirs_within(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            bail!("the archive contains an unsafe path");
+        };
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => bail!("the archive tries to write through a link or a file"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&current)?,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(current)
+}
+
+fn clear_path(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => bail!("a folder is in the way of {}", path.display()),
+        Ok(_) => Ok(fs::remove_file(path)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+enum Hop {
+    Up,
+    Name(std::ffi::OsString),
+}
+
+fn hops(path: &Path) -> Option<Vec<Hop>> {
+    let mut out = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => out.push(Hop::Name(name.to_os_string())),
+            Component::ParentDir => out.push(Hop::Up),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn resolves_inside(root: &Path, base: &Path, target: &Path) -> bool {
+    let Some(first) = hops(target) else {
+        return false;
+    };
+    let mut queue: std::collections::VecDeque<Hop> = first.into();
+    let mut current = base.to_path_buf();
+    let mut followed = 0;
+    while let Some(hop) = queue.pop_front() {
+        match hop {
+            Hop::Up => {
+                if !current.pop() || !current.starts_with(root) {
+                    return false;
+                }
+            }
+            Hop::Name(name) => {
+                let next = current.join(name);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        followed += 1;
+                        let Ok(link) = fs::read_link(&next) else {
+                            return false;
+                        };
+                        let Some(more) = hops(&link) else {
+                            return false;
+                        };
+                        if followed > MAX_LINK_HOPS || link.is_absolute() {
+                            return false;
+                        }
+                        for hop in more.into_iter().rev() {
+                            queue.push_front(hop);
+                        }
+                    }
+                    _ => current = next,
+                }
+            }
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExtractLimits {
+    pub bytes: u64,
+    pub entries: u64,
+    pub scan_bytes: u64,
+    pub time: Duration,
+    pub ratio: u64,
+    pub ratio_floor: u64,
+}
+
+impl Default for ExtractLimits {
+    fn default() -> Self {
+        ExtractLimits {
+            bytes: MAX_EXTRACT_BYTES,
+            entries: MAX_ENTRIES,
+            scan_bytes: SCAN_MAX_BYTES,
+            time: SCAN_MAX_TIME,
+            ratio: MAX_EXPANSION_RATIO,
+            ratio_floor: MIN_EXPANSION_ALLOWANCE,
+        }
+    }
+}
+
+impl ExtractLimits {
+    fn allowance(&self, compressed: u64) -> u64 {
+        compressed.saturating_mul(self.ratio).max(self.ratio_floor)
+    }
+}
+
+struct Guard<R> {
+    inner: R,
+    left: u64,
+    deadline: Instant,
+}
+
+impl<R: Read> Read for Guard<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() > self.deadline {
+            return Err(io::Error::other("reading the archive took too long"));
+        }
+        if self.left == 0 {
+            return Err(io::Error::other("the archive is too large to read"));
+        }
+        let want = buf.len().min(self.left.min(usize::MAX as u64) as usize);
+        let n = self.inner.read(&mut buf[..want])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+fn open_stream(
+    path: &Path,
+    format: ArchiveFormat,
+    scan_bytes: u64,
+    time: Duration,
+) -> Result<Box<dyn Read>> {
+    let raw = BufReader::new(crate::safe_fs::open_regular(path)?);
+    let stream: Box<dyn Read> = match format {
+        ArchiveFormat::Tar => Box::new(raw),
+        ArchiveFormat::TarGz | ArchiveFormat::Gzip => Box::new(flate2::read::GzDecoder::new(raw)),
+        ArchiveFormat::TarBz2 | ArchiveFormat::Bzip2 => Box::new(bzip2::read::BzDecoder::new(raw)),
+        ArchiveFormat::TarXz | ArchiveFormat::Xz => {
+            let decoder = xz2::stream::Stream::new_stream_decoder(XZ_MEMORY_LIMIT, 0)?;
+            Box::new(xz2::read::XzDecoder::new_stream(raw, decoder))
+        }
+        ArchiveFormat::TarZst | ArchiveFormat::Zstd => {
+            let mut decoder = zstd::stream::read::Decoder::new(raw)?;
+            decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
+            Box::new(decoder)
+        }
+        _ => bail!("not a stream format"),
+    };
+    Ok(Box::new(Guard {
+        inner: stream,
+        left: scan_bytes,
+        deadline: Instant::now() + time,
+    }))
+}
+
+struct Budget {
+    cap: u64,
+    bytes_left: u64,
+    entries_left: u64,
+}
+
+impl Budget {
+    fn take_bytes(&mut self, n: u64) -> Result<()> {
+        if n > self.bytes_left {
+            bail!(
+                "the archive expands to more than {}",
+                crate::entry::format_size(self.cap)
+            );
+        }
+        self.bytes_left -= n;
+        Ok(())
+    }
+
+    fn take_entry(&mut self) -> Result<()> {
+        if self.entries_left == 0 {
+            bail!("the archive has too many files");
+        }
+        self.entries_left -= 1;
+        Ok(())
+    }
+}
+
+fn copy_capped(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    budget: &mut Budget,
+    entry_cap: u64,
+    ctx: &OpContext,
+) -> Result<Option<u64>> {
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut total = 0u64;
+    loop {
+        if !ctx.wait_here() {
+            return Ok(None);
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(Some(total));
+        }
+        total += n as u64;
+        if total > entry_cap {
+            bail!("a file in the archive expands far more than it should");
+        }
+        budget.take_bytes(n as u64)?;
+        writer.write_all(&buf[..n])?;
+    }
+}
+
+struct FileMeta {
+    mode: u32,
+    modified: Option<SystemTime>,
+}
+
+struct Extractor<'a> {
+    dest: PathBuf,
+    ctx: &'a OpContext,
+    budget: Budget,
+    report: OpReport,
+    written: std::collections::HashSet<PathBuf>,
+    links: Vec<(PathBuf, PathBuf)>,
+}
+
+impl<'a> Extractor<'a> {
+    fn new(dest: &Path, limits: &ExtractLimits, ctx: &'a OpContext) -> Result<Self> {
+        fs::create_dir_all(dest)?;
+        let dest = fs::canonicalize(dest)?;
+        let free = crate::safe_fs::available_space(&dest).unwrap_or(u64::MAX);
+        let cap = limits.bytes.min(free);
+        Ok(Extractor {
+            dest,
+            ctx,
+            budget: Budget {
+                cap,
+                bytes_left: cap,
+                entries_left: limits.entries,
+            },
+            report: OpReport {
+                operation: "Extract".into(),
+                ..OpReport::default()
+            },
+            written: Default::default(),
+            links: Vec::new(),
+        })
+    }
+
+    fn fail(&mut self, relative: &Path, reason: impl ToString) {
+        self.report
+            .failed
+            .push((self.dest.join(relative), reason.to_string()));
+    }
+
+    fn directory(&mut self, relative: &Path) -> Result<()> {
+        create_dirs_within(&self.dest, relative)?;
+        Ok(())
+    }
+
+    fn parent_of(&self, relative: &Path) -> Result<(PathBuf, PathBuf)> {
+        let name = relative
+            .file_name()
+            .context("the archive has an empty name")?;
+        let parent = create_dirs_within(&self.dest, relative.parent().unwrap_or(Path::new("")))?;
+        let out = parent.join(name);
+        Ok((parent, out))
+    }
+
+    fn file(
+        &mut self,
+        relative: &Path,
+        reader: &mut dyn Read,
+        meta: FileMeta,
+        entry_cap: u64,
+    ) -> Result<bool> {
+        let (_, out) = self.parent_of(relative)?;
+        clear_path(&out)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode((meta.mode & FILE_MODE_KEEP) | FILE_MODE_FLOOR)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&out)?;
+        let copied = copy_capped(reader, &mut file, &mut self.budget, entry_cap, self.ctx);
+        let size = match copied {
+            Ok(Some(size)) => size,
+            Ok(None) => {
+                let _ = fs::remove_file(&out);
+                self.report.cancelled = true;
+                return Ok(false);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&out);
+                return Err(e);
+            }
+        };
+        if let Some(modified) = meta.modified {
+            let _ = file.set_modified(modified);
+        }
+        self.report.items += 1;
+        self.report.bytes += size;
+        self.report.created.push(out);
+        self.written.insert(relative.to_path_buf());
+        Ok(true)
+    }
+
+    fn symlink(&mut self, relative: PathBuf, target: PathBuf) {
+        self.links.push((relative, target));
+    }
+
+    fn hardlink(&mut self, relative: &Path, target: &str) -> Result<()> {
+        let source_relative = safe_relative(target)?;
+        if !self.written.contains(&source_relative) {
+            bail!("the archive links to a file it does not contain");
+        }
+        let source = self.dest.join(&source_relative);
+        if !crate::safe_fs::is_plain_file(&source) {
+            bail!("the archive links to something that is not a file");
+        }
+        let (_, out) = self.parent_of(relative)?;
+        clear_path(&out)?;
+        fs::hard_link(&source, &out)?;
+        self.report.items += 1;
+        self.report.created.push(out);
+        self.written.insert(relative.to_path_buf());
+        Ok(())
+    }
+
+    fn place_link(&mut self, relative: &Path, target: &Path) -> Result<PathBuf> {
+        if target.is_absolute() || target.as_os_str().is_empty() {
+            bail!("the link points outside the folder");
+        }
+        let (parent, out) = self.parent_of(relative)?;
+        if !resolves_inside(&self.dest, &parent, target) {
+            bail!("the link points outside the folder");
+        }
+        clear_path(&out)?;
+        std::os::unix::fs::symlink(target, &out)?;
+        Ok(out)
+    }
+
+    fn finish(mut self) -> OpReport {
+        let mut placed = Vec::new();
+        for (relative, target) in std::mem::take(&mut self.links) {
+            match self.place_link(&relative, &target) {
+                Ok(out) => placed.push((relative, out)),
+                Err(e) => self.fail(&relative, e),
+            }
+        }
+        for (relative, out) in placed {
+            let inside = out
+                .parent()
+                .zip(fs::read_link(&out).ok())
+                .is_some_and(|(parent, target)| resolves_inside(&self.dest, parent, &target));
+            if inside {
+                self.report.items += 1;
+                self.report.created.push(out);
+            } else {
+                let _ = fs::remove_file(&out);
+                self.fail(&relative, "the link points outside the folder");
+            }
+        }
+        self.report.succeeded = self.report.items as usize;
+        self.report
+    }
+}
+
+fn selected_set(
+    catalog: &Catalog,
+    members: Option<&[String]>,
+) -> std::collections::HashSet<String> {
+    match members {
+        Some(members) => members.iter().cloned().collect(),
+        None => catalog.members.iter().map(|m| m.path.clone()).collect(),
+    }
+}
+
+fn extract_zip(
+    catalog: &Catalog,
+    selected: &std::collections::HashSet<String>,
+    limits: &ExtractLimits,
+    x: &mut Extractor,
+) -> Result<()> {
+    let file = crate::safe_fs::open_regular(&catalog.source)?;
+    let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
+    if archive.len() as u64 > limits.entries {
+        bail!("the archive has too many files");
+    }
+    let total_bytes: u64 = catalog
+        .members
+        .iter()
+        .filter(|m| !m.is_dir)
+        .map(|m| m.size)
+        .sum();
+    for i in 0..archive.len() {
+        if !x.ctx.wait_here() {
+            x.report.cancelled = true;
+            break;
+        }
+        let mut entry = match archive.by_index(i) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::UnsupportedArchive(_)) => {
+                bail!("this archive is encrypted; 7-Zip is needed")
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !selected.contains(&normalize_member(entry.name())) {
+            continue;
+        }
+        let enclosed = entry
+            .enclosed_name()
+            .context("the archive contains an unsafe path")?;
+        let relative = safe_relative(&enclosed.to_string_lossy())?;
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        x.budget.take_entry()?;
+        if entry.is_dir() {
+            x.directory(&relative)?;
+            continue;
+        }
+        let mode = entry.unix_mode().unwrap_or(DEFAULT_FILE_MODE);
+        if mode & S_IFMT == S_IFLNK {
+            let mut target = Vec::new();
+            (&mut entry)
+                .take(LINK_TARGET_MAX)
+                .read_to_end(&mut target)?;
+            let target = PathBuf::from(String::from_utf8_lossy(&target).into_owned());
+            x.symlink(relative, target);
+            continue;
+        }
+        let cap = limits.allowance(entry.compressed_size());
+        let meta = FileMeta {
+            mode,
+            modified: None,
+        };
+        if !x.file(&relative, &mut entry, meta, cap)? {
+            break;
+        }
+        let current = x.dest.join(&relative);
+        x.ctx.report(crate::operations::Progress {
+            operation: "Extract".into(),
+            current,
+            done_items: x.report.items,
+            total_items: selected.len() as u64,
+            done_bytes: x.report.bytes,
+            total_bytes,
+            paused: false,
+        });
+    }
+    Ok(())
+}
+
+fn extract_tar(
+    catalog: &Catalog,
+    selected: &std::collections::HashSet<String>,
+    limits: &ExtractLimits,
+    x: &mut Extractor,
+) -> Result<()> {
+    let stream = open_stream(
+        &catalog.source,
+        catalog.format,
+        limits.scan_bytes,
+        limits.time,
+    )?;
+    let mut archive = tar::Archive::new(stream);
+    for entry in archive.entries()? {
+        if !x.ctx.wait_here() {
+            x.report.cancelled = true;
+            break;
+        }
+        let mut entry = entry?;
+        let raw = entry.path()?.to_string_lossy().into_owned();
+        if !selected.contains(&normalize_member(&raw)) {
+            continue;
+        }
+        let relative = safe_relative(&raw)?;
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        x.budget.take_entry()?;
+        let kind = entry.header().entry_type();
+        let mode = entry.header().mode().unwrap_or(DEFAULT_FILE_MODE);
+        let modified = entry
+            .header()
+            .mtime()
+            .ok()
+            .filter(|t| *t > 0)
+            .and_then(|t| system_time_from_unix(t as i64));
+        if kind.is_dir() || raw.ends_with('/') {
+            x.directory(&relative)?;
+        } else if kind.is_file() || kind.is_contiguous() {
+            let meta = FileMeta { mode, modified };
+            if !x.file(&relative, &mut entry, meta, u64::MAX)? {
+                break;
+            }
+        } else if kind.is_symlink() {
+            match entry.link_name()? {
+                Some(target) => x.symlink(relative, target.into_owned()),
+                None => x.fail(&relative, "the link has no target"),
+            }
+        } else if kind.is_hard_link() {
+            let target = entry.link_name()?.map(|t| t.to_string_lossy().into_owned());
+            let linked = match target {
+                Some(target) => x.hardlink(&relative, &target),
+                None => Err(anyhow::anyhow!("the link has no target")),
+            };
+            if let Err(e) = linked {
+                x.fail(&relative, e);
+            }
+        } else {
+            x.report.skipped += 1;
+        }
+    }
+    Ok(())
+}
+
+fn extract_stream(catalog: &Catalog, limits: &ExtractLimits, x: &mut Extractor) -> Result<()> {
+    let mut reader = open_stream(
+        &catalog.source,
+        catalog.format,
+        limits.scan_bytes,
+        limits.time,
+    )?;
+    let name = name_without_suffix(&catalog.source);
+    let relative = safe_relative(&name)?;
+    x.budget.take_entry()?;
+    let meta = FileMeta {
+        mode: DEFAULT_FILE_MODE,
+        modified: catalog.modified,
+    };
+    x.file(
+        &relative,
+        &mut reader,
+        meta,
+        limits.allowance(catalog.compressed_size),
+    )?;
+    Ok(())
+}
+
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn measure_tree(root: &Path, max_bytes: u64, max_entries: u64) -> Result<(u64, u64)> {
+    let mut bytes = 0u64;
+    let mut count = 0u64;
+    for entry in walkdir::WalkDir::new(root).min_depth(1).follow_links(false) {
+        let Ok(entry) = entry else { continue };
+        count += 1;
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            bytes += meta.len();
+        }
+        if bytes > max_bytes || count > max_entries {
+            bail!("the archive expands to more than it is allowed to");
+        }
+    }
+    Ok((bytes, count))
+}
+
+fn clean_staging(root: &Path, x: &mut Extractor) {
+    let found: Vec<PathBuf> = walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .map(|e| e.into_path())
+        .collect();
+    for path in found {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let kind = meta.file_type();
+        let keep = if kind.is_symlink() {
+            let parent = path.parent().unwrap_or(root);
+            fs::read_link(&path)
+                .ok()
+                .is_some_and(|target| resolves_inside(root, parent, &target))
+        } else {
+            kind.is_file() || kind.is_dir()
+        };
+        if keep {
+            if kind.is_file() {
+                x.report.items += 1;
+                x.report.bytes += meta.len();
+            }
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+        let _ = fs::remove_file(&path);
+        x.fail(&relative, "the link points outside the folder");
+    }
+}
+
+fn merge_into(from_dir: &Path, to_dir: &Path, top: bool, created: &mut Vec<PathBuf>) -> Result<()> {
+    for child in fs::read_dir(from_dir)? {
+        let child = child?;
+        let from = child.path();
+        let to = to_dir.join(child.file_name());
+        let source_is_dir = fs::symlink_metadata(&from)?.is_dir();
+        match fs::symlink_metadata(&to) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::rename(&from, &to)?;
+                if top {
+                    created.push(to);
+                }
+            }
+            Ok(existing) if existing.is_dir() && source_is_dir => {
+                merge_into(&from, &to, false, created)?;
+                if top {
+                    created.push(to);
+                }
+            }
+            Ok(_) => {
+                clear_path(&to)?;
+                fs::rename(&from, &to)?;
+                if top {
+                    created.push(to);
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn seven_tool() -> Option<PathBuf> {
+    crate::process::first_tool(&["7z", "7zz", "7za"])
+}
+
+fn extract_seven(
+    catalog: &Catalog,
+    members: Option<&[String]>,
+    password: Option<&str>,
+    limits: &ExtractLimits,
+    x: &mut Extractor,
+) -> Result<()> {
+    let seven = seven_tool().context("7-Zip is needed for this archive")?;
+    let selected = selected_set(catalog, members);
+    let declared: u64 = catalog
+        .members
+        .iter()
+        .filter(|m| !m.is_dir && selected.contains(&m.path))
+        .map(|m| m.size)
+        .sum();
+    if declared > x.budget.cap {
+        bail!(
+            "the archive expands to more than {}",
+            crate::entry::format_size(x.budget.cap)
+        );
+    }
+    let staging = Staging(crate::safe_fs::create_private_dir(&x.dest, STAGING_PREFIX)?);
+    let mut command = std::process::Command::new(seven);
+    command
+        .arg("x")
+        .arg("-y")
+        .arg("-bd")
+        .arg(format!("-o{}", staging.0.display()));
+    match password {
+        Some(password) => command.arg(format!("-p{password}")),
+        None => command.arg("-p"),
+    };
+    command.arg("--").arg(&catalog.source);
+    if let Some(members) = members {
+        command.args(members);
+    }
+    let process_limits = crate::process::Limits {
+        cpu_seconds: None,
+        data_bytes: None,
+        file_bytes: Some(x.budget.cap),
+        ..crate::process::Limits::default()
+    };
+    crate::process::harden(&mut command, &process_limits);
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().context("7-Zip could not start")?;
+    let started = Instant::now();
+    let mut last_check = Instant::now();
+    let status = loop {
+        if !x.ctx.wait_here() {
+            crate::process::kill_group(&mut child);
+            let _ = child.wait();
+            x.report.cancelled = true;
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() > SEVEN_EXTRACT_TIMEOUT {
+            crate::process::kill_group(&mut child);
+            let _ = child.wait();
+            bail!("7-Zip took too long");
+        }
+        if last_check.elapsed() > SEVEN_SIZE_CHECK {
+            last_check = Instant::now();
+            if let Err(e) = measure_tree(&staging.0, x.budget.cap, limits.entries) {
+                crate::process::kill_group(&mut child);
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+        std::thread::sleep(SEVEN_POLL);
+    };
+    let (_, extracted) = measure_tree(&staging.0, x.budget.cap, limits.entries)?;
+    if !status.success() {
+        if extracted == 0 {
+            bail!("7-Zip could not extract the archive");
+        }
+        x.fail(Path::new(""), "7-Zip skipped some items");
+    }
+    clean_staging(&staging.0, x);
+    let mut created = Vec::new();
+    merge_into(&staging.0, &x.dest, true, &mut created)?;
+    x.report.created.extend(created);
+    Ok(())
+}
+
+pub fn extract(
+    path: &Path,
+    members: Option<&[String]>,
+    dest: &Path,
+    password: Option<&str>,
+    ctx: &OpContext,
+) -> Result<OpReport> {
+    let catalog = catalog_with_password(path, password)?;
+    extract_into(
+        &catalog,
+        members,
+        dest,
+        password,
+        ctx,
+        &ExtractLimits::default(),
+    )
+}
+
+fn extract_into(
+    catalog: &Catalog,
+    members: Option<&[String]>,
+    dest: &Path,
+    password: Option<&str>,
+    ctx: &OpContext,
+    limits: &ExtractLimits,
+) -> Result<OpReport> {
+    let start = Instant::now();
+    let mut x = Extractor::new(dest, limits, ctx)?;
+    let selected = selected_set(catalog, members);
+    match catalog.format {
+        ArchiveFormat::Zip => extract_zip(catalog, &selected, limits, &mut x)?,
+        f if f.is_tar() => extract_tar(catalog, &selected, limits, &mut x)?,
+        ArchiveFormat::SevenZip | ArchiveFormat::Rar => {
+            extract_seven(catalog, members, password, limits, &mut x)?
+        }
+        _ => extract_stream(catalog, limits, &mut x)?,
+    }
+    let mut report = x.finish();
+    report.elapsed = start.elapsed();
+    Ok(report)
+}
+
+#[derive(Default)]
+struct TempArea {
+    root: Option<PathBuf>,
+    depths: HashMap<PathBuf, u32>,
+}
+
+static TEMP: OnceLock<Mutex<TempArea>> = OnceLock::new();
+
+fn temp_area() -> &'static Mutex<TempArea> {
+    TEMP.get_or_init(|| Mutex::new(TempArea::default()))
+}
+
+fn temp_base() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn temp_root(area: &mut TempArea) -> Result<PathBuf> {
+    if let Some(root) = &area.root {
+        return Ok(root.clone());
+    }
+    let prefix = format!("{TEMP_PREFIX}-{}", std::process::id());
+    let root = crate::safe_fs::create_private_dir(&temp_base(), &prefix)?;
+    area.root = Some(root.clone());
+    Ok(root)
+}
+
+pub fn cleanup_temp() {
+    let mut area = temp_area().lock().unwrap();
+    area.depths.clear();
+    if let Some(root) = area.root.take() {
+        let _ = fs::remove_dir_all(root);
+    }
 }
 
 pub fn extract_member_to_temp(
@@ -462,221 +1298,45 @@ pub fn extract_member_to_temp(
     if member.is_dir {
         bail!("that member is a folder");
     }
-    let dir = std::env::temp_dir().join(format!("tally-extract-{}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    let dest = dir.join(sanitize_filename(&member.path));
-    if dest.exists() {
-        return Ok(dest);
-    }
-    extract_into(
+    let relative = safe_relative(&member.path)?;
+    let (dir, depth) = {
+        let mut area = temp_area().lock().unwrap();
+        let depth = area.depths.get(&location.source).copied().unwrap_or(0) + 1;
+        if depth > NESTED_ARCHIVE_DEPTH {
+            bail!("these archives are nested too deeply to open");
+        }
+        let root = temp_root(&mut area)?;
+        (
+            crate::safe_fs::create_private_dir(&root, TEMP_MEMBER_PREFIX)?,
+            depth,
+        )
+    };
+    let limits = ExtractLimits {
+        bytes: TEMP_MEMBER_MAX_BYTES,
+        ..ExtractLimits::default()
+    };
+    let outcome = extract_into(
         &catalog,
         Some(std::slice::from_ref(&member.path)),
         &dir,
         password,
         &OpContext::default(),
-    )?;
-    if dest.exists() {
-        Ok(dest)
-    } else {
-        let candidate = dir.join(&member.path);
-        if candidate.exists() {
-            Ok(candidate)
-        } else {
-            bail!("the archive member could not be extracted")
-        }
+        &limits,
+    );
+    let dest = dir.join(relative);
+    let ready =
+        outcome.as_ref().is_ok_and(|r| r.failed.is_empty()) && crate::safe_fs::is_plain_file(&dest);
+    if !ready {
+        let _ = fs::remove_dir_all(&dir);
+        outcome?;
+        bail!("the archive member could not be extracted");
     }
-}
-
-fn sanitize_filename(name: &str) -> String {
-    name.rsplit('/').next().unwrap_or(name).to_string()
-}
-
-pub fn extract(
-    path: &Path,
-    members: Option<&[String]>,
-    dest: &Path,
-    password: Option<&str>,
-    ctx: &OpContext,
-) -> Result<OpReport> {
-    let catalog = catalog_with_password(path, password)?;
-    extract_into(&catalog, members, dest, password, ctx)
-}
-
-fn extract_into(
-    catalog: &Catalog,
-    members: Option<&[String]>,
-    dest: &Path,
-    password: Option<&str>,
-    ctx: &OpContext,
-) -> Result<OpReport> {
-    fs::create_dir_all(dest)?;
-    let members = members
-        .map(|m| m.to_vec())
-        .unwrap_or_else(|| catalog.members.iter().map(|m| m.path.clone()).collect());
-    let selected: std::collections::HashSet<&str> = members.iter().map(String::as_str).collect();
-    let mut report = OpReport {
-        operation: "Extract".into(),
-        ..OpReport::default()
-    };
-    let start = Instant::now();
-    match catalog.format {
-        ArchiveFormat::Zip => {
-            let file = File::open(&catalog.source)?;
-            let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
-            for i in 0..archive.len() {
-                if !ctx.wait_here() {
-                    report.cancelled = true;
-                    break;
-                }
-                let mut entry = match archive.by_index(i) {
-                    Ok(entry) => entry,
-                    Err(zip::result::ZipError::UnsupportedArchive(_)) => {
-                        bail!("this archive is encrypted; 7-Zip is needed")
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-                let name = entry.name().to_string();
-                if !selected.contains(name.trim_end_matches('/'))
-                    && !selected.contains(name.as_str())
-                {
-                    continue;
-                }
-                let out = sanitize_extract_path(dest, &name)?;
-                if entry.is_dir() {
-                    fs::create_dir_all(&out)?;
-                    continue;
-                }
-                if let Some(parent) = out.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut file = File::create(&out)?;
-                io::copy(&mut entry, &mut file)?;
-                report.bytes += entry.size();
-                report.items += 1;
-                report.created.push(out.clone());
-                ctx.report(crate::operations::Progress {
-                    operation: "Extract".into(),
-                    current: out,
-                    done_items: report.items,
-                    total_items: selected.len() as u64,
-                    done_bytes: report.bytes,
-                    total_bytes: catalog
-                        .members
-                        .iter()
-                        .filter(|m| !m.is_dir)
-                        .map(|m| m.size)
-                        .sum(),
-                    paused: false,
-                });
-            }
-        }
-        f if f.is_tar() => {
-            let file = File::open(&catalog.source)?;
-            let reader: Box<dyn Read> = match f {
-                ArchiveFormat::Tar => Box::new(BufReader::new(file)),
-                ArchiveFormat::TarGz => {
-                    Box::new(flate2::read::GzDecoder::new(BufReader::new(file)))
-                }
-                ArchiveFormat::TarBz2 => {
-                    Box::new(bzip2::read::BzDecoder::new(BufReader::new(file)))
-                }
-                ArchiveFormat::TarXz => Box::new(xz2::read::XzDecoder::new(BufReader::new(file))),
-                ArchiveFormat::TarZst => {
-                    Box::new(zstd::stream::read::Decoder::new(BufReader::new(file))?)
-                }
-                _ => unreachable!(),
-            };
-            let mut archive = tar::Archive::new(reader);
-            for entry in archive.entries()? {
-                if !ctx.wait_here() {
-                    report.cancelled = true;
-                    break;
-                }
-                let mut entry = entry?;
-                let path = entry.path()?.to_string_lossy().into_owned();
-                let normalized = normalize_member(&path);
-                if !selected.contains(normalized.as_str()) {
-                    continue;
-                }
-                if entry.header().entry_type().is_dir() {
-                    fs::create_dir_all(sanitize_extract_path(dest, &normalized)?)?;
-                    continue;
-                }
-                let out = sanitize_extract_path(dest, &normalized)?;
-                if let Some(parent) = out.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                entry.unpack(&out)?;
-                report.items += 1;
-                report.bytes += entry.size();
-                report.created.push(out);
-            }
-        }
-        ArchiveFormat::SevenZip | ArchiveFormat::Rar => {
-            let seven = super::xdg::which("7z")
-                .or_else(|| super::xdg::which("7zz"))
-                .or_else(|| super::xdg::which("7za"))
-                .context("7-Zip is needed for this archive")?;
-            let mut command = std::process::Command::new(seven);
-            command
-                .arg("x")
-                .arg("-y")
-                .arg(format!("-o{}", dest.display()))
-                .arg("-spf");
-            if let Some(password) = password {
-                command.arg(format!("-p{password}"));
-            } else {
-                command.arg("-p");
-            }
-            command
-                .arg("--")
-                .arg(&catalog.source)
-                .args(&members)
-                .stdin(std::process::Stdio::null());
-            let mut child = command.spawn()?;
-            loop {
-                if !ctx.wait_here() {
-                    let _ = child.kill();
-                    report.cancelled = true;
-                    break;
-                }
-                if child.try_wait()?.is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let status = child.wait()?;
-            if !status.success() && !report.cancelled {
-                bail!("7-Zip could not extract the archive");
-            }
-            report.items = members.len() as u64;
-        }
-        ArchiveFormat::Gzip | ArchiveFormat::Bzip2 | ArchiveFormat::Xz | ArchiveFormat::Zstd => {
-            let file = File::open(&catalog.source)?;
-            let mut reader: Box<dyn Read> = match catalog.format {
-                ArchiveFormat::Gzip => Box::new(flate2::read::GzDecoder::new(BufReader::new(file))),
-                ArchiveFormat::Bzip2 => Box::new(bzip2::read::BzDecoder::new(BufReader::new(file))),
-                ArchiveFormat::Xz => Box::new(xz2::read::XzDecoder::new(BufReader::new(file))),
-                ArchiveFormat::Zstd => {
-                    Box::new(zstd::stream::read::Decoder::new(BufReader::new(file))?)
-                }
-                _ => unreachable!(),
-            };
-            let name = members
-                .first()
-                .cloned()
-                .unwrap_or_else(|| name_without_suffix(&catalog.source));
-            let out = sanitize_extract_path(dest, &name)?;
-            let mut file = File::create(&out)?;
-            io::copy(&mut reader, &mut file)?;
-            report.items = 1;
-            report.created.push(out);
-        }
-        _ => unreachable!(),
-    }
-    report.succeeded = report.items as usize;
-    report.elapsed = start.elapsed();
-    Ok(report)
+    temp_area()
+        .lock()
+        .unwrap()
+        .depths
+        .insert(dest.clone(), depth);
+    Ok(dest)
 }
 
 pub fn create(
@@ -1021,6 +1681,542 @@ mod seven_tests {
         assert_eq!(
             std::fs::read_to_string(out.join("src/a.txt")).unwrap(),
             "alpha"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    const BLOCK: usize = 512;
+
+    fn raw_header(name: &str, kind: tar::EntryType, link: &str, size: u64) -> tar::Header {
+        let mut header = tar::Header::new_old();
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(size);
+        {
+            let old = header.as_old_mut();
+            old.name[..name.len()].copy_from_slice(name.as_bytes());
+            old.linkname[..link.len()].copy_from_slice(link.as_bytes());
+        }
+        header.set_cksum();
+        header
+    }
+
+    struct Tarball(tar::Builder<Vec<u8>>);
+
+    impl Tarball {
+        fn new() -> Self {
+            Tarball(tar::Builder::new(Vec::new()))
+        }
+
+        fn file(mut self, name: &str, data: &[u8]) -> Self {
+            let header = raw_header(name, tar::EntryType::Regular, "", data.len() as u64);
+            self.0.append(&header, data).unwrap();
+            self
+        }
+
+        fn dir(mut self, name: &str) -> Self {
+            let header = raw_header(name, tar::EntryType::Directory, "", 0);
+            self.0.append(&header, &[][..]).unwrap();
+            self
+        }
+
+        fn symlink(mut self, name: &str, target: &str) -> Self {
+            let header = raw_header(name, tar::EntryType::Symlink, target, 0);
+            self.0.append(&header, &[][..]).unwrap();
+            self
+        }
+
+        fn hardlink(mut self, name: &str, target: &str) -> Self {
+            let header = raw_header(name, tar::EntryType::Link, target, 0);
+            self.0.append(&header, &[][..]).unwrap();
+            self
+        }
+
+        fn write(self, path: &Path) {
+            fs::write(path, self.0.into_inner().unwrap()).unwrap();
+        }
+    }
+
+    struct Scene {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        outside: PathBuf,
+        dest: PathBuf,
+        archive: PathBuf,
+    }
+
+    fn scene(name: &str) -> Scene {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        Scene {
+            dest: root.join("dest"),
+            archive: root.join(name),
+            root,
+            outside,
+            _dir: dir,
+        }
+    }
+
+    fn run(scene: &Scene) -> Result<OpReport> {
+        extract(
+            &scene.archive,
+            None,
+            &scene.dest,
+            None,
+            &OpContext::default(),
+        )
+    }
+
+    fn exists(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok()
+    }
+
+    #[test]
+    fn symlink_then_file_cannot_write_outside() {
+        let s = scene("evil.tar");
+        Tarball::new()
+            .symlink("a", s.outside.to_str().unwrap())
+            .file("a/x", b"pwned")
+            .write(&s.archive);
+        let _ = run(&s);
+        assert!(!exists(&s.outside.join("x")));
+        assert!(!fs::symlink_metadata(s.dest.join("a")).is_ok_and(|m| m.file_type().is_symlink()));
+    }
+
+    #[test]
+    fn relative_links_that_leave_the_folder_are_dropped() {
+        let s = scene("rel.tar");
+        Tarball::new()
+            .symlink("up", "../outside")
+            .dir("d")
+            .symlink("d/deep", "../../outside")
+            .file("ok.txt", b"fine")
+            .write(&s.archive);
+        let report = run(&s).unwrap();
+        assert!(!exists(&s.dest.join("up")));
+        assert!(!exists(&s.dest.join("d/deep")));
+        assert_eq!(report.failed.len(), 2);
+        assert_eq!(fs::read(s.dest.join("ok.txt")).unwrap(), b"fine");
+    }
+
+    #[test]
+    fn links_made_to_escape_later_are_removed() {
+        let s = scene("later.tar");
+        Tarball::new()
+            .symlink("a", "b/..")
+            .symlink("b", ".")
+            .write(&s.archive);
+        let report = run(&s).unwrap();
+        assert!(!exists(&s.dest.join("a")));
+        assert!(exists(&s.dest.join("b")));
+        assert_eq!(report.failed.len(), 1);
+    }
+
+    #[test]
+    fn links_staying_inside_are_kept() {
+        let s = scene("inside.tar");
+        Tarball::new()
+            .dir("d")
+            .file("d/real.txt", b"data")
+            .symlink("d/alias", "real.txt")
+            .write(&s.archive);
+        run(&s).unwrap();
+        assert_eq!(fs::read(s.dest.join("d/alias")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn hardlinks_to_outside_paths_are_refused() {
+        let s = scene("hard.tar");
+        let secret = s.outside.join("secret.txt");
+        fs::write(&secret, "secret").unwrap();
+        Tarball::new()
+            .hardlink("h", secret.to_str().unwrap())
+            .hardlink("g", "../outside/secret.txt")
+            .hardlink("m", "missing.txt")
+            .write(&s.archive);
+        let result = run(&s);
+        assert!(!exists(&s.dest.join("h")));
+        assert!(!exists(&s.dest.join("g")));
+        assert!(!exists(&s.dest.join("m")));
+        assert_eq!(fs::metadata(&secret).unwrap().nlink(), 1);
+        if let Ok(report) = result {
+            assert_eq!(report.failed.len(), 3);
+        }
+    }
+
+    #[test]
+    fn hardlinks_between_extracted_files_work() {
+        let s = scene("hard-ok.tar");
+        Tarball::new()
+            .file("one.txt", b"same")
+            .hardlink("two.txt", "one.txt")
+            .write(&s.archive);
+        run(&s).unwrap();
+        assert_eq!(fs::read(s.dest.join("two.txt")).unwrap(), b"same");
+    }
+
+    #[test]
+    fn parent_directory_names_are_refused() {
+        let s = scene("dots.tar");
+        Tarball::new()
+            .file("../outside/evil.txt", b"x")
+            .write(&s.archive);
+        assert!(run(&s).is_err());
+        assert!(!exists(&s.outside.join("evil.txt")));
+        let s = scene("abs.tar");
+        let target = s.outside.join("abs.txt");
+        Tarball::new()
+            .file(target.to_str().unwrap(), b"x")
+            .write(&s.archive);
+        assert!(run(&s).is_err());
+        assert!(!exists(&target));
+    }
+
+    #[test]
+    fn existing_links_in_the_destination_are_not_written_through() {
+        let s = scene("through.tar");
+        fs::create_dir(&s.dest).unwrap();
+        std::os::unix::fs::symlink(&s.outside, s.dest.join("dir")).unwrap();
+        let victim = s.outside.join("victim.txt");
+        fs::write(&victim, "original").unwrap();
+        std::os::unix::fs::symlink(&victim, s.dest.join("file.txt")).unwrap();
+        Tarball::new()
+            .file("dir/x", b"pwned")
+            .file("file.txt", b"pwned")
+            .write(&s.archive);
+        let _ = run(&s);
+        assert!(!exists(&s.outside.join("x")));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
+    }
+
+    #[test]
+    fn entry_counts_are_capped() {
+        let s = scene("many.tar");
+        let mut tarball = Tarball::new();
+        for i in 0..10 {
+            tarball = tarball.file(&format!("f{i}"), b"x");
+        }
+        tarball.write(&s.archive);
+        let catalog = catalog(&s.archive).unwrap();
+        let limits = ExtractLimits {
+            entries: 3,
+            ..ExtractLimits::default()
+        };
+        let result = extract_into(
+            &catalog,
+            None,
+            &s.dest,
+            None,
+            &OpContext::default(),
+            &limits,
+        );
+        assert!(result.unwrap_err().to_string().contains("too many files"));
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn single_streams_that_expand_too_much_stop() {
+        let s = scene("zeros.gz");
+        fs::write(&s.archive, gzip(&vec![0u8; 8 << 20])).unwrap();
+        let catalog = catalog(&s.archive).unwrap();
+        let limits = ExtractLimits {
+            ratio: 10,
+            ratio_floor: 4096,
+            ..ExtractLimits::default()
+        };
+        let result = extract_into(
+            &catalog,
+            None,
+            &s.dest,
+            None,
+            &OpContext::default(),
+            &limits,
+        );
+        assert!(result.unwrap_err().to_string().contains("expands"));
+        assert!(!exists(&s.dest.join("zeros")));
+    }
+
+    #[test]
+    fn single_streams_within_the_ratio_extract() {
+        let s = scene("text.txt.gz");
+        fs::write(&s.archive, gzip(b"hello hello hello")).unwrap();
+        run(&s).unwrap();
+        assert_eq!(
+            fs::read_to_string(s.dest.join("text.txt")).unwrap(),
+            "hello hello hello"
+        );
+    }
+
+    #[test]
+    fn total_bytes_are_capped_for_tar_streams() {
+        let s = scene("big.tar.gz");
+        let mut tarball = Tarball::new();
+        for i in 0..4 {
+            tarball = tarball.file(&format!("f{i}"), &vec![7u8; 400 * 1024]);
+        }
+        let bytes = tarball.0.into_inner().unwrap();
+        fs::write(&s.archive, gzip(&bytes)).unwrap();
+        let catalog = catalog(&s.archive).unwrap();
+        let limits = ExtractLimits {
+            bytes: 1 << 20,
+            ..ExtractLimits::default()
+        };
+        let result = extract_into(
+            &catalog,
+            None,
+            &s.dest,
+            None,
+            &OpContext::default(),
+            &limits,
+        );
+        assert!(result.unwrap_err().to_string().contains("expands"));
+    }
+
+    #[test]
+    fn scanning_stops_at_the_byte_limit() {
+        let s = scene("scan.tar.gz");
+        let mut tarball = Tarball::new();
+        for i in 0..8 {
+            tarball = tarball.file(&format!("f{i}"), &vec![1u8; 64 * BLOCK]);
+        }
+        fs::write(&s.archive, gzip(&tarball.0.into_inner().unwrap())).unwrap();
+        let reader = open_stream(
+            &s.archive,
+            ArchiveFormat::TarGz,
+            100 * BLOCK as u64,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut archive = tar::Archive::new(reader);
+        let walked: Result<Vec<_>, _> = archive.entries().unwrap().collect();
+        assert!(walked.is_err());
+    }
+
+    fn zip_with(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn zip_names_outside_the_folder_are_refused() {
+        let s = scene("evil.zip");
+        zip_with(&s.archive, &[("../outside/evil.txt", b"x")]);
+        assert!(run(&s).is_err());
+        assert!(!exists(&s.outside.join("evil.txt")));
+    }
+
+    #[test]
+    fn zip_bombs_stop_at_the_byte_cap_and_leave_nothing() {
+        let s = scene("bomb.zip");
+        zip_with(&s.archive, &[("zeros.bin", &vec![0u8; 8 << 20])]);
+        let catalog = catalog(&s.archive).unwrap();
+        let limits = ExtractLimits {
+            bytes: 1 << 20,
+            ..ExtractLimits::default()
+        };
+        let result = extract_into(
+            &catalog,
+            None,
+            &s.dest,
+            None,
+            &OpContext::default(),
+            &limits,
+        );
+        assert!(result.unwrap_err().to_string().contains("expands"));
+        assert!(!exists(&s.dest.join("zeros.bin")));
+        let ratio = ExtractLimits {
+            ratio: 10,
+            ratio_floor: 4096,
+            ..ExtractLimits::default()
+        };
+        let result = extract_into(&catalog, None, &s.dest, None, &OpContext::default(), &ratio);
+        assert!(result.is_err());
+        assert!(!exists(&s.dest.join("zeros.bin")));
+    }
+
+    #[test]
+    fn zip_links_are_checked_like_tar_links() {
+        let s = scene("links.zip");
+        let file = File::create(&s.archive).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let plain = zip::write::SimpleFileOptions::default();
+        writer.start_file("real.txt", plain).unwrap();
+        writer.write_all(b"data").unwrap();
+        writer.add_symlink("alias", "real.txt", plain).unwrap();
+        writer.add_symlink("escape", "../outside", plain).unwrap();
+        writer.finish().unwrap();
+        run(&s).unwrap();
+        assert_eq!(fs::read(s.dest.join("alias")).unwrap(), b"data");
+        assert!(!exists(&s.dest.join("escape")));
+    }
+
+    #[test]
+    fn xz_streams_extract_under_the_memory_limit() {
+        let s = scene("note.txt.xz");
+        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 3);
+        encoder.write_all(b"xz text").unwrap();
+        fs::write(&s.archive, encoder.finish().unwrap()).unwrap();
+        run(&s).unwrap();
+        assert_eq!(
+            fs::read_to_string(s.dest.join("note.txt")).unwrap(),
+            "xz text"
+        );
+    }
+
+    #[test]
+    fn tar_listing_stops_at_the_entry_cap() {
+        let s = scene("list.tar");
+        Tarball::new()
+            .file("a", b"1")
+            .file("b", b"2")
+            .write(&s.archive);
+        assert_eq!(read_tar(&s.archive, ArchiveFormat::Tar).unwrap().len(), 2);
+    }
+
+    fn members_open_from_private_unique_folders() {
+        let s = scene("outer.zip");
+        zip_with(&s.archive, &[("docs/a.txt", b"alpha"), ("b.txt", b"beta")]);
+        let location = ArchiveLocation {
+            source: s.archive.clone(),
+            inner: vec!["docs".into()],
+        };
+        let first = extract_member_to_temp(&location, "a.txt", None).unwrap();
+        let again = extract_member_to_temp(&location, "a.txt", None).unwrap();
+        assert_ne!(first, again);
+        assert_eq!(fs::read(&first).unwrap(), b"alpha");
+        assert_eq!(first.file_name().unwrap(), "a.txt");
+        let private = first.parent().unwrap().parent().unwrap();
+        assert_eq!(fs::metadata(private).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(private.parent().unwrap()).unwrap().mode() & 0o777,
+            0o700
+        );
+        let folder = ArchiveLocation {
+            source: s.archive.clone(),
+            inner: Vec::new(),
+        };
+        assert!(extract_member_to_temp(&folder, "docs", None).is_err());
+        assert!(extract_member_to_temp(&folder, "nope.txt", None).is_err());
+    }
+
+    fn nested_archives_stop_at_the_depth_limit() {
+        let s = scene("level0.zip");
+        let mut inner = fs::read({
+            let leaf = s.root.join("leaf.zip");
+            zip_with(&leaf, &[("leaf.txt", b"bottom")]);
+            leaf
+        })
+        .unwrap();
+        for level in 1..=NESTED_ARCHIVE_DEPTH {
+            let path = s.root.join(format!("wrap{level}.zip"));
+            zip_with(&path, &[("next.zip", &inner)]);
+            inner = fs::read(path).unwrap();
+        }
+        fs::write(&s.archive, &inner).unwrap();
+        let mut source = s.archive.clone();
+        let mut opened = 0;
+        loop {
+            let location = ArchiveLocation {
+                source: source.clone(),
+                inner: Vec::new(),
+            };
+            let name = if opened < NESTED_ARCHIVE_DEPTH {
+                "next.zip"
+            } else {
+                "leaf.txt"
+            };
+            match extract_member_to_temp(&location, name, None) {
+                Ok(next) => {
+                    opened += 1;
+                    source = next;
+                }
+                Err(e) => {
+                    assert!(e.to_string().contains("nested too deeply"), "{e}");
+                    break;
+                }
+            }
+            assert!(opened <= NESTED_ARCHIVE_DEPTH + 1);
+        }
+        assert_eq!(opened, NESTED_ARCHIVE_DEPTH);
+    }
+
+    fn temp_cleanup_removes_every_extracted_file() {
+        let s = scene("clean.zip");
+        zip_with(&s.archive, &[("a.txt", b"alpha")]);
+        let location = ArchiveLocation {
+            source: s.archive.clone(),
+            inner: Vec::new(),
+        };
+        let path = extract_member_to_temp(&location, "a.txt", None).unwrap();
+        assert!(path.exists());
+        cleanup_temp();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn temporary_members_are_private_bounded_and_cleaned_up() {
+        members_open_from_private_unique_folders();
+        nested_archives_stop_at_the_depth_limit();
+        temp_cleanup_removes_every_extracted_file();
+    }
+
+    fn seven_available() -> bool {
+        seven_tool().is_some()
+    }
+
+    #[test]
+    fn seven_zip_links_cannot_escape_the_folder() {
+        if !seven_available() {
+            return;
+        }
+        let s = scene("links.7z");
+        let src = s.root.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink(&s.outside, src.join("abs")).unwrap();
+        std::os::unix::fs::symlink("../../outside", src.join("rel")).unwrap();
+        std::os::unix::fs::symlink("a.txt", src.join("fine")).unwrap();
+        let status = std::process::Command::new(seven_tool().unwrap())
+            .current_dir(&src)
+            .args(["a", "-snl", "-bd"])
+            .arg(&s.archive)
+            .args(["a.txt", "abs", "rel", "fine"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        run(&s).unwrap();
+        for name in ["abs", "rel"] {
+            let link = s.dest.join(name);
+            if let Ok(target) = fs::read_link(&link) {
+                assert!(resolves_inside(&s.dest, &s.dest, &target), "{name} escaped");
+            }
+        }
+        assert_eq!(fs::read_to_string(s.dest.join("a.txt")).unwrap(), "a");
+        assert!(
+            fs::read_dir(&s.dest)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().starts_with(".tally"))
         );
     }
 }

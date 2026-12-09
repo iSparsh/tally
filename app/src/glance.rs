@@ -2,9 +2,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -39,6 +40,12 @@ const BAR_NAME_MAX_W: f32 = 280.0;
 const ARROW_GAP: f32 = 4.0;
 const ARTWORK_PX: u32 = 512;
 const TEXT_MAX_BYTES: usize = 512 * 1024;
+const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
+const IMAGE_MAX_SIDE: u32 = 16_384;
+const IMAGE_MAX_PIXELS: u64 = 100_000_000;
+const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+const TOOL_STDOUT_BYTES: usize = 64 * 1024;
+const PDF_ERROR: &str = "Could not render this page";
 const TEXT_MAX_LINES: usize = 512;
 const VIDEO_MAX_W: f32 = 960.0;
 const AUDIO_ART_PX: f32 = 180.0;
@@ -206,17 +213,12 @@ pub fn request_preview(ui: &mut Ui, _request: u64) {
             prepare_image(ui, &entry);
         }
         Kind::Text => {
-            if let Some(glance) = &mut ui.glance
-                && !matches!(
-                    glance.content,
-                    GlanceContent::Text(_) | GlanceContent::Error(_)
-                )
+            if ui
+                .glance
+                .as_ref()
+                .is_some_and(|glance| matches!(glance.content, GlanceContent::Loading))
             {
-                glance.content =
-                    match tally_core::thumbnails::read_text_preview(&path, TEXT_MAX_BYTES) {
-                        Ok(text) => GlanceContent::Text(text),
-                        Err(e) => GlanceContent::Error(e.to_string()),
-                    };
+                ui.services.request_text(ui.id, path, TEXT_MAX_BYTES);
             }
         }
         Kind::Other => {
@@ -228,6 +230,18 @@ pub fn request_preview(ui: &mut Ui, _request: u64) {
             }
         }
     }
+}
+
+pub fn on_text(ui: &mut Ui, path: &Path, result: Result<String, String>) {
+    let Some(glance) = &mut ui.glance else { return };
+    if glance.entry.path != path || !matches!(glance.content, GlanceContent::Loading) {
+        return;
+    }
+    glance.content = match result {
+        Ok(text) => GlanceContent::Text(text),
+        Err(e) => GlanceContent::Error(e),
+    };
+    ui.services.wake();
 }
 
 pub fn on_thumbnail(
@@ -299,8 +313,8 @@ fn pdf_px(window: [f32; 2]) -> u32 {
 fn prepare_image(ui: &mut Ui, entry: &Entry) {
     let path = entry.path.clone();
     let limits = rune::ImageLimits::new()
-        .with_max_source_side(16_384)
-        .with_max_source_pixels(200_000_000);
+        .with_max_source_side(IMAGE_MAX_SIDE)
+        .with_max_source_pixels(IMAGE_MAX_PIXELS);
     let image = ui.services.images().file_scaled_with_limits(
         &path,
         preview_px(ui.window_size),
@@ -360,15 +374,24 @@ fn ensure_media(ui: &mut Ui, entry: &Entry) {
     std::thread::Builder::new()
         .name("tally-media".into())
         .spawn(move || {
-            let info = tally_core::thumbnails::media_info(&path);
-            let audio = is_audio(&info, &path);
-            update_facts(&path, stamp, |facts| {
-                facts.info = Some(info);
-                facts.info_pending = false;
+            let probed = crate::services::guarded(|| {
+                let info = tally_core::thumbnails::media_info(&path);
+                let audio = is_audio(&info, &path);
+                update_facts(&path, stamp, |facts| {
+                    facts.info = Some(info);
+                    facts.info_pending = false;
+                });
+                services.wake();
+                if audio && let Some(artwork) = extract_artwork(&path, stamp) {
+                    update_facts(&path, stamp, |facts| facts.artwork = Some(artwork));
+                    services.wake();
+                }
             });
-            services.wake();
-            if audio && let Some(artwork) = extract_artwork(&path, stamp) {
-                update_facts(&path, stamp, |facts| facts.artwork = Some(artwork));
+            if probed.is_err() {
+                update_facts(&path, stamp, |facts| {
+                    facts.info = Some(MediaInfo::default());
+                    facts.info_pending = false;
+                });
                 services.wake();
             }
         })
@@ -391,29 +414,40 @@ fn ensure_pdf_page(ui: &mut Ui, entry: &Entry, stamp: Stamp) {
     std::thread::Builder::new()
         .name("tally-pdf".into())
         .spawn(move || {
-            let result = render_pdf_page(&path, stamp, page, px);
-            let handle = result
-                .as_ref()
-                .ok()
-                .map(|page_path| services.images().file_scaled(page_path, px as f32, 1.0));
-            update_facts(&path, stamp, |facts| {
-                if facts.pdf_page != page {
-                    return;
-                }
-                facts.page_pending = false;
-                match result {
-                    Ok(_) => {
-                        facts.page_handle = handle;
-                        facts.page_error = None;
+            let rendered = crate::services::guarded(|| {
+                let result = render_pdf_page(&path, stamp, page, px);
+                let handle = result
+                    .as_ref()
+                    .ok()
+                    .map(|page_path| services.images().file_scaled(page_path, px as f32, 1.0));
+                update_facts(&path, stamp, |facts| {
+                    if facts.pdf_page != page {
+                        return;
                     }
-                    Err(e) => {
-                        facts.page_handle = None;
-                        facts.page_error = Some(e);
+                    facts.page_pending = false;
+                    match result {
+                        Ok(_) => {
+                            facts.page_handle = handle;
+                            facts.page_error = None;
+                        }
+                        Err(e) => {
+                            facts.page_handle = None;
+                            facts.page_error = Some(e);
+                        }
                     }
-                }
+                });
+                services.wake();
+                let _ = render_pdf_page(&path, stamp, page + 1, px);
             });
-            services.wake();
-            let _ = render_pdf_page(&path, stamp, page + 1, px);
+            if rendered.is_err() {
+                update_facts(&path, stamp, |facts| {
+                    if facts.pdf_page == page {
+                        facts.page_pending = false;
+                        facts.page_error = Some(PDF_ERROR.into());
+                    }
+                });
+                services.wake();
+            }
         })
         .ok();
 }
@@ -1240,7 +1274,10 @@ fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
         Kind::Audio
     } else if IMAGE_EXT.contains(&ext.as_str()) {
         Kind::Image
-    } else if mime.starts_with("text/") || TEXT_EXT.contains(&ext.as_str()) {
+    } else if mime.starts_with("text/")
+        || TEXT_MIME_HINTS.iter().any(|hint| mime.contains(hint))
+        || TEXT_EXT.contains(&ext.as_str())
+    {
         Kind::Text
     } else {
         Kind::Other
@@ -1290,22 +1327,20 @@ fn pdf_cache_path(path: &Path, stamp: Stamp, page: u32, px: u32) -> PathBuf {
 
 fn render_pdf_page(path: &Path, stamp: Stamp, page: u32, px: u32) -> Result<PathBuf, String> {
     let out = pdf_cache_path(path, stamp, page, px);
-    if out.exists() {
+    if tally_core::safe_fs::is_plain_file(&out) {
         return Ok(out);
     }
     let Some(tool) = tally_core::xdg::which("pdftoppm") else {
         return Err("Install pdftoppm to preview PDF pages".into());
     };
     if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        tally_core::safe_fs::ensure_real_dir(parent).map_err(|e| e.to_string())?;
     }
-    let mut prefix = out.clone().into_os_string();
-    prefix.push(".part");
-    let mut generated = prefix.clone();
-    generated.push(".jpg");
-    let generated = PathBuf::from(generated);
+    let temp = tally_core::safe_fs::temp_sibling(&out);
+    let prefix = temp.with_extension("");
     let number = page.max(1).to_string();
-    let status = Command::new(tool)
+    let mut command = Command::new(tool);
+    command
         .args([
             "-f",
             &number,
@@ -1318,18 +1353,19 @@ fn render_pdf_page(path: &Path, stamp: Stamp, page: u32, px: u32) -> Result<Path
             "-jpegopt",
             PDF_JPEG_OPTIONS,
         ])
-        .arg(path)
-        .arg(&prefix)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| e.to_string())?;
-    if status.success() && generated.exists() {
-        std::fs::rename(&generated, &out).map_err(|e| e.to_string())?;
+        .arg(tally_core::process::path_arg(path))
+        .arg(&prefix);
+    let ran = tally_core::process::run_limited(&mut command, PDF_RENDER_TIMEOUT, TOOL_STDOUT_BYTES);
+    let rendered = ran.is_ok_and(|output| output.status.success())
+        && tally_core::safe_fs::publish_temp(
+            &temp,
+            &out,
+            tally_core::thumbnails::THUMBNAIL_MAX_BYTES,
+        );
+    if rendered {
         Ok(out)
     } else {
-        let _ = std::fs::remove_file(&generated);
+        let _ = std::fs::remove_file(&temp);
         Err(format!("Could not render page {number}"))
     }
 }
@@ -1345,29 +1381,46 @@ fn artwork_cache_path(path: &Path, stamp: Stamp) -> PathBuf {
 
 fn extract_artwork(path: &Path, stamp: Stamp) -> Option<PathBuf> {
     let out = artwork_cache_path(path, stamp);
-    if out.exists() {
+    if tally_core::safe_fs::is_plain_file(&out) {
         return Some(out);
     }
     let tool = tally_core::xdg::which("ffmpeg")?;
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent).ok()?;
-    }
-    let status = Command::new(tool)
-        .args(["-v", "quiet", "-i"])
-        .arg(path)
+    tally_core::safe_fs::ensure_real_dir(out.parent()?).ok()?;
+    let temp = tally_core::safe_fs::temp_sibling(&out);
+    let mut command = Command::new(tool);
+    command
+        .args([
+            "-nostdin",
+            "-v",
+            "quiet",
+            "-xerror",
+            "-n",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+        ])
+        .arg(tally_core::process::file_arg(path))
         .args([
             "-an",
             "-frames:v",
             "1",
             "-vf",
             &format!("scale={ARTWORK_PX}:-2"),
-            "-y",
         ])
-        .arg(&out)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-    (status.success() && out.exists()).then_some(out)
+        .arg(&temp);
+    let ran = tally_core::process::run_limited(
+        &mut command,
+        tally_core::process::TOOL_TIMEOUT,
+        TOOL_STDOUT_BYTES,
+    );
+    let produced = ran.is_ok_and(|output| output.status.success())
+        && tally_core::safe_fs::publish_temp(
+            &temp,
+            &out,
+            tally_core::thumbnails::THUMBNAIL_MAX_BYTES,
+        );
+    if !produced {
+        let _ = std::fs::remove_file(&temp);
+    }
+    produced.then_some(out)
 }
