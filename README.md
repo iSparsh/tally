@@ -4,7 +4,7 @@
 
 <h1 align="center">Tally</h1>
 
-<p align="center">A fast, native file manager for Wayland and X11, built with
+<p align="center">A fast, native file manager for Wayland, built with
 <a href="https://github.com/anomalyco/rune">Rune</a>.</p>
 
 > **Alpha.** Tally is under active development. Expect rough edges, and back up
@@ -62,7 +62,7 @@ surfaces are used throughout instead of custom one-off controls.
 
 ## Requirements
 
-- Linux (Wayland or X11).
+- Linux with a Wayland session.
 - Rust `1.99.1` or newer. The repository pins the toolchain in
   `rust-toolchain.toml`.
 - `git`, `pkg-config`, `cmake`, a C toolchain, and Fontconfig development
@@ -96,7 +96,7 @@ sudo dnf install gcc gcc-c++ make git pkgconf-pkg-config cmake fontconfig-devel
 sudo zypper install gcc gcc-c++ make git pkg-config cmake fontconfig-devel
 ```
 
-If your distro splits Wayland or X11 development headers, install those as
+If your distro splits Wayland development headers, install those as
 well. Tally loads most windowing libraries at runtime, so they are normally
 provided by the desktop session.
 
