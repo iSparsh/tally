@@ -178,6 +178,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     let _ = &services;
     app.run();
+    tally_core::archive::cleanup_temp();
 }
 
 fn open_files(s: &mut Ui, paths: &[PathBuf], tx: &mut Tx) {

@@ -437,22 +437,28 @@ fn probe_for(s: &Ui, entry: &Entry) -> Option<Probe> {
     std::thread::Builder::new()
         .name("tally-preview".into())
         .spawn(move || {
-            let path = entry
-                .real_path
-                .clone()
-                .unwrap_or_else(|| entry.path.clone());
-            let resolved = std::fs::canonicalize(&path).ok();
-            let error = std::fs::metadata(&path).err().map(|e| e.to_string());
-            let info = tally_core::thumbnails::media_info(&path);
-            cache().lock().insert(
-                entry.path.clone(),
+            let probed = crate::services::guarded(|| {
+                let path = entry
+                    .real_path
+                    .clone()
+                    .unwrap_or_else(|| entry.path.clone());
+                let resolved = std::fs::canonicalize(&path).ok();
+                let error = std::fs::metadata(&path).err().map(|e| e.to_string());
+                let info = tally_core::thumbnails::media_info(&path);
                 Probe {
                     stamp,
                     info,
                     resolved,
                     error,
-                },
-            );
+                }
+            });
+            let probe = probed.unwrap_or_else(|message| Probe {
+                stamp,
+                info: MediaInfo::default(),
+                resolved: None,
+                error: Some(message),
+            });
+            cache().lock().insert(entry.path.clone(), probe);
             pending().lock().remove(&entry.path);
             services.wake();
         })

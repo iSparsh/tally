@@ -1387,9 +1387,7 @@ fn archive_banner(_s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
     let Location::Archive(a) = &pane.location else {
         return None;
     };
-    let catalog =
-        tally_core::archive::catalog_with_password(&a.source, pane.archive_password.as_deref())
-            .ok()?;
+    let catalog = tally_core::archive::cached_catalog(&a.source)?;
     let files = catalog.members.iter().filter(|m| !m.is_dir).count();
     let label = format!(
         "{} · {} · {} files · {}",
