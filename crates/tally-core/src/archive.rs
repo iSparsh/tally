@@ -96,7 +96,7 @@ pub enum Compression {
     None,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Member {
     pub path: String,
     pub is_dir: bool,
@@ -186,8 +186,7 @@ fn read_catalog(
     let format = format_for(path).context("not an archive")?;
     let compressed_size = path.metadata().map(|m| m.len()).unwrap_or(0);
     let members = match format {
-        ArchiveFormat::Zip => read_zip(path)?,
-        f if f.is_tar() => read_tar(path, f)?,
+        f if f == ArchiveFormat::Zip || f.is_tar() => crate::worker::archive_members(path, f)?,
         ArchiveFormat::Gzip | ArchiveFormat::Bzip2 | ArchiveFormat::Xz | ArchiveFormat::Zstd => {
             let name = name_without_suffix(path);
             vec![Member {
@@ -226,8 +225,15 @@ fn name_without_suffix(path: &Path) -> String {
     name
 }
 
-fn read_zip(path: &Path) -> Result<Vec<Member>> {
-    let file = crate::safe_fs::open_regular(path)?;
+pub fn read_members(file: File, format: ArchiveFormat) -> Result<Vec<Member>> {
+    match format {
+        ArchiveFormat::Zip => read_zip(file),
+        f if f.is_tar() => read_tar(file, f),
+        _ => bail!("this archive is listed by 7-Zip"),
+    }
+}
+
+fn read_zip(file: File) -> Result<Vec<Member>> {
     let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
     if archive.len() as u64 > MAX_ENTRIES {
         bail!("the archive has too many files to list");
@@ -251,8 +257,8 @@ fn read_zip(path: &Path) -> Result<Vec<Member>> {
     Ok(out)
 }
 
-fn read_tar(path: &Path, format: ArchiveFormat) -> Result<Vec<Member>> {
-    let reader = open_stream(path, format, LIST_MAX_BYTES, LIST_MAX_TIME)?;
+fn read_tar(file: File, format: ArchiveFormat) -> Result<Vec<Member>> {
+    let reader = stream_from(file, format, LIST_MAX_BYTES, LIST_MAX_TIME)?;
     let mut archive = tar::Archive::new(reader);
     let mut out = Vec::new();
     for (i, entry) in archive.entries()?.enumerate() {
@@ -619,7 +625,21 @@ fn open_stream(
     scan_bytes: u64,
     time: Duration,
 ) -> Result<Box<dyn Read>> {
-    let raw = BufReader::new(crate::safe_fs::open_regular(path)?);
+    stream_from(
+        crate::safe_fs::open_regular(path)?,
+        format,
+        scan_bytes,
+        time,
+    )
+}
+
+fn stream_from(
+    file: File,
+    format: ArchiveFormat,
+    scan_bytes: u64,
+    time: Duration,
+) -> Result<Box<dyn Read>> {
+    let raw = BufReader::new(file);
     let stream: Box<dyn Read> = match format {
         ArchiveFormat::Tar => Box::new(raw),
         ArchiveFormat::TarGz | ArchiveFormat::Gzip => Box::new(flate2::read::GzDecoder::new(raw)),
@@ -2089,7 +2109,12 @@ mod hostile_tests {
             .file("a", b"1")
             .file("b", b"2")
             .write(&s.archive);
-        assert_eq!(read_tar(&s.archive, ArchiveFormat::Tar).unwrap().len(), 2);
+        assert_eq!(
+            read_tar(File::open(&s.archive).unwrap(), ArchiveFormat::Tar)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     fn members_open_from_private_unique_folders() {

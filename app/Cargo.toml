@@ -3,6 +3,12 @@ name = "tally"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+rust-version.workspace = true
+description.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "tally"
@@ -28,6 +34,10 @@ tracing-journald.workspace = true
 zbus.workspace = true
 regex.workspace = true
 walkdir.workspace = true
+png = "0.18"
 
 [dev-dependencies]
+flate2.workspace = true
+image.workspace = true
+tar.workspace = true
 tempfile = "3"

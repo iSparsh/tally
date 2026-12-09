@@ -4,6 +4,20 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+const NETWORK_FSTYPES: &[&str] = &[
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "smbfs",
+    "9p",
+    "afs",
+    "ceph",
+    "glusterfs",
+    "lustre",
+    "davfs",
+];
+
 #[derive(Clone, Debug)]
 pub struct Drive {
     pub device: PathBuf,
@@ -384,29 +398,26 @@ pub fn is_local(path: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string("/proc/self/mounts") else {
         return canonical.starts_with("/home") || canonical.starts_with("/tmp");
     };
-    let mut best: Option<(usize, String)> = None;
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(device) = parts.next() else { continue };
-        let Some(mount) = parts.next() else { continue };
-        let Some(fstype) = parts.next() else { continue };
+    mount_fstype(&text, &canonical).is_some_and(local_fstype)
+}
+
+fn mount_fstype<'a>(mounts: &'a str, path: &Path) -> Option<&'a str> {
+    let mut best: Option<(usize, &str)> = None;
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace().skip(1);
+        let (Some(mount), Some(fstype)) = (parts.next(), parts.next()) else {
+            continue;
+        };
         let mount = mount.replace("\\040", " ");
-        if canonical.starts_with(&mount) && best.as_ref().is_none_or(|(len, _)| mount.len() > *len)
-        {
-            best = Some((mount.len(), format!("{device} {fstype}")));
+        if path.starts_with(&mount) && best.is_none_or(|(len, _)| mount.len() >= len) {
+            best = Some((mount.len(), fstype));
         }
     }
-    best.is_some_and(|(_, kind)| {
-        let mut parts = kind.split(' ');
-        let device = parts.next().unwrap_or("");
-        let fstype = parts.next().unwrap_or("");
-        device.starts_with("/dev/")
-            && !fstype.starts_with("fuse")
-            && !matches!(
-                fstype,
-                "nfs" | "nfs4" | "cifs" | "smb3" | "9p" | "afs" | "ceph"
-            )
-    })
+    best.map(|(_, fstype)| fstype)
+}
+
+fn local_fstype(fstype: &str) -> bool {
+    !NETWORK_FSTYPES.contains(&fstype) && fstype != "fuse" && !fstype.starts_with("fuse.")
 }
 
 #[cfg(test)]
@@ -441,5 +452,22 @@ mod tests {
         assert_eq!(root.subtitle(), "/dev/nvme0n1p2");
         assert!(!root.can_unmount());
         assert!(!out.iter().any(|d| d.device == Path::new("/dev/nvme0n1p1")));
+    }
+
+    #[test]
+    fn memory_and_pool_filesystems_count_as_local() {
+        let mounts = "/dev/nvme0n1p2 / btrfs rw 0 0\n\
+                      tmpfs /tmp tmpfs rw 0 0\n\
+                      tank/data /tank zfs rw 0 0\n\
+                      /dev/sdb1 /mnt/win fuseblk rw 0 0\n\
+                      host:/share /mnt/nfs nfs4 rw 0 0\n\
+                      me@box:/ /mnt/ssh fuse.sshfs rw 0 0\n";
+        let local = |path: &str| mount_fstype(mounts, Path::new(path)).is_some_and(local_fstype);
+        assert!(local("/home/me/a.png"));
+        assert!(local("/tmp/x/a.png"));
+        assert!(local("/tank/a.png"));
+        assert!(local("/mnt/win/a.png"));
+        assert!(!local("/mnt/nfs/a.png"));
+        assert!(!local("/mnt/ssh/a.png"));
     }
 }

@@ -32,7 +32,7 @@ searches files, folders and settings, and Undo for most operations. See
 ## Requirements
 
 - Linux with a Wayland session and a Vulkan, OpenGL or software renderer.
-- Rust `1.99.1` or newer (pinned in `rust-toolchain.toml`).
+- Rust `1.100.1` or newer (pinned in `rust-toolchain.toml`).
 - `git`, `pkg-config`, `cmake`, a C toolchain, and Fontconfig headers:
 
 ```sh

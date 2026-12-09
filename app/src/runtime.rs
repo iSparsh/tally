@@ -274,6 +274,9 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
         crate::services::Event::Text { path, result } => {
             crate::glance::on_text(s, &path, result);
         }
+        crate::services::Event::Picture { path, result } => {
+            crate::glance::on_picture(s, &path, result);
+        }
         crate::services::Event::Media { path, info } => {
             if let Some(Dialog::Properties { entry, info: slot }) = &mut s.dialog
                 && entry.path == path

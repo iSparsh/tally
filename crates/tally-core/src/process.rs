@@ -122,8 +122,21 @@ pub fn run_with(
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<Output> {
+    run_with_input(command, limits, timeout, max_stdout, Stdio::null())
+}
+
+pub fn run_with_input(
+    command: &mut Command,
+    limits: &Limits,
+    timeout: Duration,
+    max_stdout: usize,
+    input: Stdio,
+) -> Result<Output> {
     harden(command, limits);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(input)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = command.spawn().context("the tool could not start")?;
     let overflow = Arc::new(AtomicBool::new(false));
     let out = spawn_reader(child.stdout.take(), max_stdout, Some(overflow.clone()));

@@ -15,6 +15,7 @@ pub mod search;
 pub mod state;
 pub mod thumbnails;
 pub mod trash;
+pub mod worker;
 pub mod xdg;
 
 pub use entry::Entry;
