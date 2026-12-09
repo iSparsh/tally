@@ -6,7 +6,7 @@
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
   <description>
-    <p>Tally is a fast, native file manager for Wayland and X11. It browses
+    <p>Tally is a fast, native file manager for Wayland. It browses
     local folders, archives, and removable drives, previews images and documents,
     and includes a keyboard-first command palette with indexed file search.</p>
     <p>Tally is built in Rust with Rune and ships a small set of desktop
