@@ -141,28 +141,6 @@ impl State {
         }
         self.folder_views.insert(location.uri(), view);
     }
-
-    pub fn remove_folder_view(&mut self, location: &Location) {
-        self.folder_views.remove(&location.uri());
-    }
-
-    pub fn is_sidebar_hidden(&self, id: &str) -> bool {
-        self.sidebar_hidden.iter().any(|s| s == id)
-    }
-
-    pub fn set_sidebar_hidden(&mut self, id: &str, hidden: bool) {
-        self.sidebar_hidden.retain(|s| s != id);
-        if hidden {
-            self.sidebar_hidden.push(id.to_string());
-        }
-    }
-
-    pub fn order_key(&self, default: usize, id: &str) -> usize {
-        self.sidebar_order
-            .iter()
-            .position(|s| s == id)
-            .unwrap_or(default)
-    }
 }
 
 #[cfg(test)]

@@ -85,20 +85,6 @@ pub fn list_local(path: &Path, opts: ListOptions) -> anyhow::Result<Vec<Entry>> 
     Ok(out)
 }
 
-pub fn lookup(path: &Path, follow_links: bool) -> Option<Entry> {
-    if path.exists() || path.symlink_metadata().is_ok() {
-        Some(Entry::from_path(path, follow_links))
-    } else {
-        None
-    }
-}
-
-pub fn parent_and_name(path: &Path) -> Option<(std::path::PathBuf, String)> {
-    let parent = path.parent()?.to_path_buf();
-    let name = path.file_name()?.to_string_lossy().into_owned();
-    Some((parent, name))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,7 +22,15 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         .fill(k.c.bg_deep);
 
     let mut display_shown = false;
-    for item in &config.appearance.toolbar_order {
+    let mut order = config.appearance.toolbar_order.clone();
+    if pane.location.is_trash() && !order.contains(&tally_core::config::ToolbarItem::EmptyTrash) {
+        let at = order
+            .iter()
+            .position(|item| matches!(item, tally_core::config::ToolbarItem::Sort))
+            .unwrap_or(order.len());
+        order.insert(at, tally_core::config::ToolbarItem::EmptyTrash);
+    }
+    for item in &order {
         bar = match item {
             tally_core::config::ToolbarItem::Sidebar => {
                 if config.appearance.show_sidebar_button {
@@ -110,6 +118,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                         IconButton::new(&icons::TRASH)
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Empty Trash")
+                            .disabled(pane.entries.is_empty())
                             .on_press(|s: &mut Ui| actions::empty_trash(s))
                             .build(k),
                     )
@@ -283,7 +292,7 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
             .radius(k.radius.sm)
             .hover(k.c.hover)
             .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut Ui| s.navigate(location.clone(), true))
+            .on_press(move |s: &mut Ui| s.navigate(location.clone()))
             .child(
                 text(label)
                     .font(k.ty.ui_compact)
@@ -373,7 +382,7 @@ fn commit_location(s: &mut Ui) {
         s.focus = FocusArea::View;
         return;
     }
-    s.navigate(location, true);
+    s.navigate(location);
     s.focus = FocusArea::View;
 }
 
@@ -459,7 +468,7 @@ fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {
         .help("Show in Trash")
         .on_press(move |s: &mut Ui| {
             s.status_note = None;
-            s.navigate(tally_core::location::Location::Trash, true);
+            s.navigate(tally_core::location::Location::Trash);
             s.pending_select = reveal.clone();
         })
         .child(rune::icon(&icons::TRASH, 12.0).color(k.c.text_base))

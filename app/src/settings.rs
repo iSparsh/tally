@@ -89,7 +89,7 @@ const TAB_ICONS: &[&rune::Icon] = &[
     &icons::SETTINGS_GEAR,
     &icons::PHOTO,
     &icons::LAYOUT_LEFT_PARTIAL,
-    &icons::DOT_GRID,
+    &crate::menus::GRID_VIEW,
     &icons::OUTLINE_LIST_CHANGELOG,
     &icons::OUTLINE_PHOTO,
     &icons::FOLDER,

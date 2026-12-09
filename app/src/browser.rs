@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rune::{
@@ -14,11 +15,6 @@ use tally_core::location::Location;
 use crate::actions;
 use crate::state::{InlineEdit, InlineKind, Pane, Row, SpringTarget, Ui};
 
-pub const GRID_SIZES: [f32; 8] = [48.0, 64.0, 80.0, 96.0, 128.0, 160.0, 192.0, 256.0];
-pub const LIST_ICON_RANGE: (f32, f32) = (16.0, 64.0);
-pub const MILLER_ICON_RANGE: (f32, f32) = (16.0, 64.0);
-pub const WHEEL_ZOOM_STEP: f32 = 8.0;
-
 const ROW_HEIGHT_COMPACT: f32 = 28.0;
 const ROW_HEIGHT_COMFORTABLE: f32 = 36.0;
 const ROW_ICON_PADDING: f32 = 8.0;
@@ -28,15 +24,32 @@ const MILLER_MIN_WIDTH: f32 = 180.0;
 const MILLER_SPINNER_SIZE: f32 = 16.0;
 const ROW_PAD_X: f32 = 8.0;
 const ROW_GAP: f32 = 8.0;
-const GRID_PAD: f32 = 8.0;
-const GRID_GAP: f32 = 8.0;
+const GRID_PAD: f32 = 16.0;
+const GRID_GAP: f32 = 4.0;
+const GRID_MAX_COLUMNS: usize = 20;
 const TILE_MIN_WIDTH: f32 = 96.0;
 const TILE_EXTRA_WIDTH: f32 = 32.0;
-const TILE_LABEL_HEIGHT: f32 = 60.0;
-const TILE_PAD: f32 = 6.0;
-const TILE_ICON_GLYPH_SCALE: f32 = 0.62;
-const TILE_ICON_GLYPH_MAX: f32 = 64.0;
-const SYSTEM_ICON_SCALE: f32 = 2.0;
+const TILE_LABEL_LINES: f32 = 2.0;
+const TILE_PAD: f32 = 8.0;
+const TILE_ICON_GLYPH_SCALE: f32 = 0.75;
+const TILE_ICON_GLYPH_MAX: f32 = 128.0;
+const DEFAULT_SCALE: f32 = 2.0;
+const WHEEL_ZOOM_DIRECTION: f32 = 1.0;
+
+static SCALE_BITS: AtomicU32 = AtomicU32::new(DEFAULT_SCALE.to_bits());
+
+fn display_scale() -> f32 {
+    f32::from_bits(SCALE_BITS.load(Ordering::Relaxed))
+}
+
+fn label_line_height() -> f32 {
+    let style = rune_theme_opencode::kit(true).ty.text_small;
+    if style.line_height > 0.0 {
+        style.line_height
+    } else {
+        style.size * 1.25
+    }
+}
 const CUT_OPACITY: f32 = 0.55;
 const ROW_INPUT_INSET: f32 = 2.0;
 const TILE_INPUT_HEIGHT: f32 = 28.0;
@@ -46,6 +59,7 @@ pub struct GridLayout {
     pub columns: usize,
     pub tile_w: f32,
     pub tile_h: f32,
+    pub cell_w: f32,
 }
 
 fn snap4(value: f32) -> f32 {
@@ -62,22 +76,25 @@ pub fn row_height(density: Density, icon: f32) -> f32 {
 }
 
 pub fn grid_layout(width: f32, icon: f32) -> GridLayout {
-    let min_w = snap4((icon + TILE_EXTRA_WIDTH).max(TILE_MIN_WIDTH));
-    let available = (width - GRID_PAD * 2.0).max(min_w);
-    let columns = (((available + GRID_GAP) / (min_w + GRID_GAP)).floor() as usize).max(1);
-    let tile_w = ((available - GRID_GAP * (columns - 1) as f32) / columns as f32).floor();
+    let tile_w = snap4((icon + TILE_EXTRA_WIDTH).max(TILE_MIN_WIDTH));
+    let available = (width - GRID_PAD * 2.0).max(tile_w);
+    let columns = (((available + GRID_GAP) / (tile_w + GRID_GAP)).floor() as usize)
+        .clamp(1, GRID_MAX_COLUMNS);
+    let cell_w = (available / columns as f32).floor().max(tile_w);
+    let label_h = TILE_LABEL_LINES * label_line_height();
     GridLayout {
         columns,
         tile_w,
-        tile_h: snap4(icon + TILE_LABEL_HEIGHT),
+        tile_h: snap4(icon + TILE_PAD * 3.0 + label_h),
+        cell_w,
     }
 }
 
 fn wheel_zoom(ev_dy: f32) -> f32 {
     if ev_dy < 0.0 {
-        WHEEL_ZOOM_STEP
+        WHEEL_ZOOM_DIRECTION
     } else {
-        -WHEEL_ZOOM_STEP
+        -WHEEL_ZOOM_DIRECTION
     }
 }
 
@@ -159,6 +176,7 @@ fn current_folder(pane: &Pane) -> Option<PathBuf> {
 pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     let config = s.services.config();
     let k = crate::view::kit_for(s, cx);
+    SCALE_BITS.store(cx.env().scale.to_bits(), Ordering::Relaxed);
     let Some(pane) = s.find_pane(pane_id) else {
         return el();
     };
@@ -674,9 +692,14 @@ fn tile_row(layout: GridLayout) -> El {
         .w_full()
         .h(layout.tile_h + GRID_GAP)
         .px(GRID_PAD)
-        .gap(GRID_GAP)
-        .justify_center()
         .items_start()
+}
+
+fn tile_cell(layout: GridLayout, tile: El) -> El {
+    row()
+        .size(layout.cell_w, layout.tile_h)
+        .justify_center()
+        .child(tile)
 }
 
 fn grid(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, k: &Kit, config: &Config, focused: bool) -> El {
@@ -726,7 +749,10 @@ fn grid(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, k: &Kit, config: &Config, focused:
                 for col_index in 0..columns {
                     let index = row_index * columns + col_index;
                     if let Some(entry) = pane.order.get(index).and_then(|i| pane.entries.get(*i)) {
-                        r = r.child(grid_tile(s, pane, entry, &kit, &cfg, layout, focused));
+                        r = r.child(tile_cell(
+                            layout,
+                            grid_tile(s, pane, entry, &kit, &cfg, layout, focused),
+                        ));
                     }
                 }
                 r
@@ -961,7 +987,7 @@ fn entry_icon(s: &Ui, entry: &Entry, size: f32, tile: bool) -> El {
         let image = s
             .services
             .images()
-            .themed_icon(&refs, None, side, SYSTEM_ICON_SCALE);
+            .themed_icon(&refs, None, side, display_scale());
         if !image.is_not_found() {
             return el()
                 .size(side, side)
@@ -1040,6 +1066,8 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
         "Nothing matches this filter".into()
     } else if pane.search.is_some() {
         "Nothing matches this search".into()
+    } else if pane.location.is_trash() {
+        "Trash is empty".into()
     } else {
         "This folder is empty".into()
     };
@@ -1335,7 +1363,10 @@ fn grid_grouped(
                         let mut r = tile_row(layout);
                         for item in items {
                             if let Some(entry) = pane.entries.get(*item) {
-                                r = r.child(grid_tile(s, pane, entry, &kit, &cfg, layout, focused));
+                                r = r.child(tile_cell(
+                                    layout,
+                                    grid_tile(s, pane, entry, &kit, &cfg, layout, focused),
+                                ));
                             }
                         }
                         r

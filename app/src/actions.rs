@@ -120,7 +120,7 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
     let Some(entry) = entry else { return };
     if ui.chooser.is_some() {
         if entry.is_dir_like() {
-            ui.navigate(Location::local(entry.path.clone()), true);
+            ui.navigate(Location::local(entry.path.clone()));
         } else {
             ui.pane_mut().select_only(entry.path.clone());
             accept_chooser(ui);
@@ -139,19 +139,16 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
         if entry.is_dir_like() {
             let mut next = a.clone();
             next.inner.push(entry.name.clone());
-            ui.navigate(Location::Archive(next), true);
+            ui.navigate(Location::Archive(next));
         } else {
             let password = ui.pane().archive_password.as_deref();
             match archive::extract_member_to_temp(a, &entry.name, password) {
                 Ok(temp) => {
                     if archive::format_for(&temp).is_some() && config.general.browse_archives {
-                        ui.navigate(
-                            Location::Archive(ArchiveLocation {
-                                source: temp,
-                                inner: Vec::new(),
-                            }),
-                            true,
-                        );
+                        ui.navigate(Location::Archive(ArchiveLocation {
+                            source: temp,
+                            inner: Vec::new(),
+                        }));
                     } else {
                         open_file(ui, &temp);
                     }
@@ -164,26 +161,20 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
     if entry.is_dir_like() {
         if location.is_remote() {
             let uri = entry.path.to_string_lossy().into_owned();
-            ui.navigate(
-                Location::Remote {
-                    label: tally_core::location::remote_label(&uri),
-                    uri,
-                },
-                true,
-            );
+            ui.navigate(Location::Remote {
+                label: tally_core::location::remote_label(&uri),
+                uri,
+            });
         } else {
-            ui.navigate(Location::local(entry.path.clone()), true);
+            ui.navigate(Location::local(entry.path.clone()));
         }
         return;
     }
     if config.general.browse_archives && archive::format_for(&entry.path).is_some() {
-        ui.navigate(
-            Location::Archive(ArchiveLocation {
-                source: entry.path.clone(),
-                inner: Vec::new(),
-            }),
-            true,
-        );
+        ui.navigate(Location::Archive(ArchiveLocation {
+            source: entry.path.clone(),
+            inner: Vec::new(),
+        }));
         return;
     }
     if location.is_remote() {
@@ -214,7 +205,7 @@ fn open_file(ui: &mut Ui, path: &Path) {
 
 pub fn go_to_entry(ui: &mut Ui, path: &Path) {
     let Some(parent) = path.parent() else { return };
-    ui.navigate(Location::local(parent.to_path_buf()), true);
+    ui.navigate(Location::local(parent.to_path_buf()));
     ui.pending_select = Some(path.to_path_buf());
 }
 
@@ -386,7 +377,10 @@ pub fn trash_selection(ui: &mut Ui) {
     if paths.is_empty() {
         return;
     }
-    if ui.pane().location.is_remote() || paths.iter().any(|p| p.to_string_lossy().contains("://")) {
+    if ui.pane().location.is_trash()
+        || ui.pane().location.is_remote()
+        || paths.iter().any(|p| p.to_string_lossy().contains("://"))
+    {
         delete_selection(ui);
         return;
     }
@@ -498,41 +492,41 @@ pub fn toggle_hidden(ui: &mut Ui) {
     ui.start_listing();
 }
 
+fn zoom_step(levels: &[f32], current: f32, delta: f32) -> f32 {
+    let last = levels[levels.len() - 1];
+    if delta > 0.0 {
+        levels
+            .iter()
+            .copied()
+            .find(|size| *size > current + 0.5)
+            .unwrap_or(last)
+    } else {
+        levels
+            .iter()
+            .rev()
+            .copied()
+            .find(|size| *size < current - 0.5)
+            .unwrap_or(levels[0])
+    }
+}
+
 pub fn zoom(ui: &mut Ui, delta: f32) {
-    use crate::browser::{GRID_SIZES, LIST_ICON_RANGE, MILLER_ICON_RANGE};
+    use tally_core::config::{GRID_ICON_SIZES, LIST_ICON_SIZES};
     let config = ui.services.config();
+    ui.icon_size = None;
     match ui.pane().view {
         ViewMode::Grid => {
-            let current = ui.icon_size.unwrap_or(config.views.grid_icon_size);
-            let next = if delta > 0.0 {
-                GRID_SIZES
-                    .iter()
-                    .copied()
-                    .find(|size| *size > current + 0.5)
-                    .unwrap_or(GRID_SIZES[GRID_SIZES.len() - 1])
-            } else {
-                GRID_SIZES
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|size| *size < current - 0.5)
-                    .unwrap_or(GRID_SIZES[0])
-            };
-            ui.icon_size = None;
-            if next != config.views.grid_icon_size {
-                ui.services
-                    .update_config(move |c| c.views.grid_icon_size = next);
-            }
+            let next = zoom_step(&GRID_ICON_SIZES, config.views.grid_icon_size, delta);
+            ui.services
+                .update_config(move |c| c.views.grid_icon_size = next);
         }
         ViewMode::List => {
-            let next =
-                (config.list_icon_size() + delta).clamp(LIST_ICON_RANGE.0, LIST_ICON_RANGE.1);
+            let next = zoom_step(&LIST_ICON_SIZES, config.list_icon_size(), delta);
             ui.services
                 .update_config(move |c| c.views.list_icon_size = next);
         }
         ViewMode::Miller => {
-            let next =
-                (config.miller_icon_size() + delta).clamp(MILLER_ICON_RANGE.0, MILLER_ICON_RANGE.1);
+            let next = zoom_step(&LIST_ICON_SIZES, config.miller_icon_size(), delta);
             ui.services
                 .update_config(move |c| c.views.miller_icon_size = next);
         }
@@ -662,7 +656,7 @@ pub fn miller_right(ui: &mut Ui) -> bool {
     } else {
         None
     };
-    let entered = pane.miller_enter(&config);
+    let entered = pane.miller_enter();
     if let Some(((id, location), show_hidden)) = request {
         ui.services.start_listing(
             window,
@@ -1007,12 +1001,14 @@ pub fn zoom_reset(ui: &mut Ui) {
         ViewMode::Miller => ui
             .services
             .update_config(|c| c.views.miller_icon_size = 0.0),
-        ViewMode::Grid => {}
+        ViewMode::Grid => ui
+            .services
+            .update_config(|c| c.views.grid_icon_size = tally_core::config::GRID_ICON_DEFAULT),
     }
 }
 
 pub fn go_home(ui: &mut Ui) {
-    ui.navigate(Location::home(), true);
+    ui.navigate(Location::home());
 }
 
 pub fn mount_drive_async(ui: &mut Ui, drive: tally_core::mounts::Drive) {
@@ -1140,7 +1136,9 @@ pub fn confirm_delete(ui: &mut Ui, permanent: bool) {
     if paths.is_empty() {
         return;
     }
-    let op = if permanent {
+    let op = if permanent && ui.pane().location.is_trash() {
+        Operation::DeleteTrashed { paths }
+    } else if permanent {
         Operation::Delete { paths }
     } else {
         Operation::Trash { paths }
@@ -1252,6 +1250,9 @@ pub fn restore_selection(ui: &mut Ui) {
 
 pub fn empty_trash(ui: &mut Ui) {
     let items = tally_core::trash::list_items().unwrap_or_default();
+    if items.is_empty() {
+        return;
+    }
     let size: u64 = items.iter().map(|i| i.size).sum();
     ui.dialog = Some(Dialog::EmptyTrash {
         count: items.len(),
@@ -1673,7 +1674,7 @@ pub fn confirm_unlock(ui: &mut Ui) {
         Ok(path) => {
             ui.dialog = None;
             ui.services.refresh_places(ui.id);
-            ui.navigate(Location::local(path), true);
+            ui.navigate(Location::local(path));
         }
         Err(e) => {
             if let Some(Dialog::Unlock { error, .. }) = &mut ui.dialog {
@@ -2204,7 +2205,7 @@ pub fn open_in_other_pane(ui: &mut Ui, location: Location) {
         ui.toggle_split();
     }
     ui.tab_mut().active = (ui.tab().active + 1) % ui.tab().panes.len();
-    ui.navigate(location, true);
+    ui.navigate(location);
 }
 
 pub fn open_in_new_tab(ui: &mut Ui, location: Location, background: bool) {
@@ -2243,7 +2244,7 @@ pub fn spring_poll(s: &mut Ui, tx: &mut Tx) -> bool {
     match target {
         SpringTarget::Folder(path) => {
             if s.pane().location.native_path() != Some(path.as_path()) {
-                s.navigate(Location::local(path), true);
+                s.navigate(Location::local(path));
             }
         }
         SpringTarget::Section(id) => {

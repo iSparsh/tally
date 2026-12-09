@@ -134,9 +134,16 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::BatchRename { .. } => batch_rename(s, cx, layer),
         DialogState::ConfirmDelete { paths, permanent } => {
             let permanent = *permanent;
-            let summary = summarize(paths);
+            let summary = match paths.as_slice() {
+                [only] => file_name(only),
+                many => format!("{} items", many.len()),
+            };
             let (title, label, detail) = if permanent {
-                ("Delete Permanently", "Delete", "This can't be undone.")
+                (
+                    "Delete Permanently",
+                    "Delete Permanently",
+                    "This can't be undone.",
+                )
             } else {
                 ("Move to Trash", "Trash", "You can undo this.")
             };
@@ -168,7 +175,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 body()
                     .child(body_text(
                         k,
-                        format!("{count} items, {}", format_size(*size)),
+                        format!(
+                            "{count} {}, {}",
+                            if *count == 1 { "item" } else { "items" },
+                            format_size(*size)
+                        ),
                     ))
                     .child(muted_text(k, "This can't be undone."))
             };

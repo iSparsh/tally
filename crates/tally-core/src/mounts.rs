@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -376,17 +375,6 @@ pub fn eject(drive: &Drive) -> Result<()> {
         unmount(drive, false)?;
     }
     power_off(drive)
-}
-
-pub fn wait_for_mount(path: &Path, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if path.exists() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    false
 }
 
 pub fn is_local(path: &Path) -> bool {
