@@ -110,10 +110,6 @@ pub struct Target {
     pub window: Option<u64>,
 }
 
-pub fn action_params(action: &str, args: Value) -> Value {
-    serde_json::json!({ "action": action, "args": args })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

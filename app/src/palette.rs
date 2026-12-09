@@ -946,7 +946,7 @@ fn run_match(s: &mut Ui, tx: &mut Tx, query: &str, mode: PaletteMode, index: usi
                 let path = path.to_path_buf();
                 actions::go_to_entry(s, &path);
             }
-            _ => s.navigate(location, true),
+            _ => s.navigate(location),
         }
     } else if let Some(tab) = settings {
         actions::show_settings(s, Some(tab));

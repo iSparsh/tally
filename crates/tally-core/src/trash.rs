@@ -1,6 +1,7 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
@@ -8,7 +9,15 @@ use chrono::{Local, TimeZone};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 
 use crate::entry::Entry;
-use crate::location::Location;
+use crate::operations::{OpContext, OpReport, Progress};
+
+const FILES_DIR: &str = "files";
+const INFO_DIR: &str = "info";
+const INFO_SUFFIX: &str = ".trashinfo";
+const INFO_TEMP_SUFFIX: &str = ".trashinfo.tmp";
+const DIRECTORY_SIZES: &str = "directorysizes";
+const STICKY_BIT: u32 = 0o1000;
+const REMOVABLE_DIR_MODE: u32 = 0o700;
 
 const PATH_ENCODE: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -72,54 +81,49 @@ pub fn list_entries() -> Result<Vec<Entry>> {
 
 pub fn list_items() -> Result<Vec<TrashItem>> {
     let mut out = Vec::new();
-    let mut roots: Vec<PathBuf> = vec![home_trash()];
-    for mount in mounted_trash_dirs() {
-        if !roots.contains(&mount) {
-            roots.push(mount);
-        }
-    }
-    for root in roots {
-        let files = root.join("files");
-        let info = root.join("info");
-        let Ok(read) = fs::read_dir(&info) else {
+    for root in all_trash_roots() {
+        let files = root.join(FILES_DIR);
+        let info = root.join(INFO_DIR);
+        purge_orphan_infos(&root, false);
+        let Ok(read) = fs::read_dir(&files) else {
             continue;
         };
         for item in read.flatten() {
-            let info_path = item.path();
-            if info_path.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
-                continue;
-            }
-            let Some(name) = info_path.file_stem() else {
-                continue;
+            let name = item.file_name();
+            let trashed_path = files.join(&name);
+            let info_path = info.join(info_file_name(&name));
+            let meta = parse_info(&info_path).ok();
+            let is_dir = trashed_path
+                .symlink_metadata()
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            let size = if is_dir {
+                directory_size(&trashed_path).unwrap_or(0)
+            } else {
+                trashed_path
+                    .symlink_metadata()
+                    .map(|m| m.len())
+                    .unwrap_or(0)
             };
-            let trashed_path = files.join(name);
-            match parse_info(&info_path) {
-                Ok(meta) => {
-                    let is_dir = trashed_path
-                        .symlink_metadata()
-                        .map(|m| m.is_dir())
-                        .unwrap_or(false);
-                    let size = if is_dir {
-                        directory_size(&trashed_path).unwrap_or(0)
-                    } else {
-                        trashed_path.metadata().map(|m| m.len()).unwrap_or(0)
-                    };
-                    out.push(TrashItem {
-                        trashed_path,
-                        info_path,
-                        original_path: meta.path,
-                        deleted_at: meta.deleted_at,
-                        is_dir,
-                        size,
-                    });
-                }
-                Err(_) => {
-                    let _ = fs::remove_file(&info_path);
-                }
-            }
+            out.push(TrashItem {
+                trashed_path,
+                info_path,
+                original_path: meta
+                    .as_ref()
+                    .map_or_else(|| PathBuf::from(&name), |m| m.path.clone()),
+                deleted_at: meta.and_then(|m| m.deleted_at),
+                is_dir,
+                size,
+            });
         }
     }
     Ok(out)
+}
+
+fn info_file_name(name: &OsStr) -> OsString {
+    let mut out = name.to_os_string();
+    out.push(INFO_SUFFIX);
+    out
 }
 
 struct InfoMeta {
@@ -311,49 +315,205 @@ pub fn find_info_for(trashed: &Path) -> Result<PathBuf> {
     }
 }
 
-pub fn empty() -> Result<EmptyReport> {
-    let mut report = EmptyReport::default();
-    for root in all_trash_roots() {
-        for dir in ["files", "info"] {
-            let path = root.join(dir);
-            let Ok(read) = fs::read_dir(&path) else {
-                continue;
-            };
-            for entry in read.flatten() {
-                let p = entry.path();
-                let result = if p.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false) {
-                    fs::remove_dir_all(&p)
-                } else {
-                    fs::remove_file(&p)
-                };
-                match result {
-                    Ok(()) => report.removed += 1,
-                    Err(e) => report.errors.push(format!("{}: {e}", p.display())),
-                }
-            }
-        }
-    }
-    Ok(report)
+pub fn delete_items(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
+    delete_items_in(&all_trash_roots(), paths, ctx)
 }
 
-#[derive(Default, Debug)]
-pub struct EmptyReport {
-    pub removed: usize,
-    pub errors: Vec<String>,
-}
-
-pub fn delete_permanently(paths: &[PathBuf]) -> Result<usize> {
-    let mut removed = 0;
+fn delete_items_in(roots: &[PathBuf], paths: &[PathBuf], ctx: &OpContext) -> OpReport {
+    let mut report = OpReport {
+        operation: "Delete".into(),
+        ..OpReport::default()
+    };
+    let total = paths.len() as u64;
     for path in paths {
-        let meta = path.symlink_metadata()?;
-        if meta.is_dir() {
-            fs::remove_dir_all(path)?;
-        } else {
-            fs::remove_file(path)?;
+        if !ctx.wait_here() {
+            report.cancelled = true;
+            break;
         }
-        removed += 1;
+        report_progress(ctx, "Delete", path, report.items, total);
+        match remove_trashed(roots, path) {
+            Ok(()) => {
+                report.succeeded += 1;
+                report.items += 1;
+            }
+            Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
+        }
     }
-    Ok(removed)
+    report
+}
+
+pub fn empty(ctx: &OpContext) -> OpReport {
+    empty_in(&all_trash_roots(), ctx)
+}
+
+fn empty_in(roots: &[PathBuf], ctx: &OpContext) -> OpReport {
+    let mut report = OpReport {
+        operation: "Empty Trash".into(),
+        ..OpReport::default()
+    };
+    let mut work: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let Ok(read) = fs::read_dir(root.join(FILES_DIR)) else {
+            continue;
+        };
+        work.extend(read.flatten().map(|e| e.path()));
+    }
+    let total = work.len() as u64;
+    for path in &work {
+        if !ctx.wait_here() {
+            report.cancelled = true;
+            return report;
+        }
+        report_progress(ctx, "Empty Trash", path, report.items, total);
+        match remove_trashed(roots, path) {
+            Ok(()) => {
+                report.succeeded += 1;
+                report.items += 1;
+            }
+            Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
+        }
+    }
+    for root in roots {
+        report.succeeded += purge_orphan_infos(root, true);
+        if report.failed.is_empty() {
+            let _ = fs::remove_file(root.join(DIRECTORY_SIZES));
+        }
+    }
+    report
+}
+
+fn report_progress(ctx: &OpContext, operation: &str, current: &Path, done: u64, total: u64) {
+    ctx.report(Progress {
+        operation: operation.into(),
+        current: current.to_path_buf(),
+        done_items: done,
+        total_items: total,
+        ..Progress::default()
+    });
+}
+
+fn locate_trashed(roots: &[PathBuf], path: &Path) -> Result<(PathBuf, OsString)> {
+    let outside = || anyhow::anyhow!("not inside Trash");
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::RootDir))
+    {
+        return Err(outside());
+    }
+    let name = path.file_name().ok_or_else(outside)?;
+    let files = path.parent().ok_or_else(outside)?;
+    if files.file_name() != Some(OsStr::new(FILES_DIR)) {
+        return Err(outside());
+    }
+    let files = fs::canonicalize(files).map_err(|_| outside())?;
+    roots
+        .iter()
+        .find(|root| fs::canonicalize(root.join(FILES_DIR)).is_ok_and(|c| c == files))
+        .map(|root| (root.clone(), name.to_os_string()))
+        .ok_or_else(outside)
+}
+
+fn remove_trashed(roots: &[PathBuf], path: &Path) -> Result<()> {
+    let (root, name) = locate_trashed(roots, path)?;
+    let target = root.join(FILES_DIR).join(&name);
+    remove_ignoring_missing(&target)
+        .with_context(|| format!("could not remove {}", name.to_string_lossy()))?;
+    match fs::remove_file(root.join(INFO_DIR).join(info_file_name(&name))) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    forget_directory_size(&root, &name);
+    Ok(())
+}
+
+fn remove_ignoring_missing(path: &Path) -> io::Result<()> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let result = if meta.is_dir() {
+        fs::remove_dir_all(path).or_else(|e| {
+            if e.kind() != io::ErrorKind::PermissionDenied {
+                return Err(e);
+            }
+            make_removable(path);
+            fs::remove_dir_all(path)
+        })
+    } else {
+        fs::remove_file(path)
+    };
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn make_removable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::set_permissions(dir, fs::Permissions::from_mode(REMOVABLE_DIR_MODE)).is_err() {
+        return;
+    }
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            make_removable(&entry.path());
+        }
+    }
+}
+
+fn purge_orphan_infos(root: &Path, include_temp: bool) -> usize {
+    let files = root.join(FILES_DIR);
+    let Ok(read) = fs::read_dir(root.join(INFO_DIR)) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in read.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        let stem = file_name.strip_suffix(INFO_SUFFIX).or_else(|| {
+            include_temp
+                .then(|| file_name.strip_suffix(INFO_TEMP_SUFFIX))
+                .flatten()
+        });
+        let Some(stem) = stem else { continue };
+        let missing = matches!(
+            files.join(stem).symlink_metadata(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        );
+        if missing && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn forget_directory_size(root: &Path, name: &OsStr) {
+    let cache = root.join(DIRECTORY_SIZES);
+    let Ok(text) = fs::read_to_string(&cache) else {
+        return;
+    };
+    let wanted = name.to_string_lossy();
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            line.splitn(3, ' ')
+                .nth(2)
+                .is_none_or(|encoded| percent_decode_str(encoded).decode_utf8_lossy() != wanted)
+        })
+        .collect();
+    if kept.len() == text.lines().count() {
+        return;
+    }
+    let tmp = cache.with_extension("tmp");
+    let body = kept.iter().map(|l| format!("{l}\n")).collect::<String>();
+    if fs::write(&tmp, body).is_err() || fs::rename(&tmp, &cache).is_err() {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&cache);
+    }
 }
 
 pub fn ensure_trash_root(topdir: &Path) -> Result<PathBuf> {
@@ -441,17 +601,28 @@ fn mounted_trash_dirs() -> Vec<PathBuf> {
         let Some(mount) = parts.next() else { continue };
         let mount = mount.replace("\\040", " ");
         let path = PathBuf::from(mount);
-        let shared = path.join(".Trash").join(uid.to_string());
-        if shared.is_dir() {
+        let top = path.join(".Trash");
+        let shared = top.join(uid.to_string());
+        if sticky_real_dir(&top) && real_dir(&shared) {
             out.push(shared);
         } else {
             let private = path.join(format!(".Trash-{uid}"));
-            if private.is_dir() {
+            if real_dir(&private) {
                 out.push(private);
             }
         }
     }
     out
+}
+
+fn real_dir(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+fn sticky_real_dir(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && m.permissions().mode() & STICKY_BIT != 0)
 }
 
 fn all_trash_roots() -> Vec<PathBuf> {
@@ -478,10 +649,6 @@ fn directory_size(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
-pub fn trash_location() -> Location {
-    Location::Trash
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,5 +667,178 @@ mod tests {
         assert!(item.info_path.exists());
         restore(&[item]).unwrap();
         assert!(source.exists());
+    }
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trash");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("info")).unwrap();
+        let roots = vec![root.clone()];
+        (dir, root, roots)
+    }
+
+    fn add_info(root: &Path, name: &str) {
+        fs::write(
+            root.join("info").join(format!("{name}.trashinfo")),
+            "[Trash Info]\nPath=/tmp/x\nDeletionDate=2024-01-01T00:00:00\n",
+        )
+        .unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn deleting_a_file_removes_file_and_info() {
+        let (_dir, root, roots) = fixture();
+        fs::write(root.join("files/a.txt"), "a").unwrap();
+        fs::write(root.join("files/b.txt"), "b").unwrap();
+        add_info(&root, "a.txt");
+        add_info(&root, "b.txt");
+        let report = delete_items_in(&roots, &[root.join("files/a.txt")], &OpContext::default());
+        assert!(report.ok());
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(names(&root.join("files")), ["b.txt"]);
+        assert_eq!(names(&root.join("info")), ["b.txt.trashinfo"]);
+    }
+
+    #[test]
+    fn deleting_a_directory_never_follows_symlinks() {
+        let (dir, root, roots) = fixture();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+        let folder = root.join("files/folder");
+        fs::create_dir_all(folder.join("inner")).unwrap();
+        std::os::unix::fs::symlink(outside.join("keep.txt"), folder.join("link-file")).unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("inner/link-dir")).unwrap();
+        add_info(&root, "folder");
+        let report = delete_items_in(&roots, std::slice::from_ref(&folder), &OpContext::default());
+        assert!(report.ok());
+        assert!(folder.symlink_metadata().is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        assert!(names(&root.join("info")).is_empty());
+    }
+
+    #[test]
+    fn deleting_a_trashed_symlink_leaves_its_target() {
+        let (dir, root, roots) = fixture();
+        let outside = dir.path().join("target.txt");
+        fs::write(&outside, "x").unwrap();
+        let link = root.join("files/link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        add_info(&root, "link");
+        assert!(delete_items_in(&roots, std::slice::from_ref(&link), &OpContext::default()).ok());
+        assert!(link.symlink_metadata().is_err());
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn deleting_an_entry_whose_file_vanished_removes_the_orphan_info() {
+        let (_dir, root, roots) = fixture();
+        add_info(&root, "gone.txt");
+        let report = delete_items_in(
+            &roots,
+            &[root.join("files/gone.txt")],
+            &OpContext::default(),
+        );
+        assert!(report.ok());
+        assert_eq!(report.succeeded, 1);
+        assert!(names(&root.join("info")).is_empty());
+    }
+
+    #[test]
+    fn deleting_a_file_without_info_works() {
+        let (_dir, root, roots) = fixture();
+        fs::write(root.join("files/lonely"), "x").unwrap();
+        assert!(delete_items_in(&roots, &[root.join("files/lonely")], &OpContext::default()).ok());
+        assert!(names(&root.join("files")).is_empty());
+    }
+
+    #[test]
+    fn empty_clears_files_info_and_orphans_but_keeps_folders() {
+        let (_dir, root, roots) = fixture();
+        fs::write(root.join("files/a"), "a").unwrap();
+        add_info(&root, "a");
+        fs::create_dir_all(root.join("files/d/e")).unwrap();
+        fs::write(root.join("files/d/e/f"), "f").unwrap();
+        add_info(&root, "d");
+        fs::write(root.join("files/no-info"), "n").unwrap();
+        add_info(&root, "orphan");
+        fs::write(root.join("info/half.trashinfo.tmp"), "").unwrap();
+        fs::write(root.join("directorysizes"), "5 1 d\n").unwrap();
+        let report = empty_in(&roots, &OpContext::default());
+        assert!(report.ok());
+        assert!(names(&root.join("files")).is_empty());
+        assert!(names(&root.join("info")).is_empty());
+        assert!(root.join("files").is_dir() && root.join("info").is_dir());
+        assert!(!root.join("directorysizes").exists());
+    }
+
+    #[test]
+    fn paths_that_escape_the_trash_are_refused() {
+        let (dir, root, roots) = fixture();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "v").unwrap();
+        let crafted = root.join("files/../../victim.txt");
+        let sibling = root.join("files/../victim");
+        let elsewhere = victim.clone();
+        let relative = PathBuf::from("files/a");
+        let report = delete_items_in(
+            &roots,
+            &[crafted, sibling, elsewhere, relative],
+            &OpContext::default(),
+        );
+        assert_eq!(report.failed.len(), 4);
+        assert_eq!(report.succeeded, 0);
+        assert!(victim.exists());
+    }
+
+    #[test]
+    fn deleting_prunes_the_directory_size_cache() {
+        let (_dir, root, roots) = fixture();
+        fs::create_dir_all(root.join("files/d")).unwrap();
+        fs::create_dir_all(root.join("files/keep")).unwrap();
+        fs::write(
+            root.join("directorysizes"),
+            "10 100 d\n20 200 keep%20me\n30 300 keep\n",
+        )
+        .unwrap();
+        delete_items_in(&roots, &[root.join("files/d")], &OpContext::default());
+        let cache = fs::read_to_string(root.join("directorysizes")).unwrap();
+        assert_eq!(cache, "20 200 keep%20me\n30 300 keep\n");
+    }
+
+    #[test]
+    fn cancelled_delete_stops_before_the_next_item() {
+        let (_dir, root, roots) = fixture();
+        fs::write(root.join("files/a"), "a").unwrap();
+        let ctx = OpContext::default();
+        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let report = delete_items_in(&roots, &[root.join("files/a")], &ctx);
+        assert!(report.cancelled);
+        assert!(root.join("files/a").exists());
+    }
+
+    #[test]
+    fn unwritable_directories_are_still_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, root, roots) = fixture();
+        let locked = root.join("files/locked");
+        fs::create_dir_all(locked.join("sub")).unwrap();
+        fs::write(locked.join("sub/f"), "f").unwrap();
+        fs::set_permissions(locked.join("sub"), fs::Permissions::from_mode(0o500)).unwrap();
+        let report = delete_items_in(&roots, std::slice::from_ref(&locked), &OpContext::default());
+        assert!(report.ok(), "{:?}", report.failed);
+        assert!(locked.symlink_metadata().is_err());
     }
 }

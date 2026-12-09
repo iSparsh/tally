@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 use crate::entry::{GroupKey, SortKey};
 
 pub const SCHEMA_VERSION: u32 = 1;
+pub const GRID_ICON_SIZES: [f32; 5] = [48.0, 64.0, 96.0, 168.0, 256.0];
+pub const GRID_ICON_DEFAULT: f32 = 96.0;
+pub const LIST_ICON_SIZES: [f32; 5] = [16.0, 24.0, 32.0, 48.0, 64.0];
+pub const LIST_ICON_COMPACT: f32 = 24.0;
+pub const LIST_ICON_COMFORTABLE: f32 = 32.0;
+pub const MILLER_ICON_COMPACT: f32 = 16.0;
+pub const MILLER_ICON_COMFORTABLE: f32 = 24.0;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -166,7 +173,7 @@ impl Default for Appearance {
             center_tabs: false,
             always_show_status_bar: false,
             compact_menus: true,
-            context_menu_icons: false,
+            context_menu_icons: true,
             show_close_buttons: true,
             show_window_close: true,
             show_sidebar: true,
@@ -285,7 +292,7 @@ impl Default for Views {
         Self {
             view_mode: ViewMode::List,
             remember_folder_views: true,
-            grid_icon_size: 96.0,
+            grid_icon_size: GRID_ICON_DEFAULT,
             list_icon_size: 0.0,
             miller_icon_size: 0.0,
             density: Density::Compact,
@@ -549,7 +556,7 @@ impl Default for Chooser {
             directories_first: true,
             hidden_last: false,
             show_hidden: false,
-            grid_icon_size: 96.0,
+            grid_icon_size: GRID_ICON_DEFAULT,
             list_icon_size: 0.0,
         }
     }
@@ -716,9 +723,9 @@ impl Config {
         if self.views.list_icon_size > 0.0 {
             self.views.list_icon_size
         } else if self.views.density == Density::Compact {
-            24.0
+            LIST_ICON_COMPACT
         } else {
-            32.0
+            LIST_ICON_COMFORTABLE
         }
     }
 
@@ -726,9 +733,9 @@ impl Config {
         if self.views.miller_icon_size > 0.0 {
             self.views.miller_icon_size
         } else if self.views.density == Density::Compact {
-            20.0
+            MILLER_ICON_COMPACT
         } else {
-            28.0
+            MILLER_ICON_COMFORTABLE
         }
     }
 }

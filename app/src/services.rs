@@ -106,6 +106,9 @@ pub enum Operation {
         paths: Vec<PathBuf>,
     },
     EmptyTrash,
+    DeleteTrashed {
+        paths: Vec<PathBuf>,
+    },
     Delete {
         paths: Vec<PathBuf>,
     },
@@ -1082,24 +1085,8 @@ impl Services {
                     ..OpReport::default()
                 },
             },
-            Operation::EmptyTrash => match trash::empty() {
-                Ok(report) => OpReport {
-                    operation: "Empty Trash".into(),
-                    succeeded: report.removed,
-                    items: report.removed as u64,
-                    failed: report
-                        .errors
-                        .into_iter()
-                        .map(|e| (PathBuf::from("<trash>"), e))
-                        .collect(),
-                    ..OpReport::default()
-                },
-                Err(e) => OpReport {
-                    operation: "Empty Trash".into(),
-                    failed: vec![(PathBuf::from("<trash>"), e.to_string())],
-                    ..OpReport::default()
-                },
-            },
+            Operation::EmptyTrash => trash::empty(&ctx),
+            Operation::DeleteTrashed { paths } => trash::delete_items(&paths, &ctx),
             Operation::Delete { paths } => operations::delete_permanently(&paths, &ctx),
             Operation::CreateDir { parent, name } => match operations::create_dir(&parent, &name) {
                 Ok(path) => {

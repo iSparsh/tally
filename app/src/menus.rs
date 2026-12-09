@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use rune::{El, PointerPress};
+use rune::{El, Icon, PointerPress};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Menu, MenuEntry, MenuItem};
 use rune_theme_opencode::icons;
 
@@ -19,6 +19,91 @@ pub struct Menus {
     pub group_sub_open: bool,
 }
 
+pub static GRID_VIEW: Icon = Icon {
+    name: "grid-view",
+    view: 16.0,
+    body: r#"<path d="M6.66667 2V6.66667H2V2H6.66667ZM14 2V6.66667H9.33333V2H14ZM6.66667 9.33333V14H2V9.33333H6.66667ZM14 9.33333V14H9.33333V9.33333H14Z" stroke="currentColor" stroke-miterlimit="10" stroke-linecap="square"/>"#,
+};
+
+pub static CUT: Icon = Icon {
+    name: "cut",
+    view: 16.0,
+    body: r#"<path d="M5.5 10.5L12.5 2M10.5 10.5L3.5 2" stroke="currentColor" stroke-linecap="round"/><circle cx="4.5" cy="12" r="2" stroke="currentColor"/><circle cx="11.5" cy="12" r="2" stroke="currentColor"/>"#,
+};
+
+pub fn view_icon(view: tally_core::config::ViewMode) -> &'static Icon {
+    match view {
+        tally_core::config::ViewMode::Grid => &GRID_VIEW,
+        tally_core::config::ViewMode::List => &icons::BULLET_LIST,
+        tally_core::config::ViewMode::Miller => &icons::FILE_TREE,
+    }
+}
+
+fn menu_icon(label: &str) -> Option<&'static Icon> {
+    Some(match label {
+        "Open" | "Mount" => &icons::ENTER,
+        "Browse Archive" => &icons::ARCHIVE,
+        "Unlock" => &icons::LOCK,
+        "Quick Look" => &icons::OUTLINE_EYE,
+        "Open With…" => &icons::OPEN_FILE,
+        "Show in Containing Folder" => &icons::FOLDER,
+        "Cut" => &CUT,
+        "Copy" => &icons::COPY,
+        "Copy Path" => &icons::OUTLINE_COPY,
+        "Copy Name" => &icons::OUTLINE_TEXT,
+        "Copy URI" => &icons::OUTLINE_GLOBE,
+        "Paste" => &icons::ARROW_DOWN_TO_LINE,
+        "Rename" => &icons::PENCIL_LINE,
+        "Create Link" => &icons::LINK,
+        "Run as Program" => &icons::CODE,
+        "Run in Terminal" | "Open Terminal Here" => &icons::TERMINAL,
+        "Extract Here" | "Extract All Here" => &icons::DOWNLOAD,
+        "Extract To…" | "Extract All To…" => &icons::OUTLINE_ARROW_UP_RIGHT,
+        "Compress…" => &icons::ARCHIVE,
+        "Move to Trash" | "Empty Trash" => &icons::TRASH,
+        "Delete Permanently" => &icons::CIRCLE_X,
+        "Restore" => &icons::OUTLINE_UNDO,
+        "Properties" => &icons::INFO,
+        "Open in New Tab" => &icons::PLUS,
+        "Open in Split View" => &icons::SPLIT,
+        "Open in New Window" => &icons::SQUARE_ARROW_TOP_RIGHT,
+        "Pin to Sidebar" | "Unpin from Sidebar" => &icons::SIDEBAR,
+        "Remove from Recent" => &icons::CLOSE,
+        "Clear Recent…" => &icons::RESET,
+        "Unmount" => &icons::OUTLINE_XMARK,
+        "Eject" => &icons::ARROW_UP,
+        "New Folder" => &icons::FOLDER_ADD_LEFT,
+        "New File" => &icons::FILE_DOCUMENT,
+        "Select All" => &icons::CHECKLIST,
+        "Refresh" => &icons::REFRESH,
+        "Grid" => &GRID_VIEW,
+        "List" => &icons::BULLET_LIST,
+        "Columns" => &icons::FILE_TREE,
+        "Sort by" => &icons::SLIDERS,
+        "Group by" => &icons::CUBE,
+        "Folders first" => &icons::FOLDER,
+        "Hidden last" => &icons::OUTLINE_EYE_SLASH,
+        "Scripts…" => &icons::CODE_LINES,
+        "Settings" => &icons::SETTINGS_GEAR,
+        "Keyboard shortcuts" => &icons::KEYBOARD,
+        "Command palette" => &icons::PROMPT,
+        "Undo" => &icons::OUTLINE_UNDO,
+        "Redo" => &icons::ARROW_UNDO_DOWN,
+        "Quit Tally" => &icons::CLOSE,
+        _ => return None,
+    })
+}
+
+fn menu_item(icons_on: bool, label: impl Into<String>) -> MenuItem {
+    let label = label.into();
+    let icon = icons_on.then(|| menu_icon(&label)).flatten();
+    let item = MenuItem::new(label);
+    match icon {
+        Some(icon) => item.icon(icon),
+        None => item,
+    }
+}
+
 pub struct ContextMenuState {
     pub point: PointerPress,
     pub target: Option<PathBuf>,
@@ -26,13 +111,10 @@ pub struct ContextMenuState {
 }
 
 pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
+    let icons_on = s.services.config().appearance.context_menu_icons;
     let open = s.menus.display_open;
     let pane = s.pane();
-    let icon = match pane.view {
-        tally_core::config::ViewMode::Grid => &icons::DOT_GRID,
-        tally_core::config::ViewMode::List => &icons::OUTLINE_LIST_CHANGELOG,
-        tally_core::config::ViewMode::Miller => &icons::FILE_TREE,
-    };
+    let icon = view_icon(pane.view);
     let button = IconButton::new(icon)
         .variant(if open {
             IconButtonVariant::Neutral
@@ -66,7 +148,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         (tally_core::config::ViewMode::Miller, "Columns", "Ctrl+3"),
     ] {
         menu = menu.item(
-            MenuItem::new(label)
+            menu_item(icons_on, label)
                 .shortcut(shortcut)
                 .checked(pane.view == view)
                 .on_select(move |s: &mut Ui| {
@@ -99,12 +181,13 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         } else {
             None
         };
-        let mut item = MenuItem::new(key.label())
-            .checked(checked)
-            .on_select(move |s: &mut Ui| {
-                actions::sort_by(s, key);
-                s.menus.display_open = false;
-            });
+        let mut item =
+            menu_item(icons_on, key.label())
+                .checked(checked)
+                .on_select(move |s: &mut Ui| {
+                    actions::sort_by(s, key);
+                    s.menus.display_open = false;
+                });
         if let Some(badge) = badge {
             item = item.badge(badge);
         }
@@ -114,12 +197,12 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     menu = menu
         .separator()
         .item(
-            MenuItem::new("Sort by")
+            menu_item(icons_on, "Sort by")
                 .submenu(sort_entries, sort_open)
                 .on_submenu(|s: &mut Ui, open| s.menus.sort_sub_open = open),
         )
         .item(
-            MenuItem::new("Folders first")
+            menu_item(icons_on, "Folders first")
                 .checked(pane.sort.directories_first)
                 .on_select(|s: &mut Ui| {
                     let value = !s.pane().sort.directories_first;
@@ -129,7 +212,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("Hidden last")
+            menu_item(icons_on, "Hidden last")
                 .checked(pane.sort.hidden_last)
                 .on_select(|s: &mut Ui| {
                     let value = !s.pane().sort.hidden_last;
@@ -141,7 +224,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut group_entries = Vec::new();
     for key in [GroupKey::None, GroupKey::Type, GroupKey::Modified] {
         group_entries.push(MenuEntry::item(
-            MenuItem::new(key.label())
+            menu_item(icons_on, key.label())
                 .checked(pane.group == key)
                 .on_select(move |s: &mut Ui| {
                     actions::set_group(s, key);
@@ -151,14 +234,14 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     let group_open = s.menus.group_sub_open;
     menu = menu.item(
-        MenuItem::new("Group by")
+        menu_item(icons_on, "Group by")
             .submenu(group_entries, group_open)
             .on_submenu(|s: &mut Ui, open| s.menus.group_sub_open = open),
     );
     menu = menu
         .separator()
         .item(
-            MenuItem::new("Show hidden files")
+            menu_item(icons_on, "Show hidden files")
                 .shortcut("Ctrl+H")
                 .checked(pane.show_hidden)
                 .on_select(|s: &mut Ui| {
@@ -167,7 +250,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("Show preview")
+            menu_item(icons_on, "Show preview")
                 .checked(s.preview_open)
                 .shortcut("F8")
                 .on_select(|s: &mut Ui| {
@@ -179,6 +262,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
+    let icons_on = s.services.config().appearance.context_menu_icons;
     let open = s.menus.main_open;
     let button = IconButton::new(&icons::OUTLINE_DOTS)
         .variant(if open {
@@ -204,7 +288,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_close(|s: &mut Ui| s.menus.main_open = false);
     menu = menu
         .item(
-            MenuItem::new("New tab")
+            menu_item(icons_on, "New tab")
                 .shortcut("Ctrl+T")
                 .on_select(|s: &mut Ui| {
                     let location = s.pane().location.clone();
@@ -213,7 +297,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("New window")
+            menu_item(icons_on, "New window")
                 .shortcut("Ctrl+N")
                 .on_select(|s: &mut Ui| {
                     s.menus.main_open = false;
@@ -221,7 +305,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("Split view")
+            menu_item(icons_on, "Split view")
                 .shortcut("F3")
                 .on_select(|s: &mut Ui| {
                     s.toggle_split();
@@ -230,7 +314,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         )
         .separator()
         .item(
-            MenuItem::new("Search files…")
+            menu_item(icons_on, "Search files…")
                 .shortcut("Ctrl+F")
                 .on_select(|s: &mut Ui| {
                     s.search_open = true;
@@ -239,7 +323,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("Go to location…")
+            menu_item(icons_on, "Go to location…")
                 .shortcut("Ctrl+Shift+P")
                 .on_select(|s: &mut Ui| {
                     crate::palette::open_folders(s);
@@ -247,7 +331,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("Command palette")
+            menu_item(icons_on, "Command palette")
                 .shortcut("Ctrl+P")
                 .on_select(|s: &mut Ui| {
                     crate::palette::open(s);
@@ -256,7 +340,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         )
         .separator()
         .item(
-            MenuItem::new("Undo")
+            menu_item(icons_on, "Undo")
                 .shortcut("Ctrl+Z")
                 .on_select(|s: &mut Ui| {
                     actions::run_command(s, "undo");
@@ -264,7 +348,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("Redo")
+            menu_item(icons_on, "Redo")
                 .shortcut("Ctrl+Shift+Z")
                 .on_select(|s: &mut Ui| {
                     actions::run_command(s, "redo");
@@ -273,7 +357,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         )
         .separator()
         .item(
-            MenuItem::new("Settings")
+            menu_item(icons_on, "Settings")
                 .shortcut("Ctrl+,")
                 .on_select(|s: &mut Ui| {
                     actions::show_settings(s, None);
@@ -281,7 +365,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("Keyboard shortcuts")
+            menu_item(icons_on, "Keyboard shortcuts")
                 .shortcut("F1")
                 .on_select(|s: &mut Ui| {
                     actions::show_settings(s, Some(7));
@@ -290,7 +374,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         )
         .separator()
         .item(
-            MenuItem::new("Quit Tally")
+            menu_item(icons_on, "Quit Tally")
                 .shortcut("Ctrl+Q")
                 .on_select(|s: &mut Ui| {
                     s.services.push_command(crate::services::AppCommand::Quit);
@@ -300,6 +384,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: Drive) {
+    let icons_on = s.services.config().appearance.context_menu_icons;
     let compact = s.services.config().appearance.compact_menus;
     let locked = drive.luks && drive.mountpoint.is_none();
     let mut menu = Menu::new("drive-menu")
@@ -316,7 +401,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
     } else {
         "Mount"
     };
-    menu = menu.item(MenuItem::new(open_label).on_select({
+    menu = menu.item(menu_item(icons_on, open_label).on_select({
         let drive = drive.clone();
         move |s: &mut Ui| {
             s.context_menu = None;
@@ -325,7 +410,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
     }));
     if let Some(mountpoint) = drive.mountpoint.clone() {
         menu = menu.item(
-            MenuItem::new("Open in New Tab").on_select(move |s: &mut Ui| {
+            menu_item(icons_on, "Open in New Tab").on_select(move |s: &mut Ui| {
                 actions::open_in_new_tab(s, Location::local(mountpoint.clone()), false);
                 s.context_menu = None;
             }),
@@ -335,7 +420,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
         menu = menu.separator();
     }
     if drive.can_unmount() {
-        menu = menu.item(MenuItem::new("Unmount").on_select({
+        menu = menu.item(menu_item(icons_on, "Unmount").on_select({
             let drive = drive.clone();
             move |s: &mut Ui| {
                 s.context_menu = None;
@@ -344,7 +429,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
         }));
     }
     if drive.can_eject() {
-        menu = menu.item(MenuItem::new("Eject").on_select(move |s: &mut Ui| {
+        menu = menu.item(menu_item(icons_on, "Eject").on_select(move |s: &mut Ui| {
             s.context_menu = None;
             actions::request_eject(s, drive.clone());
         }));
@@ -353,6 +438,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
 }
 
 pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
+    let icons_on = s.services.config().appearance.context_menu_icons;
     let Some(context) = &s.context_menu else {
         return;
     };
@@ -363,7 +449,6 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     }
     let target = context.target.clone();
     let compact = s.services.config().appearance.compact_menus;
-    let icons_on = s.services.config().appearance.context_menu_icons;
     let mut menu = Menu::new("context-menu")
         .open(true)
         .at(point.x + 2.0, point.y + 2.0)
@@ -380,14 +465,14 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         let in_trash = s.pane().location.is_trash();
         if s.pane().location.is_recent() {
             menu = menu
-                .item(MenuItem::new("Open").on_select({
+                .item(menu_item(icons_on, "Open").on_select({
                     let path = path.clone();
                     move |s: &mut Ui| {
                         actions::open_entry(s, path.clone(), Default::default());
                         s.context_menu = None;
                     }
                 }))
-                .item(MenuItem::new("Show in Containing Folder").on_select({
+                .item(menu_item(icons_on, "Show in Containing Folder").on_select({
                     let path = path.clone();
                     move |s: &mut Ui| {
                         actions::go_to_entry(s, &path);
@@ -395,11 +480,11 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }
                 }))
                 .separator()
-                .item(MenuItem::new("Open With…").on_select(|s: &mut Ui| {
+                .item(menu_item(icons_on, "Open With…").on_select(|s: &mut Ui| {
                     actions::open_with_dialog(s);
                     s.context_menu = None;
                 }))
-                .item(MenuItem::new("Properties").on_select({
+                .item(menu_item(icons_on, "Properties").on_select({
                     let path = path.clone();
                     move |s: &mut Ui| {
                         actions::open_properties(s, path.clone());
@@ -407,18 +492,20 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }
                 }))
                 .separator()
-                .item(MenuItem::new("Remove from Recent").on_select(|s: &mut Ui| {
-                    actions::remove_recent(s);
-                    s.context_menu = None;
-                }));
+                .item(
+                    menu_item(icons_on, "Remove from Recent").on_select(|s: &mut Ui| {
+                        actions::remove_recent(s);
+                        s.context_menu = None;
+                    }),
+                );
         } else if in_trash {
             menu = menu
-                .item(MenuItem::new("Restore").on_select(|s: &mut Ui| {
+                .item(menu_item(icons_on, "Restore").on_select(|s: &mut Ui| {
                     actions::restore_selection(s);
                     s.context_menu = None;
                 }))
                 .item(
-                    MenuItem::new("Delete Permanently")
+                    menu_item(icons_on, "Delete Permanently")
                         .danger(true)
                         .on_select(|s: &mut Ui| {
                             actions::delete_selection(s);
@@ -434,37 +521,26 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 "Open"
             };
             menu = menu
-                .item({
-                    let mut item = MenuItem::new(open_label).on_select({
-                        let path = path.clone();
-                        move |s: &mut Ui| {
-                            actions::open_entry(s, path.clone(), Default::default());
+                .item(menu_item(icons_on, open_label).on_select({
+                    let path = path.clone();
+                    move |s: &mut Ui| {
+                        actions::open_entry(s, path.clone(), Default::default());
+                        s.context_menu = None;
+                    }
+                }))
+                .item(
+                    menu_item(icons_on, "Quick Look")
+                        .shortcut("Space")
+                        .on_select(|s: &mut Ui| {
+                            actions::open_glance(s);
                             s.context_menu = None;
-                        }
-                    });
-                    if icons_on {
-                        item = item.icon(&icons::ENTER);
-                    }
-                    item
-                })
-                .item({
-                    let mut item =
-                        MenuItem::new("Quick Look")
-                            .shortcut("Space")
-                            .on_select(|s: &mut Ui| {
-                                actions::open_glance(s);
-                                s.context_menu = None;
-                            });
-                    if icons_on {
-                        item = item.icon(&icons::OUTLINE_EYE);
-                    }
-                    item
-                })
-                .item(MenuItem::new("Open With…").on_select(|s: &mut Ui| {
+                        }),
+                )
+                .item(menu_item(icons_on, "Open With…").on_select(|s: &mut Ui| {
                     actions::open_with_dialog(s);
                     s.context_menu = None;
                 }))
-                .item(MenuItem::new("Show in Containing Folder").on_select({
+                .item(menu_item(icons_on, "Show in Containing Folder").on_select({
                     let path = path.clone();
                     move |s: &mut Ui| {
                         actions::go_to_entry(s, &path);
@@ -472,24 +548,20 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }
                 }))
                 .separator()
+                .item(menu_item(icons_on, "Cut").shortcut("Ctrl+X").on_select_tx(
+                    |s: &mut Ui, tx| {
+                        actions::copy_selection_tx(s, true, tx);
+                        s.context_menu = None;
+                    },
+                ))
+                .item(menu_item(icons_on, "Copy").shortcut("Ctrl+C").on_select_tx(
+                    |s: &mut Ui, tx| {
+                        actions::copy_selection_tx(s, false, tx);
+                        s.context_menu = None;
+                    },
+                ))
                 .item(
-                    MenuItem::new("Cut")
-                        .shortcut("Ctrl+X")
-                        .on_select_tx(|s: &mut Ui, tx| {
-                            actions::copy_selection_tx(s, true, tx);
-                            s.context_menu = None;
-                        }),
-                )
-                .item(
-                    MenuItem::new("Copy")
-                        .shortcut("Ctrl+C")
-                        .on_select_tx(|s: &mut Ui, tx| {
-                            actions::copy_selection_tx(s, false, tx);
-                            s.context_menu = None;
-                        }),
-                )
-                .item(
-                    MenuItem::new("Copy Path")
+                    menu_item(icons_on, "Copy Path")
                         .shortcut("Ctrl+Alt+C")
                         .on_select_tx(|s: &mut Ui, tx| {
                             let text = actions::selected_paths(s)
@@ -501,18 +573,20 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             s.context_menu = None;
                         }),
                 )
-                .item(MenuItem::new("Copy Name").on_select_tx(|s: &mut Ui, tx| {
-                    let text = actions::selected_paths(s)
-                        .iter()
-                        .filter_map(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    tx.copy(text);
-                    s.context_menu = None;
-                }))
                 .item(
-                    MenuItem::new("Copy URI")
+                    menu_item(icons_on, "Copy Name").on_select_tx(|s: &mut Ui, tx| {
+                        let text = actions::selected_paths(s)
+                            .iter()
+                            .filter_map(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        tx.copy(text);
+                        s.context_menu = None;
+                    }),
+                )
+                .item(
+                    menu_item(icons_on, "Copy URI")
                         .shortcut("Ctrl+Alt+U")
                         .on_select_tx(|s: &mut Ui, tx| {
                             let text = actions::selected_paths(s)
@@ -526,14 +600,14 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 )
                 .separator()
                 .item(
-                    MenuItem::new("Rename")
+                    menu_item(icons_on, "Rename")
                         .shortcut("F2")
                         .on_select(|s: &mut Ui| {
                             s.context_menu = None;
                             actions::start_rename(s);
                         }),
                 )
-                .item(MenuItem::new("Create Link").on_select(|s: &mut Ui| {
+                .item(menu_item(icons_on, "Create Link").on_select(|s: &mut Ui| {
                     actions::create_link(s, false);
                     s.context_menu = None;
                 }));
@@ -542,14 +616,14 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 if executable {
                     menu = menu
                         .separator()
-                        .item(MenuItem::new("Run as Program").on_select({
+                        .item(menu_item(icons_on, "Run as Program").on_select({
                             let path = path.clone();
                             move |s: &mut Ui| {
                                 actions::run_program(s, path.clone(), false);
                                 s.context_menu = None;
                             }
                         }))
-                        .item(MenuItem::new("Run in Terminal").on_select({
+                        .item(menu_item(icons_on, "Run in Terminal").on_select({
                             let path = path.clone();
                             move |s: &mut Ui| {
                                 actions::run_program(s, path.clone(), true);
@@ -560,53 +634,55 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             }
             if is_archive || s.pane().location.is_archive() {
                 menu = menu
-                    .item(MenuItem::new("Extract Here").on_select(|s: &mut Ui| {
+                    .item(menu_item(icons_on, "Extract Here").on_select(|s: &mut Ui| {
                         actions::extract_here(s);
                         s.context_menu = None;
                     }))
-                    .item(MenuItem::new("Extract To…").on_select(|s: &mut Ui| {
+                    .item(menu_item(icons_on, "Extract To…").on_select(|s: &mut Ui| {
                         actions::extract_to_dialog(s);
                         s.context_menu = None;
                     }));
             } else {
-                menu = menu.item(MenuItem::new("Compress…").on_select(|s: &mut Ui| {
+                menu = menu.item(menu_item(icons_on, "Compress…").on_select(|s: &mut Ui| {
                     actions::compress_dialog(s);
                     s.context_menu = None;
                 }));
             }
-            menu =
-                menu.separator()
-                    .item(MenuItem::new("Move to Trash").shortcut("Delete").on_select(
-                        |s: &mut Ui| {
+            menu = menu
+                .separator()
+                .item(
+                    menu_item(icons_on, "Move to Trash")
+                        .shortcut("Delete")
+                        .on_select(|s: &mut Ui| {
                             actions::trash_selection(s);
                             s.context_menu = None;
-                        },
-                    ))
-                    .item(
-                        MenuItem::new("Delete Permanently")
-                            .shortcut("Shift+Delete")
-                            .danger(true)
-                            .on_select(|s: &mut Ui| {
-                                actions::delete_selection(s);
+                        }),
+                )
+                .item(
+                    menu_item(icons_on, "Delete Permanently")
+                        .shortcut("Shift+Delete")
+                        .danger(true)
+                        .on_select(|s: &mut Ui| {
+                            actions::delete_selection(s);
+                            s.context_menu = None;
+                        }),
+                )
+                .separator()
+                .item(
+                    menu_item(icons_on, "Properties")
+                        .shortcut("Alt+Return")
+                        .on_select({
+                            let path = path.clone();
+                            move |s: &mut Ui| {
+                                actions::open_properties(s, path.clone());
                                 s.context_menu = None;
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        MenuItem::new("Properties")
-                            .shortcut("Alt+Return")
-                            .on_select({
-                                let path = path.clone();
-                                move |s: &mut Ui| {
-                                    actions::open_properties(s, path.clone());
-                                    s.context_menu = None;
-                                }
-                            }),
-                    );
+                            }
+                        }),
+                );
             if is_dir {
                 menu = menu
                     .item(
-                        MenuItem::new("Open in New Tab")
+                        menu_item(icons_on, "Open in New Tab")
                             .shortcut("Ctrl+Return")
                             .on_select({
                                 let path = path.clone();
@@ -621,7 +697,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             }),
                     )
                     .item(
-                        MenuItem::new("Open in Split View")
+                        menu_item(icons_on, "Open in Split View")
                             .shortcut("Ctrl+Alt+Return")
                             .on_select({
                                 let path = path.clone();
@@ -632,7 +708,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             }),
                     )
                     .item(
-                        MenuItem::new("Open in New Window")
+                        menu_item(icons_on, "Open in New Window")
                             .shortcut("Shift+Return")
                             .on_select({
                                 let path = path.clone();
@@ -654,7 +730,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 } else {
                     "Pin to Sidebar"
                 };
-                menu = menu.item(MenuItem::new(label).on_select({
+                menu = menu.item(menu_item(icons_on, label).on_select({
                     let path = path.clone();
                     move |s: &mut Ui| {
                         actions::toggle_pin(s, path.clone());
@@ -664,7 +740,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             }
             if is_dir {
                 menu = menu.separator().item(
-                    MenuItem::new("Open Terminal Here")
+                    menu_item(icons_on, "Open Terminal Here")
                         .shortcut("F4")
                         .on_select({
                             let path = path.clone();
@@ -678,20 +754,16 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         }
     } else {
         menu = menu
-            .item({
-                let mut item = MenuItem::new("New Folder")
+            .item(
+                menu_item(icons_on, "New Folder")
                     .shortcut("Ctrl+Shift+N")
                     .on_select(|s: &mut Ui| {
                         s.context_menu = None;
                         actions::new_folder(s);
-                    });
-                if icons_on {
-                    item = item.icon(&icons::FOLDER_ADD_LEFT);
-                }
-                item
-            })
+                    }),
+            )
             .item(
-                MenuItem::new("New File")
+                menu_item(icons_on, "New File")
                     .shortcut("Ctrl+Alt+N")
                     .on_select(|s: &mut Ui| {
                         s.context_menu = None;
@@ -699,7 +771,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .item(
-                MenuItem::new("Paste")
+                menu_item(icons_on, "Paste")
                     .shortcut("Ctrl+V")
                     .on_select(|s: &mut Ui| {
                         actions::paste(s);
@@ -708,7 +780,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             )
             .separator()
             .item(
-                MenuItem::new("Select All")
+                menu_item(icons_on, "Select All")
                     .shortcut("Ctrl+A")
                     .on_select(|s: &mut Ui| {
                         s.pane_mut().select_all();
@@ -716,7 +788,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .item(
-                MenuItem::new("Refresh")
+                menu_item(icons_on, "Refresh")
                     .shortcut("F5")
                     .on_select(|s: &mut Ui| {
                         actions::refresh(s);
@@ -726,7 +798,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             .separator()
             .group_label("View")
             .item(
-                MenuItem::new("Grid")
+                menu_item(icons_on, "Grid")
                     .shortcut("Ctrl+1")
                     .checked(matches!(s.pane().view, tally_core::config::ViewMode::Grid))
                     .on_select(|s: &mut Ui| {
@@ -735,7 +807,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .item(
-                MenuItem::new("List")
+                menu_item(icons_on, "List")
                     .shortcut("Ctrl+2")
                     .checked(matches!(s.pane().view, tally_core::config::ViewMode::List))
                     .on_select(|s: &mut Ui| {
@@ -744,7 +816,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .item(
-                MenuItem::new("Columns")
+                menu_item(icons_on, "Columns")
                     .shortcut("Ctrl+3")
                     .checked(matches!(
                         s.pane().view,
@@ -757,7 +829,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             )
             .group_label("Sort")
             .item(
-                MenuItem::new("Name")
+                menu_item(icons_on, "Name")
                     .checked(s.pane().sort.key == tally_core::entry::SortKey::Name)
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Name);
@@ -765,7 +837,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .item(
-                MenuItem::new("Type")
+                menu_item(icons_on, "Type")
                     .checked(s.pane().sort.key == tally_core::entry::SortKey::Type)
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Type);
@@ -773,7 +845,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .item(
-                MenuItem::new("Size")
+                menu_item(icons_on, "Size")
                     .checked(s.pane().sort.key == tally_core::entry::SortKey::Size)
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Size);
@@ -781,7 +853,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .item(
-                MenuItem::new("Date Modified")
+                menu_item(icons_on, "Date Modified")
                     .checked(s.pane().sort.key == tally_core::entry::SortKey::Modified)
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Modified);
@@ -790,7 +862,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             )
             .separator()
             .item(
-                MenuItem::new("Open Terminal Here")
+                menu_item(icons_on, "Open Terminal Here")
                     .shortcut("F4")
                     .on_select(|s: &mut Ui| {
                         let location = s.pane().location.clone();
@@ -800,45 +872,49 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         s.context_menu = None;
                     }),
             )
-            .item(MenuItem::new("Scripts…").on_select(|s: &mut Ui| {
+            .item(menu_item(icons_on, "Scripts…").on_select(|s: &mut Ui| {
                 actions::open_scripts_dialog(s);
                 s.context_menu = None;
             }))
             .separator()
             .item(
-                MenuItem::new("Settings")
+                menu_item(icons_on, "Settings")
                     .shortcut("Ctrl+,")
                     .on_select(|s: &mut Ui| {
                         actions::show_settings(s, None);
                         s.context_menu = None;
                     }),
             );
-        if s.pane().location.is_trash() {
-            menu = menu.item(
-                MenuItem::new("Empty Trash")
-                    .danger(true)
-                    .on_select(|s: &mut Ui| {
-                        actions::empty_trash(s);
-                        s.context_menu = None;
-                    }),
-            );
+        if s.pane().location.is_trash() && !s.pane().entries.is_empty() {
+            menu = menu.item(menu_item(icons_on, "Empty Trash").danger(true).on_select(
+                |s: &mut Ui| {
+                    actions::empty_trash(s);
+                    s.context_menu = None;
+                },
+            ));
         }
         if s.pane().location.is_recent() {
-            menu = menu.item(MenuItem::new("Clear Recent…").on_select(|s: &mut Ui| {
-                actions::clear_recent(s);
-                s.context_menu = None;
-            }));
+            menu = menu.item(
+                menu_item(icons_on, "Clear Recent…").on_select(|s: &mut Ui| {
+                    actions::clear_recent(s);
+                    s.context_menu = None;
+                }),
+            );
         }
         if s.pane().location.is_archive() {
             menu = menu
-                .item(MenuItem::new("Extract All Here").on_select(|s: &mut Ui| {
-                    actions::extract_here(s);
-                    s.context_menu = None;
-                }))
-                .item(MenuItem::new("Extract All To…").on_select(|s: &mut Ui| {
-                    actions::extract_to_dialog(s);
-                    s.context_menu = None;
-                }));
+                .item(
+                    menu_item(icons_on, "Extract All Here").on_select(|s: &mut Ui| {
+                        actions::extract_here(s);
+                        s.context_menu = None;
+                    }),
+                )
+                .item(
+                    menu_item(icons_on, "Extract All To…").on_select(|s: &mut Ui| {
+                        actions::extract_to_dialog(s);
+                        s.context_menu = None;
+                    }),
+                );
         }
     }
     menu.build(k, layer);

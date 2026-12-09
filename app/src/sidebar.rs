@@ -144,7 +144,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         )
         .row(TreeItem::file)
         .on_select(|s: &mut Ui, id, tx| {
-            s.navigate(Location::local(std::path::PathBuf::from(id)), true);
+            s.navigate(Location::local(std::path::PathBuf::from(id)));
             tx.blur();
         })
         .build(s, k)
@@ -269,7 +269,7 @@ fn nav_row_selected(
         .height(height)
         .selected(selected)
         .on_select(move |s: &mut Ui, tx| {
-            s.navigate(location.clone(), true);
+            s.navigate(location.clone());
             tx.blur();
         })
         .build(k);
@@ -408,7 +408,7 @@ pub fn open_drive(s: &mut Ui, drive: Drive) {
         return;
     }
     if let Some(mountpoint) = drive.mountpoint.clone() {
-        s.navigate(Location::local(mountpoint), true);
+        s.navigate(Location::local(mountpoint));
         return;
     }
     actions::mount_drive_async(s, drive);

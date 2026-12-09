@@ -104,7 +104,6 @@ pub struct Pane {
     pub search_backup: Option<Vec<Entry>>,
     pub miller: Vec<MillerColumn>,
     pub thumbnails: HashMap<PathBuf, Option<Image>>,
-    pub requested_thumbs: HashSet<PathBuf>,
     pub folder_sizes: HashMap<PathBuf, (Option<u64>, Option<u64>)>,
     pub sizes_requested: HashSet<PathBuf>,
     pub scroll_to_cursor: bool,
@@ -113,6 +112,14 @@ pub struct Pane {
     pub miller_scroll_end: bool,
     pub miller_active: usize,
     pub miller_pending: Option<(PathBuf, Instant)>,
+}
+
+pub fn location_exists(location: &Location) -> bool {
+    match location {
+        Location::Local(path) => path.is_dir(),
+        Location::Archive(archive) => archive.source.is_file(),
+        _ => true,
+    }
 }
 
 impl Pane {
@@ -141,7 +148,6 @@ impl Pane {
             search_backup: None,
             miller: Vec::new(),
             thumbnails: HashMap::new(),
-            requested_thumbs: HashSet::new(),
             folder_sizes: HashMap::new(),
             sizes_requested: HashSet::new(),
             scroll_to_cursor: false,
@@ -218,7 +224,11 @@ impl Pane {
     }
 
     pub fn miller_wanted(&self) -> Option<PathBuf> {
-        if self.view != ViewMode::Miller || self.search.is_some() || self.selection.len() > 1 {
+        if self.view != ViewMode::Miller
+            || self.search.is_some()
+            || self.selection.len() > 1
+            || !self.location.is_native()
+        {
             return None;
         }
         let cursor = self.cursor.as_ref()?;
@@ -262,6 +272,7 @@ impl Pane {
         self.location = column.location.clone();
         self.entries = column.entries.clone();
         self.loading = column.loading;
+        self.history_replace_current();
         self.error = None;
         self.selection.clear();
         self.cursor = None;
@@ -285,7 +296,7 @@ impl Pane {
         self.select_only(path);
     }
 
-    pub fn miller_enter(&mut self, config: &Config) -> bool {
+    pub fn miller_enter(&mut self) -> bool {
         let Some(cursor) = self.cursor.clone() else {
             return false;
         };
@@ -306,7 +317,6 @@ impl Pane {
             self.select_only(first);
         }
         self.miller_scroll_end = true;
-        self.request_thumbs(config);
         true
     }
 
@@ -327,7 +337,7 @@ impl Pane {
         true
     }
 
-    pub fn miller_listed(&mut self, id: u64, mut entries: Vec<Entry>, config: &Config) {
+    pub fn miller_listed(&mut self, id: u64, mut entries: Vec<Entry>) {
         tally_core::entry::sort_entries(&mut entries, self.sort);
         let Some(position) = self.miller.iter().position(|c| c.id == id) else {
             return;
@@ -347,10 +357,86 @@ impl Pane {
                 self.select_only(first);
             }
         }
-        self.request_thumbs(config);
+    }
+
+    pub fn history_push(&mut self, location: Location) {
+        if self.history.get(self.history_index) == Some(&location) {
+            return;
+        }
+        self.history.truncate(self.history_index + 1);
+        self.history.push(location);
+        self.history_index = self.history.len() - 1;
+    }
+
+    pub fn history_replace_current(&mut self) {
+        let index = self.history_index.min(self.history.len().saturating_sub(1));
+        match self.history.get_mut(index) {
+            Some(slot) => *slot = self.location.clone(),
+            None => self.history.push(self.location.clone()),
+        }
+        self.history_index = index;
+        if index > 0 && self.history[index - 1] == self.location {
+            self.history.remove(index);
+            self.history_index = index - 1;
+        } else if self.history.get(index + 1) == Some(&self.location) {
+            self.history.remove(index + 1);
+        }
+    }
+
+    pub fn history_step(&mut self, forward: bool, exists: impl Fn(&Location) -> bool) -> bool {
+        loop {
+            let candidate = if forward {
+                self.history_index + 1
+            } else {
+                match self.history_index.checked_sub(1) {
+                    Some(index) => index,
+                    None => return false,
+                }
+            };
+            let Some(target) = self.history.get(candidate).cloned() else {
+                return false;
+            };
+            if target == self.location || !exists(&target) {
+                self.history.remove(candidate);
+                if !forward {
+                    self.history_index -= 1;
+                }
+                continue;
+            }
+            self.history_index = candidate;
+            let same_archive = matches!(
+                (&self.location, &target),
+                (Location::Archive(a), Location::Archive(b)) if a.source == b.source
+            );
+            if !same_archive {
+                self.archive_password = None;
+            }
+            self.location = target;
+            self.selection.clear();
+            self.cursor = None;
+            self.anchor = None;
+            self.pending_selection.clear();
+            self.clear_search_state();
+            self.filter = None;
+            return true;
+        }
     }
 
     pub fn apply_listing(&mut self, listing: Listing, config: &Config) {
+        if listing.location != self.location {
+            let id = self.id;
+            if let Some(column) = self
+                .miller
+                .iter_mut()
+                .find(|c| c.id == id && c.location == listing.location)
+            {
+                let mut entries = listing.entries;
+                tally_core::entry::sort_entries(&mut entries, self.sort);
+                column.entries = entries;
+                column.loading = false;
+            }
+            return;
+        }
         self.loading = false;
         self.error = listing.error.clone();
         self.entries = listing.entries;
@@ -400,7 +486,6 @@ impl Pane {
                 }
             }
         }
-        self.request_thumbs(config);
         self.request_sizes(config);
     }
 
@@ -564,19 +649,6 @@ impl Pane {
         self.selection.clear();
         self.cursor = None;
         self.anchor = None;
-    }
-
-    pub fn request_thumbs(&mut self, config: &Config) {
-        if !matches!(self.view, ViewMode::Grid | ViewMode::Miller) {
-            return;
-        }
-        let _policy = config.thumbnails.policy;
-        for entry in self.entries.iter() {
-            if entry.is_dir_like() || self.requested_thumbs.contains(&entry.path) {
-                continue;
-            }
-            self.requested_thumbs.insert(entry.path.clone());
-        }
     }
 
     pub fn request_sizes(&mut self, config: &Config) {
@@ -1087,7 +1159,7 @@ impl Ui {
         None
     }
 
-    pub fn navigate(&mut self, location: Location, push: bool) {
+    pub fn navigate(&mut self, location: Location) {
         let config = self.services.config();
         let (location, select) = match &location {
             Location::Local(path) if path.is_file() => {
@@ -1122,15 +1194,7 @@ impl Ui {
         self.search_edit.focused = false;
         self.focus = FocusArea::View;
         let pane = self.pane_mut();
-        if push {
-            if pane.history_index + 1 < pane.history.len() {
-                pane.history.truncate(pane.history_index + 1);
-            }
-            pane.history.push(location.clone());
-            pane.history_index = pane.history.len() - 1;
-        } else if let Some(current) = pane.history.get_mut(pane.history_index) {
-            *current = location.clone();
-        }
+        pane.history_push(location.clone());
         let keep_password = matches!(
             (&pane.location, &location),
             (Location::Archive(a), Location::Archive(b)) if a.source == b.source
@@ -1149,12 +1213,10 @@ impl Ui {
         pane.filter = None;
         pane.loading = true;
         let config_limit = config.advanced.recent_locations;
-        let recent = {
-            let mut state = self.services.state.lock();
-            state.remember_location(&location, config_limit);
-            state.recent_locations.clone()
-        };
-        let _ = recent;
+        self.services
+            .state
+            .lock()
+            .remember_location(&location, config_limit);
         self.services.save_state();
         if self.window_size[0] < 760.0 {
             self.sidebar_open = false;
@@ -1164,48 +1226,25 @@ impl Ui {
     }
 
     pub fn go_back(&mut self) {
-        let pane = self.pane_mut();
-        if pane.history_index == 0 {
-            return;
-        }
-        pane.history_index -= 1;
-        let target = pane.history[pane.history_index].clone();
-        if !matches!((&pane.location, &target), (Location::Archive(a), Location::Archive(b)) if a.source == b.source)
-        {
-            pane.archive_password = None;
-        }
-        pane.location = target;
-        pane.selection.clear();
-        pane.cursor = None;
-        pane.clear_search_state();
-        pane.filter = None;
-        self.start_listing();
-        self.update_window_info();
+        self.history_go(false);
     }
 
     pub fn go_forward(&mut self) {
-        let pane = self.pane_mut();
-        if pane.history_index + 1 >= pane.history.len() {
+        self.history_go(true);
+    }
+
+    fn history_go(&mut self, forward: bool) {
+        self.inline_edit = None;
+        if !self.pane_mut().history_step(forward, location_exists) {
             return;
         }
-        pane.history_index += 1;
-        let target = pane.history[pane.history_index].clone();
-        if !matches!((&pane.location, &target), (Location::Archive(a), Location::Archive(b)) if a.source == b.source)
-        {
-            pane.archive_password = None;
-        }
-        pane.location = target;
-        pane.selection.clear();
-        pane.cursor = None;
-        pane.clear_search_state();
-        pane.filter = None;
         self.start_listing();
         self.update_window_info();
     }
 
     pub fn go_up(&mut self) {
         if let Some(parent) = self.pane().location.parent() {
-            self.navigate(parent, true);
+            self.navigate(parent);
         }
     }
 
@@ -1419,5 +1458,327 @@ impl Ui {
         }
         self.start_listing();
         self.update_window_info();
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use tally_core::listing::{ListOptions, list};
+
+    const STEPS: usize = 400;
+
+    struct Harness {
+        pane: Pane,
+        config: Config,
+        root: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    fn tree() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for sub in ["a/b/c", "a/b/d", "a/e", "f/g", "h"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        std::fs::write(root.join("a/file.txt"), "x").unwrap();
+        (dir, root)
+    }
+
+    impl Harness {
+        fn new() -> Harness {
+            let (dir, root) = tree();
+            let mut config = Config::default();
+            config.views.miller_show_parents = true;
+            let mut pane = Pane::new(7, Location::local(root.clone()), &config);
+            pane.view = ViewMode::Miller;
+            let mut harness = Harness {
+                pane,
+                config,
+                root,
+                _dir: dir,
+            };
+            harness.reload();
+            harness
+        }
+
+        fn path(&self, rel: &str) -> Location {
+            Location::local(self.root.join(rel))
+        }
+
+        fn fill(&mut self) {
+            for column in &mut self.pane.miller {
+                let mut entries = list(&column.location, ListOptions::default()).entries;
+                tally_core::entry::sort_entries(&mut entries, self.pane.sort);
+                column.entries = entries;
+                column.loading = false;
+            }
+            let listing = list(&self.pane.location, ListOptions::default());
+            self.pane.apply_listing(listing, &self.config);
+            if self.pane.cursor.is_none() {
+                let first = self.pane.visible_entries().next().map(|e| e.path.clone());
+                if let Some(first) = first {
+                    self.pane.select_only(first);
+                }
+            }
+        }
+
+        fn reload(&mut self) {
+            self.pane.generation += 1;
+            self.pane.reset_miller(&self.config);
+            self.fill();
+            self.check();
+        }
+
+        fn navigate(&mut self, location: Location) {
+            self.pane.history_push(location.clone());
+            self.pane.location = location;
+            self.pane.selection.clear();
+            self.pane.cursor = None;
+            self.reload();
+        }
+
+        fn step(&mut self, forward: bool) -> bool {
+            let moved = self.pane.history_step(forward, location_exists);
+            if moved {
+                self.reload();
+            }
+            self.check();
+            moved
+        }
+
+        fn right(&mut self) -> bool {
+            let wanted = self.pane.miller_wanted();
+            if wanted.is_some() && wanted != self.pane.miller_child_path() {
+                self.pane.miller_set_child(wanted, &self.config);
+                self.fill_columns();
+            }
+            let entered = self.pane.miller_enter();
+            self.fill_columns();
+            self.check();
+            entered
+        }
+
+        fn left(&mut self) -> bool {
+            let moved = self.pane.miller_leave();
+            self.fill_columns();
+            self.check();
+            moved
+        }
+
+        fn fill_columns(&mut self) {
+            for column in &mut self.pane.miller {
+                if column.loading {
+                    let mut entries = list(&column.location, ListOptions::default()).entries;
+                    tally_core::entry::sort_entries(&mut entries, self.pane.sort);
+                    column.entries = entries;
+                    column.loading = false;
+                }
+            }
+            if self.pane.miller_active < self.pane.miller.len() && self.pane.cursor.is_none() {
+                self.pane.entries = self.pane.miller[self.pane.miller_active].entries.clone();
+                self.pane.rebuild_rows();
+                let first = self.pane.visible_entries().next().map(|e| e.path.clone());
+                if let Some(first) = first {
+                    self.pane.select_only(first);
+                }
+            }
+        }
+
+        fn check(&self) {
+            let pane = &self.pane;
+            assert!(!pane.history.is_empty());
+            assert!(pane.history_index < pane.history.len());
+            assert_eq!(pane.history[pane.history_index], pane.location);
+            assert!(pane.history.windows(2).all(|w| w[0] != w[1]));
+            assert!(!pane.miller.is_empty());
+            assert!(pane.miller_active < pane.miller.len());
+            assert!(pane.miller.len() <= pane.miller_active + 2);
+            assert_eq!(pane.miller[pane.miller_active].location, pane.location);
+            for pair in pane.miller.windows(2) {
+                assert_eq!(pair[1].location.parent().as_ref(), Some(&pair[0].location));
+            }
+            for column in &pane.miller {
+                assert!(column.location.native_path().unwrap().is_absolute());
+            }
+        }
+    }
+
+    #[test]
+    fn back_and_forward_walk_one_entry_per_press() {
+        let mut h = Harness::new();
+        let stops = ["a", "a/b", "f", "h", "a/e"];
+        let mut visited = vec![h.pane.location.clone()];
+        for stop in stops {
+            h.navigate(h.path(stop));
+            visited.push(h.pane.location.clone());
+        }
+        for expected in visited.iter().rev().skip(1) {
+            assert!(h.step(false));
+            assert_eq!(&h.pane.location, expected);
+        }
+        for _ in 0..STEPS {
+            assert!(!h.step(false));
+            assert_eq!(h.pane.history_index, 0);
+            assert_eq!(h.pane.location, visited[0]);
+        }
+        for expected in visited.iter().skip(1) {
+            assert!(h.step(true));
+            assert_eq!(&h.pane.location, expected);
+        }
+        for _ in 0..STEPS {
+            assert!(!h.step(true));
+            assert_eq!(h.pane.history_index, visited.len() - 1);
+        }
+    }
+
+    #[test]
+    fn miller_moves_keep_history_length_and_back_target() {
+        let mut h = Harness::new();
+        h.navigate(h.path("a"));
+        let length = h.pane.history.len();
+        let index = h.pane.history_index;
+        for _ in 0..50 {
+            h.right();
+            h.left();
+        }
+        assert_eq!(h.pane.history.len(), length);
+        assert_eq!(h.pane.history_index, index);
+        h.pane
+            .miller_select(h.pane.miller_active, h.root.join("a/b"));
+        assert!(h.right());
+        assert!(h.right());
+        assert_eq!(h.pane.history.len(), length);
+        assert!(h.step(false));
+        assert_eq!(h.pane.location, Location::local(h.root.clone()));
+        assert!(h.step(true));
+        assert_eq!(h.pane.history[h.pane.history_index], h.pane.location);
+    }
+
+    #[test]
+    fn moving_back_to_a_neighbour_does_not_leave_duplicates() {
+        let mut h = Harness::new();
+        h.navigate(h.path("a"));
+        assert_eq!(h.pane.history.len(), 2);
+        assert!(h.left());
+        assert_eq!(h.pane.location, Location::local(h.root.clone()));
+        assert_eq!(h.pane.history, vec![Location::local(h.root.clone())]);
+        assert_eq!(h.pane.history_index, 0);
+    }
+
+    #[test]
+    fn deleted_folders_are_pruned_from_history() {
+        let mut h = Harness::new();
+        for stop in ["a", "a/b", "f", "h"] {
+            h.navigate(h.path(stop));
+        }
+        std::fs::remove_dir_all(h.root.join("a/b")).unwrap();
+        std::fs::remove_dir_all(h.root.join("f")).unwrap();
+        assert!(h.step(false));
+        assert_eq!(h.pane.location, h.path("a"));
+        assert!(!h.pane.history.contains(&h.path("f")));
+        assert!(!h.pane.history.contains(&h.path("a/b")));
+        assert!(h.step(false));
+        assert_eq!(h.pane.location, Location::local(h.root.clone()));
+        assert!(!h.step(false));
+        assert!(h.step(true));
+        assert_eq!(h.pane.location, h.path("a"));
+        assert!(h.step(true));
+        assert_eq!(h.pane.location, h.path("h"));
+        assert!(!h.step(true));
+    }
+
+    #[test]
+    fn all_missing_history_leaves_location_untouched() {
+        let mut h = Harness::new();
+        h.navigate(h.path("h"));
+        h.navigate(h.path("f"));
+        std::fs::remove_dir_all(h.root.join("h")).unwrap();
+        h.pane.history[0] = Location::local(h.root.join("gone"));
+        assert!(!h.step(false));
+        assert_eq!(h.pane.location, h.path("f"));
+        assert_eq!(h.pane.history.len(), 1);
+        assert_eq!(h.pane.history_index, 0);
+    }
+
+    #[test]
+    fn mixed_navigation_keeps_every_invariant() {
+        let mut h = Harness::new();
+        let targets = ["a", "a/b", "a/b/c", "f", "f/g", "h", "a/e"];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..STEPS {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            match seed % 6 {
+                0 => {
+                    let target = targets[(seed >> 8) as usize % targets.len()];
+                    h.navigate(h.path(target));
+                }
+                1 => {
+                    h.step(false);
+                }
+                2 => {
+                    h.step(true);
+                }
+                3 => {
+                    h.right();
+                }
+                4 => {
+                    h.left();
+                }
+                _ => {
+                    let count = h.pane.visible_entries().count();
+                    if count > 0 {
+                        let pick = h
+                            .pane
+                            .visible_entries()
+                            .nth((seed >> 12) as usize % count)
+                            .map(|e| e.path.clone());
+                        if let Some(pick) = pick {
+                            h.pane.miller_select(h.pane.miller_active, pick);
+                        }
+                    }
+                }
+            }
+            h.check();
+        }
+    }
+
+    #[test]
+    fn listing_for_a_location_left_behind_does_not_replace_entries() {
+        let mut h = Harness::new();
+        h.navigate(h.path("a/b"));
+        let previous = h.pane.location.clone();
+        assert!(h.left());
+        let before: Vec<_> = h.pane.entries.iter().map(|e| e.path.clone()).collect();
+        let stale = list(&previous, ListOptions::default());
+        h.pane.apply_listing(stale, &h.config);
+        let after: Vec<_> = h.pane.entries.iter().map(|e| e.path.clone()).collect();
+        assert_eq!(before, after);
+        assert_eq!(h.pane.location, h.path("a"));
+        h.check();
+    }
+
+    #[test]
+    fn eager_child_is_never_requested_outside_native_folders() {
+        let mut h = Harness::new();
+        h.navigate(h.path("a"));
+        assert!(h.pane.miller_wanted().is_some() || h.pane.cursor.is_some());
+        h.pane.location = Location::Trash;
+        assert_eq!(h.pane.miller_wanted(), None);
+        h.pane.location = Location::Recent;
+        assert_eq!(h.pane.miller_wanted(), None);
+    }
+
+    #[test]
+    fn left_stops_at_the_filesystem_root() {
+        let mut pane = Pane::new(9, Location::local("/"), &Config::default());
+        pane.view = ViewMode::Miller;
+        pane.reset_miller(&Config::default());
+        assert_eq!(pane.miller.len(), 1);
+        assert!(!pane.miller_leave());
+        assert_eq!(pane.location, Location::local("/"));
+        assert_eq!(pane.location.parent(), None);
     }
 }

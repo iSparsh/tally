@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -696,18 +695,6 @@ pub fn location_for_bookmark(bookmark: &Bookmark) -> Location {
             label: bookmark.label.clone(),
         }
     }
-}
-
-pub fn bookmark_for(location: &Location) -> Bookmark {
-    let uri = location.uri();
-    Bookmark {
-        uri,
-        label: location.title(),
-    }
-}
-
-pub fn env_program(env: &str) -> Option<OsString> {
-    std::env::var_os(env)
 }
 
 #[cfg(test)]

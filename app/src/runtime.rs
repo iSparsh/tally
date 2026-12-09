@@ -147,11 +147,11 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                 }) {
                     actions::ensure_sizes(s);
                 }
-            } else {
+            } else if s.find_pane(pane).is_none() {
                 for tab in &mut s.tabs {
                     for owner in &mut tab.panes {
                         if owner.miller.iter().any(|c| c.id == pane) {
-                            owner.miller_listed(pane, listing.entries, &config);
+                            owner.miller_listed(pane, listing.entries);
                             return;
                         }
                     }
@@ -440,7 +440,7 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .or_else(|| args.as_str())
                 .ok_or("missing path")?;
             let location = Location::from_input(path, s.pane().location.native_path());
-            s.navigate(location, true);
+            s.navigate(location);
             Ok(serde_json::json!({ "location": s.pane().location.display_path() }))
         }
         "select" => {

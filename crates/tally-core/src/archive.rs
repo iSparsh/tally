@@ -56,13 +56,6 @@ impl ArchiveFormat {
                 | ArchiveFormat::TarZst
         )
     }
-
-    pub fn is_single_stream(self) -> bool {
-        matches!(
-            self,
-            ArchiveFormat::Gzip | ArchiveFormat::Bzip2 | ArchiveFormat::Xz | ArchiveFormat::Zstd
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,10 +436,6 @@ pub fn find_member<'a>(catalog: &'a Catalog, inner: &[String], name: &str) -> Op
         .find(|m| m.path == full || m.path.trim_end_matches('/') == full)
 }
 
-pub fn member_path(location: &ArchiveLocation) -> String {
-    location.inner.join("/")
-}
-
 fn sanitize_extract_path(dest: &Path, name: &str) -> Result<PathBuf> {
     let mut out = dest.to_path_buf();
     for component in Path::new(name).components() {
@@ -500,59 +489,6 @@ pub fn extract_member_to_temp(
 
 fn sanitize_filename(name: &str) -> String {
     name.rsplit('/').next().unwrap_or(name).to_string()
-}
-
-pub fn read_member_text(
-    location: &ArchiveLocation,
-    name: &str,
-    password: Option<&str>,
-    max: usize,
-) -> Result<String> {
-    let catalog = catalog_with_password(&location.source, password)?;
-    let member =
-        find_member(&catalog, &location.inner, name).context("the archive member is missing")?;
-    match catalog.format {
-        ArchiveFormat::Zip => {
-            let file = File::open(&catalog.source)?;
-            let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
-            let mut entry = archive.by_index(member.index)?;
-            let mut buf = Vec::new();
-            entry.by_ref().take(max as u64).read_to_end(&mut buf)?;
-            Ok(String::from_utf8_lossy(&buf).into_owned())
-        }
-        f if f.is_tar() => {
-            let file = File::open(&catalog.source)?;
-            let reader: Box<dyn Read> = match f {
-                ArchiveFormat::Tar => Box::new(BufReader::new(file)),
-                ArchiveFormat::TarGz => {
-                    Box::new(flate2::read::GzDecoder::new(BufReader::new(file)))
-                }
-                ArchiveFormat::TarBz2 => {
-                    Box::new(bzip2::read::BzDecoder::new(BufReader::new(file)))
-                }
-                ArchiveFormat::TarXz => Box::new(xz2::read::XzDecoder::new(BufReader::new(file))),
-                ArchiveFormat::TarZst => {
-                    Box::new(zstd::stream::read::Decoder::new(BufReader::new(file))?)
-                }
-                _ => unreachable!(),
-            };
-            let mut archive = tar::Archive::new(reader);
-            for (i, entry) in archive.entries()?.enumerate() {
-                if i == member.index {
-                    let mut entry = entry?;
-                    let mut buf = Vec::new();
-                    entry.by_ref().take(max as u64).read_to_end(&mut buf)?;
-                    return Ok(String::from_utf8_lossy(&buf).into_owned());
-                }
-            }
-            bail!("the archive member is missing")
-        }
-        _ => {
-            let temp = extract_member_to_temp(location, name, password)?;
-            let bytes = fs::read(temp)?;
-            Ok(String::from_utf8_lossy(&bytes[..bytes.len().min(max)]).into_owned())
-        }
-    }
 }
 
 pub fn extract(

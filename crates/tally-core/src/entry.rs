@@ -4,7 +4,7 @@ use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use chrono::{DateTime, Datelike, Local, TimeZone};
+use chrono::{DateTime, Datelike, Local};
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -178,14 +178,6 @@ impl Entry {
             real_path: None,
             error: None,
         }
-    }
-
-    pub fn from_virtual(path: PathBuf, real: PathBuf, modified: Option<SystemTime>) -> Entry {
-        let mut entry = Entry::from_path(&real, true);
-        entry.real_path = Some(real);
-        entry.path = path;
-        entry.modified = modified.or(entry.modified);
-        entry
     }
 
     fn apply_metadata(&mut self, meta: &Metadata) {
@@ -778,35 +770,12 @@ pub fn format_time(
     }
 }
 
-pub fn format_short_time(time: Option<SystemTime>, clock: crate::config::TimeFormat) -> String {
-    let Some(time) = time else {
-        return String::new();
-    };
-    let dt: DateTime<Local> = time.into();
-    match clock {
-        crate::config::TimeFormat::H24 => dt.format("%H:%M").to_string(),
-        crate::config::TimeFormat::H12 => dt.format("%-I:%M %p").to_string(),
-    }
-}
-
 pub fn system_time_from_unix(secs: i64) -> Option<SystemTime> {
     if secs >= 0 {
         SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs as u64))
     } else {
         SystemTime::UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(secs.unsigned_abs()))
     }
-}
-
-pub fn local_datetime(time: Option<SystemTime>) -> Option<DateTime<Local>> {
-    time.map(|t| t.into())
-}
-
-pub fn start_of_day(now: DateTime<Local>, days_ago: i64) -> DateTime<Local> {
-    let date = now.date_naive() - chrono::Duration::days(days_ago);
-    Local
-        .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
-        .single()
-        .unwrap_or(now)
 }
 
 #[cfg(test)]
@@ -829,6 +798,7 @@ mod tests {
 
     #[test]
     fn date_buckets_follow_local_calendar() {
+        use chrono::TimeZone;
         let now = Local.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap();
         let today = now - chrono::Duration::hours(2);
         let yesterday = now - chrono::Duration::days(1);

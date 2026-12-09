@@ -98,17 +98,7 @@ pub struct ActionSpec {
     pub args: Option<String>,
 }
 
-impl ActionSpec {
-    pub fn simple(id: &str, label: &str, category: &str) -> ActionSpec {
-        ActionSpec {
-            id: id.into(),
-            label: label.into(),
-            category: category.into(),
-            shortcut: None,
-            args: None,
-        }
-    }
-}
+impl ActionSpec {}
 
 pub fn parse_view(value: &str) -> Option<crate::config::ViewMode> {
     Some(match value.to_ascii_lowercase().as_str() {

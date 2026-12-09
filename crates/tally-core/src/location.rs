@@ -430,16 +430,6 @@ pub fn remote_label(uri: &str) -> String {
     }
 }
 
-pub fn is_archive_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst",
-        ".tzst", ".7z", ".rar", ".gz", ".bz2", ".xz", ".zst",
-    ]
-    .iter()
-    .any(|suffix| lower.ends_with(suffix))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

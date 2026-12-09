@@ -304,14 +304,6 @@ pub fn sort_hits(entries: &mut [Entry]) {
     });
 }
 
-pub fn relative_to_root(root: &Path, entry: &Entry) -> String {
-    entry
-        .path
-        .strip_prefix(root)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| entry.path.display().to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

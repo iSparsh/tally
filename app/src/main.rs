@@ -201,7 +201,7 @@ fn open_url(s: &mut Ui, url: &str, _tx: &mut Tx) {
     if let Some(path) = tally_core::location::uri_to_path(url) {
         actions::go_to_entry(s, &path);
     } else {
-        s.navigate(tally_core::location::Location::from_input(url, None), true);
+        s.navigate(tally_core::location::Location::from_input(url, None));
     }
 }
 
