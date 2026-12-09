@@ -1,5 +1,5 @@
 use rune::{Cx, El, TextEdit, el, row, text};
-use rune_kit::{IconButton, IconButtonVariant, Kit, PopupItem, PopupList, TextInput};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, PopupItem, PopupList, TextInput};
 use rune_theme_opencode::icons;
 
 use tally_core::config::TypingMode;
@@ -33,7 +33,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .shortcut("F9")
                             .pressed(s.sidebar_open)
                             .on_press(|s: &mut Ui| actions::toggle_sidebar(s))
-                            .build(&k),
+                            .build(k),
                     )
                 } else {
                     bar
@@ -46,7 +46,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     .shortcut("Alt+Left")
                     .disabled(pane.history_index == 0)
                     .on_press(|s: &mut Ui| s.go_back())
-                    .build(&k),
+                    .build(k),
             ),
             tally_core::config::ToolbarItem::Forward => bar.child(
                 IconButton::new(&icons::OUTLINE_ARROW_RIGHT)
@@ -55,7 +55,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     .shortcut("Alt+Right")
                     .disabled(pane.history_index + 1 >= pane.history.len())
                     .on_press(|s: &mut Ui| s.go_forward())
-                    .build(&k),
+                    .build(k),
             ),
             tally_core::config::ToolbarItem::Parent => {
                 if config.appearance.show_parent_button {
@@ -65,16 +65,16 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .help("Parent folder")
                             .shortcut("Alt+Up")
                             .on_press(|s: &mut Ui| s.go_up())
-                            .build(&k),
+                            .build(k),
                     )
                 } else {
                     bar
                 }
             }
-            tally_core::config::ToolbarItem::Location => bar.child(location_bar(s, &k)),
+            tally_core::config::ToolbarItem::Location => bar.child(location_bar(s, k)),
             tally_core::config::ToolbarItem::Search => {
                 if s.search_open {
-                    bar.child(search_field(s, &k))
+                    bar.child(search_field(s, k))
                 } else {
                     bar.child(
                         IconButton::new(&icons::MAGNIFYING_GLASS)
@@ -86,7 +86,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                                 s.focus = FocusArea::Search;
                                 s.search_edit.focused = true;
                             })
-                            .build(&k),
+                            .build(k),
                     )
                 }
             }
@@ -98,7 +98,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .help("New folder")
                             .shortcut("Ctrl+Shift+N")
                             .on_press(|s: &mut Ui| actions::new_folder(s))
-                            .build(&k),
+                            .build(k),
                     )
                 } else {
                     bar
@@ -111,7 +111,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Empty Trash")
                             .on_press(|s: &mut Ui| actions::empty_trash(s))
-                            .build(&k),
+                            .build(k),
                     )
                 } else {
                     bar
@@ -123,7 +123,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 } else {
                     display_shown = true;
                     if config.appearance.show_sort_button || config.appearance.show_view_switch {
-                        bar.child(crate::menus::display_trigger(s, &k, layer))
+                        bar.child(crate::menus::display_trigger(s, k, layer))
                     } else {
                         bar
                     }
@@ -148,14 +148,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                                 "File operations"
                             })
                             .on_press(|s: &mut Ui| s.operations_open = !s.operations_open)
-                            .build(&k),
+                            .build(k),
                     )
                 } else {
                     bar
                 }
             }
             tally_core::config::ToolbarItem::Menu => {
-                bar.child(crate::menus::main_trigger(s, &k, layer))
+                bar.child(crate::menus::main_trigger(s, k, layer))
             }
         };
     }
@@ -178,15 +178,17 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     edit.focus = edit.text.len();
                 }
             })
-            .build(&k, layer);
+            .build(k, layer);
+    }
+    if config.appearance.show_window_close && !crate::view::tab_bar_shown(s) {
+        bar = bar.child(crate::view::window_close(k));
     }
     bar
 }
 
 fn location_bar(s: &Ui, k: &Kit) -> El {
     let config = s.services.config();
-    if s.location_edit.is_some() {
-        let edit = s.location_edit.as_ref().unwrap();
+    if let Some(edit) = s.location_edit.as_ref() {
         let field = TextInput::new(edit)
             .placeholder("Type a path or location")
             .leading_icon(&icons::FOLDER)
@@ -307,36 +309,23 @@ fn search_field(s: &Ui, k: &Kit) -> El {
         .placeholder(placeholder)
         .leading_icon(&icons::MAGNIFYING_GLASS)
         .clear_button()
-        .trailing({
-            let (label, help) = match s.search_scope {
-                TypingMode::Search => ("+ subfolders", "Searching this folder and below"),
-                TypingMode::Filter => ("In folder", "Filtering this folder"),
-                TypingMode::TypeAhead => ("Names", "Selecting names"),
-            };
-            let chip = el()
-                .h(20.0)
-                .px(6.0)
-                .center()
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02)
-                .hover(k.c.hover)
-                .help(help)
+        .trailing(
+            IconButton::new(&icons::FILE_TREE)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .pressed(s.search_scope == TypingMode::Search)
+                .help("Include subfolders")
                 .on_press(|s: &mut Ui| {
-                    let next = match s.search_scope {
-                        TypingMode::Search => TypingMode::Filter,
-                        TypingMode::Filter => TypingMode::TypeAhead,
-                        TypingMode::TypeAhead => TypingMode::Search,
+                    let next = if s.search_scope == TypingMode::Search {
+                        TypingMode::Filter
+                    } else {
+                        TypingMode::Search
                     };
                     actions::set_search_scope(s, next);
                     s.search_edit.focused = true;
                 })
-                .child(
-                    text(label)
-                        .font(rune::TextStyle::new(11.0, 530.0))
-                        .color(k.c.text_muted),
-                );
-            chip
-        })
+                .build(k),
+        )
         .on_edit(|s: &mut Ui| &mut s.search_edit)
         .on_change(|s: &mut Ui, _| actions::run_search(s))
         .on_submit(|s: &mut Ui, _| {
@@ -377,12 +366,12 @@ fn commit_location(s: &mut Ui) {
         return;
     }
     let location = Location::from_input(&input, s.pane().location.native_path());
-    if let Location::Local(path) = &location {
-        if path.is_file() {
-            actions::go_to_entry(s, path);
-            s.focus = FocusArea::View;
-            return;
-        }
+    if let Location::Local(path) = &location
+        && path.is_file()
+    {
+        actions::go_to_entry(s, path);
+        s.focus = FocusArea::View;
+        return;
     }
     s.navigate(location, true);
     s.focus = FocusArea::View;
@@ -449,6 +438,34 @@ pub fn status_bar(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .items_center()
         .justify_between()
         .fill(k.c.bg_deep)
-        .child(text(status).font(k.ty.text_xsmall).color(k.c.text_muted))
+        .child(match &s.status_note {
+            Some(note) => status_note(k, note),
+            None => text(status).font(k.ty.text_xsmall).color(k.c.text_muted),
+        })
         .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted))
+}
+
+fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {
+    let reveal = note.reveal.clone();
+    row()
+        .key("status-note")
+        .h(20.0)
+        .px(4.0)
+        .gap(4.0)
+        .items_center()
+        .radius(k.radius.sm)
+        .hover(k.c.hover)
+        .cursor(rune::Cursor::Pointer)
+        .help("Show in Trash")
+        .on_press(move |s: &mut Ui| {
+            s.status_note = None;
+            s.navigate(tally_core::location::Location::Trash, true);
+            s.pending_select = reveal.clone();
+        })
+        .child(rune::icon(&icons::TRASH, 12.0).color(k.c.text_base))
+        .child(
+            text(note.text.clone())
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_base),
+        )
 }

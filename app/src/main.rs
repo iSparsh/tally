@@ -3,7 +3,6 @@ mod browser;
 mod clipboard;
 mod dialogs;
 mod glance;
-mod goto;
 mod ipc;
 mod keycaps;
 mod keys;
@@ -44,22 +43,22 @@ fn main() {
         println!("tally {}", tally_core::version());
         return;
     }
-    if let Some(pos) = args.iter().position(|a| a == "config") {
-        if args.get(pos + 1).map(String::as_str) == Some("validate") {
-            let path = args
-                .get(pos + 2)
-                .map(PathBuf::from)
-                .unwrap_or_else(tally_core::config::Config::path);
-            let diagnostics = tally_core::config::Config::validate(&path);
-            if diagnostics.is_empty() {
-                println!("{}: ok", path.display());
-            } else {
-                for d in diagnostics {
-                    println!("{:?}: {}: {}", d.severity, d.path, d.message);
-                }
+    if let Some(pos) = args.iter().position(|a| a == "config")
+        && args.get(pos + 1).map(String::as_str) == Some("validate")
+    {
+        let path = args
+            .get(pos + 2)
+            .map(PathBuf::from)
+            .unwrap_or_else(tally_core::config::Config::path);
+        let diagnostics = tally_core::config::Config::validate(&path);
+        if diagnostics.is_empty() {
+            println!("{}: ok", path.display());
+        } else {
+            for d in diagnostics {
+                println!("{:?}: {}: {}", d.severity, d.path, d.message);
             }
-            return;
         }
+        return;
     }
     if args.iter().any(|a| a == "--portal-only" || a == "--portal") {
         if let Err(e) = portal::run_daemon() {
@@ -146,10 +145,8 @@ fn main() {
         .as_deref()
         .map(|s| Location::from_input(s, None));
 
-    if initial.is_none() && !new_window {
-        if ipc::focus().is_ok() {
-            return;
-        }
+    if initial.is_none() && !new_window && ipc::focus().is_ok() {
+        return;
     }
     if initial.is_some() || new_window {
         let request = if new_window {
@@ -228,14 +225,14 @@ fn init_logging() {
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .with_target(false);
-    if std::env::var_os("JOURNAL_STREAM").is_some() {
-        if let Ok(journal) = tracing_journald::layer() {
-            let subscriber = tracing_subscriber::registry()
-                .with(EnvFilter::new(filter))
-                .with(journal);
-            let _ = subscriber.try_init();
-            return;
-        }
+    if std::env::var_os("JOURNAL_STREAM").is_some()
+        && let Ok(journal) = tracing_journald::layer()
+    {
+        let subscriber = tracing_subscriber::registry()
+            .with(EnvFilter::new(filter))
+            .with(journal);
+        let _ = subscriber.try_init();
+        return;
     }
     let subscriber = tracing_subscriber::registry()
         .with(EnvFilter::new(filter))

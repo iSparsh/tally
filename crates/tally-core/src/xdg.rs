@@ -72,10 +72,10 @@ impl UserDirs {
             ("Videos", &self.videos),
             ("Public", &self.public),
         ] {
-            if let Some(p) = dir {
-                if p.exists() {
-                    out.push((label.to_string(), p.clone()));
-                }
+            if let Some(p) = dir
+                && p.exists()
+            {
+                out.push((label.to_string(), p.clone()));
             }
         }
         out
@@ -189,7 +189,7 @@ pub fn write_bookmarks_to(path: &Path, bookmarks: &[Bookmark]) -> Result<()> {
     }
     let tmp = path.with_extension("bookmarks.tmp");
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -234,11 +234,25 @@ pub fn desktop_entries() -> Vec<AppEntry> {
             out.push(app);
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
 fn parse_desktop_entry(path: &Path) -> Option<AppEntry> {
+    parse_desktop_file(path, false)
+}
+
+pub fn desktop_entry(id: &str) -> Option<AppEntry> {
+    let file = format!("{}.desktop", id.strip_suffix(".desktop").unwrap_or(id));
+    let mut dirs = vec![data_home().join("applications")];
+    dirs.extend(data_dirs().iter().map(|d| d.join("applications")));
+    dirs.into_iter()
+        .map(|dir| dir.join(&file))
+        .find(|path| path.is_file())
+        .and_then(|path| parse_desktop_file(&path, true))
+}
+
+fn parse_desktop_file(path: &Path, include_hidden: bool) -> Option<AppEntry> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut in_entry = false;
     let mut map: BTreeMap<String, String> = BTreeMap::new();
@@ -259,8 +273,9 @@ fn parse_desktop_entry(path: &Path) -> Option<AppEntry> {
     if map.get("Type").is_none_or(|t| t != "Application") {
         return None;
     }
-    if map.get("Hidden").is_some_and(|v| v == "true")
-        || map.get("NoDisplay").is_some_and(|v| v == "true")
+    if !include_hidden
+        && (map.get("Hidden").is_some_and(|v| v == "true")
+            || map.get("NoDisplay").is_some_and(|v| v == "true"))
     {
         return None;
     }
@@ -294,11 +309,11 @@ pub fn apps_for(path: &Path, apps: &[AppEntry]) -> Vec<AppEntry> {
         matching = apps.to_vec();
     } else {
         let default = default_app(&mime);
-        if let Some(default) = default {
-            if let Some(pos) = matching.iter().position(|a| a.id == default) {
-                let app = matching.remove(pos);
-                matching.insert(0, app);
-            }
+        if let Some(default) = default
+            && let Some(pos) = matching.iter().position(|a| a.id == default)
+        {
+            let app = matching.remove(pos);
+            matching.insert(0, app);
         }
     }
     matching
@@ -328,10 +343,10 @@ pub fn detect_mime(path: &Path) -> String {
     if let Ok(mut file) = std::fs::File::open(path) {
         use std::io::Read;
         let mut buf = [0u8; 4096];
-        if let Ok(n) = file.read(&mut buf) {
-            if let Some(kind) = infer::get(&buf[..n]) {
-                return kind.mime_type().to_string();
-            }
+        if let Ok(n) = file.read(&mut buf)
+            && let Some(kind) = infer::get(&buf[..n])
+        {
+            return kind.mime_type().to_string();
         }
     }
     mime_guess::from_path(path)
@@ -340,29 +355,34 @@ pub fn detect_mime(path: &Path) -> String {
 }
 
 pub fn open_default(path: &Path) -> Result<()> {
-    let status = Command::new("gio")
-        .arg("open")
-        .arg(path)
+    if !path.is_dir() {
+        let mime = detect_mime(path);
+        let app = default_app(&mime)
+            .and_then(|id| desktop_entry(&id))
+            .or_else(|| desktop_entries().into_iter().find(|a| a.handles(&mime)));
+        if let Some(app) = app {
+            return launch_app(&app, &[path.to_path_buf()], path.parent());
+        }
+    }
+    spawn_detached("xdg-open", path.as_os_str())
+}
+
+fn spawn_detached(program: &str, arg: &std::ffi::OsStr) -> Result<()> {
+    Command::new(program)
+        .arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
-    match status {
-        Ok(_) => Ok(()),
-        Err(_) => {
-            Command::new("xdg-open")
-                .arg(path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("opening with xdg-open")?;
-            Ok(())
-        }
-    }
+        .spawn()
+        .with_context(|| format!("opening with {program}"))?;
+    Ok(())
 }
 
 pub fn open_uri(uri: &str) -> Result<()> {
+    if let Some(path) = uri.strip_prefix("file://") {
+        let path = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+        return open_default(Path::new(path.as_ref()));
+    }
     Command::new("gio")
         .arg("open")
         .arg(uri)
@@ -472,19 +492,17 @@ pub fn terminal_command(program: &str, args: &[String]) -> Command {
 }
 
 pub fn terminal() -> Option<Vec<String>> {
-    if let Ok(command) = std::env::var("TALLY_TERMINAL") {
-        if let Some(parts) = shlex::split(&command) {
-            if !parts.is_empty() {
-                return Some(parts);
-            }
-        }
+    if let Ok(command) = std::env::var("TALLY_TERMINAL")
+        && let Some(parts) = shlex::split(&command)
+        && !parts.is_empty()
+    {
+        return Some(parts);
     }
-    if let Ok(command) = std::env::var("TERMINAL") {
-        if let Some(parts) = shlex::split(&command) {
-            if !parts.is_empty() {
-                return Some(parts);
-            }
-        }
+    if let Ok(command) = std::env::var("TERMINAL")
+        && let Some(parts) = shlex::split(&command)
+        && !parts.is_empty()
+    {
+        return Some(parts);
     }
     for candidate in [
         "xdg-terminal-exec",

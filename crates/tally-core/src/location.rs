@@ -65,13 +65,13 @@ impl Location {
                 label: "Network".into(),
             };
         }
-        if let Some((scheme, _)) = input.split_once("://") {
-            if is_remote_scheme(scheme) {
-                return Location::Remote {
-                    uri: input.to_string(),
-                    label: remote_label(input),
-                };
-            }
+        if let Some((scheme, _)) = input.split_once("://")
+            && is_remote_scheme(scheme)
+        {
+            return Location::Remote {
+                uri: input.to_string(),
+                label: remote_label(input),
+            };
         }
         if let Some(rest) = input.strip_prefix("archive://") {
             let decoded = percent_decode_str(rest).decode_utf8_lossy().into_owned();
@@ -196,9 +196,7 @@ impl Location {
             }
             Location::Remote { uri, label } => {
                 let trimmed = uri.trim_end_matches('/');
-                let Some((scheme, rest)) = trimmed.split_once("://") else {
-                    return None;
-                };
+                let (scheme, rest) = trimmed.split_once("://")?;
                 let rest = rest.trim_end_matches('/');
                 match rest.rsplit_once('/') {
                     Some((parent, _)) if !parent.is_empty() => Some(Location::Remote {
@@ -293,16 +291,16 @@ pub fn local_breadcrumbs(path: &Path) -> Vec<(String, Location)> {
     let mut base = PathBuf::new();
     let mut rest: Vec<String> = Vec::new();
     let mut root_label = "/".to_string();
-    if let Some(home) = home {
-        if path.starts_with(&home) {
-            base = home.clone();
-            root_label = "Home".into();
-            if let Ok(tail) = path.strip_prefix(&home) {
-                rest = tail
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect();
-            }
+    if let Some(home) = home
+        && path.starts_with(&home)
+    {
+        base = home.clone();
+        root_label = "Home".into();
+        if let Ok(tail) = path.strip_prefix(&home) {
+            rest = tail
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
         }
     }
     if base.as_os_str().is_empty() {

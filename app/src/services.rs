@@ -25,8 +25,6 @@ use tally_core::state::State;
 use tally_core::thumbnails;
 use tally_core::trash;
 
-use walkdir;
-
 pub static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 const PALETTE_INDEX_CACHE: usize = 4;
@@ -204,7 +202,9 @@ pub struct Services {
     pub registry: Arc<Registry>,
     inboxes: Mutex<HashMap<u64, VecDeque<Event>>>,
     wakers: Mutex<HashMap<u64, rune::Waker>>,
+    dirty: Mutex<HashSet<u64>>,
     images: OnceLock<rune::ImageCache>,
+    frecency: OnceLock<SharedFrecency>,
     jobs: Sender<Job>,
     operations: Sender<OperationRequest>,
     thumb_pending: Mutex<HashSet<(PathBuf, bool)>>,
@@ -382,7 +382,9 @@ impl Services {
             registry: Arc::new(Registry::new()),
             inboxes: Mutex::new(HashMap::new()),
             wakers: Mutex::new(HashMap::new()),
+            dirty: Mutex::new(HashSet::new()),
             images: OnceLock::new(),
+            frecency: OnceLock::new(),
             jobs,
             operations,
             thumb_pending: Mutex::new(HashSet::new()),
@@ -437,13 +439,23 @@ impl Services {
         self.wakers.lock().remove(&window);
     }
 
+    pub fn take_dirty(&self, window: u64) -> bool {
+        self.dirty.lock().remove(&window)
+    }
+
     pub fn images(&self) -> &rune::ImageCache {
         self.images.get_or_init(Self::image_waker)
     }
 
     pub fn wake(&self) {
-        let wakers: Vec<rune::Waker> = self.wakers.lock().values().cloned().collect();
-        for waker in wakers {
+        let wakers: Vec<(u64, rune::Waker)> = self
+            .wakers
+            .lock()
+            .iter()
+            .map(|(id, waker)| (*id, waker.clone()))
+            .collect();
+        self.dirty.lock().extend(wakers.iter().map(|(id, _)| *id));
+        for (_, waker) in wakers {
             waker();
         }
     }
@@ -505,6 +517,7 @@ impl Services {
         self.state.lock().save();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_listing(
         &self,
         window: u64,
@@ -608,6 +621,37 @@ impl Services {
         control
     }
 
+    fn frecency(&self) -> SharedFrecency {
+        self.frecency
+            .get_or_init(|| {
+                let shared = SharedFrecency::default();
+                let dir = tally_core::config::cache_dir().join("frecency");
+                let opened = std::fs::create_dir_all(&dir)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|_| {
+                        fff_search::frecency::FrecencyTracker::open(&dir).map_err(Into::into)
+                    })
+                    .and_then(|tracker| shared.init(tracker).map_err(Into::into));
+                if let Err(error) = opened {
+                    tracing::warn!("file history at {}: {error}", dir.display());
+                }
+                shared
+            })
+            .clone()
+    }
+
+    pub fn track_open(&self, path: &Path) {
+        let frecency = self.frecency();
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            if let Ok(guard) = frecency.read()
+                && let Some(tracker) = guard.as_ref()
+            {
+                let _ = tracker.track_access(&path);
+            }
+        });
+    }
+
     fn palette_index(&self, root: &Path) -> Option<SharedFilePicker> {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let mut indexes = self.palette_indexes.lock();
@@ -624,7 +668,7 @@ impl Services {
             ..FilePickerOptions::default()
         };
         if let Err(error) =
-            FilePicker::new_with_shared_state(shared.clone(), SharedFrecency::default(), options)
+            FilePicker::new_with_shared_state(shared.clone(), self.frecency(), options)
         {
             tracing::warn!("palette index for {}: {error}", root.display());
             return None;
@@ -1237,7 +1281,7 @@ impl Services {
             },
             Operation::History { action, direction } => {
                 let result = match direction {
-                    HistoryDirection::Undo => action.reverse(&ctx),
+                    HistoryDirection::Undo => action.reverse(),
                     HistoryDirection::Redo => action.forward(&ctx),
                 };
                 history_direction = Some(direction);
@@ -1253,20 +1297,20 @@ impl Services {
             h.undo.push(action);
             h.redo.clear();
         }
-        if let Some(direction) = history_direction {
-            if let Some((_, action)) = self.history_pending.lock().remove(&id) {
-                if report.ok() {
-                    let mut h = self.history.lock();
-                    match direction {
-                        HistoryDirection::Undo => h.redo.push(action),
-                        HistoryDirection::Redo => h.undo.push(action),
-                    }
-                } else {
-                    let mut h = self.history.lock();
-                    match direction {
-                        HistoryDirection::Undo => h.undo.push(action),
-                        HistoryDirection::Redo => h.redo.push(action),
-                    }
+        if let Some(direction) = history_direction
+            && let Some((_, action)) = self.history_pending.lock().remove(&id)
+        {
+            if report.ok() {
+                let mut h = self.history.lock();
+                match direction {
+                    HistoryDirection::Undo => h.redo.push(action),
+                    HistoryDirection::Redo => h.undo.push(action),
+                }
+            } else {
+                let mut h = self.history.lock();
+                match direction {
+                    HistoryDirection::Undo => h.undo.push(action),
+                    HistoryDirection::Redo => h.redo.push(action),
                 }
             }
         }
@@ -1319,10 +1363,10 @@ fn folder_size(path: &Path, limit: u64) -> (Option<u64>, Option<u64>) {
             continue;
         }
         items += 1;
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                total += meta.len();
-            }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            total += meta.len();
         }
         if limit > 0 && items >= limit {
             return (Some(total), Some(items));

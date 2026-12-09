@@ -7,7 +7,9 @@ use tally_core::location::Location;
 
 use crate::actions;
 use crate::services::{AppCommand, OpEvent, PortalRequest, PortalResponse};
-use crate::state::{ChooserState, Dialog, Pane, Ui};
+use crate::state::{ChooserState, Dialog, Pane, StatusNote, Ui};
+
+pub const STATUS_NOTE_TTL: Duration = Duration::from_secs(4);
 
 pub fn setup(s: &mut Ui, waker: Waker) {
     s.services.attach(s.id, waker.clone());
@@ -19,10 +21,13 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     crate::portal::start(s.services.clone());
     s.services.refresh_places(s.id);
     actions::ensure_folder_tree(s);
+    if let Some(home) = dirs::home_dir() {
+        s.services.prewarm_palette_index(home);
+    }
 }
 
 pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    let mut changed = s.services.take_dirty(s.id);
     if s.window_size != s.last_frame_size {
         s.last_frame_size = s.window_size;
         changed = true;
@@ -37,11 +42,11 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         changed = true;
         handle_command(s, command, tx);
     }
-    if let Some(glance) = &mut s.glance {
-        if glance.zoom.gliding() {
-            glance.zoom.poll(now, tx);
-            changed = true;
-        }
+    if let Some(glance) = &mut s.glance
+        && glance.zoom.gliding()
+    {
+        glance.zoom.poll(now, tx);
+        changed = true;
     }
     if s.toasts
         .iter()
@@ -52,23 +57,41 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if let Some(edit) = &s.location_edit {
-        let text = edit.text.clone();
-        let (suggestions, first) = path_suggestions(&text);
-        if suggestions != s.location_suggestions {
-            s.location_suggestions = suggestions;
-            s.location_suggestion = first;
-            changed = true;
+        if s.location_suggest_query.as_deref() != Some(edit.text.as_str()) {
+            let text = edit.text.clone();
+            let (suggestions, first) = path_suggestions(&text);
+            s.location_suggest_query = Some(text);
+            if suggestions != s.location_suggestions {
+                s.location_suggestions = suggestions;
+                s.location_suggestion = first;
+                changed = true;
+            }
         }
-    } else if !s.location_suggestions.is_empty() {
-        s.location_suggestions.clear();
-        s.location_suggestion = None;
+    } else {
+        s.location_suggest_query = None;
+        if !s.location_suggestions.is_empty() {
+            s.location_suggestions.clear();
+            s.location_suggestion = None;
+        }
     }
-    if let Some(selected) = s.pending_select.clone() {
-        if s.pane().entries.iter().any(|e| e.path == selected) {
-            s.pane_mut().select_only(selected);
-            s.pending_select = None;
+    changed |= actions::spring_poll(s, tx);
+    changed |= actions::miller_poll(s, tx);
+    changed |= crate::settings::poll(s, tx);
+    if let Some(note) = &s.status_note {
+        let age = note.created.elapsed();
+        if age >= STATUS_NOTE_TTL {
+            s.status_note = None;
             changed = true;
+        } else {
+            tx.wake_after(STATUS_NOTE_TTL - age);
         }
+    }
+    if let Some(selected) = s.pending_select.clone()
+        && s.pane().entries.iter().any(|e| e.path == selected)
+    {
+        s.pane_mut().select_only(selected);
+        s.pending_select = None;
+        changed = true;
     }
     if changed {
         s.update_window_info();
@@ -103,24 +126,18 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                 if let Some(p) = s.find_pane_mut(pane) {
                     p.apply_listing(listing, &config);
                 }
-                if let Some(p) = s.find_pane_mut(pane) {
-                    if p.miller_scroll_end {
-                        p.miller_scroll_end = false;
-                        tx.scroll_to_x(format!("miller-{pane}-scroll"), 1_000_000.0);
-                    }
-                }
-                if let Some(p) = s.find_pane(pane) {
-                    if let (Location::Archive(a), Some(error)) = (&p.location, &p.error) {
-                        if s.dialog.is_none() && error.to_ascii_lowercase().contains("password") {
-                            s.dialog = Some(Dialog::Password {
-                                action: crate::state::PendingArchive::Browse {
-                                    pane: p.id,
-                                    source: a.source.clone(),
-                                },
-                                edit: rune::TextEdit::new(""),
-                            });
-                        }
-                    }
+                if let Some(p) = s.find_pane(pane)
+                    && let (Location::Archive(a), Some(error)) = (&p.location, &p.error)
+                    && s.dialog.is_none()
+                    && error.to_ascii_lowercase().contains("password")
+                {
+                    s.dialog = Some(Dialog::Password {
+                        action: crate::state::PendingArchive::Browse {
+                            pane: p.id,
+                            source: a.source.clone(),
+                        },
+                        edit: rune::TextEdit::new(""),
+                    });
                 }
                 if s.find_pane(pane).is_some_and(|p| {
                     matches!(
@@ -133,14 +150,9 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
             } else {
                 for tab in &mut s.tabs {
                     for owner in &mut tab.panes {
-                        if let Some(column) = owner.miller.iter_mut().find(|c| c.id == pane) {
-                            column.entries = listing.entries.clone();
-                            column.loading = false;
-                            if column.location == owner.location {
-                                owner.entries = listing.entries.clone();
-                                owner.rebuild_rows();
-                            }
-                            break;
+                        if owner.miller.iter().any(|c| c.id == pane) {
+                            owner.miller_listed(pane, listing.entries, &config);
+                            return;
                         }
                     }
                 }
@@ -152,24 +164,24 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                 .location
                 .native_path()
                 .map(|path| path.to_path_buf());
-            if let Some(palette) = s.palette.as_mut() {
-                if palette.generation == generation {
-                    match event {
-                        tally_core::search::SearchEvent::Batch(mut entries) => {
-                            palette.files.append(&mut entries);
-                            crate::palette::sort_files(&mut palette.files, near.as_deref());
-                            palette.files.truncate(crate::palette::STREAM_LIMIT);
-                        }
-                        tally_core::search::SearchEvent::Done { .. } => {
-                            palette.files_done = true;
-                            palette.files_loading = false;
-                        }
-                        tally_core::search::SearchEvent::Failed(_) => {
-                            palette.files_done = true;
-                            palette.files_loading = false;
-                        }
-                        tally_core::search::SearchEvent::Progress { .. } => {}
+            if let Some(palette) = s.palette.as_mut()
+                && palette.generation == generation
+            {
+                match event {
+                    tally_core::search::SearchEvent::Batch(mut entries) => {
+                        palette.files.append(&mut entries);
+                        crate::palette::sort_files(&mut palette.files, near.as_deref());
+                        palette.files.truncate(crate::palette::STREAM_LIMIT);
                     }
+                    tally_core::search::SearchEvent::Done { .. } => {
+                        palette.files_done = true;
+                        palette.files_loading = false;
+                    }
+                    tally_core::search::SearchEvent::Failed(_) => {
+                        palette.files_done = true;
+                        palette.files_loading = false;
+                    }
+                    tally_core::search::SearchEvent::Progress { .. } => {}
                 }
             }
         }
@@ -179,48 +191,48 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
             event,
         } => {
             let mut failed = None;
-            if let Some(p) = s.find_pane_mut(pane) {
-                if p.search
+            if let Some(p) = s.find_pane_mut(pane)
+                && p.search
                     .as_ref()
                     .is_some_and(|search| search.generation == generation)
-                {
-                    let mut sync = false;
-                    if let Some(search) = &mut p.search {
-                        match event {
-                            tally_core::search::SearchEvent::Batch(mut entries) => {
-                                search.results.append(&mut entries);
-                                tally_core::search::sort_hits(&mut search.results);
-                                sync = true;
-                            }
-                            tally_core::search::SearchEvent::Progress { scanned } => {
-                                search.scanned = scanned
-                            }
-                            tally_core::search::SearchEvent::Done { scanned, .. } => {
-                                search.scanned = scanned;
-                                search.done = true;
-                                search.loading = false;
-                            }
-                            tally_core::search::SearchEvent::Failed(e) => {
-                                search.done = true;
-                                search.loading = false;
-                                failed = Some(e);
-                            }
+            {
+                let mut sync = false;
+                if let Some(search) = &mut p.search {
+                    match event {
+                        tally_core::search::SearchEvent::Batch(mut entries) => {
+                            search.results.append(&mut entries);
+                            tally_core::search::sort_hits(&mut search.results);
+                            sync = true;
+                        }
+                        tally_core::search::SearchEvent::Progress { scanned } => {
+                            search.scanned = scanned
+                        }
+                        tally_core::search::SearchEvent::Done { scanned, .. } => {
+                            search.scanned = scanned;
+                            search.done = true;
+                            search.loading = false;
+                        }
+                        tally_core::search::SearchEvent::Failed(e) => {
+                            search.done = true;
+                            search.loading = false;
+                            failed = Some(e);
                         }
                     }
-                    if sync {
-                        if let Some(search) = p.search.as_ref() {
-                            p.entries = search.results.clone();
-                        }
-                        p.rebuild_rows();
-                        let missing = p.cursor.as_ref().is_none_or(|cursor| {
-                            !p.entries.iter().any(|entry| &entry.path == cursor)
-                        });
-                        if missing {
-                            let first = p.visible_entries().next().map(|entry| entry.path.clone());
-                            p.cursor = first.clone();
-                            p.anchor = first.clone();
-                            p.selection = first.into_iter().collect();
-                        }
+                }
+                if sync {
+                    if let Some(search) = p.search.as_ref() {
+                        p.entries = search.results.clone();
+                    }
+                    p.rebuild_rows();
+                    let missing = p
+                        .cursor
+                        .as_ref()
+                        .is_none_or(|cursor| !p.entries.iter().any(|entry| &entry.path == cursor));
+                    if missing {
+                        let first = p.visible_entries().next().map(|entry| entry.path.clone());
+                        p.cursor = first.clone();
+                        p.anchor = first.clone();
+                        p.selection = first.into_iter().collect();
                     }
                 }
             }
@@ -342,6 +354,25 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                 }
                 if failed {
                     actions::toast(s, "Some items could not be changed", message);
+                }
+                if let Some(first) = report.trashed.first() {
+                    let text = match report.trashed.len() {
+                        1 => format!(
+                            "Moved “{}” to Trash",
+                            first
+                                .original_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        ),
+                        n => format!("Moved {n} items to Trash"),
+                    };
+                    s.status_note = Some(StatusNote {
+                        text,
+                        created: std::time::Instant::now(),
+                        reveal: Some(first.trashed_path.clone()),
+                    });
+                    tx.wake_after(STATUS_NOTE_TTL);
                 }
                 actions::refresh(s);
             }

@@ -66,7 +66,7 @@ pub fn list_entries() -> Result<Vec<Entry>> {
         };
         out.push(entry);
     }
-    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out.sort_by_key(|entry| std::cmp::Reverse(entry.modified));
     Ok(out)
 }
 
@@ -469,10 +469,10 @@ fn directory_size(path: &Path) -> Result<u64> {
         .into_iter()
         .flatten()
     {
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                total += meta.len();
-            }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            total += meta.len();
         }
     }
     Ok(total)

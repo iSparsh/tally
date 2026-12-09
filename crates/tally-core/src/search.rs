@@ -67,7 +67,7 @@ struct Scan<'a> {
 impl Scan<'_> {
     fn consider(&mut self, path: &Path, name: &str) -> bool {
         self.scanned += 1;
-        if self.scanned % 512 == 0 {
+        if self.scanned.is_multiple_of(512) {
             let _ = self.events.send(SearchEvent::Progress {
                 scanned: self.scanned,
             });

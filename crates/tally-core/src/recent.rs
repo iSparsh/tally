@@ -47,15 +47,15 @@ pub fn list_entries() -> Result<Vec<Entry>> {
             }
         })
         .collect();
-    items.sort_by(|a, b| b.0.visited.cmp(&a.0.visited));
+    items.sort_by_key(|item| std::cmp::Reverse(item.0.visited));
     items.truncate(500);
     let mut out = Vec::new();
     for (item, path) in items {
         let mut entry = Entry::from_path(&path, true);
-        if let Some(title) = &item.title {
-            if !title.is_empty() {
-                entry.name = title.clone();
-            }
+        if let Some(title) = &item.title
+            && !title.is_empty()
+        {
+            entry.name = title.clone();
         }
         entry.modified = item.visited.or(item.modified);
         entry.mime = item.mime.clone().or(entry.mime);
@@ -109,10 +109,8 @@ pub fn parse(text: &str) -> Result<Vec<RecentItem>> {
                 _ => {}
             },
             Ok(Event::Text(e)) => {
-                if in_title {
-                    if let Some(item) = current.as_mut() {
-                        item.title = Some(e.unescape().unwrap_or_default().into_owned());
-                    }
+                if in_title && let Some(item) = current.as_mut() {
+                    item.title = Some(e.unescape().unwrap_or_default().into_owned());
                 }
             }
             Ok(Event::End(e)) => match e.name().as_ref() {
@@ -169,7 +167,7 @@ pub fn add(path: &Path) -> Result<()> {
     }
     let _ = stamp;
     items.retain(|i| uri_to_path(&i.href).is_some_and(|p| p.exists()) || i.visited.is_none());
-    items.sort_by(|a, b| b.visited.cmp(&a.visited));
+    items.sort_by_key(|item| std::cmp::Reverse(item.visited));
     items.truncate(800);
     write(&items)
 }

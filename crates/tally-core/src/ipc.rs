@@ -105,14 +105,9 @@ pub fn read_line(stream: &UnixStream) -> Result<Request> {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct Target {
     pub window: Option<u64>,
-}
-
-impl Default for Target {
-    fn default() -> Self {
-        Target { window: None }
-    }
 }
 
 pub fn action_params(action: &str, args: Value) -> Value {

@@ -1,13 +1,18 @@
-use rune::{Cx, El, Icon, ScrollSpec, col, el, row, text};
+use rune::{Cx, DropFeedback, El, Icon, ScrollSpec, col, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
 use rune_kit::{FileNode, Tree, TreeItem};
-use rune_kit::{IconButton, IconButtonVariant, Kit};
+use rune_kit::{IconButton, IconButtonVariant, Kit, ProgressCircle};
 
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
 
 use crate::actions;
-use crate::state::{Dialog, Ui};
+use crate::state::{Dialog, SpringTarget, Ui};
+
+const ROW_HEIGHT: f32 = 32.0;
+const DRIVE_ROW_HEIGHT: f32 = 44.0;
+const DRIVE_RING: f32 = 20.0;
+const TRASH_KEY: &str = "trash";
 
 static LOCK: Icon = Icon {
     name: "lock",
@@ -46,12 +51,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         let recents = s.services.state.lock().recent_decoded(10);
         for location in recents {
             section = section.row(nav_row(
-                &k,
+                k,
                 s,
                 location.title(),
                 &rune_theme_opencode::icons::OUTLINE_ROTATE_CLOCKWISE,
                 &location,
-                28.0,
+                ROW_HEIGHT,
             ));
         }
         if section_is_empty(&section) {
@@ -63,78 +68,90 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     .py(4.0),
             );
         }
-        sidebar = sidebar.section(section);
+        if open {
+            sidebar = sidebar.section(section);
+        } else {
+            sidebar = sidebar.child(
+                section
+                    .build(k)
+                    .on_drop_files(|_: &mut Ui, _, _| {})
+                    .on_drop_hover(|s: &mut Ui, over, tx| {
+                        actions::spring_hover(s, SpringTarget::Section("recent".into()), over, tx)
+                    }),
+            );
+        }
     }
 
     let mut places = SidebarSection::new("Places").key("places");
     let current = &s.pane().location;
     let home = Location::home();
     places = places.row(nav_row_selected(
-        &k,
+        k,
         s,
         "Home",
         &rune_theme_opencode::icons::FOLDER,
         &home,
-        &current,
-        30.0,
+        current,
+        ROW_HEIGHT,
     ));
     for (label, path) in s.user_dirs.places().into_iter().skip(1) {
         places = places.row(nav_row_selected(
-            &k,
+            k,
             s,
             &label,
             &rune_theme_opencode::icons::FOLDER,
             &Location::local(path),
             current,
-            30.0,
+            ROW_HEIGHT,
         ));
     }
     places = places.row(nav_row_selected(
-        &k,
+        k,
         s,
         "File System",
         &rune_theme_opencode::icons::CUBE,
         &Location::local("/"),
         current,
-        30.0,
+        ROW_HEIGHT,
     ));
     places = places.row(nav_row_selected(
-        &k,
+        k,
         s,
         "Recent",
         &rune_theme_opencode::icons::OUTLINE_ROTATE_CLOCKWISE,
         &Location::Recent,
         current,
-        30.0,
+        ROW_HEIGHT,
     ));
     places = places.row(nav_row_selected(
-        &k,
+        k,
         s,
         "Trash",
         &rune_theme_opencode::icons::OUTLINE_TRASH,
         &Location::Trash,
         current,
-        30.0,
+        ROW_HEIGHT,
     ));
     sidebar = sidebar.section(places);
 
-    if config.appearance.sidebar_tree {
-        if let Some(_tree) = &s.folder_tree {
-            let tree_el = Tree::new(
-                |s: &Ui| s.folder_tree.as_ref().expect("tree"),
-                |s: &mut Ui| s.folder_tree.as_mut().expect("tree"),
-                |n: &FileNode<()>| n.label(),
-            )
-            .row(|n, r| TreeItem::file(n, r))
-            .on_select(|s: &mut Ui, id, _| {
-                s.navigate(Location::local(std::path::PathBuf::from(id)), true);
-            })
-            .build(s, &k)
-            .h(280.0)
-            .w_full();
-            let section = SidebarSection::new("Folders").key("folders").row(tree_el);
-            sidebar = sidebar.section(section);
-        }
+    if config.appearance.sidebar_tree
+        && let Some(_tree) = &s.folder_tree
+    {
+        let tree_el = Tree::new(
+            |s: &Ui| s.folder_tree.as_ref().expect("tree"),
+            |s: &mut Ui| s.folder_tree.as_mut().expect("tree"),
+            |n: &FileNode<()>| n.label(),
+        )
+        .row(TreeItem::file)
+        .on_select(|s: &mut Ui, id, tx| {
+            s.navigate(Location::local(std::path::PathBuf::from(id)), true);
+            tx.blur();
+        })
+        .build(s, k)
+        .h(280.0)
+        .w_full();
+        let section = SidebarSection::new("Folders").key("folders").row(tree_el);
+        sidebar = sidebar.section(section);
     }
 
     if !s.bookmarks.is_empty() {
@@ -142,13 +159,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         for bookmark in &s.bookmarks {
             let location = tally_core::xdg::location_for_bookmark(bookmark);
             pins = pins.row(nav_row_selected(
-                &k,
+                k,
                 s,
                 &bookmark.label,
                 &rune_theme_opencode::icons::FOLDER,
                 &location,
                 current,
-                30.0,
+                ROW_HEIGHT,
             ));
         }
         sidebar = sidebar.section(pins);
@@ -157,7 +174,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     if config.appearance.show_drives && !s.drives.is_empty() {
         let mut drives = SidebarSection::new("Drives").key("drives");
         for drive in &s.drives {
-            drives = drives.row(drive_row(&k, s, drive, current));
+            drives = drives.row(drive_row(k, s, drive, current));
         }
         sidebar = sidebar.section(drives);
     }
@@ -165,7 +182,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     if config.appearance.show_network {
         let mut remote = SidebarSection::new("Remote").key("remote");
         remote = remote.row(nav_row_selected(
-            &k,
+            k,
             s,
             "Network",
             &rune_theme_opencode::icons::GLOBE,
@@ -174,7 +191,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 label: "Network".into(),
             },
             current,
-            30.0,
+            ROW_HEIGHT,
         ));
         for (name, uri) in &s.remote_mounts {
             let location = Location::Remote {
@@ -182,13 +199,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 label: name.clone(),
             };
             remote = remote.row(nav_row_selected(
-                &k,
+                k,
                 s,
                 name,
                 &rune_theme_opencode::icons::SERVER,
                 &location,
                 current,
-                30.0,
+                ROW_HEIGHT,
             ));
         }
         sidebar = sidebar.section(remote);
@@ -196,9 +213,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
 
     let settings = SidebarRow::new("Settings")
         .icon(&rune_theme_opencode::icons::SETTINGS_GEAR)
-        .height(30.0)
+        .height(ROW_HEIGHT)
         .on_select(|s: &mut Ui, _| actions::show_settings(s, None))
-        .build(&k)
+        .build(k)
         .key("sidebar-settings");
     sidebar = sidebar.footer(settings);
 
@@ -210,7 +227,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(sidebar.build(&k))
+        .child(sidebar.build(k))
 }
 
 fn section_is_empty(_section: &SidebarSection) -> bool {
@@ -230,7 +247,7 @@ fn nav_row(
 
 fn nav_row_selected(
     k: &Kit,
-    _s: &Ui,
+    s: &Ui,
     label: impl Into<String>,
     icon: &'static rune::Icon,
     location: &Location,
@@ -238,98 +255,150 @@ fn nav_row_selected(
     height: f32,
 ) -> El {
     let selected = current.same_folder(location);
+    let target = if matches!(location, Location::Trash) {
+        DropTarget::Trash
+    } else {
+        location
+            .native_path()
+            .filter(|p| tally_core::mounts::writable(p) && p.is_dir())
+            .map_or(DropTarget::None, |p| DropTarget::Folder(p.to_path_buf()))
+    };
     let location = location.clone();
-    SidebarRow::new(label)
+    let row = SidebarRow::new(label)
         .icon(icon)
         .height(height)
         .selected(selected)
-        .on_select(move |s: &mut Ui, _| s.navigate(location.clone(), true))
-        .build(k)
+        .on_select(move |s: &mut Ui, tx| {
+            s.navigate(location.clone(), true);
+            tx.blur();
+        })
+        .build(k);
+    drop_target(k, s, row, target)
 }
 
-fn drive_row(k: &Kit, _s: &Ui, drive: &Drive, current: &Location) -> El {
+enum DropTarget {
+    None,
+    Trash,
+    Folder(std::path::PathBuf),
+}
+
+fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
+    let spring = match &target {
+        DropTarget::None => return row,
+        DropTarget::Trash => SpringTarget::Section(TRASH_KEY.into()),
+        DropTarget::Folder(path) => SpringTarget::Folder(path.clone()),
+    };
+    let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
+    let hover = spring.clone();
+    let feedback = match &target {
+        DropTarget::Folder(path) => Some(path.clone()),
+        _ => None,
+    };
+    let row = match &target {
+        DropTarget::Folder(path) => {
+            let path = path.clone();
+            let refuse = path.clone();
+            row.accepts_drag(move |_: &Ui, paths| {
+                !paths
+                    .iter()
+                    .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
+            })
+            .on_drop_files(move |s: &mut Ui, files, tx| {
+                actions::drop_into(s, path.clone(), files, tx.drag_mods())
+            })
+        }
+        _ => row.on_drop_files(|s: &mut Ui, files, _| actions::drop_to_trash(s, files)),
+    };
+    let row = row
+        .on_drop_hover(move |s: &mut Ui, over, tx| {
+            actions::spring_hover(s, hover.clone(), over, tx)
+        })
+        .drop_feedback(move |s: &Ui, info| match &feedback {
+            Some(dest) => actions::drop_feedback(s, dest, info),
+            None => DropFeedback::new(Some(rune::DragOperation::Move)),
+        });
+    if hot {
+        row.fill(k.c.pressed).radius(k.radius.md)
+    } else {
+        row
+    }
+}
+
+fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
     let selected = drive
         .mountpoint
         .as_ref()
         .is_some_and(|p| current.native_path().is_some_and(|c| c == p));
-    let label = drive.name.clone();
-    let detail = match (drive.used, drive.free) {
-        (Some(used), Some(free)) if drive.mountpoint.is_some() => {
-            let used_gb = used as f64 / 1e9;
-            let free_gb = free as f64 / 1e9;
-            format!("{used_gb:.0} / {:.0} GB", used_gb + free_gb)
-        }
-        _ if drive.mountpoint.is_none() => "Not mounted".to_string(),
-        _ => drive.fstype.clone(),
-    };
     let capacity = drive.capacity_ratio();
-    let tip = format!(
-        "{}{}{}",
-        drive.device.display(),
-        drive
-            .mountpoint
-            .as_ref()
-            .map(|p| format!("\nMounted at {}", p.display()))
-            .unwrap_or_default(),
-        drive
-            .fstype
-            .is_empty()
-            .then_some(String::new())
-            .unwrap_or_else(|| format!("\n{}", drive.fstype))
-    );
-    let removable = drive.removable;
     let mounted = drive.mountpoint.is_some();
-    let eject_target = drive.clone();
-    let drive = drive.clone();
-    let icon = if drive.luks && drive.mountpoint.is_none() {
+    let tip = {
+        let mut lines = vec![drive.subtitle()];
+        if let Some(mountpoint) = &drive.mountpoint {
+            lines.push(format!("Mounted at {}", mountpoint.display()));
+        }
+        if let (Some(used), Some(free)) = (drive.used, drive.free) {
+            lines.push(format!(
+                "{} used, {} free",
+                tally_core::entry::format_size(used),
+                tally_core::entry::format_size(free)
+            ));
+        }
+        lines.join("\n")
+    };
+    let icon = if drive.luks && !mounted {
         &LOCK
     } else {
         &rune_theme_opencode::icons::CUBE
     };
-    let mut bar_row = SidebarRow::new(label)
-        .icon(icon)
-        .height(30.0)
+    let open = drive.clone();
+    let menu = drive.clone();
+    let mut sidebar_row = SidebarRow::new(drive.name.clone())
+        .subtitle(drive.subtitle())
+        .height(DRIVE_ROW_HEIGHT)
         .selected(selected)
-        .on_select(move |s: &mut Ui, _| open_drive(s, drive.clone()));
-    if capacity.is_none() {
-        bar_row = bar_row.detail(detail);
+        .on_select(move |s: &mut Ui, tx| {
+            open_drive(s, open.clone());
+            tx.blur();
+        });
+    sidebar_row = match capacity {
+        Some(ratio) => sidebar_row.avatar(
+            ProgressCircle::new(ratio.clamp(0.0, 1.0))
+                .size(DRIVE_RING)
+                .label("Used space")
+                .build(k),
+        ),
+        None => sidebar_row.icon(icon),
+    };
+    if !mounted {
+        sidebar_row = sidebar_row.detail("Not mounted");
     }
-    let mut trail_row = row().gap(4.0).items_center();
-    let mut has_trailing = false;
-    if let Some(ratio) = capacity {
-        let color = if ratio >= 0.9 {
-            k.c.danger.fg
-        } else {
-            k.c.text_accent
-        };
-        trail_row = trail_row.child(
-            el().w(44.0).h(3.0).radius(2.0).fill(k.c.layer_03).child(
-                el().w(44.0 * ratio.clamp(0.0, 1.0))
-                    .h(3.0)
-                    .radius(2.0)
-                    .fill(color),
+    if drive.can_eject() && mounted {
+        let target = drive.clone();
+        sidebar_row = sidebar_row.trailing(
+            row().child(
+                IconButton::new(&EJECT)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .help("Eject drive")
+                    .on_press(move |s: &mut Ui| actions::request_eject(s, target.clone()))
+                    .build(k),
             ),
         );
-        has_trailing = true;
     }
-    if removable && mounted {
-        let target = eject_target;
-        trail_row = trail_row.child(
-            IconButton::new(&EJECT)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Eject drive")
-                .on_press(move |s: &mut Ui| actions::request_eject(s, target.clone()))
-                .build(k),
-        );
-        has_trailing = true;
-    }
-    if has_trailing {
-        bar_row = bar_row.trailing(trail_row);
-    }
-    bar_row.build(k).help(tip)
+    let built = sidebar_row
+        .build(k)
+        .help(tip)
+        .on_secondary_press(move |s: &mut Ui, point, _| {
+            actions::drive_context(s, menu.clone(), point)
+        });
+    let target = drive
+        .mountpoint
+        .as_ref()
+        .filter(|p| !drive.read_only && tally_core::mounts::writable(p))
+        .map_or(DropTarget::None, |p| DropTarget::Folder(p.clone()));
+    drop_target(k, s, built, target)
 }
 
-fn open_drive(s: &mut Ui, drive: Drive) {
+pub fn open_drive(s: &mut Ui, drive: Drive) {
     if drive.luks && drive.mountpoint.is_none() {
         s.dialog = Some(Dialog::Unlock {
             drive,

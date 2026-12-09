@@ -93,8 +93,9 @@ pub struct Catalog {
     pub encrypted: bool,
 }
 
-static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, Arc<Catalog>)>>> =
-    OnceLock::new();
+type CatalogCache = HashMap<PathBuf, (Option<SystemTime>, u64, Arc<Catalog>)>;
+
+static CACHE: OnceLock<Mutex<CatalogCache>> = OnceLock::new();
 
 pub fn format_for(path: &Path) -> Option<ArchiveFormat> {
     let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
@@ -135,10 +136,11 @@ pub fn catalog_with_password(path: &Path, password: Option<&str>) -> Result<Arc<
     let modified = path.metadata().and_then(|m| m.modified()).ok();
     let len = path.metadata().map(|m| m.len()).unwrap_or(0);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some((m, l, catalog)) = cache.lock().unwrap().get(path) {
-        if *m == modified && *l == len {
-            return Ok(catalog.clone());
-        }
+    if let Some((m, l, catalog)) = cache.lock().unwrap().get(path)
+        && *m == modified
+        && *l == len
+    {
+        return Ok(catalog.clone());
     }
     let catalog = Arc::new(read_catalog(path, modified, password)?);
     cache
@@ -375,8 +377,6 @@ pub fn list_folder(location: &ArchiveLocation, opts: ListOptions) -> Result<Vec<
             member.path.as_str()
         } else if let Some(rest) = member.path.strip_prefix(&format!("{prefix}/")) {
             rest
-        } else if member.path == prefix {
-            continue;
         } else {
             continue;
         };
@@ -481,7 +481,7 @@ pub fn extract_member_to_temp(
     }
     extract_into(
         &catalog,
-        Some(&[member.path.clone()]),
+        Some(std::slice::from_ref(&member.path)),
         &dir,
         password,
         &OpContext::default(),
@@ -1019,7 +1019,7 @@ mod tests {
         fs::write(src.join("sub/b.txt"), "beta").unwrap();
         let zip_path = dir.path().join("test.zip");
         let report = create(
-            &[src.clone()],
+            std::slice::from_ref(&src),
             &zip_path,
             ArchiveFormat::Zip,
             Compression::Fast,

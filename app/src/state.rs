@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -19,6 +19,19 @@ use tally_core::thumbnails::MediaInfo;
 
 use crate::services::{JobView, PortalRequest, PortalResponse, Services, WindowInfo};
 
+#[derive(Clone, Debug)]
+pub struct StatusNote {
+    pub text: String,
+    pub created: Instant,
+    pub reveal: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpringTarget {
+    Folder(PathBuf),
+    Section(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusArea {
     View,
@@ -31,6 +44,8 @@ pub enum Row {
     Group(String),
     Entry(usize),
 }
+
+pub const MILLER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Clone, Debug)]
 pub struct MillerColumn {
@@ -52,10 +67,17 @@ pub struct SearchView {
 }
 
 #[derive(Clone, Debug)]
-pub struct RenameState {
+pub enum InlineKind {
+    Rename(PathBuf),
+    NewFolder,
+    NewFile,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineEdit {
+    pub pane: u64,
+    pub kind: InlineKind,
     pub edit: TextEdit,
-    pub target: PathBuf,
-    pub original: String,
 }
 
 pub struct Pane {
@@ -77,7 +99,6 @@ pub struct Pane {
     pub cursor: Option<PathBuf>,
     pub anchor: Option<PathBuf>,
     pub scroll_key: String,
-    pub rename: Option<RenameState>,
     pub filter: Option<String>,
     pub search: Option<SearchView>,
     pub search_backup: Option<Vec<Entry>>,
@@ -90,6 +111,8 @@ pub struct Pane {
     pub pending_selection: Vec<PathBuf>,
     pub archive_password: Option<String>,
     pub miller_scroll_end: bool,
+    pub miller_active: usize,
+    pub miller_pending: Option<(PathBuf, Instant)>,
 }
 
 impl Pane {
@@ -113,7 +136,6 @@ impl Pane {
             cursor: None,
             anchor: None,
             scroll_key: format!("pane-{id}-scroll"),
-            rename: None,
             filter: None,
             search: None,
             search_backup: None,
@@ -126,81 +148,216 @@ impl Pane {
             pending_selection: Vec::new(),
             archive_password: None,
             miller_scroll_end: false,
+            miller_active: 0,
+            miller_pending: None,
         };
         pane.rebuild_rows();
         pane
     }
 
-    pub fn init_miller(&mut self, config: &Config) {
-        self.miller.clear();
-        let width = config.views.miller_column_width;
+    pub fn current_column(&self, config: &Config, selection: Option<PathBuf>) -> MillerColumn {
+        MillerColumn {
+            id: self.id,
+            location: self.location.clone(),
+            entries: self
+                .order
+                .iter()
+                .filter_map(|i| self.entries.get(*i))
+                .cloned()
+                .collect(),
+            selection,
+            width: config.views.miller_column_width,
+            loading: self.loading,
+        }
+    }
+
+    pub fn reset_miller(&mut self, config: &Config) -> Vec<(u64, Location)> {
+        let old = std::mem::take(&mut self.miller);
+        let mut locations: Vec<Location> = Vec::new();
         if config.views.miller_show_parents && self.location.is_native() {
-            let crumbs = self.location.breadcrumbs();
-            let skip = if self
+            let outside_home = self
                 .location
                 .native_path()
-                .is_some_and(|p| !p.starts_with(dirs::home_dir().unwrap_or_default()))
-            {
-                1
-            } else {
-                0
-            };
-            for (_, location) in crumbs.into_iter().skip(skip) {
-                let Some(path) = location.native_path() else {
-                    continue;
-                };
-                let Ok(mut entries) = tally_core::listing::list_local(
-                    path,
-                    tally_core::listing::ListOptions {
-                        show_hidden: self.show_hidden,
-                        show_backups: config.views.show_backups,
-                        follow_links: true,
-                        archive_password: None,
-                    },
-                ) else {
-                    continue;
-                };
-                tally_core::entry::sort_entries(&mut entries, self.sort);
-                self.miller.push(MillerColumn {
-                    id: self.id + self.miller.len() as u64,
-                    location,
-                    entries,
-                    selection: None,
-                    width,
-                    loading: false,
-                });
-            }
+                .is_some_and(|p| !p.starts_with(dirs::home_dir().unwrap_or_default()));
+            let skip = usize::from(outside_home);
+            locations.extend(
+                self.location
+                    .breadcrumbs()
+                    .into_iter()
+                    .skip(skip)
+                    .map(|(_, location)| location),
+            );
         }
-        let ordered: Vec<Entry> = self
-            .order
-            .iter()
-            .filter_map(|i| self.entries.get(*i))
-            .cloned()
-            .collect();
+        if locations.last() != Some(&self.location) {
+            locations.push(self.location.clone());
+        }
+        let last = locations.len() - 1;
+        let mut requests = Vec::new();
+        for (index, location) in locations.iter().enumerate() {
+            if index == last {
+                self.miller
+                    .push(self.current_column(config, self.cursor.clone()));
+                continue;
+            }
+            let id = crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let kept = old.iter().find(|c| &c.location == location);
+            self.miller.push(MillerColumn {
+                id,
+                location: location.clone(),
+                entries: kept.map(|c| c.entries.clone()).unwrap_or_default(),
+                selection: locations[index + 1].native_path().map(Path::to_path_buf),
+                width: config.views.miller_column_width,
+                loading: kept.is_none(),
+            });
+            requests.push((id, location.clone()));
+        }
+        self.miller_active = last;
+        self.miller_pending = None;
+        self.miller_scroll_end = true;
+        requests
+    }
+
+    pub fn miller_wanted(&self) -> Option<PathBuf> {
+        if self.view != ViewMode::Miller || self.search.is_some() || self.selection.len() > 1 {
+            return None;
+        }
+        let cursor = self.cursor.as_ref()?;
+        self.entry(cursor)
+            .filter(|e| e.is_dir_like())
+            .map(|e| e.path.clone())
+    }
+
+    pub fn miller_child_path(&self) -> Option<PathBuf> {
+        self.miller
+            .get(self.miller_active + 1)
+            .and_then(|c| c.location.native_path().map(Path::to_path_buf))
+    }
+
+    pub fn miller_set_child(
+        &mut self,
+        path: Option<PathBuf>,
+        config: &Config,
+    ) -> Option<(u64, Location)> {
+        self.miller.truncate(self.miller_active + 1);
+        self.miller_pending = None;
+        let location = Location::local(path?);
+        let id = crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.miller.push(MillerColumn {
+            id,
+            location: location.clone(),
+            entries: Vec::new(),
+            selection: None,
+            width: config.views.miller_column_width,
+            loading: true,
+        });
+        self.miller_scroll_end = true;
+        Some((id, location))
+    }
+
+    fn miller_focus_column(&mut self, position: usize) {
+        let Some(column) = self.miller.get(position) else {
+            return;
+        };
+        self.miller_active = position;
+        self.location = column.location.clone();
+        self.entries = column.entries.clone();
+        self.loading = column.loading;
+        self.error = None;
+        self.selection.clear();
+        self.cursor = None;
+        self.anchor = None;
+        self.rebuild_rows();
+    }
+
+    pub fn miller_select(&mut self, position: usize, path: PathBuf) {
+        if position < self.miller.len() && position != self.miller_active {
+            let keeps_child = self
+                .miller
+                .get(position + 1)
+                .is_some_and(|c| c.location.native_path() == Some(path.as_path()));
+            self.miller
+                .truncate(position + 1 + usize::from(keeps_child));
+            self.miller_focus_column(position);
+        }
+        if let Some(column) = self.miller.get_mut(position) {
+            column.selection = Some(path.clone());
+        }
+        self.select_only(path);
+    }
+
+    pub fn miller_enter(&mut self, config: &Config) -> bool {
+        let Some(cursor) = self.cursor.clone() else {
+            return false;
+        };
+        let target = self.miller_active + 1;
         if self
             .miller
-            .last()
-            .is_none_or(|column| column.location != self.location)
+            .get(target)
+            .is_none_or(|c| c.location.native_path() != Some(cursor.as_path()))
         {
-            self.miller.push(MillerColumn {
-                id: self.id + self.miller.len() as u64,
-                location: self.location.clone(),
-                entries: ordered,
-                selection: self.cursor.clone(),
-                width,
-                loading: false,
-            });
+            return false;
         }
+        if let Some(column) = self.miller.get_mut(self.miller_active) {
+            column.selection = Some(cursor);
+        }
+        self.miller_focus_column(target);
+        let first = self.visible_entries().next().map(|e| e.path.clone());
+        if let Some(first) = first {
+            self.select_only(first);
+        }
+        self.miller_scroll_end = true;
+        self.request_thumbs(config);
+        true
+    }
+
+    pub fn miller_leave(&mut self) -> bool {
+        if self.miller_active == 0 || self.miller.is_empty() {
+            return false;
+        }
+        let position = self.miller_active - 1;
+        let remembered = self.miller.get(position).and_then(|c| c.selection.clone());
+        self.miller.truncate(position + 2);
+        self.miller_focus_column(position);
+        let target = remembered
+            .filter(|p| self.entries.iter().any(|e| &e.path == p))
+            .or_else(|| self.visible_entries().next().map(|e| e.path.clone()));
+        if let Some(path) = target {
+            self.select_only(path);
+        }
+        true
+    }
+
+    pub fn miller_listed(&mut self, id: u64, mut entries: Vec<Entry>, config: &Config) {
+        tally_core::entry::sort_entries(&mut entries, self.sort);
+        let Some(position) = self.miller.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let column = &mut self.miller[position];
+        column.entries = entries.clone();
+        column.loading = false;
+        if position != self.miller_active || column.location != self.location {
+            return;
+        }
+        self.entries = entries;
+        self.loading = false;
+        self.rebuild_rows();
+        if self.cursor.is_none() {
+            let first = self.visible_entries().next().map(|e| e.path.clone());
+            if let Some(first) = first {
+                self.select_only(first);
+            }
+        }
+        self.request_thumbs(config);
     }
 
     pub fn apply_listing(&mut self, listing: Listing, config: &Config) {
         self.loading = false;
         self.error = listing.error.clone();
         self.entries = listing.entries;
-        if let Some(cursor) = self.cursor.clone() {
-            if !self.entries.iter().any(|e| e.path == cursor) {
-                self.cursor = None;
-            }
+        if let Some(cursor) = self.cursor.clone()
+            && !self.entries.iter().any(|e| e.path == cursor)
+        {
+            self.cursor = None;
         }
         self.selection
             .retain(|p| self.entries.iter().any(|e| &e.path == p));
@@ -224,36 +381,23 @@ impl Pane {
             let first = self.visible_entries().next().map(|e| e.path.clone());
             self.cursor = first;
         }
-        if self.selection.is_empty() {
-            if let Some(cursor) = self.cursor.clone() {
-                self.selection.insert(cursor);
-            }
+        if self.selection.is_empty()
+            && let Some(cursor) = self.cursor.clone()
+        {
+            self.selection.insert(cursor);
         }
         if self.view == ViewMode::Miller {
-            let width = config.views.miller_column_width;
-            let ordered: Vec<Entry> = self
-                .order
-                .iter()
-                .filter_map(|i| self.entries.get(*i))
-                .cloned()
-                .collect();
-            if let Some(last) = self.miller.last_mut() {
-                if last.location == self.location {
-                    last.entries = ordered.clone();
-                    last.selection = self.cursor.clone();
-                    last.loading = false;
-                } else {
-                    self.miller.push(MillerColumn {
-                        id: self.id + self.miller.len() as u64,
-                        location: self.location.clone(),
-                        entries: ordered,
-                        selection: self.cursor.clone(),
-                        width,
-                        loading: false,
-                    });
+            let column = self.current_column(config, self.cursor.clone());
+            match self.miller.get_mut(self.miller_active) {
+                Some(slot) if slot.location == self.location => {
+                    slot.entries = column.entries;
+                    slot.loading = false;
+                    slot.selection = column.selection;
                 }
-            } else {
-                self.init_miller(config);
+                _ => {
+                    self.miller = vec![column];
+                    self.miller_active = 0;
+                }
             }
         }
         self.request_thumbs(config);
@@ -382,10 +526,10 @@ impl Pane {
             let first = self.visible_entries().next().map(|e| e.path.clone());
             self.cursor = first;
         }
-        if self.selection.is_empty() {
-            if let Some(cursor) = self.cursor.clone() {
-                self.selection.insert(cursor);
-            }
+        if self.selection.is_empty()
+            && let Some(cursor) = self.cursor.clone()
+        {
+            self.selection.insert(cursor);
         }
     }
 
@@ -543,19 +687,6 @@ impl Tab {
 }
 
 pub enum Dialog {
-    NewFolder {
-        edit: TextEdit,
-        parent: Location,
-    },
-    NewFile {
-        edit: TextEdit,
-        parent: Location,
-    },
-    Rename {
-        edit: TextEdit,
-        target: PathBuf,
-        original: String,
-    },
     BatchRename {
         find: TextEdit,
         replace: TextEdit,
@@ -633,12 +764,11 @@ pub struct Glance {
     pub zoom: ImageZoom,
     pub content: GlanceContent,
     pub player: Option<Player>,
-    pub show_details: bool,
 }
 
 pub enum GlanceContent {
     Loading,
-    Image { image: Image, size: [f32; 2] },
+    Image { image: Image },
     Text(String),
     Video,
     Error(String),
@@ -669,11 +799,11 @@ pub struct Ui {
     pub location_edit: Option<TextEdit>,
     pub location_suggestions: Vec<String>,
     pub location_suggestion: Option<String>,
+    pub location_suggest_query: Option<String>,
     pub search_edit: TextEdit,
     pub search_open: bool,
     pub search_scope: tally_core::config::TypingMode,
     pub palette: Option<crate::palette::PaletteState>,
-    pub goto: Option<crate::goto::GotoState>,
     pub glance: Option<Glance>,
     pub dialog: Option<Dialog>,
     pub context_menu: Option<crate::menus::ContextMenuState>,
@@ -688,16 +818,23 @@ pub struct Ui {
     pub chooser_saved_tabs: Option<(Vec<Tab>, usize)>,
     pub icon_size: Option<f32>,
     pub sidebar_section_open: HashMap<String, bool>,
+    pub spring: Option<(SpringTarget, Instant)>,
+    pub status_note: Option<StatusNote>,
     pub chooser_mode: bool,
     pub window_def: WindowDef,
     pub title_override: Option<String>,
     pub pending_select: Option<PathBuf>,
+    pub inline_edit: Option<InlineEdit>,
+    pub inline_scratch: TextEdit,
     pub drives: Vec<Drive>,
     pub remote_mounts: Vec<(String, String)>,
     pub bookmarks: Vec<tally_core::xdg::Bookmark>,
     pub user_dirs: tally_core::xdg::UserDirs,
     pub folder_tree: Option<TreeModel<FileNode<()>>>,
     pub open_with_apps: Vec<tally_core::xdg::AppEntry>,
+    pub open_with_default: Option<String>,
+    pub open_with_filter: TextEdit,
+    pub open_with_selected: usize,
     pub window_size: [f32; 2],
     pub last_frame_size: [f32; 2],
     pub typeahead: String,
@@ -712,7 +849,7 @@ impl Ui {
         let id = services.registry.next_id();
         let (location, pending_selection) = match initial {
             Some(Location::Local(path)) if path.is_file() => {
-                if let Some(_) = tally_core::archive::format_for(&path) {
+                if tally_core::archive::format_for(&path).is_some() {
                     if services.config().general.browse_archives {
                         (
                             Location::Archive(ArchiveLocation {
@@ -767,11 +904,11 @@ impl Ui {
             location_edit: None,
             location_suggestions: Vec::new(),
             location_suggestion: None,
+            location_suggest_query: None,
             search_edit: TextEdit::new(""),
             search_open: false,
             search_scope: config.general.typing,
             palette: None,
-            goto: None,
             glance: None,
             dialog: None,
             context_menu: None,
@@ -786,16 +923,23 @@ impl Ui {
             chooser_saved_tabs: None,
             icon_size: None,
             sidebar_section_open,
+            spring: None,
+            status_note: None,
             chooser_mode: false,
             window_def: WindowDef::default(),
             title_override: None,
             pending_select: None,
+            inline_edit: None,
+            inline_scratch: TextEdit::default(),
             drives: Vec::new(),
             remote_mounts: Vec::new(),
             bookmarks: Vec::new(),
             user_dirs: tally_core::xdg::UserDirs::default(),
             folder_tree: None,
             open_with_apps: Vec::new(),
+            open_with_default: None,
+            open_with_filter: TextEdit::new(""),
+            open_with_selected: 0,
             window_size: [
                 config.appearance.window_width,
                 config.appearance.window_height,
@@ -898,6 +1042,31 @@ impl Ui {
             follow,
             archive_password,
         );
+        self.start_miller(pane_id, config);
+    }
+
+    pub fn start_miller(&mut self, pane_id: u64, config: &Config) {
+        let window = self.id;
+        let Some(pane) = self.find_pane_mut(pane_id) else {
+            return;
+        };
+        if pane.view != ViewMode::Miller {
+            return;
+        }
+        let show_hidden = pane.show_hidden;
+        let requests = pane.reset_miller(config);
+        for (id, location) in requests {
+            self.services.start_listing(
+                window,
+                id,
+                1,
+                location,
+                show_hidden,
+                config.views.show_backups,
+                config.advanced.follow_symlinks,
+                None,
+            );
+        }
     }
 
     pub fn find_pane_mut(&mut self, pane_id: u64) -> Option<&mut Pane> {
@@ -947,6 +1116,7 @@ impl Ui {
         if let Some(select) = select {
             self.pending_select = Some(select);
         }
+        self.inline_edit = None;
         self.search_open = false;
         self.search_edit.replace_text("");
         self.search_edit.focused = false;
@@ -977,8 +1147,6 @@ impl Ui {
         pane.anchor = None;
         pane.clear_search_state();
         pane.filter = None;
-        pane.miller.clear();
-        pane.miller_scroll_end = true;
         pane.loading = true;
         let config_limit = config.advanced.recent_locations;
         let recent = {
@@ -1011,8 +1179,6 @@ impl Ui {
         pane.cursor = None;
         pane.clear_search_state();
         pane.filter = None;
-        pane.miller.clear();
-        pane.miller_scroll_end = true;
         self.start_listing();
         self.update_window_info();
     }
@@ -1033,8 +1199,6 @@ impl Ui {
         pane.cursor = None;
         pane.clear_search_state();
         pane.filter = None;
-        pane.miller.clear();
-        pane.miller_scroll_end = true;
         self.start_listing();
         self.update_window_info();
     }
@@ -1113,7 +1277,6 @@ impl Ui {
             preview_width: Some(self.preview_width),
             size: Some(self.window_size),
             title: self.title_override.clone(),
-            ..WindowDef::default()
         };
         for tab in &self.tabs {
             let mut tab_def = tally_core::agent::TabDef {
@@ -1171,23 +1334,23 @@ impl Ui {
             for pane_def in &tab_def.panes {
                 let mut location = Location::from_input(&pane_def.location, None);
                 let mut pending = Vec::new();
-                if let Location::Local(path) = &location {
-                    if path.is_file() {
-                        if tally_core::archive::format_for(path).is_some()
-                            && config.general.browse_archives
-                        {
-                            location = Location::Archive(ArchiveLocation {
-                                source: path.clone(),
-                                inner: Vec::new(),
-                            });
-                        } else {
-                            pending.push(path.clone());
-                            location = Location::local(
-                                path.parent()
-                                    .unwrap_or_else(|| std::path::Path::new("/"))
-                                    .to_path_buf(),
-                            );
-                        }
+                if let Location::Local(path) = &location
+                    && path.is_file()
+                {
+                    if tally_core::archive::format_for(path).is_some()
+                        && config.general.browse_archives
+                    {
+                        location = Location::Archive(ArchiveLocation {
+                            source: path.clone(),
+                            inner: Vec::new(),
+                        });
+                    } else {
+                        pending.push(path.clone());
+                        location = Location::local(
+                            path.parent()
+                                .unwrap_or_else(|| std::path::Path::new("/"))
+                                .to_path_buf(),
+                        );
                     }
                 }
                 let id = self.services.registry.next_id() * 16 + panes.len() as u64 + 1;

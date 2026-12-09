@@ -4,14 +4,17 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use rune::{Cx, El, Key, KeyEvent, Player, PlayerState, SurfaceFit, Tx, col, el, row, text};
+use rune::{
+    Cx, El, Key, KeyEvent, Player, PlayerState, SpringPair, SurfaceFit, Transition, Tx, col, el,
+    row, text,
+};
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, ImageZoom, Kit, Preview, PreviewFrame,
-    Progress, Spinner,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, ImageZoom, Kit, Preview,
+    PreviewFrame, Progress, Spinner,
 };
 use rune_theme_opencode::icons;
 
@@ -23,8 +26,17 @@ use crate::actions;
 use crate::services::NEXT_ID;
 use crate::state::{Glance, GlanceContent, Ui};
 
-const IMAGE_PREVIEW_PT: f32 = 1600.0;
-const PDF_SCALE_TO: &str = "1600";
+const PREVIEW_MIN_PX: f32 = 960.0;
+const PREVIEW_MAX_PX: f32 = 3200.0;
+const FALLBACK_LONG_SIDE: f32 = 1600.0;
+const DEFAULT_PIXEL_RATIO: f32 = 2.0;
+const PDF_JPEG_OPTIONS: &str = "quality=90";
+const PDF_BOX_W: (f32, f32, f32) = (0.64, 320.0, 900.0);
+const PDF_BOX_H: (f32, f32, f32) = (0.72, 240.0, 700.0);
+const POP_SCALE: f32 = 0.94;
+const POP_EXIT_RATIO: f32 = 0.8;
+const BAR_NAME_MAX_W: f32 = 280.0;
+const ARROW_GAP: f32 = 4.0;
 const ARTWORK_PX: u32 = 512;
 const TEXT_MAX_BYTES: usize = 512 * 1024;
 const TEXT_MAX_LINES: usize = 512;
@@ -96,6 +108,7 @@ impl Facts {
     }
 }
 
+static PIXEL_RATIO: AtomicU32 = AtomicU32::new(DEFAULT_PIXEL_RATIO.to_bits());
 static FACTS: OnceLock<Mutex<HashMap<PathBuf, Facts>>> = OnceLock::new();
 
 thread_local! {
@@ -188,27 +201,30 @@ pub fn request_preview(ui: &mut Ui, _request: u64) {
             ensure_player(ui, &entry, true);
             ensure_media(ui, &entry);
         }
-        Kind::Image => prepare_image(ui, &entry),
+        Kind::Image => {
+            ensure_media(ui, &entry);
+            prepare_image(ui, &entry);
+        }
         Kind::Text => {
-            if let Some(glance) = &mut ui.glance {
-                if !matches!(
+            if let Some(glance) = &mut ui.glance
+                && !matches!(
                     glance.content,
                     GlanceContent::Text(_) | GlanceContent::Error(_)
-                ) {
-                    glance.content =
-                        match tally_core::thumbnails::read_text_preview(&path, TEXT_MAX_BYTES) {
-                            Ok(text) => GlanceContent::Text(text),
-                            Err(e) => GlanceContent::Error(e.to_string()),
-                        };
-                }
+                )
+            {
+                glance.content =
+                    match tally_core::thumbnails::read_text_preview(&path, TEXT_MAX_BYTES) {
+                        Ok(text) => GlanceContent::Text(text),
+                        Err(e) => GlanceContent::Error(e.to_string()),
+                    };
             }
         }
         Kind::Other => {
-            if let Some(glance) = &mut ui.glance {
-                if matches!(glance.content, GlanceContent::Loading) {
-                    glance.content =
-                        GlanceContent::Error("No preview is available for this file".into());
-                }
+            if let Some(glance) = &mut ui.glance
+                && matches!(glance.content, GlanceContent::Loading)
+            {
+                glance.content =
+                    GlanceContent::Error("No preview is available for this file".into());
             }
         }
     }
@@ -232,12 +248,11 @@ pub fn on_thumbnail(
             if kind == Kind::Image {
                 let replace = !matches!(glance.content, GlanceContent::Image { .. });
                 if replace {
-                    let size = image_size(path).unwrap_or([1600.0, 1000.0]);
-                    let image = ui
-                        .services
-                        .images()
-                        .file_scaled(cached, IMAGE_PREVIEW_PT, 1.0);
-                    glance.content = GlanceContent::Image { image, size };
+                    let image =
+                        ui.services
+                            .images()
+                            .file_scaled(cached, preview_px(ui.window_size), 1.0);
+                    glance.content = GlanceContent::Image { image };
                 }
             } else {
                 let cached = cached.clone();
@@ -261,28 +276,58 @@ pub fn on_thumbnail(
     ui.services.wake();
 }
 
+fn pixel_ratio() -> f32 {
+    f32::from_bits(PIXEL_RATIO.load(Ordering::Relaxed))
+}
+
+fn preview_px(window: [f32; 2]) -> f32 {
+    (window[0].max(window[1]) * pixel_ratio()).clamp(PREVIEW_MIN_PX, PREVIEW_MAX_PX)
+}
+
+fn pdf_box(window: [f32; 2]) -> [f32; 2] {
+    let fit = |len: f32, (frac, lo, hi): (f32, f32, f32)| (len * frac).clamp(lo, hi);
+    [fit(window[0], PDF_BOX_W), fit(window[1], PDF_BOX_H)]
+}
+
+fn pdf_px(window: [f32; 2]) -> u32 {
+    let [w, h] = pdf_box(window);
+    (w.max(h) * pixel_ratio())
+        .clamp(PREVIEW_MIN_PX, PREVIEW_MAX_PX)
+        .round() as u32
+}
+
 fn prepare_image(ui: &mut Ui, entry: &Entry) {
     let path = entry.path.clone();
-    let size = image_size(&path).unwrap_or([1600.0, 1000.0]);
     let limits = rune::ImageLimits::new()
         .with_max_source_side(16_384)
         .with_max_source_pixels(200_000_000);
-    let image = ui
-        .services
-        .images()
-        .file_scaled_with_limits(&path, IMAGE_PREVIEW_PT, 1.0, limits);
-    if let Some(glance) = &mut ui.glance {
-        if glance.entry.path == path {
-            glance.content = GlanceContent::Image { image, size };
-        }
+    let image = ui.services.images().file_scaled_with_limits(
+        &path,
+        preview_px(ui.window_size),
+        1.0,
+        limits,
+    );
+    if let Some(glance) = &mut ui.glance
+        && glance.entry.path == path
+    {
+        glance.content = GlanceContent::Image { image };
     }
 }
 
-fn image_size(path: &Path) -> Option<[f32; 2]> {
-    let info = tally_core::thumbnails::media_info(path);
-    match (info.width, info.height) {
+fn natural_size(info: Option<&MediaInfo>, shown: &rune::Image) -> [f32; 2] {
+    let header = info.and_then(|info| match (info.width, info.height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => Some([w as f32, h as f32]),
         _ => None,
+    });
+    let decoded = shown.size().map(|[w, h]| [w as f32, h as f32]);
+    match (header, decoded) {
+        (Some([w, h]), Some([dw, dh])) if (w > h) != (dw > dh) => [h, w],
+        (Some(size), _) => size,
+        (None, Some([w, h])) => {
+            let grow = FALLBACK_LONG_SIDE / w.max(h).max(1.0);
+            [w * grow, h * grow]
+        }
+        (None, None) => [FALLBACK_LONG_SIDE, FALLBACK_LONG_SIDE * 0.625],
     }
 }
 
@@ -322,11 +367,9 @@ fn ensure_media(ui: &mut Ui, entry: &Entry) {
                 facts.info_pending = false;
             });
             services.wake();
-            if audio {
-                if let Some(artwork) = extract_artwork(&path, stamp) {
-                    update_facts(&path, stamp, |facts| facts.artwork = Some(artwork));
-                    services.wake();
-                }
+            if audio && let Some(artwork) = extract_artwork(&path, stamp) {
+                update_facts(&path, stamp, |facts| facts.artwork = Some(artwork));
+                services.wake();
             }
         })
         .ok();
@@ -344,31 +387,15 @@ fn ensure_pdf_page(ui: &mut Ui, entry: &Entry, stamp: Stamp) {
     });
     let services = ui.services.clone();
     let path = entry.path.clone();
+    let px = pdf_px(ui.window_size);
     std::thread::Builder::new()
         .name("tally-pdf".into())
         .spawn(move || {
-            let result = render_pdf_page(&path, stamp, page);
+            let result = render_pdf_page(&path, stamp, page, px);
             let handle = result
                 .as_ref()
                 .ok()
-                .map(|page_path| services.images().file(page_path, 760.0, 2.0));
-            if let Some(image) = handle.as_ref() {
-                let watcher = services.clone();
-                let image = image.clone();
-                std::thread::Builder::new()
-                    .name("tally-page-wake".into())
-                    .spawn(move || {
-                        for _ in 0..25 {
-                            if image.is_ready() || image.error().is_some() {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(120));
-                            watcher.wake();
-                        }
-                        watcher.wake();
-                    })
-                    .ok();
-            }
+                .map(|page_path| services.images().file_scaled(page_path, px as f32, 1.0));
             update_facts(&path, stamp, |facts| {
                 if facts.pdf_page != page {
                     return;
@@ -386,6 +413,7 @@ fn ensure_pdf_page(ui: &mut Ui, entry: &Entry, stamp: Stamp) {
                 }
             });
             services.wake();
+            let _ = render_pdf_page(&path, stamp, page + 1, px);
         })
         .ok();
 }
@@ -435,187 +463,69 @@ fn toggle_audio(ui: &mut Ui) {
     toggle_video(ui);
 }
 
+pub fn scrim_transition(k: &Kit) -> Transition {
+    Transition::opacity().springs(SpringPair::with_exit_ratio(
+        k.motion.overlay,
+        POP_EXIT_RATIO,
+    ))
+}
+
+fn pop_transition(k: &Kit) -> Transition {
+    Transition::scale(POP_SCALE)
+        .combined(Transition::opacity())
+        .springs(SpringPair::with_exit_ratio(
+            k.motion.overlay,
+            POP_EXIT_RATIO,
+        ))
+}
+
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
     let glance = s.glance.as_ref()?;
+    PIXEL_RATIO.store(cx.env().scale.to_bits(), Ordering::Relaxed);
     let k = crate::view::kit_for(s, cx);
     let window = rune::memo::layout_size("tally-root").unwrap_or([1200.0, 800.0]);
     let entry = &glance.entry;
     let facts = facts_snapshot(entry);
     let kind = facts.kind.unwrap_or_else(|| kind_of(entry, None));
-    let leading = title_bar(&k, entry);
-    let info = meta_line(s, entry, &facts);
-    let trailing = text(info.clone())
-        .font(k.ty.text_xsmall)
-        .color(k.c.text_muted)
-        .max_lines(1);
+    let pdf = kind == Kind::Pdf;
+    let framed = |body: El, on_key: fn(&mut Ui, &KeyEvent, &mut Tx) -> bool| {
+        frame(k, body, s, glance, pdf, on_key)
+    };
 
-    match kind {
-        Kind::Folder => {
-            return Some(frame(
-                &k,
-                folder_card(s, &k, entry),
-                leading,
-                trailing,
-                gallery_key,
-            ));
-        }
+    let root = match kind {
+        Kind::Folder => framed(folder_card(s, k, entry), gallery_key),
         Kind::Pdf => {
-            return Some(frame(
-                &k,
-                pdf_card(&k, &facts, window),
-                leading,
-                trailing,
-                pdf_key,
-            ));
+            let thumb = (facts.pdf_page.max(1) == 1)
+                .then(|| pane_thumb(s, entry))
+                .flatten();
+            framed(pdf_card(k, &facts, window, thumb), pdf_key)
         }
-        Kind::Video => {
-            return Some(frame(
-                &k,
-                video_card(s, &k, entry, &facts, window),
-                leading,
-                trailing,
-                video_key,
-            ));
-        }
-        Kind::Audio => {
-            return Some(frame(
-                &k,
-                audio_card(s, &k, entry, &facts),
-                leading,
-                trailing,
-                audio_key,
-            ));
-        }
-        Kind::Image => {
-            if let GlanceContent::Image { image, size } = &glance.content {
-                if image.error().is_none() && !image.is_ready() {
-                    let body = spinner_card(&k, "Loading image", 360.0, 220.0);
-                    return Some(frame(&k, body, leading, trailing, gallery_key));
-                }
-                if let Some(error) = image.error() {
-                    return Some(frame(
-                        &k,
-                        error_card(&k, error.to_string()),
-                        leading,
-                        trailing,
-                        gallery_key,
-                    ));
-                }
-                let el = el()
-                    .key("glance-image")
-                    .pixels_fit(image.pixels(), SurfaceFit::Fit);
-                let total = s.pane().visible_entries().count();
-                let mut arrows = row().gap(2.0).items_center();
-                if total > 1 {
-                    arrows = arrows
-                        .child(
-                            IconButton::new(&icons::OUTLINE_ARROW_LEFT)
-                                .variant(IconButtonVariant::GhostMuted)
-                                .help("Previous (←)")
-                                .disabled(glance.index == 0)
-                                .on_press(|s: &mut Ui| step(s, -1))
-                                .build(&k)
-                                .focusable(false),
-                        )
-                        .child(
-                            IconButton::new(&icons::OUTLINE_ARROW_RIGHT)
-                                .variant(IconButtonVariant::GhostMuted)
-                                .help("Next (→)")
-                                .disabled(glance.index + 1 >= total)
-                                .on_press(|s: &mut Ui| step(s, 1))
-                                .build(&k)
-                                .focusable(false),
-                        );
-                }
-                let image_trailing = row()
-                    .gap(8.0)
-                    .items_center()
-                    .child(
-                        text(entry.name.clone())
-                            .font(k.ty.text_small_medium)
-                            .color(k.c.text_base)
-                            .max_lines(1),
-                    )
-                    .child(text(info).font(k.ty.text_xsmall).color(k.c.text_muted));
-                let mut preview =
-                    Preview::new(|s: &mut Ui| &mut s.glance.as_mut().unwrap().zoom, *size, el)
-                        .on_close(|s, tx| actions::close_glance(s, tx))
-                        .on_key(|s, ev, _| match &ev.key {
-                            Key::Left => {
-                                step(s, -1);
-                                true
-                            }
-                            Key::Right => {
-                                step(s, 1);
-                                true
-                            }
-                            _ => false,
-                        })
-                        .leading(arrows)
-                        .trailing(image_trailing);
-                if s.glance.as_ref().is_some_and(|g| g.show_details) {
-                    preview = preview.trailing(details_card(s, &k, &facts));
-                }
-                return Some(preview.build(&glance.zoom, &k, window, false));
-            }
-            if let GlanceContent::Error(message) = &glance.content {
-                return Some(frame(
-                    &k,
-                    error_card(&k, message.clone()),
-                    leading,
-                    trailing,
-                    gallery_key,
-                ));
-            }
-            let body = spinner_card(&k, "Loading image", 360.0, 220.0);
-            return Some(frame(&k, body, leading, trailing, gallery_key));
-        }
-        Kind::Text => {
-            return match &glance.content {
-                GlanceContent::Text(content) if text_is_binary(content) => Some(frame(
-                    &k,
-                    error_card(
-                        &k,
-                        "This file looks binary and can't be shown as text".into(),
-                    ),
-                    leading,
-                    trailing,
-                    gallery_key,
-                )),
-                GlanceContent::Text(content) => Some(frame(
-                    &k,
-                    text_card(&k, content, window),
-                    leading,
-                    trailing,
-                    gallery_key,
-                )),
-                GlanceContent::Error(message) => Some(frame(
-                    &k,
-                    error_card(&k, message.clone()),
-                    leading,
-                    trailing,
-                    gallery_key,
-                )),
-                _ => Some(frame(
-                    &k,
-                    spinner_card(&k, "Loading file", 360.0, 200.0),
-                    leading,
-                    trailing,
-                    gallery_key,
-                )),
-            };
-        }
+        Kind::Video => framed(video_card(s, k, entry, &facts, window), video_key),
+        Kind::Audio => framed(audio_card(s, k, entry, &facts), audio_key),
+        Kind::Image => image_view(s, k, glance, &facts, window),
+        Kind::Text => match &glance.content {
+            GlanceContent::Text(content) if text_is_binary(content) => framed(
+                error_card(
+                    k,
+                    "This file looks binary and can't be shown as text".into(),
+                ),
+                gallery_key,
+            ),
+            GlanceContent::Text(content) => framed(text_card(k, content, window), gallery_key),
+            GlanceContent::Error(message) => framed(error_card(k, message.clone()), gallery_key),
+            _ => framed(spinner_card(k, "Loading file", 360.0, 200.0), gallery_key),
+        },
         Kind::Other => {
             let body = match &glance.content {
                 GlanceContent::Text(content) if !text_is_binary(content) => {
-                    text_card(&k, content, window)
+                    text_card(k, content, window)
                 }
                 GlanceContent::Text(_) => error_card(
-                    &k,
+                    k,
                     "This file looks binary and can't be shown as text".into(),
                 ),
-                GlanceContent::Error(message) => error_card(&k, message.clone()),
-                GlanceContent::Loading => spinner_card(&k, "Loading preview", 360.0, 220.0),
+                GlanceContent::Error(message) => error_card(k, message.clone()),
+                GlanceContent::Loading => spinner_card(k, "Loading preview", 360.0, 220.0),
                 _ => {
                     if let Some(poster) = facts.poster.clone() {
                         let image = keep_image(s.services.as_ref(), &poster, 640.0);
@@ -626,28 +536,119 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
                             .clip_rounded(k.radius.md)
                             .pixels_fit(image.pixels(), SurfaceFit::Fit)
                     } else {
-                        error_card(&k, "No preview is available for this file".into())
+                        error_card(k, "No preview is available for this file".into())
                     }
                 }
             };
-            Some(frame(&k, body, leading, trailing, gallery_key))
+            framed(body, gallery_key)
         }
+    };
+    Some(root.transition(pop_transition(k)))
+}
+
+fn pane_thumb<'a>(s: &'a Ui, entry: &Entry) -> Option<&'a rune::Image> {
+    s.pane()
+        .thumbnails
+        .get(&entry.path)
+        .and_then(|image| image.as_ref())
+        .filter(|image| image.is_ready())
+}
+
+fn image_view(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts, window: [f32; 2]) -> El {
+    let framed = |body: El| frame(k, body, s, glance, false, gallery_key);
+    let image = match &glance.content {
+        GlanceContent::Image { image, .. } => image,
+        GlanceContent::Error(message) => return framed(error_card(k, message.clone())),
+        _ => return framed(spinner_card(k, "Loading image", 360.0, 220.0)),
+    };
+    if let Some(error) = image.error() {
+        return framed(error_card(k, error.to_string()));
     }
+    let shown = if image.is_ready() {
+        image
+    } else if let Some(thumb) = pane_thumb(s, &glance.entry) {
+        thumb
+    } else {
+        return framed(spinner_card(k, "Loading image", 360.0, 220.0));
+    };
+    let size = natural_size(facts.info.as_ref(), shown);
+    let body = el()
+        .key("glance-image")
+        .pixels_fit(shown.pixels(), SurfaceFit::Fit);
+    Preview::new(
+        |s: &mut Ui| &mut s.glance.as_mut().unwrap().zoom,
+        size,
+        body,
+    )
+    .on_close(actions::close_glance)
+    .on_key(gallery_key)
+    .leading(bar_name(k, &glance.entry))
+    .trailing(arrows(k, s, glance, false))
+    .build(&glance.zoom, k, window, false)
 }
 
 fn frame(
     k: &Kit,
     body: El,
-    leading: El,
-    trailing: El,
+    s: &Ui,
+    glance: &Glance,
+    pdf: bool,
     on_key: impl Fn(&mut Ui, &KeyEvent, &mut Tx) -> bool + 'static,
 ) -> El {
     PreviewFrame::new(body)
         .on_close(|s: &mut Ui, tx| actions::close_glance(s, tx))
         .on_key(on_key)
-        .leading(leading)
-        .trailing(trailing)
+        .leading(bar_name(k, &glance.entry))
+        .trailing(arrows(k, s, glance, pdf))
         .build(k)
+}
+
+fn bar_name(k: &Kit, entry: &Entry) -> El {
+    text(entry.name.clone())
+        .font(k.ty.text_small_medium)
+        .color(k.c.text_base)
+        .max_lines(1)
+        .max_w(BAR_NAME_MAX_W)
+        .truncate_middle()
+}
+
+fn arrows(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
+    let total = s.pane().visible_entries().count();
+    if total < 2 {
+        return row();
+    }
+    let press = move |delta: isize| {
+        move |s: &mut Ui| {
+            if !(pdf && pdf_page_step(s, delta as i32)) {
+                step(s, delta);
+            }
+        }
+    };
+    let button = |icon, help: &'static str, disabled: bool, delta: isize| {
+        IconButton::new(icon)
+            .control_size(ControlSize::Large)
+            .variant(IconButtonVariant::GhostMuted)
+            .help(help)
+            .disabled(disabled)
+            .on_press(press(delta))
+            .build(k)
+            .focusable(false)
+    };
+    row()
+        .gap(ARROW_GAP)
+        .items_center()
+        .child(button(
+            &icons::OUTLINE_ARROW_LEFT,
+            "Previous (←)",
+            glance.index == 0,
+            -1,
+        ))
+        .child(button(
+            &icons::OUTLINE_ARROW_RIGHT,
+            "Next (→)",
+            glance.index + 1 >= total,
+            1,
+        ))
 }
 
 fn step(ui: &mut Ui, delta: isize) {
@@ -672,13 +673,16 @@ fn step(ui: &mut Ui, delta: isize) {
         zoom: ImageZoom::new(),
         content: GlanceContent::Loading,
         player: None,
-        show_details: false,
     });
     request_preview(ui, request);
 }
 
-fn gallery_key(s: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
+fn gallery_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
+        Key::Text(t) if t == " " && !ev.mods.ctrl && !ev.mods.cmd => {
+            actions::close_glance(s, tx);
+            true
+        }
         Key::Left => {
             step(s, -1);
             true
@@ -691,7 +695,7 @@ fn gallery_key(s: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
     }
 }
 
-fn pdf_key(s: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
+fn pdf_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Left => {
             if !pdf_page_step(s, -1) {
@@ -705,13 +709,13 @@ fn pdf_key(s: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
             }
             true
         }
-        _ => false,
+        _ => gallery_key(s, ev, tx),
     }
 }
 
 fn video_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
-        Key::Text(t) if t == " " => {
+        Key::Enter => {
             toggle_video(s);
             true
         }
@@ -721,68 +725,12 @@ fn video_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn audio_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
-        Key::Text(t) if t == " " => {
+        Key::Enter => {
             toggle_audio(s);
             true
         }
         _ => gallery_key(s, ev, tx),
     }
-}
-
-fn title_bar(k: &Kit, entry: &Entry) -> El {
-    row().gap(8.0).child(
-        text(entry.name.clone())
-            .font(k.ty.text_small_medium)
-            .color(k.c.text_base)
-            .max_lines(1),
-    )
-}
-
-fn meta_line(s: &Ui, entry: &Entry, facts: &Facts) -> String {
-    let mut parts = vec![entry.type_label()];
-    if entry.is_dir_like() {
-        let (size, items) = folder_facts(s, entry);
-        if let Some(size) = size {
-            parts.push(format_size(size));
-        }
-        if let Some(items) = items {
-            parts.push(items_label(items));
-        }
-    } else {
-        parts.push(format_size(entry.size));
-        if let Some(info) = &facts.info {
-            if let Some(pages) = info.pages.filter(|pages| *pages > 0) {
-                if facts.kind == Some(Kind::Pdf) {
-                    parts.push(format!("Page {} of {pages}", facts.pdf_page.max(1)));
-                } else {
-                    parts.push(format!(
-                        "{pages} {}",
-                        if pages == 1 { "page" } else { "pages" }
-                    ));
-                }
-            }
-            if let Some(duration) = info.duration.filter(|d| *d > 0.0) {
-                parts.push(format_duration(duration));
-            }
-            if let Some(codec) = &info.codec {
-                if !(facts.kind == Some(Kind::Audio) && image_codec(codec)) {
-                    parts.push(codec.to_ascii_uppercase());
-                }
-            }
-            if let (Some(title), Some(artist)) = (&info.title, &info.artist) {
-                parts.push(format!("{artist} · {title}"));
-            }
-        }
-    }
-    if let Some(modified) = entry.modified {
-        let config = crate::services::Services::global().config();
-        parts.push(tally_core::entry::format_time(
-            Some(modified),
-            config.views.date_format,
-            config.views.time_format,
-        ));
-    }
-    parts.join(" · ")
 }
 
 fn folder_facts(s: &Ui, entry: &Entry) -> (Option<u64>, Option<u64>) {
@@ -879,21 +827,21 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
     card
 }
 
-fn pdf_card(k: &Kit, facts: &Facts, window: [f32; 2]) -> El {
+fn pdf_card(k: &Kit, facts: &Facts, window: [f32; 2], thumb: Option<&rune::Image>) -> El {
     if let Some(error) = &facts.page_error {
         return error_card(k, error.clone());
     }
-    let Some(image) = facts.page_handle.as_ref() else {
+    let [width, height] = pdf_box(window);
+    let shown = match facts.page_handle.as_ref() {
+        Some(image) if image.error().is_some() => {
+            return error_card(k, image.error().map(|e| e.to_string()).unwrap_or_default());
+        }
+        Some(image) if image.is_ready() => Some(image),
+        _ => thumb,
+    };
+    let Some(shown) = shown else {
         return spinner_card(k, "Loading page", 420.0, 360.0);
     };
-    let width = (window[0] * 0.64).clamp(320.0, 900.0);
-    let height = (window[1] * 0.72).clamp(240.0, 700.0);
-    if let Some(error) = image.error() {
-        return error_card(k, error.to_string());
-    }
-    if !image.is_ready() {
-        return spinner_card(k, "Loading page", 420.0, 360.0);
-    }
     let pages = facts.info.as_ref().and_then(|info| info.pages).unwrap_or(0);
     let mut body = col().w(width).gap(8.0).items_center();
     body = body.child(
@@ -902,7 +850,7 @@ fn pdf_card(k: &Kit, facts: &Facts, window: [f32; 2]) -> El {
             .h(height)
             .radius(k.radius.md)
             .clip_rounded(k.radius.md)
-            .pixels_fit(image.pixels(), SurfaceFit::Fit),
+            .pixels_fit(shown.pixels(), SurfaceFit::Fit),
     );
     if pages > 1 {
         body = body.child(
@@ -1152,10 +1100,10 @@ fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
     }
     if let Some(info) = info {
         let mut details = Vec::new();
-        if let Some(codec) = &info.codec {
-            if !image_codec(codec) {
-                details.push(codec.to_ascii_uppercase());
-            }
+        if let Some(codec) = &info.codec
+            && !image_codec(codec)
+        {
+            details.push(codec.to_ascii_uppercase());
         }
         if let Some(bitrate) = info.bitrate.filter(|b| *b > 0) {
             details.push(format!("{} kbps", bitrate / 1000));
@@ -1205,7 +1153,12 @@ fn spinner_card(k: &Kit, label: &str, width: f32, height: f32) -> El {
         .radius(k.radius.lg)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
-        .child(Spinner::new().size(20.0).build(k))
+        .child(
+            Spinner::new()
+                .size(20.0)
+                .build(k)
+                .time_scale(1.0 / crate::view::ANIMATION_SPEED),
+        )
         .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted))
 }
 
@@ -1226,69 +1179,6 @@ fn error_card(k: &Kit, message: String) -> El {
                 .max_lines(4)
                 .center(),
         )
-}
-
-fn details_card(s: &Ui, k: &Kit, facts: &Facts) -> El {
-    let Some(glance) = &s.glance else { return el() };
-    let info = facts.info.clone().unwrap_or_default();
-    let mut card = col()
-        .w(300.0)
-        .padding(12.0)
-        .gap(6.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted);
-    card = card.child(text("Details").font(k.ty.small_medium).color(k.c.text_base));
-    for (label, value) in [
-        ("Type", info.mime.clone()),
-        ("Size", format_size(glance.entry.size)),
-        ("Format", info.format.clone().unwrap_or_default()),
-        (
-            "Dimensions",
-            match (info.width, info.height) {
-                (Some(w), Some(h)) => format!("{w} × {h}"),
-                _ => String::new(),
-            },
-        ),
-        (
-            "Pages",
-            info.pages.map(|p| p.to_string()).unwrap_or_default(),
-        ),
-        (
-            "Duration",
-            info.duration.map(format_duration).unwrap_or_default(),
-        ),
-        (
-            "Location",
-            glance
-                .entry
-                .path
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-        ),
-    ] {
-        if value.is_empty() {
-            continue;
-        }
-        card = card.child(
-            row()
-                .gap(8.0)
-                .child(
-                    text(label)
-                        .w(82.0)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    text(value)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_base)
-                        .truncate_middle(),
-                ),
-        );
-    }
-    card
 }
 
 fn text_is_binary(content: &str) -> bool {
@@ -1387,18 +1277,19 @@ fn stamp_hash(stamp: Stamp) -> u64 {
     hasher.finish()
 }
 
-fn pdf_cache_path(path: &Path, stamp: Stamp, page: u32) -> PathBuf {
+fn pdf_cache_path(path: &Path, stamp: Stamp, page: u32, px: u32) -> PathBuf {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.to_string_lossy().hash(&mut hasher);
     stamp_hash(stamp).hash(&mut hasher);
     page.hash(&mut hasher);
+    px.hash(&mut hasher);
     cache_root()
         .join("pdf")
-        .join(format!("{:016x}.png", hasher.finish()))
+        .join(format!("{:016x}.jpg", hasher.finish()))
 }
 
-fn render_pdf_page(path: &Path, stamp: Stamp, page: u32) -> Result<PathBuf, String> {
-    let out = pdf_cache_path(path, stamp, page);
+fn render_pdf_page(path: &Path, stamp: Stamp, page: u32, px: u32) -> Result<PathBuf, String> {
+    let out = pdf_cache_path(path, stamp, page, px);
     if out.exists() {
         return Ok(out);
     }
@@ -1408,18 +1299,24 @@ fn render_pdf_page(path: &Path, stamp: Stamp, page: u32) -> Result<PathBuf, Stri
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let prefix = out.with_extension("");
-    let page = page.max(1).to_string();
+    let mut prefix = out.clone().into_os_string();
+    prefix.push(".part");
+    let mut generated = prefix.clone();
+    generated.push(".jpg");
+    let generated = PathBuf::from(generated);
+    let number = page.max(1).to_string();
     let status = Command::new(tool)
         .args([
             "-f",
-            &page,
+            &number,
             "-l",
-            &page,
+            &number,
             "-singlefile",
             "-scale-to",
-            PDF_SCALE_TO,
-            "-png",
+            &px.to_string(),
+            "-jpeg",
+            "-jpegopt",
+            PDF_JPEG_OPTIONS,
         ])
         .arg(path)
         .arg(&prefix)
@@ -1428,14 +1325,12 @@ fn render_pdf_page(path: &Path, stamp: Stamp, page: u32) -> Result<PathBuf, Stri
         .stderr(Stdio::null())
         .status()
         .map_err(|e| e.to_string())?;
-    let generated = prefix.with_extension("png");
     if status.success() && generated.exists() {
-        if generated != out {
-            std::fs::rename(&generated, &out).map_err(|e| e.to_string())?;
-        }
+        std::fs::rename(&generated, &out).map_err(|e| e.to_string())?;
         Ok(out)
     } else {
-        Err(format!("Could not render page {page}"))
+        let _ = std::fs::remove_file(&generated);
+        Err(format!("Could not render page {number}"))
     }
 }
 

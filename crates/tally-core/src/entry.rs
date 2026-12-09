@@ -114,12 +114,11 @@ impl Entry {
         if entry.kind == EntryKind::Symlink {
             entry.link_target = std::fs::read_link(&path).ok();
             entry.link_ok = follow_links && std::fs::metadata(&path).is_ok();
-            if follow_links {
-                if let Ok(target) = std::fs::metadata(&path) {
-                    if target.is_dir() {
-                        entry.mime = Some("inode/directory".into());
-                    }
-                }
+            if follow_links
+                && let Ok(target) = std::fs::metadata(&path)
+                && target.is_dir()
+            {
+                entry.mime = Some("inode/directory".into());
             }
         }
         entry.mime = entry
@@ -169,7 +168,7 @@ impl Entry {
             mime: if is_dir {
                 Some("inode/directory".into())
             } else {
-                mime_guess::from_path(&inner.join("x"))
+                mime_guess::from_path(inner.join("x"))
                     .first_raw()
                     .map(str::to_owned)
             },
@@ -242,10 +241,10 @@ pub fn type_label(entry: &Entry) -> String {
         }
         return "Symbolic link".into();
     }
-    if let Some(mime) = &entry.mime {
-        if let Some(label) = mime_label(mime) {
-            return label.into();
-        }
+    if let Some(mime) = &entry.mime
+        && let Some(label) = mime_label(mime)
+    {
+        return label.into();
     }
     let ext = entry
         .path
