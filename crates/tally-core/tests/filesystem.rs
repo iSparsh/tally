@@ -448,3 +448,275 @@ fn ftp_move_redoes_immediately_without_a_view_refresh() {
     assert_eq!(fs::read(&source).unwrap(), b"original");
     tally_core::remote::unmount(&url).unwrap();
 }
+
+#[test]
+fn move_refuses_a_source_replaced_during_the_conflict_decision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("note");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    fs::write(&source, "mine").unwrap();
+    fs::write(dest.join("note"), "theirs").unwrap();
+    let ctx = OpContext {
+        conflict: Some(Arc::new({
+            let source = source.clone();
+            move |_| {
+                fs::write(&source, "raced").unwrap();
+                ConflictChoice::Replace
+            }
+        })),
+        ..Default::default()
+    };
+    let report = operations::move_paths(std::slice::from_ref(&source), &dest, &ctx);
+    assert!(!report.ok(), "{report:?}");
+    assert_eq!(report.items, 0);
+    assert_eq!(fs::read_to_string(&source).unwrap(), "raced");
+    assert_eq!(fs::read_to_string(dest.join("note")).unwrap(), "theirs");
+}
+
+#[test]
+fn copy_refuses_a_source_replaced_during_the_conflict_decision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("note");
+    let dest = tmp.path().join("dest");
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&dest).unwrap();
+    fs::write(&source, "mine").unwrap();
+    fs::write(&outside, "outside").unwrap();
+    fs::write(dest.join("note"), "theirs").unwrap();
+    let ctx = OpContext {
+        conflict: Some(Arc::new({
+            let source = source.clone();
+            let outside = outside.clone();
+            move |_| {
+                fs::remove_file(&source).unwrap();
+                symlink(&outside, &source).unwrap();
+                ConflictChoice::Replace
+            }
+        })),
+        ..Default::default()
+    };
+    let report = operations::copy(std::slice::from_ref(&source), &dest, &ctx);
+    assert!(!report.ok(), "{report:?}");
+    assert!(source.is_symlink());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+    assert_eq!(fs::read_to_string(dest.join("note")).unwrap(), "theirs");
+}
+
+#[test]
+fn move_refuses_a_destination_replaced_by_a_link_during_the_conflict_decision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("note");
+    let dest = tmp.path().join("dest");
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&dest).unwrap();
+    fs::write(&source, "mine").unwrap();
+    fs::write(dest.join("note"), "theirs").unwrap();
+    fs::write(&outside, "outside").unwrap();
+    let ctx = OpContext {
+        conflict: Some(Arc::new({
+            let dest = dest.join("note");
+            let outside = outside.clone();
+            move |_| {
+                fs::remove_file(&dest).unwrap();
+                symlink(&outside, &dest).unwrap();
+                ConflictChoice::Replace
+            }
+        })),
+        ..Default::default()
+    };
+    let report = operations::move_paths(std::slice::from_ref(&source), &dest, &ctx);
+    assert!(!report.ok(), "{report:?}");
+    assert_eq!(fs::read_to_string(&source).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+    assert!(dest.join("note").is_symlink());
+}
+
+#[test]
+fn a_failed_staged_copy_reports_nothing_and_removes_the_stage() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("folder");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&dest).unwrap();
+    fs::write(source.join("a"), "a").unwrap();
+    fs::write(source.join("b"), "b").unwrap();
+    let first = Arc::new(AtomicBool::new(true));
+    let ctx = OpContext {
+        progress: Some(Arc::new({
+            let source = source.clone();
+            let first = first.clone();
+            move |progress| {
+                if first.swap(false, Ordering::Relaxed) {
+                    let other = if progress.current.ends_with("a") {
+                        "b"
+                    } else {
+                        "a"
+                    };
+                    fs::remove_file(source.join(other)).unwrap();
+                }
+            }
+        })),
+        ..Default::default()
+    };
+    let report = operations::copy(std::slice::from_ref(&source), &dest, &ctx);
+    assert!(!report.ok(), "{report:?}");
+    assert_eq!(report.items, 0);
+    assert_eq!(report.bytes, 0);
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+}
+
+#[test]
+fn a_cross_device_move_refuses_a_folder_changed_while_it_copies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let source = tmp.path().join("folder");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"), "a").unwrap();
+    fs::write(source.join("b"), "b").unwrap();
+    let ctx = OpContext {
+        progress: Some(Arc::new({
+            let source = source.clone();
+            move |progress| {
+                if progress.current.ends_with("a") {
+                    fs::write(source.join("c"), "c").unwrap();
+                }
+            }
+        })),
+        ..Default::default()
+    };
+    let report = operations::move_paths(std::slice::from_ref(&source), other.path(), &ctx);
+    assert!(!report.ok(), "{report:?}");
+    assert_eq!(report.items, 0);
+    assert_eq!(fs::read_dir(&source).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn cancelling_at_the_end_of_a_cross_device_move_keeps_the_source() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let source = tmp.path().join("large");
+    fs::File::create(&source)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+    let mut ctx = OpContext::default();
+    let cancel = ctx.cancel.clone();
+    let reached = Arc::new(AtomicBool::new(false));
+    let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let total_items = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    ctx.progress = Some(Arc::new({
+        let reached = reached.clone();
+        let total_bytes = total_bytes.clone();
+        let total_items = total_items.clone();
+        move |progress| {
+            total_bytes.store(progress.total_bytes, Ordering::Relaxed);
+            total_items.store(progress.total_items, Ordering::Relaxed);
+            if progress.done_bytes == progress.total_bytes && progress.done_bytes > 0 {
+                reached.store(true, Ordering::Relaxed);
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }));
+    let report = operations::move_paths(std::slice::from_ref(&source), other.path(), &ctx);
+    assert!(report.cancelled, "{report:?}");
+    assert!(reached.load(Ordering::Relaxed));
+    assert_eq!(total_bytes.load(Ordering::Relaxed), 16 * 1024 * 1024);
+    assert_eq!(total_items.load(Ordering::Relaxed), 1);
+    assert_eq!(report.items, 0);
+    assert_eq!(report.bytes, 0);
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+    assert!(source.exists());
+}
+
+#[test]
+fn cross_device_move_replaces_a_file_with_a_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let source = tmp.path().join("folder");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("inside"), "data").unwrap();
+    fs::write(other.path().join("folder"), "old").unwrap();
+    let report = operations::move_paths(std::slice::from_ref(&source), other.path(), &replace());
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(
+        fs::read_to_string(other.path().join("folder/inside")).unwrap(),
+        "data"
+    );
+    assert!(!source.exists());
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn cross_device_move_replaces_a_link_with_a_folder_without_touching_its_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let outside = tmp.path().join("outside");
+    fs::write(&outside, "outside").unwrap();
+    let source = tmp.path().join("folder");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("inside"), "data").unwrap();
+    symlink(&outside, other.path().join("folder")).unwrap();
+    let report = operations::move_paths(std::slice::from_ref(&source), other.path(), &replace());
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(fs::read(&outside).unwrap(), b"outside");
+    assert_eq!(
+        fs::read_to_string(other.path().join("folder/inside")).unwrap(),
+        "data"
+    );
+    assert!(!source.exists());
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn copy_progress_reports_the_estimated_total_bytes_and_items() {
+    use std::sync::Mutex;
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("folder");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&dest).unwrap();
+    fs::write(source.join("a"), "12345").unwrap();
+    fs::write(source.join("b"), "678").unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ctx = OpContext {
+        progress: Some(Arc::new({
+            let seen = seen.clone();
+            move |progress| seen.lock().unwrap().push(progress)
+        })),
+        ..Default::default()
+    };
+    let report = operations::copy(std::slice::from_ref(&source), &dest, &ctx);
+    assert!(report.ok(), "{report:?}");
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter()
+            .all(|p| p.total_bytes == 8 && p.total_items == 3),
+        "{seen:?}"
+    );
+    let last = seen.last().unwrap();
+    assert_eq!(last.done_bytes, 8);
+    assert_eq!(last.done_items, 3);
+}
+
+#[test]
+fn cross_device_move_keeps_a_symlink_link_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let target = tmp.path().join("target");
+    let link = tmp.path().join("link");
+    fs::write(&target, "data").unwrap();
+    symlink(&target, &link).unwrap();
+    let report = operations::move_paths(
+        std::slice::from_ref(&link),
+        other.path(),
+        &OpContext::default(),
+    );
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(fs::read(&target).unwrap(), b"data");
+    assert!(link.symlink_metadata().is_err());
+    assert_eq!(fs::read_link(other.path().join("link")).unwrap(), target);
+}
