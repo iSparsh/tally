@@ -1,0 +1,409 @@
+use std::path::Path;
+use std::sync::OnceLock;
+
+use chrono::Local;
+use regex::Regex;
+use tally_core::location::Location;
+use tally_core::operations::OpReport;
+
+pub const MAX_REPORT_ITEMS: usize = 20;
+const REDACTED: &str = "[redacted]";
+const REDACTED_EMAIL: &str = "[redacted-email]";
+const REDACTED_KEY: &str = "[redacted private key]";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErrorItem {
+    pub path: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErrorReport {
+    pub title: String,
+    pub summary: String,
+    pub operation: Option<String>,
+    pub location: Option<String>,
+    pub target: Option<String>,
+    pub items: Vec<ErrorItem>,
+    pub hidden_items: usize,
+    pub timestamp: String,
+}
+
+impl ErrorReport {
+    pub fn new(title: impl Into<String>, summary: impl Into<String>) -> Self {
+        let title = sanitize_text(&title.into());
+        let summary_raw = summary.into();
+        let summary = if summary_raw.trim().is_empty() {
+            title.clone()
+        } else {
+            sanitize_text(&summary_raw)
+        };
+        Self {
+            title,
+            summary,
+            operation: None,
+            location: None,
+            target: None,
+            items: Vec::new(),
+            hidden_items: 0,
+            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        }
+    }
+
+    pub fn operation(mut self, operation: impl Into<String>) -> Self {
+        let value = sanitize_text(&operation.into());
+        if !value.is_empty() {
+            self.operation = Some(value);
+        }
+        self
+    }
+
+    pub fn location(mut self, location: &Location) -> Self {
+        let raw = location.display_path();
+        let value = sanitize_text(&raw);
+        if !value.is_empty() {
+            self.location = Some(value);
+        }
+        self
+    }
+
+    pub fn location_str(mut self, location: impl Into<String>) -> Self {
+        let value = sanitize_text(&location.into());
+        if !value.is_empty() {
+            self.location = Some(value);
+        }
+        self
+    }
+
+    pub fn target(mut self, target: impl Into<String>) -> Self {
+        let value = sanitize_text(&target.into());
+        if !value.is_empty() {
+            self.target = Some(value);
+        }
+        self
+    }
+
+    pub fn target_path(self, path: &Path) -> Self {
+        self.target(path.display().to_string())
+    }
+
+    pub fn push_item(&mut self, path: Option<&Path>, message: impl Into<String>) {
+        if self.items.len() >= MAX_REPORT_ITEMS {
+            self.hidden_items += 1;
+            return;
+        }
+        let path = path
+            .map(|p| sanitize_path(p))
+            .filter(|value| !value.is_empty());
+        let message = sanitize_text(&message.into());
+        self.items.push(ErrorItem { path, message });
+    }
+
+    pub fn push_item_str(&mut self, path: Option<&str>, message: impl Into<String>) {
+        if self.items.len() >= MAX_REPORT_ITEMS {
+            self.hidden_items += 1;
+            return;
+        }
+        let path = path.map(sanitize_text).filter(|value| !value.is_empty());
+        let message = sanitize_text(&message.into());
+        self.items.push(ErrorItem { path, message });
+    }
+
+    pub fn from_op_report(label: &str, report: &OpReport, location: Option<&Location>) -> Self {
+        let count = report.failed.len();
+        let title = if count == 1 {
+            format!("{label} failed")
+        } else {
+            format!("{label}: {count} items failed")
+        };
+        let summary = match report.failed.first() {
+            Some((path, err)) if count == 1 => format!("{}: {err}", path.display()),
+            Some((path, err)) => format!(
+                "{}: {err} (and {} more)",
+                path.display(),
+                count.saturating_sub(1)
+            ),
+            None => "The operation did not complete.".into(),
+        };
+        let op_name = if report.operation.is_empty() {
+            label.to_string()
+        } else {
+            report.operation.clone()
+        };
+        let mut out = Self::new(title, summary).operation(op_name);
+        if let Some(location) = location {
+            out = out.location(location);
+        }
+        for (path, err) in &report.failed {
+            out.push_item(Some(path), err.as_str());
+        }
+        out
+    }
+
+    pub fn toast_detail(&self) -> Option<String> {
+        if self.summary.is_empty() || self.summary == self.title {
+            None
+        } else {
+            Some(self.summary.clone())
+        }
+    }
+
+    pub fn environment_summary(&self) -> String {
+        let version = tally_core::version();
+        let os = std::env::consts::OS;
+        match session_kind() {
+            Some(session) => format!("Tally {version} · {os} ({session})"),
+            None => format!("Tally {version} · {os}"),
+        }
+    }
+
+    pub fn prompt(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push("Help diagnose this Tally file manager error.".to_string());
+        lines.push(String::new());
+        lines.push(format!("App: {}", self.environment_summary()));
+        lines.push(format!("Time: {}", self.timestamp));
+        if let Some(operation) = &self.operation {
+            lines.push(format!("Operation: {operation}"));
+        }
+        lines.push(format!("Error: {}", self.title));
+        if !self.summary.is_empty() && self.summary != self.title {
+            lines.push(format!("Message: {}", self.summary));
+        }
+        if let Some(location) = &self.location {
+            lines.push(format!("Location: {location}"));
+        }
+        if let Some(target) = &self.target {
+            lines.push(format!("Target: {target}"));
+        }
+        if !self.items.is_empty() {
+            lines.push(String::new());
+            lines.push("Affected items:".to_string());
+            for item in &self.items {
+                match &item.path {
+                    Some(path) => lines.push(format!("- {path}: {}", item.message)),
+                    None => lines.push(format!("- {}", item.message)),
+                }
+            }
+            if self.hidden_items > 0 {
+                lines.push(format!("- ... and {} more", self.hidden_items));
+            }
+        }
+        lines.push(String::new());
+        lines.push("Please explain the likely cause and suggest safe next steps.".to_string());
+        lines.join("\n")
+    }
+}
+
+fn session_kind() -> Option<&'static str> {
+    let raw = std::env::var("XDG_SESSION_TYPE").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "wayland" => Some("Wayland"),
+        "x11" => Some("X11"),
+        _ => None,
+    }
+}
+
+pub fn sanitize_path(path: &Path) -> String {
+    sanitize_text(&path.display().to_string())
+}
+
+pub fn sanitize_text(input: &str) -> String {
+    let home = dirs::home_dir().map(|p| p.display().to_string());
+    let user = std::env::var("USER")
+        .ok()
+        .or_else(|| std::env::var("LOGNAME").ok())
+        .filter(|u| !u.is_empty());
+    sanitize_with_context(input, home.as_deref(), user.as_deref())
+}
+
+struct Patterns {
+    ansi: Regex,
+    pem: Regex,
+    uri_userinfo: Regex,
+    query_secret: Regex,
+    auth_header: Regex,
+    bearer: Regex,
+    kv_secret: Regex,
+    known_tokens: Regex,
+    jwt: Regex,
+    email: Regex,
+    home_path: Regex,
+    media_path: Regex,
+    run_user: Regex,
+}
+
+fn patterns() -> &'static Patterns {
+    static PATTERNS: OnceLock<Patterns> = OnceLock::new();
+    PATTERNS.get_or_init(|| Patterns {
+        ansi: Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").unwrap(),
+        pem: Regex::new(
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        )
+        .unwrap(),
+        uri_userinfo: Regex::new(
+            r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^\s/@?#:]+(?::[^\s/@?#]*)?)@",
+        )
+        .unwrap(),
+        query_secret: Regex::new(
+            r"(?i)([?&](?:token|access_token|refresh_token|id_token|key|api_key|apikey|secret|client_secret|password|passwd|pass|passphrase|auth|sig|signature|credential|session|cookie|user|username|x-amz-signature|x-amz-credential|x-amz-security-token)=)([^&#\s]+)",
+        )
+        .unwrap(),
+        auth_header: Regex::new(
+            r"(?i)\b(authorization|proxy-authorization)\s*:\s*(?:bearer|basic|token|digest)\s+[^\s,;]+",
+        )
+        .unwrap(),
+        bearer: Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}").unwrap(),
+        kv_secret: Regex::new(
+            r#"(?i)\b(password|passwd|passphrase|secret|client_secret|token|access_token|refresh_token|id_token|api_key|apikey|access_key|private_key|auth_token|session_id|cookie|set-cookie|x-api-key|aws_secret_access_key|user|username)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;/?&#]+)"#,
+        )
+        .unwrap(),
+        known_tokens: Regex::new(
+            r"\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b",
+        )
+        .unwrap(),
+        jwt: Regex::new(
+            r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        )
+        .unwrap(),
+        email: Regex::new(r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap(),
+        home_path: Regex::new(r"/home/[^/\s:;,]+").unwrap(),
+        media_path: Regex::new(r"(/(?:run/)?media)/[^/\s:;,]+").unwrap(),
+        run_user: Regex::new(r"/run/user/\d+").unwrap(),
+    })
+}
+
+pub(crate) fn sanitize_with_context(input: &str, home: Option<&str>, user: Option<&str>) -> String {
+    let p = patterns();
+    let stripped = p.ansi.replace_all(input, "");
+    let cleaned: String = stripped
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .collect();
+    let s = p.pem.replace_all(&cleaned, REDACTED_KEY);
+    let s = p
+        .uri_userinfo
+        .replace_all(&s, format!("${{1}}{REDACTED}@"));
+    let s = p
+        .query_secret
+        .replace_all(&s, format!("${{1}}{REDACTED}"));
+    let s = p
+        .auth_header
+        .replace_all(&s, format!("${{1}}: {REDACTED}"));
+    let s = p.bearer.replace_all(&s, format!("${{1}} {REDACTED}"));
+    let s = p
+        .kv_secret
+        .replace_all(&s, format!("${{1}}${{2}}{REDACTED}"));
+    let s = p.jwt.replace_all(&s, REDACTED);
+    let s = p.known_tokens.replace_all(&s, REDACTED);
+    let s = p.email.replace_all(&s, REDACTED_EMAIL);
+    let mut text = s.into_owned();
+    if let Some(home) = home.map(|h| h.trim_end_matches('/')).filter(|h| h.len() > 1) {
+        text = replace_path_prefix(&text, home, "~");
+    }
+    text = p.home_path.replace_all(&text, "/home/<user>").into_owned();
+    text = p
+        .media_path
+        .replace_all(&text, "$1/<user>")
+        .into_owned();
+    text = p
+        .run_user
+        .replace_all(&text, "/run/user/<uid>")
+        .into_owned();
+    if let Some(user) = user.filter(|u| u.len() >= 3) {
+        let needle = format!("/Users/{user}");
+        text = replace_path_prefix(&text, &needle, "~");
+    }
+    text.trim().to_string()
+}
+
+fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(prefix) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + prefix.len()..];
+        let boundary = after.chars().next().is_none_or(|c| {
+            matches!(c, '/' | ':' | ';' | ',' | ')' | ']' | '"' | '\'' | '\n' | '\t' | ' ')
+        });
+        if boundary {
+            out.push_str(replacement);
+        } else {
+            out.push_str(prefix);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn sanitizes_credentials_tokens_emails_and_personal_paths() {
+        let raw = concat!(
+            "Failed to connect to smb://alice:s3cr3tPass@files.example.internal/share?token=abc123def&mode=ro\n",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456\n",
+            "api_key=sk-1234567890abcdefghij password=\"my secret pw\" ghp_1234567890abcdef123456\n",
+            "Owner alice.smith@example.com in /home/alice/Documents/tax.pdf and /run/media/alice/BackupUSB/data\n",
+            "Socket /run/user/1000/gvfs/sftp:host=box,user=alice/share and /home/alice2/notes.txt"
+        );
+        let out = sanitize_with_context(raw, Some("/home/alice"), Some("alice"));
+        assert!(!out.contains("s3cr3tPass"), "{out}");
+        assert!(!out.contains("abc123def"), "{out}");
+        assert!(!out.contains("eyJhbGciOiJIUzI1NiJ9"), "{out}");
+        assert!(!out.contains("sk-1234567890abcdefghij"), "{out}");
+        assert!(!out.contains("my secret pw"), "{out}");
+        assert!(!out.contains("ghp_1234567890abcdef123456"), "{out}");
+        assert!(!out.contains("alice.smith@example.com"), "{out}");
+        assert!(!out.contains("/home/alice"), "{out}");
+        assert!(!out.contains("alice2"), "{out}");
+        assert!(!out.contains("user=alice"), "{out}");
+        assert!(!out.contains("/run/media/alice"), "{out}");
+        assert!(!out.contains("/run/user/1000"), "{out}");
+        assert!(out.contains("smb://[redacted]@files.example.internal/share?token=[redacted]&mode=ro"), "{out}");
+        assert!(out.contains("~/Documents/tax.pdf"), "{out}");
+        assert!(out.contains("/run/media/<user>/BackupUSB/data"), "{out}");
+        assert!(out.contains("/run/user/<uid>/gvfs/sftp:host=box,user=[redacted]/share"), "{out}");
+        assert!(out.contains("/home/<user>/notes.txt"), "{out}");
+    }
+
+    #[test]
+    fn sanitizes_pem_blocks_and_preserves_device_and_system_paths() {
+        let raw = "Key error:\n-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef\n123456\n-----END OPENSSH PRIVATE KEY-----\nDevice /dev/sdb1 busy at /mnt/fixture/copy.bin";
+        let out = sanitize_with_context(raw, Some("/home/alice"), Some("alice"));
+        assert!(!out.contains("abcdef"), "{out}");
+        assert!(out.contains(REDACTED_KEY), "{out}");
+        assert!(out.contains("/dev/sdb1"), "{out}");
+        assert!(out.contains("/mnt/fixture/copy.bin"), "{out}");
+    }
+
+    #[test]
+    fn op_report_keeps_all_failures_up_to_limit_and_renders_reviewable_prompt() {
+        let mut op = OpReport {
+            operation: "Copy".into(),
+            ..Default::default()
+        };
+        for i in 0..25 {
+            op.failed.push((
+                PathBuf::from(format!("/tmp/fixture/file-{i}.dat")),
+                "Permission denied (os error 13)".into(),
+            ));
+        }
+        let report = ErrorReport::from_op_report(
+            "Copy",
+            &op,
+            Some(&Location::local("/tmp/fixture")),
+        );
+        assert_eq!(report.items.len(), MAX_REPORT_ITEMS);
+        assert_eq!(report.hidden_items, 5);
+        let prompt = report.prompt();
+        assert!(prompt.contains("Operation: Copy"), "{prompt}");
+        assert!(prompt.contains("/tmp/fixture/file-0.dat: Permission denied (os error 13)"), "{prompt}");
+        assert!(prompt.contains("... and 5 more"), "{prompt}");
+        assert!(prompt.contains("Location: /tmp/fixture"), "{prompt}");
+    }
+}

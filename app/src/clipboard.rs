@@ -164,7 +164,12 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
             if let Some((paths, cut)) = gnome_files(&data) {
                 paste_files(s, paths, cut);
             } else {
-                actions::toast(s, "Could not read the copied files", None);
+                actions::error_with_location(
+                    s,
+                    "Could not read the copied files",
+                    "Clipboard file list format was invalid.",
+                    Some("Paste"),
+                );
             }
             return;
         }
@@ -186,7 +191,12 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                             return;
                         }
                         let Some(paths) = data.as_deref().map_or(fallback, uri_list_files) else {
-                            actions::toast(s, "Could not read the copied files", None);
+                            actions::error_with_location(
+                                s,
+                                "Could not read the copied files",
+                                "Clipboard URI list contained unsupported entries.",
+                                Some("Paste"),
+                            );
                             return;
                         };
                         if cut_mime {

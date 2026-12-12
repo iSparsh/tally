@@ -4,6 +4,7 @@ mod browser;
 mod clipboard;
 mod decoder;
 mod depth;
+mod diagnostics;
 mod dialogs;
 mod drag_card;
 mod glance;

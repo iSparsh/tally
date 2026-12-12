@@ -1437,18 +1437,50 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
 }
 
 fn empty_state(pane: &Pane, k: &Kit) -> El {
-    let message = if let Some(error) = &pane.error {
-        error.clone()
-    } else if pane.filter.is_some() {
-        "Nothing matches this filter".into()
+    if let Some(error) = &pane.error {
+        let location = pane.location.clone();
+        let err = error.clone();
+        let display_error = crate::diagnostics::sanitize_text(error);
+        return col()
+            .w_full()
+            .h_full()
+            .center()
+            .gap(12.0)
+            .child(rune::icon(&crate::lucide::CIRCLE_X, 32.0).color(k.c.danger.icon))
+            .child(
+                text(display_error)
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .max_w(420.0),
+            )
+            .child(
+                rune_kit::Button::new("More Info")
+                    .variant(rune_kit::ButtonVariant::Neutral)
+                    .on_press(move |s: &mut Ui| {
+                        let report = crate::diagnostics::ErrorReport::new(
+                            "Could not open folder",
+                            err.clone(),
+                        )
+                        .operation("Open Folder")
+                        .location(&location)
+                        .target(location.display_path());
+                        actions::open_error_report(s, report);
+                    })
+                    .build(k)
+                    .key("pane-error-more-info"),
+            );
+    }
+    let message = if pane.filter.is_some() {
+        "Nothing matches this filter"
     } else if pane.search.as_ref().is_some_and(|search| search.loading) {
-        "Searching…".into()
+        "Searching…"
     } else if pane.search.is_some() {
-        "Nothing matches this search".into()
+        "Nothing matches this search"
     } else if pane.location.is_trash() {
-        "Trash is empty".into()
+        "Trash is empty"
     } else {
-        "This folder is empty".into()
+        "This folder is empty"
     };
     col()
         .w_full()

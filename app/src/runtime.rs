@@ -17,7 +17,12 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     s.services.attach(s.id, waker.clone());
     match crate::watch::Changes::new(waker) {
         Ok(watcher) => s.changes = Some(watcher),
-        Err(e) => actions::toast(s, "Could not watch folders", Some(e.to_string())),
+        Err(e) => actions::error_with_location(
+            s,
+            "Could not watch folders",
+            e.to_string(),
+            Some("Watch"),
+        ),
     }
     s.update_window_info();
     if s.chooser_request.is_none() {
@@ -109,6 +114,9 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     {
         glance.zoom.poll(now, tx);
         changed = true;
+    }
+    if let Some(Dialog::ErrorDetails { copy_state, .. }) = &mut s.dialog {
+        changed |= copy_state.poll(now);
     }
     if let Some(due) = s.toasts.next_due() {
         let clock = s.toast_clock.elapsed().as_secs_f64();
@@ -320,7 +328,7 @@ fn handle_event(
                 }
             }
             if let Some(e) = failed {
-                actions::toast(s, "Search failed", Some(e));
+                actions::error_with_location(s, "Search failed", e, Some("Search"));
             }
         }
         crate::services::Event::Thumbnail {
@@ -396,7 +404,15 @@ fn handle_event(
                     s.navigate(Location::local(path))
                 }
                 Ok(_) => (),
-                Err(error) => actions::toast(s, "Could not mount drive", Some(error)),
+                Err(error) => {
+                    let name = s
+                        .drives
+                        .iter()
+                        .find(|d| d.device == device)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| device.display().to_string());
+                    actions::error_for_drive(s, "Could not mount drive", &device, &name, error, "Mount");
+                }
             }
         }
         crate::services::Event::Unmounted { mounts, roots } => {
@@ -440,7 +456,7 @@ fn handle_event(
         crate::services::Event::DisconnectDone { uri, result } => {
             s.remote_busy.remove(&uri);
             if let Err(error) = result {
-                actions::toast(s, "Could not disconnect", Some(error));
+                actions::error_for_remote(s, "Could not disconnect", &uri, error, "Disconnect");
             }
         }
         crate::services::Event::RemoteAuth(id) => {
@@ -491,7 +507,17 @@ fn handle_event(
             s.drive_busy.remove(&device);
             match result {
                 Ok(()) => actions::toast(s, action.done(), Some(name)),
-                Err(error) => actions::toast(s, action.failed(), Some(error)),
+                Err(error) => actions::error_for_drive(
+                    s,
+                    action.failed(),
+                    &device,
+                    &name,
+                    error,
+                    match action {
+                        crate::services::DriveAction::Unmount => "Unmount",
+                        crate::services::DriveAction::Eject => "Eject",
+                    },
+                ),
             }
         }
         crate::services::Event::CacheSize(size, result) => {
@@ -504,7 +530,12 @@ fn handle_event(
                     "Thumbnail cache cleared",
                     Some(format!("{n} files removed")),
                 ),
-                Some(Err(e)) => actions::toast(s, "Could not clear the cache", Some(e)),
+                Some(Err(e)) => actions::error_with_location(
+                    s,
+                    "Could not clear the cache",
+                    e,
+                    Some("Clear Thumbnail Cache"),
+                ),
                 None => (),
             }
         }
@@ -513,10 +544,10 @@ fn handle_event(
                 s.dialog = Some(Dialog::EmptyTrash { targets, size })
             }
             Ok(_) => (),
-            Err(e) => actions::toast(s, "Could not check Trash", Some(e)),
+            Err(e) => actions::error_with_location(s, "Could not check Trash", e, Some("Trash")),
         },
         crate::services::Event::DriveError(e) => {
-            actions::toast(s, "Could not read drives", Some(e))
+            actions::error_with_location(s, "Could not read drives", e, Some("Read Drives"))
         }
         crate::services::Event::Places {
             drives,
@@ -598,30 +629,25 @@ fn handle_event(
             OpEvent::Done { report, .. } => {
                 crate::clipboard::finished(id, &report, tx);
                 let failed = !report.failed.is_empty();
-                let message = if failed {
-                    report.failed.first().map(|(p, e)| {
-                        if p.as_os_str().is_empty() {
-                            e.clone()
-                        } else {
-                            format!("{}: {e}", p.display())
-                        }
-                    })
-                } else {
-                    None
-                };
                 s.conflict_default = None;
                 s.conflicts.retain(|(job, ..)| *job != id);
                 if s.conflicts.is_empty() && matches!(s.dialog, Some(Dialog::Conflict { .. })) {
                     s.dialog = None;
                 }
+                let mut label = if report.operation.is_empty() {
+                    "File operation".to_string()
+                } else {
+                    report.operation.clone()
+                };
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
+                    label = job.label.clone();
                     job.report = Some(report.clone());
                     job.running = false;
                     job.paused = false;
                 }
                 actions::trim_jobs(&mut s.jobs);
                 if failed {
-                    actions::toast(s, "Some items could not be changed", message);
+                    actions::error_for_op(s, &label, &report);
                 }
                 if let Some(first) = report.trashed.first() {
                     let text = match report.trashed.len() {
@@ -861,7 +887,42 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .get("detail")
                 .and_then(|v| v.as_str())
                 .map(str::to_owned);
-            actions::toast(s, title, detail);
+            let is_error = args
+                .get("error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || args.get("operation").is_some()
+                || args.get("items").is_some();
+            if is_error {
+                let mut report = crate::diagnostics::ErrorReport::new(
+                    title,
+                    detail.unwrap_or_else(|| title.to_string()),
+                );
+                if let Some(op) = args.get("operation").and_then(|v| v.as_str()) {
+                    report = report.operation(op);
+                }
+                if let Some(target) = args.get("target").and_then(|v| v.as_str()) {
+                    report = report.target(target);
+                }
+                if let Some(location) = args.get("location").and_then(|v| v.as_str()) {
+                    report = report.location_str(location);
+                } else {
+                    report = report.location(&s.pane().location);
+                }
+                if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
+                    for item in items {
+                        let path = item.get("path").and_then(|v| v.as_str());
+                        let message = item
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        report.push_item_str(path, message);
+                    }
+                }
+                actions::error_toast(s, report);
+            } else {
+                actions::toast(s, title, detail);
+            }
             Ok(Value::Null)
         }
         "resolve-conflict" => {

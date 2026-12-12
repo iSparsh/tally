@@ -956,6 +956,11 @@ pub enum Dialog {
         paths: Vec<PathBuf>,
         dest: PathBuf,
     },
+    ErrorDetails {
+        report: crate::diagnostics::ErrorReport,
+        copy_state: rune_kit::CopyButtonState,
+        copy_error: Option<String>,
+    },
 }
 
 pub enum PendingArchive {
@@ -989,6 +994,7 @@ pub enum GlanceContent {
 pub struct ToastState {
     pub title: String,
     pub detail: Option<String>,
+    pub error: Option<crate::diagnostics::ErrorReport>,
 }
 
 #[derive(Default)]
@@ -1118,6 +1124,8 @@ pub struct Ui {
     pub conflict_default: Option<ConflictChoice>,
     pub toasts: rune_kit::ToastStack<ToastState>,
     pub toast_clock: Instant,
+    pub toast_hovered: bool,
+    pub toast_focused: bool,
     pub chooser: Option<ChooserState>,
     pub chooser_request: Option<u64>,
     pub icon_size: Option<f32>,
@@ -1290,6 +1298,8 @@ impl Ui {
             conflict_default: None,
             toasts: Default::default(),
             toast_clock: Instant::now(),
+            toast_hovered: false,
+            toast_focused: false,
             chooser,
             chooser_request,
             icon_size: None,

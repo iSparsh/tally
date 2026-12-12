@@ -649,6 +649,16 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         .child(footer)
 }
 
+fn sync_toast_pause(s: &mut Ui) {
+    let now = s.toast_clock.elapsed().as_secs_f64();
+    let event = if s.toast_hovered || s.toast_focused {
+        rune_kit::ToastEvent::PointerOver { now }
+    } else {
+        rune_kit::ToastEvent::PointerLeft { now }
+    };
+    let _ = s.toasts.step(event);
+}
+
 fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     if s.toasts.entries().is_empty() {
         return;
@@ -657,6 +667,14 @@ fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     for entry in s.toasts.entries() {
         let id = entry.id;
         let mut toast = rune_kit::Toast::new(format!("toast-{id}"), entry.options.title.clone())
+            .on_hover_change(|s: &mut Ui, hovered, _| {
+                s.toast_hovered = hovered;
+                sync_toast_pause(s);
+            })
+            .on_focus_within_change(|s: &mut Ui, focused, _| {
+                s.toast_focused = focused;
+                sync_toast_pause(s);
+            })
             .on_close(move |s: &mut Ui| {
                 let _ = s.toasts.step(rune_kit::ToastEvent::Dismissed {
                     id: Some(id),
@@ -665,6 +683,14 @@ fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             });
         if let Some(detail) = &entry.options.detail {
             toast = toast.description(detail.clone());
+        }
+        if entry.options.error.is_some() {
+            toast = toast
+                .role("alert")
+                .lead(rune::icon(&lucide::CIRCLE_X, 16.0).color(k.c.danger.icon))
+                .action(k, "More Info", true, move |s: &mut Ui, _| {
+                    actions::open_error_details(s, id)
+                });
         }
         region = region.toast(toast.build(k));
     }

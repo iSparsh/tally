@@ -13,6 +13,7 @@ use crate::services::Operation;
 
 pub const SPRING_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
 const TOAST_SECONDS: f64 = 5.0;
+const ERROR_TOAST_SECONDS: f64 = 10.0;
 const TOAST_LIMIT: usize = 4;
 const NAME_MAX_BYTES: usize = 255;
 use crate::state::{
@@ -134,14 +135,20 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
     let entry = pane.entries.iter().find(|e| e.path == path).cloned();
     let Some(entry) = entry else { return };
     if let Some(problem) = entry.link_problem() {
-        toast(ui, "Could not open link", Some(problem.into()));
+        error_for_path(ui, "Could not open link", &entry.path, problem, Some("Open"));
         return;
     }
     if entry.is_dir_like() && !location.is_trash() {
         if let Some(folder) = folder_location(&location, &entry) {
             ui.navigate(folder);
         } else {
-            toast(ui, "Could not open folder", Some(entry.name));
+            error_for_path(
+                ui,
+                "Could not open folder",
+                &entry.path,
+                entry.name,
+                Some("Open"),
+            );
         }
         return;
     }
@@ -179,7 +186,7 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
     if location.is_remote() {
         let uri = entry.path.to_string_lossy().into_owned();
         if let Err(e) = tally_core::xdg::open_uri(&uri) {
-            toast(ui, "Could not open", Some(e.to_string()));
+            error_for_remote(ui, "Could not open", &uri, e.to_string(), "Open");
         }
         return;
     }
@@ -200,25 +207,27 @@ pub fn open_extracted(ui: &mut Ui, result: Result<PathBuf, String>) {
                 open_file(ui, &temp);
             }
         }
-        Err(e) => toast(ui, "Could not open", Some(e)),
+        Err(e) => error_with_location(ui, "Could not open", e, Some("Extract")),
     }
 }
 
 fn open_file(ui: &mut Ui, path: &Path) {
     let config = ui.services.config();
     if let Err(e) = tally_core::xdg::open_default(path) {
-        toast(
-            ui,
-            "Could not open",
-            Some(format!("{}: {e}", path.display())),
-        );
+        error_for_path(ui, "Could not open", path, e.to_string(), Some("Open"));
         return;
     }
     ui.services.track_open(path);
     if config.general.remember_recent
         && let Err(error) = tally_core::recent::add(path)
     {
-        toast(ui, "Could not update recent files", Some(error.to_string()));
+        error_for_path(
+            ui,
+            "Could not update recent files",
+            path,
+            error.to_string(),
+            Some("Recent"),
+        );
     }
 }
 
@@ -770,14 +779,145 @@ pub fn trim_jobs(jobs: &mut Vec<crate::services::JobView>) {
 }
 
 pub fn toast(ui: &mut Ui, title: &str, detail: Option<String>) {
-    let now = ui.toast_clock.elapsed().as_secs_f64();
-    let _ = ui.toasts.step(rune_kit::ToastEvent::Shown {
-        key: format!("{title}\0{}", detail.as_deref().unwrap_or_default()),
-        options: crate::state::ToastState {
+    push_toast(
+        ui,
+        crate::state::ToastState {
             title: title.into(),
             detail,
+            error: None,
         },
-        secs: Some(TOAST_SECONDS),
+        TOAST_SECONDS,
+    );
+}
+
+pub fn error_toast(ui: &mut Ui, report: crate::diagnostics::ErrorReport) {
+    let title = report.title.clone();
+    let detail = report.toast_detail();
+    push_toast(
+        ui,
+        crate::state::ToastState {
+            title,
+            detail,
+            error: Some(report),
+        },
+        ERROR_TOAST_SECONDS,
+    );
+}
+
+pub fn error_with_location(
+    ui: &mut Ui,
+    title: &str,
+    detail: impl Into<String>,
+    operation: Option<&str>,
+) {
+    let mut report =
+        crate::diagnostics::ErrorReport::new(title, detail).location(&ui.pane().location);
+    if let Some(operation) = operation {
+        report = report.operation(operation);
+    }
+    error_toast(ui, report);
+}
+
+pub fn error_for_path(
+    ui: &mut Ui,
+    title: &str,
+    path: &Path,
+    detail: impl Into<String>,
+    operation: Option<&str>,
+) {
+    let message = detail.into();
+    let mut report = crate::diagnostics::ErrorReport::new(title, message.clone())
+        .location(&ui.pane().location)
+        .target_path(path);
+    if let Some(operation) = operation {
+        report = report.operation(operation);
+    }
+    report.push_item(Some(path), message);
+    error_toast(ui, report);
+}
+
+pub fn error_for_remote(
+    ui: &mut Ui,
+    title: &str,
+    uri: &str,
+    detail: impl Into<String>,
+    operation: &str,
+) {
+    let message = detail.into();
+    let mut report = crate::diagnostics::ErrorReport::new(title, message.clone())
+        .operation(operation)
+        .location(&ui.pane().location)
+        .target(uri);
+    report.push_item_str(Some(uri), message);
+    error_toast(ui, report);
+}
+
+pub fn error_for_drive(
+    ui: &mut Ui,
+    title: &str,
+    device: &Path,
+    name: &str,
+    detail: impl Into<String>,
+    operation: &str,
+) {
+    let message = detail.into();
+    let target = if name.is_empty() || name == device.display().to_string() {
+        device.display().to_string()
+    } else {
+        format!("{name} ({})", device.display())
+    };
+    let mut report = crate::diagnostics::ErrorReport::new(title, message.clone())
+        .operation(operation)
+        .target(target);
+    report.push_item(Some(device), message);
+    error_toast(ui, report);
+}
+
+pub fn error_for_op(ui: &mut Ui, label: &str, report: &tally_core::operations::OpReport) {
+    let diagnostic =
+        crate::diagnostics::ErrorReport::from_op_report(label, report, Some(&ui.pane().location));
+    error_toast(ui, diagnostic);
+}
+
+pub fn open_error_details(ui: &mut Ui, toast_id: u64) {
+    let report = ui
+        .toasts
+        .entries()
+        .iter()
+        .find(|entry| entry.id == toast_id)
+        .and_then(|entry| entry.options.error.clone());
+    let Some(report) = report else {
+        return;
+    };
+    let now = ui.toast_clock.elapsed().as_secs_f64();
+    let _ = ui.toasts.step(rune_kit::ToastEvent::Dismissed {
+        id: Some(toast_id),
+        now,
+    });
+    open_error_report(ui, report);
+}
+
+pub fn open_error_report(ui: &mut Ui, report: crate::diagnostics::ErrorReport) {
+    ui.operations_open = false;
+    ui.dialog = Some(Dialog::ErrorDetails {
+        report,
+        copy_state: rune_kit::CopyButtonState::new(),
+        copy_error: None,
+    });
+}
+
+fn push_toast(ui: &mut Ui, options: crate::state::ToastState, secs: f64) {
+    let now = ui.toast_clock.elapsed().as_secs_f64();
+    let key = format!(
+        "{}\0{}\0{}",
+        options.title,
+        options.detail.as_deref().unwrap_or_default(),
+        options.error.is_some()
+    );
+    let _ = ui.toasts.step(rune_kit::ToastEvent::Shown {
+        key,
+        options,
+        secs: Some(secs),
         now,
     });
     if ui.toasts.entries().len() > TOAST_LIMIT {
@@ -1044,10 +1184,13 @@ pub fn eject_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
 
 pub fn unmount_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
     if !drive.can_unmount() {
-        toast(
+        error_for_drive(
             ui,
             "Could not unmount drive",
-            Some("This volume holds the running system".into()),
+            &drive.device,
+            &drive.name,
+            "This volume holds the running system",
+            "Unmount",
         );
         return;
     }
@@ -1075,7 +1218,13 @@ pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {
     }
     match tally_core::xdg::write_bookmarks(&bookmarks) {
         Ok(()) => ui.bookmarks = bookmarks,
-        Err(e) => toast(ui, "Could not update bookmarks", Some(e.to_string())),
+        Err(e) => error_for_path(
+            ui,
+            "Could not update bookmarks",
+            &path,
+            e.to_string(),
+            Some("Bookmarks"),
+        ),
     }
 }
 
@@ -1128,7 +1277,12 @@ pub fn confirm_batch_rename(ui: &mut Ui) {
             match regex::Regex::new(&find) {
                 Ok(re) => re.replace_all(&stem, replace.as_str()).into_owned(),
                 Err(e) => {
-                    toast(ui, "Invalid regular expression", Some(e.to_string()));
+                    error_with_location(
+                        ui,
+                        "Invalid regular expression",
+                        e.to_string(),
+                        Some("Batch Rename"),
+                    );
                     return;
                 }
             }
@@ -1139,7 +1293,13 @@ pub fn confirm_batch_rename(ui: &mut Ui) {
         };
         let new_name = format!("{renamed}{ext}");
         if let Err(e) = tally_core::operations::valid_name(&new_name) {
-            toast(ui, "Invalid file name", Some(e.to_string()));
+            error_for_path(
+                ui,
+                "Invalid file name",
+                &path,
+                e.to_string(),
+                Some("Batch Rename"),
+            );
             return;
         }
         if new_name != name
@@ -1164,7 +1324,7 @@ pub fn open_properties(ui: &mut Ui, path: PathBuf) {
         .cloned()
         .unwrap_or_else(|| tally_core::Entry::from_path(&path, true));
     if let Some(error) = entry.error {
-        toast(ui, "Could not read properties", Some(error));
+        error_for_path(ui, "Could not read properties", &path, error, Some("Properties"));
         return;
     }
     if !entry.is_dir_like() {
@@ -1190,7 +1350,13 @@ pub fn open_with_dialog(ui: &mut Ui) {
 pub fn open_terminal(ui: &mut Ui, path: PathBuf) {
     let config = ui.services.config();
     if let Err(e) = tally_core::xdg::open_terminal(&path, &config.general.terminal_command) {
-        toast(ui, "Could not open a terminal", Some(e.to_string()));
+        error_for_path(
+            ui,
+            "Could not open a terminal",
+            &path,
+            e.to_string(),
+            Some("Open Terminal"),
+        );
     }
 }
 
@@ -1545,14 +1711,16 @@ pub fn run_program(ui: &mut Ui, path: PathBuf, terminal: bool) {
         tally_core::xdg::run_program(&path)
     };
     if let Err(e) = result {
-        toast(
+        error_for_path(
             ui,
             if terminal {
                 "Could not run in a terminal"
             } else {
                 "Could not run the program"
             },
-            Some(e.to_string()),
+            &path,
+            e.to_string(),
+            Some("Run Program"),
         );
     }
 }
@@ -1581,14 +1749,24 @@ pub fn create_link(ui: &mut Ui, hard: bool) {
 pub fn remove_recent(ui: &mut Ui) {
     let paths = selected_paths(ui);
     if let Err(e) = tally_core::recent::remove(&paths) {
-        toast(ui, "Could not update recent files", Some(e.to_string()));
+        error_with_location(
+            ui,
+            "Could not update recent files",
+            e.to_string(),
+            Some("Recent"),
+        );
     }
     ui.start_listing();
 }
 
 pub fn clear_recent(ui: &mut Ui) {
     if let Err(e) = tally_core::recent::clear() {
-        toast(ui, "Could not clear recent files", Some(e.to_string()));
+        error_with_location(
+            ui,
+            "Could not clear recent files",
+            e.to_string(),
+            Some("Recent"),
+        );
     }
     ui.start_listing();
 }
@@ -1613,7 +1791,13 @@ pub fn run_custom_script(ui: &mut Ui, script: tally_core::xdg::Script, paths: Ve
         .map(Path::to_path_buf)
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
     if let Err(e) = tally_core::xdg::run_script(&script, &paths, &cwd) {
-        toast(ui, "Could not run the script", Some(e.to_string()));
+        error_for_path(
+            ui,
+            "Could not run the script",
+            &script.path,
+            e.to_string(),
+            Some("Run Script"),
+        );
     }
 }
 

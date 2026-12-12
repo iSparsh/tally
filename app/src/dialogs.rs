@@ -18,6 +18,7 @@ use crate::state::{Dialog as DialogState, Ui};
 
 const WIDTH_NARROW: f32 = 400.0;
 const WIDTH_WIDE: f32 = 520.0;
+const WIDTH_ERROR: f32 = 560.0;
 const GAP: f32 = 12.0;
 const GAP_TIGHT: f32 = 8.0;
 const GAP_LABEL: f32 = 4.0;
@@ -25,6 +26,9 @@ const SECTION_GAP: f32 = 16.0;
 const HEADER_ICON: f32 = 40.0;
 const APP_ICON: f32 = 24.0;
 const LIST_MAX_HEIGHT: f32 = 312.0;
+const PROMPT_MAX_HEIGHT: f32 = 180.0;
+const ERROR_ITEMS_MAX_HEIGHT: f32 = 148.0;
+const COPIED_DURATION_SECS: f64 = 2.5;
 const LABEL_WIDTH: f32 = 96.0;
 const SUMMARY_NAMES: usize = 3;
 
@@ -325,7 +329,161 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 ]))
                 .build(k, layer);
         }
+        DialogState::ErrorDetails {
+            report,
+            copy_state,
+            copy_error,
+        } => error_details(k, layer, report, copy_state, copy_error.as_deref()),
     }
+}
+
+fn error_details(
+    k: &Kit,
+    layer: &mut Vec<El>,
+    report: &crate::diagnostics::ErrorReport,
+    copy_state: &rune_kit::CopyButtonState,
+    copy_error: Option<&str>,
+) {
+    let mut callout = Callout::danger().title(report.title.clone());
+    if !report.summary.is_empty() && report.summary != report.title {
+        callout = callout.description(report.summary.clone());
+    }
+    let mut details = list();
+    if let Some(operation) = &report.operation {
+        details = details.item("Operation", operation.clone());
+    }
+    if let Some(location) = &report.location {
+        details = details.item_mono("Location", location.clone());
+    }
+    if let Some(target) = &report.target {
+        details = details.item_mono("Target", target.clone());
+    }
+    details = details
+        .item("Time", report.timestamp.clone())
+        .item("App", report.environment_summary());
+
+    let mut content = body()
+        .child(callout.build(k))
+        .child(details.build(k));
+
+    if !report.items.is_empty() {
+        let mut rows = col().w_full().gap(GAP_TIGHT);
+        for (idx, item) in report.items.iter().enumerate() {
+            let mut entry = col().key(format!("error-item-{idx}")).w_full().gap(2.0);
+            if let Some(path) = &item.path {
+                entry = entry.child(
+                    text(path.clone())
+                        .font(k.ty.mono)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .selectable(true)
+                        .w_full(),
+                );
+            }
+            entry = entry.child(
+                text(item.message.clone())
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .selectable(true)
+                    .w_full(),
+            );
+            rows = rows.child(entry);
+        }
+        if report.hidden_items > 0 {
+            rows = rows.child(
+                text(format!("… and {} more", report.hidden_items))
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_faint),
+            );
+        }
+        let items_box = el()
+            .key("error-items-box")
+            .w_full()
+            .max_h(ERROR_ITEMS_MAX_HEIGHT)
+            .padding(10.0)
+            .radius(k.radius.md)
+            .fill(k.c.surface_base)
+            .border(1.0, k.c.border_muted)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(rows);
+        content = content.child(labeled(k, "Affected items", items_box));
+    }
+
+    let prompt = report.prompt();
+    let prompt_box = el()
+        .key("error-prompt-preview")
+        .w_full()
+        .max_h(PROMPT_MAX_HEIGHT)
+        .padding(10.0)
+        .radius(k.radius.md)
+        .fill(k.c.surface_base)
+        .border(1.0, k.c.border_muted)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            text(prompt.clone())
+                .font(k.ty.mono)
+                .color(k.c.text_base)
+                .wrap()
+                .selectable(true)
+                .w_full(),
+        );
+    content = content.child(labeled(k, "Diagnostic prompt", prompt_box));
+
+    if let Some(err) = copy_error {
+        content = content.child(error_callout(k, err));
+    }
+
+    let copied = copy_state.is_copied();
+    let copy_button = {
+        let mut btn = Button::new(if copied { "Copied" } else { "Copy Prompt" })
+            .variant(ButtonVariant::Submit)
+            .help("Copy the sanitized diagnostic prompt to the clipboard")
+            .on_press_tx(move |_: &mut Ui, tx| {
+                tx.copy_then(prompt.clone(), |s: &mut Ui, result, tx| {
+                    if let Some(DialogState::ErrorDetails {
+                        copy_state,
+                        copy_error,
+                        ..
+                    }) = &mut s.dialog
+                    {
+                        match result {
+                            Ok(()) => {
+                                *copy_error = None;
+                                copy_state.trigger_tx(COPIED_DURATION_SECS, tx);
+                                tx.announce("Copied", rune::LiveRegion::Polite);
+                            }
+                            Err(err) => {
+                                copy_state.reset();
+                                *copy_error = Some(format!("Could not copy to clipboard: {err}"));
+                            }
+                        }
+                    }
+                });
+            });
+        if copied {
+            btn = btn.leading(rune::icon(&lucide::CHECK, 14.0).color(k.c.submit_icon));
+        } else {
+            btn = btn.icon(&lucide::COPY);
+        }
+        btn.build(k).key("copy-prompt-button")
+    };
+
+    base("error-details", "Error Details", WIDTH_ERROR)
+        .body_scrollable(true)
+        .child(content)
+        .footer(footer(vec![
+            Button::new("Close")
+                .variant(ButtonVariant::Neutral)
+                .on_press(close)
+                .build(k),
+            copy_button,
+        ]))
+        .build(k, layer);
 }
 
 fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) {
@@ -974,7 +1132,13 @@ fn launch_app(s: &mut Ui, app: &AppEntry) {
         _ => return,
     };
     if let Err(e) = tally_core::xdg::launch_app(app, &paths) {
-        actions::toast(s, "Could not open", Some(e.to_string()));
+        let mut report = crate::diagnostics::ErrorReport::new("Could not open", e.to_string())
+            .operation(format!("Open with {}", app.name))
+            .location(&s.pane().location);
+        for path in &paths {
+            report.push_item(Some(path), e.to_string());
+        }
+        actions::error_toast(s, report);
     }
     dismiss_open_with(s);
 }
