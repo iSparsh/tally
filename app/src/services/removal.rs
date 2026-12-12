@@ -95,12 +95,18 @@ fn removal_error(root: Option<&Path>, error: &anyhow::Error) -> String {
     message
 }
 
+fn idle<'a>(mut controls: impl Iterator<Item = &'a OpControl>, root: &Path) -> bool {
+    !controls.any(|control| control.scope.as_deref().is_none_or(|op| op.touches(root)))
+}
+
 fn perform(error: Option<String>, work: impl FnOnce() -> anyhow::Result<()>) -> Result<(), String> {
     if let Some(error) = error {
         return Err(error);
     }
     guarded(work)?.map_err(|e| format!("{e:#}"))
 }
+
+static REMOVING: Mutex<()> = Mutex::new(());
 
 pub(super) enum Work {
     Files(OperationRequest),
@@ -116,7 +122,7 @@ struct Ticket {
     window: u64,
     root: Option<PathBuf>,
     started: bool,
-    blocked: bool,
+    blocked: Option<String>,
 }
 
 #[derive(Default)]
@@ -134,19 +140,19 @@ impl Removals {
                 window,
                 root,
                 started: false,
-                blocked: false,
+                blocked: None,
             },
         );
         true
     }
 
-    fn start(&mut self, key: &Path, id: u64) -> Option<bool> {
+    fn start(&mut self, key: &Path, id: u64) -> Option<Option<String>> {
         let ticket = self.0.get_mut(key)?;
         if ticket.id != id || ticket.started {
             return None;
         }
         ticket.started = true;
-        Some(ticket.blocked)
+        Some(ticket.blocked.take())
     }
 
     fn cancel(&mut self, key: &Path) -> Option<u64> {
@@ -160,9 +166,25 @@ impl Removals {
         self.0.retain(|_, t| t.window != window || t.started);
     }
 
-    pub(super) fn block(&mut self, id: u64) {
-        for ticket in self.0.values_mut().filter(|t| t.id > id && !t.started) {
-            ticket.blocked = true;
+    pub(super) fn block(&mut self, id: u64, scope: Option<&Operation>, label: &str) {
+        let affected = |root: Option<&Path>| match (scope, root) {
+            (Some(scope), Some(root)) => scope.touches(root),
+            _ => true,
+        };
+        for ticket in self
+            .0
+            .values_mut()
+            .filter(|t| t.id > id && !t.started && t.blocked.is_none())
+            .filter(|t| affected(t.root.as_deref()))
+        {
+            let label = if label.is_empty() {
+                "A file operation"
+            } else {
+                label
+            };
+            ticket.blocked = Some(format!(
+                "{label} on this volume did not finish. Check its results, then try removal again."
+            ));
         }
     }
 
@@ -241,18 +263,37 @@ impl Services {
     pub fn submit_removal(&self, window: u64, request: Removal) -> Result<(), String> {
         let mut pending = self.removals.lock();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        if !pending.reserve(request.key(), request.root(), id, window) {
+        let root = request.root();
+        if !pending.reserve(request.key(), root.clone(), id, window) {
             return Err("Removal is already in progress".into());
         }
-        if self
-            .operations
-            .send(Work::Remove {
-                window,
-                id,
-                request: Box::new(request),
-            })
-            .is_err()
-        {
+        let work = Work::Remove {
+            window,
+            id,
+            request: Box::new(request),
+        };
+        let idle = root.is_some_and(|root| idle(self.op_controls.lock().values(), &root));
+        let work = match SERVICES.get().cloned().filter(|_| idle) {
+            Some(services) => {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                let spawned = std::thread::Builder::new()
+                    .name("tally-removal".into())
+                    .spawn(move || {
+                        if let Ok(work) = rx.recv() {
+                            services.run_work(work);
+                        }
+                    });
+                match spawned {
+                    Ok(_) => match tx.send(work) {
+                        Ok(()) => return Ok(()),
+                        Err(crossbeam_channel::SendError(work)) => work,
+                    },
+                    Err(_) => work,
+                }
+            }
+            None => work,
+        };
+        if self.operations.send(work).is_err() {
             pending.0.retain(|_, t| t.id != id);
             return Err("The file operation worker is unavailable".into());
         }
@@ -287,11 +328,11 @@ impl Services {
                 request,
             } => {
                 let key = request.key().to_owned();
-                let Some(blocked) = self.removals.lock().start(&key, id) else {
+                let _serial = REMOVING.lock();
+                let Some(error) = self.removals.lock().start(&key, id) else {
                     return;
                 };
                 self.wake();
-                let error = blocked.then(|| "A file operation failed or was cancelled. Check its results, then try removal again.".to_owned());
                 let exclusive = if error.is_some() || matches!(*request, Removal::Check(_)) {
                     Ok(None)
                 } else {
@@ -370,7 +411,7 @@ mod tests {
         assert_eq!(pending.cancel(key), Some(7));
         assert!(pending.reserve(key, Some(root), 5, 9));
         assert_eq!(pending.start(key, 3), None);
-        assert_eq!(pending.start(key, 5), Some(false));
+        assert_eq!(pending.start(key, 5), Some(None));
         assert_eq!(pending.cancel(key), None);
         pending.detach(9);
         assert!(pending.conflicts(&copy("/media/photos/trip", "/home/test")));
@@ -393,12 +434,54 @@ mod tests {
         let mut pending = Removals::default();
         let request = Removal::Disconnect("sftp://example.invalid/".into());
         pending.reserve(request.key(), request.root(), 9, 1);
-        pending.block(8);
+        pending.block(8, None, "Copy");
         let blocked = pending.start(request.key(), 9).unwrap();
-        assert!(blocked);
-        let event = request.run(blocked.then(|| "failed transfer".into()));
+        assert!(blocked.as_deref().is_some_and(|e| e.starts_with("Copy ")));
+        let event = request.run(blocked);
         assert!(
-            matches!(event, Event::DisconnectDone { result: Err(e), .. } if e == "failed transfer")
+            matches!(event, Event::DisconnectDone { result: Err(e), .. } if e.starts_with("Copy "))
         );
+    }
+
+    #[test]
+    fn a_failure_only_blocks_removal_of_volumes_it_touched() {
+        let mut pending = Removals::default();
+        let photos = Path::new("/dev/photos");
+        let backup = Path::new("/dev/backup");
+        pending.reserve(photos, Some("/media/photos".into()), 5, 1);
+        pending.reserve(backup, Some("/media/backup".into()), 6, 1);
+        let failed = copy("/media/photos/trip", "/home/test");
+        pending.block(4, Some(&failed), "Copy");
+        pending.block(7, Some(&copy("/media/backup/a", "/home/test")), "Move");
+        assert!(pending.start(photos, 5).unwrap().is_some());
+        assert_eq!(pending.start(backup, 6), Some(None));
+    }
+
+    #[test]
+    fn removal_waits_only_behind_work_on_its_volume_or_of_unknown_scope() {
+        let control = |scope: Option<Operation>| OpControl {
+            roots: Arc::default(),
+            scope: scope.map(Arc::new),
+            window: 1,
+            cancel: Arc::default(),
+            paused: Arc::default(),
+        };
+        let root = Path::new("/media/backup");
+        let unrelated = [control(Some(copy("/media/photos/a", "/home/test")))];
+        assert!(idle(unrelated.iter(), root));
+        let into = [control(Some(copy("/home/test/a", "/media/backup/b")))];
+        assert!(!idle(into.iter(), root));
+        let history = [control(Some(Operation::History {
+            action: tally_core::operations::HistoryAction::Rename { pairs: Vec::new() },
+            direction: HistoryDirection::Undo,
+        }))];
+        assert!(!idle(history.iter(), root));
+        assert!(!idle([control(None)].iter(), root));
+        let share = Path::new("sftp://box/data/");
+        assert!(idle(unrelated.iter(), share));
+        assert!(!idle(
+            [control(Some(copy("/tmp/a", "sftp://box/data/in")))].iter(),
+            share
+        ));
     }
 }

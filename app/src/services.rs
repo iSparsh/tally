@@ -353,6 +353,7 @@ pub struct History {
 #[derive(Clone)]
 pub struct OpControl {
     roots: Arc<[PathBuf]>,
+    scope: Option<Arc<Operation>>,
     window: u64,
     pub cancel: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
@@ -1307,6 +1308,7 @@ impl Services {
             id,
             OpControl {
                 roots: operation.affected_roots(&self.volume_roots.read()),
+                scope: Some(Arc::new(operation.clone())),
                 window,
                 cancel: Arc::new(AtomicBool::new(false)),
                 paused: Arc::new(AtomicBool::new(false)),
@@ -1589,6 +1591,7 @@ impl Services {
             .cloned()
             .unwrap_or(OpControl {
                 roots: Arc::default(),
+                scope: None,
                 window,
                 cancel: Arc::new(AtomicBool::new(false)),
                 paused: Arc::new(AtomicBool::new(false)),
@@ -1885,10 +1888,13 @@ impl Services {
     }
 
     fn finish_operation(&self, window: u64, id: u64, report: OpReport) {
+        let mut removals = self.removals.lock();
+        let control = self.op_controls.lock().remove(&id);
         if !report.ok() {
-            self.removals.lock().block(id);
+            let scope = control.and_then(|control| control.scope);
+            removals.block(id, scope.as_deref(), &report.operation);
         }
-        self.op_controls.lock().remove(&id);
+        drop(removals);
         self.push(
             window,
             Event::Op {
