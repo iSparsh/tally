@@ -825,6 +825,17 @@ impl Pane {
     }
 }
 
+fn split_pane(source: &Pane, id: u64, config: &Config) -> Pane {
+    let mut pane = Pane::new(id, source.location.clone(), config);
+    pane.view = source.view;
+    pane.sort = source.sort;
+    pane.group = source.group;
+    pane.show_hidden = source.show_hidden;
+    pane.archive_password = source.archive_password.clone();
+    pane.selection.clear();
+    pane
+}
+
 pub struct Tab {
     pub panes: Vec<Pane>,
     pub active: usize,
@@ -1132,6 +1143,13 @@ pub struct Ui {
     pub typeahead: String,
     pub typeahead_at: Option<Instant>,
     pub closed_tabs: Vec<Location>,
+}
+
+fn remember_closed(closed: &mut Vec<Location>, tab: &Tab) {
+    closed.push(tab.active_pane().location.clone());
+    if closed.len() > 20 {
+        closed.remove(0);
+    }
 }
 
 impl Ui {
@@ -1515,6 +1533,8 @@ impl Ui {
             pane.archive_password = None;
         }
         pane.location = location.clone();
+        pane.search = None;
+        pane.search_backup = None;
         pane.thumbnails.clear();
         pane.entries.clear();
         pane.rows.clear();
@@ -1522,7 +1542,6 @@ impl Ui {
         pane.selection.clear();
         pane.cursor = None;
         pane.anchor = None;
-        pane.clear_search_state();
         pane.filter = None;
         pane.loading = true;
         let config_limit = config.advanced.recent_locations;
@@ -1536,7 +1555,9 @@ impl Ui {
                 self.sidebar_open = false;
             }
         }
-        self.start_listing();
+        let pane_id = self.pane().id;
+        self.services.cancel_search(pane_id);
+        self.start_pane_listing(pane_id, &config);
         self.update_window_info();
     }
 
@@ -1553,8 +1574,19 @@ impl Ui {
         if !self.pane_mut().history_step(forward, location_exists) {
             return;
         }
-        self.start_listing();
+        self.search_open = false;
+        self.search_edit = rune::TextEdit::new("");
+        self.reload_current();
         self.update_window_info();
+    }
+
+    pub fn reload_current(&mut self) {
+        let id = self.pane().id;
+        self.services.cancel_search(id);
+        if self.pane().search.is_some() {
+            crate::actions::clear_search(self);
+        }
+        self.start_pane_listing(id, &self.services.config());
     }
 
     pub fn go_up(&mut self) {
@@ -1564,16 +1596,27 @@ impl Ui {
     }
 
     pub fn add_tab(&mut self, location: Location) {
+        self.add_tabs([location], true);
+    }
+
+    pub fn add_tabs(&mut self, locations: impl IntoIterator<Item = Location>, activate: bool) {
         if self.chooser_mode {
             return;
         }
         let config = self.services.config();
-        let id = self.services.registry.next_id() * 16 + self.tabs.len() as u64 + 2;
-        let pane = Pane::new(id, location, &config);
-        self.tabs.push(Tab::new(pane));
-        self.active_tab = self.tabs.len() - 1;
-        self.start_pane_listing(id, &config);
-        self.update_window_info();
+        let previous = self.tabs.len();
+        for location in locations {
+            let id = self.services.registry.next_id() * 16 + 1;
+            let pane = Pane::new(id, location, &config);
+            self.tabs.push(Tab::new(pane));
+            self.start_pane_listing(id, &config);
+        }
+        if self.tabs.len() != previous {
+            if activate {
+                self.active_tab = self.tabs.len() - 1;
+            }
+            self.update_window_info();
+        }
     }
 
     pub fn close_tab(&mut self, index: usize) {
@@ -1581,10 +1624,7 @@ impl Ui {
             return;
         }
         if let Some(tab) = self.tabs.get(index) {
-            self.closed_tabs.push(tab.panes[0].location.clone());
-            if self.closed_tabs.len() > 20 {
-                self.closed_tabs.remove(0);
-            }
+            remember_closed(&mut self.closed_tabs, tab);
         }
         self.remove_tab(index);
     }
@@ -1613,15 +1653,13 @@ impl Ui {
             return;
         }
         let config = self.services.config();
-        let new_id = self.services.registry.next_id() * 16 + 9;
+        let new_id = self.services.registry.next_id() * 16 + 2;
         let tab = self.tab_mut();
         if tab.panes.len() == 1 {
-            let location = tab.panes[0].location.clone();
-            let mut pane = Pane::new(new_id, location, &config);
-            pane.selection.clear();
+            let pane = split_pane(&tab.panes[0], new_id, &config);
             tab.panes.push(pane);
             tab.active = 1;
-            self.start_listing();
+            self.request_listing(new_id, &config);
         } else {
             let kept = tab.panes.remove(tab.active.min(tab.panes.len() - 1));
             tab.panes = vec![kept];
@@ -2518,5 +2556,78 @@ mod detach_tests {
         assert_eq!(pane.id, 31);
         assert_eq!(pane.scroll_key, "pane-31-scroll");
         assert_eq!(pane.archive_password.as_deref(), Some("secret"));
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+    use tally_core::entry::SortKey;
+
+    fn pane(id: u64, location: &str, view: ViewMode, sort: SortKey) -> Pane {
+        let mut pane = Pane::new(id, Location::local(location), &Config::default());
+        pane.view = view;
+        pane.sort.key = sort;
+        pane.sort.descending = true;
+        pane.group = GroupKey::Type;
+        pane.show_hidden = true;
+        pane.archive_password = Some("secret".into());
+        pane.select_only(PathBuf::from(location).join("selected.txt"));
+        pane
+    }
+
+    #[test]
+    fn a_split_pane_inherits_the_source_view_without_copying_its_selection() {
+        let source = pane(21, "/one", ViewMode::Miller, SortKey::Size);
+
+        let split = split_pane(&source, 22, &Config::default());
+
+        assert_eq!(split.id, 22);
+        assert_eq!(split.location, source.location);
+        assert_eq!(split.view, ViewMode::Miller);
+        assert_eq!(split.sort.key, SortKey::Size);
+        assert!(split.sort.descending);
+        assert_eq!(split.group, GroupKey::Type);
+        assert!(split.show_hidden);
+        assert_eq!(split.archive_password.as_deref(), Some("secret"));
+        assert!(split.selection.is_empty());
+        assert!(split.entries.is_empty());
+        assert_eq!(source.selection.len(), 1);
+        assert_eq!(source.id, 21);
+    }
+
+    #[test]
+    fn closing_a_split_tab_remembers_the_focused_pane() {
+        let tab = Tab {
+            panes: vec![
+                pane(1, "/first", ViewMode::List, SortKey::Name),
+                pane(2, "/focused", ViewMode::Grid, SortKey::Modified),
+            ],
+            active: 1,
+            split_ratio: 0.5,
+        };
+        let mut closed = Vec::new();
+
+        remember_closed(&mut closed, &tab);
+
+        assert_eq!(closed, vec![Location::local("/focused")]);
+    }
+
+    #[test]
+    fn closed_tab_locations_stay_within_the_last_twenty() {
+        let mut closed = Vec::new();
+        for index in 0..25 {
+            let tab = Tab::new(pane(
+                index,
+                &format!("/folder-{index}"),
+                ViewMode::List,
+                SortKey::Name,
+            ));
+            remember_closed(&mut closed, &tab);
+        }
+
+        assert_eq!(closed.len(), 20);
+        assert_eq!(closed.first(), Some(&Location::local("/folder-5")));
+        assert_eq!(closed.last(), Some(&Location::local("/folder-24")));
     }
 }

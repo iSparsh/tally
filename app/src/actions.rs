@@ -447,7 +447,7 @@ pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) -> Option<u64> {
 
 pub fn refresh(ui: &mut Ui) {
     ui.pane_mut().folder_sizes.clear();
-    ui.start_listing();
+    ui.reload_current();
     ui.services.refresh_places();
 }
 
@@ -455,7 +455,7 @@ pub fn toggle_hidden(ui: &mut Ui) {
     let hidden = !ui.pane().show_hidden;
     ui.pane_mut().show_hidden = hidden;
     persist_view(ui);
-    ui.start_listing();
+    ui.reload_current();
 }
 
 fn zoom_step(levels: &[f32], current: f32, delta: f32) -> f32 {
@@ -2289,15 +2289,8 @@ pub fn open_in_other_pane(ui: &mut Ui, location: Location) {
 }
 
 pub fn open_in_new_tab(ui: &mut Ui, location: Location, background: bool) {
-    if ui.chooser.is_some() {
-        return;
-    }
-    let current = ui.active_tab;
-    ui.add_tab(location);
-    if background {
-        ui.active_tab = current;
-        ui.update_window_info();
-    }
+    let activate = !background && ui.services.config().general.switch_to_new_tab;
+    ui.add_tabs([location], activate);
 }
 
 pub fn spring_hover(s: &mut Ui, target: SpringTarget, over: bool, tx: &mut Tx) {
