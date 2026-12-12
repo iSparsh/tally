@@ -28,8 +28,33 @@ pub struct StatusNote {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpringTarget {
-    Folder(PathBuf),
+    Folder(PathBuf, DropSite),
     Section(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorMove {
+    Select,
+    Extend,
+    Focus,
+}
+
+impl CursorMove {
+    pub fn from_mods(mods: rune::Mods) -> Self {
+        if mods.shift {
+            Self::Extend
+        } else if mods.ctrl || mods.cmd {
+            Self::Focus
+        } else {
+            Self::Select
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropSite {
+    Pane(u64),
+    Sidebar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,7 +611,7 @@ impl Pane {
         self.scroll_to_cursor = true;
     }
 
-    pub fn move_cursor(&mut self, delta: isize, extend: bool) {
+    pub fn move_cursor(&mut self, delta: isize, how: CursorMove) {
         let visible: Vec<PathBuf> = self.visible_entries().map(|e| e.path.clone()).collect();
         if visible.is_empty() {
             return;
@@ -598,11 +623,24 @@ impl Pane {
             .unwrap_or(0) as isize;
         let next = (current + delta).clamp(0, visible.len() as isize - 1) as usize;
         let path = visible[next].clone();
-        if extend {
-            self.select_range_to(path);
-        } else {
-            self.select_only(path);
+        match how {
+            CursorMove::Select => self.select_only(path),
+            CursorMove::Extend => self.select_range_to(path),
+            CursorMove::Focus => {
+                self.cursor = Some(path);
+                self.scroll_to_cursor = true;
+            }
         }
+    }
+
+    pub fn toggle_cursor(&mut self) {
+        if let Some(path) = self.cursor.clone() {
+            self.toggle_select(path);
+        }
+    }
+
+    pub fn shows_focus_ring(&self, path: &Path) -> bool {
+        self.cursor.as_deref() == Some(path) && !self.selection.contains(path)
     }
 
     pub fn select_all(&mut self) {
@@ -891,6 +929,8 @@ pub struct Ui {
     pub icon_size: Option<f32>,
     pub sidebar_section_open: HashMap<String, bool>,
     pub spring: Option<(SpringTarget, Instant)>,
+    pub dragging: HashSet<PathBuf>,
+    pub marquee: Option<crate::marquee::Marquee>,
     pub status_note: Option<StatusNote>,
     pub chooser_mode: bool,
     pub window_def: WindowDef,
@@ -996,6 +1036,8 @@ impl Ui {
             icon_size: None,
             sidebar_section_open,
             spring: None,
+            dragging: HashSet::new(),
+            marquee: None,
             status_note: None,
             chooser_mode: false,
             window_def: WindowDef::default(),

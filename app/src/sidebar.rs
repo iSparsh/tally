@@ -7,7 +7,7 @@ use tally_core::location::Location;
 use tally_core::mounts::Drive;
 
 use crate::actions;
-use crate::state::{Dialog, SpringTarget, Ui};
+use crate::state::{Dialog, DropSite, SpringTarget, Ui};
 
 const ROW_HEIGHT: f32 = 32.0;
 const DRIVE_ROW_HEIGHT: f32 = 44.0;
@@ -263,6 +263,8 @@ fn nav_row_selected(
             .filter(|p| tally_core::mounts::writable(p) && p.is_dir())
             .map_or(DropTarget::None, |p| DropTarget::Folder(p.to_path_buf()))
     };
+    let label: String = label.into();
+    let key = format!("place-{label}");
     let location = location.clone();
     let row = SidebarRow::new(label)
         .icon(icon)
@@ -273,7 +275,7 @@ fn nav_row_selected(
             tx.blur();
         })
         .build(k);
-    drop_target(k, s, row, target)
+    drop_target(k, s, row, target).key(key)
 }
 
 enum DropTarget {
@@ -286,7 +288,7 @@ fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
     let spring = match &target {
         DropTarget::None => return row,
         DropTarget::Trash => SpringTarget::Section(TRASH_KEY.into()),
-        DropTarget::Folder(path) => SpringTarget::Folder(path.clone()),
+        DropTarget::Folder(path) => SpringTarget::Folder(path.clone(), DropSite::Sidebar),
     };
     let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
     let hover = spring.clone();
