@@ -1406,17 +1406,44 @@ fn extract_into(
     let start = Instant::now();
     let mut x = Extractor::new(dest, limits, ctx)?;
     let selected = selected_set(catalog, members);
-    match catalog.format {
-        ArchiveFormat::Zip => extract_zip(catalog, &selected, limits, &mut x)?,
-        f if f.is_tar() => extract_tar(catalog, &selected, limits, &mut x)?,
+    let outcome = match catalog.format {
+        ArchiveFormat::Zip => extract_zip(catalog, &selected, limits, &mut x),
+        f if f.is_tar() => extract_tar(catalog, &selected, limits, &mut x),
         ArchiveFormat::SevenZip | ArchiveFormat::Rar => {
-            extract_seven(catalog, members, password, limits, &mut x)?
+            extract_seven(catalog, members, password, limits, &mut x)
         }
-        _ => extract_stream(catalog, limits, &mut x)?,
-    }
+        _ => extract_stream(catalog, limits, &mut x),
+    };
     let mut report = x.finish();
     report.elapsed = start.elapsed();
+    if let Err(error) = outcome {
+        return Err(InterruptedExtract { error, report }.into());
+    }
     Ok(report)
+}
+
+#[derive(Debug)]
+struct InterruptedExtract {
+    error: anyhow::Error,
+    report: OpReport,
+}
+
+impl std::fmt::Display for InterruptedExtract {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for InterruptedExtract {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+pub fn interrupted_report(error: &anyhow::Error) -> Option<&OpReport> {
+    error
+        .downcast_ref::<InterruptedExtract>()
+        .map(|stopped| &stopped.report)
 }
 
 #[derive(Default)]
@@ -2326,6 +2353,35 @@ mod hostile_tests {
             &limits,
         );
         assert!(result.unwrap_err().to_string().contains("expands"));
+    }
+
+    #[test]
+    fn a_limit_stops_extraction_but_keeps_the_finished_report() {
+        let s = scene("partial.tar");
+        Tarball::new()
+            .file("a", b"small")
+            .file("b", &vec![7u8; 8192])
+            .write(&s.archive);
+        let catalog = catalog(&s.archive).unwrap();
+        let limits = ExtractLimits {
+            bytes: 4096,
+            ..ExtractLimits::default()
+        };
+        let error = extract_into(
+            &catalog,
+            None,
+            &s.dest,
+            None,
+            &OpContext::default(),
+            &limits,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("expands"), "{error}");
+        let report = interrupted_report(&error).unwrap();
+        assert_eq!(report.items, 1);
+        assert_eq!(report.created, [s.dest.join("a")]);
+        assert_eq!(fs::read(s.dest.join("a")).unwrap(), b"small");
+        assert!(!exists(&s.dest.join("b")));
     }
 
     #[test]
