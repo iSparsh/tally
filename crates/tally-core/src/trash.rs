@@ -21,6 +21,7 @@ const INFO_TEMP_SUFFIX: &str = ".trashinfo.tmp";
 const DIRECTORY_SIZES: &str = "directorysizes";
 const STICKY_BIT: u32 = 0o1000;
 const REMOVABLE_DIR_MODE: u32 = 0o700;
+const ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 const PATH_ENCODE: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -918,6 +919,15 @@ fn purge_orphan_infos(root: &Path) -> usize {
     };
     let mut removed = 0;
     for entry in read.flatten() {
+        let fresh = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age < ORPHAN_GRACE);
+        if fresh {
+            continue;
+        }
         let file_name = entry.file_name();
         let file_name = file_name.as_bytes();
         let stem = file_name
@@ -1361,6 +1371,12 @@ mod tests {
         .unwrap();
     }
 
+    fn backdate(path: &Path) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         fs::read_dir(dir)
             .unwrap()
@@ -1473,6 +1489,8 @@ mod tests {
         fs::write(root.join("files/no-info"), "n").unwrap();
         add_info(&root, "orphan");
         fs::write(root.join("info/half.trashinfo.tmp"), "").unwrap();
+        backdate(&root.join("info/orphan.trashinfo"));
+        backdate(&root.join("info/half.trashinfo.tmp"));
         fs::write(root.join("directorysizes"), "5 1 d\n").unwrap();
         let report = empty_in(&roots, &OpContext::default());
         assert!(report.ok());
@@ -1480,6 +1498,15 @@ mod tests {
         assert!(names(&root.join("info")).is_empty());
         assert!(root.join("files").is_dir() && root.join("info").is_dir());
         assert!(!root.join("directorysizes").exists());
+    }
+
+    #[test]
+    fn empty_keeps_a_fresh_orphan_info_from_a_trash_in_progress() {
+        let (_dir, root, roots) = fixture();
+        add_info(&root, "pending");
+        let report = empty_in(&roots, &OpContext::default());
+        assert!(report.ok());
+        assert_eq!(names(&root.join("info")), ["pending.trashinfo"]);
     }
 
     #[test]
