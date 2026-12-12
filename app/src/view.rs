@@ -697,3 +697,225 @@ fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     }
     layer.push(region.build(k));
 }
+
+#[cfg(test)]
+mod ui_feedback_tests {
+    use std::path::PathBuf;
+
+    use rune::{Env, Runtime};
+    use tally_core::config::OperationsButton;
+    use tally_core::location::Location;
+    use tally_core::operations::Progress as OpProgress;
+
+    use crate::actions;
+    use crate::services::JobView;
+    use crate::state::{Dialog, OperationsAnchor, Ui};
+
+    fn test_poll(s: &mut Ui, now: f64, _tx: &mut rune::Tx) -> bool {
+        if let Some(Dialog::ErrorDetails { copy_state, .. }) = &mut s.dialog {
+            return copy_state.poll(now);
+        }
+        false
+    }
+
+    fn test_runtime(tmp: &tempfile::TempDir) -> Runtime<Ui> {
+        let mut ui = Ui::new(Some(Location::local(tmp.path().to_path_buf())), None);
+        ui.sidebar_open = true;
+        ui.window_size = [1280.0, 800.0];
+        ui.last_frame_size = [1280.0, 800.0];
+        let mut rt = Runtime::new(ui, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(test_poll);
+        rt
+    }
+
+    fn has_text(rt: &Runtime<Ui>, needle: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .any(|t| t.contains(needle))
+    }
+
+    #[test]
+    fn error_toast_more_info_opens_sanitized_prompt_and_copies_only_on_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let board = rune::clipboard::memory();
+        let mut rt = test_runtime(&tmp);
+        rt.use_clipboard(&board);
+
+        actions::error_for_remote(
+            &mut rt.state,
+            "Could not disconnect",
+            "smb://alice:hunter2@nas.local/docs?token=tok_secret_999",
+            "Failed auth for smb://alice:hunter2@nas.local/docs?token=tok_secret_999",
+            "Disconnect",
+        );
+        rt.frame(0.0);
+
+        assert!(has_text(&rt, "More Info"));
+        let more_info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("More Info"))
+            .expect("More Info button on error toast");
+        rt.click(&more_info.path);
+        rt.frame(0.1);
+
+        let expected_prompt = match &rt.state.dialog {
+            Some(Dialog::ErrorDetails { report, .. }) => report.prompt(),
+            _ => panic!("expected ErrorDetails dialog"),
+        };
+        assert!(!expected_prompt.contains("hunter2"));
+        assert!(!expected_prompt.contains("tok_secret_999"));
+        assert!(expected_prompt.contains("smb://[redacted]@nas.local/docs?token=[redacted]"));
+        assert!(has_text(&rt, "Copy Prompt"));
+
+        board.fail_writes(Some("clipboard locked"));
+        rt.click("copy-prompt-button");
+        rt.frame(0.2);
+        rt.frame(0.3);
+        assert!(has_text(&rt, "Copy Prompt"));
+        assert!(!has_text(&rt, "Copied"));
+        assert!(has_text(&rt, "clipboard locked"));
+
+        board.fail_writes(None);
+        rt.click("copy-prompt-button");
+        rt.frame(0.4);
+        rt.frame(0.5);
+        assert!(has_text(&rt, "Copied"));
+        assert_eq!(board.text().as_deref().map(String::as_str), Some(expected_prompt.as_str()));
+
+        rt.frame(3.5);
+        assert!(has_text(&rt, "Copy Prompt"));
+    }
+
+    #[test]
+    fn sidebar_operations_indicator_works_with_hidden_toolbar_button() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rt = test_runtime(&tmp);
+        let prev = rt.state.services.config().appearance.operations_button;
+        rt.state
+            .services
+            .update_config_silent(|c| c.appearance.operations_button = OperationsButton::Never);
+
+        rt.state.jobs.push(JobView {
+            id: 9001,
+            label: "Copy".into(),
+            progress: OpProgress {
+                operation: "Copy".into(),
+                current: PathBuf::from("/tmp/fixture/large.bin"),
+                done_items: 0,
+                total_items: 1,
+                done_bytes: 50_000_000,
+                total_bytes: 100_000_000,
+                paused: false,
+            },
+            running: true,
+            paused: false,
+            report: None,
+        });
+        rt.frame(0.0);
+
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("sidebar-operations-card"))
+        );
+        assert!(has_text(&rt, "Copying"));
+        assert!(has_text(&rt, "50%"));
+
+        rt.click("sidebar-operations-card");
+        rt.frame(0.1);
+        assert!(rt.state.operations_open);
+        assert_eq!(rt.state.operations_anchor, OperationsAnchor::Sidebar);
+        assert!(has_text(&rt, "File Operations"));
+        assert!(has_text(&rt, "Cancel"));
+
+        rt.update(|s, _| {
+            s.jobs[0].progress.done_bytes = 100_000_000;
+        });
+        rt.frame(0.2);
+        assert!(has_text(&rt, "Finishing…"));
+        assert!(!has_text(&rt, "100%"));
+
+        let cancel_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("Cancel"))
+            .expect("Cancel button in operations inspector");
+        rt.click(&cancel_btn.path);
+        rt.frame(0.3);
+        assert!(rt.state.cancelling_jobs.contains(&9001));
+        assert!(has_text(&rt, "Cancelling…"));
+
+        rt.state
+            .services
+            .update_config_silent(move |c| c.appearance.operations_button = prev);
+    }
+
+    #[test]
+    fn multi_file_op_failure_and_remote_busy_conditions_surface_in_ui() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rt = test_runtime(&tmp);
+        let uri = "sftp://alice:secret@files.example.internal/share".to_string();
+        rt.state.remote_mounts = vec![("Work Share".into(), uri.clone())];
+        rt.state.jobs.push(JobView {
+            id: 42,
+            label: "Copy".into(),
+            progress: OpProgress {
+                operation: "Copy".into(),
+                current: PathBuf::from(format!("{uri}/report.pdf")),
+                done_items: 0,
+                total_items: 2,
+                done_bytes: 100,
+                total_bytes: 200,
+                paused: false,
+            },
+            running: true,
+            paused: false,
+            report: None,
+        });
+        rt.frame(0.0);
+
+        let mount_row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&format!("mount-{uri}")))
+            .expect("remote mount row");
+        assert!(has_text(&rt, "Busy"));
+        assert!(
+            mount_row
+                .help
+                .as_deref()
+                .is_some_and(|tip| tip.contains("Busy") && !tip.contains("secret"))
+        );
+
+        let mut report = tally_core::operations::OpReport {
+            operation: "Copy".into(),
+            ..Default::default()
+        };
+        report.failed.push((
+            PathBuf::from("/tmp/fixture/alpha.txt"),
+            "Permission denied".into(),
+        ));
+        report.failed.push((
+            PathBuf::from("/tmp/fixture/beta.txt"),
+            "Read-only file system".into(),
+        ));
+        rt.update(move |s, _| {
+            actions::error_for_op(s, "Copy", &report);
+        });
+        rt.frame(0.1);
+        let more_info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("More Info"))
+            .expect("More Info button for multi-file op failure");
+        rt.click(&more_info.path);
+        rt.frame(0.2);
+
+        assert!(has_text(&rt, "/tmp/fixture/alpha.txt"));
+        assert!(has_text(&rt, "/tmp/fixture/beta.txt"));
+        assert!(has_text(&rt, "Permission denied"));
+        assert!(has_text(&rt, "Read-only file system"));
+    }
+}
