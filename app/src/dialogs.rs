@@ -238,15 +238,33 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::ExtractTo { .. } => extract_to(s, cx, layer),
         DialogState::Unlock { .. } => unlock(s, cx, layer),
         DialogState::Eject { drive } => {
+            let busy = crate::sidebar::drive_has_active_job(s, drive);
+            let waiting = s.services.removal_waiting(&drive.device);
             let drive = drive.clone();
-            let content = body()
-                .child(body_text(k, drive.name.clone()))
-                .child(muted_text(k, "Close any open files first."));
+            let mut content = body().child(body_text(k, drive.name.clone()));
+            if let Some(mountpoint) = &drive.mountpoint {
+                content = content.child(muted_text(
+                    k,
+                    crate::diagnostics::sanitize_path(mountpoint),
+                ));
+            }
+            if waiting || busy {
+                content = content.child(
+                    Callout::warning()
+                        .title("Operations in progress")
+                        .description(
+                            "Ejecting will wait until active file operations on this drive finish.",
+                        )
+                        .build(k),
+                );
+            } else {
+                content = content.child(muted_text(k, "Close any open files first."));
+            }
             base("eject-drive", "Eject Drive", WIDTH_NARROW)
                 .child(content)
                 .footer(confirm_footer(
                     k,
-                    "Eject",
+                    if busy { "Queue Eject" } else { "Eject" },
                     ButtonVariant::Submit,
                     true,
                     move |s: &mut Ui| {
@@ -257,24 +275,35 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .build(k, layer);
         }
         DialogState::EjectTrash { drive, count, size } => {
+            let busy = crate::sidebar::drive_has_active_job(s, drive);
             let drive = drive.clone();
             let items = if *count == 1 {
                 "1 item".to_string()
             } else {
                 format!("{count} items")
             };
-            let content = body()
+            let mut content = body()
                 .child(body_text(k, drive.name.clone()))
                 .child(body_text(
                     k,
                     format!("{items} in this drive's Trash, {}.", format_size(*size)),
                 ))
                 .child(muted_text(k, "They stay in Trash after ejecting."));
+            if busy {
+                content = content.child(
+                    Callout::warning()
+                        .title("Operations in progress")
+                        .description(
+                            "Ejecting will wait until active file operations on this drive finish.",
+                        )
+                        .build(k),
+                );
+            }
             base("eject-drive-trash", "Eject Drive", WIDTH_NARROW)
                 .child(content)
                 .footer(confirm_footer(
                     k,
-                    "Eject",
+                    if busy { "Queue Eject" } else { "Eject" },
                     ButtonVariant::Submit,
                     true,
                     move |s: &mut Ui| {
@@ -285,26 +314,45 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .build(k, layer);
         }
         DialogState::EjectWarning { drive, error } => {
-            let drive = drive.clone();
+            let drive_for_eject = drive.clone();
+            let drive_for_info = drive.clone();
+            let sanitized = crate::diagnostics::sanitize_text(error);
+            let raw_error = error.clone();
             let content = body()
                 .child(body_text(k, drive.name.clone()))
-                .child(error_callout(k, error))
+                .child(error_callout(k, &sanitized))
                 .child(muted_text(
                     k,
                     "This drive's Trash could not be checked. Items are left untouched.",
                 ));
             base("eject-drive-warning", "Eject Drive", WIDTH_NARROW)
                 .child(content)
-                .footer(confirm_footer(
-                    k,
-                    "Eject",
-                    ButtonVariant::Submit,
-                    true,
-                    move |s: &mut Ui| {
-                        actions::eject_drive(s, drive.clone());
+                .footer(footer(vec![
+                    cancel_button(k),
+                    action_button(k, "More Info", ButtonVariant::Neutral, true, move |s: &mut Ui| {
+                        let target = format!(
+                            "{} ({})",
+                            drive_for_info.name,
+                            drive_for_info.device.display()
+                        );
+                        let mut report = crate::diagnostics::ErrorReport::new(
+                            "Could not check drive Trash before ejecting",
+                            raw_error.clone(),
+                        )
+                        .operation("Eject Check")
+                        .target(target);
+                        if let Some(mount) = &drive_for_info.mountpoint {
+                            report.push_item(Some(mount), raw_error.clone());
+                        } else {
+                            report.push_item(Some(&drive_for_info.device), raw_error.clone());
+                        }
+                        actions::open_error_report(s, report);
+                    }),
+                    action_button(k, "Eject", ButtonVariant::Submit, true, move |s: &mut Ui| {
+                        actions::eject_drive(s, drive_for_eject.clone());
                         s.dialog = None;
-                    },
-                ))
+                    }),
+                ]))
                 .build(k, layer);
         }
         DialogState::OpenWith { .. } => open_with(s, cx, layer),

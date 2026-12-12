@@ -1,7 +1,9 @@
-use rune::{Cx, DropFeedback, El, Icon, col, row};
+use std::path::Path;
+
+use rune::{Cx, DropFeedback, El, Icon, col, el, row};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
 use rune_kit::{FileNode, Tree, TreeItem};
-use rune_kit::{IconButton, IconButtonVariant, Kit};
+use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
 
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
@@ -12,6 +14,8 @@ use crate::state::{Dialog, DropSite, SpringTarget, Ui};
 const ROW_HEIGHT: f32 = 32.0;
 const DRIVE_ROW_HEIGHT: f32 = 44.0;
 const ICON_SIZE: f32 = 16.0;
+const STATUS_LOADER_SIZE: f32 = 14.0;
+const STATUS_SLOT_SIZE: f32 = 24.0;
 
 #[derive(Clone, Copy)]
 struct Glyph(&'static [&'static str], &'static Icon);
@@ -217,18 +221,39 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 uri: uri.clone(),
                 label: name.clone(),
             };
-            let button = disconnect_button(k, s, uri);
+            let waiting = s.services.removal_waiting(Path::new(uri));
+            let working = s.remote_busy.contains(uri);
+            let active_transfer = remote_has_active_job(s, uri);
+            let trailing = remote_trailing(k, s, uri, waiting, working, active_transfer);
             let menu = location.clone();
+            let selected = current.same_folder(&location);
+            let mut remote_row = SidebarRow::new(name)
+                .selected(selected)
+                .trailing(row().child(trailing))
+                .on_select(move |s: &mut Ui, tx| {
+                    s.navigate(location.clone());
+                    tx.blur();
+                });
+            if waiting || working || active_transfer {
+                let (subtitle, color) = if waiting {
+                    ("Waiting to disconnect…", k.c.warning.fg)
+                } else if working {
+                    ("Disconnecting…", k.c.text_muted)
+                } else {
+                    ("Busy", k.c.warning.fg)
+                };
+                remote_row = with_centered_glyph(remote_row, s, k, REMOTE, selected)
+                    .height(DRIVE_ROW_HEIGHT)
+                    .subtitle(subtitle)
+                    .subtitle_color(color);
+            } else {
+                remote_row = with_glyph(remote_row, s, k, REMOTE).height(ROW_HEIGHT);
+            }
+            let tip = remote_tooltip(uri, waiting, working, active_transfer);
             remote = remote.row(
-                with_glyph(SidebarRow::new(name), s, k, REMOTE)
-                    .height(ROW_HEIGHT)
-                    .selected(current.same_folder(&location))
-                    .trailing(row().child(button))
-                    .on_select(move |s: &mut Ui, tx| {
-                        s.navigate(location.clone());
-                        tx.blur();
-                    })
+                remote_row
                     .build(k)
+                    .help(tip)
                     .on_secondary_press(move |s: &mut Ui, point, _| {
                         actions::place_context(s, menu.clone(), point)
                     })
@@ -265,7 +290,74 @@ fn place_icon(label: &str) -> Glyph {
     }
 }
 
-fn drive_subtitle(drive: &Drive) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriveCondition {
+    WaitingToEject,
+    WaitingToUnmount,
+    WaitingToDisconnect,
+    Ejecting,
+    Unmounting,
+    Disconnecting,
+    Unlocking,
+    Mounting,
+    BusyTransfer,
+    Normal,
+}
+
+pub(crate) fn drive_has_active_job(s: &Ui, drive: &Drive) -> bool {
+    if let Some(root) = drive.root_uri() {
+        return remote_has_active_job(s, root);
+    }
+    let Some(mount) = &drive.mountpoint else {
+        return false;
+    };
+    s.jobs
+        .iter()
+        .any(|job| job.running && job.progress.current.starts_with(mount))
+}
+
+pub(crate) fn remote_has_active_job(s: &Ui, uri: &str) -> bool {
+    s.jobs.iter().any(|job| {
+        job.running
+            && job
+                .progress
+                .current
+                .to_str()
+                .is_some_and(|current| tally_core::mounts::root_covers(uri, current))
+    })
+}
+
+fn drive_condition(drive: &Drive, waiting: bool, working: bool, active_transfer: bool) -> DriveCondition {
+    if waiting {
+        if drive.root_uri().is_some() {
+            DriveCondition::WaitingToDisconnect
+        } else if drive.can_eject() {
+            DriveCondition::WaitingToEject
+        } else {
+            DriveCondition::WaitingToUnmount
+        }
+    } else if working {
+        if drive.root_uri().is_some() {
+            DriveCondition::Disconnecting
+        } else if drive.mounted() {
+            if drive.can_eject() {
+                DriveCondition::Ejecting
+            } else {
+                DriveCondition::Unmounting
+            }
+        } else if drive.locked() {
+            DriveCondition::Unlocking
+        } else {
+            DriveCondition::Mounting
+        }
+    } else if active_transfer {
+        DriveCondition::BusyTransfer
+    } else {
+        DriveCondition::Normal
+    }
+}
+
+fn drive_subtitle_base(drive: &Drive) -> String {
     match (drive.mounted(), drive.free) {
         (true, Some(free)) => format!("{} free", tally_core::entry::format_size(free)),
         (true, None) if drive.root_uri().is_some() => drive.subtitle(),
@@ -273,6 +365,140 @@ fn drive_subtitle(drive: &Drive) -> String {
         (false, _) if drive.locked() => "Locked".into(),
         (false, _) => "Not mounted".into(),
     }
+}
+
+fn drive_subtitle_display(drive: &Drive, condition: DriveCondition) -> (String, Option<bool>) {
+    match condition {
+        DriveCondition::WaitingToEject => ("Waiting to eject…".into(), Some(true)),
+        DriveCondition::WaitingToUnmount => ("Waiting to unmount…".into(), Some(true)),
+        DriveCondition::WaitingToDisconnect => ("Waiting to disconnect…".into(), Some(true)),
+        DriveCondition::Ejecting => ("Ejecting…".into(), Some(false)),
+        DriveCondition::Unmounting => ("Unmounting…".into(), Some(false)),
+        DriveCondition::Disconnecting => ("Disconnecting…".into(), Some(false)),
+        DriveCondition::Unlocking => ("Unlocking…".into(), Some(false)),
+        DriveCondition::Mounting => ("Mounting…".into(), Some(false)),
+        DriveCondition::BusyTransfer => {
+            let base = drive_subtitle_base(drive);
+            let label = if base.is_empty() {
+                "Busy".into()
+            } else {
+                format!("{base} · Busy")
+            };
+            (label, Some(true))
+        }
+        DriveCondition::Normal => (drive_subtitle_base(drive), None),
+    }
+}
+
+fn drive_tooltip(drive: &Drive, condition: DriveCondition) -> String {
+    let mut lines = vec![drive.subtitle()];
+    if drive.root_uri().is_some() {
+        lines.insert(0, drive.name.clone());
+    }
+    if let Some(mountpoint) = &drive.mountpoint {
+        lines.push(format!(
+            "Mounted at {}",
+            crate::diagnostics::sanitize_path(mountpoint)
+        ));
+    }
+    if let (Some(used), Some(free)) = (drive.used, drive.free) {
+        lines.push(format!(
+            "{} used, {} free",
+            tally_core::entry::format_size(used),
+            tally_core::entry::format_size(free)
+        ));
+    }
+    if drive.read_only && drive.mounted() {
+        lines.push("Read-only volume.".into());
+    }
+    let status_line = match condition {
+        DriveCondition::WaitingToEject => {
+            Some("Waiting to eject — queued until active file operations finish.")
+        }
+        DriveCondition::WaitingToUnmount => {
+            Some("Waiting to unmount — queued until active file operations finish.")
+        }
+        DriveCondition::WaitingToDisconnect => {
+            Some("Waiting to disconnect — queued until active operations finish.")
+        }
+        DriveCondition::Ejecting => Some("Ejecting drive — do not unplug until finished."),
+        DriveCondition::Unmounting => Some("Unmounting volume…"),
+        DriveCondition::Disconnecting => Some("Disconnecting device…"),
+        DriveCondition::Unlocking => Some("Unlocking encrypted volume…"),
+        DriveCondition::Mounting => Some("Mounting volume…"),
+        DriveCondition::BusyTransfer => {
+            Some("Busy — active file operation on this drive. Ejecting will wait until it finishes.")
+        }
+        DriveCondition::Normal => {
+            if drive.protected {
+                Some("System volume — cannot be ejected.")
+            } else if drive.mounted() && drive.can_eject() {
+                Some("Ready to eject.")
+            } else if drive.mounted() && drive.can_disconnect() {
+                Some("Ready to disconnect.")
+            } else if drive.mounted() && drive.can_unmount() {
+                Some("Mounted — right-click to unmount.")
+            } else if drive.locked() {
+                Some("Encrypted — click to unlock.")
+            } else if !drive.mounted() {
+                Some("Not mounted — click to mount.")
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(line) = status_line {
+        lines.push(line.into());
+    }
+    lines.join("\n")
+}
+
+fn remote_tooltip(uri: &str, waiting: bool, working: bool, active_transfer: bool) -> String {
+    let mut lines = vec![crate::diagnostics::sanitize_text(uri)];
+    if waiting {
+        lines.push("Waiting to disconnect — queued until active operations finish.".into());
+    } else if working {
+        lines.push("Disconnecting…".into());
+    } else if active_transfer {
+        lines.push("Busy — active file operation. Disconnecting will wait until it finishes.".into());
+    }
+    lines.join("\n")
+}
+
+fn removal_loader(k: &Kit, label: &str, help: &str, warning: bool) -> El {
+    let color = if warning {
+        k.c.warning.icon
+    } else {
+        k.c.icon_muted
+    };
+    el().size(STATUS_SLOT_SIZE, STATUS_SLOT_SIZE)
+        .center()
+        .role("status")
+        .label(label)
+        .help(help)
+        .child(Loader::new().size(STATUS_LOADER_SIZE).color(color).build(k))
+}
+
+fn remote_trailing(
+    k: &Kit,
+    s: &Ui,
+    uri: &str,
+    waiting: bool,
+    working: bool,
+    active_transfer: bool,
+) -> El {
+    if waiting {
+        return removal_loader(
+            k,
+            "Waiting to disconnect",
+            "Waiting to disconnect — queued until active operations finish",
+            true,
+        );
+    }
+    if working {
+        return removal_loader(k, "Disconnecting", "Disconnecting…", false);
+    }
+    disconnect_button(k, s, uri, active_transfer)
 }
 
 fn nav_row_selected(
@@ -387,23 +613,18 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
             .is_some_and(|p| current.native_path().is_some_and(|c| c == p)),
     };
     let mounted = drive.mounted();
-    let tip = {
-        let mut lines = vec![drive.subtitle()];
-        if drive.root_uri().is_some() {
-            lines.insert(0, drive.name.clone());
-        }
-        if let Some(mountpoint) = &drive.mountpoint {
-            lines.push(format!("Mounted at {}", mountpoint.display()));
-        }
-        if let (Some(used), Some(free)) = (drive.used, drive.free) {
-            lines.push(format!(
-                "{} used, {} free",
-                tally_core::entry::format_size(used),
-                tally_core::entry::format_size(free)
-            ));
-        }
-        lines.join("\n")
+    let waiting = match drive.root_uri() {
+        Some(root) => s.services.removal_waiting(Path::new(root)),
+        None => s.services.removal_waiting(&drive.device),
     };
+    let working = match drive.root_uri() {
+        Some(root) => s.remote_busy.contains(root),
+        None => s.drive_busy.contains(&drive.device),
+    };
+    let active_transfer = drive_has_active_job(s, drive);
+    let condition = drive_condition(drive, waiting, working, active_transfer);
+    let tip = drive_tooltip(drive, condition);
+    let (subtitle, subtitle_tone) = drive_subtitle_display(drive, condition);
     let icon = if drive.locked() {
         LOCKED
     } else if drive.can_eject() {
@@ -414,33 +635,70 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
     let open = drive.clone();
     let menu = drive.clone();
     let mut sidebar_row = SidebarRow::new(drive.name.clone())
-        .subtitle(drive_subtitle(drive))
+        .subtitle(subtitle)
         .height(DRIVE_ROW_HEIGHT)
         .selected(selected)
         .on_select(move |s: &mut Ui, tx| {
             open_drive(s, open.clone());
             tx.blur();
         });
+    if let Some(warning) = subtitle_tone {
+        sidebar_row = sidebar_row.subtitle_color(if warning {
+            k.c.warning.fg
+        } else {
+            k.c.text_muted
+        });
+    }
     sidebar_row = with_centered_glyph(sidebar_row, s, k, icon, selected);
     if let Some(root) = drive.root_uri() {
-        if drive.can_disconnect() {
-            sidebar_row = sidebar_row.trailing(row().child(disconnect_button(k, s, root)));
+        if waiting || working || drive.can_disconnect() {
+            sidebar_row = sidebar_row.trailing(row().child(remote_trailing(
+                k,
+                s,
+                root,
+                waiting,
+                working,
+                active_transfer,
+            )));
         }
+    } else if waiting {
+        let (label, help) = if drive.can_eject() {
+            (
+                "Waiting to eject",
+                "Waiting to eject — queued until active file operations finish",
+            )
+        } else {
+            (
+                "Waiting to unmount",
+                "Waiting to unmount — queued until active file operations finish",
+            )
+        };
+        sidebar_row = sidebar_row.trailing(row().child(removal_loader(k, label, help, true)));
+    } else if working && mounted {
+        let (label, help) = if drive.can_eject() {
+            ("Ejecting drive", "Ejecting drive…")
+        } else {
+            ("Unmounting volume", "Unmounting volume…")
+        };
+        sidebar_row = sidebar_row.trailing(row().child(removal_loader(k, label, help, false)));
     } else if drive.can_eject() && mounted {
         let target = drive.clone();
-        let working = s.drive_busy.contains(&drive.device);
         sidebar_row = sidebar_row.trailing(
             row().child(
                 eject_button(s)
                     .variant(IconButtonVariant::GhostMuted)
-                    .help(if working {
-                        "Ejecting…"
+                    .label(if active_transfer {
+                        "Queue eject"
+                    } else {
+                        "Eject drive"
+                    })
+                    .help(if active_transfer {
+                        "Eject when active operations finish"
                     } else {
                         "Eject drive"
                     })
                     .on_press(move |s: &mut Ui| actions::request_eject(s, target.clone()))
-                    .build(k)
-                    .disabled(working),
+                    .build(k),
             ),
         );
     }
@@ -458,19 +716,22 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
     drop_target(k, s, built, target)
 }
 
-fn disconnect_button(k: &Kit, s: &Ui, uri: &str) -> El {
-    let working = s.remote_busy.contains(uri);
+fn disconnect_button(k: &Kit, s: &Ui, uri: &str, active_transfer: bool) -> El {
     let target = uri.to_owned();
     eject_button(s)
         .variant(IconButtonVariant::GhostMuted)
-        .help(if working {
-            "Disconnecting…"
+        .label(if active_transfer {
+            "Queue disconnect"
+        } else {
+            "Disconnect"
+        })
+        .help(if active_transfer {
+            "Disconnect when active operations finish"
         } else {
             "Disconnect"
         })
         .on_press(move |s: &mut Ui| disconnect(s, target.clone()))
         .build(k)
-        .disabled(working)
 }
 
 pub fn disconnect(s: &mut Ui, uri: String) {
