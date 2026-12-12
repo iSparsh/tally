@@ -1,10 +1,12 @@
 use std::ffi::OsString;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -19,8 +21,11 @@ pub const PROBE_STDOUT_BYTES: usize = 4 << 20;
 pub const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(10);
 const READER_GRACE: Duration = Duration::from_secs(2);
+const READER_POLL_MS: libc::c_int = 20;
 const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const LOCALE: &str = "C";
+const NEUTRAL_DIR: &str = "/";
+const LAUNCHER: &str = "tally-launch";
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -57,6 +62,7 @@ macro_rules! set_limit {
 pub fn harden(command: &mut Command, limits: &Limits) {
     let path = std::env::var_os("PATH").unwrap_or_else(|| DEFAULT_PATH.into());
     command
+        .current_dir(NEUTRAL_DIR)
         .env_clear()
         .env("PATH", path)
         .env("LANG", LOCALE)
@@ -101,6 +107,25 @@ pub fn kill_group(child: &mut Child) {
     let _ = child.kill();
 }
 
+pub fn spawn_detached(command: &mut Command) -> Result<()> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let (sender, receiver) = std::sync::mpsc::channel::<Child>();
+    std::thread::Builder::new()
+        .name(LAUNCHER.into())
+        .spawn(move || {
+            if let Ok(mut child) = receiver.recv() {
+                let _ = child.wait();
+            }
+        })
+        .context("the program could not be tracked")?;
+    let child = command.spawn().context("the program could not start")?;
+    let _ = sender.send(child);
+    Ok(())
+}
+
 pub fn path_arg(path: &Path) -> OsString {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     path.into_os_string()
@@ -139,8 +164,15 @@ pub fn run_with_input(
         .stderr(Stdio::piped());
     let mut child = command.spawn().context("the tool could not start")?;
     let overflow = Arc::new(AtomicBool::new(false));
-    let out = spawn_reader(child.stdout.take(), max_stdout, Some(overflow.clone()));
-    let err = spawn_reader(child.stderr.take(), STDERR_BYTES, None);
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stopped = StopFlag(stop.clone());
+    let out = spawn_reader(
+        child.stdout.take(),
+        max_stdout,
+        Some(overflow.clone()),
+        stop.clone(),
+    );
+    let err = spawn_reader(child.stderr.take(), STDERR_BYTES, None, stop.clone());
     let started = Instant::now();
     let status = loop {
         match child.try_wait()? {
@@ -160,8 +192,9 @@ pub fn run_with_input(
             }
         }
     };
-    let stdout = out.recv_timeout(READER_GRACE).unwrap_or_default();
-    let stderr = err.recv_timeout(READER_GRACE).unwrap_or_default();
+    let deadline = Instant::now() + READER_GRACE;
+    let stdout = drain(&out, deadline).unwrap_or_default();
+    let stderr = drain(&err, deadline).unwrap_or_default();
     if overflow.load(Ordering::Relaxed) {
         bail!("the tool produced too much output");
     }
@@ -172,20 +205,56 @@ pub fn run_with_input(
     })
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
+struct StopFlag(Arc<AtomicBool>);
+
+impl Drop for StopFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn drain(receiver: &Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
+    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(bytes) => Some(bytes),
+        Err(RecvTimeoutError::Disconnected) => Some(Vec::new()),
+        Err(RecvTimeoutError::Timeout) => None,
+    }
+}
+
+fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
     stream: Option<R>,
     cap: usize,
     overflow: Option<Arc<AtomicBool>>,
-) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    stop: Arc<AtomicBool>,
+) -> Receiver<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         if let Some(mut stream) = stream {
+            let fd = stream.as_raw_fd();
             let mut chunk = [0u8; 16 * 1024];
-            while let Ok(n) = stream.read(&mut chunk) {
-                if n == 0 {
+            while !stop.load(Ordering::Relaxed) {
+                let mut poll = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut poll, 1, READER_POLL_MS) };
+                if ready < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
                     break;
                 }
+                if ready == 0 {
+                    continue;
+                }
+                let n = match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
                 let room = cap.saturating_sub(kept.len());
                 kept.extend_from_slice(&chunk[..n.min(room)]);
                 if n > room
@@ -208,11 +277,53 @@ pub fn first_tool(names: &[&str]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn shell(script: &str) -> Command {
         let mut command = Command::new("sh");
         command.arg("-c").arg(script);
         command
+    }
+
+    fn stat(pid: u32) -> Option<(char, u32, String)> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let open = text.find('(')?;
+        let close = text.rfind(')')?;
+        let comm = text[open + 1..close].to_owned();
+        let mut fields = text[close + 1..].split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let ppid = fields.next()?.parse().ok()?;
+        Some((state, ppid, comm))
+    }
+
+    fn zombies(marker: &str) -> usize {
+        let Ok(read) = std::fs::read_dir("/proc") else {
+            return 0;
+        };
+        read.flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(stat)
+            .filter(|(state, ppid, comm)| {
+                *state == 'Z' && *ppid == std::process::id() && comm.starts_with(marker)
+            })
+            .count()
+    }
+
+    fn running(marker: &str) -> usize {
+        let Ok(read) = std::fs::read_dir("/proc") else {
+            return 0;
+        };
+        read.flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(stat)
+            .filter(|(state, _, comm)| *state != 'Z' && comm.starts_with(marker))
+            .count()
+    }
+
+    fn fixture(dir: &Path, name: &str, program: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::os::unix::fs::symlink(program, &path).unwrap();
+        path
     }
 
     #[test]
@@ -243,12 +354,81 @@ mod tests {
 
     #[test]
     fn grandchildren_die_with_the_group() {
-        let result = run_limited(
-            &mut shell("sleep 30 & wait"),
-            Duration::from_millis(200),
-            1024,
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = shell("sleep 30 & echo $! > \"$0\"; wait");
+        command.arg(&pid_file);
+        let result = run_limited(&mut command, Duration::from_millis(500), 1024);
         assert!(result.is_err());
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match stat(pid) {
+                None => break,
+                Some(('Z', _, _)) => break,
+                Some(_) => assert!(Instant::now() < deadline, "grandchild survived"),
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn helpers_do_not_inherit_the_working_directory() {
+        let output = run_limited(&mut shell("pwd -P"), Duration::from_secs(5), 1024).unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "/\n");
+    }
+
+    #[test]
+    fn launched_programs_are_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fixture(dir.path(), "tally-reap", "/bin/true");
+        for _ in 0..8 {
+            spawn_detached(&mut Command::new(&program)).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while zombies("tally-reap") > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "launched programs were not reaped"
+            );
+            std::thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn launched_programs_keep_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fixture(dir.path(), "tally-live", "/bin/sleep");
+        let mut command = Command::new(&program);
+        command.arg("1");
+        spawn_detached(&mut command).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(running("tally-live") >= 1);
+    }
+
+    #[test]
+    fn launched_programs_keep_their_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("cwd");
+        let script = dir.path().join("probe");
+        std::fs::write(&script, "#!/bin/sh\npwd -P > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = Command::new(&script);
+        command.arg(&output).current_dir(dir.path());
+        spawn_detached(&mut command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&output) {
+                assert_eq!(Path::new(text.trim()), dir.path().canonicalize().unwrap());
+                break;
+            }
+            assert!(Instant::now() < deadline, "launched program did not start");
+            std::thread::sleep(POLL);
+        }
     }
 
     #[test]
