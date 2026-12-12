@@ -867,6 +867,8 @@ mod device_tests {
             if d.mountpoint.is_none() {
                 continue;
             }
+            let scan = safety::scan(&d).expect("removal snapshot matches live drive");
+            assert_eq!(scan.selected.physical, d.physical.as_str());
             let path = block(&bus, &d).unwrap();
             let proxy = Proxy::new(&bus, UDISKS, &path, FILESYSTEM).unwrap();
             let mounts: Vec<Vec<u8>> = proxy.get_property("MountPoints").unwrap();

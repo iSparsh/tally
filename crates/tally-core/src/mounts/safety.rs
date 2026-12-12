@@ -447,7 +447,7 @@ fn facts(objects: &super::Objects, path: &OwnedObjectPath) -> Option<VolumeFacts
         .and_then(|object| objects.get(object))
         .and_then(|interfaces| interfaces.get(BLOCK))
         .and_then(device_path);
-    let (physical, physical_block) = physical_block(objects, path)?;
+    let physical_block = physical_block(objects, path)?;
     let drive = property::<OwnedObjectPath>(physical_block, "Drive")?;
     let disk = objects.get(&drive).and_then(|object| object.get(DISK));
     let capability = |key| {
@@ -478,7 +478,7 @@ fn facts(objects: &super::Objects, path: &OwnedObjectPath) -> Option<VolumeFacts
             .get(ENCRYPTED)
             .and_then(|encrypted| property::<OwnedObjectPath>(encrypted, "CleartextDevice"))
             .is_some_and(|clear| clear.as_str() != "/"),
-        physical: physical.as_str().to_owned(),
+        physical: drive.as_str().to_owned(),
         drive_id: disk
             .and_then(|disk| property::<String>(disk, "Id"))
             .unwrap_or_default(),
@@ -494,14 +494,14 @@ fn facts(objects: &super::Objects, path: &OwnedObjectPath) -> Option<VolumeFacts
 fn physical_block<'a>(
     objects: &'a super::Objects,
     path: &OwnedObjectPath,
-) -> Option<(OwnedObjectPath, &'a Properties)> {
+) -> Option<&'a Properties> {
     let mut current = path.clone();
     for _ in 0..8 {
         let block = objects.get(&current)?.get(BLOCK)?;
         let backing = property::<OwnedObjectPath>(block, "CryptoBackingDevice");
         match backing {
             Some(backing) if backing.as_str() != "/" => current = backing,
-            _ => return Some((current.clone(), block)),
+            _ => return Some(block),
         }
     }
     None
@@ -594,6 +594,46 @@ fn from_record(record: &MountRecord, kind: RootKind) -> BusyRoot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udisks_partitions_share_their_drive_including_encrypted_children() {
+        use zbus::zvariant::{OwnedValue, Value};
+        let id = |s: &str| OwnedObjectPath::try_from(s).unwrap();
+        let mut objects = super::super::Objects::new();
+        for (path, dev, backing, drive) in [
+            ("/first", "/dev/sdb1", "/", "/disk"),
+            ("/second", "/dev/sdb2", "/", "/disk"),
+            ("/cleartext", "/dev/dm-1", "/second", "/"),
+            ("/other", "/dev/sdc1", "/", "/other_disk"),
+        ] {
+            let mut block = Properties::new();
+            block.insert(
+                "Device".into(),
+                OwnedValue::try_from(Value::from(format!("{dev}\0").into_bytes())).unwrap(),
+            );
+            block.insert(
+                "Drive".into(),
+                OwnedValue::try_from(Value::from(id(drive))).unwrap(),
+            );
+            block.insert(
+                "CryptoBackingDevice".into(),
+                OwnedValue::try_from(Value::from(id(backing))).unwrap(),
+            );
+            objects
+                .entry(id(path))
+                .or_default()
+                .insert(BLOCK.into(), block);
+        }
+        let first = facts(&objects, &id("/first")).unwrap();
+        let clear = facts(&objects, &id("/cleartext")).unwrap();
+        assert_eq!(first.physical, "/disk");
+        assert_eq!(clear.physical, first.physical);
+        assert_eq!(clear.parent.as_deref(), Some(Path::new("/dev/sdb2")));
+        assert_ne!(
+            facts(&objects, &id("/other")).unwrap().physical,
+            first.physical
+        );
+    }
 
     fn volume(device: &str) -> VolumeFacts {
         VolumeFacts {
