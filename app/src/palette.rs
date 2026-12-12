@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, ScrollBar, SegmentedControl, TextInput};
+use rune_kit::{Kit, ScrollBar, SegmentedControl, TextInput, headless};
 
 use tally_core::config::PaletteSearch;
 use tally_core::entry::Entry as FileEntry;
@@ -566,10 +566,9 @@ pub fn set_mode(s: &mut Ui, mode: PaletteMode) {
     restart_files(s);
 }
 
-pub fn close(s: &mut Ui, tx: &mut Tx) {
+pub fn close(s: &mut Ui, _tx: &mut Tx) {
     s.services.cancel_palette_search();
     s.palette = None;
-    tx.blur();
 }
 
 pub fn query_changed(s: &mut Ui) {
@@ -674,6 +673,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .plain()
         .width(None)
         .height(38.0)
+        .label(match palette.mode {
+            PaletteMode::Search => "Search commands, folders, and files",
+            PaletteMode::Folders => "Search folders",
+        })
+        .autofocus()
         .leading_icon(&crate::lucide::SEARCH)
         .placeholder(palette.mode.placeholder());
     if !palette.edit.text.is_empty() {
@@ -844,6 +848,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
     let body = col()
         .w(width)
         .max_h(max_h)
+        .child(headless::Dialog::focus_shield())
         .child(head)
         .child(el().w_full().h(1.0).fill(k.c.border_muted))
         .child(
@@ -861,19 +866,18 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
                 _ => "Open",
             },
         ));
-    layer.push(
-        el().key("palette-scrim")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(k.c.scrim)
-            .on_press_tx(|s: &mut Ui, tx: &mut Tx| close(s, tx)),
-    );
     let panel = crate::depth::raised(k, body.radius(12.0).clip_rounded(12.0).fill(k.c.bg_base));
-    layer.push(k.elevate(panel, &k.elevation.overlay).absolute(
-        ((s.window_size[0] - width) / 2.0).max(8.0),
-        ((s.window_size[1] - max_h) / 2.0).max(24.0),
-    ));
+    let x = ((s.window_size[0] - width) / 2.0).max(8.0);
+    let y = ((s.window_size[1] - max_h) / 2.0).max(24.0);
+    headless::Dialog::new("palette")
+        .open(true)
+        .modal(true)
+        .label("Command Palette")
+        .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
+        .layer_box(col())
+        .content(k.elevate(panel, &k.elevation.overlay).absolute(x, y))
+        .on_close_tx(close)
+        .build(layer);
 }
 
 fn footer(k: &Kit, mode: PaletteMode, enter: &str) -> El {

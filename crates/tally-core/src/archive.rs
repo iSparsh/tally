@@ -163,6 +163,9 @@ pub fn cached_catalog(path: &Path) -> Option<Arc<Catalog>> {
 pub fn catalog_with_password(path: &Path, password: Option<&str>) -> Result<Arc<Catalog>> {
     let modified = path.metadata().and_then(|m| m.modified()).ok();
     let len = path.metadata().map(|m| m.len()).unwrap_or(0);
+    if password.is_some() {
+        return read_catalog(path, modified, password).map(Arc::new);
+    }
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some((m, l, catalog)) = cache.lock().unwrap().get(path)
         && *m == modified
@@ -293,17 +296,18 @@ fn read_seven(path: &Path, password: Option<&str>) -> Result<Vec<Member>> {
     };
     let mut command = std::process::Command::new(seven);
     command.arg("l").arg("-slt");
-    match password {
-        Some(password) => {
-            command.arg(format!("-p{password}"));
-        }
-        None => {
-            command.arg("-p");
-        }
+    if password.is_none() {
+        command.arg("-p");
     }
     command.arg("--").arg(path);
-    let output = crate::process::run_limited(&mut command, SEVEN_LIST_TIMEOUT, SEVEN_LIST_BYTES)
-        .context("listing the archive")?;
+    let output = crate::process::run_with_input(
+        &mut command,
+        &crate::process::Limits::default(),
+        SEVEN_LIST_TIMEOUT,
+        SEVEN_LIST_BYTES,
+        seven_input(password)?,
+    )
+    .context("listing the archive")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1136,6 +1140,21 @@ fn merge_into(from_dir: &Path, to_dir: &Path, top: bool, created: &mut Vec<PathB
     Ok(())
 }
 
+fn seven_input(password: Option<&str>) -> Result<std::process::Stdio> {
+    let Some(password) = password else {
+        return Ok(std::process::Stdio::null());
+    };
+    if password.is_empty() || password.contains(['\r', '\n', '\0']) {
+        bail!("Use a nonempty, single-line archive password");
+    }
+    if password.len() >= libc::PIPE_BUF {
+        bail!("The archive password is too long");
+    }
+    let (reader, mut writer) = io::pipe()?;
+    writeln!(writer, "{password}")?;
+    Ok(reader.into())
+}
+
 fn seven_tool() -> Option<PathBuf> {
     crate::process::first_tool(&["7z", "7zz", "7za"])
 }
@@ -1168,10 +1187,9 @@ fn extract_seven(
         .arg("-y")
         .arg("-bd")
         .arg(format!("-o{}", staging.0.display()));
-    match password {
-        Some(password) => command.arg(format!("-p{password}")),
-        None => command.arg("-p"),
-    };
+    if password.is_none() {
+        command.arg("-p");
+    }
     command.arg("--").arg(&catalog.source);
     if let Some(members) = members {
         command.args(members);
@@ -1184,6 +1202,7 @@ fn extract_seven(
     };
     crate::process::harden(&mut command, &process_limits);
     command
+        .stdin(seven_input(password)?)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut child = command.spawn().context("7-Zip could not start")?;
@@ -1375,16 +1394,35 @@ pub fn create(
     if sources.is_empty() {
         bail!("nothing to compress");
     }
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
+    if password.is_some() && format != ArchiveFormat::SevenZip {
+        bail!("Choose 7z to protect the archive with a password");
     }
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let parent = parent.canonicalize()?;
+    for source in sources {
+        if source.is_dir() && parent.starts_with(source.canonicalize()?) {
+            bail!("Choose a destination outside the folders being compressed");
+        }
+    }
+    if destination.symlink_metadata().is_ok() {
+        bail!("An item with that name already exists");
+    }
+    let staging = Staging(crate::safe_fs::create_private_dir(
+        &parent,
+        ".tally-compress",
+    )?);
+    let output = staging
+        .0
+        .join(destination.file_name().context("missing archive name")?);
     match format {
-        ArchiveFormat::Zip => create_zip(sources, destination, compression, &mut report, ctx)?,
-        f if f.is_tar() => create_tar(sources, destination, f, compression, &mut report, ctx)?,
+        ArchiveFormat::Zip => create_zip(sources, &output, compression, &mut report, ctx)?,
+        f if f.is_tar() => create_tar(sources, &output, f, compression, &mut report, ctx)?,
         ArchiveFormat::SevenZip => {
-            let seven = super::xdg::which("7z")
-                .or_else(|| super::xdg::which("7zz"))
-                .context("7-Zip is needed to create 7z archives")?;
+            let seven = seven_tool().context("7-Zip is needed to create 7z archives")?;
             let mut command = std::process::Command::new(seven);
             command.arg("a").arg("-y");
             match compression {
@@ -1401,14 +1439,18 @@ pub fn create(
                     command.arg("-mx=0");
                 }
             }
-            if let Some(password) = password {
-                command.arg(format!("-p{password}")).arg("-mhe=on");
+            if password.is_some() {
+                command.args(["-p", "-mhe=on"]);
             }
-            command.arg(destination);
+            command.args(["-t7z", "--"]).arg(&output);
             for source in sources {
                 command.arg(source);
             }
-            let status = command.stdin(std::process::Stdio::null()).status()?;
+            let status = command
+                .stdin(seven_input(password)?)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()?;
             if !status.success() {
                 bail!("7-Zip could not create the archive");
             }
@@ -1416,6 +1458,7 @@ pub fn create(
         }
         _ => bail!("this archive format cannot be created"),
     }
+    crate::safe_fs::rename_new(&output, destination)?;
     report.succeeded = report.items as usize;
     report.created.push(destination.to_path_buf());
     report.elapsed = start.elapsed();
@@ -1677,6 +1720,29 @@ mod seven_tests {
     }
 
     #[test]
+    fn compression_refuses_unprotected_output_and_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a");
+        fs::write(&source, "data").unwrap();
+        let archive = dir.path().join("a.zip");
+        let compress = |password| {
+            create(
+                std::slice::from_ref(&source),
+                &archive,
+                ArchiveFormat::Zip,
+                Compression::Fast,
+                password,
+                &OpContext::default(),
+            )
+        };
+        assert!(compress(Some("secret")).is_err());
+        assert!(!archive.exists());
+        fs::write(&archive, "existing").unwrap();
+        assert!(compress(None).is_err());
+        assert_eq!(fs::read(archive).unwrap(), b"existing");
+    }
+
+    #[test]
     fn encrypted_seven_zip_opens_with_password() {
         if crate::xdg::which("7z").is_none() {
             return;
@@ -1685,19 +1751,24 @@ mod seven_tests {
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/a.txt"), "alpha").unwrap();
         let archive = dir.path().join("secret.7z");
-        let status = std::process::Command::new("7z")
-            .args(["a", "-psecret", "-mhe=on"])
-            .arg(&archive)
-            .arg(dir.path().join("src"))
-            .stdout(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success());
+        let password = "tést with spaces #";
+        create(
+            &[dir.path().join("src")],
+            &archive,
+            ArchiveFormat::SevenZip,
+            Compression::Fast,
+            Some(password),
+            &OpContext::default(),
+        )
+        .unwrap();
         assert!(catalog(&archive).is_err());
-        let catalog = catalog_with_password(&archive, Some("secret")).unwrap();
+        assert!(catalog_with_password(&archive, Some("wrong")).is_err());
+        let catalog = catalog_with_password(&archive, Some(password)).unwrap();
+        assert!(cached_catalog(&archive).is_none());
+        assert!(catalog_with_password(&archive, Some("wrong")).is_err());
         assert!(catalog.members.iter().any(|m| m.path == "src/a.txt"));
         let out = dir.path().join("out");
-        extract(&archive, None, &out, Some("secret"), &OpContext::default()).unwrap();
+        extract(&archive, None, &out, Some(password), &OpContext::default()).unwrap();
         assert_eq!(
             std::fs::read_to_string(out.join("src/a.txt")).unwrap(),
             "alpha"

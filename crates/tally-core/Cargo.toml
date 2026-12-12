@@ -23,8 +23,6 @@ ignore.workspace = true
 chrono.workspace = true
 crossbeam-channel.workspace = true
 percent-encoding.workspace = true
-mime_guess.workspace = true
-infer.workspace = true
 image.workspace = true
 md5.workspace = true
 zip.workspace = true
@@ -33,9 +31,12 @@ flate2.workspace = true
 bzip2.workspace = true
 xz2.workspace = true
 zstd.workspace = true
-quick-xml.workspace = true
 shlex.workspace = true
 libc.workspace = true
+rustix = { version = "1", features = ["fs", "process"] }
+zbus.workspace = true
+gio = { version = "0.22.11", features = ["v2_76"] }
+png = "0.18"
 
 [dev-dependencies]
 tempfile = "3"

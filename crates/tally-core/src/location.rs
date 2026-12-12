@@ -1,8 +1,7 @@
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use percent_encoding::{
-    AsciiSet, CONTROLS, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode,
-};
+use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 
 const URI_SEGMENT: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -43,7 +42,43 @@ impl Location {
     }
 
     pub fn local(path: impl Into<PathBuf>) -> Location {
-        Location::Local(normalize(path.into()))
+        let path = normalize(path.into());
+        if crate::remote::is_gvfs(&path) {
+            use gio::prelude::*;
+            let uri = gio::File::for_path(&path).uri().to_string();
+            if uri
+                .split_once("://")
+                .is_some_and(|(s, _)| is_remote_scheme(s))
+            {
+                return Location::Remote {
+                    label: remote_label(&uri),
+                    uri,
+                };
+            }
+        }
+        Location::Local(path)
+    }
+
+    pub fn from_desktop_uri(uri: &str) -> Option<Self> {
+        use gio::prelude::*;
+        if let Some(path) = uri_to_path(uri) {
+            return Some(Self::local(path));
+        }
+        let (scheme, _) = uri.split_once("://")?;
+        if is_remote_scheme(scheme) {
+            let uri = gio::File::for_uri(&crate::remote::prompt_location(uri))
+                .uri()
+                .to_string();
+            return Some(Self::Remote {
+                label: remote_label(&uri),
+                uri,
+            });
+        }
+        match uri {
+            "trash:///" | "trash://" => Some(Self::Trash),
+            "recent:///" | "recent://" => Some(Self::Recent),
+            _ => None,
+        }
     }
 
     pub fn from_input(input: &str, cwd: Option<&Path>) -> Location {
@@ -69,19 +104,18 @@ impl Location {
             && is_remote_scheme(scheme)
         {
             return Location::Remote {
-                uri: input.to_string(),
+                uri: crate::remote::prompt_location(input),
                 label: remote_label(input),
             };
         }
         if let Some(rest) = input.strip_prefix("archive://") {
-            let decoded = percent_decode_str(rest).decode_utf8_lossy().into_owned();
-            let (source, inner) = decoded.split_once('!').unwrap_or((decoded.as_str(), ""));
+            let (source, inner) = rest.split_once('!').unwrap_or((rest, ""));
             return Location::Archive(ArchiveLocation {
-                source: PathBuf::from(source),
+                source: std::ffi::OsString::from_vec(percent_decode_str(source).collect()).into(),
                 inner: inner
                     .split('/')
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
+                    .map(remote_segment_label)
                     .collect(),
             });
         }
@@ -91,8 +125,13 @@ impl Location {
             dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("/"))
                 .join(rest)
-        } else if let Some(rest) = input.strip_prefix("file://") {
-            PathBuf::from(percent_decode_str(rest).decode_utf8_lossy().into_owned())
+        } else if let Some(path) = uri_to_path(input) {
+            path
+        } else if lower.starts_with("file://") {
+            return Location::Remote {
+                uri: input.into(),
+                label: remote_label(input),
+            };
         } else {
             let p = PathBuf::from(input);
             if p.is_absolute() {
@@ -141,14 +180,33 @@ impl Location {
             Location::Archive(a) => {
                 let mut s = format!(
                     "archive://{}",
-                    utf8_percent_encode(&a.source.to_string_lossy(), NON_ALPHANUMERIC)
+                    percent_encode(a.source.as_os_str().as_bytes(), NON_ALPHANUMERIC)
                 );
                 if !a.inner.is_empty() {
                     s.push('!');
-                    s.push_str(&a.inner.join("/"));
+                    for (index, segment) in a.inner.iter().enumerate() {
+                        if index != 0 {
+                            s.push('/');
+                        }
+                        s.extend(percent_encode(segment.as_bytes(), NON_ALPHANUMERIC));
+                    }
                 }
                 s
             }
+        }
+    }
+
+    pub fn transfer_destination(&self) -> Option<PathBuf> {
+        match self {
+            Self::Local(path) => Some(path.clone()),
+            Self::Remote { uri, .. }
+                if uri.split_once("://").is_some_and(|(scheme, _)| {
+                    is_remote_scheme(scheme) && !scheme.eq_ignore_ascii_case("network")
+                }) =>
+            {
+                Some(PathBuf::from(uri))
+            }
+            _ => None,
         }
     }
 
@@ -194,14 +252,17 @@ impl Location {
                     }))
                 }
             }
-            Location::Remote { uri, label } => {
+            Location::Remote { uri, .. } => {
                 let trimmed = uri.trim_end_matches('/');
                 let (scheme, rest) = trimmed.split_once("://")?;
                 let rest = rest.trim_end_matches('/');
                 match rest.rsplit_once('/') {
                     Some((parent, _)) if !parent.is_empty() => Some(Location::Remote {
                         uri: format!("{scheme}://{parent}/"),
-                        label: parent.rsplit('/').next().unwrap_or(label).to_string(),
+                        label: match parent.rsplit_once('/') {
+                            Some((_, segment)) => remote_segment_label(segment),
+                            None => remote_label(uri),
+                        },
                     }),
                     _ => None,
                 }
@@ -251,20 +312,29 @@ impl Location {
                 let Some((scheme, rest)) = uri.trim_end_matches('/').split_once("://") else {
                     return vec![(label.clone(), self.clone())];
                 };
-                let mut out = vec![(format!("{scheme}://"), self.clone())];
-                let mut built = String::new();
-                for (index, part) in rest.split('/').filter(|p| !p.is_empty()).enumerate() {
-                    if index == 0 {
-                        built.push_str(part);
-                    } else {
-                        built.push('/');
-                        built.push_str(part);
-                    }
+                let rest = rest.trim_end_matches('/');
+                let (authority, tail) = rest.split_once('/').unwrap_or((rest, ""));
+                if authority.is_empty() {
+                    return vec![(label.clone(), self.clone())];
+                }
+                let root_label = remote_label(uri);
+                let mut out = vec![(
+                    root_label.clone(),
+                    Location::Remote {
+                        uri: format!("{scheme}://{authority}/"),
+                        label: root_label,
+                    },
+                )];
+                let mut built = authority.to_string();
+                for part in tail.split('/').filter(|p| !p.is_empty()) {
+                    built.push('/');
+                    built.push_str(part);
+                    let label = remote_segment_label(part);
                     out.push((
-                        part.to_string(),
+                        label.clone(),
                         Location::Remote {
                             uri: format!("{scheme}://{built}/"),
-                            label: part.to_string(),
+                            label,
                         },
                     ));
                 }
@@ -282,7 +352,12 @@ impl Location {
     }
 
     pub fn same_folder(&self, other: &Location) -> bool {
-        self == other
+        match (self, other) {
+            (Location::Remote { uri: a, .. }, Location::Remote { uri: b, .. }) => {
+                a.trim_end_matches('/') == b.trim_end_matches('/')
+            }
+            _ => self == other,
+        }
     }
 }
 
@@ -365,37 +440,43 @@ pub fn normalize(path: PathBuf) -> PathBuf {
 }
 
 pub fn file_uri(path: &Path) -> String {
-    let mut out = String::from("file://");
-    for component in path.components() {
-        use std::path::Component;
-        match component {
-            Component::RootDir => {}
-            Component::Normal(part) => {
-                out.push('/');
-                out.push_str(
-                    &utf8_percent_encode(&part.to_string_lossy(), URI_SEGMENT).to_string(),
-                );
-            }
-            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
-                out.push('/');
-                out.push_str(
-                    &utf8_percent_encode(&component.as_os_str().to_string_lossy(), URI_SEGMENT)
-                        .to_string(),
-                );
-            }
-        }
-    }
-    if out == "file://" {
-        out.push('/');
-    }
-    out
+    let bytes = path.as_os_str().as_bytes();
+    let prefix = if path.is_absolute() {
+        "file://"
+    } else {
+        "file:///"
+    };
+    format!("{prefix}{}", percent_encode(bytes, URI_SEGMENT))
 }
 
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    Some(PathBuf::from(
-        percent_decode_str(rest).decode_utf8_lossy().into_owned(),
-    ))
+    let (scheme, rest) = uri.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let path = if let Some(rest) = rest.strip_prefix("//") {
+        let (host, path) = rest.split_at(rest.find('/')?);
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        path
+    } else {
+        rest
+    };
+    if !path.starts_with('/') || path.contains(['?', '#']) {
+        return None;
+    }
+    for (offset, _) in path.match_indices('%') {
+        let escape = path.as_bytes().get(offset + 1..offset + 3)?;
+        if !escape.iter().all(u8::is_ascii_hexdigit) || escape.eq_ignore_ascii_case(b"2f") {
+            return None;
+        }
+    }
+    let bytes: Vec<_> = percent_decode_str(path).collect();
+    if bytes.contains(&0) {
+        return None;
+    }
+    Some(std::ffi::OsString::from_vec(bytes).into())
 }
 
 pub fn is_remote_scheme(scheme: &str) -> bool {
@@ -410,13 +491,19 @@ pub fn is_remote_scheme(scheme: &str) -> bool {
             | "davs"
             | "ftp"
             | "ftps"
+            | "ftpis"
             | "nfs"
             | "afp"
+            | "afc"
             | "mtp"
             | "gphoto2"
             | "network"
             | "dns-sd"
     )
+}
+
+fn remote_segment_label(segment: &str) -> String {
+    percent_decode_str(segment).decode_utf8_lossy().into_owned()
 }
 
 pub fn remote_label(uri: &str) -> String {
@@ -433,6 +520,18 @@ pub fn remote_label(uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_locations_keep_the_account_but_never_serialize_a_password() {
+        let uri = "sftp://me:private%23data@host/projects/a@b";
+        for location in [
+            Location::from_input(uri, None),
+            Location::from_desktop_uri(uri).unwrap(),
+        ] {
+            assert_eq!(location.uri(), "sftp://me@host/projects/a@b");
+            assert!(!location.display_path().contains("private"));
+        }
+    }
 
     #[test]
     fn input_parses_virtual_and_local_locations() {
@@ -465,5 +564,59 @@ mod tests {
         let crumbs = Location::local(home.join("Documents/notes")).breadcrumbs();
         assert_eq!(crumbs.first().unwrap().0, "Home");
         assert_eq!(crumbs.last().unwrap().0, "notes");
+    }
+
+    #[test]
+    fn archive_and_remote_segments_retain_reserved_characters() {
+        let archive = Location::Archive(ArchiveLocation {
+            source: "/tmp/notes!.zip".into(),
+            inner: vec!["#1 !".into(), "literal%20 ç".into()],
+        });
+        assert_eq!(Location::from_input(&archive.uri(), None), archive);
+        let parent = Location::from_input("sftp://me@host/a@b/file", None)
+            .parent()
+            .unwrap();
+        assert_eq!(parent.title(), "a@b");
+        assert_eq!(parent.parent().unwrap().title(), "host");
+    }
+
+    #[test]
+    fn remote_breadcrumbs_lead_back_to_the_mount_root() {
+        let location = Location::Remote {
+            uri: "sftp://user@example.org/a%20b/c".into(),
+            label: "example.org".into(),
+        };
+        let crumbs = location.breadcrumbs();
+        assert_eq!(
+            crumbs
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            ["example.org", "a b", "c"]
+        );
+        assert_eq!(crumbs[0].1.uri(), "sftp://user@example.org/");
+        assert!(crumbs[0].1 != location);
+        assert_eq!(
+            crumbs[2].1.parent().unwrap().uri(),
+            "sftp://user@example.org/a%20b/"
+        );
+        assert_eq!(
+            location.parent().unwrap().parent().unwrap().uri(),
+            "sftp://user@example.org/"
+        );
+        assert_eq!(
+            location.parent().unwrap().parent().unwrap().title(),
+            "example.org"
+        );
+        assert!(
+            Location::Remote {
+                uri: "sftp://example.org/a".into(),
+                label: "example.org".into(),
+            }
+            .same_folder(&Location::Remote {
+                uri: "sftp://example.org/a/".into(),
+                label: "example.org".into(),
+            })
+        );
     }
 }

@@ -2,30 +2,20 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const PRIVATE_DIR_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
-const TOKEN_BYTES: usize = 8;
+
 const DIR_ATTEMPTS: usize = 16;
 const NOT_REGULAR: &str = "not a regular file";
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
 
 pub fn random_token() -> String {
-    let mut bytes = [0u8; TOKEN_BYTES];
-    let filled = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-    if filled != bytes.len() as isize {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let seed = nanos
-            ^ (u64::from(std::process::id()) << 32)
-            ^ COUNTER.fetch_add(1, Ordering::Relaxed).rotate_left(17);
-        bytes = seed.to_le_bytes();
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    gio::glib::uuid_string_random().to_string()
 }
 
 fn open_flags(follow: bool) -> i32 {
@@ -82,7 +72,7 @@ pub fn ensure_real_dir(dir: &Path) -> io::Result<()> {
         .recursive(true)
         .mode(PRIVATE_DIR_MODE)
         .create(dir)?;
-    let owner = unsafe { libc::geteuid() };
+    let owner = rustix::process::geteuid().as_raw();
     let mut level = Some(dir);
     for _ in 0..2 {
         let Some(current) = level else { break };
@@ -146,13 +136,7 @@ pub fn is_plain_file(path: &Path) -> bool {
 }
 
 pub fn available_space(dir: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } != 0 {
-        return None;
-    }
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    crate::mounts::capacity(dir).1
 }
 
 #[cfg(test)]

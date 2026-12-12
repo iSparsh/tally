@@ -6,6 +6,16 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Datelike, Local};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    Unchecked,
+    File,
+    Folder,
+    Missing,
+    Loop,
+    Inaccessible,
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub path: PathBuf,
@@ -23,7 +33,7 @@ pub struct Entry {
     pub inode: u64,
     pub dev: u64,
     pub link_target: Option<PathBuf>,
-    pub link_ok: bool,
+    pub link_state: LinkState,
     pub mime: Option<String>,
     pub hidden: bool,
     pub backup: bool,
@@ -56,10 +66,16 @@ impl Entry {
     }
 
     pub fn is_dir_like(&self) -> bool {
-        self.kind == EntryKind::Dir
-            || (self.kind == EntryKind::Symlink
-                && self.link_ok
-                && self.link_target.as_deref().is_some_and(Path::is_dir))
+        self.kind == EntryKind::Dir || (self.is_symlink() && self.link_state == LinkState::Folder)
+    }
+
+    pub fn link_problem(&self) -> Option<&'static str> {
+        match self.link_state {
+            LinkState::Missing => Some("The link target is missing."),
+            LinkState::Loop => Some("The link points back to itself."),
+            LinkState::Inaccessible => Some("The link target is inaccessible."),
+            _ => None,
+        }
     }
 
     pub fn type_label(&self) -> String {
@@ -74,15 +90,14 @@ impl Entry {
         }
     }
 
-    pub fn from_path(path: impl Into<PathBuf>, follow_links: bool) -> Entry {
-        let path = path.into();
+    pub(crate) fn unlisted(path: PathBuf) -> Entry {
         let raw_name = path
             .file_name()
             .map(OsString::from)
             .unwrap_or_else(|| path.as_os_str().to_owned());
         let name = raw_name.to_string_lossy().into_owned();
-        let mut entry = Entry {
-            path: path.clone(),
+        Entry {
+            path,
             hidden: name.starts_with('.'),
             backup: name.ends_with('~') && !name.starts_with('.'),
             name,
@@ -99,31 +114,46 @@ impl Entry {
             inode: 0,
             dev: 0,
             link_target: None,
-            link_ok: false,
+            link_state: LinkState::Unchecked,
             mime: None,
             folder_size: None,
             folder_items: None,
             archive_index: None,
             real_path: None,
             error: None,
-        };
+        }
+    }
+
+    pub fn from_path(path: impl Into<PathBuf>, follow_links: bool) -> Entry {
+        let path = path.into();
+        let mut entry = Self::unlisted(path.clone());
         match std::fs::symlink_metadata(&path) {
             Ok(meta) => entry.apply_metadata(&meta),
             Err(e) => entry.error = Some(e.to_string()),
         }
         if entry.kind == EntryKind::Symlink {
             entry.link_target = std::fs::read_link(&path).ok();
-            entry.link_ok = follow_links && std::fs::metadata(&path).is_ok();
-            if follow_links
-                && let Ok(target) = std::fs::metadata(&path)
-                && target.is_dir()
-            {
-                entry.mime = Some("inode/directory".into());
+            if follow_links {
+                entry.link_state = match std::fs::metadata(&path) {
+                    Ok(target) if target.is_dir() => {
+                        entry.mime = Some("inode/directory".into());
+                        LinkState::Folder
+                    }
+                    Ok(_) => LinkState::File,
+                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) => LinkState::Loop,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        LinkState::Missing
+                    }
+                    Err(_) => LinkState::Inaccessible,
+                };
             }
         }
-        entry.mime = entry
-            .mime
-            .or_else(|| mime_guess::from_path(&path).first_raw().map(str::to_owned));
+        entry.mime = entry.mime.or_else(|| crate::xdg::filename_mime(&path));
         entry
     }
 
@@ -142,6 +172,12 @@ impl Entry {
         }
         path.push(&name);
         let raw_name = OsString::from(&name);
+        let mime = if is_dir {
+            Some("inode/directory".into())
+        } else {
+            let (guess, _) = gio::content_type_guess(Some(Path::new(&name)), None);
+            (!gio::content_type_is_unknown(&guess)).then(|| guess.to_string())
+        };
         Entry {
             path,
             hidden: name.starts_with('.'),
@@ -164,14 +200,8 @@ impl Entry {
             inode: 0,
             dev: 0,
             link_target: None,
-            link_ok: false,
-            mime: if is_dir {
-                Some("inode/directory".into())
-            } else {
-                mime_guess::from_path(inner.join("x"))
-                    .first_raw()
-                    .map(str::to_owned)
-            },
+            link_state: LinkState::Unchecked,
+            mime,
             folder_size: None,
             folder_items: None,
             archive_index: Some(index),
@@ -228,15 +258,18 @@ pub fn type_label(entry: &Entry) -> String {
         return "Folder".into();
     }
     if entry.kind == EntryKind::Symlink {
-        if entry.link_target.as_deref().is_some_and(Path::is_dir) {
-            return "Link to folder".into();
+        return match entry.link_state {
+            LinkState::Folder => "Link to folder",
+            LinkState::Missing | LinkState::Loop => "Broken link",
+            LinkState::Inaccessible => "Inaccessible link",
+            _ => "Symbolic link",
         }
-        return "Symbolic link".into();
+        .into();
     }
     if let Some(mime) = &entry.mime
         && let Some(label) = mime_label(mime)
     {
-        return label.into();
+        return label;
     }
     let ext = entry
         .path
@@ -250,55 +283,23 @@ pub fn type_label(entry: &Entry) -> String {
     }
 }
 
-pub fn mime_label(mime: &str) -> Option<&'static str> {
-    Some(match mime {
-        "image/png" => "PNG image",
-        "image/jpeg" => "JPEG image",
-        "image/gif" => "GIF image",
-        "image/webp" => "WebP image",
-        "image/svg+xml" => "SVG image",
-        "image/bmp" => "BMP image",
-        "image/tiff" => "TIFF image",
-        "image/avif" => "AVIF image",
-        "image/heic" | "image/heif" => "HEIC image",
-        "image/x-icon" => "Icon",
-        "video/mp4" => "MP4 video",
-        "video/x-matroska" => "Matroska video",
-        "video/webm" => "WebM video",
-        "video/quicktime" => "QuickTime video",
-        "video/x-msvideo" => "AVI video",
-        "video/mpeg" => "MPEG video",
-        "audio/mpeg" => "MP3 audio",
-        "audio/flac" => "FLAC audio",
-        "audio/ogg" => "Ogg audio",
-        "audio/wav" | "audio/x-wav" => "WAV audio",
-        "audio/mp4" | "audio/x-m4a" => "M4A audio",
-        "application/pdf" => "PDF document",
-        "application/zip" => "ZIP archive",
-        "application/x-tar" => "TAR archive",
-        "application/x-7z-compressed" => "7z archive",
-        "application/vnd.rar" | "application/x-rar" => "RAR archive",
-        "application/gzip" | "application/x-gzip" => "Gzip archive",
-        "application/x-bzip2" => "Bzip2 archive",
-        "application/x-xz" => "XZ archive",
-        "application/zstd" => "Zstandard archive",
-        "application/json" => "JSON document",
-        "application/xml" => "XML document",
-        "application/toml" => "TOML document",
-        "application/javascript" | "text/javascript" => "JavaScript file",
-        "text/plain" => "Plain text document",
-        "text/markdown" => "Markdown document",
-        "text/html" => "HTML document",
-        "text/css" => "CSS document",
-        "text/x-rust" => "Rust source",
-        "text/x-csrc" => "C source",
-        "text/x-c++src" => "C++ source",
-        "text/x-python" => "Python source",
-        "text/x-shellscript" => "Shell script",
-        "text/x-desktop" | "application/x-desktop" => "Desktop entry",
-        "inode/directory" => "Folder",
-        _ => return None,
-    })
+fn mime_label(mime: &str) -> Option<String> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static LABELS: RefCell<HashMap<String, String>> = RefCell::default();
+    }
+    if mime.is_empty() || mime.contains('\0') || gio::content_type_is_unknown(mime) {
+        return None;
+    }
+    Some(LABELS.with_borrow_mut(|cache| {
+        if let Some(label) = cache.get(mime) {
+            return label.clone();
+        }
+        let label = gio::content_type_get_description(mime).to_string();
+        cache.insert(mime.to_owned(), label.clone());
+        label
+    }))
 }
 
 pub fn mode_string(mode: u32, kind: EntryKind) -> String {
@@ -485,7 +486,7 @@ pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
     entries.sort_by(|a, b| compare(a, b, sort));
 }
 
-fn compare(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
+pub fn compare(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
     if sort.directories_first {
         let da = a.is_dir_like();
         let db = b.is_dir_like();
@@ -509,7 +510,7 @@ fn compare(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
         }
     }
     let ord = match sort.key {
-        SortKey::Name => natural_cmp(&a.name, &b.name),
+        SortKey::Name => entry_name_cmp(a, b),
         SortKey::Type => natural_cmp(&a.type_label(), &b.type_label()),
         SortKey::Size => a
             .size_or_folder()
@@ -529,7 +530,7 @@ fn compare(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
     };
     let ord = if sort.descending { ord.reverse() } else { ord };
     if ord == Ordering::Equal {
-        let tie = natural_cmp(&a.name, &b.name);
+        let tie = entry_name_cmp(a, b);
         if sort.descending { tie.reverse() } else { tie }
     } else {
         ord
@@ -546,51 +547,176 @@ fn cmp_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Ordering {
 }
 
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (a_base, a_ext) = split_extension(a);
+    let (b_base, b_ext) = split_extension(b);
+    natural_text_cmp(a_base, b_base)
+        .then_with(|| natural_text_cmp(a_ext, b_ext))
+        .then_with(|| a.cmp(b))
+}
+
+fn split_extension(name: &str) -> (&str, &str) {
+    let bytes = name.as_bytes();
+    for (i, c) in name.char_indices().rev() {
+        if i == 0 {
+            break;
+        }
+        if c.is_whitespace() {
+            return (name, "");
+        }
+        if c != '.' {
+            continue;
+        }
+        if bytes[i - 1].is_ascii_digit() && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            continue;
+        }
+        return (&name[..i], &name[i..]);
+    }
+    (name, "")
+}
+
+fn natural_text_cmp(a: &str, b: &str) -> Ordering {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
     let (mut i, mut j) = (0, 0);
     loop {
-        if i >= a.len() && j >= b.len() {
-            return a.cmp(b);
+        if i >= ab.len() && j >= bb.len() {
+            return Ordering::Equal;
         }
-        if i >= a.len() {
+        if i >= ab.len() {
             return Ordering::Less;
         }
-        if j >= b.len() {
+        if j >= bb.len() {
             return Ordering::Greater;
         }
-        let (ca, cb) = (a[i], b[j]);
-        if ca.is_ascii_digit() && cb.is_ascii_digit() {
-            let si = i;
-            let sj = j;
-            while i < a.len() && a[i].is_ascii_digit() {
-                i += 1;
+        let a_digit = ab[i].is_ascii_digit();
+        let b_digit = bb[j].is_ascii_digit();
+        let ord = match (a_digit, b_digit) {
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            (true, true) => {
+                let (a_end, a_segments) = chain_end(ab, i);
+                let (b_end, b_segments) = chain_end(bb, j);
+                let ord = chain_cmp(&ab[i..a_end], a_segments, &bb[j..b_end], b_segments);
+                i = a_end;
+                j = b_end;
+                ord
             }
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
+            (false, false) => {
+                let a_end = text_run_end(ab, i);
+                let b_end = text_run_end(bb, j);
+                let ord = folded_cmp(&a[i..a_end], &b[j..b_end]);
+                i = a_end;
+                j = b_end;
+                ord
             }
-            let na = trim_zeroes(&a[si..i]);
-            let nb = trim_zeroes(&b[sj..j]);
-            match na.len().cmp(&nb.len()).then_with(|| na.cmp(nb)) {
-                Ordering::Equal => {}
-                other => return other,
-            }
-        } else {
-            let la = ca.to_ascii_lowercase();
-            let lb = cb.to_ascii_lowercase();
-            if la != lb {
-                return la.cmp(&lb);
-            }
-            i += 1;
-            j += 1;
+        };
+        if ord != Ordering::Equal {
+            return ord;
         }
     }
 }
 
-fn trim_zeroes(mut s: &[u8]) -> &[u8] {
-    while s.len() > 1 && s[0] == b'0' {
-        s = &s[1..];
+fn text_run_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && !bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+fn digit_run_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+fn chain_end(bytes: &[u8], mut i: usize) -> (usize, usize) {
+    let mut segments = 1;
+    i = digit_run_end(bytes, i);
+    while i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+        i = digit_run_end(bytes, i + 1);
+        segments += 1;
+    }
+    (i, segments)
+}
+
+fn chain_cmp(a: &[u8], a_segments: usize, b: &[u8], b_segments: usize) -> Ordering {
+    let a_int_end = a.iter().position(|&c| c == b'.').unwrap_or(a.len());
+    let b_int_end = b.iter().position(|&c| c == b'.').unwrap_or(b.len());
+    let ord = integer_cmp(&a[..a_int_end], &b[..b_int_end]);
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    if a_segments != b_segments {
+        return a_segments.cmp(&b_segments);
+    }
+    match a_segments {
+        2 => decimal_fraction_cmp(&a[a_int_end + 1..], &b[b_int_end + 1..]),
+        3.. => a
+            .split(|&c| c == b'.')
+            .zip(b.split(|&c| c == b'.'))
+            .skip(1)
+            .find_map(|(a, b)| {
+                let ord = integer_cmp(a, b);
+                (ord != Ordering::Equal).then_some(ord)
+            })
+            .unwrap_or(Ordering::Equal),
+        _ => Ordering::Equal,
+    }
+}
+
+fn integer_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    let a = trim_leading_zeroes(a);
+    let b = trim_leading_zeroes(b);
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn trim_leading_zeroes(mut s: &[u8]) -> &[u8] {
+    while let [b'0', rest @ ..] = s {
+        s = rest;
     }
     s
+}
+
+fn decimal_fraction_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    for i in 0..a.len().max(b.len()) {
+        let ca = a.get(i).copied().unwrap_or(b'0');
+        let cb = b.get(i).copied().unwrap_or(b'0');
+        match ca.cmp(&cb) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    Ordering::Equal
+}
+
+fn folded_cmp(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (ca, cb) in a.bytes().zip(b.bytes()) {
+            match ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase()) {
+                Ordering::Equal => {}
+                other => return other,
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+fn entry_name_cmp(a: &Entry, b: &Entry) -> Ordering {
+    natural_cmp(&a.name, &b.name)
+        .then_with(|| {
+            a.raw_name
+                .as_encoded_bytes()
+                .cmp(b.raw_name.as_encoded_bytes())
+        })
+        .then_with(|| {
+            a.path
+                .as_os_str()
+                .as_encoded_bytes()
+                .cmp(b.path.as_os_str().as_encoded_bytes())
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -607,18 +733,22 @@ pub fn group_entries(entries: &[Entry], group: GroupKey, now: DateTime<Local>) -
         }];
     }
     let mut out: Vec<EntryGroup> = Vec::new();
+    let mut lookup: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (i, entry) in entries.iter().enumerate() {
         let label = match group {
             GroupKey::None => String::new(),
             GroupKey::Type => entry.type_label(),
             GroupKey::Modified => date_group(entry.modified, now).to_string(),
         };
-        match out.iter_mut().find(|g| g.label == label) {
-            Some(group) => group.indices.push(i),
-            None => out.push(EntryGroup {
-                label,
-                indices: vec![i],
-            }),
+        match lookup.get(label.as_str()) {
+            Some(&index) => out[index].indices.push(i),
+            None => {
+                lookup.insert(label.clone(), out.len());
+                out.push(EntryGroup {
+                    label,
+                    indices: vec![i],
+                });
+            }
         }
     }
     if group == GroupKey::Type {
@@ -783,10 +913,254 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archive_mime_uses_the_member_name() {
+        for (parent, name, expected) in [
+            (vec![], "notes.txt", "text/plain"),
+            (vec!["text.txt".into()], "image.png", "image/png"),
+        ] {
+            let entry = Entry::from_archive(
+                Path::new("test.zip"),
+                &parent,
+                name.into(),
+                false,
+                1,
+                None,
+                0,
+            );
+            assert_eq!(entry.mime.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn natural_order_puts_numbers_in_value_order() {
         let mut names = vec!["file10", "File2", "file1", "banana"];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, vec!["banana", "file1", "File2", "file10"]);
+    }
+
+    fn item(name: &str, kind: EntryKind) -> Entry {
+        let mut entry = Entry::unlisted(PathBuf::from(name));
+        entry.kind = kind;
+        entry
+    }
+
+    fn natural_less(a: &str, b: &str) {
+        assert_eq!(natural_cmp(a, b), Ordering::Less, "{a:?} {b:?}");
+        assert_eq!(natural_cmp(b, a), Ordering::Greater, "{b:?} {a:?}");
+    }
+
+    #[test]
+    fn upstream_natural_cases_hold() {
+        natural_less("0.09", "0.1");
+        natural_less("v1.2.3", "v1.2.10");
+        natural_less("v1.2.10", "v1.10.1");
+        natural_less("1.09.txt", "1.1.txt");
+        natural_less("a.appimage", "a 1.txt");
+        natural_less("Ch. 11 - Mr. Eleven", "Ch. 12 - Twelve");
+        natural_less(".1", ".09");
+    }
+
+    #[test]
+    fn numeric_runs_order_by_value_and_break_ties_by_bytes() {
+        natural_less("file1", "file9");
+        natural_less("file9", "file10");
+        natural_less("file01", "file1");
+        natural_less("v1.02.3", "v1.2.3");
+        natural_less("v1.2.3", "v1.2.30");
+        natural_less("1.05.0", "1.5.0");
+        natural_less("1.005", "1.05");
+        natural_less("1.05", "1.5");
+    }
+
+    #[test]
+    fn extensions_and_case_are_ordered_after_the_base_name() {
+        natural_less("a", "a.txt");
+        natural_less("a.txt", "a 1.txt");
+        natural_less("archive.tar.bz2", "archive.tar.gz");
+        natural_less("A.txt", "a.txt");
+        natural_less("a.TXT", "a.txt");
+        natural_less("A.b", "a.z");
+    }
+
+    #[test]
+    fn whitespace_keeps_version_dots_in_the_base_name() {
+        natural_less("Ch. 11 - Mr. Eleven", "Ch. 12 - Twelve");
+        natural_less("report v1.10", "report v1.2");
+        natural_less("report v2", "report v10");
+    }
+
+    #[test]
+    fn chains_with_different_segment_counts_keep_a_total_order() {
+        let mut names = vec!["1.05.0", "1.1", "1.09", "1.2.0", "1.2", "1.9.0", "1.10"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            ["1.09", "1.1", "1.10", "1.2", "1.2.0", "1.05.0", "1.9.0"]
+        );
+    }
+
+    #[test]
+    fn mixed_names_form_a_total_transitive_order() {
+        let names = [
+            "0.09",
+            "0.1",
+            "1.05.0",
+            "1.1.0",
+            "1.005",
+            "1.05",
+            "1.5",
+            "v1.2.3",
+            "v1.2.10",
+            "v1.10.1",
+            "1.09.txt",
+            "1.1.txt",
+            "a.appimage",
+            "a 1.txt",
+            "Ch. 11 - Mr. Eleven",
+            "Ch. 12 - Twelve",
+            ".1",
+            ".09",
+            "file01",
+            "file1",
+            "file10",
+            "file9",
+            "2024.01.02",
+            "2024.1.2",
+            "README",
+            "readme",
+            "Archive.tar.gz",
+            "archive.tar.bz2",
+            "éclair",
+            "Zebra",
+            "a",
+            "a-b",
+            "a.b",
+            "10",
+            "9",
+            "",
+        ];
+        for &a in &names {
+            assert_eq!(natural_cmp(a, a), Ordering::Equal);
+        }
+        for &a in &names {
+            for &b in &names {
+                assert_eq!(
+                    natural_cmp(a, b),
+                    natural_cmp(b, a).reverse(),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        for &a in &names {
+            for &b in &names {
+                for &c in &names {
+                    if natural_cmp(a, b) == Ordering::Less && natural_cmp(b, c) == Ordering::Less {
+                        assert_eq!(natural_cmp(a, c), Ordering::Less, "{a:?} {b:?} {c:?}");
+                    }
+                }
+            }
+        }
+        let mut sorted = names;
+        sorted.sort_by(|a, b| natural_cmp(a, b));
+        for pair in sorted.windows(2) {
+            assert_ne!(natural_cmp(pair[0], pair[1]), Ordering::Greater, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn long_digit_runs_compare_without_arithmetic() {
+        let long = format!("x{}", "9".repeat(8192));
+        let shorter = format!("x{}", "9".repeat(8191));
+        assert_eq!(natural_cmp(&long, &shorter), Ordering::Greater);
+        let zeros = format!("x{}1", "0".repeat(8192));
+        assert_eq!(natural_cmp(&zeros, "x1"), Ordering::Less);
+        let all_zero = format!("x{}", "0".repeat(8192));
+        assert_eq!(natural_cmp(&all_zero, "x0"), Ordering::Greater);
+        assert_eq!(natural_cmp(&long, &long), Ordering::Equal);
+    }
+
+    #[test]
+    fn folders_lead_and_hidden_files_trail_in_both_directions() {
+        let mut entries = vec![
+            item(".zshrc", EntryKind::File),
+            item("notes.txt", EntryKind::File),
+            item("Projects", EntryKind::Dir),
+            item("archive", EntryKind::Dir),
+            item("README", EntryKind::File),
+        ];
+        let ascending = Sort {
+            key: SortKey::Name,
+            descending: false,
+            directories_first: true,
+            hidden_last: true,
+        };
+        let mut sorted = entries.clone();
+        sort_entries(&mut sorted, ascending);
+        let names: Vec<&str> = sorted.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["archive", "Projects", "notes.txt", "README", ".zshrc"]
+        );
+
+        sort_entries(
+            &mut entries,
+            Sort {
+                descending: true,
+                ..ascending
+            },
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Projects", "archive", "README", "notes.txt", ".zshrc"]
+        );
+    }
+
+    #[test]
+    fn equal_primary_keys_tie_break_by_name() {
+        let a = item("b", EntryKind::File);
+        let b = item("a", EntryKind::File);
+        let sort = Sort {
+            key: SortKey::Size,
+            ..Sort::default()
+        };
+        assert_eq!(compare(&a, &b, sort), Ordering::Greater);
+        assert_eq!(compare(&b, &a, sort), Ordering::Less);
+        assert_eq!(compare(&a, &a, sort), Ordering::Equal);
+    }
+
+    #[test]
+    fn non_utf8_names_break_ties_on_raw_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let low = tmp.path().join(std::ffi::OsStr::from_bytes(b"same\xfe"));
+        let high = tmp.path().join(std::ffi::OsStr::from_bytes(b"same\xff"));
+        std::fs::write(&low, b"").unwrap();
+        std::fs::write(&high, b"").unwrap();
+        let low = Entry::from_path(low, false);
+        let high = Entry::from_path(high, false);
+        assert_eq!(low.name, high.name);
+        assert_eq!(compare(&low, &high, Sort::default()), Ordering::Less);
+        assert_eq!(compare(&high, &low, Sort::default()), Ordering::Greater);
+    }
+
+    #[test]
+    fn grouping_keeps_first_seen_order_and_every_index() {
+        let entries = [
+            item("a.txt", EntryKind::File),
+            item("b.txt", EntryKind::File),
+            item("dir", EntryKind::Dir),
+            item("c.txt", EntryKind::File),
+        ];
+        let groups = group_entries(&entries, GroupKey::Type, Local::now());
+        let mut seen: Vec<usize> = groups
+            .iter()
+            .flat_map(|group| group.indices.iter().copied())
+            .collect();
+        seen.sort();
+        assert_eq!(seen, [0, 1, 2, 3]);
+        assert_eq!(groups[0].label, "Folder");
+        assert_eq!(groups[0].indices, [2]);
     }
 
     #[test]

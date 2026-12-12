@@ -1,178 +1,741 @@
+mod agent;
+pub mod prompt;
+
+use gio::glib;
+use gio::prelude::*;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
 use crate::entry::{Entry, EntryKind, system_time_from_unix};
 
+const ATTRIBUTES: &str = "standard::name,standard::type,standard::size,standard::content-type,standard::is-hidden,standard::is-backup,standard::symlink-target,time::modified,standard::target-uri";
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(120);
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(100);
+
+static NEXT_AUTH: AtomicU64 = AtomicU64::new(0);
+static AGENT_TURN: Mutex<()> = Mutex::new(());
+
 pub fn list(uri: &str) -> Result<Vec<Entry>> {
-    let mut output = run_gio(
-        &[
-            "list",
-            "-a",
-            "standard::name,standard::type,standard::size,standard::content-type,time::modified,standard::target-uri",
-            "-u",
-            uri,
-        ],
-        Duration::from_secs(30),
-    )?;
-    if !output.status.success() {
-        let text = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-        if text.contains("not mounted")
-            || text.contains("not found")
-            || text.contains("location is not mounted")
-        {
-            let _ = mount(uri);
-            output = run_gio(
-                &[
-                    "list",
-                    "-a",
-                    "standard::name,standard::type,standard::size,standard::content-type,time::modified,standard::target-uri",
-                    "-u",
-                    uri,
-                ],
-                Duration::from_secs(60),
-            )?;
-        }
-    }
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.trim().is_empty() {
-            bail!("{}", stderr.trim());
-        }
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut out = Vec::new();
-    let base = uri.trim_end_matches('/');
-    for line in text.lines() {
-        let mut fields = line.split('\t');
-        let Some(child_uri) = fields.next() else {
-            continue;
-        };
-        if child_uri.is_empty() || child_uri == base {
-            continue;
-        }
-        let size = fields
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let kind = fields.next().unwrap_or("");
-        let attrs = fields.next().unwrap_or("");
-        let name = child_uri
-            .rsplit('/')
-            .next()
-            .unwrap_or(child_uri)
-            .to_string();
-        let name = percent_encoding::percent_decode_str(&name)
-            .decode_utf8_lossy()
-            .into_owned();
-        let mut mime = None;
-        let mut modified = None;
-        let mut target = None;
-        for pair in attrs.split(' ') {
-            if let Some((key, value)) = pair.split_once('=') {
-                match key {
-                    "standard::content-type" => mime = Some(value.to_string()),
-                    "time::modified" => {
-                        modified = value.parse::<i64>().ok().and_then(system_time_from_unix)
-                    }
-                    "standard::target-uri" => target = Some(value.to_string()),
-                    _ => {}
-                }
+    let cancel = gio::Cancellable::new();
+    std::thread::scope(|scope| {
+        let (finish, done) = crossbeam_channel::bounded::<()>(1);
+        let deadline = cancel.clone();
+        scope.spawn(move || {
+            if done
+                .recv_timeout(MOUNT_TIMEOUT)
+                .is_err_and(|e| e.is_timeout())
+            {
+                deadline.cancel();
             }
+        });
+        let result = enumerate(uri, &cancel);
+        drop(finish);
+        match result {
+            Ok(entries) => Ok(entries),
+            Err(_) if cancel.is_cancelled() => bail!("listing timed out"),
+            Err(error) => Err(error),
         }
-        let is_dir = kind.contains("directory") || mime.as_deref() == Some("inode/directory");
-        let mut entry = Entry::from_path(PathBuf::from(child_uri), false);
-        entry.kind = if is_dir {
-            EntryKind::Dir
-        } else {
-            EntryKind::File
+    })
+}
+
+fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
+    let folder = gio::File::for_uri(uri);
+    let open = || {
+        folder.enumerate_children(
+            ATTRIBUTES,
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            Some(cancel),
+        )
+    };
+    let children = match open() {
+        Err(e) if e.matches(gio::IOErrorEnum::NotMounted) => {
+            mount_with(uri, cancel)?;
+            open()?
+        }
+        other => other?,
+    };
+    let mut out = Vec::new();
+    while let Some(info) = children.next_file(Some(cancel))? {
+        let child = children.child(&info);
+        let mut entry = Entry::unlisted(PathBuf::from(child.uri().as_str()));
+        entry.raw_name = info.name().into_os_string();
+        entry.name = entry.raw_name.to_string_lossy().into_owned();
+        entry.kind = match info.file_type() {
+            gio::FileType::Directory => EntryKind::Dir,
+            gio::FileType::SymbolicLink => EntryKind::Symlink,
+            gio::FileType::Regular => EntryKind::File,
+            _ => EntryKind::Other,
         };
-        entry.name = name;
-        entry.raw_name = entry.name.clone().into();
-        entry.size = size;
-        entry.mime = mime;
-        entry.modified = modified.or(entry.modified);
-        entry.hidden = entry.name.starts_with('.');
-        entry.path = PathBuf::from(child_uri);
-        if let Some(target) = target.and_then(|t| crate::location::uri_to_path(&t)) {
-            entry.real_path = Some(target);
+        entry.size = info.attribute_uint64("standard::size");
+        entry.mime = info
+            .attribute_string("standard::content-type")
+            .map(|mime| mime.to_string());
+        if info.has_attribute("standard::symlink-target") {
+            entry.link_target = info.symlink_target();
         }
+        entry.modified = info
+            .has_attribute("time::modified")
+            .then(|| info.attribute_uint64("time::modified"))
+            .and_then(|secs| system_time_from_unix(secs as i64));
+        entry.hidden = (info.has_attribute("standard::is-hidden") && info.is_hidden())
+            || entry.name.starts_with('.');
+        entry.backup = info.has_attribute("standard::is-backup") && info.is_backup();
+        entry.real_path = info
+            .attribute_string("standard::target-uri")
+            .and_then(|target| crate::location::uri_to_path(&target));
         out.push(entry);
     }
     Ok(out)
 }
 
 pub fn mount(uri: &str) -> Result<()> {
-    let output = run_gio(&["mount", uri], Duration::from_secs(120))?;
-    if output.status.success() {
-        return Ok(());
+    let cancel = gio::Cancellable::new();
+    mount_with(uri, &cancel)
+}
+
+fn mount_with(uri: &str, cancel: &gio::Cancellable) -> Result<()> {
+    if cancel.is_cancelled() {
+        bail!("connection cancelled");
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let text = if stderr.trim().is_empty() {
-        stdout
-    } else {
-        stderr
-    };
-    bail!("{}", text.trim())
+    let context = glib::MainContext::new();
+    let (result, auth) = context.block_on(async {
+        let file = gio::File::for_uri(uri);
+        let op = gio::MountOperation::new();
+        let auth = attach(&op, uri);
+        let watcher = cancel.connect_cancelled({
+            let auth = auth.clone();
+            move |_| auth.abort()
+        });
+        let result = glib::future_with_timeout(
+            MOUNT_TIMEOUT,
+            file.mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(&op)),
+        )
+        .await;
+        if let Some(watcher) = watcher {
+            cancel.disconnect_cancelled(watcher);
+        }
+        auth.finish();
+        (result, auth)
+    });
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) if error.matches(gio::IOErrorEnum::AlreadyMounted) => Ok(()),
+        Ok(Err(error)) => {
+            if let Some(reason) = auth.refusal() {
+                bail!("{reason}");
+            }
+            Err(error).context("the connection failed")
+        }
+        Err(_) => {
+            if let Some(reason) = auth.refusal() {
+                bail!("{reason}");
+            }
+            bail!("connection timed out")
+        }
+    }
 }
 
 pub fn unmount(uri: &str) -> Result<()> {
-    let output = run_gio(&["mount", "-u", uri], Duration::from_secs(60))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    bail!("{}", String::from_utf8_lossy(&output.stderr).trim())
+    let file = gio::File::for_uri(uri);
+    let mount = file.find_enclosing_mount(gio::Cancellable::NONE)?;
+    anyhow::ensure!(
+        mount.root().equal(&file) && !file.is_native() && mount.can_unmount(),
+        "the network mount changed"
+    );
+    let context = glib::MainContext::new();
+    context
+        .block_on(gio::glib::future_with_timeout(
+            MOUNT_TIMEOUT,
+            mount.unmount_with_operation_future(
+                gio::MountUnmountFlags::NONE,
+                gio::MountOperation::NONE,
+            ),
+        ))
+        .context("disconnect timed out")??;
+    Ok(())
 }
 
-pub fn mounts() -> Vec<(String, String)> {
-    let output = match run_gio(&["mount", "-l", "-i"], Duration::from_secs(5)) {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut out = Vec::new();
-    let mut name = String::new();
-    let mut uri: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("Mount(") {
-            if let (Some(uri), false) = (uri.take(), name.is_empty()) {
-                out.push((name.clone(), uri));
+pub fn is_gvfs(path: &std::path::Path) -> bool {
+    path.starts_with(gio::glib::user_runtime_dir().join("gvfs"))
+}
+
+struct AuthState {
+    id: String,
+    location: String,
+    cancel: prompt::Cancel,
+    pending: AtomicBool,
+    agent_pending: AtomicBool,
+    refusal: Mutex<Option<&'static str>>,
+    handler: Option<Arc<prompt::Handler>>,
+    agent: bool,
+}
+
+fn attach(op: &gio::MountOperation, uri: &str) -> Arc<AuthState> {
+    attach_with(op, uri, true, prompt::handler())
+}
+
+fn attach_with(
+    op: &gio::MountOperation,
+    uri: &str,
+    agent: bool,
+    handler: Option<Arc<prompt::Handler>>,
+) -> Arc<AuthState> {
+    let state = Arc::new(AuthState {
+        id: format!(
+            "tally-{}-{}",
+            std::process::id(),
+            NEXT_AUTH.fetch_add(1, Ordering::Relaxed)
+        ),
+        location: prompt_location(uri),
+        cancel: prompt::Cancel::default(),
+        pending: AtomicBool::new(false),
+        agent_pending: AtomicBool::new(false),
+        refusal: Mutex::new(None),
+        handler,
+        agent,
+    });
+    let password = state.clone();
+    op.connect_ask_password(move |op, message, user, domain, flags| {
+        op.stop_signal_emission_by_name("ask-password");
+        AuthState::ask(
+            &password,
+            op,
+            prompt::Request::Password(prompt::Password {
+                location: password.location.clone(),
+                message: message.to_owned(),
+                user: user.to_owned(),
+                domain: domain.to_owned(),
+                flags: flags_from_gio(flags),
+            }),
+        );
+    });
+    let question = state.clone();
+    op.connect_local("ask-question", false, move |args| {
+        let op = args[0].get::<gio::MountOperation>().ok()?;
+        op.stop_signal_emission_by_name("ask-question");
+        let (Ok(message), Ok(choices)) = (args[1].get::<String>(), args[2].get::<Vec<String>>())
+        else {
+            op.reply(gio::MountOperationResult::Aborted);
+            return None;
+        };
+        AuthState::ask(
+            &question,
+            &op,
+            prompt::Request::Question(prompt::Question {
+                location: question.location.clone(),
+                message,
+                choices,
+            }),
+        );
+        None
+    });
+    let aborted = state.clone();
+    op.connect_aborted(move |_| aborted.abort());
+    op.connect_local("show-processes", false, |args| {
+        let op = args[0].get::<gio::MountOperation>().ok()?;
+        op.stop_signal_emission_by_name("show-processes");
+        op.reply(gio::MountOperationResult::Aborted);
+        None
+    });
+    state
+}
+
+impl AuthState {
+    fn ask(state: &Arc<AuthState>, op: &gio::MountOperation, request: prompt::Request) {
+        if state.cancel.cancelled() {
+            op.reply(gio::MountOperationResult::Aborted);
+            return;
+        }
+        if state.handler.is_none() && !state.agent {
+            let save = saving(&request);
+            let reply = state.resolve(request);
+            apply(op, save, &reply);
+            return;
+        }
+        let save = saving(&request);
+        state.pending.store(true, Ordering::Release);
+        let weak: glib::SendWeakRef<gio::MountOperation> = op.downgrade().into();
+        let context = glib::MainContext::ref_thread_default();
+        let worker = state.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tally-mount-auth".into())
+            .spawn(move || {
+                let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    worker.resolve(request)
+                }))
+                .unwrap_or_else(|_| {
+                    worker.refuse("The login prompt failed.");
+                    prompt::Reply::Unhandled
+                });
+                context.spawn(async move {
+                    worker.pending.store(false, Ordering::Release);
+                    if worker.cancel.cancelled() {
+                        return;
+                    }
+                    let weak = weak.into_weak_ref();
+                    if let Some(op) = weak.upgrade() {
+                        apply(&op, save, &reply);
+                    }
+                });
+            });
+        if spawned.is_err() {
+            state.pending.store(false, Ordering::Release);
+            state.refuse("The login prompt could not start.");
+            op.reply(gio::MountOperationResult::Aborted);
+        }
+    }
+
+    fn resolve(&self, request: prompt::Request) -> prompt::Reply {
+        if self.cancel.cancelled() {
+            return prompt::Reply::Cancel;
+        }
+        if self.agent && agent_supports(&request) {
+            let _turn = AGENT_TURN.lock().unwrap_or_else(|error| error.into_inner());
+            if self.cancel.cancelled() {
+                return prompt::Reply::Cancel;
             }
-            name.clear();
-        } else if let Some(rest) = line.strip_prefix("Uri: ") {
-            uri = Some(rest.trim().to_string());
-        } else if let Some(rest) = line.strip_prefix("name=") {
-            name = rest.trim().to_string();
+            self.agent_pending.store(true, Ordering::Release);
+            let outcome = agent::ask(&self.id, &request, PROMPT_TIMEOUT);
+            self.agent_pending.store(false, Ordering::Release);
+            match outcome {
+                agent::Outcome::Reply(reply) => return valid(&request, reply),
+                agent::Outcome::Aborted => return prompt::Reply::Cancel,
+                agent::Outcome::Unhandled | agent::Outcome::Unavailable => {}
+            }
+        }
+        if self.cancel.cancelled() {
+            return prompt::Reply::Cancel;
+        }
+        if let Some(handler) = &self.handler {
+            let reply = handler(request.clone(), &self.cancel);
+            return valid(&request, reply);
+        }
+        if let prompt::Request::Password(request) = &request
+            && request.flags.anonymous
+            && request.user.is_empty()
+            && (self.location.starts_with("ftp:")
+                || self.location.starts_with("ftps:")
+                || self.location.starts_with("ftpis:"))
+        {
+            return prompt::Reply::Password {
+                user: None,
+                domain: None,
+                password: String::new(),
+                save: prompt::Save::Never,
+                anonymous: true,
+            };
+        }
+        self.refuse(refusal(&request));
+        prompt::Reply::Unhandled
+    }
+
+    fn abort(&self) {
+        self.cancel.set();
+        if self.pending.swap(false, Ordering::AcqRel) && self.agent_pending.load(Ordering::Acquire)
+        {
+            let _ = std::thread::Builder::new()
+                .name("tally-mount-auth-close".into())
+                .spawn(agent::close);
         }
     }
-    if let (Some(uri), false) = (uri, name.is_empty()) {
-        out.push((name, uri));
+
+    fn finish(&self) {
+        self.abort();
     }
-    out.retain(|(_, uri)| !uri.starts_with("file:"));
-    out
+
+    fn refuse(&self, reason: &'static str) {
+        let mut refusal = self
+            .refusal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if refusal.is_none() {
+            *refusal = Some(reason);
+        }
+    }
+
+    fn refusal(&self) -> Option<&'static str> {
+        *self
+            .refusal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
 }
 
-fn run_gio(args: &[&str], timeout: Duration) -> Result<std::process::Output> {
-    let mut child = Command::new("gio")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("gio is not installed")?;
-    let start = Instant::now();
-    loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output().context("reading gio output");
+fn apply(op: &gio::MountOperation, save_allowed: bool, reply: &prompt::Reply) {
+    match reply {
+        prompt::Reply::Password {
+            user,
+            domain,
+            password,
+            save,
+            anonymous,
+        } => {
+            if *anonymous {
+                op.set_anonymous(true);
+            } else {
+                if let Some(user) = user {
+                    op.set_username(Some(user));
+                }
+                if let Some(domain) = domain {
+                    op.set_domain(Some(domain));
+                }
+                op.set_password(Some(password));
+                op.set_password_save(if save_allowed {
+                    save_from_prompt(*save)
+                } else {
+                    gio::PasswordSave::Never
+                });
+            }
+            op.reply(gio::MountOperationResult::Handled);
         }
-        if start.elapsed() > timeout {
-            let _ = child.kill();
-            bail!("the location did not answer in time");
+        prompt::Reply::Choice(choice) => {
+            op.set_choice(*choice);
+            op.reply(gio::MountOperationResult::Handled);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        prompt::Reply::Cancel => op.reply(gio::MountOperationResult::Aborted),
+        prompt::Reply::Unhandled => op.reply(gio::MountOperationResult::Unhandled),
+    }
+}
+
+fn valid(request: &prompt::Request, reply: prompt::Reply) -> prompt::Reply {
+    match (request, &reply) {
+        (
+            prompt::Request::Password(request),
+            prompt::Reply::Password {
+                user,
+                domain,
+                anonymous: false,
+                ..
+            },
+        ) => {
+            if (request.flags.user && user.is_none()) || (request.flags.domain && domain.is_none())
+            {
+                return prompt::Reply::Unhandled;
+            }
+        }
+        (
+            prompt::Request::Password(request),
+            prompt::Reply::Password {
+                anonymous: true, ..
+            },
+        ) if !request.flags.anonymous => return prompt::Reply::Unhandled,
+        (prompt::Request::Question(request), prompt::Reply::Choice(choice)) => {
+            if *choice < 0 || *choice as usize >= request.choices.len() {
+                return prompt::Reply::Unhandled;
+            }
+        }
+        (prompt::Request::Password(_), prompt::Reply::Choice(_))
+        | (prompt::Request::Question(_), prompt::Reply::Password { .. }) => {
+            return prompt::Reply::Unhandled;
+        }
+        _ => {}
+    }
+    reply
+}
+
+fn refusal(request: &prompt::Request) -> &'static str {
+    match request {
+        prompt::Request::Password(request) if request.flags.user && request.flags.domain => {
+            "This connection needs a user name and domain, and no login prompt is available."
+        }
+        prompt::Request::Password(request) if request.flags.user => {
+            "This connection needs a user name and password, and no login prompt is available."
+        }
+        prompt::Request::Password(request) if request.flags.domain => {
+            "This connection needs a domain and password, and no login prompt is available."
+        }
+        prompt::Request::Password(_) => {
+            "This connection needs a password, and no login prompt is available."
+        }
+        prompt::Request::Question(_) => {
+            "This connection needs an answer, and no prompt is available."
+        }
+    }
+}
+
+pub fn prompt_location(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return uri.to_owned();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return uri.to_owned();
+    };
+    let user = userinfo.split(':').next().unwrap_or(userinfo);
+    format!("{scheme}://{user}@{host}{tail}")
+}
+
+fn saving(request: &prompt::Request) -> bool {
+    match request {
+        prompt::Request::Password(request) => request.flags.saving,
+        prompt::Request::Question(_) => false,
+    }
+}
+
+fn agent_supports(request: &prompt::Request) -> bool {
+    match request {
+        prompt::Request::Password(request) => {
+            !request.flags.user && !request.flags.domain && !request.flags.tcrypt
+        }
+        prompt::Request::Question(_) => true,
+    }
+}
+
+fn flags_from_gio(flags: gio::AskPasswordFlags) -> prompt::Flags {
+    prompt::Flags {
+        password: flags.contains(gio::AskPasswordFlags::NEED_PASSWORD),
+        user: flags.contains(gio::AskPasswordFlags::NEED_USERNAME),
+        domain: flags.contains(gio::AskPasswordFlags::NEED_DOMAIN),
+        saving: flags.contains(gio::AskPasswordFlags::SAVING_SUPPORTED),
+        anonymous: flags.contains(gio::AskPasswordFlags::ANONYMOUS_SUPPORTED),
+        tcrypt: flags.contains(gio::AskPasswordFlags::TCRYPT),
+    }
+}
+
+fn save_from_prompt(save: prompt::Save) -> gio::PasswordSave {
+    match save {
+        prompt::Save::Never => gio::PasswordSave::Never,
+        prompt::Save::ForSession => gio::PasswordSave::ForSession,
+        prompt::Save::Permanently => gio::PasswordSave::Permanently,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn handler(
+        f: impl Fn(prompt::Request) -> prompt::Reply + Send + Sync + 'static,
+    ) -> Arc<prompt::Handler> {
+        Arc::new(move |request, _| f(request))
+    }
+
+    async fn wait_for(mut done: impl FnMut() -> bool) {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            glib::timeout_future(Duration::from_millis(5)).await;
+        }
+        panic!("the mount operation did not reply");
+    }
+
+    fn password_reply(user: Option<&str>, save: prompt::Save) -> prompt::Reply {
+        prompt::Reply::Password {
+            user: user.map(str::to_owned),
+            domain: None,
+            password: "s3cret".into(),
+            save,
+            anonymous: false,
+        }
+    }
+
+    #[test]
+    fn a_password_callback_answers_the_operation() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let context = glib::MainContext::new();
+        context.block_on(async {
+            let op = gio::MountOperation::new();
+            let replies = Rc::new(RefCell::new(Vec::new()));
+            let sink = replies.clone();
+            op.connect_reply(move |_, response| sink.borrow_mut().push(response));
+            let (answer, pending) = crossbeam_channel::bounded(1);
+            let _state = attach_with(
+                &op,
+                "smb://host/share",
+                false,
+                Some(handler(move |request| {
+                    pending.recv_timeout(Duration::from_secs(2)).unwrap();
+                    record.lock().unwrap().push(request.clone());
+                    assert!(matches!(request, prompt::Request::Password(_)));
+                    password_reply(Some("alice"), prompt::Save::ForSession)
+                })),
+            );
+            op.emit_by_name::<()>(
+                "ask-password",
+                &[
+                    &"Authentication Required",
+                    &"alice",
+                    &"",
+                    &(gio::AskPasswordFlags::NEED_PASSWORD
+                        | gio::AskPasswordFlags::SAVING_SUPPORTED),
+                ],
+            );
+            glib::timeout_future(Duration::from_millis(25)).await;
+            assert!(replies.borrow().is_empty());
+            answer.send(()).unwrap();
+            wait_for(|| op.password().is_some()).await;
+            assert_eq!(*replies.borrow(), [gio::MountOperationResult::Handled]);
+            assert_eq!(op.username().as_deref(), Some("alice"));
+            assert_eq!(op.password().as_deref(), Some("s3cret"));
+            assert_eq!(op.password_save(), gio::PasswordSave::ForSession);
+            assert!(!op.is_anonymous());
+        });
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let prompt::Request::Password(request) = &seen[0] else {
+            panic!("expected a password request");
+        };
+        assert_eq!(request.user, "alice");
+        assert!(request.flags.password);
+        assert!(request.flags.saving);
+    }
+
+    #[test]
+    fn a_question_callback_answers_with_the_choice() {
+        let context = glib::MainContext::new();
+        context.block_on(async {
+            let op = gio::MountOperation::new();
+            let _state = attach_with(
+                &op,
+                "sftp://host",
+                false,
+                Some(handler(|request| match request {
+                    prompt::Request::Question(request) => {
+                        assert_eq!(
+                            request.choices,
+                            vec!["Connect".to_owned(), "Cancel".to_owned()]
+                        );
+                        prompt::Reply::Choice(1)
+                    }
+                    _ => panic!("expected a question"),
+                })),
+            );
+            let choices: &[&str] = &["Connect", "Cancel"];
+            op.emit_by_name::<()>("ask-question", &[&"The server is unknown", &choices]);
+            wait_for(|| op.choice() == 1).await;
+            assert_eq!(op.choice(), 1);
+        });
+    }
+
+    #[test]
+    fn passwords_are_not_saved_when_the_backend_does_not_offer_it() {
+        let context = glib::MainContext::new();
+        context.block_on(async {
+            let op = gio::MountOperation::new();
+            let _state = attach_with(
+                &op,
+                "sftp://host",
+                false,
+                Some(handler(|_| {
+                    password_reply(Some("alice"), prompt::Save::Permanently)
+                })),
+            );
+            op.emit_by_name::<()>(
+                "ask-password",
+                &[
+                    &"Authentication Required",
+                    &"alice",
+                    &"",
+                    &gio::AskPasswordFlags::NEED_PASSWORD,
+                ],
+            );
+            wait_for(|| op.password().is_some()).await;
+            assert_eq!(op.password_save(), gio::PasswordSave::Never);
+        });
+    }
+
+    #[test]
+    fn a_question_with_no_prompt_is_refused_not_answered() {
+        let context = glib::MainContext::new();
+        let (result, refusal) = context.block_on(async {
+            let op = gio::MountOperation::new();
+            let result = Rc::new(RefCell::new(None));
+            let sink = result.clone();
+            op.connect_reply(move |_, response| *sink.borrow_mut() = Some(response));
+            let state = attach_with(&op, "sftp://host", false, None);
+            let choices: &[&str] = &["Connect", "Cancel"];
+            op.emit_by_name::<()>("ask-question", &[&"The server is unknown", &choices]);
+            wait_for(|| result.borrow().is_some()).await;
+            (*result.borrow(), state.refusal())
+        });
+        assert_eq!(result, Some(gio::MountOperationResult::Unhandled));
+        assert!(refusal.unwrap().contains("no prompt"));
+    }
+
+    #[test]
+    fn anonymous_ftp_is_used_only_without_a_prompt() {
+        let context = glib::MainContext::new();
+        context.block_on(async {
+            let op = gio::MountOperation::new();
+            let _state = attach_with(&op, "ftp://host", false, None);
+            op.emit_by_name::<()>(
+                "ask-password",
+                &[
+                    &"Authentication Required",
+                    &"",
+                    &"",
+                    &(gio::AskPasswordFlags::NEED_USERNAME
+                        | gio::AskPasswordFlags::ANONYMOUS_SUPPORTED),
+                ],
+            );
+            wait_for(|| op.is_anonymous()).await;
+            assert!(op.is_anonymous());
+        });
+    }
+
+    #[test]
+    fn a_required_user_name_must_come_from_the_callback() {
+        let request = prompt::Request::Password(prompt::Password {
+            location: "smb://host/share".into(),
+            message: "Authentication Required".into(),
+            user: String::new(),
+            domain: String::new(),
+            flags: prompt::Flags {
+                password: true,
+                user: true,
+                ..prompt::Flags::default()
+            },
+        });
+        assert!(matches!(
+            valid(&request, password_reply(None, prompt::Save::Never)),
+            prompt::Reply::Unhandled
+        ));
+        assert!(matches!(
+            valid(&request, password_reply(Some("alice"), prompt::Save::Never)),
+            prompt::Reply::Password { .. }
+        ));
+    }
+
+    #[test]
+    fn prompt_locations_never_carry_uri_passwords() {
+        assert_eq!(
+            prompt_location("smb://alice:s3cret@host/share"),
+            "smb://alice@host/share"
+        );
+        assert_eq!(prompt_location("sftp://host:22/srv"), "sftp://host:22/srv");
+        assert_eq!(
+            prompt_location("ftp://anonymous@host/x"),
+            "ftp://anonymous@host/x"
+        );
+    }
+
+    #[test]
+    fn a_choice_outside_the_question_is_rejected() {
+        let request = prompt::Request::Question(prompt::Question {
+            location: "smb://host/share".into(),
+            message: "Continue?".into(),
+            choices: vec!["Yes".into(), "No".into()],
+        });
+        assert!(matches!(
+            valid(&request, prompt::Reply::Choice(2)),
+            prompt::Reply::Unhandled
+        ));
+        assert!(matches!(
+            valid(&request, prompt::Reply::Choice(-1)),
+            prompt::Reply::Unhandled
+        ));
+        assert!(matches!(
+            valid(&request, prompt::Reply::Choice(1)),
+            prompt::Reply::Choice(1)
+        ));
     }
 }

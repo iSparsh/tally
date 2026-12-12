@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use gio::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
-use crate::location::{Location, file_uri, uri_to_path};
+use crate::location::{Location, uri_to_path};
 
 const MIME_SNIFF_BYTES: usize = 4096;
 
@@ -28,36 +28,14 @@ impl UserDirs {
             home: home.clone(),
             ..UserDirs::default()
         };
-        let path = xdg_config_home().join("user-dirs.dirs");
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                let line = line.trim();
-                let Some((key, value)) = line.split_once('=') else {
-                    continue;
-                };
-                let value = value.trim().trim_matches('"');
-                let value = value.replace("$HOME", &home.to_string_lossy());
-                let p = PathBuf::from(value);
-                match key {
-                    "XDG_DESKTOP_DIR" => dirs.desktop = Some(p),
-                    "XDG_DOCUMENTS_DIR" => dirs.documents = Some(p),
-                    "XDG_DOWNLOAD_DIR" => dirs.downloads = Some(p),
-                    "XDG_MUSIC_DIR" => dirs.music = Some(p),
-                    "XDG_PICTURES_DIR" => dirs.pictures = Some(p),
-                    "XDG_VIDEOS_DIR" => dirs.videos = Some(p),
-                    "XDG_PUBLICSHARE_DIR" => dirs.public = Some(p),
-                    "XDG_TEMPLATES_DIR" => dirs.templates = Some(p),
-                    _ => {}
-                }
-            }
-        }
-        dirs.desktop = dirs.desktop.or_else(|| Some(home.join("Desktop")));
-        dirs.documents = dirs.documents.or_else(|| Some(home.join("Documents")));
-        dirs.downloads = dirs.downloads.or_else(|| Some(home.join("Downloads")));
-        dirs.music = dirs.music.or_else(|| Some(home.join("Music")));
-        dirs.pictures = dirs.pictures.or_else(|| Some(home.join("Pictures")));
-        dirs.videos = dirs.videos.or_else(|| Some(home.join("Videos")));
-        dirs.templates = dirs.templates.or_else(|| Some(home.join("Templates")));
+        dirs.desktop = dirs::desktop_dir();
+        dirs.documents = dirs::document_dir();
+        dirs.downloads = dirs::download_dir();
+        dirs.music = dirs::audio_dir();
+        dirs.pictures = dirs::picture_dir();
+        dirs.videos = dirs::video_dir();
+        dirs.public = dirs::public_dir();
+        dirs.templates = dirs::template_dir();
         dirs
     }
 
@@ -106,23 +84,17 @@ impl UserDirs {
 }
 
 pub fn xdg_config_home() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config"))
+    dirs::config_dir().expect("missing user configuration directory")
 }
 
 pub fn data_home() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
+    dirs::data_dir().expect("missing user data directory")
 }
 
 pub fn data_dirs() -> Vec<PathBuf> {
-    let dirs =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    dirs.split(':')
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+    gio::glib::system_data_dirs()
+        .into_iter()
+        .filter(|p| p.is_absolute())
         .collect()
 }
 
@@ -188,298 +160,96 @@ pub fn write_bookmarks_to(path: &Path, bookmarks: &[Bookmark]) -> Result<()> {
         }
         text.push('\n');
     }
-    let tmp = path.with_extension("bookmarks.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct AppEntry {
-    pub id: String,
-    pub name: String,
-    pub exec: String,
-    pub icon: Option<String>,
-    pub terminal: bool,
-    pub mime_types: Vec<String>,
-    pub comment: Option<String>,
-    pub path: PathBuf,
-}
-
-impl AppEntry {
-    pub fn handles(&self, mime: &str) -> bool {
-        self.mime_types.iter().any(|m| m == mime || m == "*")
-    }
-}
-
-pub fn desktop_entries() -> Vec<AppEntry> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut dirs = vec![data_home().join("applications")];
-    dirs.extend(data_dirs().iter().map(|d| d.join("applications")));
-    for dir in dirs {
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in read.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let Some(app) = parse_desktop_entry(&path) else {
-                continue;
-            };
-            if app.name.is_empty() || app.exec.is_empty() || !seen.insert(app.id.clone()) {
-                continue;
-            }
-            out.push(app);
-        }
-    }
-    out.sort_by_key(|a| a.name.to_lowercase());
-    out
-}
-
-fn parse_desktop_entry(path: &Path) -> Option<AppEntry> {
-    parse_desktop_file(path, false)
-}
-
-pub fn desktop_entry(id: &str) -> Option<AppEntry> {
-    let file = format!("{}.desktop", id.strip_suffix(".desktop").unwrap_or(id));
-    let mut dirs = vec![data_home().join("applications")];
-    dirs.extend(data_dirs().iter().map(|d| d.join("applications")));
-    dirs.into_iter()
-        .map(|dir| dir.join(&file))
-        .find(|path| path.is_file())
-        .and_then(|path| parse_desktop_file(&path, true))
-}
-
-fn parse_desktop_file(path: &Path, include_hidden: bool) -> Option<AppEntry> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut in_entry = false;
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry || line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            map.entry(k.trim().to_string())
-                .or_insert_with(|| v.trim().to_string());
-        }
-    }
-    if map.get("Type").is_none_or(|t| t != "Application") {
-        return None;
-    }
-    if !include_hidden
-        && (map.get("Hidden").is_some_and(|v| v == "true")
-            || map.get("NoDisplay").is_some_and(|v| v == "true"))
-    {
-        return None;
-    }
-    let name = map.get("Name")?.clone();
-    let exec = map.get("Exec")?.clone();
-    let id = path.file_stem()?.to_string_lossy().into_owned();
-    Some(AppEntry {
-        id,
-        name,
-        exec,
-        icon: map.get("Icon").cloned(),
-        terminal: map.get("Terminal").is_some_and(|v| v == "true"),
-        mime_types: map
-            .get("MimeType")
-            .map(|v| {
-                v.split(';')
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        comment: map.get("Comment").cloned(),
-        path: path.to_path_buf(),
+    crate::safe_fs::write_atomic(path, |f| {
+        use std::io::Write;
+        Ok(f.write_all(text.as_bytes())?)
     })
 }
 
-pub fn apps_for(path: &Path, apps: &[AppEntry]) -> Vec<AppEntry> {
-    let mime = detect_mime(path);
-    let mut matching: Vec<AppEntry> = apps.iter().filter(|a| a.handles(&mime)).cloned().collect();
-    if matching.is_empty() {
-        matching = apps.to_vec();
-    } else {
-        let default = default_app(&mime);
-        if let Some(default) = default
-            && let Some(pos) = matching.iter().position(|a| a.id == default)
-        {
-            let app = matching.remove(pos);
-            matching.insert(0, app);
-        }
+#[derive(Clone, Debug)]
+pub struct AppEntry {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+    pub comment: Option<String>,
+}
+
+fn themed_names(icon: gio::Icon) -> Vec<String> {
+    icon.downcast::<gio::ThemedIcon>()
+        .map(|i| i.names().iter().map(ToString::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub fn matches_mime(mime: &str, pattern: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return mime.starts_with(prefix);
     }
-    matching
+    gio::content_type_is_a(mime, pattern)
+}
+
+pub fn mime_icons(mime: &str) -> Vec<String> {
+    themed_names(gio::content_type_get_icon(mime))
+}
+
+pub fn apps_for(mime: &str) -> Vec<AppEntry> {
+    let mut apps: Vec<_> = gio::AppInfo::all_for_type(mime)
+        .into_iter()
+        .filter(|a| a.should_show())
+        .filter_map(|a| {
+            Some(AppEntry {
+                id: a.id()?.to_string(),
+                name: a.display_name().to_string(),
+                icon: a.icon().and_then(|i| themed_names(i).into_iter().next()),
+                comment: a.description().map(|c| c.to_string()),
+            })
+        })
+        .collect();
+    let default = default_app(mime);
+    apps.sort_by_cached_key(|a| (Some(&a.id) != default.as_ref(), a.name.to_lowercase()));
+    apps
 }
 
 pub fn default_app(mime: &str) -> Option<String> {
-    let out = Command::new("gio").arg("mime").arg(mime).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some(rest) = line.split_once(':').map(|(_, rest)| rest.trim()) {
-            let id = rest.trim();
-            if !id.is_empty() && id.contains('.') {
-                return Some(id.strip_suffix(".desktop").unwrap_or(id).to_string());
-            }
-        }
-    }
-    None
+    gio::AppInfo::default_for_type(mime, false)?
+        .id()
+        .map(|id| id.to_string())
+}
+
+pub fn filename_mime(path: &Path) -> Option<String> {
+    let (mime, uncertain) = gio::content_type_guess(Some(path), None);
+    (!uncertain).then(|| mime.to_string())
 }
 
 pub fn detect_mime(path: &Path) -> String {
     if path.is_dir() {
         return "inode/directory".into();
     }
-    if let Ok(buf) = crate::safe_fs::read_prefix(path, MIME_SNIFF_BYTES)
-        && let Some(kind) = infer::get(&buf)
-    {
-        return kind.mime_type().to_string();
-    }
-    mime_guess::from_path(path)
-        .first_or_octet_stream()
+    let data = crate::safe_fs::read_prefix(path, MIME_SNIFF_BYTES).ok();
+    gio::content_type_guess(Some(path), data.as_deref())
+        .0
         .to_string()
 }
 
 pub fn open_default(path: &Path) -> Result<()> {
-    if !path.is_dir() {
-        let mime = detect_mime(path);
-        let app = default_app(&mime)
-            .and_then(|id| desktop_entry(&id))
-            .or_else(|| desktop_entries().into_iter().find(|a| a.handles(&mime)));
-        if let Some(app) = app {
-            return launch_app(&app, &[path.to_path_buf()], path.parent());
-        }
-    }
-    spawn_detached("xdg-open", path.as_os_str())
-}
-
-fn spawn_detached(program: &str, arg: &std::ffi::OsStr) -> Result<()> {
-    Command::new(program)
-        .arg(arg)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("opening with {program}"))?;
-    Ok(())
+    open_uri(&gio::File::for_path(path).uri())
 }
 
 pub fn open_uri(uri: &str) -> Result<()> {
-    if let Some(path) = uri.strip_prefix("file://") {
-        let path = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
-        return open_default(Path::new(path.as_ref()));
-    }
-    Command::new("gio")
-        .arg("open")
-        .arg(uri)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("opening location")?;
+    gio::AppInfo::launch_default_for_uri(uri, gio::AppLaunchContext::NONE)?;
     Ok(())
 }
 
-pub fn launch_app(app: &AppEntry, paths: &[PathBuf], cwd: Option<&Path>) -> Result<()> {
-    let args = expand_exec(&app.exec, paths)?;
-    let Some((program, rest)) = args.split_first() else {
-        bail!("application has no command")
-    };
-    let mut command = if app.terminal {
-        let mut term = terminal().context("no terminal found")?;
-        if term.is_empty() {
-            bail!("no terminal found");
-        }
-        let term_program = term.remove(0);
-        let mut c = Command::new(&term_program);
-        c.args(&term);
-        let name = Path::new(&term_program)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        match name {
-            "gnome-terminal" | "kgx" | "ptyxis" => {
-                c.arg("--");
-            }
-            "xfce4-terminal" => {
-                c.arg("-x");
-            }
-            _ => {
-                c.arg("-e");
-            }
-        }
-        c.arg(program);
-        c.args(rest);
-        c
-    } else {
-        let mut c = Command::new(program);
-        c.args(rest);
-        c
-    };
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("launching {}", app.name))?;
+pub fn launch_app(app: &AppEntry, paths: &[PathBuf]) -> Result<()> {
+    let info = gio::AppInfo::all()
+        .into_iter()
+        .find(|a| a.id().as_deref() == Some(&app.id))
+        .context("application is no longer installed")?;
+    let files: Vec<_> = paths
+        .iter()
+        .map(|p| crate::operations::gio_file(p))
+        .collect();
+    info.launch(&files, gio::AppLaunchContext::NONE)?;
     Ok(())
-}
-
-pub fn expand_exec(exec: &str, paths: &[PathBuf]) -> Result<Vec<String>> {
-    let tokens = shlex::split(exec).context("invalid Exec line")?;
-    let mut out = Vec::new();
-    for token in tokens {
-        if token == "%f" || token == "%u" {
-            if let Some(path) = paths.first() {
-                out.push(field_value(path, token == "%u"));
-            }
-        } else if token == "%F" || token == "%U" {
-            let uri = token == "%U";
-            for path in paths {
-                out.push(field_value(path, uri));
-            }
-        } else if token == "%i" {
-            if let Some(name) = paths.first().and_then(|p| p.file_name()) {
-                out.push("--icon".into());
-                out.push(name.to_string_lossy().into_owned());
-            }
-        } else if token == "%c" {
-            out.push(
-                paths
-                    .first()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            );
-        } else if token == "%k" {
-            out.push(String::new());
-        } else if !token.starts_with('%') {
-            out.push(token.replace("%%", "%"));
-        }
-    }
-    Ok(out)
-}
-
-fn field_value(path: &Path, uri: bool) -> String {
-    if uri {
-        file_uri(path)
-    } else {
-        path.to_string_lossy().into_owned()
-    }
 }
 
 pub fn terminal_command(program: &str, args: &[String]) -> Command {
@@ -700,22 +470,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exec_field_codes_expand() {
-        let args = expand_exec(
-            "app --open %F --title %c",
-            &[PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/c.txt")],
-        )
-        .unwrap();
-        assert_eq!(
-            args,
-            vec![
-                "app",
-                "--open",
-                "/tmp/a b.txt",
-                "/tmp/c.txt",
-                "--title",
-                "a b.txt"
-            ]
+    fn identifies_content_without_a_file_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("document");
+        std::fs::write(&path, b"%PDF-1.7\n").unwrap();
+        assert_eq!(detect_mime(&path), "application/pdf");
+        assert!(
+            mime_icons("application/pdf")
+                .iter()
+                .any(|name| name == "application-pdf")
         );
     }
 

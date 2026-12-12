@@ -1,6 +1,9 @@
 use crate::lucide;
-use rune::{Cx, El, TextEdit, el, row, text};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, PopupItem, PopupList, TextInput};
+use rune::{Cx, El, ScrollSpec, TextEdit, col, el, row, text};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover,
+    PopupItem, PopupList, TextInput,
+};
 
 use tally_core::config::TypingMode;
 use tally_core::location::Location;
@@ -20,6 +23,10 @@ const PROGRESS_SEGMENT: f32 = 0.28;
 const PROGRESS_PERIOD: f64 = 1.6;
 const SCOPE_ICON_SIZE: f32 = 14.0;
 const VIEW_SWITCH_MIN_WIDTH: f32 = 520.0;
+const OPERATIONS_WIDTH: f32 = 360.0;
+const OPERATIONS_LIST_MAX: f32 = 260.0;
+const OPERATIONS_GAP: f32 = 8.0;
+const OPERATIONS_PADDING: f32 = 10.0;
 const VIEW_SEGMENT: [f32; 2] = [28.0, 24.0];
 const FREE_SPACE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 use crate::state::{FocusArea, Ui};
@@ -61,6 +68,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
 
     let mut display_shown = false;
     let mut order = config.appearance.toolbar_order.clone();
+    if pane.location.is_trash() && !order.contains(&tally_core::config::ToolbarItem::EmptyTrash) {
+        let at = order
+            .iter()
+            .position(|item| matches!(item, tally_core::config::ToolbarItem::Sort))
+            .unwrap_or(order.len());
+        order.insert(at, tally_core::config::ToolbarItem::EmptyTrash);
+    }
     if !order.contains(&tally_core::config::ToolbarItem::Preview) {
         order.push(tally_core::config::ToolbarItem::Preview);
     }
@@ -195,22 +209,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     tally_core::config::OperationsButton::Never => false,
                 };
                 if visible {
-                    let busy = s.jobs.iter().any(|j| j.running);
-                    bar.child(
-                        IconButton::new(&lucide::LIST_CHECKS)
-                            .variant(if busy {
-                                IconButtonVariant::Neutral
-                            } else {
-                                IconButtonVariant::GhostMuted
-                            })
-                            .help(if busy {
-                                "File operations running"
-                            } else {
-                                "File operations"
-                            })
-                            .on_press(|s: &mut Ui| s.operations_open = !s.operations_open)
-                            .build(k),
-                    )
+                    bar.child(operations_trigger(s, k))
                 } else {
                     bar
                 }
@@ -256,18 +255,165 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             })
             .build(k, layer);
     }
+    operations_overlay(s, k, layer);
     if config.appearance.show_window_close && !crate::view::tab_bar_shown(s) {
         bar = bar
             .child(el().w(1.0).h(DIVIDER_HEIGHT).mx(4.0).fill(k.c.border_muted))
-            .child(crate::view::window_close(k));
+            .child(crate::view::window_close(k).key("toolbar-close"));
     }
     bar
+}
+
+fn operations_trigger(s: &Ui, k: &Kit) -> El {
+    let busy = s.jobs.iter().any(|job| job.running);
+    let button = IconButton::new(&lucide::LIST_CHECKS)
+        .variant(if busy {
+            IconButtonVariant::Neutral
+        } else {
+            IconButtonVariant::GhostMuted
+        })
+        .help(if busy {
+            "File operations running"
+        } else {
+            "File operations"
+        })
+        .pressed(s.operations_open)
+        .on_press(|s: &mut Ui| s.operations_open = !s.operations_open)
+        .build(k);
+    Popover::new("operations")
+        .trigger(button)
+        .open(s.operations_open)
+        .build_trigger(k)
+}
+
+fn operations_overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
+    if !s.operations_open {
+        return;
+    }
+    let mut body = col().w_full().gap(OPERATIONS_GAP);
+    if s.jobs.is_empty() {
+        body = body.child(
+            text("No file operations yet")
+                .font(k.ty.text_small)
+                .color(k.c.text_muted),
+        );
+    }
+    let mut job_list = col()
+        .w_full()
+        .gap(10.0)
+        .max_h(OPERATIONS_LIST_MAX)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    for job in s.jobs.iter().rev() {
+        let running = job.running;
+        let paused = job.paused;
+        let progress = if job.progress.total_bytes > 0 {
+            (job.progress.done_bytes as f32 / job.progress.total_bytes as f32).clamp(0.0, 1.0)
+        } else if job.progress.total_items > 0 {
+            (job.progress.done_items as f32 / job.progress.total_items as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let summary = match &job.report {
+            Some(report) if !report.failed.is_empty() => format!("{} failed", report.failed.len()),
+            Some(report) if report.cancelled => "Cancelled".into(),
+            Some(report) => format!(
+                "{} · {}",
+                report.summary(),
+                tally_core::entry::format_size(report.bytes)
+            ),
+            None if running => format!(
+                "{}% · {}",
+                (progress * 100.0).round() as i32,
+                tally_core::entry::format_size(job.progress.done_bytes)
+            ),
+            None => tally_core::entry::format_size(job.progress.done_bytes),
+        };
+        let id = job.id;
+        let mut item = col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        text(job.label.clone())
+                            .font(k.ty.text_small)
+                            .color(k.c.text_base),
+                    )
+                    .child(text(summary).font(k.ty.text_xsmall).color(k.c.text_muted)),
+            )
+            .child(
+                el().w_full().h(4.0).radius(2.0).fill(k.c.layer_03).child(
+                    el().w((OPERATIONS_WIDTH - OPERATIONS_PADDING * 2.0) * progress)
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(k.c.text_accent),
+                ),
+            );
+        if running && job.report.is_none() {
+            let current = job
+                .progress
+                .current
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !current.is_empty() {
+                item = item.child(
+                    text(current)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_faint)
+                        .truncate_middle(),
+                );
+            }
+        }
+        let controls = row()
+            .gap(4.0)
+            .justify_end()
+            .child(
+                Button::new(if paused { "Resume" } else { "Pause" })
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut Ui| {
+                        if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
+                            job.paused = !job.paused;
+                            s.services.pause_operation(id, job.paused);
+                        }
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut Ui| s.services.cancel_operation(id))
+                    .build(k),
+            );
+        if running {
+            item = item.child(controls);
+        }
+        job_list = job_list.child(item);
+    }
+    body = body.child(job_list);
+    Popover::new("operations")
+        .open(true)
+        .title("File Operations")
+        .placement(Placement::BottomEnd)
+        .width(OPERATIONS_WIDTH)
+        .padding(OPERATIONS_PADDING)
+        .on_close(|s: &mut Ui| s.operations_open = false)
+        .child(body)
+        .build_overlay(k, layer);
 }
 
 fn location_bar(s: &Ui, k: &Kit) -> El {
     let config = s.services.config();
     if let Some(edit) = s.location_edit.as_ref() {
         let field = TextInput::new(edit)
+            .label("Location")
             .placeholder("Type a path or location")
             .leading_icon(&lucide::FOLDER)
             .on_edit(|s: &mut Ui| s.location_edit.as_mut().unwrap())
@@ -323,6 +469,16 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
         );
     }
     let mut crumbs = s.pane().location.breadcrumbs();
+    if let Some((label, Location::Remote { uri, label: title })) = crumbs.first_mut()
+        && let Some(drive) = s.drives.iter().find(|drive| {
+            drive
+                .root_uri()
+                .is_some_and(|root| tally_core::mounts::same_root(root, uri))
+        })
+    {
+        label.clone_from(&drive.name);
+        title.clone_from(&drive.name);
+    }
     if crumbs.len() > 3 && s.window_size[0] < 1120.0 {
         let root = crumbs.first().cloned();
         let tail = crumbs.split_off(crumbs.len() - 2);
@@ -395,6 +551,11 @@ fn search_field(s: &Ui, k: &Kit) -> El {
     let recursive = s.search_scope == TypingMode::Search;
     let accent = k.c.icon_accent;
     TextInput::new(&s.search_edit)
+        .label(match s.search_scope {
+            TypingMode::Search => "Search files",
+            TypingMode::Filter => "Filter files",
+            TypingMode::TypeAhead => "Select names",
+        })
         .placeholder(placeholder)
         .leading_icon(&lucide::SEARCH)
         .clear_button()

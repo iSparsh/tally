@@ -2,8 +2,21 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
-SYSTEMD_USER_DIR ?= $(PREFIX)/lib/systemd/user
+PREFIX_ROOT := $(patsubst %/,%,$(PREFIX))
+SYSTEMD_USER_DIR ?= $(if $(filter /usr /usr/local,$(PREFIX_ROOT)),$(PREFIX_ROOT)/lib/systemd/user,$(DATADIR)/systemd/user)
 APPID := dev.tally.Tally
+TALLY := $(BINDIR)/tally
+empty :=
+space := $(empty) $(empty)
+TALLY_EXEC := "$(subst ",\",$(subst \,\\,$(TALLY)))"
+TALLY_DESKTOP_EXEC := "$(subst ",\",$(subst \,\\\\,$(TALLY)))"
+TALLY_TRYEXEC := $(subst $(space),\s,$(subst \,\\,$(TALLY)))
+EXEC_SED := $(subst |,\|,$(subst &,\&,$(subst \,\\,$(TALLY_EXEC))))
+DESKTOP_EXEC_SED := $(subst |,\|,$(subst &,\&,$(subst \,\\,$(TALLY_DESKTOP_EXEC))))
+TRYEXEC_SED := $(subst |,\|,$(subst &,\&,$(subst \,\\,$(TALLY_TRYEXEC))))
+EXEC_SED_Q := $(subst ','\'',$(EXEC_SED))
+DESKTOP_EXEC_SED_Q := $(subst ','\'',$(DESKTOP_EXEC_SED))
+TRYEXEC_SED_Q := $(subst ','\'',$(TRYEXEC_SED))
 
 .PHONY: all build check test fmt install uninstall clean
 
@@ -25,13 +38,13 @@ fmt:
 
 install: build
 	install -Dm755 target/release/tally "$(DESTDIR)$(BINDIR)/tally"
-	install -Dm644 assets/$(APPID).desktop "$(DESTDIR)$(DATADIR)/applications/$(APPID).desktop"
 	install -Dm644 assets/$(APPID).svg "$(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/$(APPID).svg"
 	install -Dm644 assets/$(APPID).metainfo.xml "$(DESTDIR)$(DATADIR)/metainfo/$(APPID).metainfo.xml"
 	install -Dm644 assets/tally.portal "$(DESTDIR)$(DATADIR)/xdg-desktop-portal/portals/tally.portal"
-	install -Dm644 assets/org.freedesktop.impl.portal.desktop.tally.service "$(DESTDIR)$(DATADIR)/dbus-1/services/org.freedesktop.impl.portal.desktop.tally.service"
-	install -Dm644 assets/org.freedesktop.FileManager1.service "$(DESTDIR)$(DATADIR)/dbus-1/services/org.freedesktop.FileManager1.service"
-	install -Dm644 assets/tally-portal.service "$(DESTDIR)$(SYSTEMD_USER_DIR)/tally-portal.service"
+	sed -e 's|@TALLY_DESKTOP_EXEC@|$(DESKTOP_EXEC_SED_Q)|g' -e 's|@TALLY_TRYEXEC@|$(TRYEXEC_SED_Q)|g' assets/$(APPID).desktop.in | install -Dm644 /dev/stdin "$(DESTDIR)$(DATADIR)/applications/$(APPID).desktop"
+	sed -e 's|@TALLY_EXEC@|$(EXEC_SED_Q)|g' assets/org.freedesktop.impl.portal.desktop.tally.service.in | install -Dm644 /dev/stdin "$(DESTDIR)$(DATADIR)/dbus-1/services/org.freedesktop.impl.portal.desktop.tally.service"
+	sed -e 's|@TALLY_EXEC@|$(EXEC_SED_Q)|g' assets/org.freedesktop.FileManager1.service.in | install -Dm644 /dev/stdin "$(DESTDIR)$(DATADIR)/dbus-1/services/org.freedesktop.FileManager1.service"
+	sed -e 's|@TALLY_EXEC@|$(EXEC_SED_Q)|g' assets/tally-portal.service.in | install -Dm644 /dev/stdin "$(DESTDIR)$(SYSTEMD_USER_DIR)/tally-portal.service"
 	install -Dm644 LICENSE "$(DESTDIR)$(DATADIR)/doc/tally/LICENSE"
 	install -Dm644 README.md "$(DESTDIR)$(DATADIR)/doc/tally/README.md"
 

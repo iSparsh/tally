@@ -46,7 +46,12 @@ pub fn list(location: &Location, opts: ListOptions) -> Listing {
         Location::Trash => crate::trash::list_entries(),
         Location::Recent => crate::recent::list_entries(),
         Location::Archive(archive) => crate::archive::list_folder(archive, opts),
-        Location::Remote { uri, .. } => crate::remote::list(uri),
+        Location::Remote { uri, .. } => crate::remote::list(uri).map(|mut entries| {
+            entries.retain(|entry| {
+                (opts.show_hidden || !entry.hidden) && (opts.show_backups || !entry.backup)
+            });
+            entries
+        }),
     };
     match result {
         Ok(entries) => listing.entries = entries,
@@ -76,11 +81,7 @@ pub fn list_local(path: &Path, opts: ListOptions) -> anyhow::Result<Vec<Entry>> 
         if !opts.show_backups && name.ends_with('~') {
             continue;
         }
-        let mut entry = Entry::from_path(item.path(), opts.follow_links);
-        if entry.error.is_some() {
-            entry.error = Some(entry.error.take().unwrap_or_default());
-        }
-        out.push(entry);
+        out.push(Entry::from_path(item.path(), opts.follow_links));
     }
     Ok(out)
 }

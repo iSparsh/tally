@@ -8,8 +8,8 @@ use rune::{Image, Player, TextEdit};
 use rune_kit::{FileNode, ImageZoom, TreeModel};
 use tally_core::agent::WindowDef;
 use tally_core::archive::{ArchiveFormat, Compression};
-use tally_core::config::{Config, ViewMode};
-use tally_core::entry::{Entry, GroupKey, Sort, SortKey};
+use tally_core::config::{ChooserStart, Config, ViewMode};
+use tally_core::entry::{Entry, GroupKey, Sort};
 use tally_core::listing::Listing;
 use tally_core::location::{ArchiveLocation, Location};
 use tally_core::mounts::Drive;
@@ -29,7 +29,7 @@ pub struct StatusNote {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpringTarget {
     Folder(PathBuf, DropSite),
-    Section(String),
+    Section(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +131,6 @@ pub struct Pane {
     pub thumbnails: HashMap<PathBuf, Option<Image>>,
     pub folder_sizes: HashMap<PathBuf, (Option<u64>, Option<u64>)>,
     pub sizes_requested: HashSet<PathBuf>,
-    pub scroll_to_cursor: bool,
     pub pending_selection: Vec<PathBuf>,
     pub archive_password: Option<String>,
     pub miller_scroll_end: bool,
@@ -175,7 +174,6 @@ impl Pane {
             thumbnails: HashMap::new(),
             folder_sizes: HashMap::new(),
             sizes_requested: HashSet::new(),
-            scroll_to_cursor: false,
             pending_selection: Vec::new(),
             archive_password: None,
             miller_scroll_end: false,
@@ -184,6 +182,87 @@ impl Pane {
         };
         pane.rebuild_rows();
         pane
+    }
+
+    pub fn detached(&self, id: u64) -> Pane {
+        Pane {
+            id,
+            location: self.location.clone(),
+            history: self.history.clone(),
+            history_index: self.history_index,
+            entries: Default::default(),
+            order: Default::default(),
+            rows: Default::default(),
+            loading: true,
+            error: None,
+            generation: self.generation + 1,
+            view: self.view,
+            sort: self.sort,
+            group: self.group,
+            show_hidden: self.show_hidden,
+            selection: self.selection.clone(),
+            cursor: self.cursor.clone(),
+            anchor: self.anchor.clone(),
+            scroll_key: format!("pane-{id}-scroll"),
+            filter: self.filter.clone(),
+            search: Default::default(),
+            search_backup: Default::default(),
+            miller: Default::default(),
+            thumbnails: HashMap::new(),
+            folder_sizes: Default::default(),
+            sizes_requested: Default::default(),
+            pending_selection: Vec::new(),
+            archive_password: self.archive_password.clone(),
+            miller_scroll_end: self.miller_scroll_end,
+            miller_active: self.miller_active,
+            miller_pending: None,
+        }
+    }
+
+    pub fn leave_unmounted(
+        &mut self,
+        mounts: &[PathBuf],
+        roots: &[String],
+        config: &Config,
+    ) -> bool {
+        let covered = |location: &Location| match location {
+            Location::Local(path) => mounts.iter().any(|mount| path.starts_with(mount)),
+            Location::Archive(archive) => {
+                mounts.iter().any(|mount| archive.source.starts_with(mount))
+            }
+            Location::Remote { uri, .. } => roots
+                .iter()
+                .any(|root| tally_core::mounts::root_covers(root, uri)),
+            _ => false,
+        };
+        if !covered(&self.location) {
+            return false;
+        }
+        let mut home = Location::home();
+        if let Location::Local(path) = &home
+            && mounts.iter().any(|mount| path.starts_with(mount))
+        {
+            home = Location::local("/");
+        }
+        let mut next = Pane::new(self.id, home.clone(), config);
+        next.generation = self.generation + 1;
+        next.sort = self.sort;
+        next.view = self.view;
+        next.group = self.group;
+        next.show_hidden = self.show_hidden;
+        next.history = self
+            .history
+            .iter()
+            .take(self.history_index)
+            .filter(|location| !covered(location))
+            .cloned()
+            .collect();
+        if next.history.last() != Some(&home) {
+            next.history.push(home);
+        }
+        next.history_index = next.history.len() - 1;
+        *self = next;
+        true
     }
 
     pub fn current_column(&self, config: &Config, selection: Option<PathBuf>) -> MillerColumn {
@@ -464,7 +543,33 @@ impl Pane {
         }
         self.loading = false;
         self.error = listing.error.clone();
-        self.entries = listing.entries;
+        let mut entries = listing.entries;
+        if !self.thumbnails.is_empty() || !self.folder_sizes.is_empty() {
+            let stamp = |e: &Entry| (e.dev, e.inode, e.size, e.modified);
+            let previous: HashMap<_, _> = self
+                .entries
+                .iter()
+                .filter(|e| {
+                    self.thumbnails.contains_key(&e.path) || self.folder_sizes.contains_key(&e.path)
+                })
+                .map(|e| (&e.path, stamp(e)))
+                .collect();
+            let mut images = std::mem::take(&mut self.thumbnails);
+            let mut sizes = std::mem::take(&mut self.folder_sizes);
+            for entry in &mut entries {
+                if previous.get(&entry.path) != Some(&stamp(entry)) {
+                    continue;
+                }
+                if let Some(Some(image)) = images.remove(&entry.path) {
+                    self.thumbnails.insert(entry.path.clone(), Some(image));
+                }
+                if let Some(counts) = sizes.remove(&entry.path) {
+                    (entry.folder_size, entry.folder_items) = counts;
+                    self.folder_sizes.insert(entry.path.clone(), counts);
+                }
+            }
+        }
+        self.entries = entries;
         if let Some(cursor) = self.cursor.clone()
             && !self.entries.iter().any(|e| e.path == cursor)
         {
@@ -526,7 +631,8 @@ impl Pane {
             indices.retain(|&i| self.entries[i].name.to_lowercase().contains(&needle));
         }
         let sort = self.sort;
-        indices.sort_by(|&a, &b| compare_entries(&self.entries[a], &self.entries[b], sort));
+        indices
+            .sort_by(|&a, &b| tally_core::entry::compare(&self.entries[a], &self.entries[b], sort));
         self.order = indices.clone();
         self.rows.clear();
         if self.group == GroupKey::None {
@@ -578,7 +684,6 @@ impl Pane {
         self.selection.insert(path.clone());
         self.cursor = Some(path.clone());
         self.anchor = Some(path);
-        self.scroll_to_cursor = true;
     }
 
     pub fn toggle_select(&mut self, path: PathBuf) {
@@ -589,46 +694,55 @@ impl Pane {
         }
         self.cursor = Some(path.clone());
         self.anchor = Some(path);
-        self.scroll_to_cursor = true;
     }
 
     pub fn select_range_to(&mut self, path: PathBuf) {
-        let visible: Vec<PathBuf> = self.visible_entries().map(|e| e.path.clone()).collect();
-        let Some(anchor) = self.anchor.clone().or_else(|| self.cursor.clone()) else {
+        let Some(anchor) = self.anchor.as_ref().or(self.cursor.as_ref()) else {
             self.select_only(path);
             return;
         };
-        let Some(a) = visible.iter().position(|p| p == &anchor) else {
+        let position = |target: &PathBuf| {
+            self.rows
+                .iter()
+                .position(|row| matches!(row, Row::Entry(i) if &self.entries[*i].path == target))
+        };
+        let Some(a) = position(anchor) else {
             self.select_only(path);
             return;
         };
-        let Some(b) = visible.iter().position(|p| p == &path) else {
+        let Some(b) = position(&path) else {
             return;
         };
-        let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        self.selection.extend(visible[start..=end].iter().cloned());
+        for row in &self.rows[a.min(b)..=a.max(b)] {
+            if let Row::Entry(i) = row
+                && let Some(entry) = self.entries.get(*i)
+            {
+                self.selection.insert(entry.path.clone());
+            }
+        }
         self.cursor = Some(path);
-        self.scroll_to_cursor = true;
     }
 
     pub fn move_cursor(&mut self, delta: isize, how: CursorMove) {
-        let visible: Vec<PathBuf> = self.visible_entries().map(|e| e.path.clone()).collect();
-        if visible.is_empty() {
-            return;
-        }
         let current = self
             .cursor
             .as_ref()
-            .and_then(|c| visible.iter().position(|p| p == c))
-            .unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, visible.len() as isize - 1) as usize;
-        let path = visible[next].clone();
+            .and_then(|path| self.visible_entries().position(|entry| &entry.path == path))
+            .unwrap_or(0);
+        let next = current.saturating_add_signed(delta);
+        let Some(path) = self
+            .visible_entries()
+            .take(next.saturating_add(1))
+            .last()
+            .map(|entry| entry.path.clone())
+        else {
+            return;
+        };
         match how {
             CursorMove::Select => self.select_only(path),
             CursorMove::Extend => self.select_range_to(path),
             CursorMove::Focus => {
                 self.cursor = Some(path);
-                self.scroll_to_cursor = true;
             }
         }
     }
@@ -716,55 +830,15 @@ impl Pane {
     }
 }
 
-pub fn compare_entries(a: &Entry, b: &Entry, sort: Sort) -> std::cmp::Ordering {
-    if sort.directories_first {
-        let da = a.is_dir_like();
-        let db = b.is_dir_like();
-        if da != db {
-            return if da {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            };
-        }
-    }
-    if sort.hidden_last {
-        let ha = a.hidden;
-        let hb = b.hidden;
-        if ha != hb {
-            return if ha {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Less
-            };
-        }
-    }
-    let order = match sort.key {
-        SortKey::Name => tally_core::entry::natural_cmp(&a.name, &b.name),
-        SortKey::Type => tally_core::entry::natural_cmp(&a.type_label(), &b.type_label()),
-        SortKey::Size => a
-            .size_or_folder()
-            .unwrap_or(0)
-            .cmp(&b.size_or_folder().unwrap_or(0)),
-        SortKey::Modified => a.modified.cmp(&b.modified),
-        SortKey::Accessed => a.accessed.cmp(&b.accessed),
-        SortKey::Created => a.created.cmp(&b.created),
-        SortKey::Owner => tally_core::entry::natural_cmp(&a.owner(), &b.owner()),
-        SortKey::Group => tally_core::entry::natural_cmp(&a.group(), &b.group()),
-        SortKey::Permissions => tally_core::entry::natural_cmp(&a.permissions(), &b.permissions()),
-        SortKey::Location => {
-            tally_core::entry::natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy())
-        }
-        SortKey::Items => a
-            .folder_items
-            .unwrap_or(0)
-            .cmp(&b.folder_items.unwrap_or(0)),
-    };
-    if sort.descending {
-        order.reverse()
-    } else {
-        order
-    }
+fn split_pane(source: &Pane, id: u64, config: &Config) -> Pane {
+    let mut pane = Pane::new(id, source.location.clone(), config);
+    pane.view = source.view;
+    pane.sort = source.sort;
+    pane.group = source.group;
+    pane.show_hidden = source.show_hidden;
+    pane.archive_password = source.archive_password.clone();
+    pane.selection.clear();
+    pane
 }
 
 pub struct Tab {
@@ -779,6 +853,20 @@ impl Tab {
             panes: vec![pane],
             active: 0,
             split_ratio: 0.5,
+        }
+    }
+
+    pub fn detached(&self, window: u64) -> Tab {
+        let panes: Vec<Pane> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| pane.detached(window * 16 + index as u64 + 1))
+            .collect();
+        Tab {
+            active: self.active.min(panes.len().saturating_sub(1)),
+            panes,
+            split_ratio: self.split_ratio,
         }
     }
 
@@ -797,6 +885,7 @@ impl Tab {
 }
 
 pub enum Dialog {
+    ReplaceSave(PathBuf),
     BatchRename {
         find: TextEdit,
         replace: TextEdit,
@@ -823,6 +912,10 @@ pub enum Dialog {
         action: PendingArchive,
         edit: TextEdit,
     },
+    RemoteAuth {
+        id: u64,
+        form: Box<crate::auth::Form>,
+    },
     Compress {
         name: TextEdit,
         format: ArchiveFormat,
@@ -843,6 +936,15 @@ pub enum Dialog {
     },
     Eject {
         drive: Drive,
+    },
+    EjectTrash {
+        drive: Drive,
+        count: usize,
+        size: u64,
+    },
+    EjectWarning {
+        drive: Drive,
+        error: String,
     },
     OpenWith {
         paths: Vec<PathBuf>,
@@ -887,16 +989,104 @@ pub enum GlanceContent {
 pub struct ToastState {
     pub title: String,
     pub detail: Option<String>,
-    pub created: Instant,
+}
+
+#[derive(Default)]
+pub struct ChooserFilter {
+    globs: Vec<globset::GlobMatcher>,
+    types: Vec<String>,
+    directory: bool,
+}
+
+impl ChooserFilter {
+    pub fn new(filter: Option<&crate::services::PortalFilter>, directory: bool) -> Self {
+        let mut result = Self {
+            directory,
+            ..Default::default()
+        };
+        if let Some((_, patterns)) = filter {
+            for (kind, pattern) in patterns {
+                match kind {
+                    0 => {
+                        if let Ok(glob) = globset::GlobBuilder::new(pattern)
+                            .backslash_escape(true)
+                            .build()
+                        {
+                            result.globs.push(glob.compile_matcher())
+                        }
+                    }
+                    1 => result.types.push(pattern.clone()),
+                    _ => (),
+                }
+            }
+        }
+        result
+    }
+
+    pub fn allows(&self, entry: &Entry) -> bool {
+        if entry.is_dir_like() {
+            return true;
+        }
+        if self.directory {
+            return false;
+        }
+        (self.globs.is_empty() && self.types.is_empty())
+            || self
+                .globs
+                .iter()
+                .any(|g| g.is_match(std::path::Path::new(&entry.raw_name)))
+            || entry.mime.as_deref().is_some_and(|m| {
+                self.types
+                    .iter()
+                    .any(|t| tally_core::xdg::matches_mime(m, t))
+            })
+    }
 }
 
 pub struct ChooserState {
+    pub filter: ChooserFilter,
+    pub open_select: Option<usize>,
     pub request: PortalRequest,
     pub reply: Sender<PortalResponse>,
     pub name: TextEdit,
 }
 
+fn chooser_start(request: &PortalRequest, config: &Config, last: Option<&str>) -> Location {
+    if let Some(folder) = request.current_folder.as_deref() {
+        return Location::from_input(folder, None);
+    }
+    if config.chooser.start_folder == ChooserStart::Last
+        && let Some(last) = last
+    {
+        return Location::from_input(last, None);
+    }
+    Location::home()
+}
+
+fn normalize_chooser(request: &mut PortalRequest) -> ChooserFilter {
+    if request.current_filter.is_none() {
+        request.current_filter = request.filters.first().cloned();
+    }
+    if let Some(filter) = &request.current_filter
+        && !request.filters.contains(filter)
+    {
+        request.filters.insert(0, filter.clone());
+    }
+    for (_, _, options, selected) in &mut request.choices {
+        if options.is_empty() {
+            if selected != "true" {
+                *selected = "false".into();
+            }
+        } else if !options.iter().any(|(id, _)| id == selected) {
+            *selected = options[0].0.clone();
+        }
+    }
+    ChooserFilter::new(request.current_filter.as_ref(), request.directory)
+}
+
 pub struct Ui {
+    pub changes: Option<crate::watch::Changes>,
+    pub thumbnail_settings: tally_core::config::Thumbnails,
     pub id: u64,
     pub services: Arc<Services>,
     pub tabs: Vec<Tab>,
@@ -926,11 +1116,12 @@ pub struct Ui {
     pub jobs: Vec<JobView>,
     pub conflicts: Vec<(u64, Conflict, Sender<ConflictChoice>, bool)>,
     pub conflict_default: Option<ConflictChoice>,
-    pub toasts: Vec<ToastState>,
+    pub toasts: rune_kit::ToastStack<ToastState>,
+    pub toast_clock: Instant,
     pub chooser: Option<ChooserState>,
-    pub chooser_saved_tabs: Option<(Vec<Tab>, usize)>,
+    pub chooser_request: Option<u64>,
     pub icon_size: Option<f32>,
-    pub sidebar_section_open: HashMap<String, bool>,
+    pub trash_hovered: bool,
     pub spring: Option<(SpringTarget, Instant)>,
     pub dragging: HashSet<PathBuf>,
     pub marquee: Option<crate::marquee::Marquee>,
@@ -943,6 +1134,8 @@ pub struct Ui {
     pub inline_scratch: TextEdit,
     pub drives: Vec<Drive>,
     pub remote_mounts: Vec<(String, String)>,
+    pub drive_busy: HashSet<PathBuf>,
+    pub remote_busy: HashSet<String>,
     pub bookmarks: Vec<tally_core::xdg::Bookmark>,
     pub user_dirs: tally_core::xdg::UserDirs,
     pub folder_tree: Option<TreeModel<FileNode<()>>>,
@@ -957,7 +1150,21 @@ pub struct Ui {
     pub closed_tabs: Vec<Location>,
 }
 
+fn remember_closed(closed: &mut Vec<Location>, tab: &Tab) {
+    closed.push(tab.active_pane().location.clone());
+    if closed.len() > 20 {
+        closed.remove(0);
+    }
+}
+
 impl Ui {
+    pub fn modal_open(&self) -> bool {
+        self.palette.is_some()
+            || self.glance.is_some()
+            || self.dialog.is_some()
+            || self.settings.is_some()
+    }
+
     pub fn new(initial: Option<Location>, chooser: Option<ChooserState>) -> Ui {
         let services = Services::global();
         let config = services.config();
@@ -997,27 +1204,72 @@ impl Ui {
             Some(other) => (other, None),
             None => (Location::home(), None),
         };
-        let mut sidebar_section_open = HashMap::new();
-        sidebar_section_open.insert("places".into(), true);
-        sidebar_section_open.insert("drives".into(), true);
-        sidebar_section_open.insert("remote".into(), true);
         let mut pane = Pane::new(id * 16 + 1, location, &config);
+        if chooser.is_some() {
+            pane.view = config.chooser.view_mode;
+            pane.sort.key = config.chooser.sort_by;
+            pane.sort.descending = config.chooser.sort_descending;
+            pane.show_hidden = config.chooser.show_hidden;
+        }
         if let Some(path) = pending_selection {
             pane.pending_selection.push(path);
         }
+        let mut ui = Ui::with_tabs(id, services, &config, chooser, vec![Tab::new(pane)]);
+        ui.start_listing();
+        ui
+    }
+
+    pub fn detached_tab(tab: &Tab) -> Ui {
+        let services = Services::global();
+        let config = services.config();
+        let id = services.registry.next_id();
+        let mut ui = Ui::with_tabs(id, services, &config, None, vec![tab.detached(id)]);
+        ui.load_detached_panes(&config);
+        ui
+    }
+
+    pub fn detached_pane(pane: &Pane) -> Ui {
+        let services = Services::global();
+        let config = services.config();
+        let id = services.registry.next_id();
+        let tab = Tab::new(pane.detached(id * 16 + 1));
+        let mut ui = Ui::with_tabs(id, services, &config, None, vec![tab]);
+        ui.load_detached_panes(&config);
+        ui
+    }
+
+    fn load_detached_panes(&mut self, config: &Config) {
+        for index in 0..self.tab().panes.len() {
+            let id = self.tab().panes[index].id;
+            self.request_listing(id, config);
+        }
+    }
+
+    fn with_tabs(
+        id: u64,
+        services: Arc<Services>,
+        config: &Config,
+        chooser: Option<ChooserState>,
+        tabs: Vec<Tab>,
+    ) -> Ui {
+        let chooser_request = chooser.as_ref().map(|c| c.request.id);
+        let chooser_mode = chooser.is_some();
         let mut ui = Ui {
+            changes: None,
+            thumbnail_settings: config.thumbnails.clone(),
             id,
             services,
-            tabs: vec![Tab::new(pane)],
+            tabs,
             active_tab: 0,
             focus: FocusArea::View,
             collapsed_sections: Default::default(),
             tab_drops: Default::default(),
-            sidebar_open: config.appearance.show_sidebar
+            sidebar_open: !chooser_mode
+                && config.appearance.show_sidebar
                 && config.appearance.window_width >= crate::view::NARROW_WIDTH,
             sidebar_width: config.appearance.sidebar_width,
             scale_seen: 1.0,
-            preview_open: config.appearance.show_preview,
+            preview_open: !chooser_mode && config.appearance.show_preview,
             preview_width: config.appearance.preview_width,
             location_edit: None,
             location_suggestions: Vec::new(),
@@ -1036,16 +1288,17 @@ impl Ui {
             jobs: Vec::new(),
             conflicts: Vec::new(),
             conflict_default: None,
-            toasts: Vec::new(),
+            toasts: Default::default(),
+            toast_clock: Instant::now(),
             chooser,
-            chooser_saved_tabs: None,
+            chooser_request,
             icon_size: None,
-            sidebar_section_open,
+            trash_hovered: false,
             spring: None,
             dragging: HashSet::new(),
             marquee: None,
             status_note: None,
-            chooser_mode: false,
+            chooser_mode,
             window_def: WindowDef::default(),
             title_override: None,
             pending_select: None,
@@ -1053,6 +1306,8 @@ impl Ui {
             inline_scratch: TextEdit::default(),
             drives: Vec::new(),
             remote_mounts: Vec::new(),
+            drive_busy: HashSet::new(),
+            remote_busy: HashSet::new(),
             bookmarks: Vec::new(),
             user_dirs: tally_core::xdg::UserDirs::load(),
             folder_tree: None,
@@ -1072,8 +1327,38 @@ impl Ui {
         if !crate::view::preview_fits(&ui) {
             ui.preview_open = false;
         }
-        ui.start_listing();
+        ui.update_window_info();
         ui
+    }
+
+    pub fn new_chooser(request: PortalRequest, reply: Sender<PortalResponse>) -> Ui {
+        let services = Services::global();
+        let config = services.config();
+        let last = services.state.lock().last_chooser_folder.clone();
+        let start = chooser_start(&request, &config, last.as_deref());
+        let mut request = request;
+        let filter = normalize_chooser(&mut request);
+        let mut name = TextEdit::new(request.current_name.clone().unwrap_or_default());
+        name.focused = true;
+        Ui::new(
+            Some(start),
+            Some(ChooserState {
+                filter,
+                open_select: None,
+                request,
+                reply,
+                name,
+            }),
+        )
+    }
+
+    pub fn remember_chooser_folder(&mut self) {
+        let location = self.pane().location.clone();
+        if !location.is_native() {
+            return;
+        }
+        self.services.state.lock().last_chooser_folder = Some(location.display_path());
+        self.services.save_state();
     }
 
     pub fn pane(&self) -> &Pane {
@@ -1144,6 +1429,13 @@ impl Ui {
             pane.group = view.group_by;
             pane.show_hidden = view.show_hidden;
         }
+        self.request_listing(pane_id, config);
+    }
+
+    fn request_listing(&mut self, pane_id: u64, config: &Config) {
+        let Some(pane) = self.find_pane_mut(pane_id) else {
+            return;
+        };
         pane.loading = true;
         pane.error = None;
         pane.generation += 1;
@@ -1254,25 +1546,31 @@ impl Ui {
             pane.archive_password = None;
         }
         pane.location = location.clone();
+        pane.search = None;
+        pane.search_backup = None;
+        pane.thumbnails.clear();
         pane.entries.clear();
         pane.rows.clear();
         pane.order.clear();
         pane.selection.clear();
         pane.cursor = None;
         pane.anchor = None;
-        pane.clear_search_state();
         pane.filter = None;
         pane.loading = true;
         let config_limit = config.advanced.recent_locations;
-        self.services
-            .state
-            .lock()
-            .remember_location(&location, config_limit);
-        self.services.save_state();
-        if self.window_size[0] < crate::view::NARROW_WIDTH {
-            self.sidebar_open = false;
+        if self.chooser_request.is_none() {
+            self.services
+                .state
+                .lock()
+                .remember_location(&location, config_limit);
+            self.services.save_state();
+            if self.window_size[0] < crate::view::NARROW_WIDTH {
+                self.sidebar_open = false;
+            }
         }
-        self.start_listing();
+        let pane_id = self.pane().id;
+        self.services.cancel_search(pane_id);
+        self.start_pane_listing(pane_id, &config);
         self.update_window_info();
     }
 
@@ -1289,8 +1587,19 @@ impl Ui {
         if !self.pane_mut().history_step(forward, location_exists) {
             return;
         }
-        self.start_listing();
+        self.search_open = false;
+        self.search_edit = rune::TextEdit::new("");
+        self.reload_current();
         self.update_window_info();
+    }
+
+    pub fn reload_current(&mut self) {
+        let id = self.pane().id;
+        self.services.cancel_search(id);
+        if self.pane().search.is_some() {
+            crate::actions::clear_search(self);
+        }
+        self.start_pane_listing(id, &self.services.config());
     }
 
     pub fn go_up(&mut self) {
@@ -1300,13 +1609,27 @@ impl Ui {
     }
 
     pub fn add_tab(&mut self, location: Location) {
+        self.add_tabs([location], true);
+    }
+
+    pub fn add_tabs(&mut self, locations: impl IntoIterator<Item = Location>, activate: bool) {
+        if self.chooser_mode {
+            return;
+        }
         let config = self.services.config();
-        let id = self.services.registry.next_id() * 16 + self.tabs.len() as u64 + 2;
-        let pane = Pane::new(id, location, &config);
-        self.tabs.push(Tab::new(pane));
-        self.active_tab = self.tabs.len() - 1;
-        self.start_listing();
-        self.update_window_info();
+        let previous = self.tabs.len();
+        for location in locations {
+            let id = self.services.registry.next_id() * 16 + 1;
+            let pane = Pane::new(id, location, &config);
+            self.tabs.push(Tab::new(pane));
+            self.start_pane_listing(id, &config);
+        }
+        if self.tabs.len() != previous {
+            if activate {
+                self.active_tab = self.tabs.len() - 1;
+            }
+            self.update_window_info();
+        }
     }
 
     pub fn close_tab(&mut self, index: usize) {
@@ -1314,10 +1637,7 @@ impl Ui {
             return;
         }
         if let Some(tab) = self.tabs.get(index) {
-            self.closed_tabs.push(tab.panes[0].location.clone());
-            if self.closed_tabs.len() > 20 {
-                self.closed_tabs.remove(0);
-            }
+            remember_closed(&mut self.closed_tabs, tab);
         }
         self.remove_tab(index);
     }
@@ -1342,16 +1662,17 @@ impl Ui {
     }
 
     pub fn toggle_split(&mut self) {
+        if self.chooser_mode {
+            return;
+        }
         let config = self.services.config();
-        let new_id = self.services.registry.next_id() * 16 + 9;
+        let new_id = self.services.registry.next_id() * 16 + 2;
         let tab = self.tab_mut();
         if tab.panes.len() == 1 {
-            let location = tab.panes[0].location.clone();
-            let mut pane = Pane::new(new_id, location, &config);
-            pane.selection.clear();
+            let pane = split_pane(&tab.panes[0], new_id, &config);
             tab.panes.push(pane);
             tab.active = 1;
-            self.start_listing();
+            self.request_listing(new_id, &config);
         } else {
             let kept = tab.panes.remove(tab.active.min(tab.panes.len() - 1));
             tab.panes = vec![kept];
@@ -1417,7 +1738,7 @@ impl Ui {
         self.update_window_info();
     }
 
-    pub fn take_pane(&mut self, tab: usize, pane: usize) -> Option<Location> {
+    pub fn take_pane(&mut self, tab: usize, pane: usize) -> Option<Pane> {
         let source = self.tabs.get_mut(tab)?;
         if source.panes.len() < 2 || pane >= source.panes.len() {
             return None;
@@ -1425,7 +1746,7 @@ impl Ui {
         let moved = source.panes.remove(pane);
         source.active = 0;
         self.update_window_info();
-        Some(moved.location)
+        Some(moved)
     }
 
     pub fn move_tab(&mut self, from: usize, to: usize) {
@@ -1478,6 +1799,9 @@ impl Ui {
     }
 
     pub fn update_window_info(&mut self) {
+        if self.chooser_request.is_some() {
+            return;
+        }
         let mut def = WindowDef {
             tabs: Vec::new(),
             active_tab: self.active_tab,
@@ -1776,6 +2100,27 @@ mod history_tests {
     }
 
     #[test]
+    fn listing_preserves_counts_only_for_the_same_directory() {
+        let mut h = Harness::new();
+        let path = h.root.join("a");
+        h.pane.folder_sizes.insert(path.clone(), (Some(1), Some(3)));
+        h.reload();
+        assert_eq!(
+            h.pane
+                .entries
+                .iter()
+                .find(|e| e.path == path)
+                .unwrap()
+                .folder_items,
+            Some(3)
+        );
+        std::fs::rename(&path, h.root.join("old")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        h.reload();
+        assert!(!h.pane.folder_sizes.contains_key(&path));
+    }
+
+    #[test]
     fn back_and_forward_walk_one_entry_per_press() {
         let mut h = Harness::new();
         let stops = ["a", "a/b", "f", "h", "a/e"];
@@ -1951,5 +2296,351 @@ mod history_tests {
         assert!(!pane.miller_leave());
         assert_eq!(pane.location, Location::local("/"));
         assert_eq!(pane.location.parent(), None);
+    }
+}
+
+#[cfg(test)]
+mod unmount_tests {
+    use super::*;
+
+    #[test]
+    fn only_panes_inside_removed_mounts_reset() {
+        let config = Config::default();
+        let removed = [PathBuf::from("/media/disk")];
+        for (path, reset) in [
+            ("/media/disk", true),
+            ("/media/disk/sub", true),
+            ("/media/disk_2", false),
+        ] {
+            let mut pane = Pane::new(1, Location::local(path), &config);
+            pane.select_only(PathBuf::from(path).join("item"));
+            let generation = pane.generation;
+            assert_eq!(pane.leave_unmounted(&removed, &[], &config), reset);
+            assert_eq!(pane.selection.is_empty(), reset);
+            assert_eq!(pane.generation > generation, reset);
+        }
+    }
+
+    #[test]
+    fn only_remote_panes_inside_a_vanished_device_reset() {
+        let config = Config::default();
+        let roots = ["mtp://[usb:001,004]".to_string()];
+        for (uri, reset) in [
+            ("mtp://[usb:001,004]/", true),
+            ("mtp://[usb:001,004]/Internal storage/DCIM/", true),
+            ("mtp://[usb:001,005]/", false),
+            ("mtp://[usb:001,0041]/", false),
+            ("smb://host/share/", false),
+        ] {
+            let location = Location::Remote {
+                uri: uri.into(),
+                label: "Phone".into(),
+            };
+            let mut pane = Pane::new(1, location, &config);
+            pane.view = ViewMode::Grid;
+            pane.show_hidden = true;
+            let generation = pane.generation;
+            assert_eq!(pane.leave_unmounted(&[], &roots, &config), reset);
+            assert_eq!(pane.generation > generation, reset);
+            if reset {
+                assert_eq!(pane.location, Location::home());
+                assert_eq!(pane.view, ViewMode::Grid);
+                assert!(pane.show_hidden);
+            }
+        }
+    }
+
+    #[test]
+    fn a_vanished_device_drops_its_history_but_keeps_other_stops() {
+        let config = Config::default();
+        let device = Location::Remote {
+            uri: "mtp://[usb:001,004]/DCIM/".into(),
+            label: "DCIM".into(),
+        };
+        let share = Location::Remote {
+            uri: "sftp://host/projects/".into(),
+            label: "projects".into(),
+        };
+        let mut pane = Pane::new(1, device.clone(), &config);
+        pane.history = vec![share.clone(), device.clone()];
+        pane.history_index = 1;
+        assert!(pane.leave_unmounted(&[], &["mtp://[usb:001,004]/".into()], &config));
+        assert_eq!(pane.history, vec![share, Location::home()]);
+        assert_eq!(pane.history_index, 1);
+    }
+}
+
+#[cfg(test)]
+mod chooser_tests {
+    use super::*;
+    #[test]
+    fn typed_filters_keep_navigation_and_match_alternatives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = Entry::from_path(tmp.path(), true);
+        let entry = |name: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, []).unwrap();
+            Entry::from_path(path, true)
+        };
+        let filter = ChooserFilter::new(
+            Some(&(
+                "Documents".into(),
+                vec![(0, "*.[mM][dD]".into()), (1, "application/pdf".into())],
+            )),
+            false,
+        );
+        assert!(filter.allows(&folder));
+        assert!(filter.allows(&entry("a.MD")));
+        assert!(filter.allows(&entry("b.pdf")));
+        assert!(!filter.allows(&entry("c.png")));
+        assert!(!ChooserFilter::new(None, true).allows(&entry("d.pdf")));
+    }
+
+    fn request(folder: Option<&str>) -> PortalRequest {
+        serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "save": false,
+            "multiple": false,
+            "directory": false,
+            "title": "Open",
+            "current_folder": folder,
+            "current_name": null,
+            "filters": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn start_folder_prefers_the_request_then_the_last_choice() {
+        let mut config = Config::default();
+        config.chooser.start_folder = ChooserStart::Last;
+        assert_eq!(
+            chooser_start(&request(Some("file:///tmp")), &config, Some("/home")),
+            Location::local("/tmp")
+        );
+        assert_eq!(
+            chooser_start(&request(None), &config, Some("/home")),
+            Location::local("/home")
+        );
+        config.chooser.start_folder = ChooserStart::Home;
+        assert_eq!(
+            chooser_start(&request(None), &config, Some("/home")),
+            Location::home()
+        );
+    }
+
+    #[test]
+    fn chooser_normalizes_filters_and_choices_in_place() {
+        let mut request: PortalRequest = serde_json::from_value(serde_json::json!({
+            "id": 2,
+            "save": true,
+            "multiple": false,
+            "directory": false,
+            "title": "Save",
+            "filters": [["Text", [[0, "*.txt"]]]],
+            "choices": [["encoding", "Encoding", [], "latin1"]]
+        }))
+        .unwrap();
+        let filter = normalize_chooser(&mut request);
+        assert_eq!(
+            request.current_filter.as_ref().map(|f| f.0.as_str()),
+            Some("Text")
+        );
+        assert_eq!(request.choices[0].3, "false");
+        assert!(filter.allows(&Entry::from_path(PathBuf::from("/tmp/x.txt"), true)));
+        assert!(!filter.allows(&Entry::from_path(PathBuf::from("/tmp/x.png"), true)));
+
+        let mut explicit: PortalRequest = serde_json::from_value(serde_json::json!({
+            "id": 3,
+            "save": false,
+            "multiple": false,
+            "directory": false,
+            "title": "Open",
+            "filters": [["Images", [[1, "image/png"]]]],
+            "current_filter": ["Documents", [[0, "*.md"]]]
+        }))
+        .unwrap();
+        normalize_chooser(&mut explicit);
+        assert_eq!(
+            explicit.current_filter.as_ref().map(|f| f.0.as_str()),
+            Some("Documents")
+        );
+        assert_eq!(explicit.filters[0].0, "Documents");
+        assert_eq!(explicit.filters[1].0, "Images");
+    }
+}
+
+#[cfg(test)]
+mod detach_tests {
+    use super::*;
+    use tally_core::entry::SortKey;
+
+    fn root() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        (dir, root)
+    }
+
+    fn configured_pane(id: u64, root: &Path, name: &str, view: ViewMode, sort: SortKey) -> Pane {
+        let folder = root.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let selected = folder.join("selected.txt");
+        std::fs::write(&selected, "x").unwrap();
+        let mut pane = Pane::new(id, Location::local(folder.clone()), &Config::default());
+        pane.view = view;
+        pane.sort.key = sort;
+        pane.sort.descending = true;
+        pane.group = GroupKey::Type;
+        pane.show_hidden = true;
+        pane.history = vec![
+            Location::local(root.to_path_buf()),
+            Location::local(folder.clone()),
+        ];
+        pane.history_index = 1;
+        pane.entries = vec![Entry::from_path(selected.clone(), true)];
+        pane.select_only(selected);
+        pane.archive_password = Some("secret".into());
+        pane
+    }
+
+    #[test]
+    fn detaching_a_tab_keeps_each_pane_settings_layout_and_archive_access() {
+        let (_dir, root) = root();
+        let first = configured_pane(21, &root, "one", ViewMode::Grid, SortKey::Size);
+        let second = configured_pane(22, &root, "two", ViewMode::Miller, SortKey::Modified);
+        let source = Tab {
+            panes: vec![first, second],
+            active: 1,
+            split_ratio: 0.62,
+        };
+
+        let moved = source.detached(9);
+
+        assert_eq!(moved.panes.len(), 2);
+        assert_eq!(moved.active, 1);
+        assert_eq!(moved.split_ratio, 0.62);
+        assert_eq!(moved.panes[0].id, 9 * 16 + 1);
+        assert_eq!(moved.panes[1].id, 9 * 16 + 2);
+        assert_eq!(source.panes[0].id, 21);
+        assert_eq!(source.panes[1].id, 22);
+        for ((pane, view), sort) in moved
+            .panes
+            .iter()
+            .zip([ViewMode::Grid, ViewMode::Miller])
+            .zip([SortKey::Size, SortKey::Modified])
+        {
+            assert_eq!(pane.view, view);
+            assert_eq!(pane.sort.key, sort);
+            assert!(pane.sort.descending);
+            assert_eq!(pane.group, GroupKey::Type);
+            assert!(pane.show_hidden);
+            assert_eq!(pane.archive_password.as_deref(), Some("secret"));
+            assert!(pane.loading);
+            assert!(pane.entries.is_empty());
+            assert!(pane.order.is_empty());
+            assert!(pane.rows.is_empty());
+            assert!(pane.miller.is_empty());
+            assert!(pane.search.is_none());
+            assert!(pane.folder_sizes.is_empty());
+            assert!(pane.pending_selection.is_empty());
+            assert!(pane.thumbnails.is_empty());
+        }
+        assert_eq!(moved.panes[0].location, source.panes[0].location);
+        assert_eq!(moved.panes[0].history, source.panes[0].history);
+        assert_eq!(moved.panes[0].history_index, 1);
+        assert_eq!(moved.panes[0].selection, source.panes[0].selection);
+        assert_eq!(moved.panes[0].cursor, source.panes[0].cursor);
+        assert_eq!(moved.panes[0].scroll_key, "pane-145-scroll");
+    }
+
+    #[test]
+    fn detaching_a_pane_leaves_the_source_untouched_and_keeps_its_access() {
+        let (_dir, root) = root();
+        let pane = configured_pane(31, &root, "solo", ViewMode::Miller, SortKey::Items);
+
+        let moved = pane.detached(5 * 16 + 1);
+
+        assert_eq!(moved.id, 81);
+        assert_eq!(moved.view, ViewMode::Miller);
+        assert_eq!(moved.sort.key, SortKey::Items);
+        assert_eq!(moved.group, GroupKey::Type);
+        assert!(moved.show_hidden);
+        assert_eq!(moved.archive_password.as_deref(), Some("secret"));
+        assert_eq!(pane.id, 31);
+        assert_eq!(pane.scroll_key, "pane-31-scroll");
+        assert_eq!(pane.archive_password.as_deref(), Some("secret"));
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+    use tally_core::entry::SortKey;
+
+    fn pane(id: u64, location: &str, view: ViewMode, sort: SortKey) -> Pane {
+        let mut pane = Pane::new(id, Location::local(location), &Config::default());
+        pane.view = view;
+        pane.sort.key = sort;
+        pane.sort.descending = true;
+        pane.group = GroupKey::Type;
+        pane.show_hidden = true;
+        pane.archive_password = Some("secret".into());
+        pane.select_only(PathBuf::from(location).join("selected.txt"));
+        pane
+    }
+
+    #[test]
+    fn a_split_pane_inherits_the_source_view_without_copying_its_selection() {
+        let source = pane(21, "/one", ViewMode::Miller, SortKey::Size);
+
+        let split = split_pane(&source, 22, &Config::default());
+
+        assert_eq!(split.id, 22);
+        assert_eq!(split.location, source.location);
+        assert_eq!(split.view, ViewMode::Miller);
+        assert_eq!(split.sort.key, SortKey::Size);
+        assert!(split.sort.descending);
+        assert_eq!(split.group, GroupKey::Type);
+        assert!(split.show_hidden);
+        assert_eq!(split.archive_password.as_deref(), Some("secret"));
+        assert!(split.selection.is_empty());
+        assert!(split.entries.is_empty());
+        assert_eq!(source.selection.len(), 1);
+        assert_eq!(source.id, 21);
+    }
+
+    #[test]
+    fn closing_a_split_tab_remembers_the_focused_pane() {
+        let tab = Tab {
+            panes: vec![
+                pane(1, "/first", ViewMode::List, SortKey::Name),
+                pane(2, "/focused", ViewMode::Grid, SortKey::Modified),
+            ],
+            active: 1,
+            split_ratio: 0.5,
+        };
+        let mut closed = Vec::new();
+
+        remember_closed(&mut closed, &tab);
+
+        assert_eq!(closed, vec![Location::local("/focused")]);
+    }
+
+    #[test]
+    fn closed_tab_locations_stay_within_the_last_twenty() {
+        let mut closed = Vec::new();
+        for index in 0..25 {
+            let tab = Tab::new(pane(
+                index,
+                &format!("/folder-{index}"),
+                ViewMode::List,
+                SortKey::Name,
+            ));
+            remember_closed(&mut closed, &tab);
+        }
+
+        assert_eq!(closed.len(), 20);
+        assert_eq!(closed.first(), Some(&Location::local("/folder-5")));
+        assert_eq!(closed.last(), Some(&Location::local("/folder-24")));
     }
 }

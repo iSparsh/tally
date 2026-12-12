@@ -123,12 +123,19 @@ fn dispatch(request: Request, services: &Services) -> Response {
                 Err(e) => Err(format!("invalid window definition: {e}")),
             }
         }
+        "chooser.close" => {
+            services.close_chooser(id);
+            Ok(Value::Null)
+        }
         "chooser.open" => {
             let request: crate::services::PortalRequest =
                 match serde_json::from_value(request.params.clone()) {
                     Ok(request) => request,
                     Err(e) => return Response::err(id, format!("invalid chooser request: {e}")),
                 };
+            if services.registry.list().is_empty() {
+                return Response::err(id, "Tally has no window".to_string());
+            }
             let (tx, rx) = crossbeam_channel::bounded(1);
             services.push_command(AppCommand::Chooser { request, reply: tx });
             match rx.recv_timeout(Duration::from_secs(86_400)) {

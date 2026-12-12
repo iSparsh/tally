@@ -56,12 +56,13 @@ const TILE_LABEL_LINES: f32 = 2.0;
 const TILE_PAD: f32 = 8.0;
 const TILE_ICON_GLYPH_SCALE: f32 = 0.75;
 const TILE_ICON_GLYPH_MAX: f32 = 128.0;
+const EMBLEM_SIZE: f32 = 16.0;
 const DEFAULT_SCALE: f32 = 2.0;
 const WHEEL_ZOOM_DIRECTION: f32 = 1.0;
 
 static SCALE_BITS: AtomicU32 = AtomicU32::new(DEFAULT_SCALE.to_bits());
 
-fn display_scale() -> f32 {
+pub(crate) fn display_scale() -> f32 {
     f32::from_bits(SCALE_BITS.load(Ordering::Relaxed))
 }
 
@@ -143,9 +144,7 @@ fn drag_source(e: El, s: &Ui, k: &Kit, pane_id: u64, path: &Path, whole_selectio
             }
             let pane = s.find_pane(pane_id)?;
             let paths = drag_paths(pane, &carried, whole_selection);
-            let item = paths
-                .iter()
-                .fold(rune::DragItem::new(), |item, p| item.file(p));
+            let item = crate::clipboard::drag_item(&paths);
             Some(with_card(s, pane, &carried, paths.len(), card, item))
         })
         .on_drag_start(move |s: &mut Ui, _| {
@@ -155,8 +154,15 @@ fn drag_source(e: El, s: &Ui, k: &Kit, pane_id: u64, path: &Path, whole_selectio
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
+            s.tab_drops.dragged_folders = s
+                .find_pane(pane_id)
+                .map(|pane| crate::tabs::dragged_folders(pane, &s.dragging))
+                .unwrap_or_default();
         })
-        .on_drag_end(|s: &mut Ui, _, _| s.dragging.clear())
+        .on_drag_end(|s: &mut Ui, _, _| {
+            s.dragging.clear();
+            s.tab_drops.dragged_folders.clear();
+        })
 }
 
 fn drag_paths(pane: &Pane, path: &Path, whole_selection: bool) -> Vec<PathBuf> {
@@ -264,9 +270,8 @@ fn background_drop(e: El, pane_id: u64, current: Option<PathBuf>) -> El {
 fn selection_lit(s: &Ui, focused: bool) -> bool {
     focused
         && matches!(s.focus, crate::state::FocusArea::View)
-        && s.palette.is_none()
-        && s.glance.is_none()
-        && s.dialog.is_none()
+        && !s.modal_open()
+        && !s.operations_open
 }
 
 fn selection_fill(s: &Ui, k: &Kit, focused: bool) -> Color {
@@ -293,7 +298,7 @@ fn context_handler(
 }
 
 fn current_folder(pane: &Pane) -> Option<PathBuf> {
-    pane.location.native_path().map(Path::to_path_buf)
+    pane.location.transfer_destination()
 }
 
 pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
@@ -304,7 +309,7 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         return el();
     };
     if pane.view == ViewMode::Miller {
-        return miller(s, cx, pane, &config, focused);
+        return miller(s, cx, pane, &config);
     }
     let viewport = cx
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
@@ -521,6 +526,51 @@ fn header_cell(
     }
 }
 
+fn list_row_key(path: &Path) -> String {
+    format!("e{}", path.to_string_lossy())
+}
+
+fn grid_row_key(row_index: usize, first: &Path) -> String {
+    format!("gr{row_index}-{}", first.to_string_lossy())
+}
+
+fn grid_selected_key(pane: &Pane, columns: usize, grouped: Option<&[GridRow]>) -> Option<String> {
+    let cursor = pane.cursor.as_ref()?;
+    let Some(grouped) = grouped else {
+        let index = pane
+            .order
+            .iter()
+            .position(|i| pane.entries.get(*i).is_some_and(|e| &e.path == cursor))?;
+        let row_index = index / columns;
+        let first = pane
+            .order
+            .get(row_index * columns)
+            .and_then(|i| pane.entries.get(*i))?;
+        return Some(grid_row_key(row_index, &first.path));
+    };
+    let index = pane.entries.iter().position(|e| &e.path == cursor)?;
+    for (row_index, row) in grouped.iter().enumerate() {
+        if let GridRow::Tiles(items) = row
+            && items.contains(&index)
+        {
+            return Some(format!(
+                "gt{row_index}-{}",
+                items.first().copied().unwrap_or(0)
+            ));
+        }
+    }
+    None
+}
+
+fn miller_selected_key(pane: &Pane, column_index: usize) -> Option<String> {
+    let cursor = pane.cursor.as_ref()?;
+    let index = pane
+        .order
+        .iter()
+        .position(|i| pane.entries.get(*i).is_some_and(|e| &e.path == cursor))?;
+    Some(format!("miller-{}-{column_index}-{index}", pane.id))
+}
+
 fn list(
     s: &Ui,
     pane: &Pane,
@@ -545,8 +595,13 @@ fn list(
     let kit = k.clone();
     let cfg = config.clone();
     let cols = columns.to_vec();
+    let selected_key = pane.cursor.as_deref().map(list_row_key);
+    let reveal = s.marquee.as_ref().is_none_or(|m| !m.active_in(pane.id));
     let rows = col()
         .key(format!("{}-rows", pane.scroll_key_for()))
+        .role("listbox")
+        .label(pane.location.title())
+        .multiselectable(true)
         .w_full()
         .px(LIST_INSET)
         .py(LIST_INSET)
@@ -558,13 +613,11 @@ fn list(
                 let pane = s.find_pane(key_prefix);
                 match pane.and_then(|p| p.rows.get(i)) {
                     Some(Row::Group(label)) => format!("g{i}-{label}").into(),
-                    Some(Row::Entry(index)) => format!(
-                        "e{}",
-                        pane.and_then(|p| p.entries.get(*index))
-                            .map(|e| e.path.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    )
-                    .into(),
+                    Some(Row::Entry(index)) => pane
+                        .and_then(|p| p.entries.get(*index))
+                        .map(|e| list_row_key(&e.path))
+                        .unwrap_or_else(|| format!("x{i}"))
+                        .into(),
                     None => format!("x{i}").into(),
                 }
             },
@@ -604,9 +657,11 @@ fn list(
                 Some(Row::Group(_)) => GROUP_HEADER_HEIGHT,
                 _ => height,
             }
-        });
+        })
+        .reveal_selected(reveal)
+        .virtual_selected_row(selected_key.as_deref());
     if pane.rows.is_empty() && !pane.loading {
-        return empty_state(pane, k);
+        return pane_scroll(pane).child(empty_state(pane, k));
     }
     marquee::attach(
         pane_scroll(pane),
@@ -667,6 +722,9 @@ fn list_row(
         k,
         row()
             .key(format!("{}-row", path.to_string_lossy()))
+            .role("option")
+            .label(entry.name.clone())
+            .checked(selected)
             .w_full()
             .h(height)
             .px(ROW_PAD_X)
@@ -889,6 +947,9 @@ fn pane_scroll(pane: &Pane) -> El {
                 s.focus_pane_id(id);
                 s.pane_mut().clear_selection()
             })
+            .on_secondary_press(move |s: &mut Ui, point, _| {
+                actions::context_for(s, id, None, point)
+            })
             .on_wheel(move |s: &mut Ui, ev, _| {
                 if ev.mods.cmd || ev.mods.ctrl {
                     actions::zoom(s, wheel_zoom(ev.dy));
@@ -949,8 +1010,13 @@ fn grid(
     let key_prefix = pane.id;
     let kit = k.clone();
     let cfg = config.clone();
+    let selected_key = grid_selected_key(pane, columns, None);
+    let reveal = s.marquee.as_ref().is_none_or(|m| !m.active_in(pane.id));
     let rows = col()
         .key(format!("{}-grid-rows", pane.scroll_key_for()))
+        .role("listbox")
+        .label(pane.location.title())
+        .multiselectable(true)
         .w_full()
         .pt(GRID_PAD)
         .pb(GRID_PAD)
@@ -966,9 +1032,9 @@ fn grid(
                             .get(row_index * columns)
                             .and_then(|i| p.entries.get(*i))
                     })
-                    .map(|e| e.path.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                format!("gr{row_index}-{first}").into()
+                    .map(|e| grid_row_key(row_index, &e.path))
+                    .unwrap_or_else(|| format!("x{row_index}"));
+                first.into()
             },
             move |s: &Ui, row_index| {
                 let pane = s.find_pane(key_prefix).expect("pane");
@@ -985,9 +1051,11 @@ fn grid(
                 }
                 r
             },
-        );
+        )
+        .reveal_selected(reveal)
+        .virtual_selected_row(selected_key.as_deref());
     if count == 0 && !pane.loading {
-        return empty_state(pane, k);
+        return pane_scroll(pane).child(empty_state(pane, k));
     }
     marquee::attach(
         pane_scroll(pane),
@@ -1029,6 +1097,9 @@ fn grid_tile(
         k,
         col()
             .key(format!("tile-{}", path.to_string_lossy()))
+            .role("option")
+            .label(entry.name.clone())
+            .checked(selected)
             .w(layout.tile_w)
             .max_h(layout.tile_h)
             .padding(TILE_PAD)
@@ -1160,28 +1231,7 @@ fn system_icon_names(entry: &Entry) -> Vec<String> {
         return names;
     }
     if let Some(mime) = entry.mime.as_deref().filter(|m| !m.is_empty()) {
-        names.push(mime.replace('/', "-"));
-        let major = mime.split('/').next().unwrap_or("");
-        match major {
-            "image" | "video" | "audio" | "text" | "font" => {
-                names.push(format!("{major}-x-generic"))
-            }
-            _ => {}
-        }
-        if mime == "application/pdf" || mime.contains("document") || mime.contains("office") {
-            names.push("x-office-document".into());
-        }
-        if mime.contains("zip")
-            || mime.contains("tar")
-            || mime.contains("compress")
-            || mime.contains("rar")
-            || mime.contains("7z")
-        {
-            names.push("package-x-generic".into());
-        }
-        if mime.starts_with("application/") || mime.starts_with("inode/") {
-            names.push("application-x-generic".into());
-        }
+        return tally_core::xdg::mime_icons(mime);
     }
     names.push("text-x-generic".into());
     names
@@ -1197,17 +1247,16 @@ fn entry_visual(
     tile: bool,
 ) -> El {
     let thumb = pane.thumbnails.get(&entry.path).and_then(|i| i.as_ref());
-    if thumb.is_none() && !entry.is_dir_like() {
+    if !pane.thumbnails.contains_key(&entry.path) && !entry.is_dir_like() {
         s.services.request_thumbnail(
             s.id,
             entry.path.clone(),
             false,
-            config.thumbnails.policy,
-            config.thumbnails.max_file_mib,
-            tally_core::mounts::is_local(&entry.path),
+            &config.thumbnails,
+            (entry.size, entry.modified),
         );
     }
-    match thumb {
+    let visual = match thumb {
         Some(image) if tile => el()
             .size(size, size)
             .radius(k.radius.md)
@@ -1224,7 +1273,34 @@ fn entry_visual(
             .center()
             .child(entry_icon(s, entry, size, true)),
         None => entry_icon(s, entry, size, false),
+    };
+    if !config.views.show_emblems {
+        return visual;
     }
+    let (names, icon): (&[&str], &'static rune::Icon) = if entry.is_symlink() {
+        (&["emblem-symbolic-link"], &crate::lucide::LINK)
+    } else if entry.is_dir()
+        && s.drives
+            .iter()
+            .any(|d| d.mountpoint.as_ref() == Some(&entry.path))
+    {
+        (
+            &["drive-harddisk-symbolic", "drive-harddisk"],
+            &crate::lucide::HARD_DRIVE,
+        )
+    } else {
+        return visual;
+    };
+    let side = EMBLEM_SIZE.min(size * 0.6);
+    let badge = el()
+        .size(side, side)
+        .center()
+        .radius(k.radius.sm)
+        .fill(k.c.bg_deep)
+        .child(theme_glyph(s, names, icon, side, k.c.icon_muted));
+    el().size(size, size)
+        .child(visual)
+        .child(badge.absolute(0.0, size - side))
 }
 
 fn system_icon(s: &Ui, entry: &Entry, side: f32) -> Option<rune::Image> {
@@ -1383,7 +1459,7 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
         .child(text(message).font(k.ty.ui).color(k.c.text_muted))
 }
 
-fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, _focused: bool) -> El {
+fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
     let k = crate::view::kit_for(s, cx);
     let icon_size = config.miller_icon_size();
     let height = row_height(config.views.density, icon_size);
@@ -1413,8 +1489,16 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, _focused: bool)
                     .time_scale(1.0 / crate::view::ANIMATION_SPEED),
             )
         } else {
+            let selected_key = if active {
+                miller_selected_key(pane, index)
+            } else {
+                None
+            };
             let rows = col()
                 .key(format!("miller-{}-{index}-rows", pane.id))
+                .role("listbox")
+                .label(location.title())
+                .multiselectable(active)
                 .w_full()
                 .px(LIST_INSET)
                 .growth(GrowthSpec::default())
@@ -1423,7 +1507,9 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, _focused: bool)
                     height,
                     move |_s: &Ui, i| format!("miller-{pane_id}-{index}-{i}").into(),
                     move |s: &Ui, i| miller_row(s, pane_id, index, i, &kit, icon_size, height),
-                );
+                )
+                .reveal_selected(active)
+                .virtual_selected_row(selected_key.as_deref());
             background_drop(
                 col()
                     .w_full()
@@ -1431,6 +1517,9 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, _focused: bool)
                     .min_h(0.0)
                     .scroll(ScrollSpec {
                         stick_bottom: false,
+                    })
+                    .on_secondary_press(move |s: &mut Ui, point, _| {
+                        actions::context_for(s, pane_id, None, point)
                     })
                     .on_wheel(move |s: &mut Ui, ev, _| {
                         if ev.mods.cmd || ev.mods.ctrl {
@@ -1441,7 +1530,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, _focused: bool)
                         }
                     }),
                 pane_id,
-                location.native_path().map(Path::to_path_buf),
+                location.transfer_destination(),
             )
             .child(rows)
         };
@@ -1571,6 +1660,9 @@ fn miller_row(
         k,
         row()
             .key(format!("miller-row-{pane_id}-{column_index}-{index}"))
+            .role("option")
+            .label(entry.name.clone())
+            .checked(selected)
             .w_full()
             .h(height)
             .px(ROW_PAD_X)
@@ -1680,8 +1772,13 @@ fn grid_grouped(
     let source = grid_rows.clone();
     let source_key = grid_rows.clone();
     let heights = grid_rows.clone();
+    let selected_key = grid_selected_key(pane, layout.columns, Some(&grid_rows));
+    let reveal = s.marquee.as_ref().is_none_or(|m| !m.active_in(pane.id));
     let rows = col()
         .key(format!("{}-grid-rows", pane.scroll_key_for()))
+        .role("listbox")
+        .label(pane.location.title())
+        .multiselectable(true)
         .w_full()
         .growth(GrowthSpec::default())
         .virtual_rows(
@@ -1721,7 +1818,9 @@ fn grid_grouped(
             Some(GridRow::Group(_)) => GROUP_HEADER_HEIGHT,
             Some(GridRow::Tiles(_)) => layout.tile_h + GRID_ROW_GAP,
             None => 0.0,
-        });
+        })
+        .reveal_selected(reveal)
+        .virtual_selected_row(selected_key.as_deref());
     marquee::attach(
         pane_scroll(pane),
         rows,

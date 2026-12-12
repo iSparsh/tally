@@ -36,6 +36,8 @@ regex.workspace = true
 walkdir.workspace = true
 png = "0.18"
 resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts"] }
+globset = "0.4"
+blocking = "1"
 
 [dev-dependencies]
 flate2.workspace = true

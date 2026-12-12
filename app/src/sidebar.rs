@@ -11,7 +11,6 @@ use crate::state::{Dialog, DropSite, SpringTarget, Ui};
 
 const ROW_HEIGHT: f32 = 32.0;
 const DRIVE_ROW_HEIGHT: f32 = 44.0;
-const TRASH_KEY: &str = "trash";
 const ICON_SIZE: f32 = 16.0;
 
 #[derive(Clone, Copy)]
@@ -81,6 +80,16 @@ fn section(s: &Ui, title: &str, key: &'static str) -> SidebarSection {
         })
 }
 
+fn spring_section(s: &Ui, key: &'static str, section: SidebarSection, k: &Kit) -> El {
+    let el = section.build(k);
+    if !s.collapsed_sections.contains(key) {
+        return el;
+    }
+    el.on_drop_hover_within(move |s: &mut Ui, over, tx| {
+        actions::spring_hover(s, SpringTarget::Section(key), over, tx)
+    })
+}
+
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = crate::view::kit_for(s, cx);
     let config = s.services.config();
@@ -137,7 +146,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         current,
         ROW_HEIGHT,
     ));
-    sidebar = sidebar.section(places);
+    sidebar = sidebar.child(spring_section(s, "places", places, k));
 
     if config.appearance.sidebar_tree
         && let Some(_tree) = &s.folder_tree
@@ -156,7 +165,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .h(280.0)
         .w_full();
         let section = section(s, "Folders", "folders").row(tree_el);
-        sidebar = sidebar.section(section);
+        sidebar = sidebar.child(spring_section(s, "folders", section, k));
     }
 
     if !s.bookmarks.is_empty() {
@@ -173,7 +182,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 ROW_HEIGHT,
             ));
         }
-        sidebar = sidebar.section(pins);
+        sidebar = sidebar.child(spring_section(s, "pins", pins, k));
     }
 
     let listed: Vec<&Drive> = s
@@ -186,7 +195,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         for drive in listed {
             drives = drives.row(drive_row(k, s, drive, current));
         }
-        sidebar = sidebar.section(drives);
+        sidebar = sidebar.child(spring_section(s, "drives", drives, k));
     }
 
     if config.appearance.show_network {
@@ -208,11 +217,25 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 uri: uri.clone(),
                 label: name.clone(),
             };
-            remote = remote.row(nav_row_selected(
-                k, s, name, REMOTE, &location, current, ROW_HEIGHT,
-            ));
+            let button = disconnect_button(k, s, uri);
+            let menu = location.clone();
+            remote = remote.row(
+                with_glyph(SidebarRow::new(name), s, k, REMOTE)
+                    .height(ROW_HEIGHT)
+                    .selected(current.same_folder(&location))
+                    .trailing(row().child(button))
+                    .on_select(move |s: &mut Ui, tx| {
+                        s.navigate(location.clone());
+                        tx.blur();
+                    })
+                    .build(k)
+                    .on_secondary_press(move |s: &mut Ui, point, _| {
+                        actions::place_context(s, menu.clone(), point)
+                    })
+                    .key(format!("mount-{uri}")),
+            );
         }
-        sidebar = sidebar.section(remote);
+        sidebar = sidebar.child(spring_section(s, "remote", remote, k));
     }
 
     col()
@@ -239,10 +262,11 @@ fn place_icon(label: &str) -> Glyph {
 }
 
 fn drive_subtitle(drive: &Drive) -> String {
-    match (drive.mountpoint.is_some(), drive.free) {
+    match (drive.mounted(), drive.free) {
         (true, Some(free)) => format!("{} free", tally_core::entry::format_size(free)),
+        (true, None) if drive.root_uri().is_some() => drive.subtitle(),
         (true, None) => drive.fstype.clone(),
-        (false, _) if drive.luks => "Locked".into(),
+        (false, _) if drive.locked() => "Locked".into(),
         (false, _) => "Not mounted".into(),
     }
 }
@@ -290,44 +314,48 @@ enum DropTarget {
 }
 
 fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
-    let spring = match &target {
-        DropTarget::None => return row,
-        DropTarget::Trash => SpringTarget::Section(TRASH_KEY.into()),
-        DropTarget::Folder(path) => SpringTarget::Folder(path.clone(), DropSite::Sidebar),
-    };
-    let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
-    let hover = spring.clone();
-    let feedback = match &target {
-        DropTarget::Folder(path) => Some(path.clone()),
-        _ => None,
-    };
-    let row = match &target {
+    match &target {
+        DropTarget::None => row,
+        DropTarget::Trash => {
+            let row = row
+                .on_drop_hover(|s: &mut Ui, over, _| s.trash_hovered = over)
+                .on_drop_files(|s: &mut Ui, files, _| {
+                    s.trash_hovered = false;
+                    actions::drop_to_trash(s, files);
+                })
+                .drop_feedback(|_: &Ui, _| DropFeedback::new(Some(rune::DragOperation::Move)));
+            if s.trash_hovered {
+                row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
+            } else {
+                row
+            }
+        }
         DropTarget::Folder(path) => {
+            let spring = SpringTarget::Folder(path.clone(), DropSite::Sidebar);
+            let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
+            let hover = spring;
             let path = path.clone();
             let refuse = path.clone();
-            row.accepts_drag(move |_: &Ui, paths| {
-                !paths
-                    .iter()
-                    .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
-            })
-            .on_drop_files(move |s: &mut Ui, files, tx| {
-                actions::drop_into(s, path.clone(), files, tx.drag_mods())
-            })
+            let feedback = path.clone();
+            let row = row
+                .accepts_drag(move |_: &Ui, paths| {
+                    !paths
+                        .iter()
+                        .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
+                })
+                .on_drop_files(move |s: &mut Ui, files, tx| {
+                    actions::drop_into(s, path.clone(), files, tx.drag_mods())
+                })
+                .on_drop_hover(move |s: &mut Ui, over, tx| {
+                    actions::spring_hover(s, hover.clone(), over, tx)
+                })
+                .drop_feedback(move |s: &Ui, info| actions::drop_feedback(s, &feedback, info));
+            if hot {
+                row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
+            } else {
+                row
+            }
         }
-        _ => row.on_drop_files(|s: &mut Ui, files, _| actions::drop_to_trash(s, files)),
-    };
-    let row = row
-        .on_drop_hover(move |s: &mut Ui, over, tx| {
-            actions::spring_hover(s, hover.clone(), over, tx)
-        })
-        .drop_feedback(move |s: &Ui, info| match &feedback {
-            Some(dest) => actions::drop_feedback(s, dest, info),
-            None => DropFeedback::new(Some(rune::DragOperation::Move)),
-        });
-    if hot {
-        row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
-    } else {
-        row
     }
 }
 
@@ -344,13 +372,22 @@ fn eject_button(s: &Ui) -> IconButton {
 }
 
 fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
-    let selected = drive
-        .mountpoint
-        .as_ref()
-        .is_some_and(|p| current.native_path().is_some_and(|c| c == p));
-    let mounted = drive.mountpoint.is_some();
+    let selected = match drive.root_uri() {
+        Some(root) => match current {
+            Location::Remote { uri, .. } => tally_core::mounts::root_covers(root, uri),
+            _ => false,
+        },
+        None => drive
+            .mountpoint
+            .as_ref()
+            .is_some_and(|p| current.native_path().is_some_and(|c| c == p)),
+    };
+    let mounted = drive.mounted();
     let tip = {
         let mut lines = vec![drive.subtitle()];
+        if drive.root_uri().is_some() {
+            lines.insert(0, drive.name.clone());
+        }
         if let Some(mountpoint) = &drive.mountpoint {
             lines.push(format!("Mounted at {}", mountpoint.display()));
         }
@@ -363,7 +400,7 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
         }
         lines.join("\n")
     };
-    let icon = if drive.luks && !mounted {
+    let icon = if drive.locked() {
         LOCKED
     } else if drive.can_eject() {
         REMOVABLE
@@ -381,15 +418,25 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
             tx.blur();
         });
     sidebar_row = with_centered_glyph(sidebar_row, s, k, icon, selected);
-    if drive.can_eject() && mounted {
+    if let Some(root) = drive.root_uri() {
+        if drive.can_disconnect() {
+            sidebar_row = sidebar_row.trailing(row().child(disconnect_button(k, s, root)));
+        }
+    } else if drive.can_eject() && mounted {
         let target = drive.clone();
+        let working = s.drive_busy.contains(&drive.device);
         sidebar_row = sidebar_row.trailing(
             row().child(
                 eject_button(s)
                     .variant(IconButtonVariant::GhostMuted)
-                    .help("Eject drive")
+                    .help(if working {
+                        "Ejecting…"
+                    } else {
+                        "Eject drive"
+                    })
                     .on_press(move |s: &mut Ui| actions::request_eject(s, target.clone()))
-                    .build(k),
+                    .build(k)
+                    .disabled(working),
             ),
         );
     }
@@ -402,13 +449,51 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
     let target = drive
         .mountpoint
         .as_ref()
-        .filter(|p| !drive.read_only && tally_core::mounts::writable(p))
+        .filter(|_| !drive.read_only && drive.writable)
         .map_or(DropTarget::None, |p| DropTarget::Folder(p.clone()));
     drop_target(k, s, built, target)
 }
 
+fn disconnect_button(k: &Kit, s: &Ui, uri: &str) -> El {
+    let working = s.remote_busy.contains(uri);
+    let target = uri.to_owned();
+    eject_button(s)
+        .variant(IconButtonVariant::GhostMuted)
+        .help(if working {
+            "Disconnecting…"
+        } else {
+            "Disconnect"
+        })
+        .on_press(move |s: &mut Ui| disconnect(s, target.clone()))
+        .build(k)
+        .disabled(working)
+}
+
+pub fn disconnect(s: &mut Ui, uri: String) {
+    let services = s.services.clone();
+    let window = s.id;
+    if !s.remote_busy.insert(uri.clone()) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = tally_core::remote::unmount(&uri).map_err(|e| e.to_string());
+        services.refresh_places();
+        services.push(
+            window,
+            crate::services::Event::DisconnectDone { uri, result },
+        );
+    });
+}
+
 pub fn open_drive(s: &mut Ui, drive: Drive) {
-    if drive.luks && drive.mountpoint.is_none() {
+    if let Some(root) = drive.root_uri().map(str::to_owned) {
+        s.navigate(Location::Remote {
+            uri: root,
+            label: drive.name.clone(),
+        });
+        return;
+    }
+    if drive.locked() {
         s.dialog = Some(Dialog::Unlock {
             drive,
             edit: rune::TextEdit::new(""),

@@ -2,8 +2,8 @@
 Type=Application
 Name=Tally
 Comment=A fast, native file manager
-Exec=tally %U
-TryExec=tally
+Exec=@TALLY_DESKTOP_EXEC@ %U
+TryExec=@TALLY_TRYEXEC@
 Icon=dev.tally.Tally
 Terminal=false
 Categories=System;FileManager;FileTools;
