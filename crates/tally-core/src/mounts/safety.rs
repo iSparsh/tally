@@ -535,7 +535,7 @@ fn selected_busy(volume: &VolumeFacts, roots: &[PathBuf], table: &MountTable) ->
 }
 
 fn others_busy(volumes: &[&VolumeFacts], table: &MountTable) -> Vec<BusyRoot> {
-    volumes
+    let mut roots: Vec<_> = volumes
         .iter()
         .flat_map(|volume| {
             volume_roots(volume, table)
@@ -543,11 +543,13 @@ fn others_busy(volumes: &[&VolumeFacts], table: &MountTable) -> Vec<BusyRoot> {
                 .map(|root| busy_root(&root, volume, RootKind::Sibling, table))
                 .collect::<Vec<_>>()
         })
-        .collect()
+        .collect();
+    roots.sort_by(|left, right| left.path.cmp(&right.path));
+    roots
 }
 
 fn nested_busy(root: &Path, table: &MountTable) -> Vec<BusyRoot> {
-    table
+    let mut roots: Vec<_> = table
         .under(root)
         .into_iter()
         .map(|record| BusyRoot {
@@ -557,7 +559,9 @@ fn nested_busy(root: &Path, table: &MountTable) -> Vec<BusyRoot> {
             kind: RootKind::Nested,
             system: protected_mount(&record.mountpoint),
         })
-        .collect()
+        .collect();
+    roots.sort_by(|left, right| left.path.cmp(&right.path));
+    roots
 }
 
 fn busy_root(root: &Path, volume: &VolumeFacts, kind: RootKind, table: &MountTable) -> BusyRoot {
