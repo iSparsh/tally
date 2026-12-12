@@ -973,7 +973,6 @@ pub enum GlanceContent {
 pub struct ToastState {
     pub title: String,
     pub detail: Option<String>,
-    pub created: Instant,
 }
 
 #[derive(Default)]
@@ -1101,7 +1100,8 @@ pub struct Ui {
     pub jobs: Vec<JobView>,
     pub conflicts: Vec<(u64, Conflict, Sender<ConflictChoice>, bool)>,
     pub conflict_default: Option<ConflictChoice>,
-    pub toasts: Vec<ToastState>,
+    pub toasts: rune_kit::ToastStack<ToastState>,
+    pub toast_clock: Instant,
     pub chooser: Option<ChooserState>,
     pub chooser_request: Option<u64>,
     pub icon_size: Option<f32>,
@@ -1258,7 +1258,8 @@ impl Ui {
             jobs: Vec::new(),
             conflicts: Vec::new(),
             conflict_default: None,
-            toasts: Vec::new(),
+            toasts: Default::default(),
+            toast_clock: Instant::now(),
             chooser,
             chooser_request,
             icon_size: None,

@@ -110,21 +110,15 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         glance.zoom.poll(now, tx);
         changed = true;
     }
-    if s.toasts
-        .iter()
-        .any(|t| t.created.elapsed() > Duration::from_secs(5))
-    {
-        s.toasts
-            .retain(|t| t.created.elapsed() <= Duration::from_secs(5));
-        changed = true;
-    }
-    if let Some(delay) = s
-        .toasts
-        .iter()
-        .map(|t| Duration::from_secs(5).saturating_sub(t.created.elapsed()))
-        .min()
-    {
-        tx.wake_after(delay);
+    if let Some(due) = s.toasts.next_due() {
+        let clock = s.toast_clock.elapsed().as_secs_f64();
+        if due <= clock {
+            let _ = s.toasts.step(rune_kit::ToastEvent::Tick { now: clock });
+            changed = true;
+        }
+        if let Some(next) = s.toasts.next_due() {
+            tx.wake_after(Duration::from_secs_f64((next - clock).max(0.0)));
+        }
     }
     if let Some(edit) = &s.location_edit {
         if s.location_suggest_query.as_deref() != Some(edit.text.as_str()) {

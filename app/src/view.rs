@@ -790,36 +790,23 @@ fn operations_popover(s: &Ui, k: &Kit) -> El {
 }
 
 fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
-    if s.toasts.is_empty() {
+    if s.toasts.entries().is_empty() {
         return;
     }
-    let mut card = col().w(340.0).gap(6.0).items_end();
-    for toast in &s.toasts {
-        let mut item = col()
-            .w_full()
-            .padding(10.0)
-            .gap(2.0)
-            .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted)
-            .shadow(8.0, 24.0, k.c.scrim.alpha(0.3))
-            .child(
-                text(toast.title.clone())
-                    .font(k.ty.text_small_medium)
-                    .color(k.c.text_base),
-            );
-        if let Some(detail) = &toast.detail {
-            item = item.child(
-                text(detail.clone())
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted)
-                    .max_lines(3),
-            );
+    let mut region = rune_kit::ToastRegion::new();
+    for entry in s.toasts.entries() {
+        let id = entry.id;
+        let mut toast = rune_kit::Toast::new(format!("toast-{id}"), entry.options.title.clone())
+            .on_close(move |s: &mut Ui| {
+                let _ = s.toasts.step(rune_kit::ToastEvent::Dismissed {
+                    id: Some(id),
+                    now: s.toast_clock.elapsed().as_secs_f64(),
+                });
+            });
+        if let Some(detail) = &entry.options.detail {
+            toast = toast.description(detail.clone());
         }
-        card = card.child(item);
+        region = region.toast(toast.build(k));
     }
-    layer.push(card.absolute(
-        (s.window_size[0] - 360.0).max(8.0),
-        (s.window_size[1] - 32.0 - 60.0 * s.toasts.len() as f32).max(40.0),
-    ));
+    layer.push(region.build(k));
 }

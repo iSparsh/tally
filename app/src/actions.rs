@@ -12,6 +12,8 @@ use crate::menus::ContextMenuState;
 use crate::services::Operation;
 
 pub const SPRING_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
+const TOAST_SECONDS: f64 = 5.0;
+const TOAST_LIMIT: usize = 4;
 const NAME_MAX_BYTES: usize = 255;
 use crate::state::{
     Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive, SpringTarget,
@@ -765,12 +767,22 @@ pub fn track_job(ui: &mut Ui, id: u64, label: &str) {
 }
 
 pub fn toast(ui: &mut Ui, title: &str, detail: Option<String>) {
-    ui.toasts.push(crate::state::ToastState {
-        title: title.into(),
-        detail,
-        created: std::time::Instant::now(),
+    let now = ui.toast_clock.elapsed().as_secs_f64();
+    let _ = ui.toasts.step(rune_kit::ToastEvent::Shown {
+        key: format!("{title}\0{}", detail.as_deref().unwrap_or_default()),
+        options: crate::state::ToastState {
+            title: title.into(),
+            detail,
+        },
+        secs: Some(TOAST_SECONDS),
+        now,
     });
-    ui.toasts.truncate(4);
+    if ui.toasts.entries().len() > TOAST_LIMIT {
+        let id = ui.toasts.entries()[0].id;
+        let _ = ui
+            .toasts
+            .step(rune_kit::ToastEvent::Dismissed { id: Some(id), now });
+    }
 }
 
 pub fn set_search_scope(ui: &mut Ui, scope: TypingMode) {
