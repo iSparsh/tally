@@ -168,15 +168,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('w') {
-        if mods.alt {
-            let tab = s.tab_mut();
-            if tab.panes.len() > 1 {
-                tab.panes.truncate(1);
-                tab.active = 0;
-            }
-        } else {
-            actions::run_command(s, "close-tab");
-        }
+        actions::run_command(s, if mods.alt { "close-pane" } else { "close-tab" });
         return true;
     }
     if ev.is_command('n') {
