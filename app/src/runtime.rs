@@ -628,6 +628,7 @@ fn handle_event(
             }
             OpEvent::Done { report, .. } => {
                 crate::clipboard::finished(id, &report, tx);
+                s.cancelling_jobs.remove(&id);
                 let failed = !report.failed.is_empty();
                 s.conflict_default = None;
                 s.conflicts.retain(|(job, ..)| *job != id);

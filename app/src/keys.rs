@@ -73,6 +73,11 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.focus = FocusArea::View;
         return true;
     }
+    if s.operations_open && matches!(&ev.key, Key::Escape) {
+        s.operations_open = false;
+        s.focus = FocusArea::View;
+        return true;
+    }
     if let Some(settings) = &s.settings {
         let recording = settings.recorders.values().any(|r| r.is_recording());
         if matches!(&ev.key, Key::Escape) || (!recording && command_shortcut(s, ev, tx, "settings"))

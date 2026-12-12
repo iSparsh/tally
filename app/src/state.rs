@@ -64,6 +64,13 @@ pub enum FocusArea {
     Search,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OperationsAnchor {
+    #[default]
+    Toolbar,
+    Sidebar,
+}
+
 #[derive(Clone, Debug)]
 pub enum Row {
     Group(String),
@@ -1119,6 +1126,8 @@ pub struct Ui {
     pub menus: crate::menus::Menus,
     pub settings: Option<crate::settings::SettingsState>,
     pub operations_open: bool,
+    pub operations_anchor: OperationsAnchor,
+    pub cancelling_jobs: HashSet<u64>,
     pub jobs: Vec<JobView>,
     pub conflicts: Vec<(u64, Conflict, Sender<ConflictChoice>, bool)>,
     pub conflict_default: Option<ConflictChoice>,
@@ -1293,6 +1302,8 @@ impl Ui {
             menus: crate::menus::Menus::default(),
             settings: None,
             operations_open: false,
+            operations_anchor: OperationsAnchor::Toolbar,
+            cancelling_jobs: HashSet::new(),
             jobs: Vec::new(),
             conflicts: Vec::new(),
             conflict_default: None,

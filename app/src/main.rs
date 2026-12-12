@@ -14,6 +14,7 @@ mod keys;
 mod lucide;
 mod marquee;
 mod menus;
+mod operations_ui;
 mod palette;
 mod portal;
 mod preview;
