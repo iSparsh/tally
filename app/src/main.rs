@@ -77,6 +77,7 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--portal-only" || a == "--portal") {
+        let _ = std::env::set_current_dir("/");
         if let Err(e) = portal::run_daemon() {
             eprintln!("tally portal: {e}");
             std::process::exit(1);
