@@ -1,12 +1,13 @@
 use gio::prelude::*;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
 use crate::location::{Location, uri_to_path};
 
 const MIME_SNIFF_BYTES: usize = 4096;
+const NEUTRAL_DIR: &str = "/";
 
 #[derive(Clone, Debug, Default)]
 pub struct UserDirs {
@@ -309,19 +310,26 @@ pub fn open_terminal(path: &Path, configured: &str) -> Result<()> {
         .unwrap_or("");
     match name {
         "gnome-terminal" | "kgx" | "ptyxis" => {
-            cmd.arg("--working-directory").arg(path);
+            cmd.current_dir(NEUTRAL_DIR)
+                .arg("--working-directory")
+                .arg(path);
         }
         "konsole" => {
-            cmd.arg("--workdir").arg(path);
+            cmd.current_dir(NEUTRAL_DIR).arg("--workdir").arg(path);
         }
         "xfce4-terminal" => {
-            cmd.arg("--working-directory").arg(path);
+            cmd.current_dir(NEUTRAL_DIR)
+                .arg("--working-directory")
+                .arg(path);
         }
         "kitty" => {
-            cmd.arg("--directory").arg(path);
+            cmd.current_dir(NEUTRAL_DIR).arg("--directory").arg(path);
         }
         "wezterm" => {
-            cmd.arg("start").arg("--cwd").arg(path);
+            cmd.current_dir(NEUTRAL_DIR)
+                .arg("start")
+                .arg("--cwd")
+                .arg(path);
         }
         "foot" | "alacritty" | "ghostty" | "xterm" | "x-terminal-emulator" => {
             cmd.current_dir(path);
@@ -330,11 +338,7 @@ pub fn open_terminal(path: &Path, configured: &str) -> Result<()> {
             cmd.current_dir(path);
         }
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("launching {program}"))?;
+    crate::process::spawn_detached(&mut cmd).with_context(|| format!("launching {program}"))?;
     Ok(())
 }
 
@@ -350,6 +354,7 @@ pub fn run_in_terminal(path: &Path, configured: &str) -> Result<()> {
     let program = parts.remove(0);
     let mut cmd = Command::new(&program);
     cmd.args(&parts);
+    cmd.current_dir(path.parent().unwrap_or_else(|| Path::new(NEUTRAL_DIR)));
     let name = Path::new(&program)
         .file_name()
         .and_then(|n| n.to_str())
@@ -365,21 +370,15 @@ pub fn run_in_terminal(path: &Path, configured: &str) -> Result<()> {
             cmd.arg("-e").arg(path);
         }
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    crate::process::spawn_detached(&mut cmd)?;
     Ok(())
 }
 
 pub fn run_program(path: &Path) -> Result<()> {
-    let cwd = path.parent().unwrap_or_else(|| Path::new("/"));
-    Command::new(path)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    let cwd = path.parent().unwrap_or_else(|| Path::new(NEUTRAL_DIR));
+    let mut cmd = Command::new(path);
+    cmd.current_dir(cwd);
+    crate::process::spawn_detached(&mut cmd)
         .with_context(|| format!("running {}", path.display()))?;
     Ok(())
 }
@@ -443,14 +442,9 @@ pub fn scripts() -> Vec<Script> {
 }
 
 pub fn run_script(script: &Script, paths: &[PathBuf], cwd: &Path) -> Result<()> {
-    Command::new(&script.path)
-        .args(paths)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("running {}", script.name))?;
+    let mut cmd = Command::new(&script.path);
+    cmd.args(paths).current_dir(cwd);
+    crate::process::spawn_detached(&mut cmd).with_context(|| format!("running {}", script.name))?;
     Ok(())
 }
 
@@ -468,6 +462,61 @@ pub fn location_for_bookmark(bookmark: &Bookmark) -> Location {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    fn terminal(dir: &Path, name: &str, record: &Path) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\npwd -P > \"{}\"\n", record.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn recorded(record: &Path) -> PathBuf {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(record) {
+                return PathBuf::from(text.trim());
+            }
+            assert!(Instant::now() < deadline, "the launcher did not run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn terminals_that_take_a_folder_ignore_the_launcher_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let record = dir.path().join("cwd");
+        let program = terminal(dir.path(), "kitty", &record);
+        open_terminal(&folder, program.to_str().unwrap()).unwrap();
+        assert_eq!(recorded(&record), Path::new(NEUTRAL_DIR));
+    }
+
+    #[test]
+    fn terminals_that_run_in_place_use_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let record = dir.path().join("cwd");
+        let program = terminal(dir.path(), "foot", &record);
+        open_terminal(&folder, program.to_str().unwrap()).unwrap();
+        assert_eq!(recorded(&record), folder.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn running_a_program_uses_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("cwd");
+        let program = terminal(dir.path(), "program", &record);
+        run_program(&program).unwrap();
+        assert_eq!(recorded(&record), dir.path().canonicalize().unwrap());
+    }
 
     #[test]
     fn identifies_content_without_a_file_extension() {
