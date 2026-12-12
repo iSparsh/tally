@@ -323,6 +323,7 @@ pub struct Services {
     choosers: ChooserLinks,
     refresh: Sender<()>,
     desktop: RwLock<tally_core::mounts::DesktopVolumes>,
+    volume_roots: RwLock<Vec<PathBuf>>,
     wakers: Mutex<HashMap<u64, rune::Waker>>,
     dirty: Mutex<HashSet<u64>>,
     images: OnceLock<rune::ImageCache>,
@@ -351,6 +352,7 @@ pub struct History {
 
 #[derive(Clone)]
 pub struct OpControl {
+    roots: Arc<[PathBuf]>,
     window: u64,
     pub cancel: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
@@ -584,6 +586,7 @@ impl Services {
             choosers: ChooserLinks::default(),
             refresh,
             desktop: Default::default(),
+            volume_roots: Default::default(),
             wakers: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
             images: OnceLock::new(),
@@ -699,6 +702,17 @@ impl Services {
                         }
                     }
                     let remote = volumes.remote;
+                    *worker.volume_roots.write() = drives
+                        .iter()
+                        .filter_map(|drive| {
+                            drive
+                                .mountpoint
+                                .clone()
+                                .or_else(|| drive.root_uri().map(PathBuf::from))
+                        })
+                        .filter(|root| root != Path::new("/"))
+                        .chain(remote.iter().map(|(_, uri)| PathBuf::from(uri)))
+                        .collect();
                     let bookmarks = tally_core::xdg::read_bookmarks();
                     for window in windows {
                         worker.push(
@@ -1292,6 +1306,7 @@ impl Services {
         self.op_controls.lock().insert(
             id,
             OpControl {
+                roots: operation.affected_roots(&self.volume_roots.read()),
                 window,
                 cancel: Arc::new(AtomicBool::new(false)),
                 paused: Arc::new(AtomicBool::new(false)),
@@ -1573,6 +1588,7 @@ impl Services {
             .get(&id)
             .cloned()
             .unwrap_or(OpControl {
+                roots: Arc::default(),
                 window,
                 cancel: Arc::new(AtomicBool::new(false)),
                 paused: Arc::new(AtomicBool::new(false)),

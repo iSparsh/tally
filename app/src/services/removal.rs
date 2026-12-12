@@ -176,6 +176,17 @@ impl Removals {
 }
 
 impl Operation {
+    pub(super) fn affected_roots(&self, roots: &[PathBuf]) -> Arc<[PathBuf]> {
+        if matches!(self, Self::History { .. }) {
+            return Arc::default();
+        }
+        roots
+            .iter()
+            .filter(|root| self.touches(root))
+            .cloned()
+            .collect()
+    }
+
     fn touches(&self, root: &Path) -> bool {
         let covered = |path: &PathBuf| {
             if root.is_absolute() {
@@ -208,6 +219,13 @@ impl Operation {
 }
 
 impl Services {
+    pub fn volume_in_use(&self, root: &Path) -> bool {
+        self.op_controls
+            .lock()
+            .values()
+            .any(|control| control.roots.iter().any(|path| path == root))
+    }
+
     pub fn removal_waiting(&self, key: &Path) -> bool {
         self.removals.lock().0.get(key).is_some_and(|t| !t.started)
     }
@@ -324,6 +342,22 @@ mod tests {
             paths: vec![source.into()],
             dest: dest.into(),
         }
+    }
+
+    #[test]
+    fn queued_copy_tracks_both_endpoints_before_progress_arrives() {
+        let roots = [
+            "/media/photos",
+            "/media/photos-old",
+            "sftp://box/data/",
+            "sftp://box/databank/",
+        ]
+        .map(PathBuf::from);
+        let job = copy("/media/photos/trip", "sftp://box/data/uploads");
+        assert_eq!(
+            &*job.affected_roots(&roots),
+            &[roots[0].clone(), roots[2].clone()]
+        );
     }
 
     #[test]

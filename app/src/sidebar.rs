@@ -311,20 +311,22 @@ pub(crate) fn drive_has_active_job(s: &Ui, drive: &Drive) -> bool {
     let Some(mount) = &drive.mountpoint else {
         return false;
     };
-    s.jobs
-        .iter()
-        .any(|job| job.running && job.progress.current.starts_with(mount))
+    s.services.volume_in_use(mount)
+        || s.jobs
+            .iter()
+            .any(|job| job.running && job.progress.current.starts_with(mount))
 }
 
 pub(crate) fn remote_has_active_job(s: &Ui, uri: &str) -> bool {
-    s.jobs.iter().any(|job| {
-        job.running
-            && job
-                .progress
-                .current
-                .to_str()
-                .is_some_and(|current| tally_core::mounts::root_covers(uri, current))
-    })
+    s.services.volume_in_use(Path::new(uri))
+        || s.jobs.iter().any(|job| {
+            job.running
+                && job
+                    .progress
+                    .current
+                    .to_str()
+                    .is_some_and(|current| tally_core::mounts::root_covers(uri, current))
+        })
 }
 
 fn drive_condition(
