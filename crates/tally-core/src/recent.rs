@@ -65,6 +65,19 @@ pub fn list_entries() -> Result<Vec<Entry>> {
     Ok(out)
 }
 
+pub fn merge_folders(entries: &mut Vec<Entry>, folders: Vec<(PathBuf, SystemTime)>) {
+    for (path, visited) in folders {
+        if !path.is_dir() || entries.iter().any(|e| e.path == path) {
+            continue;
+        }
+        let mut entry = Entry::from_path(&path, true);
+        entry.modified = Some(visited);
+        entry.real_path = Some(path);
+        entries.push(entry);
+    }
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.modified));
+}
+
 pub fn parse(text: &str) -> Result<Vec<RecentItem>> {
     let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);

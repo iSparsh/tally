@@ -6,7 +6,38 @@ use tally_core::config::TypingMode;
 use tally_core::location::Location;
 
 use crate::actions;
+
+pub const TOOLBAR_HEIGHT: f32 = 40.0;
+const DIVIDER_HEIGHT: f32 = 16.0;
+const CRUMB_CHEVRON: f32 = 12.0;
+const STATUS_HEIGHT: f32 = 24.0;
+const STATUS_PAD_X: f32 = 12.0;
+const VIEW_SWITCH_MIN_WIDTH: f32 = 960.0;
+const VIEW_SEGMENT: [f32; 2] = [28.0, 24.0];
+const FREE_SPACE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 use crate::state::{FocusArea, Ui};
+
+fn view_switch(s: &Ui, k: &Kit) -> El {
+    use tally_core::config::ViewMode;
+    const VIEWS: [(ViewMode, &str, &str); 3] = [
+        (ViewMode::Grid, "Grid", "Ctrl+1"),
+        (ViewMode::List, "List", "Ctrl+2"),
+        (ViewMode::Miller, "Columns", "Ctrl+3"),
+    ];
+    let items: Vec<(&str, &'static rune::Icon)> = VIEWS
+        .iter()
+        .map(|(view, label, _)| (*label, crate::menus::view_icon(*view)))
+        .collect();
+    let selected = VIEWS.iter().position(|(view, _, _)| *view == s.pane().view);
+    let mut control = rune_kit::SegmentedControl::icons_only(&items, selected)
+        .label("View")
+        .segment_size(VIEW_SEGMENT[0], VIEW_SEGMENT[1])
+        .on_pick(|s: &mut Ui, i, _| actions::set_view(s, VIEWS[i].0));
+    for (i, (_, label, shortcut)) in VIEWS.iter().enumerate() {
+        control = control.help(i, *label).shortcut(i, *shortcut);
+    }
+    control.build(k)
+}
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
     let k = crate::view::kit_for(s, cx);
@@ -15,7 +46,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
     let mut bar = row()
         .key("toolbar")
         .w_full()
-        .h(40.0)
+        .h(TOOLBAR_HEIGHT)
         .px(8.0)
         .gap(4.0)
         .items_center()
@@ -29,6 +60,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             .position(|item| matches!(item, tally_core::config::ToolbarItem::Sort))
             .unwrap_or(order.len());
         order.insert(at, tally_core::config::ToolbarItem::EmptyTrash);
+    }
+    if !order.contains(&tally_core::config::ToolbarItem::Preview) {
+        order.push(tally_core::config::ToolbarItem::Preview);
     }
     for item in &order {
         bar = match item {
@@ -79,7 +113,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     bar
                 }
             }
-            tally_core::config::ToolbarItem::Location => bar.child(location_bar(s, k)),
+            tally_core::config::ToolbarItem::Location => bar.child(
+                row()
+                    .key("location-slot")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .items_center()
+                    .child(location_bar(s, k)),
+            ),
             tally_core::config::ToolbarItem::Search => {
                 if s.search_open {
                     bar.child(search_field(s, k))
@@ -131,17 +172,28 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     bar
                 } else {
                     display_shown = true;
+                    let switch = config.appearance.show_view_switch
+                        && s.window_size[0] >= VIEW_SWITCH_MIN_WIDTH;
+                    let bar = if switch {
+                        bar.child(view_switch(s, k))
+                    } else {
+                        bar
+                    };
                     if config.appearance.show_sort_button || config.appearance.show_view_switch {
-                        bar.child(crate::menus::display_trigger(s, k, layer))
+                        bar.child(crate::menus::display_trigger(s, k, layer, switch))
                     } else {
                         bar
                     }
                 }
             }
             tally_core::config::ToolbarItem::Operations => {
-                let visible = s.jobs.iter().any(|j| j.running)
-                    || config.appearance.operations_button
-                        != tally_core::config::OperationsButton::Never;
+                let visible = match config.appearance.operations_button {
+                    tally_core::config::OperationsButton::Always => true,
+                    tally_core::config::OperationsButton::Busy => {
+                        s.operations_open || s.jobs.iter().any(|j| j.running)
+                    }
+                    tally_core::config::OperationsButton::Never => false,
+                };
                 if visible {
                     let busy = s.jobs.iter().any(|j| j.running);
                     bar.child(
@@ -165,6 +217,21 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             }
             tally_core::config::ToolbarItem::Menu => {
                 bar.child(crate::menus::main_trigger(s, k, layer))
+            }
+            tally_core::config::ToolbarItem::Preview => {
+                if s.chooser.is_none() || crate::view::preview_fits(s) {
+                    bar.child(
+                        IconButton::new(&icons::LAYOUT_RIGHT)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .help("Toggle preview")
+                            .shortcut("F8")
+                            .pressed(s.preview_open)
+                            .on_press(|s: &mut Ui| actions::toggle_preview(s))
+                            .build(k),
+                    )
+                } else {
+                    bar
+                }
             }
         };
     }
@@ -190,7 +257,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             .build(k, layer);
     }
     if config.appearance.show_window_close && !crate::view::tab_bar_shown(s) {
-        bar = bar.child(crate::view::window_close(k));
+        bar = bar
+            .child(el().w(1.0).h(DIVIDER_HEIGHT).mx(4.0).fill(k.c.border_muted))
+            .child(crate::view::window_close(k));
     }
     bar
 }
@@ -232,24 +301,26 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
     }
     if config.general.always_show_full_path {
         let path = s.pane().location.display_path();
-        return el()
-            .key("location-full")
-            .grow(1.0)
-            .min_w(160.0)
-            .h(30.0)
-            .px(10.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .fill(k.c.layer_01)
-            .hover(k.c.hover)
-            .cursor(rune::Cursor::Text)
-            .on_press(|s: &mut Ui| start_edit_location(s))
-            .child(
-                text(path)
-                    .font(k.ty.ui_compact)
-                    .color(k.c.text_base)
-                    .truncate_middle(),
-            );
+        return crate::depth::sunken(
+            k,
+            el().key("location-full")
+                .grow(1.0)
+                .min_w(160.0)
+                .h(30.0)
+                .px(10.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .hover(k.c.hover)
+                .cursor(rune::Cursor::Text)
+                .on_press(|s: &mut Ui| start_edit_location(s))
+                .child(
+                    text(path)
+                        .font(k.ty.ui_compact)
+                        .color(k.c.text_base)
+                        .truncate_middle(),
+                ),
+        );
     }
     let mut crumbs = s.pane().location.breadcrumbs();
     if crumbs.len() > 3 && s.window_size[0] < 1120.0 {
@@ -280,7 +351,14 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
     for (i, (label, location)) in crumbs.into_iter().enumerate() {
         if i > 0 {
             bar = bar.child(
-                rune::icon(&icons::OUTLINE_CHEVRON_RIGHT, 12.0).key(format!("crumb-sep-{i}")),
+                crate::browser::theme_glyph(
+                    s,
+                    &crate::browser::CHEVRON_NAMES,
+                    &icons::OUTLINE_CHEVRON_RIGHT,
+                    CRUMB_CHEVRON,
+                    k.c.icon_muted,
+                )
+                .key(format!("crumb-sep-{i}")),
             );
         }
         let last = i == last_crumb;
@@ -301,11 +379,11 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                     .max_w(220.0),
             );
         if last {
-            crumb = crumb.fill(k.c.pressed);
+            crumb = crate::depth::raised(k, crumb.fill(k.c.pressed));
         }
         bar = bar.child(crumb);
     }
-    bar
+    crate::depth::sunken(k, bar)
 }
 
 fn search_field(s: &Ui, k: &Kit) -> El {
@@ -386,9 +464,14 @@ fn commit_location(s: &mut Ui) {
     s.focus = FocusArea::View;
 }
 
-pub fn status_bar(s: &Ui, cx: &mut Cx<Ui>) -> El {
-    let k = crate::view::kit_for(s, cx);
-    let pane = s.pane();
+pub fn status_wanted(s: &Ui, pane: &crate::state::Pane, active: bool) -> bool {
+    s.services.config().appearance.always_show_status_bar
+        || (active && s.status_note.is_some())
+        || pane.loading
+        || pane.error.is_some()
+}
+
+pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> El {
     let selected = pane.selection.len();
     let total = pane.visible_entries().count();
     let selected_size: u64 = pane
@@ -431,27 +514,44 @@ pub fn status_bar(s: &Ui, cx: &mut Cx<Ui>) -> El {
     if let Some(error) = &pane.error {
         status.push_str(&format!(" · {error}"));
     }
-    let free = pane
-        .location
-        .native_path()
-        .map(tally_core::mounts::capacity)
-        .and_then(|(_, free)| free);
+    let free = pane.location.native_path().and_then(free_space);
     let trailing = free
         .map(|f| format!("{} free", tally_core::entry::format_size(f)))
         .unwrap_or_default();
     row()
         .key("status")
         .w_full()
-        .h(24.0)
-        .px(8.0)
+        .h(STATUS_HEIGHT)
+        .px(STATUS_PAD_X)
         .items_center()
         .justify_between()
-        .fill(k.c.bg_deep)
-        .child(match &s.status_note {
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+        .child(match s.status_note.as_ref().filter(|_| active) {
             Some(note) => status_note(k, note),
             None => text(status).font(k.ty.text_xsmall).color(k.c.text_muted),
         })
         .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted))
+}
+
+fn free_space(path: &std::path::Path) -> Option<u64> {
+    use std::cell::RefCell;
+    use std::time::Instant;
+    thread_local! {
+        static CACHE: RefCell<Option<(std::path::PathBuf, Instant, Option<u64>)>> =
+            const { RefCell::new(None) };
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((cached, at, free)) = cache.as_ref()
+            && cached == path
+            && at.elapsed() < FREE_SPACE_TTL
+        {
+            return *free;
+        }
+        let free = tally_core::mounts::capacity(path).1;
+        *cache = Some((path.to_path_buf(), Instant::now(), free));
+        free
+    })
 }
 
 fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {

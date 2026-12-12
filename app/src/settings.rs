@@ -5,8 +5,9 @@ use rune::{
     row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
-    ShortcutRecorderState, Slider, State, Switch, TextInput, headless, shortcut_rejection_message,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar,
+    SegmentedControl, ShortcutRecorderState, Slider, State, Switch, TextInput, headless,
+    shortcut_rejection_message,
 };
 use rune_theme_opencode::icons;
 
@@ -25,6 +26,11 @@ const ROW_PX: f32 = 12.0;
 const ROW_PY: f32 = 8.0;
 const ROW_MIN_H: f32 = 48.0;
 const ROW_GAP: f32 = 16.0;
+const ACCENT_SWATCH: f32 = 20.0;
+const SETTINGS_HEADER_H: f32 = 48.0;
+const SECTION_GAP: f32 = 24.0;
+const SECTION_GAP_FIRST: f32 = 8.0;
+const RESTORE_CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
 const HIGHLIGHT_HOLD: std::time::Duration = std::time::Duration::from_millis(1500);
 const HIGHLIGHT_FADE: rune::Spring = rune::tok::motion::CALM;
 
@@ -48,6 +54,7 @@ pub struct SettingsState {
     pub conflict_owner: HashMap<String, String>,
     pub saved_at: HashMap<String, std::time::Instant>,
     pub highlight: Option<(String, std::time::Instant)>,
+    pub restore_armed: Option<std::time::Instant>,
 }
 
 impl SettingsState {
@@ -69,6 +76,7 @@ impl SettingsState {
             conflict_owner: HashMap::new(),
             saved_at: HashMap::new(),
             highlight: None,
+            restore_armed: None,
         }
     }
 }
@@ -85,15 +93,27 @@ const TABS: &[(&str, &str)] = &[
     ("Advanced", "IPC and logging"),
 ];
 
+static APPEARANCE_ICON: rune::Icon = rune::Icon {
+    name: "appearance",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor"/><path d="M8 2.5A5.5 5.5 0 0 1 8 13.5Z" fill="currentColor"/>"#,
+};
+
+static KEYBOARD_ICON: rune::Icon = rune::Icon {
+    name: "keyboard",
+    view: 16.0,
+    body: r#"<rect x="1.5" y="4" width="13" height="8" rx="1.5" stroke="currentColor"/><path d="M4 6.5H4.5M6.5 6.5H7M9 6.5H9.5M11.5 6.5H12M5.5 9.5H10.5" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
 const TAB_ICONS: &[&rune::Icon] = &[
     &icons::SETTINGS_GEAR,
-    &icons::PHOTO,
+    &APPEARANCE_ICON,
     &icons::LAYOUT_LEFT_PARTIAL,
     &crate::menus::GRID_VIEW,
     &icons::OUTLINE_LIST_CHANGELOG,
     &icons::OUTLINE_PHOTO,
     &icons::FOLDER,
-    &icons::KEYBOARD,
+    &KEYBOARD_ICON,
     &icons::SLIDERS,
 ];
 
@@ -195,42 +215,33 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         .w(240.0)
         .h_full()
         .min_h(0.0)
-        .padding(8.0)
+        .px(8.0)
+        .pb(8.0)
         .gap(2.0)
-        .fill(k.c.bg_deep);
+        .fill(k.c.bg_deep)
+        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
     nav = nav.child(
-        row()
+        el().key("settings-search")
             .w_full()
-            .items_center()
-            .justify_between()
-            .px(4.0)
-            .pb(8.0)
-            .child(text("Settings").font(k.ty.ui_medium).color(k.c.text_base))
-            .child(
-                IconButton::new(&icons::CLOSE)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .help("Close settings")
-                    .on_press(|s: &mut Ui| s.settings = None)
-                    .build(k),
-            ),
-    );
-    nav = nav.child(
-        el().key("settings-search").w_full().pb(6.0).child(
-            TextInput::new(&settings.search)
-                .width(None)
-                .placeholder("Search settings")
-                .leading_icon(&icons::MAGNIFYING_GLASS)
-                .clear_button()
-                .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().search)
-                .on_action(|s: &mut Ui, tx| {
-                    if let Some(state) = &mut s.settings {
-                        state.search.replace_text("");
-                        state.search.focused = true;
-                    }
-                    tx.focus("settings-search", true);
-                })
-                .build(k),
-        ),
+            .h(SETTINGS_HEADER_H)
+            .center_y()
+            .child({
+                let mut input = TextInput::new(&settings.search)
+                    .width(None)
+                    .placeholder("Search settings")
+                    .leading_icon(&icons::MAGNIFYING_GLASS)
+                    .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().search);
+                if !settings.search.text.is_empty() {
+                    input = input.clear_button().on_action(|s: &mut Ui, tx| {
+                        if let Some(state) = &mut s.settings {
+                            state.search.replace_text("");
+                            state.search.focused = true;
+                        }
+                        tx.focus("settings-search", true);
+                    });
+                }
+                input.build(k)
+            }),
     );
 
     let mut nav_list = col().w_full().gap(2.0);
@@ -286,7 +297,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
 
     let content = if query.is_empty() {
         let (label, _) = TABS[settings.tab.min(TABS.len() - 1)];
-        let mut block = col().w_full().gap(8.0).child(heading(k, label));
+        let _ = label;
+        let mut block = col().w_full().gap(8.0);
         if let Some(body) = tab_body(settings.tab, s, k, "", settings) {
             block = block.child(body);
         }
@@ -332,8 +344,65 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                 .w_full()
                 .justify_center()
                 .px(32.0)
-                .py(24.0)
+                .pt(8.0)
+                .pb(24.0)
                 .child(col().w_full().max_w(720.0).gap(8.0).child(content)),
+        )
+        .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k).always_visible());
+    let page = if query.is_empty() {
+        TABS[settings.tab.min(TABS.len() - 1)].0
+    } else {
+        "Search"
+    };
+    let armed = settings
+        .restore_armed
+        .is_some_and(|at| at.elapsed() < RESTORE_CONFIRM);
+    let restore = Button::new(if armed {
+        "Restore all settings"
+    } else {
+        "Restore defaults"
+    })
+    .variant(if armed {
+        ButtonVariant::Danger
+    } else {
+        ButtonVariant::GhostMuted
+    })
+    .control_size(ControlSize::Small)
+    .icon(&icons::OUTLINE_RESET)
+    .on_press(move |s: &mut Ui| {
+        let Some(state) = s.settings.as_mut() else {
+            return;
+        };
+        if armed {
+            state.restore_armed = None;
+            s.services
+                .update_config(|c| *c = tally_core::config::Config::default());
+        } else {
+            state.restore_armed = Some(std::time::Instant::now());
+        }
+    })
+    .build(k);
+    let header = row()
+        .key("settings-header")
+        .w_full()
+        .h(SETTINGS_HEADER_H)
+        .pl(20.0)
+        .pr(10.0)
+        .gap(8.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(text("Settings").font(k.ty.ui).color(k.c.text_muted))
+        .child(text("/").font(k.ty.ui).color(k.c.text_faint))
+        .child(text(page).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(el().grow(1.0))
+        .child(restore)
+        .child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Close settings")
+                .shortcut("Esc")
+                .on_press(|s: &mut Ui| s.settings = None)
+                .build(k),
         );
     row()
         .key("settings")
@@ -342,7 +411,16 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         .min_h(0.0)
         .fill(k.c.bg_deep)
         .child(nav)
-        .child(body.fill(k.c.bg_base))
+        .child(
+            col()
+                .grow(1.0)
+                .h_full()
+                .min_h(0.0)
+                .min_w(0.0)
+                .fill(k.c.bg_base)
+                .child(header)
+                .child(body),
+        )
         .key_layer(settings_key)
 }
 
@@ -397,7 +475,7 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
     p.section("Opening");
     p.choice(
         "Open items with",
-        "Single click opens immediately; double click selects first.",
+        "Single click opens at once.",
         SegmentedControl::new(
             &["Single click", "Double click"],
             Some(if c.activation == ActivationMode::SingleClick {
@@ -443,7 +521,7 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
     );
     p.choice(
         "When dropping files",
-        "Auto moves on the same disk and copies across disks. Ctrl copies, Shift moves.",
+        "Auto moves within a disk and copies across disks.",
         SegmentedControl::new(
             &["Auto", "Ask", "Copy", "Move"],
             Some(match c.drop_action {
@@ -468,7 +546,7 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
     );
     p.toggle(
         "Browse archives in Tally",
-        "Opening a ZIP, TAR or 7z shows its contents.",
+        "Open ZIP, TAR and 7z as folders.",
         c.browse_archives,
         |s: &mut Ui| {
             s.services
@@ -514,7 +592,7 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
     p.section("Tabs and windows");
     p.toggle(
         "Switch to new folder tabs",
-        "Disabled keeps the current tab in front.",
+        "Off keeps the current tab in front.",
         c.switch_to_new_tab,
         |s: &mut Ui| {
             s.services
@@ -696,6 +774,24 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         })
         .build(k),
     );
+    p.section("Size");
+    p.choice(
+        "Interface size",
+        "Scales text, icons and spacing together.",
+        interface_stepper(k, c.interface_scale),
+    );
+    p.toggle(
+        "Follow system text size",
+        "Grows with the desktop's text scaling.",
+        c.follow_system_text_size,
+        |s: &mut Ui| {
+            s.services.update_config(|c| {
+                c.appearance.follow_system_text_size = !c.appearance.follow_system_text_size
+            })
+        },
+    );
+
+    p.section("Motion");
     p.toggle(
         "Reduce animations",
         "Fades and motion land at once.",
@@ -718,8 +814,8 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         },
     );
     p.toggle(
-        "Always show status bar",
-        "Keep item counts and free space visible.",
+        "Status bar",
+        "Item counts and free space.",
         c.always_show_status_bar,
         |s: &mut Ui| {
             s.services.update_config(|c| {
@@ -880,8 +976,8 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         },
     );
     p.toggle(
-        "Show recent",
-        "Show recent folders in the sidebar.",
+        "Show Recent",
+        "Recent files and folders at the top of Places.",
         c.show_recent,
         |s: &mut Ui| {
             s.services
@@ -945,6 +1041,7 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             ToolbarItem::View => "View",
             ToolbarItem::Operations => "Operations",
             ToolbarItem::Menu => "Menu",
+            ToolbarItem::Preview => "Preview",
         };
         let item = *item;
         let up = IconButton::new(&icons::ARROW_UP)
@@ -1694,16 +1791,10 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             });
 
         let labels = recorder.keycaps();
-        let face = if labels.is_empty() {
-            if recorder.is_recording() {
-                row().h(28.0).px(8.0).center().child(
-                    text("Press keys…")
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.border_focus),
-                )
-            } else {
-                crate::keycaps::placeholder(k, "Off")
-            }
+        let face = if recorder.is_recording() && recorder.refused().is_none() {
+            crate::keycaps::listening(k, format!("keys-{}", command.id), "Press shortcut", &labels)
+        } else if labels.is_empty() {
+            crate::keycaps::placeholder(k, "Off")
         } else {
             crate::keycaps::tray(
                 k,
@@ -1716,13 +1807,9 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             .key(format!("shortcut-{}", command.id))
             .role("button")
             .label(command.label)
-            .min_w(120.0)
-            .min_h(26.0)
-            .padding(2.0)
-            .radius(k.radius.md)
-            .hover(k.c.hover)
-            .press(k.c.pressed)
-            .focus_ring(2.0, 0.0, k.c.border_focus)
+            .radius(crate::keycaps::tray_radius(k))
+            .cursor(rune::Cursor::Pointer)
+            .focus_ring(1.5, 2.0, k.c.border_focus)
             .child(face);
         let recorder_el = headless::ShortcutRecorder::new(
             format!("shortcut-{}", command.id),
@@ -1750,6 +1837,22 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             control = control.child(
                 el().key(format!("reset-{}", command.id))
                     .child(reset.build(k)),
+            );
+        }
+        if recorder.is_recording() && recorder.rejection().is_none() {
+            control = control.child(
+                row()
+                    .key(format!("clear-hint-{}", command.id))
+                    .gap(4.0)
+                    .mr(4.0)
+                    .items_center()
+                    .child(crate::keycaps::cap(
+                        k,
+                        "⌫",
+                        crate::keycaps::KeySize::Small,
+                        false,
+                    ))
+                    .child(text("Clear").font(k.ty.text_xsmall).color(k.c.text_muted)),
             );
         }
         control = control.child(recorder_el);
@@ -1802,7 +1905,7 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
     p.section("System");
     p.toggle(
         "Agent IPC",
-        "Let scripts and agents drive Tally over the local socket.",
+        "Let scripts drive Tally over a local socket.",
         c.ipc,
         |s: &mut Ui| {
             s.services
@@ -1872,7 +1975,7 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
     p.section("Logging");
     p.field(
         "Log level",
-        "Journal priority when run under systemd. Leave empty for info.",
+        "Journal priority under systemd. Empty means info.",
         el().key("settings-log-level").w_full().child(
             TextInput::new(&settings.log_level)
                 .width(None)
@@ -1915,20 +2018,21 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
     p.finish()
 }
 
-fn heading(k: &Kit, title: &str) -> El {
-    col().w_full().gap(1.0).pb(2.0).child(
-        text(title.to_owned())
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base),
-    )
-}
-
-fn section_heading(k: &Kit, title: &str) -> El {
-    row().w_full().pt(24.0).pb(2.0).child(
-        text(title.to_owned())
-            .font(title_style(k))
-            .color(k.c.text_base),
-    )
+fn section_heading(k: &Kit, title: &str, first: bool) -> El {
+    row()
+        .w_full()
+        .pt(if first {
+            SECTION_GAP_FIRST
+        } else {
+            SECTION_GAP
+        })
+        .pb(8.0)
+        .px(ROW_PX)
+        .child(
+            text(title.to_owned())
+                .font(k.ty.body_medium)
+                .color(k.c.text_base),
+        )
 }
 
 fn row_text(k: &Kit, title: &str, description: &str) -> El {
@@ -1947,6 +2051,50 @@ fn row_text(k: &Kit, title: &str, description: &str) -> El {
                 .font(description_style(k))
                 .color(k.c.text_muted)
                 .wrap(),
+        )
+}
+
+fn interface_stepper(k: &Kit, scale: f32) -> El {
+    use tally_core::config::INTERFACE_SCALES;
+    let first = INTERFACE_SCALES[0];
+    let last = INTERFACE_SCALES[INTERFACE_SCALES.len() - 1];
+    let label = format!("{:.0}%", scale * 100.0);
+    row()
+        .key("interface-size")
+        .gap(4.0)
+        .items_center()
+        .child(
+            IconButton::new(&icons::MINUS)
+                .variant(IconButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .help("Smaller")
+                .shortcut("Ctrl+Alt+Minus")
+                .disabled(scale <= first + 0.001)
+                .on_press(|s: &mut Ui| actions::step_interface_scale(s, -1))
+                .build(k),
+        )
+        .child(
+            el().w(56.0)
+                .center()
+                .child(text(label).font(k.ty.ui_medium).color(k.c.text_base)),
+        )
+        .child(
+            IconButton::new(&icons::PLUS)
+                .variant(IconButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .help("Larger")
+                .shortcut("Ctrl+Alt+Plus")
+                .disabled(scale >= last - 0.001)
+                .on_press(|s: &mut Ui| actions::step_interface_scale(s, 1))
+                .build(k),
+        )
+        .child(
+            Button::new("Reset")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled((scale - 1.0).abs() < 0.001)
+                .on_press(|s: &mut Ui| actions::step_interface_scale(s, 0))
+                .build(k),
         )
 }
 
@@ -2300,9 +2448,9 @@ impl<'a> Panel<'a> {
             }
             card = card.child(entry);
         }
-        self.rows.push(section_heading(self.k, title));
-        self.rows
-            .push(self.k.elevate(card, &self.k.elevation.raised));
+        let first = self.rows.is_empty();
+        self.rows.push(section_heading(self.k, title, first));
+        self.rows.push(crate::depth::raised(self.k, card));
     }
 
     fn finish(mut self) -> Option<El> {
@@ -2316,36 +2464,62 @@ impl<'a> Panel<'a> {
 }
 
 fn accent_swatches(config: &Config, k: &Kit, dark: bool) -> El {
-    let current = config
-        .appearance
-        .accent
-        .clone()
-        .unwrap_or_else(|| "ember".into());
+    let current = config.appearance.accent.clone().filter(|a| !a.is_empty());
     let names = [
         "ember", "blue", "mint", "coral", "lilac", "yuzu", "solaris", "apple",
     ];
-    let mut row = row().gap(8.0).items_center().py(2.0);
+    let swatch = |key: String, color: rune::Color, selected: bool, tip: String| {
+        el().key(key)
+            .size(ACCENT_SWATCH, ACCENT_SWATCH)
+            .radius(ACCENT_SWATCH / 2.0)
+            .fill(color)
+            .border(
+                if selected { 2.0 } else { 1.0 },
+                if selected {
+                    k.c.text_base
+                } else {
+                    k.c.border_muted
+                },
+            )
+            .cursor(rune::Cursor::Pointer)
+            .help(tip)
+    };
+    let default_color = rune_theme_opencode::kit(dark).c.bg_accent;
+    let mut row = row()
+        .gap(8.0)
+        .items_center()
+        .py(2.0)
+        .child(
+            swatch(
+                "accent-default".into(),
+                default_color,
+                current.is_none(),
+                "Default".into(),
+            )
+            .on_press(|s: &mut Ui| s.services.update_config(|c| c.appearance.accent = None)),
+        )
+        .child(
+            text("Default")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .mr(8.0),
+        );
     for name in names {
         let color = rune_theme_opencode::scale(name, dark, 9);
-        let selected = current == name;
+        let mut tip = name.to_string();
+        tip[..1].make_ascii_uppercase();
         row = row.child(
-            el().key(format!("accent-{name}"))
-                .size(22.0, 22.0)
-                .radius(11.0)
-                .fill(color)
-                .border(
-                    if selected { 2.0 } else { 1.0 },
-                    if selected {
-                        k.c.text_base
-                    } else {
-                        k.c.border_muted
-                    },
-                )
-                .on_press(move |s: &mut Ui| {
-                    let name = name.to_string();
-                    s.services
-                        .update_config(move |c| c.appearance.accent = Some(name));
-                }),
+            swatch(
+                format!("accent-{name}"),
+                color,
+                current.as_deref() == Some(name),
+                tip,
+            )
+            .on_press(move |s: &mut Ui| {
+                let name = name.to_string();
+                s.services
+                    .update_config(move |c| c.appearance.accent = Some(name));
+            }),
         );
     }
     row

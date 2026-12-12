@@ -32,6 +32,14 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         s.last_frame_size = s.window_size;
         changed = true;
     }
+    let scale = crate::view::ui_scale();
+    if scale != s.scale_seen {
+        if scale > crate::view::MAGNIFIED_SCALE && s.scale_seen <= crate::view::MAGNIFIED_SCALE {
+            s.preview_open = false;
+        }
+        s.scale_seen = scale;
+        changed = true;
+    }
     let events = s.services.drain(s.id);
     for event in events {
         changed = true;

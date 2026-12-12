@@ -1,7 +1,7 @@
-use rune::{Cx, DropFeedback, El, Icon, ScrollSpec, col, row, text};
+use rune::{Cx, DropFeedback, El, Icon, col, row};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
 use rune_kit::{FileNode, Tree, TreeItem};
-use rune_kit::{IconButton, IconButtonVariant, Kit, ProgressCircle};
+use rune_kit::{IconButton, IconButtonVariant, Kit};
 
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
@@ -11,8 +11,56 @@ use crate::state::{Dialog, DropSite, SpringTarget, Ui};
 
 const ROW_HEIGHT: f32 = 32.0;
 const DRIVE_ROW_HEIGHT: f32 = 44.0;
-const DRIVE_RING: f32 = 20.0;
 const TRASH_KEY: &str = "trash";
+const ICON_SIZE: f32 = 16.0;
+
+#[derive(Clone, Copy)]
+struct Glyph(&'static [&'static str], &'static Icon);
+
+const RECENT: Glyph = Glyph(
+    &["document-open-recent-symbolic"],
+    &rune_theme_opencode::icons::OUTLINE_ROTATE_CLOCKWISE,
+);
+const HOME: Glyph = Glyph(&["user-home-symbolic"], &rune_theme_opencode::icons::FOLDER);
+const ROOT: Glyph = Glyph(
+    &["drive-harddisk-system-symbolic", "drive-harddisk-symbolic"],
+    &rune_theme_opencode::icons::CUBE,
+);
+const DRIVE: Glyph = Glyph(
+    &["drive-harddisk-symbolic"],
+    &rune_theme_opencode::icons::CUBE,
+);
+const REMOVABLE: Glyph = Glyph(
+    &["drive-removable-media-symbolic", "drive-harddisk-symbolic"],
+    &rune_theme_opencode::icons::CUBE,
+);
+const LOCKED: Glyph = Glyph(&["channel-secure-symbolic"], &LOCK);
+const TRASH: Glyph = Glyph(
+    &["user-trash-symbolic"],
+    &rune_theme_opencode::icons::OUTLINE_TRASH,
+);
+const PINNED: Glyph = Glyph(&["folder-symbolic"], &rune_theme_opencode::icons::FOLDER);
+const NETWORK: Glyph = Glyph(
+    &["network-workgroup-symbolic"],
+    &rune_theme_opencode::icons::GLOBE,
+);
+const REMOTE: Glyph = Glyph(
+    &["folder-remote-symbolic", "network-server-symbolic"],
+    &rune_theme_opencode::icons::SERVER,
+);
+const EJECT_NAMES: &[&str] = &["media-eject-symbolic"];
+
+fn with_glyph(row: SidebarRow, s: &Ui, k: &Kit, glyph: Glyph) -> SidebarRow {
+    match crate::browser::theme_image(s, glyph.0, ICON_SIZE) {
+        Some(image) => row.avatar(
+            rune::el()
+                .size(ICON_SIZE, ICON_SIZE)
+                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+                .pixels_tint(k.c.icon_muted),
+        ),
+        None => row.icon(glyph.1),
+    }
+}
 
 static LOCK: Icon = Icon {
     name: "lock",
@@ -36,70 +84,29 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .header_padding(4.0, 6.0)
         .row_gap(1.0);
 
-    if config.appearance.show_recent {
-        let open = *s.sidebar_section_open.get("recent").unwrap_or(&false);
-        let mut section = SidebarSection::new("Recent")
-            .key("recent")
-            .collapsed(!open)
-            .on_toggle(|s: &mut Ui, _| {
-                let entry = s
-                    .sidebar_section_open
-                    .entry("recent".into())
-                    .or_insert(false);
-                *entry = !*entry;
-            });
-        let recents = s.services.state.lock().recent_decoded(10);
-        for location in recents {
-            section = section.row(nav_row(
-                k,
-                s,
-                location.title(),
-                &rune_theme_opencode::icons::OUTLINE_ROTATE_CLOCKWISE,
-                &location,
-                ROW_HEIGHT,
-            ));
-        }
-        if section_is_empty(&section) {
-            section = section.row(
-                text("No recent folders")
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_faint)
-                    .px(10.0)
-                    .py(4.0),
-            );
-        }
-        if open {
-            sidebar = sidebar.section(section);
-        } else {
-            sidebar = sidebar.child(
-                section
-                    .build(k)
-                    .on_drop_files(|_: &mut Ui, _, _| {})
-                    .on_drop_hover(|s: &mut Ui, over, tx| {
-                        actions::spring_hover(s, SpringTarget::Section("recent".into()), over, tx)
-                    }),
-            );
-        }
-    }
-
     let mut places = SidebarSection::new("Places").key("places");
     let current = &s.pane().location;
     let home = Location::home();
+    if config.appearance.show_recent {
+        places = places.row(nav_row_selected(
+            k,
+            s,
+            "Recent",
+            RECENT,
+            &Location::Recent,
+            current,
+            ROW_HEIGHT,
+        ));
+    }
     places = places.row(nav_row_selected(
-        k,
-        s,
-        "Home",
-        &rune_theme_opencode::icons::FOLDER,
-        &home,
-        current,
-        ROW_HEIGHT,
+        k, s, "Home", HOME, &home, current, ROW_HEIGHT,
     ));
     for (label, path) in s.user_dirs.places().into_iter().skip(1) {
         places = places.row(nav_row_selected(
             k,
             s,
             &label,
-            &rune_theme_opencode::icons::FOLDER,
+            place_icon(&label),
             &Location::local(path),
             current,
             ROW_HEIGHT,
@@ -109,7 +116,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         k,
         s,
         "File System",
-        &rune_theme_opencode::icons::CUBE,
+        ROOT,
         &Location::local("/"),
         current,
         ROW_HEIGHT,
@@ -117,17 +124,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     places = places.row(nav_row_selected(
         k,
         s,
-        "Recent",
-        &rune_theme_opencode::icons::OUTLINE_ROTATE_CLOCKWISE,
-        &Location::Recent,
-        current,
-        ROW_HEIGHT,
-    ));
-    places = places.row(nav_row_selected(
-        k,
-        s,
         "Trash",
-        &rune_theme_opencode::icons::OUTLINE_TRASH,
+        TRASH,
         &Location::Trash,
         current,
         ROW_HEIGHT,
@@ -162,7 +160,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 k,
                 s,
                 &bookmark.label,
-                &rune_theme_opencode::icons::FOLDER,
+                PINNED,
                 &location,
                 current,
                 ROW_HEIGHT,
@@ -171,9 +169,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         sidebar = sidebar.section(pins);
     }
 
-    if config.appearance.show_drives && !s.drives.is_empty() {
+    let listed: Vec<&Drive> = s
+        .drives
+        .iter()
+        .filter(|d| d.mountpoint.as_deref() != Some(std::path::Path::new("/")))
+        .collect();
+    if config.appearance.show_drives && !listed.is_empty() {
         let mut drives = SidebarSection::new("Drives").key("drives");
-        for drive in &s.drives {
+        for drive in listed {
             drives = drives.row(drive_row(k, s, drive, current));
         }
         sidebar = sidebar.section(drives);
@@ -185,7 +188,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             k,
             s,
             "Network",
-            &rune_theme_opencode::icons::GLOBE,
+            NETWORK,
             &Location::Remote {
                 uri: "network:///".into(),
                 label: "Network".into(),
@@ -199,57 +202,49 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 label: name.clone(),
             };
             remote = remote.row(nav_row_selected(
-                k,
-                s,
-                name,
-                &rune_theme_opencode::icons::SERVER,
-                &location,
-                current,
-                ROW_HEIGHT,
+                k, s, name, REMOTE, &location, current, ROW_HEIGHT,
             ));
         }
         sidebar = sidebar.section(remote);
     }
-
-    let settings = SidebarRow::new("Settings")
-        .icon(&rune_theme_opencode::icons::SETTINGS_GEAR)
-        .height(ROW_HEIGHT)
-        .on_select(|s: &mut Ui, _| actions::show_settings(s, None))
-        .build(k)
-        .key("sidebar-settings");
-    sidebar = sidebar.footer(settings);
 
     col()
         .key("sidebar-host")
         .w_full()
         .h_full()
         .fill(k.c.bg_deep)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
         .child(sidebar.build(k))
 }
 
-fn section_is_empty(_section: &SidebarSection) -> bool {
-    false
+fn place_icon(label: &str) -> Glyph {
+    use rune_theme_opencode::icons;
+    match label {
+        "Desktop" => Glyph(&["user-desktop-symbolic"], &icons::MONITOR),
+        "Documents" => Glyph(&["folder-documents-symbolic"], &icons::FILE_DOCUMENT),
+        "Downloads" => Glyph(&["folder-download-symbolic"], &icons::DOWNLOAD),
+        "Music" => Glyph(&["folder-music-symbolic"], &icons::OUTLINE_AUDIO),
+        "Pictures" => Glyph(&["folder-pictures-symbolic"], &icons::OUTLINE_PHOTO),
+        "Videos" => Glyph(&["folder-videos-symbolic"], &icons::OUTLINE_VIDEO),
+        "Public" => Glyph(&["folder-publicshare-symbolic"], &icons::SHARE),
+        "Templates" => Glyph(&["folder-templates-symbolic"], &icons::FOLDER),
+        _ => PINNED,
+    }
 }
 
-fn nav_row(
-    k: &Kit,
-    s: &Ui,
-    label: impl Into<String>,
-    icon: &'static rune::Icon,
-    location: &Location,
-    height: f32,
-) -> El {
-    nav_row_selected(k, s, label, icon, location, &s.pane().location, height)
+fn drive_subtitle(drive: &Drive) -> String {
+    match (drive.mountpoint.is_some(), drive.free) {
+        (true, Some(free)) => format!("{} free", tally_core::entry::format_size(free)),
+        (true, None) => drive.fstype.clone(),
+        (false, _) if drive.luks => "Locked".into(),
+        (false, _) => "Not mounted".into(),
+    }
 }
 
 fn nav_row_selected(
     k: &Kit,
     s: &Ui,
     label: impl Into<String>,
-    icon: &'static rune::Icon,
+    icon: Glyph,
     location: &Location,
     current: &Location,
     height: f32,
@@ -266,8 +261,7 @@ fn nav_row_selected(
     let label: String = label.into();
     let key = format!("place-{label}");
     let location = location.clone();
-    let row = SidebarRow::new(label)
-        .icon(icon)
+    let row = with_glyph(SidebarRow::new(label), s, k, icon)
         .height(height)
         .selected(selected)
         .on_select(move |s: &mut Ui, tx| {
@@ -320,9 +314,21 @@ fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
             None => DropFeedback::new(Some(rune::DragOperation::Move)),
         });
     if hot {
-        row.fill(k.c.pressed).radius(k.radius.md)
+        row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
     } else {
         row
+    }
+}
+
+fn eject_button(s: &Ui) -> IconButton {
+    match crate::browser::theme_image(s, EJECT_NAMES, ICON_SIZE) {
+        Some(image) => IconButton::from_el_with(move |ink| {
+            rune::el()
+                .size(ICON_SIZE, ICON_SIZE)
+                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+                .pixels_tint(ink)
+        }),
+        None => IconButton::new(&EJECT),
     }
 }
 
@@ -331,7 +337,6 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
         .mountpoint
         .as_ref()
         .is_some_and(|p| current.native_path().is_some_and(|c| c == p));
-    let capacity = drive.capacity_ratio();
     let mounted = drive.mountpoint.is_some();
     let tip = {
         let mut lines = vec![drive.subtitle()];
@@ -348,37 +353,28 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
         lines.join("\n")
     };
     let icon = if drive.luks && !mounted {
-        &LOCK
+        LOCKED
+    } else if drive.can_eject() {
+        REMOVABLE
     } else {
-        &rune_theme_opencode::icons::CUBE
+        DRIVE
     };
     let open = drive.clone();
     let menu = drive.clone();
     let mut sidebar_row = SidebarRow::new(drive.name.clone())
-        .subtitle(drive.subtitle())
+        .subtitle(drive_subtitle(drive))
         .height(DRIVE_ROW_HEIGHT)
         .selected(selected)
         .on_select(move |s: &mut Ui, tx| {
             open_drive(s, open.clone());
             tx.blur();
         });
-    sidebar_row = match capacity {
-        Some(ratio) => sidebar_row.avatar(
-            ProgressCircle::new(ratio.clamp(0.0, 1.0))
-                .size(DRIVE_RING)
-                .label("Used space")
-                .build(k),
-        ),
-        None => sidebar_row.icon(icon),
-    };
-    if !mounted {
-        sidebar_row = sidebar_row.detail("Not mounted");
-    }
+    sidebar_row = with_glyph(sidebar_row, s, k, icon);
     if drive.can_eject() && mounted {
         let target = drive.clone();
         sidebar_row = sidebar_row.trailing(
             row().child(
-                IconButton::new(&EJECT)
+                eject_button(s)
                     .variant(IconButtonVariant::GhostMuted)
                     .help("Eject drive")
                     .on_press(move |s: &mut Ui| actions::request_eject(s, target.clone()))

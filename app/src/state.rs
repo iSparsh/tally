@@ -904,6 +904,7 @@ pub struct Ui {
     pub focus: FocusArea,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
+    pub scale_seen: f32,
     pub preview_open: bool,
     pub preview_width: f32,
     pub location_edit: Option<TextEdit>,
@@ -995,7 +996,6 @@ impl Ui {
             None => (Location::home(), None),
         };
         let mut sidebar_section_open = HashMap::new();
-        sidebar_section_open.insert("recent".into(), false);
         sidebar_section_open.insert("places".into(), true);
         sidebar_section_open.insert("drives".into(), true);
         sidebar_section_open.insert("remote".into(), true);
@@ -1009,8 +1009,10 @@ impl Ui {
             tabs: vec![Tab::new(pane)],
             active_tab: 0,
             focus: FocusArea::View,
-            sidebar_open: config.appearance.show_sidebar && config.appearance.window_width >= 760.0,
+            sidebar_open: config.appearance.show_sidebar
+                && config.appearance.window_width >= crate::view::NARROW_WIDTH,
             sidebar_width: config.appearance.sidebar_width,
+            scale_seen: 1.0,
             preview_open: config.appearance.show_preview,
             preview_width: config.appearance.preview_width,
             location_edit: None,
@@ -1048,7 +1050,7 @@ impl Ui {
             drives: Vec::new(),
             remote_mounts: Vec::new(),
             bookmarks: Vec::new(),
-            user_dirs: tally_core::xdg::UserDirs::default(),
+            user_dirs: tally_core::xdg::UserDirs::load(),
             folder_tree: None,
             open_with_apps: Vec::new(),
             open_with_default: None,
@@ -1063,6 +1065,9 @@ impl Ui {
             typeahead_at: None,
             closed_tabs: Vec::new(),
         };
+        if !crate::view::preview_fits(&ui) {
+            ui.preview_open = false;
+        }
         ui.start_listing();
         ui
     }
@@ -1260,7 +1265,7 @@ impl Ui {
             .lock()
             .remember_location(&location, config_limit);
         self.services.save_state();
-        if self.window_size[0] < 760.0 {
+        if self.window_size[0] < crate::view::NARROW_WIDTH {
             self.sidebar_open = false;
         }
         self.start_listing();

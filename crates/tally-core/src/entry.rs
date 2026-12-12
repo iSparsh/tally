@@ -761,7 +761,7 @@ pub fn format_time(
             } else if Some(day) == today.pred_opt() {
                 format!("Yesterday, {clock}")
             } else if day.year() == today.year() {
-                dt.format("%b %-d, %H:%M").to_string()
+                format!("{}, {clock}", dt.format("%b %-d"))
             } else {
                 dt.format("%b %-d, %Y").to_string()
             }

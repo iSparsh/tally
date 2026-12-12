@@ -14,8 +14,8 @@ use rune::{
     row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, ImageZoom, Kit, Preview,
-    PreviewFrame, Progress, Spinner,
+    Button, ButtonVariant, IconButton, IconButtonVariant, ImageZoom, Kit, Preview, PreviewFrame,
+    Progress, Spinner,
 };
 use rune_theme_opencode::icons;
 
@@ -38,8 +38,14 @@ const PDF_BOX_W: (f32, f32, f32) = (0.64, 320.0, 900.0);
 const PDF_BOX_H: (f32, f32, f32) = (0.72, 240.0, 700.0);
 const POP_SCALE: f32 = 0.94;
 const POP_EXIT_RATIO: f32 = 0.8;
-const BAR_NAME_MAX_W: f32 = 280.0;
-const ARROW_GAP: f32 = 4.0;
+const BAR_NAME_MAX_W: f32 = 480.0;
+const PILL_PAD: f32 = 2.0;
+const PILL_RADIUS: f32 = 8.0;
+const COUNTER_PAD_X: f32 = 6.0;
+const TITLE_PAD_X: f32 = 12.0;
+const TITLE_PAD_Y: f32 = 6.0;
+const TITLE_TOP: f32 = 16.0;
+const SCRIM_ALPHA: f32 = 0.82;
 const ARTWORK_PX: u32 = 512;
 const TEXT_MAX_BYTES: usize = 512 * 1024;
 const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
@@ -537,8 +543,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
     let facts = facts_snapshot(entry);
     let kind = facts.kind.unwrap_or_else(|| kind_of(entry, None));
     let pdf = kind == Kind::Pdf;
+    let chrome = crate::view::base_kit(true);
+    let media = matches!(kind, Kind::Video | Kind::Audio);
     let framed = |body: El, on_key: fn(&mut Ui, &KeyEvent, &mut Tx) -> bool| {
-        frame(k, body, s, glance, pdf, on_key)
+        frame(chrome, body, s, glance, pdf, media, on_key)
     };
 
     let root = match kind {
@@ -551,7 +559,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
         }
         Kind::Video => framed(video_card(s, k, entry, &facts, window), video_key),
         Kind::Audio => framed(audio_card(s, k, entry, &facts), audio_key),
-        Kind::Image => image_view(s, k, glance, &facts, window),
+        Kind::Image => image_view(s, k, chrome, glance, &facts, window),
         Kind::Text => match &glance.content {
             GlanceContent::Text(content) if text_is_binary(content) => framed(
                 error_card(
@@ -592,7 +600,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
             framed(body, gallery_key)
         }
     };
-    Some(root.transition(pop_transition(k)))
+    Some(
+        root.child(title(chrome, entry))
+            .transition(pop_transition(k)),
+    )
 }
 
 fn pane_thumb<'a>(s: &'a Ui, entry: &Entry) -> Option<&'a rune::Image> {
@@ -603,8 +614,15 @@ fn pane_thumb<'a>(s: &'a Ui, entry: &Entry) -> Option<&'a rune::Image> {
         .filter(|image| image.is_ready())
 }
 
-fn image_view(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts, window: [f32; 2]) -> El {
-    let framed = |body: El| frame(k, body, s, glance, false, gallery_key);
+fn image_view(
+    s: &Ui,
+    k: &Kit,
+    chrome: &Kit,
+    glance: &Glance,
+    facts: &Facts,
+    window: [f32; 2],
+) -> El {
+    let framed = |body: El| frame(chrome, body, s, glance, false, false, gallery_key);
     let image = match &glance.content {
         GlanceContent::Image { image, .. } => image,
         GlanceContent::Error(message) => return framed(error_card(k, message.clone())),
@@ -631,9 +649,9 @@ fn image_view(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts, window: [f32; 2])
     )
     .on_close(actions::close_glance)
     .on_key(gallery_key)
-    .leading(bar_name(k, &glance.entry))
-    .trailing(arrows(k, s, glance, false))
-    .build(&glance.zoom, k, window, false)
+    .leading(nav_pill(chrome, s, glance, false))
+    .trailing(open_pill(chrome, false))
+    .build(&glance.zoom, chrome, window, false)
 }
 
 fn frame(
@@ -642,65 +660,123 @@ fn frame(
     s: &Ui,
     glance: &Glance,
     pdf: bool,
+    media: bool,
     on_key: impl Fn(&mut Ui, &KeyEvent, &mut Tx) -> bool + 'static,
 ) -> El {
     PreviewFrame::new(body)
         .on_close(|s: &mut Ui, tx| actions::close_glance(s, tx))
         .on_key(on_key)
-        .leading(bar_name(k, &glance.entry))
-        .trailing(arrows(k, s, glance, pdf))
+        .leading(nav_pill(k, s, glance, pdf))
+        .trailing(open_pill(k, media))
         .build(k)
 }
 
-fn bar_name(k: &Kit, entry: &Entry) -> El {
-    text(entry.name.clone())
-        .font(k.ty.text_small_medium)
-        .color(k.c.text_base)
-        .max_lines(1)
-        .max_w(BAR_NAME_MAX_W)
-        .truncate_middle()
+pub fn scrim(k: &Kit) -> rune::Color {
+    k.c.scrim.alpha(k.c.scrim.a.max(SCRIM_ALPHA))
 }
 
-fn arrows(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
+fn pill(k: &Kit, key: &'static str) -> El {
+    k.elevate(
+        row()
+            .key(key)
+            .padding(PILL_PAD)
+            .gap(PILL_PAD)
+            .center_y()
+            .radius(PILL_RADIUS)
+            .fill(k.c.layer_01),
+        &k.elevation.floating,
+    )
+}
+
+fn title(k: &Kit, entry: &Entry) -> El {
+    row()
+        .key("glance-title-row")
+        .pin(Some(0.0), Some(TITLE_TOP), Some(0.0), None)
+        .justify_center()
+        .child(
+            pill(k, "glance-title")
+                .px(TITLE_PAD_X)
+                .py(TITLE_PAD_Y)
+                .no_window_drag()
+                .child(
+                    text(entry.name.clone())
+                        .font(k.ty.text_small_medium)
+                        .color(k.c.text_base)
+                        .max_lines(1)
+                        .max_w(BAR_NAME_MAX_W)
+                        .truncate_middle(),
+                ),
+        )
+}
+
+fn open_pill(k: &Kit, media: bool) -> El {
+    let button = Button::new("Open")
+        .variant(ButtonVariant::Ghost)
+        .help("Open with the default app");
+    let button = if media {
+        button
+    } else {
+        button.shortcut("Return")
+    };
+    pill(k, "glance-open").child(
+        button
+            .on_press_tx(|s: &mut Ui, _tx: &mut Tx| open_glanced(s))
+            .build(k)
+            .focusable(false),
+    )
+}
+
+fn open_glanced(s: &mut Ui) {
+    let Some(glance) = s.glance.take() else {
+        return;
+    };
+    actions::open_entry(s, glance.entry.path, Default::default());
+}
+
+fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
     let total = s.pane().visible_entries().count();
     if total < 2 {
         return row();
     }
-    let press = move |delta: isize| {
-        move |s: &mut Ui| {
-            if !(pdf && pdf_page_step(s, delta as i32)) {
-                step(s, delta);
-            }
-        }
-    };
-    let button = |icon, help: &'static str, disabled: bool, delta: isize| {
-        IconButton::new(icon)
-            .control_size(ControlSize::Large)
-            .variant(IconButtonVariant::GhostMuted)
-            .help(help)
-            .disabled(disabled)
-            .on_press(press(delta))
-            .build(k)
-            .focusable(false)
-    };
-    row()
-        .gap(ARROW_GAP)
-        .items_center()
+    let button =
+        |icon, help: &'static str, shortcut: &'static str, disabled: bool, delta: isize| {
+            IconButton::new(icon)
+                .variant(IconButtonVariant::Ghost)
+                .help(help)
+                .shortcut(shortcut)
+                .disabled(disabled)
+                .on_press(move |s: &mut Ui| {
+                    if !(pdf && pdf_page_step(s, delta as i32)) {
+                        step(s, delta);
+                    }
+                })
+                .build(k)
+                .focusable(false)
+        };
+    pill(k, "glance-nav")
         .child(button(
-            &icons::OUTLINE_ARROW_LEFT,
-            "Previous (←)",
+            &icons::CHEVRON_LEFT,
+            "Previous",
+            "Left",
             glance.index == 0,
             -1,
         ))
+        .child(
+            text(format!("{} of {total}", glance.index + 1))
+                .font(k.ty.ui_compact.features("'tnum' 1"))
+                .color(k.c.text_muted)
+                .px(COUNTER_PAD_X),
+        )
         .child(button(
-            &icons::OUTLINE_ARROW_RIGHT,
-            "Next (→)",
+            &icons::CHEVRON_RIGHT,
+            "Next",
+            "Right",
             glance.index + 1 >= total,
             1,
         ))
 }
 
-fn step(ui: &mut Ui, delta: isize) {
+pub fn step(ui: &mut Ui, delta: isize) {
     let Some(glance) = &ui.glance else { return };
     let entries: Vec<Entry> = ui.pane().visible_entries().cloned().collect();
     if entries.is_empty() {
@@ -715,6 +791,7 @@ fn step(ui: &mut Ui, delta: isize) {
         return;
     }
     let entry = entries[next].clone();
+    ui.pane_mut().select_only(entry.path.clone());
     let request = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     ui.glance = Some(Glance {
         entry,
@@ -728,6 +805,10 @@ fn step(ui: &mut Ui, delta: isize) {
 
 fn gallery_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
+        Key::Enter if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift => {
+            open_glanced(s);
+            true
+        }
         Key::Text(t) if t == " " && !ev.mods.ctrl && !ev.mods.cmd => {
             actions::close_glance(s, tx);
             true

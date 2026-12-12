@@ -5,7 +5,7 @@ use rune::{El, el};
 use rune_kit::Kit;
 
 use crate::browser::{
-    GRID_GAP, GRID_PAD, GROUP_HEADER_HEIGHT, GridLayout, GridRow, build_grid_rows,
+    GRID_PAD, GRID_ROW_GAP, GROUP_HEADER_HEIGHT, GridLayout, GridRow, LIST_INSET, build_grid_rows,
 };
 use crate::state::{FocusArea, Pane, Row, Ui};
 
@@ -168,7 +168,7 @@ fn select(pane: &mut Pane, marquee: &Marquee, layout: Layout) {
 fn each_item(pane: &Pane, layout: Layout, mut f: impl FnMut(usize, [f32; 4])) {
     match layout {
         Layout::List { width, row_height } => {
-            let mut y = 0.0;
+            let mut y = LIST_INSET;
             for row in &pane.rows {
                 match row {
                     Row::Group(_) => y += GROUP_HEADER_HEIGHT,
@@ -180,7 +180,7 @@ fn each_item(pane: &Pane, layout: Layout, mut f: impl FnMut(usize, [f32; 4])) {
             }
         }
         Layout::Grid(grid) => {
-            let row_height = grid.tile_h + GRID_GAP;
+            let row_height = grid.tile_h + GRID_ROW_GAP;
             let tile = |column: usize, y: f32| {
                 let x = GRID_PAD + column as f32 * grid.cell_w + (grid.cell_w - grid.tile_w) / 2.0;
                 [x, y, grid.tile_w, grid.tile_h]

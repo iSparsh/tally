@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 use rune::{El, Icon, PointerPress};
-use rune_kit::{IconButton, IconButtonVariant, Kit, Menu, MenuEntry, MenuItem};
+use rune_kit::{
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuEntry, MenuItem,
+};
 use rune_theme_opencode::icons;
 
 use tally_core::entry::{GroupKey, SortKey};
@@ -11,11 +13,14 @@ use tally_core::mounts::Drive;
 use crate::actions;
 use crate::state::Ui;
 
+const DISCLOSURE_SIZE: f32 = 12.0;
+
 #[derive(Default)]
 pub struct Menus {
     pub main_open: bool,
     pub display_open: bool,
     pub sort_sub_open: bool,
+    pub copy_sub_open: bool,
     pub group_sub_open: bool,
 }
 
@@ -50,6 +55,7 @@ fn menu_icon(label: &str) -> Option<&'static Icon> {
         "Cut" => &CUT,
         "Copy" => &icons::COPY,
         "Copy Path" => &icons::OUTLINE_COPY,
+        "Copy As" => &icons::OUTLINE_COPY,
         "Copy Name" => &icons::OUTLINE_TEXT,
         "Copy URI" => &icons::OUTLINE_GLOBE,
         "Paste" => &icons::ARROW_DOWN_TO_LINE,
@@ -61,7 +67,7 @@ fn menu_icon(label: &str) -> Option<&'static Icon> {
         "Extract To…" | "Extract All To…" => &icons::OUTLINE_ARROW_UP_RIGHT,
         "Compress…" => &icons::ARCHIVE,
         "Move to Trash" | "Empty Trash" => &icons::TRASH,
-        "Delete Permanently" => &icons::CIRCLE_X,
+        "Delete Permanently" => &icons::OUTLINE_TRASH,
         "Restore" => &icons::OUTLINE_UNDO,
         "Properties" => &icons::INFO,
         "Open in New Tab" => &icons::PLUS,
@@ -110,21 +116,43 @@ pub struct ContextMenuState {
     pub drive: Option<Drive>,
 }
 
-pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool) -> El {
     let icons_on = s.services.config().appearance.context_menu_icons;
     let open = s.menus.display_open;
     let pane = s.pane();
-    let icon = view_icon(pane.view);
-    let button = IconButton::new(icon)
-        .variant(if open {
-            IconButtonVariant::Neutral
-        } else {
-            IconButtonVariant::GhostMuted
-        })
-        .help("View, sort and group")
-        .pressed(open)
-        .on_press(|s: &mut Ui| s.menus.display_open = !s.menus.display_open)
-        .build(k);
+    let icon = if beside_switch {
+        &icons::OUTLINE_SLIDERS
+    } else {
+        view_icon(pane.view)
+    };
+    let toggle = |s: &mut Ui| s.menus.display_open = !s.menus.display_open;
+    let button = if beside_switch {
+        IconButton::new(icon)
+            .variant(if open {
+                IconButtonVariant::Neutral
+            } else {
+                IconButtonVariant::GhostMuted
+            })
+            .help("Sort and group")
+            .pressed(open)
+            .on_press(toggle)
+            .build(k)
+    } else {
+        Button::new("View, sort and group")
+            .variant(if open {
+                ButtonVariant::Neutral
+            } else {
+                ButtonVariant::GhostMuted
+            })
+            .icon(icon)
+            .label_with(|_, ink| {
+                rune::icon(&rune_kit::glyphs::CHEVRON_DOWN, DISCLOSURE_SIZE).color(ink)
+            })
+            .help("View, sort and group")
+            .pressed(open)
+            .on_press(toggle)
+            .build(k)
+    };
     let padding = if s.services.config().appearance.compact_menus {
         2.0
     } else {
@@ -437,6 +465,39 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
     menu.build(k, layer);
 }
 
+fn copy_as_entries(icons_on: bool) -> Vec<MenuEntry> {
+    let copy = |s: &mut Ui, tx: &mut rune::Tx, f: fn(&std::path::Path) -> Option<String>| {
+        let text = actions::selected_paths(s)
+            .iter()
+            .filter_map(|p| f(p))
+            .collect::<Vec<_>>()
+            .join("\n");
+        tx.copy(text);
+        s.context_menu = None;
+    };
+    vec![
+        MenuEntry::item(
+            menu_item(icons_on, "Copy Path")
+                .shortcut("Ctrl+Alt+C")
+                .on_select_tx(move |s: &mut Ui, tx| copy(s, tx, |p| Some(p.display().to_string()))),
+        ),
+        MenuEntry::item(
+            menu_item(icons_on, "Copy Name").on_select_tx(move |s: &mut Ui, tx| {
+                copy(s, tx, |p| {
+                    p.file_name().map(|n| n.to_string_lossy().into_owned())
+                })
+            }),
+        ),
+        MenuEntry::item(
+            menu_item(icons_on, "Copy URI")
+                .shortcut("Ctrl+Alt+U")
+                .on_select_tx(move |s: &mut Ui, tx| {
+                    copy(s, tx, |p| Some(tally_core::location::file_uri(p)))
+                }),
+        ),
+    ]
+}
+
 pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     let icons_on = s.services.config().appearance.context_menu_icons;
     let Some(context) = &s.context_menu else {
@@ -455,7 +516,10 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         .padding(if compact { 2.0 } else { 6.0 })
         .min_width(200.0)
         .inner_border(0.0)
-        .on_close(|s: &mut Ui| s.context_menu = None);
+        .on_close(|s: &mut Ui| {
+            s.context_menu = None;
+            s.menus.copy_sub_open = false;
+        });
     if let Some(path) = target.clone() {
         let entry = s.pane().entry(&path).cloned();
         let is_dir = entry.as_ref().is_some_and(|e| e.is_dir_like());
@@ -507,6 +571,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 .item(
                     menu_item(icons_on, "Delete Permanently")
                         .danger(true)
+                        .shortcut("Shift+Delete")
                         .on_select(|s: &mut Ui| {
                             actions::delete_selection(s);
                             s.context_menu = None;
@@ -521,13 +586,17 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 "Open"
             };
             menu = menu
-                .item(menu_item(icons_on, open_label).on_select({
-                    let path = path.clone();
-                    move |s: &mut Ui| {
-                        actions::open_entry(s, path.clone(), Default::default());
-                        s.context_menu = None;
-                    }
-                }))
+                .item(
+                    menu_item(icons_on, open_label)
+                        .shortcut("Return")
+                        .on_select({
+                            let path = path.clone();
+                            move |s: &mut Ui| {
+                                actions::open_entry(s, path.clone(), Default::default());
+                                s.context_menu = None;
+                            }
+                        }),
+                )
                 .item(
                     menu_item(icons_on, "Quick Look")
                         .shortcut("Space")
@@ -539,14 +608,60 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 .item(menu_item(icons_on, "Open With…").on_select(|s: &mut Ui| {
                     actions::open_with_dialog(s);
                     s.context_menu = None;
-                }))
-                .item(menu_item(icons_on, "Show in Containing Folder").on_select({
+                }));
+            if is_dir {
+                menu = menu
+                    .item(
+                        menu_item(icons_on, "Open in New Tab")
+                            .shortcut("Ctrl+Return")
+                            .on_select({
+                                let path = path.clone();
+                                move |s: &mut Ui| {
+                                    actions::open_in_new_tab(
+                                        s,
+                                        tally_core::location::Location::local(path.clone()),
+                                        false,
+                                    );
+                                    s.context_menu = None;
+                                }
+                            }),
+                    )
+                    .item(
+                        menu_item(icons_on, "Open in Split View")
+                            .shortcut("Ctrl+Alt+Return")
+                            .on_select({
+                                let path = path.clone();
+                                move |s: &mut Ui| {
+                                    actions::open_in_other_pane(s, Location::local(path.clone()));
+                                    s.context_menu = None;
+                                }
+                            }),
+                    )
+                    .item(
+                        menu_item(icons_on, "Open in New Window")
+                            .shortcut("Shift+Return")
+                            .on_select({
+                                let path = path.clone();
+                                move |s: &mut Ui| {
+                                    actions::new_window(
+                                        s,
+                                        tally_core::location::Location::local(path.clone()),
+                                    );
+                                    s.context_menu = None;
+                                }
+                            }),
+                    );
+            }
+            if path.parent() != s.pane().location.native_path() {
+                menu = menu.item(menu_item(icons_on, "Show in Containing Folder").on_select({
                     let path = path.clone();
                     move |s: &mut Ui| {
                         actions::go_to_entry(s, &path);
                         s.context_menu = None;
                     }
-                }))
+                }));
+            }
+            menu = menu
                 .separator()
                 .item(menu_item(icons_on, "Cut").shortcut("Ctrl+X").on_select_tx(
                     |s: &mut Ui, tx| {
@@ -561,42 +676,9 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     },
                 ))
                 .item(
-                    menu_item(icons_on, "Copy Path")
-                        .shortcut("Ctrl+Alt+C")
-                        .on_select_tx(|s: &mut Ui, tx| {
-                            let text = actions::selected_paths(s)
-                                .iter()
-                                .map(|p| p.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            tx.copy(text);
-                            s.context_menu = None;
-                        }),
-                )
-                .item(
-                    menu_item(icons_on, "Copy Name").on_select_tx(|s: &mut Ui, tx| {
-                        let text = actions::selected_paths(s)
-                            .iter()
-                            .filter_map(|p| p.file_name())
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        tx.copy(text);
-                        s.context_menu = None;
-                    }),
-                )
-                .item(
-                    menu_item(icons_on, "Copy URI")
-                        .shortcut("Ctrl+Alt+U")
-                        .on_select_tx(|s: &mut Ui, tx| {
-                            let text = actions::selected_paths(s)
-                                .iter()
-                                .map(|p| tally_core::location::file_uri(p))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            tx.copy(text);
-                            s.context_menu = None;
-                        }),
+                    menu_item(icons_on, "Copy As")
+                        .submenu(copy_as_entries(icons_on), s.menus.copy_sub_open)
+                        .on_submenu(|s: &mut Ui, open| s.menus.copy_sub_open = open),
                 )
                 .separator()
                 .item(
@@ -648,79 +730,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     s.context_menu = None;
                 }));
             }
-            menu = menu
-                .separator()
-                .item(
-                    menu_item(icons_on, "Move to Trash")
-                        .shortcut("Delete")
-                        .on_select(|s: &mut Ui| {
-                            actions::trash_selection(s);
-                            s.context_menu = None;
-                        }),
-                )
-                .item(
-                    menu_item(icons_on, "Delete Permanently")
-                        .shortcut("Shift+Delete")
-                        .danger(true)
-                        .on_select(|s: &mut Ui| {
-                            actions::delete_selection(s);
-                            s.context_menu = None;
-                        }),
-                )
-                .separator()
-                .item(
-                    menu_item(icons_on, "Properties")
-                        .shortcut("Alt+Return")
-                        .on_select({
-                            let path = path.clone();
-                            move |s: &mut Ui| {
-                                actions::open_properties(s, path.clone());
-                                s.context_menu = None;
-                            }
-                        }),
-                );
             if is_dir {
-                menu = menu
-                    .item(
-                        menu_item(icons_on, "Open in New Tab")
-                            .shortcut("Ctrl+Return")
-                            .on_select({
-                                let path = path.clone();
-                                move |s: &mut Ui| {
-                                    actions::open_in_new_tab(
-                                        s,
-                                        tally_core::location::Location::local(path.clone()),
-                                        false,
-                                    );
-                                    s.context_menu = None;
-                                }
-                            }),
-                    )
-                    .item(
-                        menu_item(icons_on, "Open in Split View")
-                            .shortcut("Ctrl+Alt+Return")
-                            .on_select({
-                                let path = path.clone();
-                                move |s: &mut Ui| {
-                                    actions::open_in_other_pane(s, Location::local(path.clone()));
-                                    s.context_menu = None;
-                                }
-                            }),
-                    )
-                    .item(
-                        menu_item(icons_on, "Open in New Window")
-                            .shortcut("Shift+Return")
-                            .on_select({
-                                let path = path.clone();
-                                move |s: &mut Ui| {
-                                    actions::new_window(
-                                        s,
-                                        tally_core::location::Location::local(path.clone()),
-                                    );
-                                    s.context_menu = None;
-                                }
-                            }),
-                    );
                 let pinned = s
                     .bookmarks
                     .iter()
@@ -751,6 +761,37 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         }),
                 );
             }
+            menu = menu.separator().item(
+                menu_item(icons_on, "Properties")
+                    .shortcut("Alt+Return")
+                    .on_select({
+                        let path = path.clone();
+                        move |s: &mut Ui| {
+                            actions::open_properties(s, path.clone());
+                            s.context_menu = None;
+                        }
+                    }),
+            );
+            menu = menu
+                .separator()
+                .item(
+                    menu_item(icons_on, "Move to Trash")
+                        .shortcut("Delete")
+                        .on_select(|s: &mut Ui| {
+                            actions::trash_selection(s);
+                            s.context_menu = None;
+                        }),
+                )
+                .separator()
+                .item(
+                    menu_item(icons_on, "Delete Permanently")
+                        .danger(true)
+                        .shortcut("Shift+Delete")
+                        .on_select(|s: &mut Ui| {
+                            actions::delete_selection(s);
+                            s.context_menu = None;
+                        }),
+                );
         }
     } else {
         menu = menu
@@ -886,12 +927,10 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             );
         if s.pane().location.is_trash() && !s.pane().entries.is_empty() {
-            menu = menu.item(menu_item(icons_on, "Empty Trash").danger(true).on_select(
-                |s: &mut Ui| {
-                    actions::empty_trash(s);
-                    s.context_menu = None;
-                },
-            ));
+            menu = menu.item(menu_item(icons_on, "Empty Trash").on_select(|s: &mut Ui| {
+                actions::empty_trash(s);
+                s.context_menu = None;
+            }));
         }
         if s.pane().location.is_recent() {
             menu = menu.item(
