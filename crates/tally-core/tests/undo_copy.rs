@@ -54,6 +54,16 @@ fn file_round_trip() {
     let refused = action.reverse().unwrap();
     assert!(!refused.ok());
     assert_eq!(fs::read(dst.join("note")).unwrap(), b"mine");
+
+    fs::write(src.join("gone"), "gone").unwrap();
+    let report = operations::copy(&[src.join("gone")], &dst, &ctx);
+    fs::remove_file(src.join("gone")).unwrap();
+    let action = HistoryAction::Copy {
+        copies: report.copy_records(),
+    };
+    let undone = action.reverse().unwrap();
+    assert!(undone.ok(), "{undone:?}");
+    assert!(!dst.join("gone").exists());
 }
 
 fn partial_round_trip() {
