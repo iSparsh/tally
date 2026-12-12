@@ -538,6 +538,7 @@ fn delete_checked<T>(
         ..OpReport::default()
     };
     let total = targets.len() as u64;
+    let mounts = removal_mounts();
     for target in targets {
         let path = path_of(target);
         if !ctx.wait_here() {
@@ -545,7 +546,7 @@ fn delete_checked<T>(
             break;
         }
         report_progress(ctx, "Delete", path, report.items, total);
-        match verify(target).and_then(|_| remove_trashed(roots, path)) {
+        match verify(target).and_then(|_| remove_trashed(roots, path, &mounts)) {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
@@ -572,6 +573,7 @@ fn empty_in(roots: &[PathBuf], ctx: &OpContext) -> OpReport {
         };
         work.extend(read.flatten().map(|e| e.path()));
     }
+    let mounts = removal_mounts();
     let total = work.len() as u64;
     for path in &work {
         if !ctx.wait_here() {
@@ -579,7 +581,7 @@ fn empty_in(roots: &[PathBuf], ctx: &OpContext) -> OpReport {
             return report;
         }
         report_progress(ctx, "Empty Trash", path, report.items, total);
-        match remove_trashed(roots, path) {
+        match remove_trashed(roots, path, &mounts) {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
@@ -628,10 +630,10 @@ fn locate_trashed(roots: &[PathBuf], path: &Path) -> Result<(PathBuf, OsString)>
         .ok_or_else(outside)
 }
 
-fn remove_trashed(roots: &[PathBuf], path: &Path) -> Result<()> {
+fn remove_trashed(roots: &[PathBuf], path: &Path, mounts: &[PathBuf]) -> Result<()> {
     let (root, name) = locate_trashed(roots, path)?;
     let target = root.join(FILES_DIR).join(&name);
-    remove_ignoring_missing(&target)
+    remove_ignoring_missing(&target, mounts)
         .with_context(|| format!("could not remove {}", name.to_string_lossy()))?;
     match fs::remove_file(root.join(INFO_DIR).join(info_file_name(&name))) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
@@ -641,21 +643,34 @@ fn remove_trashed(roots: &[PathBuf], path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_ignoring_missing(path: &Path) -> io::Result<()> {
+fn removal_mounts() -> Vec<PathBuf> {
+    let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            line.split(' ')
+                .nth(4)
+                .map(|mount| crate::mounts::decode_mount(mount.as_bytes()))
+        })
+        .collect()
+}
+
+fn mounted_subtree<'a>(path: &Path, mounts: &'a [PathBuf]) -> Option<&'a Path> {
+    mounts
+        .iter()
+        .map(PathBuf::as_path)
+        .find(|mount| *mount == path || mount.starts_with(path))
+}
+
+fn remove_ignoring_missing(path: &Path, mounts: &[PathBuf]) -> io::Result<()> {
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     let result = if meta.is_dir() {
-        crate::mounts::check_unmounted(path)?;
-        fs::remove_dir_all(path).or_else(|e| {
-            if e.kind() != io::ErrorKind::PermissionDenied {
-                return Err(e);
-            }
-            make_removable(path);
-            fs::remove_dir_all(path)
-        })
+        remove_tree(path, mounts)
     } else {
         fs::remove_file(path)
     };
@@ -665,17 +680,125 @@ fn remove_ignoring_missing(path: &Path) -> io::Result<()> {
     }
 }
 
-fn make_removable(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if fs::set_permissions(dir, fs::Permissions::from_mode(REMOVABLE_DIR_MODE)).is_err() {
-        return;
+fn remove_tree(path: &Path, mounts: &[PathBuf]) -> io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat};
+
+    if let Some(mount) = mounted_subtree(path, mounts) {
+        return Err(io::Error::other(format!(
+            "unmount {} before deleting this folder",
+            mount.display()
+        )));
     }
-    let Ok(read) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in read.flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            make_removable(&entry.path());
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("cannot delete a filesystem root"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("invalid Trash folder"))?;
+    let parent_fd = openat(
+        CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let meta = statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(meta.st_mode) != FileType::Directory {
+        return unlink_at(&parent_fd, name, AtFlags::empty());
+    }
+    let fd = open_dir_at(&parent_fd, name)?;
+    let device = rustix::fs::fstat(&fd)?.st_dev;
+    remove_children(&fd, device, path, mounts)?;
+    unlink_at(&parent_fd, name, AtFlags::REMOVEDIR)
+}
+
+fn unlink_at(
+    dir: &rustix::fd::OwnedFd,
+    name: &OsStr,
+    flags: rustix::fs::AtFlags,
+) -> io::Result<()> {
+    use rustix::fs::{Mode, fchmod, unlinkat};
+    use rustix::io::Errno;
+
+    match unlinkat(dir, name, flags) {
+        Err(e) if e == Errno::ACCESS || e == Errno::PERM => {
+            fchmod(dir, Mode::RWXU)?;
+            Ok(unlinkat(dir, name, flags)?)
+        }
+        other => Ok(other?),
+    }
+}
+
+fn open_dir_at(parent: &rustix::fd::OwnedFd, name: &OsStr) -> io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{AtFlags, Mode, OFlags, chmodat, openat};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(parent, name, flags, Mode::empty()) {
+        Err(e) if e == Errno::ACCESS || e == Errno::PERM => {
+            chmodat(parent, name, Mode::RWXU, AtFlags::empty())?;
+            Ok(openat(parent, name, flags, Mode::empty())?)
+        }
+        other => Ok(other?),
+    }
+}
+
+fn remove_children(
+    dir: &rustix::fd::OwnedFd,
+    device: u64,
+    path: &Path,
+    mounts: &[PathBuf],
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, statat};
+    use rustix::io::Errno;
+
+    let mut entries = Dir::read_from(dir)?;
+    loop {
+        let Some(entry) = entries.next() else {
+            return Ok(());
+        };
+        let entry = entry?;
+        let name = entry.file_name();
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let name = OsStr::from_bytes(bytes);
+        let child = path.join(name);
+        if let Some(mount) = mounted_subtree(&child, mounts) {
+            return Err(io::Error::other(format!(
+                "unmount {} before deleting this folder",
+                mount.display()
+            )));
+        }
+        let meta = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(meta) => meta,
+            Err(Errno::NOENT) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if FileType::from_raw_mode(meta.st_mode) == FileType::Directory {
+            let fd = match open_dir_at(dir, name) {
+                Ok(fd) => fd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if rustix::fs::fstat(&fd)?.st_dev != device {
+                return Err(io::Error::other(format!(
+                    "{} crosses a mounted volume",
+                    child.display()
+                )));
+            }
+            remove_children(&fd, device, &child, mounts)?;
+            match unlink_at(dir, name, AtFlags::REMOVEDIR) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                Ok(()) => {}
+            }
+        } else {
+            match unlink_at(dir, name, AtFlags::empty()) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                Ok(()) => {}
+            }
         }
     }
 }
@@ -1198,5 +1321,49 @@ mod tests {
         let report = delete_items_in(&roots, std::slice::from_ref(&locked), &OpContext::default());
         assert!(report.ok(), "{:?}", report.failed);
         assert!(locked.symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn removing_a_folder_refuses_to_cross_a_mounted_subtree() {
+        let (_dir, root, _roots) = fixture();
+        let folder = root.join("files/folder");
+        fs::create_dir_all(folder.join("volume")).unwrap();
+        fs::write(folder.join("volume/keep"), "keep").unwrap();
+        let mounts = vec![folder.join("volume")];
+        let error = remove_ignoring_missing(&folder, &mounts).unwrap_err();
+        assert!(error.to_string().contains("unmount"), "{error}");
+        assert_eq!(
+            fs::read_to_string(folder.join("volume/keep")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[test]
+    fn only_mounts_inside_an_item_count_as_crossings() {
+        let item = Path::new("/home/me/.local/share/Trash/files/item");
+        let inside = Path::new("/home/me/.local/share/Trash/files/item/volume");
+        let sibling = Path::new("/home/me/.local/share/Trash/files/other");
+        let mounts = vec![inside.to_path_buf(), sibling.to_path_buf()];
+        assert_eq!(mounted_subtree(item, &mounts), Some(inside));
+        assert_eq!(mounted_subtree(sibling, &mounts), Some(sibling));
+        assert_eq!(mounted_subtree(Path::new("/srv"), &mounts), None);
+    }
+
+    #[test]
+    fn removing_nested_links_never_reaches_their_targets() {
+        let (dir, root, _roots) = fixture();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(outside.join("deep")).unwrap();
+        fs::write(outside.join("deep/keep.txt"), "keep").unwrap();
+        let folder = root.join("files/folder");
+        fs::create_dir_all(folder.join("a/b")).unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("a/b/link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("deep/keep.txt"), folder.join("a/file")).unwrap();
+        remove_ignoring_missing(&folder, &[]).unwrap();
+        assert!(folder.symlink_metadata().is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("deep/keep.txt")).unwrap(),
+            "keep"
+        );
     }
 }
