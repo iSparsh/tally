@@ -33,6 +33,18 @@ fn close_window(s: &mut Ui, tx: &mut rune::Tx) {
     }
 }
 
+pub fn open_tab_window(s: &Ui, tab: &crate::state::Tab) {
+    let key = format!("tally-window-{}", s.services.registry.next_id());
+    let mut state = Ui::new(Some(tab.panes[0].location.clone()), None);
+    if let Some(second) = tab.panes.get(1) {
+        state.toggle_split();
+        state.navigate(second.location.clone());
+        state.tab_mut().active = tab.active;
+        state.tab_mut().split_ratio = tab.split_ratio;
+    }
+    let _ = rune::open_window(window_spec(key, state));
+}
+
 pub fn open_new_window(s: &Ui, location: tally_core::location::Location) {
     let key = format!("tally-window-{}", s.services.registry.next_id());
     let state = Ui::new(Some(location), None);

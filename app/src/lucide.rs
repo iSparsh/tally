@@ -8,6 +8,10 @@ pub static ARCHIVE: Icon = Icon::svg(
     "lucide-archive",
     include_str!("../assets/lucide/archive.svg"),
 );
+pub static ARROW_LEFT_RIGHT: Icon = Icon::svg(
+    "lucide-arrow-left-right",
+    include_str!("../assets/lucide/arrow-left-right.svg"),
+);
 pub static ARROW_DOWN_TO_LINE: Icon = Icon::svg(
     "lucide-arrow-down-to-line",
     include_str!("../assets/lucide/arrow-down-to-line.svg"),
@@ -171,6 +175,7 @@ pub static SLIDERS_HORIZONTAL: Icon = Icon::svg(
     "lucide-sliders-horizontal",
     include_str!("../assets/lucide/sliders-horizontal.svg"),
 );
+pub static SQUARE: Icon = Icon::svg("lucide-square", include_str!("../assets/lucide/square.svg"));
 pub static SQUARE_ARROW_OUT_UP_RIGHT: Icon = Icon::svg(
     "lucide-square-arrow-out-up-right",
     include_str!("../assets/lucide/square-arrow-out-up-right.svg"),

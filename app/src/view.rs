@@ -1,6 +1,7 @@
 use crate::lucide;
+use crate::tabs::TAB_BAR_HEIGHT;
 use rune::{Cx, El, ScrollSpec, col, el, row, text};
-use rune_kit::shell::{SplitPane, TabItem, TabOverflow, TabStrip};
+use rune_kit::shell::SplitPane;
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode::kit;
 
@@ -21,7 +22,6 @@ const PREVIEW_DRAWER_CLOSE_SIZE: f32 = 28.0;
 const PREVIEW_DRAWER_WIDTH: f32 = 320.0;
 const PREVIEW_MIN_WIDTH: f32 = 208.0;
 const SIDEBAR_MIN: f32 = 160.0;
-const TAB_BAR_HEIGHT: f32 = 36.0;
 const SIDEBAR_MAX: f32 = 400.0;
 const SETTINGS_PANEL: [f32; 2] = [1040.0, 800.0];
 const SETTINGS_MARGIN: f32 = 32.0;
@@ -178,7 +178,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = kit_for(s, cx);
     let _config = s.services.config();
     let mut layer: Vec<El> = Vec::new();
-    let tab_bar = tab_bar(s, k);
+    let tab_bar = tab_bar(s, k, &mut layer);
     let toolbar = crate::toolbar::view(s, cx, &mut layer);
     let content_el = if s.chooser.is_some() {
         chooser(s, cx)
@@ -359,6 +359,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     if let Some(settings) = &s.settings {
         settings_overlay(s, cx, k, &mut layer, settings);
     }
+    crate::tabs::split_drop(s, k, &mut layer);
+    crate::tabs::pane_ghost(s, k, &mut layer);
     crate::menus::context_menu(s, k, &mut layer);
     crate::dialogs::view(s, cx, &mut layer);
     if let Some(palette) = &s.palette {
@@ -425,7 +427,7 @@ fn settings_overlay(
     layer.extend(popups);
 }
 
-fn tab_bar(s: &Ui, k: &Kit) -> El {
+fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.chooser.is_some() {
         return el()
             .key("chooser-title")
@@ -440,65 +442,10 @@ fn tab_bar(s: &Ui, k: &Kit) -> El {
                     .color(k.c.text_base),
             );
     }
-    let config = s.services.config();
     if !tab_bar_shown(s) {
         return el().h(0.0);
     }
-    let active_id = s.active_tab.to_string();
-    let items: Vec<TabItem<Ui>> = s
-        .tabs
-        .iter()
-        .enumerate()
-        .map(|(i, tab)| {
-            TabItem::new(i.to_string(), tab.title())
-                .icon(&lucide::FOLDER)
-                .closable(config.appearance.show_close_buttons && s.tabs.len() > 1)
-        })
-        .collect();
-    let add = IconButton::new(&lucide::PLUS)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .help("New tab")
-        .shortcut("Ctrl+T")
-        .on_press(|s: &mut Ui| {
-            let location = s.pane().location.clone();
-            s.add_tab(location);
-        })
-        .build(k);
-    let strip = TabStrip::new("tabs", rune_kit::shell::TabOrientation::Horizontal)
-        .tabs(items)
-        .active(Some(active_id.as_str()))
-        .row_height(28.0)
-        .gap(6.0)
-        .overflow(TabOverflow::HORIZONTAL_DEFAULT)
-        .trailing_action(add)
-        .trailing_width(28.0)
-        .on_select(|s: &mut Ui, id, _| {
-            if let Ok(index) = id.parse::<usize>() {
-                s.active_tab = index.min(s.tabs.len().saturating_sub(1));
-                s.update_window_info();
-            }
-        })
-        .on_close(|s: &mut Ui, id, _| {
-            if let Ok(index) = id.parse::<usize>() {
-                s.close_tab(index);
-            }
-        })
-        .on_double_click(|s: &mut Ui, _, _| {
-            let location = s.pane().location.clone();
-            s.add_tab(location);
-        })
-        .build(k);
-    row()
-        .key("tab-bar")
-        .w_full()
-        .h(TAB_BAR_HEIGHT)
-        .px(8.0)
-        .items_center()
-        .gap(4.0)
-        .fill(k.c.bg_deep)
-        .child(el().grow(1.0).min_w(0.0).child(strip))
-        .children(config.appearance.show_window_close.then(|| window_close(k)))
+    crate::tabs::tab_bar(s, k, layer)
 }
 
 fn pane(k: &Kit, child: El) -> El {
@@ -528,7 +475,10 @@ fn browser_pane(s: &Ui, cx: &mut Cx<Ui>, k: &Kit, index: usize) -> El {
     if crate::toolbar::status_wanted(s, model, active) {
         body = body.child(crate::toolbar::status_bar(s, k, model, active));
     }
-    pane(k, body)
+    if tab.panes.len() > 1 {
+        body = body.child(crate::tabs::pane_close(k, index));
+    }
+    pane(k, body).hover_group()
 }
 
 fn tab_panes(s: &Ui, cx: &mut Cx<Ui>) -> El {
@@ -536,10 +486,10 @@ fn tab_panes(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let tab = s.tab();
     let first = browser_pane(s, cx, k, 0);
     if tab.panes.len() == 1 {
-        return first;
+        return crate::tabs::panes_area(first);
     }
     let second = browser_pane(s, cx, k, 1);
-    SplitPane::horizontal(tab.split_ratio, first, second)
+    let split = SplitPane::horizontal(tab.split_ratio, first, second)
         .key("pane-split")
         .min_first(260.0)
         .min_second(260.0)
@@ -547,7 +497,8 @@ fn tab_panes(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .divider_color(k.c.bg_deep)
         .active_color(k.c.border_focus)
         .on_change(|s: &mut Ui, ratio| s.tab_mut().split_ratio = ratio.clamp(0.2, 0.8))
-        .build(k)
+        .build(k);
+    crate::tabs::panes_area(split)
 }
 
 fn chooser(s: &Ui, cx: &mut Cx<Ui>) -> El {

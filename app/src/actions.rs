@@ -235,6 +235,7 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
         target,
         drive: None,
         place: None,
+        tab: None,
     });
 }
 
@@ -1017,6 +1018,7 @@ pub fn drive_context(ui: &mut Ui, drive: tally_core::mounts::Drive, point: Point
         target: None,
         drive: Some(drive),
         place: None,
+        tab: None,
     });
 }
 
@@ -1026,6 +1028,7 @@ pub fn place_context(ui: &mut Ui, place: Location, point: PointerPress) {
         target: None,
         drive: None,
         place: Some(place),
+        tab: None,
     });
 }
 
@@ -2043,12 +2046,8 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         }
         "split" => ui.toggle_split(),
         "close-pane" => {
-            let tab = ui.tab_mut();
-            if tab.panes.len() > 1 {
-                tab.panes.truncate(1);
-                tab.active = 0;
-            }
-            ui.update_window_info();
+            let (tab, pane) = (ui.active_tab, ui.tab().active);
+            ui.close_pane(tab, pane);
         }
         "switch-pane" => ui.switch_pane(),
         "new-window" => new_window(ui, ui.pane().location.clone()),

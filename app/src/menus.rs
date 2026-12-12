@@ -65,7 +65,12 @@ fn menu_icon(label: &str) -> Option<&'static Icon> {
         "Restore" => &lucide::UNDO_2,
         "Properties" => &lucide::INFO,
         "Open in New Tab" => &lucide::PLUS,
-        "Open in Split View" => &lucide::COLUMNS_2,
+        "Open in Split View" | "Split View" => &lucide::COLUMNS_2,
+        "Unsplit" => &lucide::SQUARE,
+        "Swap Panes" => &lucide::ARROW_LEFT_RIGHT,
+        "Move Right Pane to New Tab" => &lucide::PLUS,
+        "Move to New Window" => &lucide::SQUARE_ARROW_OUT_UP_RIGHT,
+        "Close Tab" => &lucide::X,
         "Open in New Window" => &lucide::SQUARE_ARROW_OUT_UP_RIGHT,
         "Pin to Sidebar" | "Unpin from Sidebar" => &lucide::PANEL_LEFT,
         "Remove from Recent" => &lucide::X,
@@ -109,6 +114,7 @@ pub struct ContextMenuState {
     pub target: Option<PathBuf>,
     pub drive: Option<Drive>,
     pub place: Option<Location>,
+    pub tab: Option<usize>,
 }
 
 pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool) -> El {
@@ -464,6 +470,69 @@ fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: 
     menu.build(k, layer);
 }
 
+fn tab_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, tab: usize) {
+    let Some(model) = s.tabs.get(tab) else {
+        return;
+    };
+    let icons_on = s.services.config().appearance.context_menu_icons;
+    let compact = s.services.config().appearance.compact_menus;
+    let single_window = s.services.config().general.single_window;
+    let split = model.panes.len() > 1;
+    let several = s.tabs.len() > 1;
+    let mut menu = Menu::new("tab-menu")
+        .open(true)
+        .at(point.x + 2.0, point.y + 2.0)
+        .padding(if compact { 2.0 } else { 6.0 })
+        .min_width(CONTEXT_MENU_MIN_WIDTH)
+        .inner_border(0.0)
+        .on_close(|s: &mut Ui| s.context_menu = None);
+    menu = menu.item(
+        menu_item(icons_on, if split { "Unsplit" } else { "Split View" })
+            .shortcut("F3")
+            .on_select(move |s: &mut Ui| {
+                s.context_menu = None;
+                s.active_tab = tab;
+                s.toggle_split();
+            }),
+    );
+    if split {
+        menu = menu
+            .item(
+                menu_item(icons_on, "Swap Panes").on_select(move |s: &mut Ui| {
+                    s.context_menu = None;
+                    s.swap_panes(tab);
+                }),
+            )
+            .item(menu_item(icons_on, "Move Right Pane to New Tab").on_select(
+                move |s: &mut Ui| {
+                    s.context_menu = None;
+                    s.move_pane_to_new_tab(tab, 1, tab + 1);
+                },
+            ));
+    }
+    if several && !single_window {
+        menu = menu
+            .separator()
+            .item(
+                menu_item(icons_on, "Move to New Window").on_select(move |s: &mut Ui| {
+                    s.context_menu = None;
+                    crate::tabs::move_tab_to_window(s, tab);
+                }),
+            );
+    }
+    if several {
+        menu = menu.separator().item(
+            menu_item(icons_on, "Close Tab")
+                .shortcut("Ctrl+W")
+                .on_select(move |s: &mut Ui| {
+                    s.context_menu = None;
+                    s.close_tab(tab);
+                }),
+        );
+    }
+    menu.build(k, layer);
+}
+
 fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: Drive) {
     let icons_on = s.services.config().appearance.context_menu_icons;
     let compact = s.services.config().appearance.compact_menus;
@@ -551,6 +620,10 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let point = context.point;
+    if let Some(tab) = context.tab {
+        tab_menu(s, k, layer, point, tab);
+        return;
+    }
     if let Some(drive) = context.drive.clone() {
         drive_menu(s, k, layer, point, drive);
         return;

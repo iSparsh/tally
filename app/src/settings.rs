@@ -2537,7 +2537,7 @@ fn recorder_hint(k: &Kit, key: String, cap: &str, label: &str) -> El {
         )
 }
 
-fn segment_kit(k: &Kit) -> &Kit {
+pub fn segment_kit(k: &Kit) -> &Kit {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     if !k.dark {

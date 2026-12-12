@@ -315,7 +315,11 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         Vec::new()
     };
     let header = if pane.view == ViewMode::List {
-        list_header(s, k, &config, &columns)
+        let header = list_header(pane, k, &config, &columns);
+        match s.tab().panes.iter().position(|p| p.id == pane_id) {
+            Some(index) => crate::tabs::pane_grip(header, index),
+            None => header,
+        }
     } else {
         el()
     };
@@ -386,8 +390,7 @@ fn fitted_columns(config: &Config, width: f32) -> Vec<SortKey> {
         .collect()
 }
 
-fn list_header(s: &Ui, k: &Kit, config: &Config, columns: &[SortKey]) -> El {
-    let pane = s.pane();
+fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey]) -> El {
     let mut header = row()
         .key("list-header")
         .w_full()

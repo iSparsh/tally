@@ -21,6 +21,7 @@ mod settings;
 mod shade;
 mod sidebar;
 mod state;
+mod tabs;
 mod toolbar;
 mod view;
 mod windows;
