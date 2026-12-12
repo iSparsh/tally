@@ -1158,6 +1158,13 @@ fn remember_closed(closed: &mut Vec<Location>, tab: &Tab) {
 }
 
 impl Ui {
+    pub fn modal_open(&self) -> bool {
+        self.palette.is_some()
+            || self.glance.is_some()
+            || self.dialog.is_some()
+            || self.settings.is_some()
+    }
+
     pub fn new(initial: Option<Location>, chooser: Option<ChooserState>) -> Ui {
         let services = Services::global();
         let config = services.config();

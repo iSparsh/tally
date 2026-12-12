@@ -270,10 +270,7 @@ fn background_drop(e: El, pane_id: u64, current: Option<PathBuf>) -> El {
 fn selection_lit(s: &Ui, focused: bool) -> bool {
     focused
         && matches!(s.focus, crate::state::FocusArea::View)
-        && s.palette.is_none()
-        && s.glance.is_none()
-        && s.dialog.is_none()
-        && s.settings.is_none()
+        && !s.modal_open()
         && !s.operations_open
 }
 

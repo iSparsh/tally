@@ -147,6 +147,10 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     changed |= actions::spring_poll(s, tx);
     changed |= actions::miller_poll(s, tx);
     changed |= crate::settings::poll(s, tx);
+    if s.operations_open && s.modal_open() {
+        s.operations_open = false;
+        changed = true;
+    }
     if let Some(note) = &s.status_note {
         let age = note.created.elapsed();
         if age >= STATUS_NOTE_TTL {
