@@ -539,6 +539,9 @@ fn handle_event(
         crate::services::Event::FolderSize { path, size, items } => {
             sizes.insert(path, (size, items));
         }
+        crate::services::Event::FoldersProbed { folders, skipped } => {
+            crate::tabs::open_folders(s, folders, skipped)
+        }
         crate::services::Event::Op { id, event } => match event {
             OpEvent::Progress(progress) => {
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
