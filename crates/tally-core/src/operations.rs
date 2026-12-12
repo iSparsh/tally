@@ -2,7 +2,7 @@ mod target;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,6 +151,7 @@ struct Transfer<'a> {
     ctx: &'a OpContext,
     moving: bool,
     total: u64,
+    total_items: u64,
     report: OpReport,
 }
 
@@ -167,10 +168,11 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
         return job.report;
     }
     if !moving {
-        job.total = paths
-            .iter()
-            .map(|p| estimate_size_with(p, ctx))
-            .fold(0, u64::saturating_add);
+        for path in paths {
+            let (bytes, items) = estimate_work(path, ctx);
+            job.total = job.total.saturating_add(bytes);
+            job.total_items = job.total_items.saturating_add(items);
+        }
     }
     for source in paths {
         let Some(name) = source.file_name() else {
@@ -198,6 +200,7 @@ impl<'a> Transfer<'a> {
             moving,
             refreshed_ftp: HashSet::new(),
             total: 0,
+            total_items: 0,
             report: OpReport {
                 operation: if moving { "Move" } else { "Copy" }.into(),
                 ..Default::default()
@@ -289,6 +292,11 @@ impl<'a> Transfer<'a> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        self.check()?;
+        anyhow::ensure!(
+            unchanged(&meta, &source.symlink_metadata()?),
+            "the source changed during the transfer"
+        );
         let replace = replaced.is_some();
         let validate = || -> Result<()> {
             if let Some(original) = &replaced
@@ -300,40 +308,78 @@ impl<'a> Transfer<'a> {
         };
         let renamed = if self.moving && !(replace && meta.is_dir()) {
             validate()?;
+            self.check()?;
+            anyhow::ensure!(
+                unchanged(&meta, &source.symlink_metadata()?),
+                "the source changed during the move"
+            );
             match publish(source, &target, replace) {
                 Ok(()) => true,
-                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => false,
+                Err(e) if crosses_devices(&e) => {
+                    let (bytes, items) = estimate_work(source, self.ctx);
+                    self.total = self.total.saturating_add(bytes);
+                    self.total_items = self.report.items.saturating_add(items);
+                    false
+                }
                 Err(e) => return Err(e.into()),
             }
         } else {
             false
         };
         if renamed {
+            anyhow::ensure!(
+                same_identity(&meta, &target.symlink_metadata()?),
+                "the destination changed during the move"
+            );
             self.report.items += 1;
+            self.progress(source);
         } else {
             let stage = crate::safe_fs::create_private_dir(parent, ".tally")?;
             let temp = stage.join("item");
             let mut tree = StagedTree::default();
             let stage_meta = stage.metadata()?;
             tree.ancestors.insert((stage_meta.dev(), stage_meta.ino()));
+            let base_items = self.report.items;
+            let base_bytes = self.report.bytes;
             let result = self.copy_new(source, &temp, &mut tree).and_then(|()| {
                 self.check()?;
+                self.verify_sources(&tree)?;
                 validate()?;
-                if replace && meta.is_dir() {
-                    use rustix::fs::{CWD, RenameFlags, renameat_with};
-                    renameat_with(CWD, &temp, CWD, &target, RenameFlags::EXCHANGE)?;
-                } else {
-                    publish(&temp, &target, replace)?;
+                if self.moving {
+                    sync_dir(&stage)?;
                 }
+                self.check()?;
+                let staged = temp.symlink_metadata()?;
+                if let Some(expected) = &replaced {
+                    publish_replacing(&temp, &target, expected)?;
+                } else {
+                    publish(&temp, &target, false)?;
+                }
+                anyhow::ensure!(
+                    same_identity(&staged, &target.symlink_metadata()?),
+                    "the destination changed during the transfer"
+                );
                 Ok(())
             });
             let cleanup = fs::remove_dir_all(&stage);
-            result?;
+            if let Err(e) = result {
+                self.report.items = base_items;
+                self.report.bytes = base_bytes;
+                let _ = cleanup;
+                return Err(e);
+            }
             cleanup?;
+            if self.moving {
+                sync_dir(parent)?;
+            }
             for (path, original) in tree.originals {
-                self.check()?;
                 let current = path.symlink_metadata()?;
-                if !unchanged(&original, &current) {
+                let same = if original.is_dir() {
+                    same_identity(&original, &current)
+                } else {
+                    unchanged(&original, &current)
+                };
+                if !same {
                     bail!("{} changed during the move", path.display());
                 }
                 if original.is_dir() {
@@ -363,7 +409,7 @@ impl<'a> Transfer<'a> {
     }
 
     fn copy_new(&mut self, source: &Path, target: &Path, tree: &mut StagedTree) -> Result<()> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         self.check()?;
         let meta = source.symlink_metadata()?;
         let key = (meta.dev(), meta.ino());
@@ -464,7 +510,7 @@ impl<'a> Transfer<'a> {
                 meta.permissions().mode() & 0o777,
             ))?;
             copy_attributes(&original, &file, self.moving)?;
-            if self.moving && meta.is_file() {
+            if self.moving {
                 file.sync_all()?;
             }
         }
@@ -476,11 +522,24 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
+    fn verify_sources(&self, tree: &StagedTree) -> Result<()> {
+        for (path, original) in &tree.originals {
+            let current = path.symlink_metadata()?;
+            anyhow::ensure!(
+                unchanged(original, &current),
+                "{} changed during the move",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
     fn progress(&self, source: &Path) {
         self.ctx.report(Progress {
             operation: self.report.operation.clone(),
             current: source.into(),
             done_items: self.report.items,
+            total_items: self.total_items,
             done_bytes: self.report.bytes,
             total_bytes: self.total,
             ..Default::default()
@@ -529,8 +588,26 @@ fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result
 fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
     before.dev() == after.dev()
         && before.ino() == after.ino()
-        && (before.is_dir()
-            || (before.len() == after.len() && before.modified().ok() == after.modified().ok()))
+        && (before.is_dir() || before.len() == after.len())
+        && before.modified().ok() == after.modified().ok()
+}
+
+fn same_identity(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && before.file_type() == after.file_type()
+}
+
+fn crosses_devices(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::CrossesDevices || error.raw_os_error() == Some(libc::EXDEV)
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?
+        .sync_all()
 }
 
 fn publish(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
@@ -538,6 +615,33 @@ fn publish(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
         fs::rename(from, to)
     } else {
         crate::safe_fs::rename_new(from, to)
+    }
+}
+
+fn publish_replacing(from: &Path, to: &Path, expected: &fs::Metadata) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    match renameat_with(CWD, from, CWD, to, RenameFlags::EXCHANGE) {
+        Ok(()) => {
+            let moved = from.symlink_metadata()?;
+            if unchanged(expected, &moved) {
+                return Ok(());
+            }
+            let _ = renameat_with(CWD, from, CWD, to, RenameFlags::EXCHANGE);
+            bail!("the destination changed during the transfer");
+        }
+        Err(e)
+            if e == rustix::io::Errno::INVAL
+                || e == rustix::io::Errno::NOSYS
+                || e == rustix::io::Errno::NOTSUP =>
+        {
+            anyhow::ensure!(
+                unchanged(expected, &to.symlink_metadata()?),
+                "the destination changed during the transfer"
+            );
+            fs::rename(from, to)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -792,18 +896,19 @@ fn unique_target(wanted: &Path, directory: bool) -> PathBuf {
     wanted.to_path_buf()
 }
 
-fn estimate_size_with(path: &Path, ctx: &OpContext) -> u64 {
+fn estimate_work(path: &Path, ctx: &OpContext) -> (u64, u64) {
     if !ctx.wait_here() {
-        return 0;
+        return (0, 0);
     }
     let Ok(meta) = path.symlink_metadata() else {
-        return 0;
+        return (0, 0);
     };
     if meta.is_file() {
-        return meta.len();
+        return (meta.len(), 1);
     }
     if meta.is_dir() {
-        let mut total = 0u64;
+        let mut bytes = 0u64;
+        let mut items = 0u64;
         for entry in walkdir::WalkDir::new(path)
             .follow_links(false)
             .into_iter()
@@ -812,15 +917,16 @@ fn estimate_size_with(path: &Path, ctx: &OpContext) -> u64 {
             if !ctx.wait_here() {
                 break;
             }
+            items = items.saturating_add(1);
             if let Ok(meta) = entry.metadata()
                 && meta.is_file()
             {
-                total = total.saturating_add(meta.len());
+                bytes = bytes.saturating_add(meta.len());
             }
         }
-        return total;
+        return (bytes, items);
     }
-    0
+    (0, 1)
 }
 
 #[derive(Clone, Debug)]
