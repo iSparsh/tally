@@ -1352,6 +1352,8 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
         error.clone()
     } else if pane.filter.is_some() {
         "Nothing matches this filter".into()
+    } else if pane.search.as_ref().is_some_and(|search| search.loading) {
+        "Searching…".into()
     } else if pane.search.is_some() {
         "Nothing matches this search".into()
     } else if pane.location.is_trash() {

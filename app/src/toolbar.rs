@@ -12,6 +12,12 @@ const DIVIDER_HEIGHT: f32 = 16.0;
 const CRUMB_CHEVRON: f32 = 12.0;
 const STATUS_HEIGHT: f32 = 24.0;
 const STATUS_PAD_X: f32 = 12.0;
+const PROGRESS_LINE: f32 = 2.0;
+const PROGRESS_GLOW: f32 = 8.0;
+const PROGRESS_GLOW_ALPHA: f32 = 0.9;
+const PROGRESS_FADE: f32 = 48.0;
+const PROGRESS_SEGMENT: f32 = 0.28;
+const PROGRESS_PERIOD: f64 = 1.6;
 const SCOPE_ICON_SIZE: f32 = 14.0;
 const VIEW_SWITCH_MIN_WIDTH: f32 = 520.0;
 const VIEW_SEGMENT: [f32; 2] = [28.0, 24.0];
@@ -477,8 +483,34 @@ pub fn status_wanted(s: &Ui, pane: &crate::state::Pane, active: bool) -> bool {
         || pane.error.is_some()
 }
 
+fn search_progress(k: &Kit) -> El {
+    let core = k.c.text_accent;
+    let glow = k.c.bg_accent.alpha(PROGRESS_GLOW_ALPHA);
+    let travel = 1.0 / PROGRESS_SEGMENT;
+    el().key("search-progress")
+        .absolute(0.0, -PROGRESS_GLOW - PROGRESS_LINE / 2.0)
+        .w_full()
+        .h(PROGRESS_LINE + PROGRESS_GLOW * 2.0)
+        .clip_fade(PROGRESS_FADE, 0.0, PROGRESS_FADE, 0.0)
+        .time_scale(1.0 / crate::view::ANIMATION_SPEED)
+        .a11y_hidden()
+        .child(
+            el().absolute(0.0, PROGRESS_GLOW)
+                .w_frac(PROGRESS_SEGMENT)
+                .h(PROGRESS_LINE)
+                .radius(PROGRESS_LINE / 2.0)
+                .fill(core)
+                .shadow(0.0, PROGRESS_GLOW, glow)
+                .looping(rune::LoopSpec::slide(
+                    PROGRESS_PERIOD,
+                    [-1.0, 0.0],
+                    [travel, 0.0],
+                )),
+        )
+}
+
 pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> El {
-    let selected = pane.selection.len();
+    let selected = pane.selected_entries().len();
     let total = pane.visible_entries().count();
     let selected_size: u64 = pane
         .selected_entries()
@@ -539,6 +571,12 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
         .items_center()
         .justify_between()
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+        .children(
+            pane.search
+                .as_ref()
+                .filter(|search| search.loading)
+                .map(|_| search_progress(k)),
+        )
         .child(match s.status_note.as_ref().filter(|_| active) {
             Some(note) => status_note(k, note),
             None => text(status).font(k.ty.text_xsmall).color(k.c.text_muted),
