@@ -63,6 +63,7 @@ pub fn attach(
 fn gesture(rows: El, pane_id: u64, layout: Layout) -> El {
     rows.on_drag(move |s: &mut Ui, d, _| match d.phase {
         rune::Phase::Down => {
+            s.focus_pane_id(pane_id);
             let mods = d.press_mods();
             let mode = if mods.ctrl || mods.cmd {
                 Mode::Toggle

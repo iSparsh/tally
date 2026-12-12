@@ -1384,6 +1384,16 @@ impl Ui {
         self.update_window_info();
     }
 
+    pub fn focus_pane_id(&mut self, pane_id: u64) {
+        let tab = self.tab_mut();
+        if let Some(index) = tab.panes.iter().position(|p| p.id == pane_id)
+            && index != tab.active
+        {
+            tab.active = index;
+            self.update_window_info();
+        }
+    }
+
     pub fn focus_pane(&mut self, tab: usize, pane: usize) {
         if let Some(t) = self.tabs.get_mut(tab) {
             t.active = pane.min(t.panes.len().saturating_sub(1));

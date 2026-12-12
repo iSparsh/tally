@@ -401,6 +401,7 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey]) -> El
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .fill(k.c.bg_base);
     let name = header_cell(
+        pane.id,
         "Name",
         SortKey::Name,
         pane.sort.key,
@@ -417,6 +418,7 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey]) -> El
             .w(width)
             .h_full()
             .child(el().w_full().h_full().child(header_cell(
+                pane.id,
                 column_label(pane, key),
                 key,
                 pane.sort.key,
@@ -475,6 +477,7 @@ fn column_label(pane: &Pane, key: SortKey) -> &'static str {
 }
 
 fn header_cell(
+    pane_id: u64,
     label: &str,
     key: SortKey,
     current: SortKey,
@@ -488,7 +491,10 @@ fn header_cell(
         .items_center()
         .gap(4.0)
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut Ui| actions::sort_by(s, key))
+        .on_press(move |s: &mut Ui| {
+            s.focus_pane_id(pane_id);
+            actions::sort_by(s, key)
+        })
         .child(
             text(label.to_owned())
                 .font(k.ty.text_xsmall_medium)
@@ -869,6 +875,7 @@ fn name_text(entry: &Entry, k: &Kit, config: &Config) -> El {
 }
 
 fn pane_scroll(pane: &Pane) -> El {
+    let id = pane.id;
     background_drop(
         col()
             .key(format!("{}-scroll", pane.scroll_key_for()))
@@ -878,7 +885,10 @@ fn pane_scroll(pane: &Pane) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .on_press(|s: &mut Ui| s.pane_mut().clear_selection())
+            .on_press(move |s: &mut Ui| {
+                s.focus_pane_id(id);
+                s.pane_mut().clear_selection()
+            })
             .on_wheel(move |s: &mut Ui, ev, _| {
                 if ev.mods.cmd || ev.mods.ctrl {
                     actions::zoom(s, wheel_zoom(ev.dy));
