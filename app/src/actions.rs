@@ -115,6 +115,18 @@ pub fn click_entry(ui: &mut Ui, pane_id: u64, path: PathBuf, mods: Mods) {
     ui.update_window_info();
 }
 
+pub fn folder_location(parent: &Location, entry: &tally_core::entry::Entry) -> Option<Location> {
+    if !entry.is_dir_like() {
+        return None;
+    }
+    match parent {
+        Location::Trash => None,
+        Location::Archive(_) => parent.child(&entry.name),
+        Location::Remote { .. } => Location::from_desktop_uri(entry.path.to_str()?),
+        Location::Local(_) | Location::Recent => Some(Location::local(entry.path.clone())),
+    }
+}
+
 pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
     let config = ui.services.config();
     let pane = ui.pane();
@@ -125,19 +137,23 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
         toast(ui, "Could not open link", Some(problem.into()));
         return;
     }
-    if ui.chooser.is_some() {
-        if entry.is_dir_like() {
-            ui.navigate(Location::local(entry.path.clone()));
+    if entry.is_dir_like() && !location.is_trash() {
+        if let Some(folder) = folder_location(&location, &entry) {
+            ui.navigate(folder);
         } else {
-            if let Some(c) = ui.chooser.as_mut()
-                && c.request.save
-            {
-                c.name.replace_text(&entry.name);
-                return;
-            }
-            ui.pane_mut().select_only(entry.path.clone());
-            accept_chooser(ui);
+            toast(ui, "Could not open folder", Some(entry.name));
         }
+        return;
+    }
+    if ui.chooser.is_some() {
+        if let Some(c) = ui.chooser.as_mut()
+            && c.request.save
+        {
+            c.name.replace_text(&entry.name);
+            return;
+        }
+        ui.pane_mut().select_only(entry.path.clone());
+        accept_chooser(ui);
         return;
     }
     if location.is_trash() {
@@ -149,27 +165,9 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
         return;
     }
     if let Location::Archive(a) = &location {
-        if entry.is_dir_like() {
-            let mut next = a.clone();
-            next.inner.push(entry.name.clone());
-            ui.navigate(Location::Archive(next));
-        } else {
-            let password = ui.pane().archive_password.clone();
-            ui.services
-                .request_member(ui.id, a.clone(), entry.name.clone(), password);
-        }
-        return;
-    }
-    if entry.is_dir_like() {
-        if location.is_remote() {
-            let uri = entry.path.to_string_lossy().into_owned();
-            ui.navigate(Location::Remote {
-                label: tally_core::location::remote_label(&uri),
-                uri,
-            });
-        } else {
-            ui.navigate(Location::local(entry.path.clone()));
-        }
+        let password = ui.pane().archive_password.clone();
+        ui.services
+            .request_member(ui.id, a.clone(), entry.name.clone(), password);
         return;
     }
     if !location.is_remote()
@@ -370,9 +368,7 @@ pub fn start_rename(ui: &mut Ui) {
     edit.anchor = 0;
     edit.focus = stem_len;
     edit.focused = true;
-    let pane = ui.pane_mut();
-    pane.scroll_to_cursor = true;
-    let pane = pane.id;
+    let pane = ui.pane().id;
     ui.inline_edit = Some(InlineEdit {
         pane,
         kind: InlineKind::Rename(entry.path),
@@ -451,7 +447,7 @@ pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) -> Option<u64> {
 
 pub fn refresh(ui: &mut Ui) {
     ui.pane_mut().folder_sizes.clear();
-    ui.start_listing();
+    ui.reload_current();
     ui.services.refresh_places();
 }
 
@@ -459,7 +455,7 @@ pub fn toggle_hidden(ui: &mut Ui) {
     let hidden = !ui.pane().show_hidden;
     ui.pane_mut().show_hidden = hidden;
     persist_view(ui);
-    ui.start_listing();
+    ui.reload_current();
 }
 
 fn zoom_step(levels: &[f32], current: f32, delta: f32) -> f32 {
@@ -2303,15 +2299,8 @@ pub fn open_in_other_pane(ui: &mut Ui, location: Location) {
 }
 
 pub fn open_in_new_tab(ui: &mut Ui, location: Location, background: bool) {
-    if ui.chooser.is_some() {
-        return;
-    }
-    let current = ui.active_tab;
-    ui.add_tab(location);
-    if background {
-        ui.active_tab = current;
-        ui.update_window_info();
-    }
+    let activate = !background && ui.services.config().general.switch_to_new_tab;
+    ui.add_tabs([location], activate);
 }
 
 pub fn spring_hover(s: &mut Ui, target: SpringTarget, over: bool, tx: &mut Tx) {

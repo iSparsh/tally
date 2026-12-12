@@ -141,6 +141,10 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     changed |= actions::spring_poll(s, tx);
     changed |= actions::miller_poll(s, tx);
     changed |= crate::settings::poll(s, tx);
+    if s.operations_open && s.modal_open() {
+        s.operations_open = false;
+        changed = true;
+    }
     if let Some(note) = &s.status_note {
         let age = note.created.elapsed();
         if age >= STATUS_NOTE_TTL {
@@ -533,6 +537,9 @@ fn handle_event(
         crate::services::Event::FolderSize { path, size, items } => {
             sizes.insert(path, (size, items));
         }
+        crate::services::Event::FoldersProbed { folders, skipped } => {
+            crate::tabs::open_folders(s, folders, skipped)
+        }
         crate::services::Event::Op { id, event } => match event {
             OpEvent::Progress(progress) => {
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
@@ -635,7 +642,6 @@ fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
             }
             let pane = s.pane_mut();
             pane.pending_selection = selection;
-            pane.scroll_to_cursor = true;
         }
         AppCommand::Properties(path) => actions::open_properties(s, path),
         AppCommand::OpenWindow { def, reply } => {

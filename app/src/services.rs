@@ -116,6 +116,10 @@ pub enum Event {
         remote: Vec<(String, String)>,
         bookmarks: Vec<tally_core::xdg::Bookmark>,
     },
+    FoldersProbed {
+        folders: Vec<Location>,
+        skipped: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -283,6 +287,11 @@ enum Job {
         path: PathBuf,
     },
     Member(MemberJob),
+    Folders {
+        window: u64,
+        paths: Vec<PathBuf>,
+        remote: HashSet<PathBuf>,
+    },
 }
 
 pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
@@ -955,6 +964,14 @@ impl Services {
         }));
     }
 
+    pub fn probe_folders(&self, window: u64, paths: Vec<PathBuf>, remote: HashSet<PathBuf>) {
+        let _ = self.jobs.send(Job::Folders {
+            window,
+            paths,
+            remote,
+        });
+    }
+
     pub fn start_search(
         &self,
         window: u64,
@@ -1418,6 +1435,15 @@ impl Services {
                     job.name,
                 ));
                 self.push(job.window, Event::Member { result });
+            }
+            Job::Folders {
+                window,
+                paths,
+                remote,
+            } => {
+                let (folders, skipped) = guarded(|| crate::tabs::dropped_folders(&paths, &remote))
+                    .unwrap_or_else(|_| (Vec::new(), paths.len()));
+                self.push(window, Event::FoldersProbed { folders, skipped });
             }
         }
     }

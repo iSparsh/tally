@@ -223,6 +223,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::Password { edit, .. } => {
             let input = TextInput::new(edit)
                 .secure()
+                .label("Archive password")
                 .placeholder("Password")
                 .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
@@ -361,6 +362,7 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
     if form.needs_user() {
         let mut input = TextInput::new(form.user())
             .width(None)
+            .label("Username")
             .placeholder("Username")
             .on_edit(crate::auth::user_mut)
             .on_submit(|s: &mut Ui, _| crate::auth::submit(s));
@@ -372,6 +374,7 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
     if form.needs_domain() {
         let mut input = TextInput::new(form.domain())
             .width(None)
+            .label("Domain")
             .placeholder("Domain")
             .on_edit(crate::auth::domain_mut)
             .on_submit(|s: &mut Ui, _| crate::auth::submit(s));
@@ -384,6 +387,7 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
         let mut input = TextInput::new(form.password())
             .width(None)
             .secure()
+            .label("Password")
             .placeholder("Password")
             .on_edit(crate::auth::password_mut)
             .on_submit(|s: &mut Ui, _| crate::auth::submit(s));
@@ -929,6 +933,7 @@ fn unlock(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let mut content = body().child(
         TextInput::new(edit)
             .secure()
+            .label("Passphrase")
             .placeholder("Passphrase")
             .autofocus()
             .invalid(error.is_some())
@@ -1036,6 +1041,7 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let selected = s.open_with_selected.min(apps.len().saturating_sub(1));
 
     let search = TextInput::new(&s.open_with_filter)
+        .label("Search applications")
         .placeholder("Search applications")
         .leading_icon(&lucide::SEARCH)
         .autofocus()

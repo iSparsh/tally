@@ -30,6 +30,10 @@ pub struct Marquee {
 }
 
 impl Marquee {
+    pub fn active_in(&self, pane_id: u64) -> bool {
+        self.active && self.pane == pane_id
+    }
+
     fn rect(&self) -> [f32; 4] {
         [
             self.from[0].min(self.to[0]),
@@ -170,11 +174,13 @@ fn each_item(pane: &Pane, layout: Layout, mut f: impl FnMut(usize, [f32; 4])) {
     match layout {
         Layout::List { width, row_height } => {
             let mut y = LIST_INSET;
+            let x = LIST_INSET;
+            let width = (width - LIST_INSET * 2.0).max(0.0);
             for row in &pane.rows {
                 match row {
                     Row::Group(_) => y += GROUP_HEADER_HEIGHT,
                     Row::Entry(index) => {
-                        f(*index, [0.0, y, width, row_height]);
+                        f(*index, [x, y, width, row_height]);
                         y += row_height;
                     }
                 }
@@ -188,7 +194,7 @@ fn each_item(pane: &Pane, layout: Layout, mut f: impl FnMut(usize, [f32; 4])) {
             };
             if pane.group == tally_core::entry::GroupKey::None {
                 for (i, index) in pane.order.iter().enumerate() {
-                    let y = (i / grid.columns) as f32 * row_height;
+                    let y = GRID_PAD + (i / grid.columns) as f32 * row_height;
                     f(*index, tile(i % grid.columns, y));
                 }
                 return;

@@ -1,8 +1,12 @@
-use rune::{El, PointerPress, Tx, el, row, text};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+
+use rune::{DropFeedback, El, PointerPress, Tx, el, row, text};
 use rune_kit::shell::{
     TabItem, TabOrientation, TabOverflow, TabStrip, TabTearMove, TabTearOut, TearOutSpec,
 };
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
+use tally_core::location::Location;
 
 use crate::lucide;
 use crate::state::Ui;
@@ -44,6 +48,8 @@ pub struct TabDrops {
     pub strip: [f32; 4],
     pub split: Option<DropSide>,
     pub pane: Option<PaneDrag>,
+    folder_over: bool,
+    pub dragged_folders: HashSet<PathBuf>,
 }
 
 fn contains(rect: [f32; 4], point: [f32; 2]) -> bool {
@@ -125,6 +131,7 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_tear_move(tear_move)
         .on_tear_out(tear_out)
         .build_layered(k, layer);
+    let folder_over = s.tab_drops.folder_over;
     row()
         .key("tab-bar")
         .w_full()
@@ -132,7 +139,24 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .px(8.0)
         .items_center()
         .gap(4.0)
-        .fill(k.c.bg_deep)
+        .fill(if folder_over {
+            crate::shade::drop_target(k)
+        } else {
+            k.c.bg_deep
+        })
+        .border_sides(
+            [0.0, 0.0, if folder_over { DROP_BORDER } else { 0.0 }, 0.0],
+            k.c.border_focus,
+        )
+        .accepts_drag(|s: &Ui, paths| {
+            s.dragging.is_empty()
+                || paths
+                    .iter()
+                    .any(|path| s.tab_drops.dragged_folders.contains(path))
+        })
+        .on_drop_files(folder_drop)
+        .on_drop_hover(|s: &mut Ui, over, _| s.tab_drops.folder_over = over)
+        .drop_feedback(|_: &Ui, info| folder_feedback(info.paths().len()))
         .child(
             el().key("tab-strip")
                 .grow(1.0)
@@ -146,6 +170,122 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 .show_window_close
                 .then(|| crate::view::window_close(k)),
         )
+}
+
+pub fn dragged_folders(pane: &crate::state::Pane, paths: &HashSet<PathBuf>) -> HashSet<PathBuf> {
+    if pane.location.is_trash() || pane.location.is_archive() {
+        return HashSet::new();
+    }
+    pane.entries
+        .iter()
+        .chain(pane.miller.iter().flat_map(|column| &column.entries))
+        .filter(|entry| entry.is_dir_like() && paths.contains(&entry.path))
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
+fn folder_drop(s: &mut Ui, files: &[PathBuf], _: &mut Tx) {
+    s.tab_drops.folder_over = false;
+    if s.chooser_mode || files.is_empty() {
+        return;
+    }
+    let mut remote: HashSet<_> = files
+        .iter()
+        .filter(|p| !p.is_absolute() && s.tab_drops.dragged_folders.contains(*p))
+        .cloned()
+        .collect();
+    if files
+        .iter()
+        .any(|p| !p.is_absolute() && !remote.contains(p))
+    {
+        let paths = files.iter().filter(|p| !p.is_absolute()).cloned().collect();
+        for pane in s
+            .tabs
+            .iter()
+            .flat_map(|tab| &tab.panes)
+            .filter(|pane| pane.location.is_remote())
+        {
+            remote.extend(dragged_folders(pane, &paths));
+        }
+    }
+    s.services.probe_folders(s.id, files.to_vec(), remote);
+}
+
+fn folder_feedback(paths: usize) -> DropFeedback {
+    if paths == 0 {
+        DropFeedback::none()
+    } else {
+        DropFeedback::copy()
+    }
+}
+
+fn trash_dir(name: &str) -> bool {
+    name == ".Trash"
+        || name
+            .strip_prefix(".Trash-")
+            .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn trash_path(path: &Path) -> bool {
+    if path.as_os_str().to_string_lossy().starts_with("trash:") {
+        return true;
+    }
+    if path.starts_with(tally_core::trash::home_trash()) {
+        return true;
+    }
+    let names: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    names
+        .windows(2)
+        .any(|pair| trash_dir(&pair[0]) && pair[1] == "files")
+        || names.windows(3).any(|triple| {
+            triple[0] == ".Trash"
+                && !triple[1].is_empty()
+                && triple[1].bytes().all(|byte| byte.is_ascii_digit())
+                && triple[2] == "files"
+        })
+}
+
+pub fn dropped_folders(paths: &[PathBuf], remote: &HashSet<PathBuf>) -> (Vec<Location>, usize) {
+    let mut seen = HashSet::new();
+    let mut folders = Vec::new();
+    for path in paths {
+        if !seen.insert(path) {
+            continue;
+        }
+        if path.is_absolute() {
+            if !trash_path(path) && path.is_dir() {
+                folders.push(Location::local(path));
+            }
+        } else if remote.contains(path)
+            && let Some(location) = path.to_str().and_then(Location::from_desktop_uri)
+            && location.is_remote()
+        {
+            folders.push(location);
+        }
+    }
+    let skipped = seen.len() - folders.len();
+    (folders, skipped)
+}
+
+pub fn open_folders(s: &mut Ui, folders: Vec<Location>, skipped: usize) {
+    if s.chooser_mode {
+        return;
+    }
+    let activate = s.services.config().general.switch_to_new_tab;
+    s.add_tabs(folders, activate);
+    if skipped > 0 {
+        crate::actions::toast(
+            s,
+            "Only folders open in new tabs",
+            Some(format!("Skipped {skipped}")),
+        );
+    }
 }
 
 fn pane_chips(s: &Ui, k: &Kit, tab: usize, closable: bool) -> El {
@@ -369,4 +509,115 @@ pub fn pane_ghost(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         .offset_motion(rune::Anim::INSTANT)
         .a11y_hidden();
     layer.push(k.elevate(chip, &k.elevation.floating));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn trash_is_refused_without_touching_the_filesystem() {
+        let trash = tally_core::trash::home_trash();
+        assert!(trash_path(&trash.join("files/notes.txt")));
+        assert!(trash_path(Path::new(
+            "/media/usb/.Trash-1000/files/notes.txt"
+        )));
+        assert!(trash_path(Path::new(
+            "/media/usb/.Trash/1000/files/notes.txt"
+        )));
+        assert!(trash_path(Path::new("trash:///notes.txt")));
+        assert!(!trash_path(Path::new("/media/usb/.Trash-notes/files")));
+        assert!(!trash_path(Path::new("/home/me/projects/.Trashy")));
+    }
+
+    #[test]
+    fn only_known_remote_folders_open() {
+        let folder = PathBuf::from("sftp://host/project");
+        let paths = [
+            folder.clone(),
+            PathBuf::from("sftp://host/file"),
+            folder.clone(),
+        ];
+        let (opened, skipped) = dropped_folders(&paths, &HashSet::from([folder]));
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].uri(), "sftp://host/project");
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn only_real_directories_survive_the_worker_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, b"note").unwrap();
+        let folder_link = dir.path().join("folder-link");
+        symlink(&folder, &folder_link).unwrap();
+        let file_link = dir.path().join("file-link");
+        symlink(&file, &file_link).unwrap();
+        let broken = dir.path().join("broken-link");
+        symlink(dir.path().join("missing"), &broken).unwrap();
+        let relative = PathBuf::from("folder");
+
+        let paths = vec![
+            folder.clone(),
+            file,
+            folder_link.clone(),
+            file_link,
+            broken,
+            relative,
+            PathBuf::from("sftp://host/project"),
+        ];
+
+        let (opened, skipped) = dropped_folders(&paths, &HashSet::new());
+        assert_eq!(
+            opened,
+            vec![Location::local(folder), Location::local(folder_link)]
+        );
+        assert_eq!(skipped, 5);
+    }
+
+    #[test]
+    fn archive_members_and_trash_never_become_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let archive = dir.path().join("bundle.zip");
+        std::fs::write(&archive, b"archive").unwrap();
+        let member = archive.join("docs");
+        let trashed = dir.path().join(".Trash-1000/files/old");
+        std::fs::create_dir_all(&trashed).unwrap();
+        let paths = vec![member, trashed, folder.clone()];
+
+        let (opened, skipped) = dropped_folders(&paths, &HashSet::new());
+
+        assert_eq!(opened, vec![Location::local(folder)]);
+        assert_eq!(skipped, 2);
+    }
+
+    #[test]
+    fn several_folders_open_in_the_order_they_were_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+
+        let (opened, skipped) = dropped_folders(&[second.clone(), first.clone()], &HashSet::new());
+
+        assert_eq!(
+            opened,
+            vec![Location::local(second), Location::local(first)]
+        );
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn tab_drops_ask_the_source_for_a_copy_never_a_move() {
+        let feedback = folder_feedback(2);
+        assert_eq!(feedback.operation(), Some(rune::DragOperation::Copy));
+        assert_eq!(feedback.accepted_operations(), rune::DragOperations::COPY);
+        assert_eq!(folder_feedback(0).operation(), None);
+    }
 }
