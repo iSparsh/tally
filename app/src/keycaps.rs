@@ -1,9 +1,14 @@
-use rune::{Color, El, Shadow, Spring, SpringPair, TextStyle, Transition, col, row, text};
+use rune::{
+    Color, El, LoopSpec, Shadow, Spring, SpringPair, TextStyle, Transition, col, el, row, text,
+};
 use rune_kit::Kit;
 
 const KEY_RIM: f32 = 0.5;
 const KEY_GAP: f32 = 3.0;
 const TRAY_PADDING: f32 = 3.0;
+const LISTEN_GAP: f32 = 8.0;
+const DOT: f32 = 8.0;
+const PULSE: LoopSpec = LoopSpec::opacity(2.0, 0.0, 1.0, 0.45);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum KeySize {
@@ -107,6 +112,61 @@ fn press(k: &Kit, down: bool) -> Spring {
 fn roll(k: &Kit) -> Transition {
     Transition::push(rune::Edge::Bottom)
         .springs(SpringPair::new(k.motion.disclosure, k.motion.disclosure))
+}
+
+pub fn tray_radius(k: &Kit) -> f32 {
+    KeySize::Small.face_radius(k) + KEY_RIM + TRAY_PADDING
+}
+
+pub fn listening(k: &Kit, key: impl Into<String>, label: &str, held: &[String]) -> El {
+    let size = KeySize::Small;
+    let prompt = if held.is_empty() {
+        text(label.to_owned())
+            .key("prompt")
+            .font(size.legend(k))
+            .color(k.c.text_base)
+    } else {
+        row()
+            .key("held")
+            .gap(KEY_GAP)
+            .children(held.iter().map(|part| cap(k, part, size, true)))
+    };
+    well_row(k, key)
+        .h(size.height() + 2.0 * TRAY_PADDING)
+        .px(TRAY_PADDING + size.face_padding())
+        .gap(LISTEN_GAP)
+        .child(
+            el().key("dot")
+                .size(DOT, DOT)
+                .radius(DOT / 2.0)
+                .fill(k.c.danger.fg)
+                .looping(PULSE)
+                .a11y_hidden(),
+        )
+        .child(prompt)
+}
+
+fn well_row(k: &Kit, key: impl Into<String>) -> El {
+    let (top, bottom, rim, well) = well(k);
+    let radius = tray_radius(k);
+    row()
+        .key(key)
+        .padding(TRAY_PADDING)
+        .gap(KEY_GAP)
+        .center_y()
+        .radius(radius)
+        .continuous_corners()
+        .clip_rounded(radius)
+        .fill(bottom)
+        .gradient(top, bottom)
+        .border(KEY_RIM, rim)
+        .box_shadow(Shadow {
+            y: 1.0,
+            blur: 2.5,
+            color: k.dark_a(well),
+            inset: true,
+            ..Shadow::default()
+        })
 }
 
 pub fn tray(k: &Kit, key: impl Into<String>, size: KeySize, parts: &[String]) -> El {

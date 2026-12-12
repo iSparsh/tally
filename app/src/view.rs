@@ -1,7 +1,9 @@
+use crate::lucide;
+use crate::tabs::TAB_BAR_HEIGHT;
 use rune::{Cx, El, ScrollSpec, col, el, row, text};
-use rune_kit::shell::{SplitPane, TabItem, TabOverflow, TabStrip};
+use rune_kit::shell::SplitPane;
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
-use rune_theme_opencode::{icons, kit};
+use rune_theme_opencode::kit;
 
 use tally_core::config::ColorScheme;
 
@@ -9,14 +11,62 @@ use crate::actions;
 use crate::state::Ui;
 
 pub const ANIMATION_SPEED: f32 = 4.0;
-const SPLIT_GUTTER: f32 = 12.0;
+const SPLIT_GUTTER: f32 = 8.0;
+const GUTTER_MIN: f32 = 4.0;
+pub const MAGNIFIED_SCALE: f32 = 1.15;
+const EDGE_GUTTER: f32 = 8.0;
+pub const NARROW_WIDTH: f32 = 760.0;
+const CONTENT_MIN_WIDTH: f32 = 560.0;
+const PREVIEW_DRAWER_CLOSE_INSET: f32 = 8.0;
+const PREVIEW_DRAWER_CLOSE_SIZE: f32 = 28.0;
+const PREVIEW_DRAWER_WIDTH: f32 = 320.0;
+const PREVIEW_MIN_WIDTH: f32 = 208.0;
+const SIDEBAR_MIN: f32 = 160.0;
+const SIDEBAR_MAX: f32 = 400.0;
+const SETTINGS_PANEL: [f32; 2] = [1040.0, 800.0];
+const SETTINGS_MARGIN: f32 = 32.0;
+
+static UI_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+pub fn ui_scale() -> f32 {
+    f32::from_bits(UI_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn split_gutter() -> f32 {
+    (SPLIT_GUTTER / ui_scale()).max(GUTTER_MIN)
+}
+
+fn edge_gutter() -> f32 {
+    (EDGE_GUTTER / ui_scale()).max(GUTTER_MIN)
+}
+
+pub fn sidebar_span(s: &Ui) -> f32 {
+    (s.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX) / ui_scale().sqrt()).max(SIDEBAR_MIN)
+}
+
+fn preview_room(s: &Ui) -> f32 {
+    let sidebar = if s.sidebar_open && s.window_size[0] >= NARROW_WIDTH {
+        sidebar_span(s)
+    } else {
+        0.0
+    };
+    s.window_size[0] - sidebar - split_gutter() - edge_gutter() * 2.0 - CONTENT_MIN_WIDTH
+}
+
+pub fn preview_fits(s: &Ui) -> bool {
+    preview_room(s) >= PREVIEW_MIN_WIDTH
+}
+
+pub fn preview_span(s: &Ui) -> f32 {
+    s.preview_width.min(preview_room(s)).max(PREVIEW_MIN_WIDTH)
+}
 
 pub fn tab_bar_shown(s: &Ui) -> bool {
     s.chooser.is_none() && (s.services.config().appearance.always_show_tab_bar || s.tabs.len() > 1)
 }
 
 pub fn window_close(k: &Kit) -> El {
-    IconButton::new(&icons::CLOSE)
+    IconButton::new(&lucide::X)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .help("Close window")
@@ -31,16 +81,72 @@ pub fn kit_for(s: &Ui, cx: &mut Cx<Ui>) -> &'static Kit {
         ColorScheme::Light => false,
         ColorScheme::Auto => cx.system_dark(),
     };
+    let scale = config.appearance.effective_scale(cx.system_text_scale());
+    UI_SCALE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    cx.zoom(scale);
     cx.reduced_motion(config.appearance.reduce_animations);
     cx.time_scale(ANIMATION_SPEED);
     cx.keyboard_focus_only();
-    let k = match config.appearance.accent.as_deref() {
-        Some(accent) if !accent.is_empty() => accent_kit(accent, dark),
-        _ => kit(dark),
-    };
+    let k = themed_kit(config.appearance.accent.as_deref(), dark);
     cx.foreground(k.c.text_base);
     cx.focus_ring(2.0, 2.0, k.c.border_focus);
     k
+}
+
+const LIGHT_BG_DEEP: &str = "#e8e8ec";
+const LIGHT_BG_BASE: &str = "#ffffff";
+const LIGHT_LAYER_01: &str = "#f4f4f6";
+const LIGHT_HOVER: &str = "#16161e0d";
+const LIGHT_PRESSED: &str = "#16161e17";
+const LIGHT_TEXT_FAINT: &str = "#767679";
+
+fn themed_kit(accent: Option<&str>, dark: bool) -> &'static Kit {
+    match accent {
+        Some(accent) if !accent.is_empty() => accent_kit(accent, dark),
+        _ => base_kit(dark),
+    }
+}
+
+pub fn base_kit(dark: bool) -> &'static Kit {
+    use std::sync::OnceLock;
+    static DARK: OnceLock<Kit> = OnceLock::new();
+    static LIGHT: OnceLock<Kit> = OnceLock::new();
+    let cell = if dark { &DARK } else { &LIGHT };
+    cell.get_or_init(|| {
+        let mut k = kit(dark).clone();
+        k.glyph = lucide_glyphs();
+        if !dark {
+            let c = |hex: &str| rune::color::hex(hex).unwrap();
+            k.c.bg_deep = c(LIGHT_BG_DEEP);
+            k.c.bg_base = c(LIGHT_BG_BASE);
+            k.c.layer_01 = c(LIGHT_LAYER_01);
+            k.c.hover = c(LIGHT_HOVER);
+            k.c.pressed = c(LIGHT_PRESSED);
+            k.c.text_faint = c(LIGHT_TEXT_FAINT);
+        }
+        k
+    })
+}
+
+fn lucide_glyphs() -> rune_kit::Glyphs {
+    rune_kit::Glyphs {
+        check: &lucide::CHECK,
+        check_small: &lucide::CHECK,
+        chevron_down: &lucide::CHEVRON_DOWN,
+        chevron_up: &lucide::CHEVRON_UP,
+        caret_right: &lucide::CHEVRON_RIGHT,
+        triangle_down: &lucide::CHEVRON_DOWN,
+        triangle_right: &lucide::CHEVRON_RIGHT,
+        close: &lucide::X,
+        clear: &lucide::CIRCLE_X,
+        copy: &lucide::COPY,
+        search: &lucide::SEARCH,
+        lock: &lucide::LOCK,
+        eye: &lucide::EYE,
+        eye_off: &lucide::EYE_OFF,
+        circle_x: &lucide::CIRCLE_X,
+        dash: &lucide::MINUS,
+    }
 }
 
 fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
@@ -54,7 +160,7 @@ fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
     if let Some(kit) = cache.get(&(dark, accent.to_string())) {
         return kit;
     }
-    let mut custom = kit(dark).clone();
+    let mut custom = base_kit(dark).clone();
     let bg = rune_theme_opencode::scale(accent, dark, 9);
     let ink = rune_theme_opencode::scale(accent, dark, if dark { 11 } else { 9 });
     let focus = rune_theme_opencode::scale(accent, dark, if dark { 11 } else { 9 });
@@ -68,86 +174,75 @@ fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
     leaked
 }
 
-fn panel(k: &Kit, child: El) -> El {
-    k.elevate(
-        col()
-            .w_full()
-            .min_h(0.0)
-            .radius(10.0)
-            .clip_rounded(10.0)
-            .fill(k.c.bg_base)
-            .child(child),
-        &k.elevation.raised,
-    )
-    .mr(8.0)
-    .mb(8.0)
-    .grow(1.0)
-    .min_h(0.0)
-}
-
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = kit_for(s, cx);
     let _config = s.services.config();
     let mut layer: Vec<El> = Vec::new();
-    let tab_bar = tab_bar(s, k);
-    let toolbar = if s.settings.is_some() {
-        el().h(0.0)
-    } else {
-        crate::toolbar::view(s, cx, &mut layer)
-    };
-    let content_el = if let Some(settings) = &s.settings {
-        panel(k, crate::settings::view(s, cx, &mut layer, settings))
-    } else if s.chooser.is_some() {
+    let tab_bar = tab_bar(s, k, &mut layer);
+    let toolbar = crate::toolbar::view(s, cx, &mut layer);
+    let content_el = if s.chooser.is_some() {
         chooser(s, cx)
     } else {
-        let narrow = s.window_size[0] < 760.0;
+        let narrow = s.window_size[0] < NARROW_WIDTH;
         let sidebar = if s.sidebar_open && !narrow {
             Some(crate::sidebar::view(s, cx))
         } else {
             None
         };
         let panes = tab_panes(s, cx);
-        let preview = if s.preview_open && s.window_size[0] >= 860.0 {
+        let preview = if s.preview_open && preview_fits(s) {
             Some(crate::preview::view(s, cx))
         } else {
             None
         };
         let content_width = (s.window_size[0]
             - if sidebar.is_some() {
-                s.sidebar_width
+                sidebar_span(s)
             } else {
                 0.0
             })
         .max(400.0);
         let mut inner = panes;
         if let Some(preview) = preview {
-            let ratio = (1.0 - (s.preview_width / content_width)).clamp(0.35, 0.92);
+            let ratio = (1.0 - (preview_span(s) / content_width)).clamp(0.35, 0.92);
             inner = SplitPane::horizontal(ratio, inner, pane(k, preview))
                 .key("preview-split")
-                .min_second(220.0)
-                .min_first(320.0)
-                .divider_width(SPLIT_GUTTER)
+                .min_second(PREVIEW_MIN_WIDTH)
+                .min_first(CONTENT_MIN_WIDTH)
+                .divider_width(split_gutter())
                 .divider_color(k.c.bg_deep)
                 .on_change(|s: &mut Ui, ratio| {
                     let width = (s.window_size[0]
-                        - if s.sidebar_open { s.sidebar_width } else { 0.0 })
+                        - if s.sidebar_open { sidebar_span(s) } else { 0.0 })
                     .max(400.0);
-                    s.preview_width = ((1.0 - ratio) * width).clamp(208.0_f32, 800.0);
+                    s.preview_width = ((1.0 - ratio) * width).clamp(PREVIEW_MIN_WIDTH, 800.0);
                 })
                 .build(k);
         }
-        let mut row_body = row().w_full().grow(1.0).min_h(0.0).fill(k.c.bg_deep);
+        let mut row_body = row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .pr(edge_gutter())
+            .pl(if sidebar.is_some() {
+                0.0
+            } else {
+                edge_gutter()
+            })
+            .fill(k.c.bg_deep);
         if let Some(sidebar) = sidebar {
-            let ratio = (s.sidebar_width / s.window_size[0].max(600.0)).clamp(0.12, 0.45);
+            let span = s.window_size[0].max(600.0);
+            let ratio = (sidebar_span(s) / span).clamp(0.05, 0.45);
             row_body = row_body.child(
                 SplitPane::horizontal(ratio, sidebar, inner)
                     .key("sidebar-split")
-                    .min_first(160.0)
+                    .min_first(SIDEBAR_MIN)
                     .min_second(360.0)
                     .divider_width(1.0)
                     .divider_color(k.c.bg_deep)
                     .on_change(|s: &mut Ui, ratio| {
-                        s.sidebar_width = (ratio * s.window_size[0].max(600.0)).clamp(160.0, 400.0)
+                        s.sidebar_width = (ratio * s.window_size[0].max(600.0) * ui_scale().sqrt())
+                            .clamp(SIDEBAR_MIN, SIDEBAR_MAX)
                     })
                     .build(k),
             );
@@ -157,11 +252,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         row_body
     };
 
-    let status = if s.settings.is_some() {
-        el()
-    } else {
-        crate::toolbar::status_bar(s, cx)
-    };
+    let status = el().h(edge_gutter());
     let content = content_el;
     let body = col()
         .key("tally-root")
@@ -177,16 +268,20 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             let size = [rect[2], rect[3]];
             if (s.window_size[0] - size[0]).abs() > 0.5 || (s.window_size[1] - size[1]).abs() > 0.5
             {
-                let was_narrow = s.window_size[0] < 760.0;
+                let was_narrow = s.window_size[0] < NARROW_WIDTH;
+                let preview_fitted = preview_fits(s);
                 s.window_size = size;
-                if !was_narrow && s.window_size[0] < 760.0 {
+                if !was_narrow && s.window_size[0] < NARROW_WIDTH {
                     s.sidebar_open = false;
+                }
+                if preview_fitted && !preview_fits(s) {
+                    s.preview_open = false;
                 }
                 s.services.wake();
             }
         });
 
-    if s.window_size[0] < 760.0 && s.sidebar_open && s.settings.is_none() && s.chooser.is_none() {
+    if s.window_size[0] < NARROW_WIDTH && s.sidebar_open && s.chooser.is_none() {
         layer.push(
             el().key("drawer-scrim")
                 .absolute(0.0, 0.0)
@@ -196,17 +291,76 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .on_press(|s: &mut Ui| s.sidebar_open = false),
         );
         let sidebar = crate::sidebar::view(s, cx);
+        let drawer_top = crate::toolbar::TOOLBAR_HEIGHT
+            + if tab_bar_shown(s) {
+                TAB_BAR_HEIGHT
+            } else {
+                0.0
+            };
         layer.push(
             col()
                 .key("drawer")
-                .absolute(0.0, 78.0)
+                .absolute(0.0, drawer_top)
                 .w(264.0)
-                .h((s.window_size[1] - 102.0).max(200.0))
+                .h((s.window_size[1] - drawer_top - edge_gutter()).max(200.0))
                 .fill(k.c.bg_deep)
                 .shadow(16.0, 40.0, k.c.scrim.alpha(0.4))
                 .child(sidebar),
         );
     }
+    if s.preview_open && !preview_fits(s) && s.chooser.is_none() {
+        let top = crate::toolbar::TOOLBAR_HEIGHT
+            + if tab_bar_shown(s) {
+                TAB_BAR_HEIGHT
+            } else {
+                0.0
+            };
+        layer.push(
+            el().key("preview-drawer-scrim")
+                .absolute(0.0, top)
+                .w_full()
+                .h((s.window_size[1] - top).max(0.0))
+                .fill(k.c.scrim)
+                .on_press(|s: &mut Ui| s.preview_open = false),
+        );
+        let width = PREVIEW_DRAWER_WIDTH.min(s.window_size[0] - edge_gutter() * 2.0);
+        layer.push(
+            crate::depth::raised(
+                k,
+                col()
+                    .key("preview-drawer")
+                    .w(width)
+                    .h((s.window_size[1] - top - edge_gutter()).max(200.0))
+                    .radius(k.radius.lg)
+                    .clip_rounded(k.radius.lg)
+                    .fill(k.c.bg_base)
+                    .child(crate::preview::view(s, cx))
+                    .child(
+                        rune_kit::IconButton::new(&lucide::X)
+                            .variant(rune_kit::IconButtonVariant::GhostMuted)
+                            .help("Close preview")
+                            .shortcut("Esc")
+                            .on_press(|s: &mut Ui| s.preview_open = false)
+                            .build(k)
+                            .key("preview-drawer-close")
+                            .absolute(
+                                width - PREVIEW_DRAWER_CLOSE_INSET - PREVIEW_DRAWER_CLOSE_SIZE,
+                                PREVIEW_DRAWER_CLOSE_INSET,
+                            ),
+                    ),
+            )
+            .absolute(s.window_size[0] - width - edge_gutter(), top)
+            .transition(
+                rune::Transition::push(rune::Edge::Trailing)
+                    .springs(rune::SpringPair::new(k.motion.overlay, k.motion.overlay)),
+            ),
+        );
+    }
+    if let Some(settings) = &s.settings {
+        settings_overlay(s, cx, k, &mut layer, settings);
+    }
+    crate::tabs::split_drop(s, k, &mut layer);
+    crate::tabs::pane_ghost(s, k, &mut layer);
     crate::menus::context_menu(s, k, &mut layer);
     crate::dialogs::view(s, cx, &mut layer);
     if let Some(palette) = &s.palette {
@@ -221,7 +375,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .fill(k.c.scrim)
+                .fill(crate::glance::scrim(k))
                 .transition(crate::glance::scrim_transition(k))
                 .on_press(|s: &mut Ui| s.glance = None),
         );
@@ -233,12 +387,52 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     rune_kit::root(body, layer)
 }
 
-fn tab_bar(s: &Ui, k: &Kit) -> El {
+fn settings_overlay(
+    s: &Ui,
+    cx: &mut Cx<Ui>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    settings: &crate::settings::SettingsState,
+) {
+    let mut popups = Vec::new();
+    let panel = crate::settings::view(s, cx, &mut popups, settings);
+    let width = (s.window_size[0] - SETTINGS_MARGIN * 2.0).min(SETTINGS_PANEL[0]);
+    let height = (s.window_size[1] - SETTINGS_MARGIN * 2.0).min(SETTINGS_PANEL[1]);
+    layer.push(
+        el().key("settings-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(k.c.scrim)
+            .on_press(|s: &mut Ui| s.settings = None),
+    );
+    let panel = el()
+        .key("settings-panel")
+        .size(width, height)
+        .radius(k.radius.xl)
+        .clip_rounded(k.radius.xl)
+        .border(
+            1.0,
+            if k.dark {
+                k.c.border_base
+            } else {
+                k.c.border_muted
+            },
+        )
+        .child(panel);
+    layer.push(k.elevate(panel, &k.elevation.overlay).absolute(
+        ((s.window_size[0] - width) / 2.0).max(0.0),
+        ((s.window_size[1] - height) / 2.0).max(0.0),
+    ));
+    layer.extend(popups);
+}
+
+fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.chooser.is_some() {
         return el()
             .key("chooser-title")
             .w_full()
-            .h(38.0)
+            .h(TAB_BAR_HEIGHT)
             .px(12.0)
             .center_y()
             .fill(k.c.page)
@@ -248,101 +442,63 @@ fn tab_bar(s: &Ui, k: &Kit) -> El {
                     .color(k.c.text_base),
             );
     }
-    let config = s.services.config();
     if !tab_bar_shown(s) {
         return el().h(0.0);
     }
-    let active_id = s.active_tab.to_string();
-    let items: Vec<TabItem<Ui>> = s
-        .tabs
-        .iter()
-        .enumerate()
-        .map(|(i, tab)| {
-            TabItem::new(i.to_string(), tab.title())
-                .icon(&icons::FOLDER)
-                .closable(config.appearance.show_close_buttons && s.tabs.len() > 1)
-        })
-        .collect();
-    let add = IconButton::new(&icons::PLUS)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .help("New tab")
-        .shortcut("Ctrl+T")
-        .on_press(|s: &mut Ui| {
-            let location = s.pane().location.clone();
-            s.add_tab(location);
-        })
-        .build(k);
-    let strip = TabStrip::new("tabs", rune_kit::shell::TabOrientation::Horizontal)
-        .tabs(items)
-        .active(Some(active_id.as_str()))
-        .row_height(28.0)
-        .gap(6.0)
-        .overflow(TabOverflow::HORIZONTAL_DEFAULT)
-        .trailing_action(add)
-        .trailing_width(28.0)
-        .on_select(|s: &mut Ui, id, _| {
-            if let Ok(index) = id.parse::<usize>() {
-                s.active_tab = index.min(s.tabs.len().saturating_sub(1));
-                s.update_window_info();
-            }
-        })
-        .on_close(|s: &mut Ui, id, _| {
-            if let Ok(index) = id.parse::<usize>() {
-                s.close_tab(index);
-            }
-        })
-        .on_double_click(|s: &mut Ui, _, _| {
-            let location = s.pane().location.clone();
-            s.add_tab(location);
-        })
-        .build(k);
-    row()
-        .key("tab-bar")
-        .w_full()
-        .h(36.0)
-        .px(8.0)
-        .items_center()
-        .gap(4.0)
-        .fill(k.c.bg_deep)
-        .child(el().grow(1.0).min_w(0.0).child(strip))
-        .children(config.appearance.show_window_close.then(|| window_close(k)))
+    crate::tabs::tab_bar(s, k, layer)
 }
 
 fn pane(k: &Kit, child: El) -> El {
-    col()
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .radius(10.0)
-        .clip_rounded(10.0)
-        .fill(k.c.bg_base)
-        .child(child)
+    crate::depth::raised(
+        k,
+        col()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .radius(k.radius.xl)
+            .clip_rounded(k.radius.xl)
+            .fill(k.c.bg_base)
+            .child(child),
+    )
+}
+
+fn browser_pane(s: &Ui, cx: &mut Cx<Ui>, k: &Kit, index: usize) -> El {
+    let tab = s.tab();
+    let active = tab.active == index;
+    let model = &tab.panes[index];
+    let mut body = col().w_full().h_full().min_h(0.0).child(
+        el().w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(crate::browser::browser(s, cx, model.id, active)),
+    );
+    if crate::toolbar::status_wanted(s, model, active) {
+        body = body.child(crate::toolbar::status_bar(s, k, model, active));
+    }
+    if tab.panes.len() > 1 {
+        body = body.child(crate::tabs::pane_close(k, index));
+    }
+    pane(k, body).hover_group()
 }
 
 fn tab_panes(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = kit_for(s, cx);
     let tab = s.tab();
-    let first = pane(
-        k,
-        crate::browser::browser(s, cx, tab.panes[0].id, tab.active == 0),
-    );
+    let first = browser_pane(s, cx, k, 0);
     if tab.panes.len() == 1 {
-        return first;
+        return crate::tabs::panes_area(first);
     }
-    let second = pane(
-        k,
-        crate::browser::browser(s, cx, tab.panes[1].id, tab.active == 1),
-    );
-    SplitPane::horizontal(tab.split_ratio, first, second)
+    let second = browser_pane(s, cx, k, 1);
+    let split = SplitPane::horizontal(tab.split_ratio, first, second)
         .key("pane-split")
         .min_first(260.0)
         .min_second(260.0)
-        .divider_width(SPLIT_GUTTER)
+        .divider_width(split_gutter())
         .divider_color(k.c.bg_deep)
         .active_color(k.c.border_focus)
         .on_change(|s: &mut Ui, ratio| s.tab_mut().split_ratio = ratio.clamp(0.2, 0.8))
-        .build(k)
+        .build(k);
+    crate::tabs::panes_area(split)
 }
 
 fn chooser(s: &Ui, cx: &mut Cx<Ui>) -> El {
@@ -436,7 +592,7 @@ fn operations_popover(s: &Ui, k: &Kit) -> El {
                     .color(k.c.text_base),
             )
             .child(
-                IconButton::new(&icons::CLOSE)
+                IconButton::new(&lucide::X)
                     .variant(IconButtonVariant::GhostMuted)
                     .help("Close")
                     .on_press(|s: &mut Ui| s.operations_open = false)

@@ -14,6 +14,8 @@ pub const LIST_ICON_COMPACT: f32 = 24.0;
 pub const LIST_ICON_COMFORTABLE: f32 = 32.0;
 pub const MILLER_ICON_COMPACT: f32 = 16.0;
 pub const MILLER_ICON_COMFORTABLE: f32 = 24.0;
+pub const INTERFACE_SCALES: [f32; 8] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+pub const INTERFACE_SCALE_LIMITS: (f32, f32) = (0.5, 3.0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -132,7 +134,9 @@ pub struct Appearance {
     pub background_opacity: f32,
     pub corner_radius_scale: f32,
     pub reduce_animations: bool,
-    pub zoom: f32,
+    #[serde(alias = "zoom")]
+    pub interface_scale: f32,
+    pub follow_system_text_size: bool,
     pub always_show_tab_bar: bool,
     pub center_tabs: bool,
     pub always_show_status_bar: bool,
@@ -168,16 +172,17 @@ impl Default for Appearance {
             background_opacity: 1.0,
             corner_radius_scale: 1.0,
             reduce_animations: false,
-            zoom: 1.0,
+            interface_scale: 1.0,
+            follow_system_text_size: true,
             always_show_tab_bar: true,
             center_tabs: false,
-            always_show_status_bar: false,
+            always_show_status_bar: true,
             compact_menus: true,
             context_menu_icons: true,
             show_close_buttons: true,
             show_window_close: true,
             show_sidebar: true,
-            sidebar_width: 232.0,
+            sidebar_width: 200.0,
             window_width: 1180.0,
             window_height: 760.0,
             sidebar_tree: false,
@@ -185,7 +190,7 @@ impl Default for Appearance {
             show_network: true,
             show_recent: true,
             show_preview: true,
-            preview_width: 320.0,
+            preview_width: 272.0,
             toolbar_order: ToolbarItem::default_order(),
             show_sidebar_button: true,
             show_parent_button: true,
@@ -196,6 +201,43 @@ impl Default for Appearance {
             icon_theme: IconTheme::System,
             accent: None,
         }
+    }
+}
+
+impl Appearance {
+    pub fn effective_scale(&self, system_text_scale: f32) -> f32 {
+        let (min, max) = INTERFACE_SCALE_LIMITS;
+        let own = if self.interface_scale.is_finite() && self.interface_scale > 0.0 {
+            self.interface_scale
+        } else {
+            1.0
+        };
+        let system = if self.follow_system_text_size
+            && system_text_scale.is_finite()
+            && system_text_scale > 0.0
+        {
+            system_text_scale
+        } else {
+            1.0
+        };
+        (own * system).clamp(min, max)
+    }
+
+    pub fn step_interface_scale(&self, direction: i32) -> f32 {
+        let current = self.interface_scale;
+        let next = match direction.signum() {
+            1 => INTERFACE_SCALES
+                .iter()
+                .copied()
+                .find(|s| *s > current + 0.001),
+            -1 => INTERFACE_SCALES
+                .iter()
+                .rev()
+                .copied()
+                .find(|s| *s < current - 0.001),
+            _ => Some(1.0),
+        };
+        next.unwrap_or(current)
     }
 }
 
@@ -237,6 +279,7 @@ pub enum ToolbarItem {
     View,
     Operations,
     Menu,
+    Preview,
 }
 
 impl ToolbarItem {
@@ -253,6 +296,7 @@ impl ToolbarItem {
             ToolbarItem::View,
             ToolbarItem::Operations,
             ToolbarItem::Menu,
+            ToolbarItem::Preview,
         ]
     }
 }
@@ -297,7 +341,7 @@ impl Default for Views {
             miller_icon_size: 0.0,
             density: Density::Compact,
             filename_truncation: FilenameTruncation::Middle,
-            date_format: DateFormat::Iso,
+            date_format: DateFormat::Friendly,
             time_format: TimeFormat::H24,
             show_size_caption: false,
             show_type_caption: false,
@@ -412,9 +456,9 @@ impl Default for Columns {
             show_location: false,
             show_items: false,
             name_width: 0.0,
-            type_width: 152.0,
-            size_width: 118.0,
-            modified_width: 156.0,
+            type_width: 140.0,
+            size_width: 96.0,
+            modified_width: 132.0,
             accessed_width: 156.0,
             created_width: 156.0,
             owner_width: 128.0,
@@ -662,6 +706,12 @@ impl Config {
         }
         if !(0.0..=1.0).contains(&config.appearance.background_opacity) {
             warnings.push("appearance.background_opacity must be between 0 and 1".into());
+        }
+        let (min, max) = INTERFACE_SCALE_LIMITS;
+        if !(min..=max).contains(&config.appearance.interface_scale) {
+            warnings.push(format!(
+                "appearance.interface_scale must be between {min} and {max}"
+            ));
         }
         Ok((config, warnings))
     }

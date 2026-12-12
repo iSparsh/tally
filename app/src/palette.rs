@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, SegmentedControl, TextInput};
+use rune_kit::{Kit, ScrollBar, SegmentedControl, TextInput};
 
 use tally_core::config::PaletteSearch;
 use tally_core::entry::Entry as FileEntry;
@@ -25,8 +25,14 @@ const FOLDER_LIMIT: usize = 14;
 const RECENT_FOLDERS: usize = 10;
 const PATH_SUGGESTIONS: usize = 8;
 const PANEL_WIDTH: f32 = 680.0;
+const SCOPE_HEIGHT: f32 = 30.0;
+const LIST_PAD_LEADING: f32 = 6.0;
+const LIST_PAD_TRAILING: f32 = 16.0;
+const LIST_PAD_BOTTOM: f32 = 12.0;
 const PANEL_MAX_HEIGHT: f32 = 600.0;
 const ROW_HEIGHT: f32 = 32.0;
+const HEAD_HEIGHT: f32 = 56.0;
+const FOOTER_HEIGHT: f32 = 36.0;
 const MODE_TABS_WIDTH: f32 = 168.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,7 +44,7 @@ pub enum PaletteMode {
 const MODES: [(PaletteMode, &str, &str, &str); 2] = [
     (
         PaletteMode::Search,
-        "Search",
+        "All",
         "Ctrl+P",
         "Search commands, folders, and files",
     ),
@@ -105,7 +111,7 @@ struct Match {
     label: String,
     detail: String,
     category: String,
-    shortcut: String,
+    shortcut: Vec<String>,
     entry: Entry,
     score: u32,
 }
@@ -161,7 +167,7 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
             label: command.label.to_owned(),
             detail: String::new(),
             category: "Recent".into(),
-            shortcut: command.shortcut.to_owned(),
+            shortcut: crate::settings::command_keycaps(&s.services.config(), command),
             entry: Entry::Command(index),
             score: 3000 - rank as u32,
         });
@@ -171,7 +177,7 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
             label: location.title(),
             detail: located_at(&location),
             category: "Recent".into(),
-            shortcut: String::new(),
+            shortcut: Vec::new(),
             entry: Entry::Navigate(location),
             score: 2900 - rank as u32,
         });
@@ -188,7 +194,7 @@ fn push_paths(s: &Ui, query: &str, out: &mut Vec<Match>) {
             label: path.clone(),
             detail: String::new(),
             category: "Path".into(),
-            shortcut: String::new(),
+            shortcut: Vec::new(),
             entry: Entry::Navigate(Location::from_input(&path, s.pane().location.native_path())),
             score: 1100 - rank as u32,
         });
@@ -230,7 +236,7 @@ fn folder_matches(s: &Ui, query: &str) -> Vec<Match> {
             label: query.to_owned(),
             detail: String::new(),
             category: "Open".into(),
-            shortcut: String::new(),
+            shortcut: Vec::new(),
             entry: Entry::Navigate(Location::from_input(query, s.pane().location.native_path())),
             score: 0,
         });
@@ -248,7 +254,7 @@ fn folder_matches(s: &Ui, query: &str) -> Vec<Match> {
                 label,
                 detail,
                 category: category.into(),
-                shortcut: String::new(),
+                shortcut: Vec::new(),
                 entry: Entry::Navigate(location),
                 score: 0,
             }),
@@ -316,7 +322,7 @@ fn push_settings(s: &Ui, query: &str, out: &mut Vec<Match>) {
             label: item.title.clone(),
             detail: item.tab_label().to_owned(),
             category: "Settings".into(),
-            shortcut: String::new(),
+            shortcut: Vec::new(),
             entry: Entry::Setting(item.clone()),
             score,
         });
@@ -340,7 +346,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
         Vec::new()
     };
     for (index, command) in COMMANDS.iter().enumerate() {
-        if empty && recent.iter().any(|id| id == command.id) {
+        if !command_ready(s, command.id) || (empty && recent.iter().any(|id| id == command.id)) {
             continue;
         }
         let score = if empty {
@@ -357,7 +363,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
                 label: command.label.to_owned(),
                 detail: String::new(),
                 category: command.category.to_owned(),
-                shortcut: command.shortcut.to_owned(),
+                shortcut: crate::settings::command_keycaps(&s.services.config(), command),
                 entry: Entry::Command(index),
                 score,
             });
@@ -381,7 +387,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
                     label: format!("Settings: {label}"),
                     detail: String::new(),
                     category: "Settings".into(),
-                    shortcut: String::new(),
+                    shortcut: Vec::new(),
                     entry: Entry::Settings(index),
                     score: 900,
                 });
@@ -398,7 +404,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
             label: format!("Go to {}", query),
             detail: String::new(),
             category: "Path".into(),
-            shortcut: String::new(),
+            shortcut: Vec::new(),
             entry: Entry::Navigate(path),
             score: 1200,
         });
@@ -460,8 +466,8 @@ fn scope_label(scope: PaletteSearch) -> &'static str {
 
 fn scope_icon(scope: PaletteSearch) -> &'static rune::Icon {
     match scope {
-        PaletteSearch::Home | PaletteSearch::Folder => &rune_theme_opencode::icons::FOLDER,
-        PaletteSearch::Computer => &rune_theme_opencode::icons::CUBE,
+        PaletteSearch::Home | PaletteSearch::Folder => &crate::lucide::FOLDER,
+        PaletteSearch::Computer => &crate::lucide::HARD_DRIVE,
     }
 }
 
@@ -643,7 +649,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         })
         .build(k);
     let scope = row()
-        .h(26.0)
+        .h(SCOPE_HEIGHT)
         .px(8.0)
         .gap(6.0)
         .items_center()
@@ -662,12 +668,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             text(scope_label(palette.scope))
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted),
-        );
+        )
+        .child(icon(&crate::lucide::CHEVRONS_UP_DOWN, 12.0).color(k.c.icon_faint));
     let mut field = TextInput::new(&palette.edit)
         .plain()
         .width(None)
         .height(38.0)
-        .leading_icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS)
+        .leading_icon(&crate::lucide::SEARCH)
         .placeholder(palette.mode.placeholder());
     if !palette.edit.text.is_empty() {
         field = field.clear_button().on_action(|s: &mut Ui, tx: &mut Tx| {
@@ -698,14 +705,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
     let head = if searching { head.child(scope) } else { head };
     let mut list = col()
         .w_full()
-        .px(6.0)
-        .pb(6.0)
+        .pl(LIST_PAD_LEADING)
+        .pr(LIST_PAD_TRAILING)
+        .pb(LIST_PAD_BOTTOM)
         .gap(1.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .scroll_fade(rune::ScrollFade::strength(24.0).linear())
-        .max_h((max_h - 56.0).max(120.0));
+        .max_h((max_h - HEAD_HEIGHT - FOOTER_HEIGHT).max(120.0));
     let mut last_category = "";
     for (index, item) in matches.iter().enumerate() {
         if item.category != last_category {
@@ -731,7 +738,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             .items_center()
             .radius(k.radius.md)
             .fill(if active {
-                k.c.pressed
+                crate::shade::active_row(k)
             } else {
                 Color::TRANSPARENT
             })
@@ -739,9 +746,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
                 let query = palette.edit.text.clone();
                 move |s: &mut Ui, tx: &mut Tx| run_match(s, tx, &query, mode, index)
             })
-            .children(matches!(item.entry, Entry::Setting(_)).then(|| {
-                icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 16.0).color(k.c.icon_muted)
-            }))
+            .children(
+                matches!(item.entry, Entry::Setting(_))
+                    .then(|| icon(&crate::lucide::SETTINGS, 16.0).color(k.c.icon_muted)),
+            )
             .child(
                 text(item.label.clone())
                     .font(k.ty.ui_compact)
@@ -781,38 +789,37 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             .map(tally_core::location::display_local)
             .unwrap_or_default();
         let path = entry.path.clone();
-        list = list.child(
-            row()
-                .key(format!("palette-file-{}", entry.path.display()))
-                .w_full()
-                .h(ROW_HEIGHT)
-                .px(8.0)
-                .gap(8.0)
-                .items_center()
-                .radius(k.radius.md)
-                .fill(if active {
-                    k.c.pressed
-                } else {
-                    Color::TRANSPARENT
-                })
-                .drag_out(drag_source(k.c.bg_base, path.clone()))
-                .on_drag_start(close_on_drag)
-                .on_press_tx(move |s: &mut Ui, tx: &mut Tx| run_file(s, tx, path.clone()))
-                .child(
-                    text(entry.name.clone())
-                        .font(k.ty.ui_compact)
-                        .color(k.c.text_base)
-                        .max_w(340.0)
-                        .truncate(),
-                )
-                .child(
-                    text(parent)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_faint)
-                        .grow(1.0)
-                        .truncate(),
-                ),
-        );
+        let file_row = row()
+            .key(format!("palette-file-{}", entry.path.display()))
+            .w_full()
+            .h(ROW_HEIGHT)
+            .px(8.0)
+            .gap(8.0)
+            .items_center()
+            .radius(k.radius.md)
+            .fill(if active {
+                crate::shade::active_row(k)
+            } else {
+                Color::TRANSPARENT
+            })
+            .drag_out(drag_source(k.c.bg_base, path.clone()))
+            .on_drag_start(close_on_drag)
+            .on_press_tx(move |s: &mut Ui, tx: &mut Tx| run_file(s, tx, path.clone()))
+            .child(
+                text(entry.name.clone())
+                    .font(k.ty.ui_compact)
+                    .color(k.c.text_base)
+                    .max_w(340.0)
+                    .truncate(),
+            )
+            .child(
+                text(parent)
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .truncate(),
+            );
+        list = list.child(file_row);
     }
     if palette.files_loading && files.is_empty() {
         list = list.child(
@@ -839,7 +846,21 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .max_h(max_h)
         .child(head)
         .child(el().w_full().h(1.0).fill(k.c.border_muted))
-        .child(list);
+        .child(
+            list.key("palette-list")
+                .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k).always_visible()),
+        )
+        .child(footer(
+            k,
+            palette.mode,
+            match matches.get(selected) {
+                Some(Match {
+                    entry: Entry::Command(_),
+                    ..
+                }) => "Run",
+                _ => "Open",
+            },
+        ));
     layer.push(
         el().key("palette-scrim")
             .absolute(0.0, 0.0)
@@ -848,11 +869,46 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             .fill(k.c.scrim)
             .on_press_tx(|s: &mut Ui, tx: &mut Tx| close(s, tx)),
     );
-    let panel = body.radius(12.0).clip_rounded(12.0).fill(k.c.bg_base);
+    let panel = crate::depth::raised(k, body.radius(12.0).clip_rounded(12.0).fill(k.c.bg_base));
     layer.push(k.elevate(panel, &k.elevation.overlay).absolute(
         ((s.window_size[0] - width) / 2.0).max(8.0),
         ((s.window_size[1] - max_h) / 2.0).max(24.0),
     ));
+}
+
+fn footer(k: &Kit, mode: PaletteMode, enter: &str) -> El {
+    let hint = |keys: &[&str], label: &str| {
+        row()
+            .gap(4.0)
+            .items_center()
+            .children(
+                keys.iter()
+                    .map(|key| crate::keycaps::cap(k, key, crate::keycaps::KeySize::Small, false)),
+            )
+            .child(
+                text(label.to_owned())
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted),
+            )
+    };
+    let switch = match mode {
+        PaletteMode::Search => "Folders",
+        PaletteMode::Folders => "All",
+    };
+    row()
+        .key("palette-footer")
+        .w_full()
+        .h(FOOTER_HEIGHT)
+        .px(12.0)
+        .gap(16.0)
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+        .fill(k.c.bg_deep.mix(k.c.bg_base, 0.5))
+        .child(hint(&["↑", "↓"], "Navigate"))
+        .child(hint(&["Return"], enter))
+        .child(hint(&["Tab"], switch))
+        .child(el().grow(1.0))
+        .child(hint(&["Esc"], "Close"))
 }
 
 fn section(k: &Kit, key: String, label: String) -> El {
@@ -955,22 +1011,19 @@ fn run_match(s: &mut Ui, tx: &mut Tx, query: &str, mode: PaletteMode, index: usi
     }
 }
 
-fn shortcut_chips(k: &Kit, shortcut: &str) -> El {
-    let mut chips = row().gap(3.0).items_center();
-    for part in shortcut.split('+').filter(|part| !part.is_empty()) {
-        chips = chips.child(
-            el().h(18.0)
-                .min_w(18.0)
-                .px(5.0)
-                .center()
-                .radius(4.0)
-                .fill(k.c.layer_02)
-                .child(
-                    text(part.to_owned())
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted),
-                ),
-        );
+fn command_ready(s: &Ui, id: &str) -> bool {
+    let pane = s.pane();
+    match id {
+        "back" => pane.history_index > 0,
+        "forward" => pane.history_index + 1 < pane.history.len(),
+        _ => true,
     }
-    chips
+}
+
+fn shortcut_chips(k: &Kit, shortcut: &[String]) -> El {
+    row().gap(3.0).items_center().children(
+        shortcut
+            .iter()
+            .map(|part| crate::keycaps::cap(k, part, crate::keycaps::KeySize::Small, false)),
+    )
 }

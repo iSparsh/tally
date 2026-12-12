@@ -16,6 +16,7 @@ pub struct State {
     pub sidebar_hidden: Vec<String>,
     pub sidebar_separators: BTreeMap<String, String>,
     pub recent_locations: Vec<String>,
+    pub recent_visits: BTreeMap<String, u64>,
     pub recent_commands: Vec<String>,
     pub last_chooser_folder: Option<String>,
     pub folder_views: BTreeMap<String, FolderView>,
@@ -31,6 +32,7 @@ impl Default for State {
             sidebar_hidden: Vec::new(),
             sidebar_separators: BTreeMap::new(),
             recent_locations: Vec::new(),
+            recent_visits: BTreeMap::new(),
             recent_commands: Vec::new(),
             last_chooser_folder: None,
             folder_views: BTreeMap::new(),
@@ -111,8 +113,30 @@ impl State {
     pub fn remember_location(&mut self, location: &Location, limit: usize) {
         let uri = location.uri();
         self.recent_locations.retain(|l| l != &uri);
-        self.recent_locations.insert(0, uri);
+        self.recent_locations.insert(0, uri.clone());
         self.recent_locations.truncate(limit.max(1));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.recent_visits.insert(uri, now);
+        let kept = &self.recent_locations;
+        self.recent_visits.retain(|uri, _| kept.contains(uri));
+    }
+
+    pub fn recent_folders(&self) -> Vec<(PathBuf, std::time::SystemTime)> {
+        self.recent_locations
+            .iter()
+            .filter_map(|uri| {
+                let Location::Local(path) = Location::from_input(uri, None) else {
+                    return None;
+                };
+                let secs = self.recent_visits.get(uri).copied().unwrap_or(0);
+                Some((
+                    path,
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+                ))
+            })
+            .collect()
     }
 
     pub fn remember_command(&mut self, id: &str, limit: usize) {

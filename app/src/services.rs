@@ -1042,11 +1042,15 @@ impl Services {
                 location,
                 opts,
             } => {
-                let listing = guarded(|| listing::list(&location, opts)).unwrap_or_else(|e| {
+                let mut listing = guarded(|| listing::list(&location, opts)).unwrap_or_else(|e| {
                     let mut failed = tally_core::listing::Listing::empty(location.clone());
                     failed.error = Some(e);
                     failed
                 });
+                if location.is_recent() {
+                    let folders = self.state.lock().recent_folders();
+                    tally_core::recent::merge_folders(&mut listing.entries, folders);
+                }
                 self.push(
                     window,
                     Event::Listed {

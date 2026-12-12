@@ -201,6 +201,18 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         actions::set_view(s, ViewMode::Miller);
         return true;
     }
+    if mods.alt && (ev.is_command('=') || ev.is_command('+')) {
+        actions::step_interface_scale(s, 1);
+        return true;
+    }
+    if mods.alt && ev.is_command('-') {
+        actions::step_interface_scale(s, -1);
+        return true;
+    }
+    if mods.alt && ev.is_command('0') {
+        actions::step_interface_scale(s, 0);
+        return true;
+    }
     if ev.is_command('=') || ev.is_command('+') {
         actions::zoom(s, 16.0);
         return true;
@@ -295,12 +307,15 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if t == " " => {
             if !(mods.ctrl || mods.cmd || mods.alt || mods.shift) {
                 actions::open_glance(s);
+                tx.focus(rune_kit::image_zoom::KEY, false);
             }
             true
         }
         Key::Escape => {
             if !s.dragging.is_empty() {
                 s.dragging.clear();
+            } else if s.preview_open && !crate::view::preview_fits(s) {
+                s.preview_open = false;
             } else if s.search_open {
                 actions::clear_search(s);
             } else if !s.pane().selection.is_empty() {
@@ -482,7 +497,11 @@ fn typeahead(s: &mut Ui, text: &str) {
 fn grid_step(s: &Ui) -> isize {
     if s.pane().view == ViewMode::Grid {
         let width = s.window_size[0]
-            - if s.sidebar_open { s.sidebar_width } else { 0.0 }
+            - if s.sidebar_open {
+                crate::view::sidebar_span(s)
+            } else {
+                0.0
+            }
             - if s.preview_open && s.window_size[0] >= 860.0 {
                 s.preview_width
             } else {

@@ -92,6 +92,7 @@ pub fn persist_view(ui: &Ui) {
 }
 
 pub fn click_entry(ui: &mut Ui, pane_id: u64, path: PathBuf, mods: Mods) {
+    ui.focus_pane_id(pane_id);
     let config = ui.services.config();
     ui.focus = FocusArea::View;
     let Some(pane) = ui.find_pane_mut(pane_id) else {
@@ -216,6 +217,7 @@ pub fn go_to_entry(ui: &mut Ui, path: &Path) {
 }
 
 pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: PointerPress) {
+    ui.focus_pane_id(pane_id);
     ui.focus = FocusArea::View;
     let Some(pane) = ui.find_pane_mut(pane_id) else {
         return;
@@ -234,6 +236,8 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
         point,
         target,
         drive: None,
+        place: None,
+        tab: None,
     });
 }
 
@@ -545,8 +549,7 @@ pub fn open_glance(ui: &mut Ui) {
     };
     let index = ui
         .pane()
-        .entries
-        .iter()
+        .visible_entries()
         .position(|e| e.path == entry.path)
         .unwrap_or(0);
     let request = crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -587,25 +590,7 @@ pub fn close_glance(ui: &mut Ui, tx: &mut Tx) {
 }
 
 pub fn glance_step(ui: &mut Ui, delta: isize) {
-    let Some(glance) = &ui.glance else { return };
-    let entries = &ui.pane().entries;
-    if entries.is_empty() {
-        return;
-    }
-    let next = (glance.index as isize + delta).clamp(0, entries.len() as isize - 1) as usize;
-    if next == glance.index {
-        return;
-    }
-    let entry = entries[next].clone();
-    let request = crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    ui.glance = Some(Glance {
-        entry,
-        index: next,
-        zoom: rune_kit::ImageZoom::new(),
-        content: GlanceContent::Loading,
-        player: None,
-    });
-    crate::glance::request_preview(ui, request);
+    crate::glance::step(ui, delta);
 }
 
 pub fn miller_click(ui: &mut Ui, pane_id: u64, column_location: Location, path: PathBuf) {
@@ -980,6 +965,16 @@ pub fn toggle_preview(ui: &mut Ui) {
         .update_config(|c| c.appearance.show_preview = open);
 }
 
+pub fn step_interface_scale(ui: &mut Ui, direction: i32) {
+    let next = ui
+        .services
+        .config()
+        .appearance
+        .step_interface_scale(direction);
+    ui.services
+        .update_config(move |c| c.appearance.interface_scale = next);
+}
+
 pub fn zoom_reset(ui: &mut Ui) {
     ui.icon_size = None;
     match ui.pane().view {
@@ -1024,6 +1019,18 @@ pub fn drive_context(ui: &mut Ui, drive: tally_core::mounts::Drive, point: Point
         point,
         target: None,
         drive: Some(drive),
+        place: None,
+        tab: None,
+    });
+}
+
+pub fn place_context(ui: &mut Ui, place: Location, point: PointerPress) {
+    ui.context_menu = Some(ContextMenuState {
+        point,
+        target: None,
+        drive: None,
+        place: Some(place),
+        tab: None,
     });
 }
 
@@ -1708,7 +1715,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "goto",
-        label: "Go to location",
+        label: "Jump to folder",
         category: "Navigation",
         shortcut: "Ctrl+Shift+P",
     },
@@ -1912,21 +1919,39 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "zoom-in",
-        label: "Zoom in",
+        label: "Larger icons",
         category: "View",
         shortcut: "Ctrl+Plus",
     },
     Command {
         id: "zoom-out",
-        label: "Zoom out",
+        label: "Smaller icons",
         category: "View",
         shortcut: "Ctrl+Minus",
     },
     Command {
         id: "zoom-reset",
-        label: "Reset zoom",
+        label: "Default icon size",
         category: "View",
         shortcut: "Ctrl+0",
+    },
+    Command {
+        id: "interface-larger",
+        label: "Larger interface",
+        category: "View",
+        shortcut: "Ctrl+Alt+Plus",
+    },
+    Command {
+        id: "interface-smaller",
+        label: "Smaller interface",
+        category: "View",
+        shortcut: "Ctrl+Alt+Minus",
+    },
+    Command {
+        id: "interface-reset",
+        label: "Default interface size",
+        category: "View",
+        shortcut: "Ctrl+Alt+0",
     },
     Command {
         id: "sidebar",
@@ -2023,12 +2048,8 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         }
         "split" => ui.toggle_split(),
         "close-pane" => {
-            let tab = ui.tab_mut();
-            if tab.panes.len() > 1 {
-                tab.panes.truncate(1);
-                tab.active = 0;
-            }
-            ui.update_window_info();
+            let (tab, pane) = (ui.active_tab, ui.tab().active);
+            ui.close_pane(tab, pane);
         }
         "switch-pane" => ui.switch_pane(),
         "new-window" => new_window(ui, ui.pane().location.clone()),
@@ -2070,6 +2091,9 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         "zoom-in" => zoom(ui, 16.0),
         "zoom-out" => zoom(ui, -16.0),
         "zoom-reset" => zoom_reset(ui),
+        "interface-larger" => step_interface_scale(ui, 1),
+        "interface-smaller" => step_interface_scale(ui, -1),
+        "interface-reset" => step_interface_scale(ui, 0),
         "sidebar" => toggle_sidebar(ui),
         "preview" => toggle_preview(ui),
         "undo" => {

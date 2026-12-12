@@ -903,7 +903,9 @@ pub struct Ui {
     pub active_tab: usize,
     pub focus: FocusArea,
     pub sidebar_open: bool,
+    pub collapsed_sections: std::collections::HashSet<&'static str>,
     pub sidebar_width: f32,
+    pub scale_seen: f32,
     pub preview_open: bool,
     pub preview_width: f32,
     pub location_edit: Option<TextEdit>,
@@ -917,6 +919,7 @@ pub struct Ui {
     pub glance: Option<Glance>,
     pub dialog: Option<Dialog>,
     pub context_menu: Option<crate::menus::ContextMenuState>,
+    pub tab_drops: crate::tabs::TabDrops,
     pub menus: crate::menus::Menus,
     pub settings: Option<crate::settings::SettingsState>,
     pub operations_open: bool,
@@ -995,7 +998,6 @@ impl Ui {
             None => (Location::home(), None),
         };
         let mut sidebar_section_open = HashMap::new();
-        sidebar_section_open.insert("recent".into(), false);
         sidebar_section_open.insert("places".into(), true);
         sidebar_section_open.insert("drives".into(), true);
         sidebar_section_open.insert("remote".into(), true);
@@ -1009,8 +1011,12 @@ impl Ui {
             tabs: vec![Tab::new(pane)],
             active_tab: 0,
             focus: FocusArea::View,
-            sidebar_open: config.appearance.show_sidebar && config.appearance.window_width >= 760.0,
+            collapsed_sections: Default::default(),
+            tab_drops: Default::default(),
+            sidebar_open: config.appearance.show_sidebar
+                && config.appearance.window_width >= crate::view::NARROW_WIDTH,
             sidebar_width: config.appearance.sidebar_width,
+            scale_seen: 1.0,
             preview_open: config.appearance.show_preview,
             preview_width: config.appearance.preview_width,
             location_edit: None,
@@ -1048,7 +1054,7 @@ impl Ui {
             drives: Vec::new(),
             remote_mounts: Vec::new(),
             bookmarks: Vec::new(),
-            user_dirs: tally_core::xdg::UserDirs::default(),
+            user_dirs: tally_core::xdg::UserDirs::load(),
             folder_tree: None,
             open_with_apps: Vec::new(),
             open_with_default: None,
@@ -1063,6 +1069,9 @@ impl Ui {
             typeahead_at: None,
             closed_tabs: Vec::new(),
         };
+        if !crate::view::preview_fits(&ui) {
+            ui.preview_open = false;
+        }
         ui.start_listing();
         ui
     }
@@ -1260,7 +1269,7 @@ impl Ui {
             .lock()
             .remember_location(&location, config_limit);
         self.services.save_state();
-        if self.window_size[0] < 760.0 {
+        if self.window_size[0] < crate::view::NARROW_WIDTH {
             self.sidebar_open = false;
         }
         self.start_listing();
@@ -1310,7 +1319,17 @@ impl Ui {
                 self.closed_tabs.remove(0);
             }
         }
+        self.remove_tab(index);
+    }
+
+    pub fn remove_tab(&mut self, index: usize) {
+        if self.tabs.len() <= 1 || index >= self.tabs.len() {
+            return;
+        }
         self.tabs.remove(index);
+        if index < self.active_tab {
+            self.active_tab -= 1;
+        }
         self.active_tab = self.active_tab.min(self.tabs.len() - 1);
         self.update_window_info();
     }
@@ -1334,9 +1353,119 @@ impl Ui {
             tab.active = 1;
             self.start_listing();
         } else {
-            tab.panes.truncate(1);
+            let kept = tab.panes.remove(tab.active.min(tab.panes.len() - 1));
+            tab.panes = vec![kept];
             tab.active = 0;
         }
+        self.update_window_info();
+    }
+
+    pub fn close_pane(&mut self, tab: usize, pane: usize) {
+        let Some(tab) = self.tabs.get_mut(tab) else {
+            return;
+        };
+        if tab.panes.len() < 2 || pane >= tab.panes.len() {
+            return;
+        }
+        tab.panes.remove(pane);
+        tab.active = 0;
+        self.update_window_info();
+    }
+
+    pub fn swap_panes(&mut self, tab: usize) {
+        let Some(tab) = self.tabs.get_mut(tab) else {
+            return;
+        };
+        if tab.panes.len() == 2 {
+            tab.panes.swap(0, 1);
+            tab.active = 1 - tab.active;
+            tab.split_ratio = 1.0 - tab.split_ratio;
+        }
+        self.update_window_info();
+    }
+
+    pub fn focus_pane_id(&mut self, pane_id: u64) {
+        let tab = self.tab_mut();
+        if let Some(index) = tab.panes.iter().position(|p| p.id == pane_id)
+            && index != tab.active
+        {
+            tab.active = index;
+            self.update_window_info();
+        }
+    }
+
+    pub fn focus_pane(&mut self, tab: usize, pane: usize) {
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.active = pane.min(t.panes.len().saturating_sub(1));
+            self.active_tab = tab;
+        }
+        self.update_window_info();
+    }
+
+    pub fn move_pane_to_new_tab(&mut self, tab: usize, pane: usize, at: usize) {
+        let Some(source) = self.tabs.get_mut(tab) else {
+            return;
+        };
+        if source.panes.len() < 2 || pane >= source.panes.len() {
+            return;
+        }
+        let moved = source.panes.remove(pane);
+        source.active = 0;
+        let at = at.min(self.tabs.len());
+        self.tabs.insert(at, Tab::new(moved));
+        self.active_tab = at;
+        self.update_window_info();
+    }
+
+    pub fn take_pane(&mut self, tab: usize, pane: usize) -> Option<Location> {
+        let source = self.tabs.get_mut(tab)?;
+        if source.panes.len() < 2 || pane >= source.panes.len() {
+            return None;
+        }
+        let moved = source.panes.remove(pane);
+        source.active = 0;
+        self.update_window_info();
+        Some(moved.location)
+    }
+
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let active = self.active_tab;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active_tab = if active == from {
+            to
+        } else if from < active && to >= active {
+            active - 1
+        } else if from > active && to <= active {
+            active + 1
+        } else {
+            active
+        };
+        self.update_window_info();
+    }
+
+    pub fn merge_tab_into(&mut self, source: usize, target: usize, trailing: bool) {
+        if source == target || source >= self.tabs.len() || target >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[target].panes.len() > 1 || self.tabs[source].panes.len() > 1 {
+            return;
+        }
+        let moved = self.tabs.remove(source).panes.remove(0);
+        let target = if source < target { target - 1 } else { target };
+        let tab = &mut self.tabs[target];
+        if trailing {
+            tab.panes.push(moved);
+            tab.active = 1;
+        } else {
+            tab.panes.insert(0, moved);
+            tab.active = 0;
+        }
+        tab.split_ratio = 0.5;
+        self.active_tab = target;
         self.update_window_info();
     }
 
