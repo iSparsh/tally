@@ -206,7 +206,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         .px(8.0)
         .pb(8.0)
         .gap(2.0)
-        .fill(k.c.bg_deep)
+        .fill(k.c.layer_01)
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
     nav = nav.child(
         el().key("settings-search")
@@ -397,7 +397,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(k.c.bg_deep)
+        .fill(k.c.layer_01)
         .child(nav)
         .child(
             col()
