@@ -633,6 +633,34 @@ fn cancelling_at_the_end_of_a_cross_device_move_keeps_the_source() {
 }
 
 #[test]
+fn a_cross_device_move_keeps_the_source_when_it_cannot_be_removed() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    if tmp.path().metadata().unwrap().dev() == other.path().metadata().unwrap().dev() {
+        return;
+    }
+    let source_dir = tmp.path().join("folder");
+    let source = source_dir.join("note");
+    fs::create_dir(&source_dir).unwrap();
+    fs::write(&source, "data").unwrap();
+    fs::set_permissions(&source_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let report = operations::move_paths(
+        std::slice::from_ref(&source),
+        other.path(),
+        &OpContext::default(),
+    );
+    fs::set_permissions(&source_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!report.ok(), "{report:?}");
+    assert_eq!(fs::read(&source).unwrap(), b"data");
+    assert_eq!(fs::read(other.path().join("note")).unwrap(), b"data");
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn cross_device_move_replaces_a_file_with_a_folder() {
     let tmp = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir_in("/dev/shm").unwrap();
