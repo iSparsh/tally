@@ -20,6 +20,7 @@ fn copy_undo_and_redo_follow_the_published_destination() {
     }
     file_round_trip();
     partial_round_trip();
+    cancelled_undo_retries_only_the_remaining_file();
 }
 
 fn file_round_trip() {
@@ -115,4 +116,35 @@ fn partial_round_trip() {
     let redone = retry.forward(&ctx).unwrap();
     assert!(redone.ok(), "{redone:?}");
     assert_eq!(fs::read(dst.join("b")).unwrap(), b"two");
+}
+
+fn cancelled_undo_retries_only_the_remaining_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("copies");
+    fs::create_dir(&dest).unwrap();
+    let files = [dir.path().join("one"), dir.path().join("two")];
+    for file in &files {
+        fs::write(file, "original").unwrap();
+    }
+    let report = operations::copy(&files, &dest, &OpContext::default());
+    let action = HistoryAction::Copy {
+        copies: report.copy_records(),
+    };
+    let mut ctx = OpContext::default();
+    let stop = ctx.cancel.clone();
+    ctx.progress = Some(std::sync::Arc::new(move |progress| {
+        if progress.done_items == 1 {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }));
+    let report = action.reverse_with(&ctx).unwrap();
+    assert!(report.cancelled);
+    assert_eq!(report.succeeded, 1);
+    assert!(dest.join("one").exists());
+    assert!(!dest.join("two").exists());
+    let (redo, retry) = action.reconciled(true, &report);
+    assert!(redo.unwrap().forward(&OpContext::default()).unwrap().ok());
+    assert!(retry.unwrap().reverse().unwrap().ok());
+    assert_eq!(fs::read(dest.join("two")).unwrap(), b"original");
+    assert!(!dest.join("one").exists());
 }

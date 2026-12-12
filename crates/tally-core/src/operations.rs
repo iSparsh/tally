@@ -122,6 +122,7 @@ enum DestinationIdentity {
     Local {
         device: u64,
         inode: u64,
+        birth: Option<std::time::SystemTime>,
         kind: NodeKind,
         size: u64,
         modified: Option<std::time::SystemTime>,
@@ -412,6 +413,7 @@ impl<'a> Transfer<'a> {
             }
             Ok(())
         };
+        let mut receipt = None;
         let renamed = if self.moving && !(replace && meta.is_dir()) {
             validate()?;
             self.check()?;
@@ -457,6 +459,12 @@ impl<'a> Transfer<'a> {
                 preserve_stage = true;
                 self.verify_move(&tree, source, &temp)?;
                 preserve_stage = false;
+                if !self.moving && !replace {
+                    let mut copy = CopyRecord::capture(source, &temp);
+                    copy.destination.clone_from(&target);
+                    receipt = Some(copy);
+                    self.check()?;
+                }
                 validate()?;
                 sync_dir(&stage)?;
                 self.check()?;
@@ -556,9 +564,9 @@ impl<'a> Transfer<'a> {
             self.report.moved.push((source.into(), target));
         } else {
             self.report.copied.push((source.into(), target.clone()));
-            self.report
-                .receipts
-                .push(CopyRecord::capture(source, &target));
+            if let Some(receipt) = receipt {
+                self.report.receipts.push(receipt);
+            }
             self.report.created.push(target);
         }
         Ok(())
@@ -896,6 +904,7 @@ fn local_identity(path: &Path, meta: &fs::Metadata) -> io::Result<DestinationIde
     Ok(DestinationIdentity::Local {
         device: meta.dev(),
         inode: meta.ino(),
+        birth: meta.created().ok(),
         kind,
         size,
         modified,
@@ -1512,6 +1521,10 @@ impl HistoryAction {
     }
 
     pub fn reverse(&self) -> Result<OpReport> {
+        self.reverse_with(&OpContext::default())
+    }
+
+    pub fn reverse_with(&self, ctx: &OpContext) -> Result<OpReport> {
         match self {
             Self::Rename { pairs } => batch_rename(
                 &pairs
@@ -1524,7 +1537,22 @@ impl HistoryAction {
                     operation: "Undo Copy".into(),
                     ..OpReport::default()
                 };
-                for record in copies.iter().rev() {
+                for (index, record) in copies.iter().rev().enumerate() {
+                    if !ctx.wait_here() {
+                        report.cancelled = true;
+                        break;
+                    }
+                    ctx.report(Progress {
+                        operation: report.operation.clone(),
+                        current: record.destination.clone(),
+                        done_items: index as u64,
+                        total_items: copies.len() as u64,
+                        ..Default::default()
+                    });
+                    if !ctx.wait_here() {
+                        report.cancelled = true;
+                        break;
+                    }
                     match undo_copy(record) {
                         Ok(changed) => {
                             report.succeeded += usize::from(changed);
@@ -1539,14 +1567,10 @@ impl HistoryAction {
                 }
                 Ok(report)
             }
-            HistoryAction::Move { pairs } => replay(
-                pairs.iter().rev().map(|(a, b)| (b, a)),
-                true,
-                &OpContext::default(),
-            ),
-            HistoryAction::Trash { items } => {
-                Ok(trash::restore_items(items, &OpContext::default()))
+            HistoryAction::Move { pairs } => {
+                replay(pairs.iter().rev().map(|(a, b)| (b, a)), true, ctx)
             }
+            HistoryAction::Trash { items } => Ok(trash::restore_items(items, ctx)),
             HistoryAction::CreateDir { paths } | HistoryAction::CreateFile { paths, .. } => {
                 let mut report = OpReport {
                     operation: "Undo Create".into(),
@@ -1587,7 +1611,7 @@ impl HistoryAction {
             HistoryAction::Batch(actions) => {
                 let mut report = OpReport::default();
                 for action in actions.iter().rev() {
-                    let r = action.reverse()?;
+                    let r = action.reverse_with(ctx)?;
                     report.succeeded += r.succeeded;
                     report.failed.extend(r.failed);
                 }

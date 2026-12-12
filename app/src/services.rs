@@ -1791,23 +1791,31 @@ impl Services {
                 &ctx,
             ) {
                 Ok(report) => report,
-                Err(e) if archive::is_password_error(&e) => {
-                    password_prompt = Some((archive.clone(), members.clone(), dest.clone()));
-                    OpReport {
-                        operation: "Extract".into(),
-                        failed: vec![(archive, e.to_string())],
-                        ..OpReport::default()
+                Err(e) => {
+                    let mut partial = archive::interrupted_report(&e).cloned().unwrap_or_default();
+                    if partial.created.is_empty()
+                        && partial.items == 0
+                        && archive::is_password_error(&e)
+                    {
+                        password_prompt = Some((archive.clone(), members.clone(), dest.clone()));
                     }
+                    partial.operation = "Extract".into();
+                    let message = if partial.items == 0 {
+                        format!("{e:#}")
+                    } else {
+                        format!(
+                            "{e:#}. {} items were already extracted to {}.",
+                            partial.items,
+                            dest.display()
+                        )
+                    };
+                    partial.failed.insert(0, (archive, message));
+                    partial
                 }
-                Err(e) => OpReport {
-                    operation: "Extract".into(),
-                    failed: vec![(archive, e.to_string())],
-                    ..OpReport::default()
-                },
             },
             Operation::History { action, direction } => {
                 let result = match direction {
-                    HistoryDirection::Undo => action.reverse(),
+                    HistoryDirection::Undo => action.reverse_with(&ctx),
                     HistoryDirection::Redo => action.forward(&ctx),
                 };
                 replayed = Some((direction, action));

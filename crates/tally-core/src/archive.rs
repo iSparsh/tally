@@ -1414,6 +1414,9 @@ fn extract_into(
         }
         _ => extract_stream(catalog, limits, &mut x),
     };
+    if outcome.is_err() {
+        x.links.clear();
+    }
     let mut report = x.finish();
     report.elapsed = start.elapsed();
     if let Err(error) = outcome {
