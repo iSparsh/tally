@@ -225,14 +225,23 @@ impl OpReport {
     }
 
     pub fn summary(&self) -> String {
-        if !self.failed.is_empty() {
-            return format!("{} failed", self.failed.len());
-        }
+        let mut parts = Vec::new();
         if self.cancelled {
-            return "Cancelled".into();
+            parts.push("Cancelled".to_string());
         }
-        let noun = if self.items == 1 { "item" } else { "items" };
-        format!("{} {noun}", self.items)
+        if !self.failed.is_empty() {
+            parts.push(format!("{} failed", self.failed.len()));
+        }
+        if parts.is_empty() {
+            let noun = if self.items == 1 { "item" } else { "items" };
+            parts.push(format!("{} {noun}", self.items));
+        } else if self.items > 0 {
+            parts.push(format!("{} done", self.items));
+        }
+        if self.skipped > 0 {
+            parts.push(format!("{} skipped", self.skipped));
+        }
+        parts.join(" · ")
     }
 }
 
@@ -1689,6 +1698,32 @@ impl HistoryAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_move_reports_done_skipped_failed_and_cancelled_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        for name in ["a", "b"] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        fs::write(dst.join("b"), "kept").unwrap();
+        let skip = OpContext {
+            conflict: Some(Arc::new(|_| ConflictChoice::Skip)),
+            ..Default::default()
+        };
+        let paths = [src.join("a"), src.join("b"), src.join("gone")];
+
+        let report = move_paths(&paths, &dst, &skip);
+
+        assert_eq!(report.summary(), "1 failed · 1 done · 1 skipped");
+        assert_eq!(report.completed, vec![(src.join("a"), dst.join("a"))]);
+        assert_eq!(fs::read(dst.join("b")).unwrap(), b"kept");
+        skip.cancel.store(true, Ordering::Release);
+        let report = move_paths(&[src.join("b")], &dst, &skip);
+        assert_eq!(report.summary(), "Cancelled");
+    }
 
     #[test]
     fn a_locked_folder_refuses_new_items_with_a_clear_reason() {
