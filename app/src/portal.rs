@@ -321,12 +321,8 @@ fn connect_or_launch() -> Result<UnixStream> {
         return Ok(stream);
     }
     let exe = std::env::current_exe().context("locating Tally")?;
-    std::process::Command::new(exe)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("starting Tally")?;
+    let mut command = std::process::Command::new(exe);
+    tally_core::process::spawn_detached(&mut command).context("starting Tally")?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(15) {
         if let Ok(stream) = tally_core::ipc::connect() {

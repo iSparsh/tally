@@ -191,6 +191,7 @@ fn main() {
         }
     }
 
+    let _ = std::env::set_current_dir("/");
     let services = Services::global();
     auth::install();
     drag_card::warm();
