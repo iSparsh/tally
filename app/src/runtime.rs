@@ -763,6 +763,7 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
             let id = s
                 .services
                 .submit_operation(s.id, crate::services::Operation::Trash { paths });
+            actions::track_job(s, id, "Move to Trash");
             Ok(serde_json::json!({ "operation": id }))
         }
         "copy" | "move" => {
@@ -781,6 +782,7 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 crate::services::Operation::Move { paths, dest }
             };
             let id = s.services.submit_operation(s.id, op);
+            actions::track_job(s, id, if action == "copy" { "Copy" } else { "Move" });
             Ok(serde_json::json!({ "operation": id }))
         }
         "new-folder" | "new-file" => {
@@ -788,13 +790,8 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .get("parent")
                 .and_then(|v| v.as_str())
                 .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    s.pane()
-                        .location
-                        .native_path()
-                        .unwrap_or(std::path::Path::new("/"))
-                        .to_path_buf()
-                });
+                .or_else(|| s.pane().location.native_path().map(PathBuf::from))
+                .ok_or("Choose a local parent folder")?;
             let name = args
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -810,6 +807,15 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 }
             };
             let id = s.services.submit_operation(s.id, op);
+            actions::track_job(
+                s,
+                id,
+                if action == "new-folder" {
+                    "New Folder"
+                } else {
+                    "New File"
+                },
+            );
             Ok(serde_json::json!({ "operation": id }))
         }
         "rename" => {
@@ -826,6 +832,7 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
             let id = s
                 .services
                 .submit_operation(s.id, crate::services::Operation::Rename { path, name });
+            actions::track_job(s, id, "Rename");
             Ok(serde_json::json!({ "operation": id }))
         }
         "toast" => {
