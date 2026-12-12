@@ -549,15 +549,6 @@ fn remove_at(dir: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) {
     let _ = rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty());
 }
 
-fn clear_path(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => bail!("a folder is in the way of {}", path.display()),
-        Ok(_) => Ok(fs::remove_file(path)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-
 enum Hop {
     Up,
     Name(std::ffi::OsString),
@@ -1233,33 +1224,47 @@ fn clean_staging(root: &Path, x: &mut Extractor) {
     }
 }
 
-fn merge_into(from_dir: &Path, to_dir: &Path, top: bool, created: &mut Vec<PathBuf>) -> Result<()> {
+fn merge_into(
+    from_dir: &Path,
+    to_dir: &std::os::fd::OwnedFd,
+    to_path: &Path,
+    top: bool,
+    created: &mut Vec<PathBuf>,
+) -> Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, renameat, statat};
+    use rustix::io::Errno;
+
     for child in fs::read_dir(from_dir)? {
         let child = child?;
         let from = child.path();
-        let to = to_dir.join(child.file_name());
+        let name = child.file_name();
+        let to = to_path.join(&name);
         let source_is_dir = fs::symlink_metadata(&from)?.is_dir();
-        match fs::symlink_metadata(&to) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::rename(&from, &to)?;
-                if top {
-                    created.push(to);
-                }
-            }
-            Ok(existing) if existing.is_dir() && source_is_dir => {
-                merge_into(&from, &to, false, created)?;
-                if top {
-                    created.push(to);
-                }
-            }
-            Ok(_) => {
-                clear_path(&to)?;
-                fs::rename(&from, &to)?;
-                if top {
-                    created.push(to);
-                }
-            }
+        let existing = match statat(to_dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(meta) => Some(FileType::from_raw_mode(meta.st_mode)),
+            Err(Errno::NOENT) => None,
             Err(e) => return Err(e.into()),
+        };
+        match existing {
+            None => {
+                renameat(rustix::fs::CWD, &from, to_dir, &name)?;
+            }
+            Some(FileType::Directory) if source_is_dir => {
+                let child_fd = openat(
+                    to_dir,
+                    &name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                merge_into(&from, &child_fd, &to, false, created)?;
+            }
+            Some(_) => {
+                clear_at(to_dir, &name)?;
+                renameat(rustix::fs::CWD, &from, to_dir, &name)?;
+            }
+        }
+        if top {
+            created.push(to);
         }
     }
     Ok(())
@@ -1367,7 +1372,7 @@ fn extract_seven(
     }
     clean_staging(&staging.0, x);
     let mut created = Vec::new();
-    merge_into(&staging.0, &x.dest, true, &mut created)?;
+    merge_into(&staging.0, &x.dest_fd, &x.dest, true, &mut created)?;
     x.report.created.extend(created);
     Ok(())
 }
@@ -2224,9 +2229,15 @@ mod hostile_tests {
             .file("dir/x", b"pwned")
             .file("file.txt", b"pwned")
             .write(&s.archive);
-        let _ = run(&s);
+        let report = run(&s).unwrap();
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, s.dest.join("dir/x"));
         assert!(!exists(&s.outside.join("x")));
         assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
+        assert_eq!(
+            fs::read_to_string(s.dest.join("file.txt")).unwrap(),
+            "pwned"
+        );
     }
 
     #[test]

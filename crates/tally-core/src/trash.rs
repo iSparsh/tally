@@ -1692,6 +1692,31 @@ mod tests {
     }
 
     #[test]
+    fn a_trash_folder_swapped_for_a_link_is_not_followed() {
+        use rustix::fs::{Mode, OFlags};
+
+        let (dir, root, _roots) = fixture();
+        let victim = dir.path().join("victim");
+        fs::create_dir(&victim).unwrap();
+        fs::write(victim.join("keep"), "keep").unwrap();
+        fs::write(root.join("files/item"), "data").unwrap();
+        let files = rustix::fs::openat(
+            rustix::fs::CWD,
+            root.join("files"),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        fs::rename(root.join("files"), root.join("files-real")).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("files")).unwrap();
+        let target = root.join("files/item");
+        remove_in(&files, OsStr::new("item"), &target, &[]).unwrap();
+        assert!(!root.join("files-real/item").exists());
+        assert_eq!(fs::read_to_string(victim.join("keep")).unwrap(), "keep");
+        assert!(!victim.join("item").exists());
+    }
+
+    #[test]
     fn only_mounts_inside_an_item_count_as_crossings() {
         let item = Path::new("/home/me/.local/share/Trash/files/item");
         let inside = Path::new("/home/me/.local/share/Trash/files/item/volume");
