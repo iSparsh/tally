@@ -223,6 +223,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
             .child({
                 let mut input = TextInput::new(&settings.search)
                     .width(None)
+                    .label("Search settings")
                     .placeholder("Search settings")
                     .leading_icon(&lucide::SEARCH)
                     .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().search);
@@ -2115,7 +2116,13 @@ fn toggle_row(
         .gap(ROW_GAP)
         .items_center()
         .child(row_text(k, title, description))
-        .child(Switch::new(value).on_toggle(toggle).build(k))
+        .child(
+            Switch::new(value)
+                .label(title)
+                .hide_label()
+                .on_toggle(toggle)
+                .build(k),
+        )
 }
 
 fn choice_row(k: &Kit, title: &str, description: &str, control: El) -> El {

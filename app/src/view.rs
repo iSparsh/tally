@@ -1,8 +1,8 @@
 use crate::lucide;
 use crate::tabs::TAB_BAR_HEIGHT;
-use rune::{Cx, El, ScrollSpec, col, el, row, text};
+use rune::{Cx, El, col, el, row, text};
 use rune_kit::shell::SplitPane;
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, headless};
 use rune_theme_opencode::kit;
 
 use tally_core::config::ColorScheme;
@@ -115,6 +115,7 @@ pub fn base_kit(dark: bool) -> &'static Kit {
     cell.get_or_init(|| {
         let mut k = kit(dark).clone();
         k.glyph = lucide_glyphs();
+        k.popover_escape = true;
         if !dark {
             let c = |hex: &str| rune::color::hex(hex).unwrap();
             k.c.bg_deep = c(LIGHT_BG_DEEP);
@@ -366,9 +367,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     if let Some(palette) = &s.palette {
         crate::palette::view(s, cx, &mut layer, palette);
     }
-    if s.operations_open {
-        layer.push(operations_popover(s, k));
-    }
     if s.glance.is_some() {
         layer.push(
             el().key("glance-scrim")
@@ -398,14 +396,6 @@ fn settings_overlay(
     let panel = crate::settings::view(s, cx, &mut popups, settings);
     let width = (s.window_size[0] - SETTINGS_MARGIN * 2.0).min(SETTINGS_PANEL[0]);
     let height = (s.window_size[1] - SETTINGS_MARGIN * 2.0).min(SETTINGS_PANEL[1]);
-    layer.push(
-        el().key("settings-scrim")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(k.c.scrim)
-            .on_press(|s: &mut Ui| s.settings = None),
-    );
     let panel = el()
         .key("settings-panel")
         .size(width, height)
@@ -419,11 +409,17 @@ fn settings_overlay(
                 k.c.border_muted
             },
         )
+        .child(headless::Dialog::focus_shield())
         .child(panel);
-    layer.push(k.elevate(panel, &k.elevation.overlay).absolute(
-        ((s.window_size[0] - width) / 2.0).max(0.0),
-        ((s.window_size[1] - height) / 2.0).max(0.0),
-    ));
+    headless::Dialog::new("settings")
+        .open(true)
+        .modal(true)
+        .label("Settings")
+        .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
+        .layer_box(col().padding(SETTINGS_MARGIN).center())
+        .content(k.elevate(panel, &k.elevation.overlay))
+        .on_close(|s: &mut Ui| s.settings = None)
+        .build(layer);
     layer.extend(popups);
 }
 
@@ -651,142 +647,6 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         })
         .child(controls)
         .child(footer)
-}
-
-fn operations_popover(s: &Ui, k: &Kit) -> El {
-    let width = 360.0;
-    let mut card = col()
-        .key("operations-popover")
-        .absolute(
-            (s.window_size[0] - width - 16.0).max(8.0),
-            (s.window_size[1] - 320.0).max(48.0),
-        )
-        .w(width)
-        .max_h(360.0)
-        .padding(10.0)
-        .gap(8.0)
-        .radius(k.radius.lg)
-        .fill(k.c.layer_01);
-    card = card.child(
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .child(
-                text("File Operations")
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base),
-            )
-            .child(
-                IconButton::new(&lucide::X)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .help("Close")
-                    .on_press(|s: &mut Ui| s.operations_open = false)
-                    .build(k),
-            ),
-    );
-    if s.jobs.is_empty() {
-        card = card.child(
-            text("No file operations yet")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
-        );
-    }
-    let mut job_list = col().w_full().gap(10.0).max_h(260.0).scroll(ScrollSpec {
-        stick_bottom: false,
-    });
-    for job in s.jobs.iter().rev() {
-        let running = job.running;
-        let paused = job.paused;
-        let progress = if job.progress.total_bytes > 0 {
-            (job.progress.done_bytes as f32 / job.progress.total_bytes as f32).clamp(0.0, 1.0)
-        } else if job.progress.total_items > 0 {
-            (job.progress.done_items as f32 / job.progress.total_items as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let summary = match &job.report {
-            Some(report) if !report.failed.is_empty() => format!("{} failed", report.failed.len()),
-            Some(report) if report.cancelled => "Cancelled".into(),
-            Some(report) => format!(
-                "{} · {}",
-                report.summary(),
-                tally_core::entry::format_size(report.bytes)
-            ),
-            None if running => format!(
-                "{}% · {}",
-                (progress * 100.0).round() as i32,
-                tally_core::entry::format_size(job.progress.done_bytes)
-            ),
-            None => tally_core::entry::format_size(job.progress.done_bytes),
-        };
-        let id = job.id;
-        let mut item = col()
-            .w_full()
-            .gap(4.0)
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        text(job.label.clone())
-                            .font(k.ty.text_small)
-                            .color(k.c.text_base),
-                    )
-                    .child(text(summary).font(k.ty.text_xsmall).color(k.c.text_muted)),
-            )
-            .child(
-                el().w_full().h(4.0).radius(2.0).fill(k.c.layer_03).child(
-                    el().w((width - 20.0) * progress)
-                        .h(4.0)
-                        .radius(2.0)
-                        .fill(k.c.text_accent),
-                ),
-            );
-        if running && job.report.is_none() {
-            let current = job
-                .progress
-                .current
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if !current.is_empty() {
-                item = item.child(
-                    text(current)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_faint)
-                        .truncate_middle(),
-                );
-            }
-        }
-        let controls = row()
-            .gap(4.0)
-            .justify_end()
-            .child(
-                Button::new(if paused { "Resume" } else { "Pause" })
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(move |s: &mut Ui| {
-                        if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
-                            job.paused = !job.paused;
-                            s.services.pause_operation(id, job.paused);
-                        }
-                    })
-                    .build(k),
-            )
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(move |s: &mut Ui| s.services.cancel_operation(id))
-                    .build(k),
-            );
-        if running {
-            item = item.child(controls);
-        }
-        job_list = job_list.child(item);
-    }
-    card = card.child(job_list);
-    k.elevate(card, &k.elevation.floating)
 }
 
 fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
