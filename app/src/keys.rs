@@ -1,4 +1,4 @@
-use rune::{Key, KeyEvent, TextEdit, Tx};
+use rune::{Key, KeyEvent, PointerPress, TextEdit, Tx};
 use tally_core::config::ViewMode;
 
 use crate::actions;
@@ -70,6 +70,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.context_menu.is_some() && matches!(&ev.key, Key::Escape) {
         s.context_menu = None;
+        s.focus = FocusArea::View;
         return true;
     }
     if let Some(settings) = &s.settings {
@@ -84,11 +85,14 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.chooser.is_some() && chooser_reserved(ev) {
         return true;
     }
-    if any_shortcut_cleared(s, ev, tx) {
-        return true;
-    }
     if let Some(handled) = configured_shortcut(s, ev, tx) {
         return handled;
+    }
+    if rebound_default(s, ev, tx) {
+        return true;
+    }
+    if context_key(s, ev) {
+        return true;
     }
     if ev.is_command('q') {
         tx.quit();
@@ -316,11 +320,12 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.preview_open = false;
             } else if s.search_open {
                 actions::clear_search(s);
-            } else if !s.pane().selection.is_empty() {
+            } else if !s.pane().selection.is_empty()
+                && !s.services.config().keybinds.contains_key("clear-selection")
+            {
                 s.pane_mut().clear_selection();
-            } else {
-                s.focus = FocusArea::View;
             }
+            s.focus = FocusArea::View;
             true
         }
         Key::Delete => {
@@ -465,6 +470,62 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+fn rebound_default(s: &Ui, ev: &KeyEvent, tx: &Tx) -> bool {
+    let config = s.services.config();
+    config
+        .keybinds
+        .keys()
+        .any(|id| id != "clear-selection" && default_matches(id, ev, tx))
+}
+
+fn default_matches(id: &str, ev: &KeyEvent, tx: &Tx) -> bool {
+    if let Some(default) = actions::default_shortcut(id)
+        && chord_matches(default, ev, tx)
+    {
+        return true;
+    }
+    match id {
+        "zoom-in" => chord_matches("Ctrl+=", ev, tx),
+        "interface-larger" => chord_matches("Ctrl+Alt+=", ev, tx),
+        _ => false,
+    }
+}
+
+fn chord_matches(chord: &str, ev: &KeyEvent, tx: &Tx) -> bool {
+    rune::Chord::parse(chord).is_ok_and(|chord| chord.matches_tx(ev, tx))
+}
+
+fn context_key(s: &mut Ui, ev: &KeyEvent) -> bool {
+    if s.focus != FocusArea::View {
+        return false;
+    }
+    let mods = ev.mods;
+    let plain = !mods.shift && !mods.cmd && !mods.ctrl && !mods.alt && !mods.logo;
+    let shift_f10 = mods.shift && !mods.cmd && !mods.ctrl && !mods.alt && !mods.logo;
+    let opens = match &ev.key {
+        Key::ContextMenu => plain,
+        Key::Function(10) => shift_f10,
+        _ => false,
+    };
+    if !opens {
+        return false;
+    }
+    let [left, top, width, _] = s.tab_drops.panes;
+    let offset = if s.tab().active == 0 {
+        0.0
+    } else {
+        width * s.tab().split_ratio
+    };
+    let point = PointerPress {
+        x: left + offset + 8.0,
+        y: top + 8.0,
+    };
+    let pane_id = s.pane().id;
+    let target = s.pane().cursor.clone();
+    actions::context_for(s, pane_id, target, point);
+    true
+}
+
 fn chooser_reserved(ev: &KeyEvent) -> bool {
     let mods = ev.mods;
     ev.is_command('t')
@@ -533,14 +594,9 @@ fn configured_shortcut(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     if config.keybinds.is_empty() {
         return None;
     }
-    let bindings: Vec<(String, Vec<String>)> = config
-        .keybinds
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    for (id, chords) in bindings {
+    for (id, chords) in &config.keybinds {
         for chord in chords {
-            let Ok(chord) = rune::Chord::parse(&chord) else {
+            let Ok(chord) = rune::Chord::parse(chord) else {
                 continue;
             };
             if chord.matches_tx(ev, tx) {
@@ -548,7 +604,7 @@ fn configured_shortcut(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
                     "copy" => actions::copy_selection_tx(s, false, tx),
                     "cut" => actions::copy_selection_tx(s, true, tx),
                     "paste" => crate::clipboard::paste(s, tx),
-                    _ => actions::run_command(s, &id),
+                    _ => actions::run_command(s, id),
                 }
                 return Some(true);
             }
@@ -570,20 +626,4 @@ fn command_shortcut(s: &Ui, ev: &KeyEvent, tx: &Tx, id: &str) -> bool {
         .iter()
         .filter_map(|chord| rune::Chord::parse(chord).ok())
         .any(|chord| chord.matches_tx(ev, tx))
-}
-
-fn any_shortcut_cleared(s: &Ui, ev: &KeyEvent, tx: &Tx) -> bool {
-    let config = s.services.config();
-    for (id, chords) in &config.keybinds {
-        if !chords.is_empty() {
-            continue;
-        }
-        if let Some(default) = actions::default_shortcut(id)
-            && let Ok(chord) = rune::Chord::parse(default)
-            && chord.matches_tx(ev, tx)
-        {
-            return true;
-        }
-    }
-    false
 }
