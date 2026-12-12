@@ -687,49 +687,41 @@ pub fn valid_name(name: &str) -> Result<String> {
 }
 
 pub fn delete_confirmed(targets: &[DeleteTarget], ctx: &OpContext) -> OpReport {
+    delete_each(targets.iter().map(|t| (t.path.as_path(), Some(t))), ctx)
+}
+
+pub fn delete_permanently(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
+    delete_each(paths.iter().map(|p| (p.as_path(), None)), ctx)
+}
+
+fn delete_each<'a>(
+    items: impl ExactSizeIterator<Item = (&'a Path, Option<&'a DeleteTarget>)>,
+    ctx: &OpContext,
+) -> OpReport {
     let mut report = OpReport {
         operation: "Delete".into(),
         ..Default::default()
     };
-    for target in targets {
+    let total_items = items.len() as u64;
+    for (path, target) in items {
         if !ctx.wait_here() {
             report.cancelled = true;
             break;
         }
         ctx.report(Progress {
             operation: report.operation.clone(),
-            current: target.path.clone(),
+            current: path.to_owned(),
             done_items: report.items,
-            total_items: targets.len() as u64,
+            total_items,
             ..Default::default()
         });
-        if let Err(error) = target.verify() {
-            report.failed.push((target.path.clone(), error.to_string()));
+        if let Some(target) = target
+            && let Err(error) = target.verify()
+        {
+            report.failed.push((path.to_owned(), error.to_string()));
             continue;
         }
-        let part = delete_permanently(std::slice::from_ref(&target.path), ctx);
-        report.items += part.items;
-        report.succeeded += part.succeeded;
-        report.failed.extend(part.failed);
-        if part.cancelled {
-            report.cancelled = true;
-            break;
-        }
-    }
-    report
-}
-
-pub fn delete_permanently(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
-    let mut report = OpReport {
-        operation: "Delete".into(),
-        ..OpReport::default()
-    };
-    for path in paths {
-        if !ctx.wait_here() {
-            report.cancelled = true;
-            break;
-        }
-        let removed = if is_remote(path) {
+        let removed = if needs_gio(path) {
             gio_file(path)
                 .delete(gio::Cancellable::NONE)
                 .map_err(io::Error::other)
@@ -741,7 +733,7 @@ pub fn delete_permanently(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
                 report.succeeded += 1;
                 report.items += 1;
             }
-            Err(e) => report.failed.push((path.clone(), e.to_string())),
+            Err(e) => report.failed.push((path.to_owned(), e.to_string())),
         }
     }
     report

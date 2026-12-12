@@ -135,3 +135,18 @@ fn a_failed_cross_device_move_keeps_the_source_and_existing_destination() {
     source_unchanged(root);
     assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn gio_confirmations_reject_same_size_replacements_before_delete() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("note");
+    fs::write(&path, "first").unwrap();
+    let entries = tally_core::remote::list(&tally_core::location::file_uri(root.path())).unwrap();
+    let selected = operations::DeleteTarget::selected(&entries[0]);
+    selected.verify().unwrap();
+    fs::rename(&path, root.path().join("old")).unwrap();
+    fs::write(&path, "other").unwrap();
+    let report = operations::delete_confirmed(&[selected], &OpContext::default());
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(fs::read(&path).unwrap(), b"other");
+}

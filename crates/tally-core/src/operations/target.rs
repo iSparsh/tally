@@ -9,17 +9,23 @@ use crate::Entry;
 #[derive(Debug, Clone)]
 pub struct DeleteTarget {
     pub path: PathBuf,
-    identity: Option<(u64, u64, Option<SystemTime>)>,
+    identity: Identity,
+}
+
+#[derive(Debug, Clone)]
+enum Identity {
+    Local(u64, u64, Option<SystemTime>),
+    Remote(Box<crate::remote::Version>),
 }
 
 impl DeleteTarget {
     pub fn selected(entry: &Entry) -> Self {
         Self {
             path: entry.path.clone(),
-            identity: entry
-                .path
-                .is_absolute()
-                .then_some((entry.dev, entry.inode, entry.created)),
+            identity: match &entry.remote_version {
+                Some(version) => Identity::Remote(version.clone()),
+                None => Identity::Local(entry.dev, entry.inode, entry.created),
+            },
         }
     }
 
@@ -27,22 +33,21 @@ impl DeleteTarget {
         let meta = path.symlink_metadata()?;
         Ok(Self {
             path,
-            identity: Some((meta.dev(), meta.ino(), meta.created().ok())),
+            identity: Identity::Local(meta.dev(), meta.ino(), meta.created().ok()),
         })
     }
 
     pub fn verify(&self) -> Result<()> {
-        if let Some(identity) = self.identity {
-            let meta = self.path.symlink_metadata()?;
-            ensure!(
-                identity == (meta.dev(), meta.ino(), meta.created().ok()),
-                "The selected item has changed. Refresh the folder and try again."
-            );
-        } else {
-            ensure!(
-                super::is_remote(&self.path),
-                "Cannot verify the selected item"
-            );
+        match &self.identity {
+            Identity::Remote(version) => version.verify(&self.path)?,
+            Identity::Local(dev, ino, created) => {
+                ensure!(self.path.is_absolute(), "Cannot verify the selected item");
+                let meta = self.path.symlink_metadata()?;
+                ensure!(
+                    (*dev, *ino, *created) == (meta.dev(), meta.ino(), meta.created().ok()),
+                    "The selected item has changed. Refresh the folder and try again."
+                );
+            }
         }
         Ok(())
     }

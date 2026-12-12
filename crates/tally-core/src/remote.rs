@@ -12,9 +12,50 @@ use anyhow::{Context, Result, bail};
 
 use crate::entry::{Entry, EntryKind, system_time_from_unix};
 
-const ATTRIBUTES: &str = "standard::name,standard::type,standard::size,standard::content-type,standard::is-hidden,standard::is-backup,standard::symlink-target,time::modified,standard::target-uri";
+const ATTRIBUTES: &str = "standard::name,standard::type,standard::size,standard::content-type,standard::is-hidden,standard::is-backup,standard::symlink-target,time::modified,standard::target-uri,id::file,id::filesystem,etag::value";
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(120);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(100);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Version {
+    filesystem: Option<String>,
+    id: Option<String>,
+    etag: Option<String>,
+    kind: gio::FileType,
+    size: Option<u64>,
+    modified: Option<u64>,
+}
+
+impl Version {
+    fn from_info(info: &gio::FileInfo) -> Self {
+        let number = |name: &str| {
+            info.has_attribute(name)
+                .then(|| info.attribute_uint64(name))
+        };
+        Self {
+            filesystem: info.attribute_string("id::filesystem").map(Into::into),
+            id: info.attribute_string("id::file").map(Into::into),
+            etag: info.etag().map(Into::into),
+            kind: info.file_type(),
+            size: number("standard::size"),
+            modified: number("time::modified"),
+        }
+    }
+
+    pub(crate) fn verify(&self, path: &std::path::Path) -> Result<()> {
+        let file = crate::operations::gio_file(path);
+        let info = file.query_info(
+            ATTRIBUTES,
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            gio::Cancellable::NONE,
+        )?;
+        anyhow::ensure!(
+            self == &Self::from_info(&info),
+            "The remote item changed. Refresh the folder and try again."
+        );
+        Ok(())
+    }
+}
 
 static NEXT_AUTH: AtomicU64 = AtomicU64::new(0);
 static AGENT_TURN: Mutex<()> = Mutex::new(());
@@ -62,6 +103,7 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
     while let Some(info) = children.next_file(Some(cancel))? {
         let child = children.child(&info);
         let mut entry = Entry::unlisted(PathBuf::from(child.uri().as_str()));
+        entry.remote_version = Some(Box::new(Version::from_info(&info)));
         entry.raw_name = info.name().into_os_string();
         entry.name = entry.raw_name.to_string_lossy().into_owned();
         entry.kind = match info.file_type() {
