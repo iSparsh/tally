@@ -240,10 +240,21 @@ fn parse_info(path: &Path) -> Result<InfoMeta> {
     }
     let deleted_at = deleted
         .and_then(|value| std::str::from_utf8(value).ok())
-        .and_then(|value| chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").ok())
-        .and_then(|dt| Local.from_local_datetime(&dt).single())
-        .map(SystemTime::from);
+        .and_then(parse_local_time);
     Ok(InfoMeta { path, deleted_at })
+}
+
+fn parse_local_time(value: &str) -> Option<SystemTime> {
+    let value = value.trim();
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(date) = chrono::NaiveDateTime::parse_from_str(value, format) {
+            return Local
+                .from_local_datetime(&date)
+                .single()
+                .map(SystemTime::from);
+        }
+    }
+    None
 }
 
 fn info_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -717,7 +728,16 @@ fn report_progress(ctx: &OpContext, operation: &str, current: &Path, done: u64, 
     });
 }
 
-fn locate_trashed(roots: &[PathBuf], path: &Path) -> Result<(PathBuf, OsString)> {
+struct TrashedPath {
+    root: PathBuf,
+    name: OsString,
+    target: PathBuf,
+    files: rustix::fd::OwnedFd,
+}
+
+fn locate_trashed(roots: &[PathBuf], path: &Path) -> Result<TrashedPath> {
+    use rustix::fs::{Mode, OFlags, openat};
+
     let outside = || anyhow::anyhow!("not inside Trash");
     if !path.is_absolute()
         || path
@@ -732,23 +752,39 @@ fn locate_trashed(roots: &[PathBuf], path: &Path) -> Result<(PathBuf, OsString)>
         return Err(outside());
     }
     let files = fs::canonicalize(files).map_err(|_| outside())?;
-    roots
+    let root = roots
         .iter()
         .find(|root| fs::canonicalize(root.join(FILES_DIR)).is_ok_and(|c| c == files))
-        .map(|root| (root.clone(), name.to_os_string()))
-        .ok_or_else(outside)
+        .ok_or_else(outside)?;
+    let fd = openat(
+        rustix::fs::CWD,
+        &files,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| outside())?;
+    Ok(TrashedPath {
+        root: root.clone(),
+        name: name.to_os_string(),
+        target: root.join(FILES_DIR).join(name),
+        files: fd,
+    })
 }
 
 fn remove_trashed(roots: &[PathBuf], path: &Path, mounts: &[PathBuf]) -> Result<()> {
-    let (root, name) = locate_trashed(roots, path)?;
-    let target = root.join(FILES_DIR).join(&name);
-    remove_ignoring_missing(&target, mounts)
-        .with_context(|| format!("could not remove {}", name.to_string_lossy()))?;
-    match fs::remove_file(root.join(INFO_DIR).join(info_file_name(&name))) {
+    let located = locate_trashed(roots, path)?;
+    remove_in(&located.files, &located.name, &located.target, mounts)
+        .with_context(|| format!("could not remove {}", located.name.to_string_lossy()))?;
+    match fs::remove_file(
+        located
+            .root
+            .join(INFO_DIR)
+            .join(info_file_name(&located.name)),
+    ) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    forget_directory_size(&root, &name);
+    forget_directory_size(&located.root, &located.name);
     Ok(())
 }
 
@@ -772,32 +808,10 @@ fn mounted_subtree<'a>(path: &Path, mounts: &'a [PathBuf]) -> Option<&'a Path> {
         .find(|mount| *mount == path || mount.starts_with(path))
 }
 
+#[cfg(test)]
 fn remove_ignoring_missing(path: &Path, mounts: &[PathBuf]) -> io::Result<()> {
-    let meta = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let result = if meta.is_dir() {
-        remove_tree(path, mounts)
-    } else {
-        fs::remove_file(path)
-    };
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
-}
+    use rustix::fs::{Mode, OFlags, openat};
 
-fn remove_tree(path: &Path, mounts: &[PathBuf]) -> io::Result<()> {
-    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat};
-
-    if let Some(mount) = mounted_subtree(path, mounts) {
-        return Err(io::Error::other(format!(
-            "unmount {} before deleting this folder",
-            mount.display()
-        )));
-    }
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("cannot delete a filesystem root"))?;
@@ -805,20 +819,42 @@ fn remove_tree(path: &Path, mounts: &[PathBuf]) -> io::Result<()> {
         .file_name()
         .ok_or_else(|| io::Error::other("invalid Trash folder"))?;
     let parent_fd = openat(
-        CWD,
+        rustix::fs::CWD,
         parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let meta = statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(meta.st_mode) != FileType::Directory {
-        return unlink_at(&parent_fd, name, AtFlags::empty());
+    remove_in(&parent_fd, name, path, mounts)
+}
+
+fn remove_in(
+    dir: &rustix::fd::OwnedFd,
+    name: &OsStr,
+    path: &Path,
+    mounts: &[PathBuf],
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    use rustix::io::Errno;
+
+    if let Some(mount) = mounted_subtree(path, mounts) {
+        return Err(io::Error::other(format!(
+            "unmount {} before deleting this folder",
+            mount.display()
+        )));
     }
-    let fd = open_dir_at(&parent_fd, name)?;
+    let meta = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(meta) => meta,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if FileType::from_raw_mode(meta.st_mode) != FileType::Directory {
+        return unlink_at(dir, name, AtFlags::empty());
+    }
+    let fd = open_dir_at(dir, name)?;
     let device = rustix::fs::fstat(&fd)?.st_dev;
     let mount = mount_id(&fd)?;
     remove_children(&fd, device, mount, path, mounts)?;
-    unlink_at(&parent_fd, name, AtFlags::REMOVEDIR)
+    unlink_at(dir, name, AtFlags::REMOVEDIR)
 }
 
 fn unlink_at(
@@ -1281,6 +1317,18 @@ mod tests {
         assert!(source.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
         assert_eq!(fs::read_to_string(&expected).unwrap(), "old");
+    }
+
+    #[test]
+    fn trash_info_dates_with_fractional_seconds_are_read() {
+        let (_dir, root, _roots) = fixture();
+        let info = root.join("info/note.trashinfo");
+        fs::write(
+            &info,
+            "[Trash Info]\nPath=/tmp/note\nDeletionDate=2024-01-01T00:00:00.123\n",
+        )
+        .unwrap();
+        assert!(parse_info(&info).unwrap().deleted_at.is_some());
     }
 
     #[test]
