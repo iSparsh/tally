@@ -70,6 +70,17 @@ fn with_centered_glyph(
     row.avatar(icon.offset(0.0, k.caption().line_height / 2.0))
 }
 
+fn section(s: &Ui, title: &str, key: &'static str) -> SidebarSection {
+    SidebarSection::new(title)
+        .key(key)
+        .collapsed(s.collapsed_sections.contains(key))
+        .on_toggle(move |s: &mut Ui, _| {
+            if !s.collapsed_sections.remove(key) {
+                s.collapsed_sections.insert(key);
+            }
+        })
+}
+
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = crate::view::kit_for(s, cx);
     let config = s.services.config();
@@ -80,7 +91,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .header_padding(4.0, 6.0)
         .row_gap(1.0);
 
-    let mut places = SidebarSection::new("Places").key("places");
+    let mut places = section(s, "Places", "places");
     let current = &s.pane().location;
     let home = Location::home();
     if config.appearance.show_recent {
@@ -144,12 +155,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .build(s, k)
         .h(280.0)
         .w_full();
-        let section = SidebarSection::new("Folders").key("folders").row(tree_el);
+        let section = section(s, "Folders", "folders").row(tree_el);
         sidebar = sidebar.section(section);
     }
 
     if !s.bookmarks.is_empty() {
-        let mut pins = SidebarSection::new("Pinned").key("pins");
+        let mut pins = section(s, "Pinned", "pins");
         for bookmark in &s.bookmarks {
             let location = tally_core::xdg::location_for_bookmark(bookmark);
             pins = pins.row(nav_row_selected(
@@ -171,7 +182,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .filter(|d| d.mountpoint.as_deref() != Some(std::path::Path::new("/")))
         .collect();
     if config.appearance.show_drives && !listed.is_empty() {
-        let mut drives = SidebarSection::new("Drives").key("drives");
+        let mut drives = section(s, "Drives", "drives");
         for drive in listed {
             drives = drives.row(drive_row(k, s, drive, current));
         }
@@ -179,7 +190,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     }
 
     if config.appearance.show_network {
-        let mut remote = SidebarSection::new("Remote").key("remote");
+        let mut remote = section(s, "Remote", "remote");
         remote = remote.row(nav_row_selected(
             k,
             s,
@@ -257,6 +268,7 @@ fn nav_row_selected(
     let label: String = label.into();
     let key = format!("place-{label}");
     let location = location.clone();
+    let menu = location.clone();
     let row = with_glyph(SidebarRow::new(label), s, k, icon)
         .height(height)
         .selected(selected)
@@ -264,7 +276,10 @@ fn nav_row_selected(
             s.navigate(location.clone());
             tx.blur();
         })
-        .build(k);
+        .build(k)
+        .on_secondary_press(move |s: &mut Ui, point, _| {
+            actions::place_context(s, menu.clone(), point)
+        });
     drop_target(k, s, row, target).key(key)
 }
 

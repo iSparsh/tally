@@ -106,6 +106,7 @@ pub struct ContextMenuState {
     pub point: PointerPress,
     pub target: Option<PathBuf>,
     pub drive: Option<Drive>,
+    pub place: Option<Location>,
 }
 
 pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool) -> El {
@@ -403,6 +404,64 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     menu.build(k, layer)
 }
 
+type OpenAt = fn(&mut Ui, Location);
+
+fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: Location) {
+    let icons_on = s.services.config().appearance.context_menu_icons;
+    let compact = s.services.config().appearance.compact_menus;
+    let mut menu = Menu::new("place-menu")
+        .open(true)
+        .at(point.x + 2.0, point.y + 2.0)
+        .padding(if compact { 2.0 } else { 6.0 })
+        .min_width(200.0)
+        .inner_border(0.0)
+        .on_close(|s: &mut Ui| s.context_menu = None);
+    let opens: [(&str, OpenAt); 3] = [
+        ("Open in New Tab", |s, at| {
+            actions::open_in_new_tab(s, at, false)
+        }),
+        ("Open in Split View", actions::open_in_other_pane),
+        ("Open in New Window", actions::new_window),
+    ];
+    for (label, open) in opens {
+        let at = place.clone();
+        menu = menu.item(menu_item(icons_on, label).on_select(move |s: &mut Ui| {
+            s.context_menu = None;
+            open(s, at.clone());
+        }));
+    }
+    let pinned = place.native_path().map(|p| p.to_path_buf()).filter(|path| {
+        s.bookmarks.iter().any(|b| {
+            tally_core::xdg::location_for_bookmark(b)
+                .native_path()
+                .is_some_and(|p| p == path)
+        })
+    });
+    if let Some(path) = pinned {
+        menu = menu
+            .separator()
+            .item(
+                menu_item(icons_on, "Unpin from Sidebar").on_select(move |s: &mut Ui| {
+                    s.context_menu = None;
+                    actions::toggle_pin(s, path.clone());
+                }),
+            );
+    }
+    if place.is_trash() {
+        menu = menu
+            .separator()
+            .item(
+                menu_item(icons_on, "Empty Trash")
+                    .danger(true)
+                    .on_select(|s: &mut Ui| {
+                        s.context_menu = None;
+                        actions::empty_trash(s);
+                    }),
+            );
+    }
+    menu.build(k, layer);
+}
+
 fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: Drive) {
     let icons_on = s.services.config().appearance.context_menu_icons;
     let compact = s.services.config().appearance.compact_menus;
@@ -492,6 +551,10 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     let point = context.point;
     if let Some(drive) = context.drive.clone() {
         drive_menu(s, k, layer, point, drive);
+        return;
+    }
+    if let Some(place) = context.place.clone() {
+        place_menu(s, k, layer, point, place);
         return;
     }
     let target = context.target.clone();

@@ -25,6 +25,8 @@ const COLUMN_HEADER_HEIGHT: f32 = 28.0;
 const MILLER_MIN_WIDTH: f32 = 180.0;
 const NAME_MIN_WIDTH: f32 = 180.0;
 const NAME_MAX_WIDTH: f32 = 720.0;
+const BANNER_HEIGHT: f32 = 36.0;
+const BANNER_PAD_X: f32 = 12.0;
 const NUMERIC_TRAIL: f32 = 16.0;
 const COLUMN_PRIORITY: [SortKey; 10] = [
     SortKey::Modified,
@@ -321,7 +323,9 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     } else {
         list(s, pane, k, &config, &columns, focused, viewport)
     };
-    let archive = archive_banner(s, pane, k).unwrap_or_else(el);
+    let archive = archive_banner(s, pane, k)
+        .or_else(|| trash_banner(pane, k))
+        .unwrap_or_else(el);
     let draft = draft_inline(s, pane).map_or_else(el, |inline| {
         if pane.view == ViewMode::Grid {
             let layout = grid_layout(
@@ -400,7 +404,7 @@ fn list_header(s: &Ui, k: &Kit, config: &Config, columns: &[SortKey]) -> El {
         k,
         true,
     );
-    let located = pane.search.is_some() || pane.location.is_recent();
+    let located = shows_location(pane);
     header = header.child(name.key("name").max_w(NAME_MAX_WIDTH));
     for key in columns.iter().copied() {
         let width = config.columns.width(key).max(48.0);
@@ -409,7 +413,7 @@ fn list_header(s: &Ui, k: &Kit, config: &Config, columns: &[SortKey]) -> El {
             .w(width)
             .h_full()
             .child(el().w_full().h_full().child(header_cell(
-                key.label(),
+                column_label(pane, key),
                 key,
                 pane.sort.key,
                 pane.sort.descending,
@@ -442,13 +446,28 @@ fn list_header(s: &Ui, k: &Kit, config: &Config, columns: &[SortKey]) -> El {
                 .h_full()
                 .items_center()
                 .child(
-                    text("Location")
-                        .font(k.ty.text_xsmall_medium)
-                        .color(k.c.text_muted),
+                    text(if pane.location.is_trash() {
+                        "Original Location"
+                    } else {
+                        "Location"
+                    })
+                    .font(k.ty.text_xsmall_medium)
+                    .color(k.c.text_muted),
                 ),
         );
     }
     header
+}
+
+fn shows_location(pane: &Pane) -> bool {
+    pane.search.is_some() || pane.location.is_recent() || pane.location.is_trash()
+}
+
+fn column_label(pane: &Pane, key: SortKey) -> &'static str {
+    match key {
+        SortKey::Modified if pane.location.is_trash() => "Deleted",
+        _ => key.label(),
+    }
 }
 
 fn header_cell(
@@ -689,7 +708,7 @@ fn list_row(
             .child(inline_input(inline, k, height - ROW_INPUT_INSET * 2.0).grow(1.0)),
         None => item.child(name_text(entry, k, config).shrink()),
     };
-    let located = pane.search.is_some() || pane.location.is_recent();
+    let located = shows_location(pane);
     let name_cell = row()
         .key("name")
         .grow(1.0)
@@ -730,7 +749,9 @@ fn list_row(
     }
     if located {
         let parent = entry
-            .path
+            .real_path
+            .as_ref()
+            .unwrap_or(&entry.path)
             .parent()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
@@ -1693,6 +1714,60 @@ fn grid_grouped(
     )
 }
 
+fn trash_banner(pane: &Pane, k: &Kit) -> Option<El> {
+    if !pane.location.is_trash() || pane.entries.is_empty() {
+        return None;
+    }
+    let count = pane.entries.len();
+    let size: u64 = pane.entries.iter().map(|e| e.size).sum();
+    let label = format!(
+        "Trash · {} · {}",
+        if count == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{count} items")
+        },
+        tally_core::entry::format_size(size),
+    );
+    Some(
+        banner(k, "trash-banner", &crate::lucide::TRASH_2, label)
+            .child(
+                rune_kit::Button::new("Restore")
+                    .variant(rune_kit::ButtonVariant::Ghost)
+                    .help("Put the selected items back where they were")
+                    .disabled(pane.selection.is_empty())
+                    .on_press(|s: &mut Ui| actions::restore_selection(s))
+                    .build(k),
+            )
+            .child(
+                rune_kit::Button::new("Empty Trash")
+                    .variant(rune_kit::ButtonVariant::Ghost)
+                    .on_press(|s: &mut Ui| actions::empty_trash(s))
+                    .build(k),
+            ),
+    )
+}
+
+fn banner(k: &Kit, key: &str, icon: &'static rune::Icon, label: String) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .h(BANNER_HEIGHT)
+        .px(BANNER_PAD_X)
+        .gap(8.0)
+        .items_center()
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(rune::icon(icon, 16.0).color(k.c.icon_muted))
+        .child(
+            text(label)
+                .font(k.ty.text_small)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .truncate(),
+        )
+}
+
 fn archive_banner(_s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
     let Location::Archive(a) = &pane.location else {
         return None;
@@ -1711,28 +1786,11 @@ fn archive_banner(_s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
         tally_core::entry::format_size(catalog.compressed_size),
     );
     Some(
-        row()
-            .key("archive-banner")
-            .w_full()
-            .h(34.0)
-            .px(10.0)
-            .gap(8.0)
-            .items_center()
-            .fill(k.c.layer_01)
-            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-            .child(rune::icon(&crate::lucide::ARCHIVE, 16.0))
-            .child(
-                text(label)
-                    .font(k.ty.text_small)
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .truncate(),
-            )
-            .child(
-                rune_kit::Button::new("Extract All")
-                    .variant(rune_kit::ButtonVariant::Ghost)
-                    .on_press(|s: &mut Ui| actions::extract_here(s))
-                    .build(k),
-            ),
+        banner(k, "archive-banner", &crate::lucide::ARCHIVE, label).child(
+            rune_kit::Button::new("Extract All")
+                .variant(rune_kit::ButtonVariant::Ghost)
+                .on_press(|s: &mut Ui| actions::extract_here(s))
+                .build(k),
+        ),
     )
 }

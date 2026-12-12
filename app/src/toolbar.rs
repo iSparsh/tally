@@ -54,13 +54,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
 
     let mut display_shown = false;
     let mut order = config.appearance.toolbar_order.clone();
-    if pane.location.is_trash() && !order.contains(&tally_core::config::ToolbarItem::EmptyTrash) {
-        let at = order
-            .iter()
-            .position(|item| matches!(item, tally_core::config::ToolbarItem::Sort))
-            .unwrap_or(order.len());
-        order.insert(at, tally_core::config::ToolbarItem::EmptyTrash);
-    }
     if !order.contains(&tally_core::config::ToolbarItem::Preview) {
         order.push(tally_core::config::ToolbarItem::Preview);
     }
@@ -485,7 +478,14 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
             }
         })
         .sum();
-    let mut status = format!("{total} {}", if total == 1 { "item" } else { "items" });
+    let matching = pane.search.is_some() || pane.filter.as_ref().is_some_and(|f| !f.is_empty());
+    let noun = match (matching, total == 1) {
+        (true, true) => "match",
+        (true, false) => "matches",
+        (false, true) => "item",
+        (false, false) => "items",
+    };
+    let mut status = format!("{total} {noun}");
     if selected > 0 {
         status.push_str(&format!(" · {selected} selected"));
         if selected_size > 0 {

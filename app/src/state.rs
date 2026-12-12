@@ -903,6 +903,7 @@ pub struct Ui {
     pub active_tab: usize,
     pub focus: FocusArea,
     pub sidebar_open: bool,
+    pub collapsed_sections: std::collections::HashSet<&'static str>,
     pub sidebar_width: f32,
     pub scale_seen: f32,
     pub preview_open: bool,
@@ -1009,6 +1010,7 @@ impl Ui {
             tabs: vec![Tab::new(pane)],
             active_tab: 0,
             focus: FocusArea::View,
+            collapsed_sections: Default::default(),
             sidebar_open: config.appearance.show_sidebar
                 && config.appearance.window_width >= crate::view::NARROW_WIDTH,
             sidebar_width: config.appearance.sidebar_width,

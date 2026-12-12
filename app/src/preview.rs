@@ -181,7 +181,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 config.views.time_format,
             ),
         );
-        push_location_facts(&mut facts, k, &entry);
+        push_location_facts(&mut facts, k, &entry, s.pane().location.is_trash());
         let visual = icon_card(crate::browser::entry_icon(s, &entry, HERO_ICON, true));
         body = body.child(scroll_body(
             hero(k, visual, &entry.name, summary.join(" · ")),
@@ -286,10 +286,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             push_fact(&mut rows, k, "Resolved", resolved.display().to_string());
         }
     }
+    let trashed = s.pane().location.is_trash();
     push_fact(
         &mut rows,
         k,
-        "Modified",
+        if trashed { "Deleted" } else { "Modified" },
         format_time(
             entry.modified,
             config.views.date_format,
@@ -306,7 +307,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             config.views.time_format,
         ),
     );
-    push_location_facts(&mut rows, k, &entry);
+    push_location_facts(&mut rows, k, &entry, trashed);
     body = body.child(scroll_body(hero(k, visual, &entry.name, summary), rows));
     body
 }
@@ -338,6 +339,7 @@ fn probe_for(s: &Ui, entry: &Entry) -> Option<Probe> {
                 let path = entry
                     .real_path
                     .clone()
+                    .filter(|p| p.symlink_metadata().is_ok())
                     .unwrap_or_else(|| entry.path.clone());
                 let resolved = std::fs::canonicalize(&path).ok();
                 let error = std::fs::metadata(&path).err().map(|e| e.to_string());
@@ -423,13 +425,17 @@ fn scroll_body(hero: El, facts: Vec<El>) -> El {
         )
 }
 
-fn push_location_facts(rows: &mut Vec<El>, k: &Kit, entry: &Entry) {
+fn push_location_facts(rows: &mut Vec<El>, k: &Kit, entry: &Entry, trashed: bool) {
+    let shown = if trashed {
+        entry.real_path.as_ref().unwrap_or(&entry.path)
+    } else {
+        &entry.path
+    };
     push_fact(
         rows,
         k,
-        "Location",
-        entry
-            .path
+        if trashed { "Deleted from" } else { "Location" },
+        shown
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default(),

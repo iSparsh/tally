@@ -234,6 +234,7 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
         point,
         target,
         drive: None,
+        place: None,
     });
 }
 
@@ -1015,6 +1016,16 @@ pub fn drive_context(ui: &mut Ui, drive: tally_core::mounts::Drive, point: Point
         point,
         target: None,
         drive: Some(drive),
+        place: None,
+    });
+}
+
+pub fn place_context(ui: &mut Ui, place: Location, point: PointerPress) {
+    ui.context_menu = Some(ContextMenuState {
+        point,
+        target: None,
+        drive: None,
+        place: Some(place),
     });
 }
 
