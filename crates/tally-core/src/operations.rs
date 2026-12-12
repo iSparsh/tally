@@ -275,6 +275,10 @@ impl<'a> Transfer<'a> {
                             )?;
                         }
                         if self.moving && self.report.skipped == skipped {
+                            anyhow::ensure!(
+                                same_identity(&meta, &source.symlink_metadata()?),
+                                "the source changed during the merge"
+                            );
                             fs::remove_dir(source)?;
                             if top {
                                 self.report.completed.push((source.into(), wanted.into()));
