@@ -764,6 +764,7 @@ pub fn compress_dialog(ui: &mut Ui) {
 
 pub fn track_job(ui: &mut Ui, id: u64, label: &str) {
     ui.jobs.push(crate::services::JobView {
+        queued: true,
         id,
         label: label.to_string(),
         progress: Default::default(),

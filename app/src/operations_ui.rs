@@ -22,6 +22,7 @@ const MAX_RUNNING_FRACTION: f32 = 0.99;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum JobPhase {
+    Queued,
     Preparing,
     Running {
         fraction: f32,
@@ -69,6 +70,9 @@ pub fn job_phase(job: &JobView, cancelling: bool) -> JobPhase {
         let (fraction, percent) = progress.unzip();
         return JobPhase::Paused { fraction, percent };
     }
+    if job.queued {
+        return JobPhase::Queued;
+    }
     match progress {
         None => JobPhase::Preparing,
         Some(_) if done >= total => JobPhase::Finishing,
@@ -89,7 +93,7 @@ pub fn progress_bar_value(phase: JobPhase) -> Option<f32> {
         JobPhase::Running { fraction, .. } => Some(fraction),
         JobPhase::Paused { fraction, .. } => fraction,
         JobPhase::Completed | JobPhase::Cancelled | JobPhase::Failed { .. } => Some(1.0),
-        JobPhase::Preparing | JobPhase::Finishing | JobPhase::Cancelling => None,
+        JobPhase::Queued | JobPhase::Preparing | JobPhase::Finishing | JobPhase::Cancelling => None,
     }
 }
 
@@ -119,6 +123,7 @@ pub fn job_summary(job: &JobView, phase: JobPhase) -> String {
                 format!("{} / {}", p.done_items, p.total_items)
             }
         }
+        JobPhase::Queued => "Queued".into(),
         JobPhase::Preparing => {
             if p.done_bytes > 0 {
                 format!("Preparing… · {}", format_size(p.done_bytes))
@@ -147,6 +152,7 @@ pub fn compact_status(phase: JobPhase) -> String {
         } => format!("Paused · {pct}%"),
         JobPhase::Paused { percent: None, .. } => "Paused".into(),
         JobPhase::Running { percent, .. } => format!("{percent}%"),
+        JobPhase::Queued => "Queued".into(),
         JobPhase::Preparing => "Preparing…".into(),
         JobPhase::Failed { count } => format!("{count} failed"),
         JobPhase::Cancelled => "Cancelled".into(),
@@ -206,7 +212,7 @@ fn sidebar_detail(job: &JobView, phase: JobPhase) -> Option<String> {
                 current
             }
         }
-        JobPhase::Preparing => current,
+        JobPhase::Queued | JobPhase::Preparing => current,
         JobPhase::Failed { .. } | JobPhase::Cancelled | JobPhase::Completed => {
             job.report.as_ref().map(|r| r.summary())
         }
@@ -260,46 +266,19 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
             failed: false,
         });
     }
-    let all_cancelling = active.iter().all(|j| s.cancelling_jobs.contains(&j.id));
-    let all_paused = active.iter().all(|j| j.paused);
-    let total_bytes: u64 = active
+    let queued = active.iter().filter(|job| job.queued).count();
+    let current = active
         .iter()
-        .map(|j| j.progress.total_bytes)
-        .fold(0, u64::saturating_add);
-    let done_bytes: u64 = active
-        .iter()
-        .map(|j| j.progress.done_bytes)
-        .fold(0, u64::saturating_add);
-    let all_known_bytes = active.iter().all(|j| j.progress.total_bytes > 0);
-    let all_finishing = active.iter().all(|j| {
-        matches!(
-            job_phase(j, s.cancelling_jobs.contains(&j.id)),
-            JobPhase::Finishing
-        )
-    });
-    let (status, bar_value) = if all_cancelling {
-        ("Cancelling…".into(), None)
-    } else if all_paused {
-        ("Paused".into(), None)
-    } else if all_finishing {
-        ("Finishing…".into(), None)
-    } else if all_known_bytes
-        && let Some((fraction, percent)) = running_progress(done_bytes, total_bytes)
-    {
-        (format!("{percent}%"), Some(fraction))
+        .copied()
+        .find(|job| !job.queued)
+        .unwrap_or(active[0]);
+    let phase = job_phase(current, s.cancelling_jobs.contains(&current.id));
+    let status = compact_status(phase);
+    let bar_value = progress_bar_value(phase);
+    let detail = if queued > 0 && queued < active.len() {
+        Some(format!("{} · {queued} queued", current.label))
     } else {
-        ("Running…".into(), None)
-    };
-    let primary = active.last().copied().unwrap_or(active[0]);
-    let detail = if total_bytes > 0 {
-        Some(format!(
-            "{} · {} / {}",
-            primary.label,
-            format_size(done_bytes),
-            format_size(total_bytes)
-        ))
-    } else {
-        current_item_name(primary).or_else(|| Some(primary.label.clone()))
+        sidebar_detail(current, phase)
     };
     let title = format!("{} operations", active.len());
     let a11y_label = format!("{title}, {status}");

@@ -129,6 +129,7 @@ pub enum Event {
 
 #[derive(Debug)]
 pub enum OpEvent {
+    Started,
     Progress(Progress),
     Conflict {
         conflict: Conflict,
@@ -234,6 +235,7 @@ pub enum Operation {
 
 #[derive(Default, Debug, Clone)]
 pub struct JobView {
+    pub queued: bool,
     pub id: u64,
     pub label: String,
     pub progress: Progress,
@@ -1622,6 +1624,13 @@ impl Services {
             );
             return;
         }
+        self.push(
+            window,
+            Event::Op {
+                id,
+                event: OpEvent::Started,
+            },
+        );
         let mut history: Option<HistoryAction> = None;
         let mut replayed = None;
         let mut password_prompt: Option<(PathBuf, Option<Vec<String>>, PathBuf)> = None;

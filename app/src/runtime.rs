@@ -593,6 +593,11 @@ fn handle_event(
             crate::tabs::open_folders(s, folders, skipped)
         }
         crate::services::Event::Op { id, event } => match event {
+            OpEvent::Started => {
+                if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
+                    job.queued = false;
+                }
+            }
             OpEvent::Progress(progress) => {
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
                     job.progress = progress;
@@ -651,6 +656,7 @@ fn handle_event(
                     label = job.label.clone();
                     job.report = Some(report.clone());
                     job.running = false;
+                    job.queued = false;
                     job.paused = false;
                 }
                 actions::trim_jobs(&mut s.jobs);
