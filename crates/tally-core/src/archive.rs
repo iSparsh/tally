@@ -1442,9 +1442,12 @@ pub fn create(
             if password.is_some() {
                 command.args(["-p", "-mhe=on"]);
             }
-            command.args(["-t7z", "--"]).arg(&output);
+            command
+                .args(["-t7z", "--"])
+                .arg(crate::process::path_arg(&output))
+                .current_dir("/");
             for source in sources {
-                command.arg(source);
+                command.arg(crate::process::path_arg(source));
             }
             let status = command
                 .stdin(seven_input(password)?)
