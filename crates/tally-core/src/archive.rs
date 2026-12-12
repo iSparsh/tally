@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -489,21 +488,65 @@ fn safe_relative(name: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn create_dirs_within(root: &Path, relative: &Path) -> Result<PathBuf> {
-    let mut current = root.to_path_buf();
+fn open_dir_at(dir: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let opened = openat(dir, name, flags, Mode::empty());
+    match opened {
+        Ok(fd) => Ok(fd),
+        Err(Errno::NOENT) => {
+            match mkdirat(dir, name, Mode::RWXU | Mode::RWXG | Mode::RWXO) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            match openat(dir, name, flags, Mode::empty()) {
+                Ok(fd) => Ok(fd),
+                Err(Errno::LOOP | Errno::NOTDIR) => {
+                    bail!("the archive tries to write through a link or a file")
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            bail!("the archive tries to write through a link or a file")
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn open_relative_dir(root: &std::os::fd::OwnedFd, relative: &Path) -> Result<std::os::fd::OwnedFd> {
+    let mut current = rustix::io::dup(root)?;
     for component in relative.components() {
-        let Component::Normal(part) = component else {
-            bail!("the archive contains an unsafe path");
-        };
-        current.push(part);
-        match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => bail!("the archive tries to write through a link or a file"),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&current)?,
-            Err(e) => return Err(e.into()),
+        match component {
+            Component::Normal(name) => current = open_dir_at(&current, name)?,
+            Component::CurDir => {}
+            _ => bail!("the archive contains an unsafe path"),
         }
     }
     Ok(current)
+}
+
+fn clear_at(dir: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Result<()> {
+    use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+    use rustix::io::Errno;
+
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(meta) if FileType::from_raw_mode(meta.st_mode) == FileType::Directory => {
+            bail!("a folder is in the way")
+        }
+        Ok(_) => {
+            unlinkat(dir, name, AtFlags::empty())?;
+            Ok(())
+        }
+        Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn remove_at(dir: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) {
+    let _ = rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty());
 }
 
 fn clear_path(path: &Path) -> Result<()> {
@@ -693,30 +736,43 @@ impl Budget {
     }
 }
 
+enum Fill {
+    Done(u64),
+    Cancelled,
+    WriteFailed(io::Error),
+}
+
 fn copy_capped(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
     budget: &mut Budget,
     entry_cap: u64,
     ctx: &OpContext,
-) -> Result<Option<u64>> {
+) -> Result<Fill> {
     let mut buf = vec![0u8; COPY_CHUNK];
     let mut total = 0u64;
     loop {
         if !ctx.wait_here() {
-            return Ok(None);
+            return Ok(Fill::Cancelled);
         }
         let n = reader.read(&mut buf)?;
         if n == 0 {
-            return Ok(Some(total));
+            return Ok(Fill::Done(total));
         }
         total += n as u64;
         if total > entry_cap {
             bail!("a file in the archive expands far more than it should");
         }
         budget.take_bytes(n as u64)?;
-        writer.write_all(&buf[..n])?;
+        if let Err(e) = writer.write_all(&buf[..n]) {
+            return Ok(Fill::WriteFailed(e));
+        }
     }
+}
+
+enum EntryOutcome {
+    Done,
+    Cancelled,
 }
 
 struct FileMeta {
@@ -726,6 +782,7 @@ struct FileMeta {
 
 struct Extractor<'a> {
     dest: PathBuf,
+    dest_fd: std::os::fd::OwnedFd,
     ctx: &'a OpContext,
     budget: Budget,
     report: OpReport,
@@ -737,10 +794,20 @@ impl<'a> Extractor<'a> {
     fn new(dest: &Path, limits: &ExtractLimits, ctx: &'a OpContext) -> Result<Self> {
         fs::create_dir_all(dest)?;
         let dest = fs::canonicalize(dest)?;
+        let dest_fd = rustix::fs::openat(
+            rustix::fs::CWD,
+            &dest,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
         let free = crate::safe_fs::available_space(&dest).unwrap_or(u64::MAX);
         let cap = limits.bytes.min(free);
         Ok(Extractor {
             dest,
+            dest_fd,
             ctx,
             budget: Budget {
                 cap,
@@ -763,17 +830,18 @@ impl<'a> Extractor<'a> {
     }
 
     fn directory(&mut self, relative: &Path) -> Result<()> {
-        create_dirs_within(&self.dest, relative)?;
+        let fd = open_relative_dir(&self.dest_fd, relative)?;
+        drop(fd);
         Ok(())
     }
 
-    fn parent_of(&self, relative: &Path) -> Result<(PathBuf, PathBuf)> {
+    fn parent_of(&self, relative: &Path) -> Result<(std::os::fd::OwnedFd, std::ffi::OsString)> {
         let name = relative
             .file_name()
-            .context("the archive has an empty name")?;
-        let parent = create_dirs_within(&self.dest, relative.parent().unwrap_or(Path::new("")))?;
-        let out = parent.join(name);
-        Ok((parent, out))
+            .context("the archive has an empty name")?
+            .to_os_string();
+        let parent = open_relative_dir(&self.dest_fd, relative.parent().unwrap_or(Path::new("")))?;
+        Ok((parent, name))
     }
 
     fn file(
@@ -782,25 +850,51 @@ impl<'a> Extractor<'a> {
         reader: &mut dyn Read,
         meta: FileMeta,
         entry_cap: u64,
-    ) -> Result<bool> {
-        let (_, out) = self.parent_of(relative)?;
-        clear_path(&out)?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode((meta.mode & FILE_MODE_KEEP) | FILE_MODE_FLOOR)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&out)?;
-        let copied = copy_capped(reader, &mut file, &mut self.budget, entry_cap, self.ctx);
-        let size = match copied {
-            Ok(Some(size)) => size,
-            Ok(None) => {
-                let _ = fs::remove_file(&out);
+    ) -> Result<EntryOutcome> {
+        let (parent, name) = match self.parent_of(relative) {
+            Ok(parts) => parts,
+            Err(e) => {
+                self.fail(relative, e);
+                return Ok(EntryOutcome::Done);
+            }
+        };
+        if let Err(e) = clear_at(&parent, &name) {
+            self.fail(relative, e);
+            return Ok(EntryOutcome::Done);
+        }
+        let mode = (meta.mode & FILE_MODE_KEEP) | FILE_MODE_FLOOR;
+        let opened = rustix::fs::openat(
+            &parent,
+            &name,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(mode),
+        );
+        let fd = match opened {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.fail(relative, e);
+                return Ok(EntryOutcome::Done);
+            }
+        };
+        let mut file = File::from(fd);
+        let size = match copy_capped(reader, &mut file, &mut self.budget, entry_cap, self.ctx) {
+            Ok(Fill::Done(size)) => size,
+            Ok(Fill::Cancelled) => {
+                remove_at(&parent, &name);
                 self.report.cancelled = true;
-                return Ok(false);
+                return Ok(EntryOutcome::Cancelled);
+            }
+            Ok(Fill::WriteFailed(e)) => {
+                remove_at(&parent, &name);
+                self.fail(relative, e);
+                return Ok(EntryOutcome::Done);
             }
             Err(e) => {
-                let _ = fs::remove_file(&out);
+                remove_at(&parent, &name);
                 return Err(e);
             }
         };
@@ -809,9 +903,9 @@ impl<'a> Extractor<'a> {
         }
         self.report.items += 1;
         self.report.bytes += size;
-        self.report.created.push(out);
+        self.report.created.push(self.dest.join(relative));
         self.written.insert(relative.to_path_buf());
-        Ok(true)
+        Ok(EntryOutcome::Done)
     }
 
     fn symlink(&mut self, relative: PathBuf, target: PathBuf) {
@@ -827,37 +921,47 @@ impl<'a> Extractor<'a> {
         if !crate::safe_fs::is_plain_file(&source) {
             bail!("the archive links to something that is not a file");
         }
-        let (_, out) = self.parent_of(relative)?;
-        clear_path(&out)?;
-        fs::hard_link(&source, &out)?;
+        let (parent, name) = self.parent_of(relative)?;
+        clear_at(&parent, &name)?;
+        rustix::fs::linkat(
+            rustix::fs::CWD,
+            &source,
+            &parent,
+            &name,
+            rustix::fs::AtFlags::empty(),
+        )?;
         self.report.items += 1;
-        self.report.created.push(out);
+        self.report.created.push(self.dest.join(relative));
         self.written.insert(relative.to_path_buf());
         Ok(())
     }
 
-    fn place_link(&mut self, relative: &Path, target: &Path) -> Result<PathBuf> {
+    fn place_link(&mut self, relative: &Path, target: &Path) -> Result<()> {
         if target.is_absolute() || target.as_os_str().is_empty() {
             bail!("the link points outside the folder");
         }
-        let (parent, out) = self.parent_of(relative)?;
-        if !resolves_inside(&self.dest, &parent, target) {
+        let base = self.dest.join(relative.parent().unwrap_or(Path::new("")));
+        if !resolves_inside(&self.dest, &base, target) {
             bail!("the link points outside the folder");
         }
-        clear_path(&out)?;
-        std::os::unix::fs::symlink(target, &out)?;
-        Ok(out)
+        let (parent, name) = self.parent_of(relative)?;
+        clear_at(&parent, &name)?;
+        rustix::fs::symlinkat(target, &parent, &name)?;
+        Ok(())
     }
 
     fn finish(mut self) -> OpReport {
         let mut placed = Vec::new();
-        for (relative, target) in std::mem::take(&mut self.links) {
-            match self.place_link(&relative, &target) {
-                Ok(out) => placed.push((relative, out)),
-                Err(e) => self.fail(&relative, e),
+        if !self.report.cancelled {
+            for (relative, target) in std::mem::take(&mut self.links) {
+                match self.place_link(&relative, &target) {
+                    Ok(()) => placed.push(relative),
+                    Err(e) => self.fail(&relative, e),
+                }
             }
         }
-        for (relative, out) in placed {
+        for relative in placed {
+            let out = self.dest.join(&relative);
             let inside = out
                 .parent()
                 .zip(fs::read_link(&out).ok())
@@ -866,7 +970,9 @@ impl<'a> Extractor<'a> {
                 self.report.items += 1;
                 self.report.created.push(out);
             } else {
-                let _ = fs::remove_file(&out);
+                if let Ok((parent, name)) = self.parent_of(&relative) {
+                    remove_at(&parent, &name);
+                }
                 self.fail(&relative, "the link points outside the folder");
             }
         }
@@ -926,7 +1032,9 @@ fn extract_zip(
         }
         x.budget.take_entry()?;
         if entry.is_dir() {
-            x.directory(&relative)?;
+            if let Err(e) = x.directory(&relative) {
+                x.fail(&relative, e);
+            }
             continue;
         }
         let mode = entry.unix_mode().unwrap_or(DEFAULT_FILE_MODE);
@@ -944,7 +1052,7 @@ fn extract_zip(
             mode,
             modified: None,
         };
-        if !x.file(&relative, &mut entry, meta, cap)? {
+        if let EntryOutcome::Cancelled = x.file(&relative, &mut entry, meta, cap)? {
             break;
         }
         let current = x.dest.join(&relative);
@@ -973,6 +1081,12 @@ fn extract_tar(
         limits.scan_bytes,
         limits.time,
     )?;
+    let total_bytes: u64 = catalog
+        .members
+        .iter()
+        .filter(|m| !m.is_dir)
+        .map(|m| m.size)
+        .sum();
     let mut archive = tar::Archive::new(stream);
     for entry in archive.entries()? {
         if !x.ctx.wait_here() {
@@ -998,15 +1112,17 @@ fn extract_tar(
             .filter(|t| *t > 0)
             .and_then(|t| system_time_from_unix(t as i64));
         if kind.is_dir() || raw.ends_with('/') {
-            x.directory(&relative)?;
+            if let Err(e) = x.directory(&relative) {
+                x.fail(&relative, e);
+            }
         } else if kind.is_file() || kind.is_contiguous() {
             let meta = FileMeta { mode, modified };
-            if !x.file(&relative, &mut entry, meta, u64::MAX)? {
+            if let EntryOutcome::Cancelled = x.file(&relative, &mut entry, meta, u64::MAX)? {
                 break;
             }
         } else if kind.is_symlink() {
             match entry.link_name()? {
-                Some(target) => x.symlink(relative, target.into_owned()),
+                Some(target) => x.symlink(relative.clone(), target.into_owned()),
                 None => x.fail(&relative, "the link has no target"),
             }
         } else if kind.is_hard_link() {
@@ -1021,6 +1137,15 @@ fn extract_tar(
         } else {
             x.report.skipped += 1;
         }
+        x.ctx.report(crate::operations::Progress {
+            operation: "Extract".into(),
+            current: x.dest.join(&relative),
+            done_items: x.report.items,
+            total_items: selected.len() as u64,
+            done_bytes: x.report.bytes,
+            total_bytes,
+            paused: false,
+        });
     }
     Ok(())
 }
@@ -1923,6 +2048,87 @@ mod hostile_tests {
             .write(&s.archive);
         run(&s).unwrap();
         assert_eq!(fs::read(s.dest.join("d/alias")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn a_blocked_member_is_reported_without_stopping_the_rest() {
+        let s = scene("blocked.tar");
+        Tarball::new()
+            .file("a.txt", b"a")
+            .file("b.txt", b"b")
+            .write(&s.archive);
+        fs::create_dir_all(s.dest.join("b.txt")).unwrap();
+        let report = run(&s).unwrap();
+        assert_eq!(report.items, 1);
+        assert_eq!(report.created, [s.dest.join("a.txt")]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, s.dest.join("b.txt"));
+        assert_eq!(fs::read(s.dest.join("a.txt")).unwrap(), b"a");
+        assert!(s.dest.join("b.txt").is_dir());
+    }
+
+    #[test]
+    fn cancelling_extraction_keeps_finished_files_without_partials() {
+        use std::sync::atomic::Ordering;
+        let s = scene("cancel.tar");
+        Tarball::new()
+            .file("a", b"a")
+            .file("b", &vec![7u8; 4096])
+            .file("c", b"c")
+            .write(&s.archive);
+        let mut ctx = OpContext::default();
+        let cancel = ctx.cancel.clone();
+        ctx.progress = Some(Arc::new(move |_| {
+            cancel.store(true, Ordering::Relaxed);
+        }));
+        let catalog = catalog(&s.archive).unwrap();
+        let report = extract_into(
+            &catalog,
+            None,
+            &s.dest,
+            None,
+            &ctx,
+            &ExtractLimits::default(),
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.items, 1);
+        assert_eq!(report.created, [s.dest.join("a")]);
+        assert_eq!(fs::read(s.dest.join("a")).unwrap(), b"a");
+        assert!(!exists(&s.dest.join("b")));
+        assert!(!exists(&s.dest.join("c")));
+    }
+
+    #[test]
+    fn a_full_disk_while_writing_a_file_is_not_treated_as_corruption() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut input = io::Cursor::new(vec![7u8; 32]);
+        let mut budget = Budget {
+            cap: 1024,
+            bytes_left: 1024,
+            entries_left: 1,
+        };
+        match copy_capped(
+            &mut input,
+            &mut Full,
+            &mut budget,
+            1024,
+            &OpContext::default(),
+        )
+        .unwrap()
+        {
+            Fill::WriteFailed(e) => assert_eq!(e.raw_os_error(), Some(libc::ENOSPC)),
+            _ => panic!("expected a write failure"),
+        }
     }
 
     #[test]
