@@ -19,34 +19,34 @@ struct Glyph(&'static [&'static str], &'static Icon);
 
 const RECENT: Glyph = Glyph(
     &["document-open-recent-symbolic"],
-    &rune_theme_opencode::icons::OUTLINE_ROTATE_CLOCKWISE,
+    &crate::lucide::HISTORY,
 );
-const HOME: Glyph = Glyph(&["user-home-symbolic"], &rune_theme_opencode::icons::FOLDER);
+const HOME: Glyph = Glyph(&["user-home-symbolic"], &crate::lucide::HOUSE);
 const ROOT: Glyph = Glyph(
     &["drive-harddisk-system-symbolic", "drive-harddisk-symbolic"],
-    &rune_theme_opencode::icons::CUBE,
+    &crate::lucide::HARD_DRIVE,
 );
 const DRIVE: Glyph = Glyph(
     &["drive-harddisk-symbolic"],
-    &rune_theme_opencode::icons::CUBE,
+    &crate::lucide::HARD_DRIVE,
 );
 const REMOVABLE: Glyph = Glyph(
     &["drive-removable-media-symbolic", "drive-harddisk-symbolic"],
-    &rune_theme_opencode::icons::CUBE,
+    &crate::lucide::USB,
 );
-const LOCKED: Glyph = Glyph(&["channel-secure-symbolic"], &LOCK);
+const LOCKED: Glyph = Glyph(&["channel-secure-symbolic"], &crate::lucide::LOCK);
 const TRASH: Glyph = Glyph(
     &["user-trash-symbolic"],
-    &rune_theme_opencode::icons::OUTLINE_TRASH,
+    &crate::lucide::TRASH_2,
 );
-const PINNED: Glyph = Glyph(&["folder-symbolic"], &rune_theme_opencode::icons::FOLDER);
+const PINNED: Glyph = Glyph(&["folder-symbolic"], &crate::lucide::FOLDER);
 const NETWORK: Glyph = Glyph(
     &["network-workgroup-symbolic"],
-    &rune_theme_opencode::icons::GLOBE,
+    &crate::lucide::GLOBE,
 );
 const REMOTE: Glyph = Glyph(
     &["folder-remote-symbolic", "network-server-symbolic"],
-    &rune_theme_opencode::icons::SERVER,
+    &crate::lucide::SERVER,
 );
 const EJECT_NAMES: &[&str] = &["media-eject-symbolic"];
 
@@ -61,18 +61,6 @@ fn with_glyph(row: SidebarRow, s: &Ui, k: &Kit, glyph: Glyph) -> SidebarRow {
         None => row.icon(glyph.1),
     }
 }
-
-static LOCK: Icon = Icon {
-    name: "lock",
-    view: 16.0,
-    body: r#"<rect x="3.5" y="7" width="9" height="6.5" rx="1" stroke="currentColor"/><path d="M5.5 7V5.5C5.5 4.11929 6.61929 3 8 3C9.38071 3 10.5 4.11929 10.5 5.5V7" stroke-linecap="round" stroke="currentColor"/>"#,
-};
-
-static EJECT: Icon = Icon {
-    name: "eject",
-    view: 16.0,
-    body: r#"<path d="M8 3L12.5 9H3.5L8 3Z" stroke-linejoin="round" stroke="currentColor"/><path d="M4 12.5H12" stroke-linecap="round" stroke="currentColor"/>"#,
-};
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = crate::view::kit_for(s, cx);
@@ -217,16 +205,16 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
 }
 
 fn place_icon(label: &str) -> Glyph {
-    use rune_theme_opencode::icons;
+    use crate::lucide;
     match label {
-        "Desktop" => Glyph(&["user-desktop-symbolic"], &icons::MONITOR),
-        "Documents" => Glyph(&["folder-documents-symbolic"], &icons::FILE_DOCUMENT),
-        "Downloads" => Glyph(&["folder-download-symbolic"], &icons::DOWNLOAD),
-        "Music" => Glyph(&["folder-music-symbolic"], &icons::OUTLINE_AUDIO),
-        "Pictures" => Glyph(&["folder-pictures-symbolic"], &icons::OUTLINE_PHOTO),
-        "Videos" => Glyph(&["folder-videos-symbolic"], &icons::OUTLINE_VIDEO),
-        "Public" => Glyph(&["folder-publicshare-symbolic"], &icons::SHARE),
-        "Templates" => Glyph(&["folder-templates-symbolic"], &icons::FOLDER),
+        "Desktop" => Glyph(&["user-desktop-symbolic"], &lucide::MONITOR),
+        "Documents" => Glyph(&["folder-documents-symbolic"], &lucide::FILE_TEXT),
+        "Downloads" => Glyph(&["folder-download-symbolic"], &lucide::DOWNLOAD),
+        "Music" => Glyph(&["folder-music-symbolic"], &lucide::MUSIC),
+        "Pictures" => Glyph(&["folder-pictures-symbolic"], &lucide::IMAGE),
+        "Videos" => Glyph(&["folder-videos-symbolic"], &lucide::VIDEO),
+        "Public" => Glyph(&["folder-publicshare-symbolic"], &lucide::USERS),
+        "Templates" => Glyph(&["folder-templates-symbolic"], &lucide::FOLDER),
         _ => PINNED,
     }
 }
@@ -328,7 +316,7 @@ fn eject_button(s: &Ui) -> IconButton {
                 .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
                 .pixels_tint(ink)
         }),
-        None => IconButton::new(&EJECT),
+        None => IconButton::new(&crate::lucide::EJECT),
     }
 }
 

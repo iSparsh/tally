@@ -17,7 +17,7 @@ use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, ImageZoom, Kit, Preview, PreviewFrame,
     Progress, Spinner,
 };
-use rune_theme_opencode::icons;
+use crate::lucide;
 
 use tally_core::Entry;
 use tally_core::entry::format_size;
@@ -755,7 +755,7 @@ fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
         };
     pill(k, "glance-nav")
         .child(button(
-            &icons::CHEVRON_LEFT,
+            &lucide::CHEVRON_LEFT,
             "Previous",
             "Left",
             glance.index == 0,
@@ -768,7 +768,7 @@ fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
                 .px(COUNTER_PAD_X),
         )
         .child(button(
-            &icons::CHEVRON_RIGHT,
+            &lucide::CHEVRON_RIGHT,
             "Next",
             "Right",
             glance.index + 1 >= total,
@@ -893,7 +893,7 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
         .child(
             el().size(44.0, 44.0)
                 .center()
-                .child(rune::icon(&icons::FOLDER, 30.0)),
+                .child(rune::icon(&lucide::FOLDER, 30.0)),
         )
         .child(
             col()
@@ -1110,7 +1110,7 @@ fn video_still(
     frame
         .fill(k.c.layer_01)
         .center()
-        .child(rune::icon(&icons::OUTLINE_VIDEO, 48.0))
+        .child(rune::icon(&lucide::VIDEO, 48.0))
 }
 
 fn image_codec(codec: &str) -> bool {
@@ -1162,7 +1162,7 @@ fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
             .radius(k.radius.md)
             .fill(k.c.layer_02)
             .center()
-            .child(rune::icon(&icons::OUTLINE_AUDIO, 54.0)),
+            .child(rune::icon(&lucide::MUSIC, 54.0)),
     };
     let player = s.glance.as_ref().and_then(|glance| glance.player.as_ref());
     let state = player.map(|player| player.state());
@@ -1301,7 +1301,7 @@ fn error_card(k: &Kit, message: String) -> El {
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
         .items_center()
-        .child(rune::icon(&icons::FILE_DOCUMENT, 36.0))
+        .child(rune::icon(&lucide::FILE_TEXT, 36.0))
         .child(
             text(message)
                 .font(k.ty.ui)

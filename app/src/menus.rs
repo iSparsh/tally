@@ -4,7 +4,7 @@ use rune::{El, Icon, PointerPress};
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuEntry, MenuItem,
 };
-use rune_theme_opencode::icons;
+use crate::lucide;
 
 use tally_core::entry::{GroupKey, SortKey};
 use tally_core::location::Location;
@@ -24,78 +24,66 @@ pub struct Menus {
     pub group_sub_open: bool,
 }
 
-pub static GRID_VIEW: Icon = Icon {
-    name: "grid-view",
-    view: 16.0,
-    body: r#"<path d="M6.66667 2V6.66667H2V2H6.66667ZM14 2V6.66667H9.33333V2H14ZM6.66667 9.33333V14H2V9.33333H6.66667ZM14 9.33333V14H9.33333V9.33333H14Z" stroke="currentColor" stroke-miterlimit="10" stroke-linecap="square"/>"#,
-};
-
-pub static CUT: Icon = Icon {
-    name: "cut",
-    view: 16.0,
-    body: r#"<path d="M5.5 10.5L12.5 2M10.5 10.5L3.5 2" stroke="currentColor" stroke-linecap="round"/><circle cx="4.5" cy="12" r="2" stroke="currentColor"/><circle cx="11.5" cy="12" r="2" stroke="currentColor"/>"#,
-};
-
 pub fn view_icon(view: tally_core::config::ViewMode) -> &'static Icon {
     match view {
-        tally_core::config::ViewMode::Grid => &GRID_VIEW,
-        tally_core::config::ViewMode::List => &icons::BULLET_LIST,
-        tally_core::config::ViewMode::Miller => &icons::FILE_TREE,
+        tally_core::config::ViewMode::Grid => &lucide::LAYOUT_GRID,
+        tally_core::config::ViewMode::List => &lucide::LIST,
+        tally_core::config::ViewMode::Miller => &lucide::COLUMNS_3,
     }
 }
 
 fn menu_icon(label: &str) -> Option<&'static Icon> {
     Some(match label {
-        "Open" | "Mount" => &icons::ENTER,
-        "Browse Archive" => &icons::ARCHIVE,
-        "Unlock" => &icons::LOCK,
-        "Quick Look" => &icons::OUTLINE_EYE,
-        "Open With…" => &icons::OPEN_FILE,
-        "Show in Containing Folder" => &icons::FOLDER,
-        "Cut" => &CUT,
-        "Copy" => &icons::COPY,
-        "Copy Path" => &icons::OUTLINE_COPY,
-        "Copy As" => &icons::OUTLINE_COPY,
-        "Copy Name" => &icons::OUTLINE_TEXT,
-        "Copy URI" => &icons::OUTLINE_GLOBE,
-        "Paste" => &icons::ARROW_DOWN_TO_LINE,
-        "Rename" => &icons::PENCIL_LINE,
-        "Create Link" => &icons::LINK,
-        "Run as Program" => &icons::CODE,
-        "Run in Terminal" | "Open Terminal Here" => &icons::TERMINAL,
-        "Extract Here" | "Extract All Here" => &icons::DOWNLOAD,
-        "Extract To…" | "Extract All To…" => &icons::OUTLINE_ARROW_UP_RIGHT,
-        "Compress…" => &icons::ARCHIVE,
-        "Move to Trash" | "Empty Trash" => &icons::TRASH,
-        "Delete Permanently" => &icons::OUTLINE_TRASH,
-        "Restore" => &icons::OUTLINE_UNDO,
-        "Properties" => &icons::INFO,
-        "Open in New Tab" => &icons::PLUS,
-        "Open in Split View" => &icons::SPLIT,
-        "Open in New Window" => &icons::SQUARE_ARROW_TOP_RIGHT,
-        "Pin to Sidebar" | "Unpin from Sidebar" => &icons::SIDEBAR,
-        "Remove from Recent" => &icons::CLOSE,
-        "Clear Recent…" => &icons::RESET,
-        "Unmount" => &icons::OUTLINE_XMARK,
-        "Eject" => &icons::ARROW_UP,
-        "New Folder" => &icons::FOLDER_ADD_LEFT,
-        "New File" => &icons::FILE_DOCUMENT,
-        "Select All" => &icons::CHECKLIST,
-        "Refresh" => &icons::REFRESH,
-        "Grid" => &GRID_VIEW,
-        "List" => &icons::BULLET_LIST,
-        "Columns" => &icons::FILE_TREE,
-        "Sort by" => &icons::SLIDERS,
-        "Group by" => &icons::CUBE,
-        "Folders first" => &icons::FOLDER,
-        "Hidden last" => &icons::OUTLINE_EYE_SLASH,
-        "Scripts…" => &icons::CODE_LINES,
-        "Settings" => &icons::SETTINGS_GEAR,
-        "Keyboard shortcuts" => &icons::KEYBOARD,
-        "Command palette" => &icons::PROMPT,
-        "Undo" => &icons::OUTLINE_UNDO,
-        "Redo" => &icons::ARROW_UNDO_DOWN,
-        "Quit Tally" => &icons::CLOSE,
+        "Open" | "Mount" => &lucide::CORNER_DOWN_LEFT,
+        "Browse Archive" => &lucide::ARCHIVE,
+        "Unlock" => &lucide::LOCK,
+        "Quick Look" => &lucide::EYE,
+        "Open With…" => &lucide::APP_WINDOW,
+        "Show in Containing Folder" => &lucide::FOLDER,
+        "Cut" => &lucide::SCISSORS,
+        "Copy" => &lucide::COPY,
+        "Copy Path" => &lucide::COPY,
+        "Copy As" => &lucide::COPY,
+        "Copy Name" => &lucide::TYPE,
+        "Copy URI" => &lucide::GLOBE,
+        "Paste" => &lucide::ARROW_DOWN_TO_LINE,
+        "Rename" => &lucide::PENCIL_LINE,
+        "Create Link" => &lucide::LINK,
+        "Run as Program" => &lucide::CODE,
+        "Run in Terminal" | "Open Terminal Here" => &lucide::SQUARE_TERMINAL,
+        "Extract Here" | "Extract All Here" => &lucide::DOWNLOAD,
+        "Extract To…" | "Extract All To…" => &lucide::ARROW_UP_RIGHT,
+        "Compress…" => &lucide::ARCHIVE,
+        "Move to Trash" | "Empty Trash" => &lucide::TRASH_2,
+        "Delete Permanently" => &lucide::TRASH_2,
+        "Restore" => &lucide::UNDO_2,
+        "Properties" => &lucide::INFO,
+        "Open in New Tab" => &lucide::PLUS,
+        "Open in Split View" => &lucide::COLUMNS_2,
+        "Open in New Window" => &lucide::SQUARE_ARROW_OUT_UP_RIGHT,
+        "Pin to Sidebar" | "Unpin from Sidebar" => &lucide::PANEL_LEFT,
+        "Remove from Recent" => &lucide::X,
+        "Clear Recent…" => &lucide::ROTATE_CCW,
+        "Unmount" => &lucide::X,
+        "Eject" => &lucide::EJECT,
+        "New Folder" => &lucide::FOLDER_PLUS,
+        "New File" => &lucide::FILE_TEXT,
+        "Select All" => &lucide::LIST_CHECKS,
+        "Refresh" => &lucide::REFRESH_CW,
+        "Grid" => &lucide::LAYOUT_GRID,
+        "List" => &lucide::LIST,
+        "Columns" => &lucide::COLUMNS_3,
+        "Sort by" => &lucide::SLIDERS_HORIZONTAL,
+        "Group by" => &lucide::GROUP,
+        "Folders first" => &lucide::FOLDER,
+        "Hidden last" => &lucide::EYE_OFF,
+        "Scripts…" => &lucide::FILE_CODE,
+        "Settings" => &lucide::SETTINGS,
+        "Keyboard shortcuts" => &lucide::KEYBOARD,
+        "Command palette" => &lucide::SQUARE_CHEVRON_RIGHT,
+        "Undo" => &lucide::UNDO_2,
+        "Redo" => &lucide::REDO_2,
+        "Quit Tally" => &lucide::X,
         _ => return None,
     })
 }
@@ -121,7 +109,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
     let open = s.menus.display_open;
     let pane = s.pane();
     let icon = if beside_switch {
-        &icons::OUTLINE_SLIDERS
+        &lucide::ARROW_UP_DOWN
     } else {
         view_icon(pane.view)
     };
@@ -146,7 +134,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
             })
             .icon(icon)
             .label_with(|_, ink| {
-                rune::icon(&rune_kit::glyphs::CHEVRON_DOWN, DISCLOSURE_SIZE).color(ink)
+                rune::icon(&crate::lucide::CHEVRON_DOWN, DISCLOSURE_SIZE).color(ink)
             })
             .help("View, sort and group")
             .pressed(open)
@@ -292,7 +280,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
 pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     let icons_on = s.services.config().appearance.context_menu_icons;
     let open = s.menus.main_open;
-    let button = IconButton::new(&icons::OUTLINE_DOTS)
+    let button = IconButton::new(&lucide::ELLIPSIS)
         .variant(if open {
             IconButtonVariant::Neutral
         } else {

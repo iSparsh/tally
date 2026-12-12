@@ -9,6 +9,7 @@ mod glance;
 mod ipc;
 mod keycaps;
 mod keys;
+mod lucide;
 mod marquee;
 mod menus;
 mod palette;

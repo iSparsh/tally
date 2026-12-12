@@ -464,8 +464,8 @@ fn scope_label(scope: PaletteSearch) -> &'static str {
 
 fn scope_icon(scope: PaletteSearch) -> &'static rune::Icon {
     match scope {
-        PaletteSearch::Home | PaletteSearch::Folder => &rune_theme_opencode::icons::FOLDER,
-        PaletteSearch::Computer => &rune_theme_opencode::icons::CUBE,
+        PaletteSearch::Home | PaletteSearch::Folder => &crate::lucide::FOLDER,
+        PaletteSearch::Computer => &crate::lucide::HARD_DRIVE,
     }
 }
 
@@ -668,13 +668,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
                 .color(k.c.text_muted),
         )
         .child(
-            icon(&rune_theme_opencode::icons::CHEVRON_GRABBER_VERTICAL, 12.0).color(k.c.icon_faint),
+            icon(&crate::lucide::CHEVRONS_UP_DOWN, 12.0).color(k.c.icon_faint),
         );
     let mut field = TextInput::new(&palette.edit)
         .plain()
         .width(None)
         .height(38.0)
-        .leading_icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS)
+        .leading_icon(&crate::lucide::SEARCH)
         .placeholder(palette.mode.placeholder());
     if !palette.edit.text.is_empty() {
         field = field.clear_button().on_action(|s: &mut Ui, tx: &mut Tx| {
@@ -746,7 +746,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
                 move |s: &mut Ui, tx: &mut Tx| run_match(s, tx, &query, mode, index)
             })
             .children(matches!(item.entry, Entry::Setting(_)).then(|| {
-                icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 16.0).color(k.c.icon_muted)
+                icon(&crate::lucide::SETTINGS, 16.0).color(k.c.icon_muted)
             }))
             .child(
                 text(item.label.clone())

@@ -1,6 +1,6 @@
 use rune::{Cx, El, TextEdit, el, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, PopupItem, PopupList, TextInput};
-use rune_theme_opencode::icons;
+use crate::lucide;
 
 use tally_core::config::TypingMode;
 use tally_core::location::Location;
@@ -69,7 +69,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             tally_core::config::ToolbarItem::Sidebar => {
                 if config.appearance.show_sidebar_button {
                     bar.child(
-                        IconButton::new(&icons::SIDEBAR)
+                        IconButton::new(&lucide::PANEL_LEFT)
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Toggle sidebar")
                             .shortcut("F9")
@@ -82,7 +82,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 }
             }
             tally_core::config::ToolbarItem::Back => bar.child(
-                IconButton::new(&icons::OUTLINE_ARROW_LEFT)
+                IconButton::new(&lucide::ARROW_LEFT)
                     .variant(IconButtonVariant::GhostMuted)
                     .help("Back")
                     .shortcut("Alt+Left")
@@ -91,7 +91,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     .build(k),
             ),
             tally_core::config::ToolbarItem::Forward => bar.child(
-                IconButton::new(&icons::OUTLINE_ARROW_RIGHT)
+                IconButton::new(&lucide::ARROW_RIGHT)
                     .variant(IconButtonVariant::GhostMuted)
                     .help("Forward")
                     .shortcut("Alt+Right")
@@ -102,7 +102,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             tally_core::config::ToolbarItem::Parent => {
                 if config.appearance.show_parent_button {
                     bar.child(
-                        IconButton::new(&icons::ARROW_UP)
+                        IconButton::new(&lucide::ARROW_UP)
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Parent folder")
                             .shortcut("Alt+Up")
@@ -126,7 +126,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     bar.child(search_field(s, k))
                 } else {
                     bar.child(
-                        IconButton::new(&icons::MAGNIFYING_GLASS)
+                        IconButton::new(&lucide::SEARCH)
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Search files")
                             .shortcut("Ctrl+F")
@@ -142,7 +142,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             tally_core::config::ToolbarItem::NewFolder => {
                 if config.appearance.show_new_folder_button {
                     bar.child(
-                        IconButton::new(&icons::FOLDER_ADD_LEFT)
+                        IconButton::new(&lucide::FOLDER_PLUS)
                             .variant(IconButtonVariant::GhostMuted)
                             .help("New folder")
                             .shortcut("Ctrl+Shift+N")
@@ -156,7 +156,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             tally_core::config::ToolbarItem::EmptyTrash => {
                 if pane.location.is_trash() {
                     bar.child(
-                        IconButton::new(&icons::TRASH)
+                        IconButton::new(&lucide::TRASH_2)
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Empty Trash")
                             .disabled(pane.entries.is_empty())
@@ -197,7 +197,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 if visible {
                     let busy = s.jobs.iter().any(|j| j.running);
                     bar.child(
-                        IconButton::new(&icons::TASK)
+                        IconButton::new(&lucide::LIST_CHECKS)
                             .variant(if busy {
                                 IconButtonVariant::Neutral
                             } else {
@@ -221,7 +221,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             tally_core::config::ToolbarItem::Preview => {
                 if s.chooser.is_none() || crate::view::preview_fits(s) {
                     bar.child(
-                        IconButton::new(&icons::LAYOUT_RIGHT)
+                        IconButton::new(&lucide::PANEL_RIGHT)
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Toggle preview")
                             .shortcut("F8")
@@ -269,7 +269,7 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
     if let Some(edit) = s.location_edit.as_ref() {
         let field = TextInput::new(edit)
             .placeholder("Type a path or location")
-            .leading_icon(&icons::FOLDER)
+            .leading_icon(&lucide::FOLDER)
             .on_edit(|s: &mut Ui| s.location_edit.as_mut().unwrap())
             .on_submit(|s: &mut Ui, _| commit_location(s))
             .on_key(|s: &mut Ui, ev, _| match &ev.key {
@@ -354,7 +354,7 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                 crate::browser::theme_glyph(
                     s,
                     &crate::browser::CHEVRON_NAMES,
-                    &icons::OUTLINE_CHEVRON_RIGHT,
+                    &lucide::CHEVRON_RIGHT,
                     CRUMB_CHEVRON,
                     k.c.icon_muted,
                 )
@@ -394,10 +394,10 @@ fn search_field(s: &Ui, k: &Kit) -> El {
     };
     TextInput::new(&s.search_edit)
         .placeholder(placeholder)
-        .leading_icon(&icons::MAGNIFYING_GLASS)
+        .leading_icon(&lucide::SEARCH)
         .clear_button()
         .trailing(
-            IconButton::new(&icons::FILE_TREE)
+            IconButton::new(&lucide::FOLDER_TREE)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .pressed(s.search_scope == TypingMode::Search)
@@ -571,7 +571,7 @@ fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {
             s.navigate(tally_core::location::Location::Trash);
             s.pending_select = reveal.clone();
         })
-        .child(rune::icon(&icons::TRASH, 12.0).color(k.c.text_base))
+        .child(rune::icon(&lucide::TRASH_2, 12.0).color(k.c.text_base))
         .child(
             text(note.text.clone())
                 .font(k.ty.text_xsmall)

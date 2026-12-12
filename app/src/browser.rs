@@ -1339,7 +1339,7 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
         .h_full()
         .center()
         .gap(8.0)
-        .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 36.0))
+        .child(rune::icon(&crate::lucide::FOLDER, 36.0))
         .child(text(message).font(k.ty.ui).color(k.c.text_muted))
 }
 
@@ -1581,7 +1581,7 @@ fn miller_row(
         r.child(theme_glyph(
             s,
             &CHEVRON_NAMES,
-            &rune_theme_opencode::icons::OUTLINE_CHEVRON_RIGHT,
+            &crate::lucide::CHEVRON_RIGHT,
             MILLER_CHEVRON,
             if selected {
                 k.c.text_base
@@ -1720,7 +1720,7 @@ fn archive_banner(_s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
             .items_center()
             .fill(k.c.layer_01)
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-            .child(rune::icon(&rune_theme_opencode::icons::ARCHIVE, 16.0))
+            .child(rune::icon(&crate::lucide::ARCHIVE, 16.0))
             .child(
                 text(label)
                     .font(k.ty.text_small)

@@ -9,7 +9,7 @@ use rune_kit::{
     SegmentedControl, ShortcutRecorderState, Slider, State, Switch, TextInput, headless,
     shortcut_rejection_message,
 };
-use rune_theme_opencode::icons;
+use crate::lucide;
 
 use tally_core::config::{
     ActivationMode, ColorScheme, Config, DateFormat, Density, DropAction, FilenameTruncation,
@@ -93,28 +93,16 @@ const TABS: &[(&str, &str)] = &[
     ("Advanced", "IPC and logging"),
 ];
 
-static APPEARANCE_ICON: rune::Icon = rune::Icon {
-    name: "appearance",
-    view: 16.0,
-    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor"/><path d="M8 2.5A5.5 5.5 0 0 1 8 13.5Z" fill="currentColor"/>"#,
-};
-
-static KEYBOARD_ICON: rune::Icon = rune::Icon {
-    name: "keyboard",
-    view: 16.0,
-    body: r#"<rect x="1.5" y="4" width="13" height="8" rx="1.5" stroke="currentColor"/><path d="M4 6.5H4.5M6.5 6.5H7M9 6.5H9.5M11.5 6.5H12M5.5 9.5H10.5" stroke="currentColor" stroke-linecap="round"/>"#,
-};
-
 const TAB_ICONS: &[&rune::Icon] = &[
-    &icons::SETTINGS_GEAR,
-    &APPEARANCE_ICON,
-    &icons::LAYOUT_LEFT_PARTIAL,
-    &crate::menus::GRID_VIEW,
-    &icons::OUTLINE_LIST_CHANGELOG,
-    &icons::OUTLINE_PHOTO,
-    &icons::FOLDER,
-    &KEYBOARD_ICON,
-    &icons::SLIDERS,
+    &lucide::SETTINGS,
+    &lucide::SUN_MOON,
+    &lucide::PANEL_LEFT,
+    &lucide::LAYOUT_GRID,
+    &lucide::LIST,
+    &lucide::IMAGE,
+    &lucide::FOLDER,
+    &lucide::KEYBOARD,
+    &lucide::SLIDERS_HORIZONTAL,
 ];
 
 #[derive(Clone)]
@@ -229,7 +217,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                 let mut input = TextInput::new(&settings.search)
                     .width(None)
                     .placeholder("Search settings")
-                    .leading_icon(&icons::MAGNIFYING_GLASS)
+                    .leading_icon(&lucide::SEARCH)
                     .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().search);
                 if !settings.search.text.is_empty() {
                     input = input.clear_button().on_action(|s: &mut Ui, tx| {
@@ -368,7 +356,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         ButtonVariant::GhostMuted
     })
     .control_size(ControlSize::Small)
-    .icon(&icons::OUTLINE_RESET)
+    .icon(&lucide::ROTATE_CCW)
     .on_press(move |s: &mut Ui| {
         let Some(state) = s.settings.as_mut() else {
             return;
@@ -397,7 +385,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         .child(el().grow(1.0))
         .child(restore)
         .child(
-            IconButton::new(&icons::CLOSE)
+            IconButton::new(&lucide::X)
                 .variant(IconButtonVariant::GhostMuted)
                 .help("Close settings")
                 .shortcut("Esc")
@@ -1044,7 +1032,7 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             ToolbarItem::Preview => "Preview",
         };
         let item = *item;
-        let up = IconButton::new(&icons::ARROW_UP)
+        let up = IconButton::new(&lucide::ARROW_UP)
             .variant(IconButtonVariant::GhostMuted)
             .help("Move up")
             .disabled(index == 0)
@@ -1056,7 +1044,7 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 })
             })
             .build(k);
-        let down = IconButton::new(&icons::ARROW_DOWN_TO_LINE)
+        let down = IconButton::new(&lucide::ARROW_DOWN_TO_LINE)
             .variant(IconButtonVariant::GhostMuted)
             .help("Move down")
             .disabled(index + 1 >= order.len())
@@ -1458,7 +1446,7 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             .py(ROW_PY)
             .gap(6.0);
         let mut buttons = row().items_center().gap(2.0);
-        let mut left = IconButton::new(&icons::ARROW_LEFT)
+        let mut left = IconButton::new(&lucide::ARROW_LEFT)
             .variant(IconButtonVariant::GhostMuted)
             .help("Move left");
         left = if position > 0 {
@@ -1466,7 +1454,7 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         } else {
             left.state(State::Disabled)
         };
-        let mut right = IconButton::new(&icons::ARROW_RIGHT)
+        let mut right = IconButton::new(&lucide::ARROW_RIGHT)
             .variant(IconButtonVariant::GhostMuted)
             .help("Move right");
         right = if position + 1 < order.len() {
@@ -1774,7 +1762,7 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         let show_reset = customized && default.is_some();
         let reset_id = command.id;
         let reset_default = default.clone();
-        let reset = IconButton::new(&icons::OUTLINE_ROTATE_CLOCKWISE)
+        let reset = IconButton::new(&lucide::ROTATE_CCW)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .help("Reset to default shortcut")
@@ -1857,7 +1845,7 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         }
         control = control.child(recorder_el);
         if saved {
-            control = control.child(rune::icon(&icons::CHECK_SMALL, 16.0).color(k.c.success.fg));
+            control = control.child(rune::icon(&lucide::CHECK, 16.0).color(k.c.success.fg));
         }
         if let Some(rejection) = recorder.rejection() {
             let copy = match (&owner, recorder.refused()) {
@@ -2064,7 +2052,7 @@ fn interface_stepper(k: &Kit, scale: f32) -> El {
         .gap(4.0)
         .items_center()
         .child(
-            IconButton::new(&icons::MINUS)
+            IconButton::new(&lucide::MINUS)
                 .variant(IconButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .help("Smaller")
@@ -2079,7 +2067,7 @@ fn interface_stepper(k: &Kit, scale: f32) -> El {
                 .child(text(label).font(k.ty.ui_medium).color(k.c.text_base)),
         )
         .child(
-            IconButton::new(&icons::PLUS)
+            IconButton::new(&lucide::PLUS)
                 .variant(IconButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .help("Larger")

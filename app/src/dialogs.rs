@@ -5,7 +5,8 @@ use rune_kit::{
     Button, ButtonVariant, Callout, Checkbox, DescriptionList, Dialog, Kit, ListRow,
     SegmentedControl, TextInput,
 };
-use rune_theme_opencode::{file_icons, icons};
+use crate::lucide;
+use rune_theme_opencode::file_icons;
 
 use tally_core::archive::{ArchiveFormat, Compression};
 use tally_core::entry::{format_size, format_time};
@@ -802,7 +803,7 @@ fn app_icon_el(s: &Ui, name: Option<&str>) -> El {
         }
     }
     el().size(APP_ICON, APP_ICON)
-        .child(rune::icon(&icons::TERMINAL, APP_ICON - 4.0))
+        .child(rune::icon(&lucide::SQUARE_TERMINAL, APP_ICON - 4.0))
 }
 
 fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
@@ -815,7 +816,7 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
 
     let search = TextInput::new(&s.open_with_filter)
         .placeholder("Search applications")
-        .leading_icon(&icons::MAGNIFYING_GLASS)
+        .leading_icon(&lucide::SEARCH)
         .autofocus()
         .on_edit(|s: &mut Ui| &mut s.open_with_filter)
         .on_change(|s: &mut Ui, _| s.open_with_selected = 0)
@@ -897,7 +898,7 @@ fn scripts(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, paths: &[PathBuf]) {
             rows = rows.child(
                 ListRow::new(label.clone())
                     .key(format!("script-{label}"))
-                    .leading(rune::icon(&icons::TERMINAL, APP_ICON - 4.0))
+                    .leading(rune::icon(&lucide::SQUARE_TERMINAL, APP_ICON - 4.0))
                     .on_press(move |s: &mut Ui| {
                         actions::run_custom_script(s, script.clone(), paths.clone());
                         s.dialog = None;

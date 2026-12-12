@@ -1,7 +1,8 @@
 use rune::{Cx, El, ScrollSpec, col, el, row, text};
 use rune_kit::shell::{SplitPane, TabItem, TabOverflow, TabStrip};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
-use rune_theme_opencode::{icons, kit};
+use crate::lucide;
+use rune_theme_opencode::kit;
 
 use tally_core::config::ColorScheme;
 
@@ -63,7 +64,7 @@ pub fn tab_bar_shown(s: &Ui) -> bool {
 }
 
 pub fn window_close(k: &Kit) -> El {
-    IconButton::new(&icons::CLOSE)
+    IconButton::new(&lucide::X)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .help("Close window")
@@ -102,21 +103,44 @@ const LIGHT_TEXT_FAINT: &str = "#767679";
 
 pub fn base_kit(dark: bool) -> &'static Kit {
     use std::sync::OnceLock;
+    static DARK: OnceLock<Kit> = OnceLock::new();
     static LIGHT: OnceLock<Kit> = OnceLock::new();
-    if dark {
-        return kit(true);
-    }
-    LIGHT.get_or_init(|| {
-        let mut k = kit(false).clone();
-        let c = |hex: &str| rune::color::hex(hex).unwrap();
-        k.c.bg_deep = c(LIGHT_BG_DEEP);
-        k.c.bg_base = c(LIGHT_BG_BASE);
-        k.c.layer_01 = c(LIGHT_LAYER_01);
-        k.c.hover = c(LIGHT_HOVER);
-        k.c.pressed = c(LIGHT_PRESSED);
-        k.c.text_faint = c(LIGHT_TEXT_FAINT);
+    let cell = if dark { &DARK } else { &LIGHT };
+    cell.get_or_init(|| {
+        let mut k = kit(dark).clone();
+        k.glyph = lucide_glyphs();
+        if !dark {
+            let c = |hex: &str| rune::color::hex(hex).unwrap();
+            k.c.bg_deep = c(LIGHT_BG_DEEP);
+            k.c.bg_base = c(LIGHT_BG_BASE);
+            k.c.layer_01 = c(LIGHT_LAYER_01);
+            k.c.hover = c(LIGHT_HOVER);
+            k.c.pressed = c(LIGHT_PRESSED);
+            k.c.text_faint = c(LIGHT_TEXT_FAINT);
+        }
         k
     })
+}
+
+fn lucide_glyphs() -> rune_kit::Glyphs {
+    rune_kit::Glyphs {
+        check: &lucide::CHECK,
+        check_small: &lucide::CHECK,
+        chevron_down: &lucide::CHEVRON_DOWN,
+        chevron_up: &lucide::CHEVRON_UP,
+        caret_right: &lucide::CHEVRON_RIGHT,
+        triangle_down: &lucide::CHEVRON_DOWN,
+        triangle_right: &lucide::CHEVRON_RIGHT,
+        close: &lucide::X,
+        clear: &lucide::CIRCLE_X,
+        copy: &lucide::COPY,
+        search: &lucide::SEARCH,
+        lock: &lucide::LOCK,
+        eye: &lucide::EYE,
+        eye_off: &lucide::EYE_OFF,
+        circle_x: &lucide::CIRCLE_X,
+        dash: &lucide::MINUS,
+    }
 }
 
 fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
@@ -401,11 +425,11 @@ fn tab_bar(s: &Ui, k: &Kit) -> El {
         .enumerate()
         .map(|(i, tab)| {
             TabItem::new(i.to_string(), tab.title())
-                .icon(&icons::FOLDER)
+                .icon(&lucide::FOLDER)
                 .closable(config.appearance.show_close_buttons && s.tabs.len() > 1)
         })
         .collect();
-    let add = IconButton::new(&icons::PLUS)
+    let add = IconButton::new(&lucide::PLUS)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .help("New tab")
@@ -591,7 +615,7 @@ fn operations_popover(s: &Ui, k: &Kit) -> El {
                     .color(k.c.text_base),
             )
             .child(
-                IconButton::new(&icons::CLOSE)
+                IconButton::new(&lucide::X)
                     .variant(IconButtonVariant::GhostMuted)
                     .help("Close")
                     .on_press(|s: &mut Ui| s.operations_open = false)
