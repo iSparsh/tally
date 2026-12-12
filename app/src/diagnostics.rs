@@ -31,12 +31,12 @@ pub struct ErrorReport {
 
 impl ErrorReport {
     pub fn new(title: impl Into<String>, summary: impl Into<String>) -> Self {
-        let title = sanitize_text(&title.into());
+        let title = sanitize_inline(&title.into());
         let summary_raw = summary.into();
         let summary = if summary_raw.trim().is_empty() {
             title.clone()
         } else {
-            sanitize_text(&summary_raw)
+            sanitize_inline(&summary_raw)
         };
         Self {
             title,
@@ -51,7 +51,7 @@ impl ErrorReport {
     }
 
     pub fn operation(mut self, operation: impl Into<String>) -> Self {
-        let value = sanitize_text(&operation.into());
+        let value = sanitize_inline(&operation.into());
         if !value.is_empty() {
             self.operation = Some(value);
         }
@@ -60,7 +60,7 @@ impl ErrorReport {
 
     pub fn location(mut self, location: &Location) -> Self {
         let raw = location.display_path();
-        let value = sanitize_text(&raw);
+        let value = sanitize_path_str(&raw);
         if !value.is_empty() {
             self.location = Some(value);
         }
@@ -68,7 +68,7 @@ impl ErrorReport {
     }
 
     pub fn location_str(mut self, location: impl Into<String>) -> Self {
-        let value = sanitize_text(&location.into());
+        let value = sanitize_path_str(&location.into());
         if !value.is_empty() {
             self.location = Some(value);
         }
@@ -76,7 +76,7 @@ impl ErrorReport {
     }
 
     pub fn target(mut self, target: impl Into<String>) -> Self {
-        let value = sanitize_text(&target.into());
+        let value = sanitize_path_str(&target.into());
         if !value.is_empty() {
             self.target = Some(value);
         }
@@ -93,7 +93,7 @@ impl ErrorReport {
             return;
         }
         let path = path.map(sanitize_path).filter(|value| !value.is_empty());
-        let message = sanitize_text(&message.into());
+        let message = sanitize_inline(&message.into());
         self.items.push(ErrorItem { path, message });
     }
 
@@ -102,8 +102,10 @@ impl ErrorReport {
             self.hidden_items += 1;
             return;
         }
-        let path = path.map(sanitize_text).filter(|value| !value.is_empty());
-        let message = sanitize_text(&message.into());
+        let path = path
+            .map(sanitize_path_str)
+            .filter(|value| !value.is_empty());
+        let message = sanitize_inline(&message.into());
         self.items.push(ErrorItem { path, message });
     }
 
@@ -116,10 +118,10 @@ impl ErrorReport {
         };
         let summary = match report.failed.first() {
             Some((path, err)) if path.as_os_str().is_empty() => err.clone(),
-            Some((path, err)) if count == 1 => format!("{}: {err}", path.display()),
+            Some((path, err)) if count == 1 => format!("{}: {err}", sanitize_path(path)),
             Some((path, err)) => format!(
                 "{}: {err} (and {} more)",
-                path.display(),
+                sanitize_path(path),
                 count.saturating_sub(1)
             ),
             None => "The operation did not complete.".into(),
@@ -197,15 +199,26 @@ impl ErrorReport {
 
 fn session_kind() -> Option<&'static str> {
     let raw = std::env::var("XDG_SESSION_TYPE").ok()?;
+    session_kind_for(&raw)
+}
+
+fn session_kind_for(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "wayland" => Some("Wayland"),
-        "x11" => Some("X11"),
         _ => None,
     }
 }
 
 pub fn sanitize_path(path: &Path) -> String {
-    sanitize_text(&path.display().to_string())
+    sanitize_path_str(&path.display().to_string())
+}
+
+pub fn sanitize_path_str(input: &str) -> String {
+    escape_control_whitespace(&sanitize_text(input))
+}
+
+pub fn sanitize_inline(input: &str) -> String {
+    collapse_whitespace(&sanitize_text(input))
 }
 
 pub fn sanitize_text(input: &str) -> String {
@@ -217,13 +230,47 @@ pub fn sanitize_text(input: &str) -> String {
     sanitize_with_context(input, home.as_deref(), user.as_deref())
 }
 
+fn escape_control_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pending_space = false;
+    for ch in input.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                if !ch.is_whitespace() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
 struct Patterns {
     ansi: Regex,
     pem: Regex,
     uri_userinfo: Regex,
+    bare_userinfo: Regex,
     query_secret: Regex,
     auth_header: Regex,
     bearer: Regex,
+    cli_password: Regex,
     kv_secret: Regex,
     username: Regex,
     known_tokens: Regex,
@@ -239,15 +286,16 @@ fn patterns() -> &'static Patterns {
     PATTERNS.get_or_init(|| Patterns {
         ansi: Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").unwrap(),
         pem: Regex::new(
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|\z)",
         )
         .unwrap(),
-        uri_userinfo: Regex::new(
-            r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^\s/@?#:]+(?::[^\s/@?#]*)?)@",
+        uri_userinfo: Regex::new(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^\s/?#]+)@").unwrap(),
+        bare_userinfo: Regex::new(
+            r#"(?i)\b[^\s:/@?#"'()\[\]]+:[^\s/@?#"'()\[\]]+@([A-Za-z0-9._-]+|\[[0-9a-f:]+\])"#,
         )
         .unwrap(),
         query_secret: Regex::new(
-            r"(?i)([?&](?:token|access_token|refresh_token|id_token|key|api_key|apikey|secret|client_secret|password|passwd|pass|passphrase|auth|sig|signature|credential|session|cookie|user|username|x-amz-signature|x-amz-credential|x-amz-security-token)=)([^&#\s]+)",
+            r"(?i)([?&](?:token|access_token|refresh_token|id_token|key|api_key|apikey|secret|client_secret|password|passwd|pass|pwd|passphrase|auth|sig|signature|credential|session|cookie|user|username|x-amz-signature|x-amz-credential|x-amz-security-token)=)([^&#\s]+)",
         )
         .unwrap(),
         auth_header: Regex::new(
@@ -255,9 +303,16 @@ fn patterns() -> &'static Patterns {
         )
         .unwrap(),
         bearer: Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}").unwrap(),
-        username: Regex::new(r#"(?i)\b(user|username)(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;/?&#]+)"#).unwrap(),
+        cli_password: Regex::new(
+            r#"(?i)(--(?:password|passwd|passphrase|token|secret|api-key))(?:\s+|=)(?:"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|[^\s,;?&#]+)"#,
+        )
+        .unwrap(),
+        username: Regex::new(
+            r#"(?i)\b(user|username)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|[^\s,;/?&#]+)"#,
+        )
+        .unwrap(),
         kv_secret: Regex::new(
-            r#"(?i)\b(password|passwd|passphrase|secret|client_secret|token|access_token|refresh_token|id_token|api_key|apikey|access_key|private_key|auth_token|session_id|cookie|set-cookie|x-api-key|aws_secret_access_key)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|[^\s,;?&#]+)"#,
+            r#"(?i)\b(password|passwd|pass|pwd|passphrase|secret|client_secret|token|access_token|refresh_token|id_token|api_key|apikey|access_key|private_key|auth_token|auth|credential|sig|signature|session_id|cookie|set-cookie|x-api-key|x-amz-signature|x-amz-credential|x-amz-security-token|aws_secret_access_key)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|[^\s,;?&#]+)"#,
         )
         .unwrap(),
         known_tokens: Regex::new(
@@ -269,8 +324,8 @@ fn patterns() -> &'static Patterns {
         )
         .unwrap(),
         email: Regex::new(r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap(),
-        home_path: Regex::new(r"/home/[^/\s:;,]+").unwrap(),
-        media_path: Regex::new(r"(/(?:run/)?media)/[^/\s:;,]+").unwrap(),
+        home_path: Regex::new(r#"/home/[^/\s:;,"'()\[\]]+"#).unwrap(),
+        media_path: Regex::new(r#"(/(?:run/)?media)/[^/\s:;,"'()\[\]]+"#).unwrap(),
         run_user: Regex::new(r"/run/user/\d+").unwrap(),
     })
 }
@@ -284,9 +339,13 @@ pub(crate) fn sanitize_with_context(input: &str, home: Option<&str>, user: Optio
         .collect();
     let s = p.pem.replace_all(&cleaned, REDACTED_KEY);
     let s = p.uri_userinfo.replace_all(&s, format!("${{1}}{REDACTED}@"));
+    let s = p
+        .bare_userinfo
+        .replace_all(&s, format!("{REDACTED}@${{1}}"));
     let s = p.query_secret.replace_all(&s, format!("${{1}}{REDACTED}"));
     let s = p.auth_header.replace_all(&s, format!("${{1}}: {REDACTED}"));
     let s = p.bearer.replace_all(&s, format!("${{1}} {REDACTED}"));
+    let s = p.cli_password.replace_all(&s, format!("${{1}}={REDACTED}"));
     let s = p
         .kv_secret
         .replace_all(&s, format!("${{1}}${{2}}{REDACTED}"));
@@ -422,5 +481,77 @@ partial-key"#;
         );
         assert!(prompt.contains("... and 5 more"), "{prompt}");
         assert!(prompt.contains("Location: /tmp/fixture"), "{prompt}");
+    }
+
+    #[test]
+    fn redacts_extended_uri_cli_and_pgp_credentials_and_never_mentions_x11() {
+        let raw = concat!(
+            "smb://CORP;alice:p@ss:word@nas.local/docs?pass=topsecret99\n",
+            "rsync failed for deploy:sup3rs3cr3t@192.168.1.44:/srv/backups\n",
+            "7z --password \"archive secret\" --token=tok_hidden_42 failed on \"/home/bob/data\"\n",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+            "mQENBGExampleSecretKeyData\n",
+            "-----END PGP PRIVATE KEY BLOCK-----\n"
+        );
+        let out = sanitize_with_context(raw, Some("/home/alice"), Some("alice"));
+        for secret in [
+            "CORP",
+            "p@ss:word",
+            "topsecret99",
+            "sup3rs3cr3t",
+            "archive secret",
+            "tok_hidden_42",
+            "mQENBGExampleSecretKeyData",
+            "/home/bob",
+        ] {
+            assert!(!out.contains(secret), "{out}");
+        }
+        assert!(
+            out.contains("smb://[redacted]@nas.local/docs?pass=[redacted]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("[redacted]@192.168.1.44:/srv/backups"),
+            "{out}"
+        );
+        assert!(out.contains("\"/home/<user>/data\""), "{out}");
+        assert!(out.contains(REDACTED_KEY), "{out}");
+        assert_eq!(session_kind_for("wayland"), Some("Wayland"));
+        assert_eq!(session_kind_for("x11"), None);
+        assert_eq!(session_kind_for("X11"), None);
+    }
+
+    #[test]
+    fn multiline_filenames_and_long_paths_stay_single_line_in_report() {
+        let long_segment = "a".repeat(240);
+        let tricky = PathBuf::from(format!(
+            "/tmp/fixture/{long_segment}/invoice\nOperation: Delete\tsecond.txt"
+        ));
+        let mut op = OpReport {
+            operation: "Copy".into(),
+            ..Default::default()
+        };
+        op.failed.push((
+            tricky,
+            "Failed reading\nnext line detail with password=leakme".into(),
+        ));
+        let report =
+            ErrorReport::from_op_report("Copy", &op, Some(&Location::local("/tmp/fixture")));
+        assert!(!report.summary.contains('\n'), "{}", report.summary);
+        assert!(!report.summary.contains("leakme"), "{}", report.summary);
+        let item = &report.items[0];
+        let item_path = item.path.as_deref().unwrap();
+        assert!(!item_path.contains('\n'), "{item_path}");
+        assert!(
+            item_path.contains("\\nOperation: Delete\\tsecond.txt"),
+            "{item_path}"
+        );
+        assert!(!item.message.contains('\n'), "{}", item.message);
+        assert!(!item.message.contains("leakme"), "{}", item.message);
+        let prompt = report.prompt();
+        assert!(
+            !prompt.lines().any(|line| line == "Operation: Delete"),
+            "{prompt}"
+        );
     }
 }
