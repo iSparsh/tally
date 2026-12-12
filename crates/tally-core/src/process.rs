@@ -122,7 +122,10 @@ pub fn spawn_detached(command: &mut Command) -> Result<()> {
         })
         .context("the program could not be tracked")?;
     let child = command.spawn().context("the program could not start")?;
-    let _ = sender.send(child);
+    if let Err(error) = sender.send(child) {
+        let mut child = error.0;
+        let _ = child.wait();
+    }
     Ok(())
 }
 
