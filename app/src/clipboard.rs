@@ -153,9 +153,11 @@ fn uri_list_files(data: &[u8]) -> Option<Vec<PathBuf>> {
 }
 
 pub fn paste(s: &mut Ui, tx: &mut Tx) {
+    let pane_id = s.pane().id;
     let location = s.pane().location.clone();
+    let current = move |ui: &Ui| ui.pane().id == pane_id && ui.pane().location == location;
     tx.read_clipboard_format(GNOME, move |s: &mut Ui, data, tx| {
-        if s.pane().location != location {
+        if !current(s) {
             return;
         }
         if let Some(data) = data {
@@ -167,7 +169,7 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
             return;
         }
         tx.read_clipboard(move |s: &mut Ui, content, tx| {
-            if s.pane().location != location {
+            if !current(s) {
                 return;
             }
             let offered = content.offered_types();
@@ -177,11 +179,10 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
             if format.is_some() || !content.files().is_empty() {
                 let cut_mime = offered.iter().any(|mime| mime == KDE);
                 let fallback = format.is_none().then(|| content.files().to_vec());
-                let target = location.clone();
                 tx.read_clipboard_format(
                     format.unwrap_or(URI_LIST),
                     move |s: &mut Ui, data, tx| {
-                        if s.pane().location != target {
+                        if !current(s) {
                             return;
                         }
                         let Some(paths) = data.as_deref().map_or(fallback, uri_list_files) else {
@@ -190,7 +191,7 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                         };
                         if cut_mime {
                             tx.read_clipboard_format(KDE, move |s: &mut Ui, data, _| {
-                                if s.pane().location == target {
+                                if current(s) {
                                     paste_files(s, paths, data.as_deref() == Some(b"1"));
                                 }
                             });
@@ -202,7 +203,7 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                 return;
             }
             if let Some(image) = content.image() {
-                let Some(parent) = location.native_path().map(Path::to_path_buf) else {
+                let Some(parent) = s.pane().location.native_path().map(Path::to_path_buf) else {
                     actions::toast(s, "Paste needs a local folder", None);
                     return;
                 };
