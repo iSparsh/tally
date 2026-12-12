@@ -482,7 +482,7 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.choice(
         "When typing",
@@ -505,7 +505,7 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.choice(
         "When dropping files",
@@ -530,7 +530,7 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.toggle(
         "Browse archives in Tally",
@@ -574,7 +574,7 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
 
     p.section("Tabs and windows");
@@ -732,7 +732,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.choice(
         "Accent",
@@ -760,7 +760,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.section("Size");
     p.choice(
@@ -870,7 +870,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
 
     p.section("Toolbar");
@@ -1103,7 +1103,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.choice(
         "Density",
@@ -1122,7 +1122,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.toggle(
         "Remember view per folder",
@@ -1215,7 +1215,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.choice(
         "Long names",
@@ -1238,7 +1238,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.choice(
         "Dates",
@@ -1261,7 +1261,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.choice(
         "Clock",
@@ -1284,7 +1284,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.toggle(
         "Size caption",
@@ -1529,7 +1529,7 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.toggle(
         "Video frames",
@@ -1637,7 +1637,7 @@ fn chooser(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.choice(
         "Picker view",
@@ -1660,7 +1660,7 @@ fn chooser(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 }
             })
         })
-        .build(k),
+        .build(segment_kit(k)),
     );
     p.toggle(
         "Preview in pickers",
@@ -2198,6 +2198,12 @@ fn commit_log_level(s: &mut Ui) {
     }
 }
 
+pub fn command_keycaps(config: &Config, command: &actions::Command) -> Vec<String> {
+    effective_shortcut(config, command)
+        .map(|shortcut| shortcut.keycaps())
+        .unwrap_or_default()
+}
+
 fn effective_shortcut(config: &Config, command: &actions::Command) -> Option<Shortcut> {
     match config.keybinds.get(command.id) {
         Some(bindings) => bindings.first().and_then(|value| value.parse().ok()),
@@ -2529,4 +2535,22 @@ fn recorder_hint(k: &Kit, key: String, cap: &str, label: &str) -> El {
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted),
         )
+}
+
+fn segment_kit(k: &Kit) -> &Kit {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    if !k.dark {
+        return k;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<usize, &'static Kit>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    cache.entry(k as *const Kit as usize).or_insert_with(|| {
+        let mut lifted = k.clone();
+        lifted.c.bg_base = k.c.layer_03;
+        Box::leak(Box::new(lifted))
+    })
 }

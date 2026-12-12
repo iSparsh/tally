@@ -100,10 +100,6 @@ const LIGHT_HOVER: &str = "#16161e0d";
 const LIGHT_PRESSED: &str = "#16161e17";
 const LIGHT_TEXT_FAINT: &str = "#767679";
 
-pub fn chrome_kit(s: &Ui) -> &'static Kit {
-    themed_kit(s.services.config().appearance.accent.as_deref(), true)
-}
-
 fn themed_kit(accent: Option<&str>, dark: bool) -> &'static Kit {
     match accent {
         Some(accent) if !accent.is_empty() => accent_kit(accent, dark),
@@ -413,7 +409,14 @@ fn settings_overlay(
         .size(width, height)
         .radius(k.radius.xl)
         .clip_rounded(k.radius.xl)
-        .border(1.0, k.c.border_muted)
+        .border(
+            1.0,
+            if k.dark {
+                k.c.border_base
+            } else {
+                k.c.border_muted
+            },
+        )
         .child(panel);
     layer.push(k.elevate(panel, &k.elevation.overlay).absolute(
         ((s.window_size[0] - width) / 2.0).max(0.0),

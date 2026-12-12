@@ -45,6 +45,7 @@ const COUNTER_PAD_X: f32 = 6.0;
 const TITLE_PAD_X: f32 = 12.0;
 const TITLE_PAD_Y: f32 = 6.0;
 const TITLE_TOP: f32 = 16.0;
+const BAR_LIFT: f32 = 24.0;
 const SCRIM_ALPHA: f32 = 0.82;
 const ARTWORK_PX: u32 = 512;
 const TEXT_MAX_BYTES: usize = 512 * 1024;
@@ -539,11 +540,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
     PIXEL_RATIO.store(cx.env().scale.to_bits(), Ordering::Relaxed);
     let k = crate::view::kit_for(s, cx);
     let window = rune::memo::layout_size("tally-root").unwrap_or([1200.0, 800.0]);
+    let window = [window[0], (window[1] - BAR_LIFT).max(0.0)];
     let entry = &glance.entry;
     let facts = facts_snapshot(entry);
     let kind = facts.kind.unwrap_or_else(|| kind_of(entry, None));
     let pdf = kind == Kind::Pdf;
-    let chrome = crate::view::chrome_kit(s);
+    let chrome = k;
     let media = matches!(kind, Kind::Video | Kind::Audio);
     let framed = |body: El, on_key: fn(&mut Ui, &KeyEvent, &mut Tx) -> bool| {
         frame(chrome, body, s, glance, pdf, media, on_key)
@@ -601,8 +603,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
         }
     };
     Some(
-        root.child(title(chrome, entry))
-            .transition(pop_transition(k)),
+        el().key("glance-area")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h(window[1])
+            .child(
+                root.child(title(chrome, entry))
+                    .transition(pop_transition(k)),
+            ),
     )
 }
 

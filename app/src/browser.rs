@@ -27,6 +27,7 @@ const NAME_MIN_WIDTH: f32 = 180.0;
 const NAME_MAX_WIDTH: f32 = 720.0;
 const BANNER_HEIGHT: f32 = 36.0;
 const BANNER_PAD_X: f32 = 12.0;
+const BANNER_ACTION_GAP: f32 = 12.0;
 const NUMERIC_TRAIL: f32 = 16.0;
 const COLUMN_PRIORITY: [SortKey; 10] = [
     SortKey::Modified,
@@ -753,13 +754,14 @@ fn list_row(
             .as_ref()
             .unwrap_or(&entry.path)
             .parent()
-            .map(|p| p.display().to_string())
+            .map(tally_core::location::display_local)
             .unwrap_or_default();
         r = r.child(
             row()
                 .key("location")
                 .grow(1.0)
                 .min_w(140.0)
+                .pr(ROW_PAD_X)
                 .items_center()
                 .child(
                     text(parent)
@@ -1332,9 +1334,11 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
         SortKey::Group => entry.group(),
         SortKey::Permissions => entry.permissions(),
         SortKey::Location => entry
-            .path
+            .real_path
+            .as_ref()
+            .unwrap_or(&entry.path)
             .parent()
-            .map(|p| p.display().to_string())
+            .map(tally_core::location::display_local)
             .unwrap_or_default(),
         SortKey::Items => entry
             .folder_items
@@ -1730,21 +1734,24 @@ fn trash_banner(pane: &Pane, k: &Kit) -> Option<El> {
         tally_core::entry::format_size(size),
     );
     Some(
-        banner(k, "trash-banner", &crate::lucide::TRASH_2, label)
-            .child(
-                rune_kit::Button::new("Restore")
-                    .variant(rune_kit::ButtonVariant::Ghost)
-                    .help("Put the selected items back where they were")
-                    .disabled(pane.selection.is_empty())
-                    .on_press(|s: &mut Ui| actions::restore_selection(s))
-                    .build(k),
-            )
-            .child(
-                rune_kit::Button::new("Empty Trash")
-                    .variant(rune_kit::ButtonVariant::Ghost)
-                    .on_press(|s: &mut Ui| actions::empty_trash(s))
-                    .build(k),
-            ),
+        banner(k, "trash-banner", &crate::lucide::TRASH_2, label).child(
+            row()
+                .gap(BANNER_ACTION_GAP)
+                .child(
+                    rune_kit::Button::new("Restore")
+                        .variant(rune_kit::ButtonVariant::Neutral)
+                        .help("Put the selected items back where they were")
+                        .disabled(pane.selection.is_empty())
+                        .on_press(|s: &mut Ui| actions::restore_selection(s))
+                        .build(k),
+                )
+                .child(
+                    rune_kit::Button::new("Empty Trash…")
+                        .variant(rune_kit::ButtonVariant::Neutral)
+                        .on_press(|s: &mut Ui| actions::empty_trash(s))
+                        .build(k),
+                ),
+        ),
     )
 }
 

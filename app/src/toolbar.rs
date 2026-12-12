@@ -12,7 +12,8 @@ const DIVIDER_HEIGHT: f32 = 16.0;
 const CRUMB_CHEVRON: f32 = 12.0;
 const STATUS_HEIGHT: f32 = 24.0;
 const STATUS_PAD_X: f32 = 12.0;
-const VIEW_SWITCH_MIN_WIDTH: f32 = 760.0;
+const SCOPE_ICON_SIZE: f32 = 14.0;
+const VIEW_SWITCH_MIN_WIDTH: f32 = 520.0;
 const VIEW_SEGMENT: [f32; 2] = [28.0, 24.0];
 const FREE_SPACE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 use crate::state::{FocusArea, Ui};
@@ -385,26 +386,38 @@ fn search_field(s: &Ui, k: &Kit) -> El {
         TypingMode::Filter => "Filter files…",
         TypingMode::TypeAhead => "Select names…",
     };
+    let recursive = s.search_scope == TypingMode::Search;
+    let accent = k.c.icon_accent;
     TextInput::new(&s.search_edit)
         .placeholder(placeholder)
         .leading_icon(&lucide::SEARCH)
         .clear_button()
         .trailing(
-            IconButton::new(&lucide::FOLDER_TREE)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .pressed(s.search_scope == TypingMode::Search)
-                .help("Include subfolders")
-                .on_press(|s: &mut Ui| {
-                    let next = if s.search_scope == TypingMode::Search {
-                        TypingMode::Filter
-                    } else {
-                        TypingMode::Search
-                    };
-                    actions::set_search_scope(s, next);
-                    s.search_edit.focused = true;
+            IconButton::from_el_with(move |ink| {
+                rune::icon(&lucide::FOLDER_TREE, SCOPE_ICON_SIZE).color(if recursive {
+                    accent
+                } else {
+                    ink
                 })
-                .build(k),
+            })
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .pressed(recursive)
+            .help(if recursive {
+                "Searching subfolders"
+            } else {
+                "Include subfolders"
+            })
+            .on_press(|s: &mut Ui| {
+                let next = if s.search_scope == TypingMode::Search {
+                    TypingMode::Filter
+                } else {
+                    TypingMode::Search
+                };
+                actions::set_search_scope(s, next);
+                s.search_edit.focused = true;
+            })
+            .build(k),
         )
         .on_edit(|s: &mut Ui| &mut s.search_edit)
         .on_change(|s: &mut Ui, _| actions::run_search(s))

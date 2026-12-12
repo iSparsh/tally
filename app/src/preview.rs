@@ -80,14 +80,18 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             );
         }
         let mut summary = vec![breakdown];
-        if files > 0 {
-            summary.push(format_size(
-                selected
-                    .iter()
-                    .filter(|e| !e.is_dir_like())
-                    .map(|e| e.size)
-                    .sum(),
-            ));
+        let total: u64 = selected
+            .iter()
+            .map(|e| {
+                if e.is_dir_like() {
+                    e.folder_size.unwrap_or(0)
+                } else {
+                    e.size
+                }
+            })
+            .sum();
+        if total > 0 {
+            summary.push(format_size(total));
         }
         body = body.child(scroll_body(
             hero(

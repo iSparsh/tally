@@ -36,6 +36,8 @@ static NO_ICON: Icon = Icon::svg(
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"/>"#,
 );
 
+const CONTEXT_MENU_MIN_WIDTH: f32 = 232.0;
+
 fn menu_icon(label: &str) -> Option<&'static Icon> {
     Some(match label {
         "Open" => &NO_ICON,
@@ -413,7 +415,7 @@ fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: 
         .open(true)
         .at(point.x + 2.0, point.y + 2.0)
         .padding(if compact { 2.0 } else { 6.0 })
-        .min_width(200.0)
+        .min_width(CONTEXT_MENU_MIN_WIDTH)
         .inner_border(0.0)
         .on_close(|s: &mut Ui| s.context_menu = None);
     let opens: [(&str, OpenAt); 3] = [
@@ -470,7 +472,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
         .open(true)
         .at(point.x + 2.0, point.y + 2.0)
         .padding(if compact { 2.0 } else { 6.0 })
-        .min_width(200.0)
+        .min_width(CONTEXT_MENU_MIN_WIDTH)
         .inner_border(0.0)
         .on_close(|s: &mut Ui| s.context_menu = None);
     let open_label = if locked {
@@ -563,7 +565,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         .open(true)
         .at(point.x + 2.0, point.y + 2.0)
         .padding(if compact { 2.0 } else { 6.0 })
-        .min_width(200.0)
+        .min_width(CONTEXT_MENU_MIN_WIDTH)
         .inner_border(0.0)
         .on_close(|s: &mut Ui| {
             s.context_menu = None;

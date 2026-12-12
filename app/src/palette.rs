@@ -111,7 +111,7 @@ struct Match {
     label: String,
     detail: String,
     category: String,
-    shortcut: String,
+    shortcut: Vec<String>,
     entry: Entry,
     score: u32,
 }
@@ -167,7 +167,7 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
             label: command.label.to_owned(),
             detail: String::new(),
             category: "Recent".into(),
-            shortcut: command.shortcut.to_owned(),
+            shortcut: crate::settings::command_keycaps(&s.services.config(), command),
             entry: Entry::Command(index),
             score: 3000 - rank as u32,
         });
@@ -177,7 +177,7 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
             label: location.title(),
             detail: located_at(&location),
             category: "Recent".into(),
-            shortcut: String::new(),
+            shortcut: Vec::new(),
             entry: Entry::Navigate(location),
             score: 2900 - rank as u32,
         });
@@ -194,7 +194,7 @@ fn push_paths(s: &Ui, query: &str, out: &mut Vec<Match>) {
             label: path.clone(),
             detail: String::new(),
             category: "Path".into(),
-            shortcut: String::new(),
+            shortcut: Vec::new(),
             entry: Entry::Navigate(Location::from_input(&path, s.pane().location.native_path())),
             score: 1100 - rank as u32,
         });
@@ -236,7 +236,7 @@ fn folder_matches(s: &Ui, query: &str) -> Vec<Match> {
             label: query.to_owned(),
             detail: String::new(),
             category: "Open".into(),
-            shortcut: String::new(),
+            shortcut: Vec::new(),
             entry: Entry::Navigate(Location::from_input(query, s.pane().location.native_path())),
             score: 0,
         });
@@ -254,7 +254,7 @@ fn folder_matches(s: &Ui, query: &str) -> Vec<Match> {
                 label,
                 detail,
                 category: category.into(),
-                shortcut: String::new(),
+                shortcut: Vec::new(),
                 entry: Entry::Navigate(location),
                 score: 0,
             }),
@@ -322,7 +322,7 @@ fn push_settings(s: &Ui, query: &str, out: &mut Vec<Match>) {
             label: item.title.clone(),
             detail: item.tab_label().to_owned(),
             category: "Settings".into(),
-            shortcut: String::new(),
+            shortcut: Vec::new(),
             entry: Entry::Setting(item.clone()),
             score,
         });
@@ -363,7 +363,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
                 label: command.label.to_owned(),
                 detail: String::new(),
                 category: command.category.to_owned(),
-                shortcut: command.shortcut.to_owned(),
+                shortcut: crate::settings::command_keycaps(&s.services.config(), command),
                 entry: Entry::Command(index),
                 score,
             });
@@ -387,7 +387,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
                     label: format!("Settings: {label}"),
                     detail: String::new(),
                     category: "Settings".into(),
-                    shortcut: String::new(),
+                    shortcut: Vec::new(),
                     entry: Entry::Settings(index),
                     score: 900,
                 });
@@ -404,7 +404,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
             label: format!("Go to {}", query),
             detail: String::new(),
             category: "Path".into(),
-            shortcut: String::new(),
+            shortcut: Vec::new(),
             entry: Entry::Navigate(path),
             score: 1200,
         });
@@ -1020,11 +1020,10 @@ fn command_ready(s: &Ui, id: &str) -> bool {
     }
 }
 
-fn shortcut_chips(k: &Kit, shortcut: &str) -> El {
+fn shortcut_chips(k: &Kit, shortcut: &[String]) -> El {
     row().gap(3.0).items_center().children(
         shortcut
-            .split('+')
-            .filter(|part| !part.is_empty())
+            .iter()
             .map(|part| crate::keycaps::cap(k, part, crate::keycaps::KeySize::Small, false)),
     )
 }
