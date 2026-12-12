@@ -458,8 +458,22 @@ fn handle_event(
                 s.dialog = None;
             }
         }
+        crate::services::Event::RemovalCancelled(key) => {
+            s.drive_busy.remove(&key);
+            if let Some(uri) = key.to_str() {
+                s.remote_busy.remove(uri);
+            }
+        }
         crate::services::Event::EjectCheck { drive, result } => {
             s.drive_busy.remove(&drive.device);
+            if s.dialog.is_some() {
+                actions::toast(
+                    s,
+                    "Could not confirm removal",
+                    Some("Close the open dialog and try again.".into()),
+                );
+                return;
+            }
             let confirm = s.services.config().general.confirm_drive_removal;
             match result {
                 Ok((0, _)) if confirm => s.dialog = Some(Dialog::Eject { drive }),
@@ -585,10 +599,13 @@ fn handle_event(
                 crate::clipboard::finished(id, &report, tx);
                 let failed = !report.failed.is_empty();
                 let message = if failed {
-                    report
-                        .failed
-                        .first()
-                        .map(|(p, e)| format!("{}: {e}", p.display()))
+                    report.failed.first().map(|(p, e)| {
+                        if p.as_os_str().is_empty() {
+                            e.clone()
+                        } else {
+                            format!("{}: {e}", p.display())
+                        }
+                    })
                 } else {
                     None
                 };

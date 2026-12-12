@@ -1021,54 +1021,24 @@ pub fn place_context(ui: &mut Ui, place: Location, point: PointerPress) {
 }
 
 pub fn request_eject(ui: &mut Ui, drive: tally_core::mounts::Drive) {
-    if !begin_drive(ui, &drive) {
-        return;
-    }
-    let Some(mountpoint) = drive.mountpoint.clone() else {
-        ui.drive_busy.remove(&drive.device);
-        eject_drive(ui, drive);
-        return;
-    };
-    let services = ui.services.clone();
-    let window = ui.id;
-    std::thread::spawn(move || {
-        let result = tally_core::trash::volume_summary(&mountpoint).map_err(|e| e.to_string());
-        services.push(window, crate::services::Event::EjectCheck { drive, result });
-    });
+    queue_removal(ui, crate::services::Removal::Check(drive));
 }
 
-fn drive_job(
-    ui: &mut Ui,
-    drive: tally_core::mounts::Drive,
-    work: fn(&tally_core::mounts::Drive) -> anyhow::Result<()>,
-    action: crate::services::DriveAction,
-) {
-    if !begin_drive(ui, &drive) {
+fn queue_removal(ui: &mut Ui, request: crate::services::Removal) {
+    let key = request.key().to_owned();
+    if !ui.drive_busy.insert(key.clone()) {
         return;
     }
-    let services = ui.services.clone();
-    let window = ui.id;
-    std::thread::spawn(move || {
-        let result = work(&drive).map_err(|e| e.to_string());
-        services.refresh_places();
-        services.push(
-            window,
-            crate::services::Event::DriveDone {
-                device: drive.device.clone(),
-                name: drive.name.clone(),
-                action,
-                result,
-            },
-        );
-    });
+    if let Err(error) = ui.services.submit_removal(ui.id, request) {
+        ui.drive_busy.remove(&key);
+        toast(ui, "Could not queue removal", Some(error));
+    }
 }
 
 pub fn eject_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
-    drive_job(
+    queue_removal(
         ui,
-        drive,
-        tally_core::mounts::eject,
-        crate::services::DriveAction::Eject,
+        crate::services::Removal::Drive(drive, crate::services::DriveAction::Eject),
     );
 }
 
@@ -1081,11 +1051,9 @@ pub fn unmount_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
         );
         return;
     }
-    drive_job(
+    queue_removal(
         ui,
-        drive,
-        tally_core::mounts::unmount,
-        crate::services::DriveAction::Unmount,
+        crate::services::Removal::Drive(drive, crate::services::DriveAction::Unmount),
     );
 }
 

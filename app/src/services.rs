@@ -1,3 +1,6 @@
+mod removal;
+pub use removal::Removal;
+use removal::{Removals, Work};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -105,6 +108,7 @@ pub enum Event {
         result: Result<(), String>,
     },
     DriveError(String),
+    RemovalCancelled(PathBuf),
     DisconnectDone {
         uri: String,
         result: Result<(), String>,
@@ -227,8 +231,6 @@ pub enum Operation {
     },
 }
 
-impl Operation {}
-
 #[derive(Default, Debug, Clone)]
 pub struct JobView {
     pub id: u64,
@@ -321,7 +323,8 @@ pub struct Services {
     images: OnceLock<rune::ImageCache>,
     frecency: OnceLock<SharedFrecency>,
     jobs: Sender<Job>,
-    operations: Sender<OperationRequest>,
+    operations: Sender<Work>,
+    removals: Mutex<Removals>,
     thumb_pending: Mutex<HashSet<(u64, PathBuf, bool)>>,
 
     size_pending: Mutex<HashSet<(u64, PathBuf)>>,
@@ -557,7 +560,7 @@ impl Services {
         let state = State::load();
         let (refresh, requests) = crossbeam_channel::bounded(1);
         let (jobs, receive) = unbounded::<Job>();
-        let (operations, operation_rx) = unbounded::<OperationRequest>();
+        let (operations, operation_rx) = unbounded::<Work>();
         let count = if config.advanced.listing_workers > 0 {
             config.advanced.listing_workers.clamp(1, 16)
         } else {
@@ -581,6 +584,7 @@ impl Services {
             frecency: OnceLock::new(),
             jobs,
             operations,
+            removals: Mutex::default(),
             thumb_pending: Mutex::new(HashSet::new()),
 
             size_pending: Mutex::new(HashSet::new()),
@@ -609,7 +613,7 @@ impl Services {
             .name("tally-ops".into())
             .spawn(move || {
                 while let Ok(item) = operation_rx.recv() {
-                    worker.execute_operation(item.window, item.id, item.operation);
+                    worker.run_work(item);
                 }
             })
             .expect("operation worker");
@@ -720,6 +724,7 @@ impl Services {
 
     pub fn detach(&self, window: u64) {
         crate::auth::release_window(window);
+        self.removals.lock().detach(window);
         for control in self
             .op_controls
             .lock()
@@ -1236,7 +1241,18 @@ impl Services {
     }
 
     pub fn submit_operation(&self, window: u64, operation: Operation) -> u64 {
+        let pending = self.removals.lock();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        if pending.conflicts(&operation) {
+            drop(pending);
+            self.reject_operation(
+                window,
+                id,
+                operation,
+                "A drive is being removed. Cancel its removal or reconnect it before retrying.",
+            );
+            return id;
+        }
         self.op_controls.lock().insert(
             id,
             OpControl {
@@ -1245,12 +1261,47 @@ impl Services {
                 paused: Arc::new(AtomicBool::new(false)),
             },
         );
-        let _ = self.operations.send(OperationRequest {
+        let result = self.operations.send(Work::Files(OperationRequest {
             window,
             id,
             operation,
-        });
+        }));
+        drop(pending);
+        if let Err(crossbeam_channel::SendError(Work::Files(request))) = result {
+            self.op_controls.lock().remove(&id);
+            self.reject_operation(
+                window,
+                id,
+                request.operation,
+                "The file operation worker is unavailable",
+            );
+        }
         id
+    }
+
+    fn reject_operation(&self, window: u64, id: u64, operation: Operation, reason: &str) {
+        self.restore_history(operation);
+        let report = OpReport {
+            failed: vec![(PathBuf::new(), reason.into())],
+            ..Default::default()
+        };
+        self.push(
+            window,
+            Event::Op {
+                id,
+                event: OpEvent::Done { report },
+            },
+        );
+    }
+
+    fn restore_history(&self, operation: Operation) {
+        if let Operation::History { action, direction } = operation {
+            let mut history = self.history.lock();
+            match direction {
+                HistoryDirection::Undo => history.undo.push(action),
+                HistoryDirection::Redo => history.redo.push(action),
+            }
+        }
     }
 
     pub fn cancel_operation(&self, id: u64) {
@@ -1505,13 +1556,7 @@ impl Services {
             conflict: Some(tx_conflict),
         };
         if !ctx.wait_here() {
-            if let Operation::History { action, direction } = operation {
-                let mut history = self.history.lock();
-                match direction {
-                    HistoryDirection::Undo => history.undo.push(action),
-                    HistoryDirection::Redo => history.redo.push(action),
-                }
-            }
+            self.restore_history(operation);
             self.finish_operation(
                 window,
                 id,
@@ -1747,6 +1792,9 @@ impl Services {
     }
 
     fn finish_operation(&self, window: u64, id: u64, report: OpReport) {
+        if !report.ok() {
+            self.removals.lock().block(id);
+        }
         self.op_controls.lock().remove(&id);
         self.push(
             window,

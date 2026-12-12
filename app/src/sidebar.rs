@@ -470,19 +470,16 @@ fn disconnect_button(k: &Kit, s: &Ui, uri: &str) -> El {
 }
 
 pub fn disconnect(s: &mut Ui, uri: String) {
-    let services = s.services.clone();
-    let window = s.id;
     if !s.remote_busy.insert(uri.clone()) {
         return;
     }
-    std::thread::spawn(move || {
-        let result = tally_core::remote::unmount(&uri).map_err(|e| e.to_string());
-        services.refresh_places();
-        services.push(
-            window,
-            crate::services::Event::DisconnectDone { uri, result },
-        );
-    });
+    if let Err(error) = s
+        .services
+        .submit_removal(s.id, crate::services::Removal::Disconnect(uri.clone()))
+    {
+        s.remote_busy.remove(&uri);
+        actions::toast(s, "Could not disconnect", Some(error));
+    }
 }
 
 pub fn open_drive(s: &mut Ui, drive: Drive) {

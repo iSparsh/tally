@@ -463,6 +463,15 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
 
 type OpenAt = fn(&mut Ui, Location);
 
+fn cancel_removal_item(icons_on: bool, key: std::path::PathBuf) -> MenuItem {
+    menu_item(icons_on, "Cancel Removal").on_select(move |s: &mut Ui| {
+        s.context_menu = None;
+        if !s.services.cancel_removal(&key) {
+            actions::toast(s, "Removal already started", None);
+        }
+    })
+}
+
 fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: Location) {
     let icons_on = s.services.config().appearance.context_menu_icons;
     let compact = s.services.config().appearance.compact_menus;
@@ -478,6 +487,13 @@ fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: 
             s.focus = FocusArea::View;
             tx.blur();
         });
+    if let Location::Remote { uri, .. } = &place
+        && s.services.removal_waiting(std::path::Path::new(uri))
+    {
+        menu.item(cancel_removal_item(icons_on, uri.into()))
+            .build(k, layer);
+        return;
+    }
     let opens: [(&str, OpenAt); 3] = [
         ("Open in New Tab", |s, at| {
             actions::open_in_new_tab(s, at, false)
@@ -608,6 +624,15 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
             s.focus = FocusArea::View;
             tx.blur();
         });
+    let key = drive
+        .root_uri()
+        .map(std::path::Path::new)
+        .unwrap_or(&drive.device);
+    if s.services.removal_waiting(key) {
+        menu.item(cancel_removal_item(icons_on, key.to_owned()))
+            .build(k, layer);
+        return;
+    }
     let open_label = if locked {
         "Unlock"
     } else if drive.mounted() {
