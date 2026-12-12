@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +18,8 @@ use crate::trash::{self, TrashItem};
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
 const GIO_CONFLICT_ATTRIBUTES: &str = "standard::type,etag::value,id::file";
 const GIO_DIRECTORY_ATTRIBUTES: &str = "unix::mode,time::modified,time::modified-usec";
+const COPY_IDENTITY_ATTRIBUTES: &str =
+    "standard::type,standard::size,time::modified,time::modified-usec,id::file,etag::value";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictChoice {
@@ -98,6 +101,89 @@ impl OpContext {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum NodeKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TreeStamp {
+    digest: [u8; 16],
+    sum: u64,
+    count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DestinationIdentity {
+    Local {
+        device: u64,
+        inode: u64,
+        kind: NodeKind,
+        size: u64,
+        modified: Option<std::time::SystemTime>,
+        link: Option<PathBuf>,
+        tree: Option<TreeStamp>,
+    },
+    Remote {
+        id: Option<String>,
+        etag: Option<String>,
+        kind: NodeKind,
+        size: Option<u64>,
+        modified: Option<(u64, u32)>,
+    },
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct CopyRecord {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    identity: DestinationIdentity,
+}
+
+impl CopyRecord {
+    pub fn unverified(source: PathBuf, destination: PathBuf) -> Self {
+        Self {
+            source,
+            destination,
+            identity: DestinationIdentity::Unknown,
+        }
+    }
+
+    fn capture(source: &Path, destination: &Path) -> Self {
+        let identity = read_identity(destination)
+            .ok()
+            .flatten()
+            .unwrap_or(DestinationIdentity::Unknown);
+        Self {
+            source: source.to_path_buf(),
+            destination: destination.to_path_buf(),
+            identity,
+        }
+    }
+
+    fn verify(&self) -> Result<bool> {
+        match read_identity(&self.destination) {
+            Ok(None) => Ok(false),
+            Ok(Some(identity))
+                if !matches!(self.identity, DestinationIdentity::Unknown)
+                    && identity == self.identity =>
+            {
+                Ok(true)
+            }
+            Ok(Some(_)) if matches!(self.identity, DestinationIdentity::Unknown) => {
+                bail!("the copy cannot be verified")
+            }
+            Ok(Some(_)) => bail!("the copy changed since it was made"),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct OpReport {
     pub operation: String,
@@ -108,6 +194,7 @@ pub struct OpReport {
     pub completed: Vec<(PathBuf, PathBuf)>,
     pub moved: Vec<(PathBuf, PathBuf)>,
     pub copied: Vec<(PathBuf, PathBuf)>,
+    pub receipts: Vec<CopyRecord>,
     pub trashed: Vec<TrashItem>,
     pub bytes: u64,
     pub items: u64,
@@ -118,6 +205,20 @@ pub struct OpReport {
 impl OpReport {
     pub fn ok(&self) -> bool {
         self.failed.is_empty() && !self.cancelled
+    }
+
+    pub fn copy_records(&self) -> Vec<CopyRecord> {
+        self.copied
+            .iter()
+            .enumerate()
+            .map(|(index, (source, destination))| {
+                self.receipts
+                    .get(index)
+                    .filter(|record| &record.source == source && &record.destination == destination)
+                    .cloned()
+                    .unwrap_or_else(|| CopyRecord::unverified(source.clone(), destination.clone()))
+            })
+            .collect()
     }
 
     pub fn summary(&self) -> String {
@@ -455,6 +556,9 @@ impl<'a> Transfer<'a> {
             self.report.moved.push((source.into(), target));
         } else {
             self.report.copied.push((source.into(), target.clone()));
+            self.report
+                .receipts
+                .push(CopyRecord::capture(source, &target));
             self.report.created.push(target);
         }
         Ok(())
@@ -701,6 +805,156 @@ fn exchange(from: &Path, to: &Path) -> Result<()> {
         )
     })?;
     Ok(())
+}
+
+fn node_kind(meta: &fs::Metadata) -> NodeKind {
+    if meta.is_symlink() {
+        NodeKind::Symlink
+    } else if meta.is_dir() {
+        NodeKind::Directory
+    } else if meta.is_file() {
+        NodeKind::File
+    } else {
+        NodeKind::Other
+    }
+}
+
+fn node_kind_of(file_type: gio::FileType) -> NodeKind {
+    match file_type {
+        gio::FileType::Regular => NodeKind::File,
+        gio::FileType::Directory => NodeKind::Directory,
+        gio::FileType::SymbolicLink => NodeKind::Symlink,
+        _ => NodeKind::Other,
+    }
+}
+
+fn tree_stamp(root: &Path) -> io::Result<TreeStamp> {
+    fn walk(
+        dir: &Path,
+        relative: &Path,
+        stamp: &mut TreeStamp,
+        ancestors: &mut HashSet<(u64, u64)>,
+    ) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let path = entry.path();
+            let relative = relative.join(&name);
+            let meta = path.symlink_metadata()?;
+            let mut data = relative.as_os_str().as_bytes().to_vec();
+            data.push(node_kind(&meta) as u8);
+            data.extend_from_slice(&meta.dev().to_le_bytes());
+            data.extend_from_slice(&meta.ino().to_le_bytes());
+            data.extend_from_slice(&meta.size().to_le_bytes());
+            if let Ok(modified) = meta.modified()
+                && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                data.extend_from_slice(&duration.as_secs().to_le_bytes());
+                data.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
+            }
+            if meta.is_symlink() {
+                data.extend_from_slice(fs::read_link(&path)?.as_os_str().as_bytes());
+            }
+            let digest = md5::compute(&data);
+            for (slot, byte) in stamp.digest.iter_mut().zip(digest.0) {
+                *slot ^= byte;
+            }
+            let mut sum = [0u8; 8];
+            sum.copy_from_slice(&digest.0[..8]);
+            stamp.sum = stamp.sum.wrapping_add(u64::from_le_bytes(sum));
+            stamp.count = stamp.count.wrapping_add(1);
+            if meta.is_dir() {
+                let key = (meta.dev(), meta.ino());
+                if !ancestors.insert(key) {
+                    return Err(io::Error::other("folder loop"));
+                }
+                walk(&path, &relative, stamp, ancestors)?;
+                ancestors.remove(&key);
+            }
+        }
+        Ok(())
+    }
+    let root_meta = root.symlink_metadata()?;
+    let mut stamp = TreeStamp::default();
+    let mut ancestors = HashSet::from([(root_meta.dev(), root_meta.ino())]);
+    walk(root, Path::new(""), &mut stamp, &mut ancestors)?;
+    Ok(stamp)
+}
+
+fn local_identity(path: &Path, meta: &fs::Metadata) -> io::Result<DestinationIdentity> {
+    let kind = node_kind(meta);
+    let (size, modified) = match kind {
+        NodeKind::File | NodeKind::Other => (meta.size(), meta.modified().ok()),
+        NodeKind::Directory | NodeKind::Symlink => (0, None),
+    };
+    let link = (kind == NodeKind::Symlink)
+        .then(|| fs::read_link(path))
+        .transpose()?;
+    let tree = (kind == NodeKind::Directory)
+        .then(|| tree_stamp(path))
+        .transpose()?;
+    Ok(DestinationIdentity::Local {
+        device: meta.dev(),
+        inode: meta.ino(),
+        kind,
+        size,
+        modified,
+        link,
+        tree,
+    })
+}
+
+fn native_path(path: &Path) -> Option<PathBuf> {
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    gio_file(path).path()
+}
+
+fn read_identity(destination: &Path) -> Result<Option<DestinationIdentity>> {
+    if let Some(path) = native_path(destination) {
+        return match path.symlink_metadata() {
+            Ok(meta) => Ok(Some(local_identity(&path, &meta)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        };
+    }
+    let file = gio_file(destination);
+    let info = match file.query_info(
+        COPY_IDENTITY_ATTRIBUTES,
+        gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+        gio::Cancellable::NONE,
+    ) {
+        Ok(info) => info,
+        Err(e) if e.matches(gio::IOErrorEnum::NotFound) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let id = info
+        .attribute_string("id::file")
+        .map(|id| id.to_string())
+        .filter(|id| !id.is_empty());
+    let etag = info
+        .etag()
+        .map(|etag| etag.to_string())
+        .filter(|etag| !etag.is_empty());
+    if id.is_none() && etag.is_none() {
+        return Ok(Some(DestinationIdentity::Unknown));
+    }
+    let modified = info.has_attribute("time::modified").then(|| {
+        (
+            info.attribute_uint64("time::modified"),
+            info.attribute_uint32("time::modified-usec"),
+        )
+    });
+    Ok(Some(DestinationIdentity::Remote {
+        id,
+        etag,
+        kind: node_kind_of(info.file_type()),
+        size: info
+            .has_attribute("standard::size")
+            .then(|| info.size().max(0) as u64),
+        modified,
+    }))
 }
 
 pub fn create_dir(parent: &Path, name: &str) -> Result<PathBuf> {
@@ -993,7 +1247,7 @@ pub enum HistoryAction {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
     Copy {
-        pairs: Vec<(PathBuf, PathBuf)>,
+        copies: Vec<CopyRecord>,
     },
     Move {
         pairs: Vec<(PathBuf, PathBuf)>,
@@ -1048,41 +1302,40 @@ impl Transfer<'_> {
     }
 }
 
-fn undo_copy(source: &Path, copy: &Path) -> Result<bool> {
-    if needs_gio(copy) {
-        let copy = gio_file(copy);
-        let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
-        let copied = match copy.query_info("standard::type", flags, gio::Cancellable::NONE) {
-            Ok(info) => info,
-            Err(e) if e.matches(gio::IOErrorEnum::NotFound) => return Ok(false),
-            Err(e) => return Err(e.into()),
-        };
-        if let Ok(original) =
-            gio_file(source).query_info("standard::type", flags, gio::Cancellable::NONE)
-        {
-            anyhow::ensure!(
-                original.file_type() == copied.file_type(),
-                "the copy is no longer the item that was transferred"
-            );
+fn undo_copy(record: &CopyRecord) -> Result<bool> {
+    if !record.verify()? {
+        return Ok(false);
+    }
+    if needs_gio(&record.destination) {
+        if !record.verify()? {
+            return Ok(false);
         }
-        copy.trash(gio::Cancellable::NONE)?;
+        gio_file(&record.destination).trash(gio::Cancellable::NONE)?;
         return Ok(true);
     }
-    let copied = match copy.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    if let Ok(original) = source.symlink_metadata() {
-        anyhow::ensure!(
-            original.is_dir() == copied.is_dir()
-                && original.is_file() == copied.is_file()
-                && original.is_symlink() == copied.is_symlink(),
-            "the copy is no longer the item that was transferred"
-        );
+    let item = trash::trash_one(&record.destination)?;
+    let intact = read_identity(&item.trashed_path)
+        .ok()
+        .flatten()
+        .is_some_and(|identity| identity == record.identity);
+    if !intact {
+        match trash::restore_paths(std::slice::from_ref(&item)) {
+            Ok(_) => bail!("the copy changed while it was being removed"),
+            Err(e) => {
+                bail!("the copy changed while it was being removed and is in the Trash: {e:#}")
+            }
+        }
     }
-    trash::trash_one(copy)?;
     Ok(true)
+}
+
+fn refreshed_copy(record: CopyRecord, report: &OpReport) -> CopyRecord {
+    report
+        .receipts
+        .iter()
+        .find(|fresh| fresh.source == record.source && fresh.destination == record.destination)
+        .cloned()
+        .unwrap_or_else(|| CopyRecord::unverified(record.source, record.destination))
 }
 
 impl HistoryAction {
@@ -1121,11 +1374,47 @@ impl HistoryAction {
                 );
             }
         }
+        let action = match action {
+            Self::Copy { copies } => {
+                if report.ok() {
+                    let copies = if undo {
+                        copies
+                    } else {
+                        copies
+                            .into_iter()
+                            .map(|record| refreshed_copy(record, report))
+                            .collect()
+                    };
+                    return (Some(Self::Copy { copies }), None);
+                }
+                let completed: HashSet<_> = report
+                    .completed
+                    .iter()
+                    .map(|(from, to)| if undo { (to, from) } else { (from, to) })
+                    .collect();
+                let (done, pending): (Vec<_>, Vec<_>) = copies
+                    .into_iter()
+                    .partition(|record| completed.contains(&(&record.source, &record.destination)));
+                let done = done
+                    .into_iter()
+                    .map(|record| {
+                        if undo {
+                            record
+                        } else {
+                            refreshed_copy(record, report)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let wrap =
+                    |copies: Vec<CopyRecord>| (!copies.is_empty()).then_some(Self::Copy { copies });
+                return (wrap(done), wrap(pending));
+            }
+            other => other,
+        };
         if report.ok() {
             return (Some(action), None);
         }
-        let moving = matches!(action, Self::Move { .. });
-        let (Self::Move { pairs } | Self::Copy { pairs }) = action else {
+        let Self::Move { pairs } = action else {
             return (None, Some(action));
         };
         let completed: HashSet<_> = report
@@ -1136,26 +1425,19 @@ impl HistoryAction {
         let (done, pending): (Vec<_>, Vec<_>) = pairs
             .into_iter()
             .partition(|(a, b)| completed.contains(&(a, b)));
-        let wrap = |pairs: Vec<_>| {
-            (!pairs.is_empty()).then_some({
-                if moving {
-                    Self::Move { pairs }
-                } else {
-                    Self::Copy { pairs }
-                }
-            })
-        };
+        let wrap = |pairs: Vec<_>| (!pairs.is_empty()).then_some(Self::Move { pairs });
         (wrap(done), wrap(pending))
     }
 
     pub fn forward(&self, ctx: &OpContext) -> Result<OpReport> {
         match self {
             Self::Rename { pairs } => batch_rename(pairs),
-            HistoryAction::Copy { pairs } | HistoryAction::Move { pairs } => replay(
-                pairs.iter().map(|(a, b)| (a, b)),
-                matches!(self, Self::Move { .. }),
+            HistoryAction::Copy { copies } => replay(
+                copies.iter().map(|copy| (&copy.source, &copy.destination)),
+                false,
                 ctx,
             ),
+            HistoryAction::Move { pairs } => replay(pairs.iter().map(|(a, b)| (a, b)), true, ctx),
             HistoryAction::Trash { items } => {
                 let paths: Vec<PathBuf> = items.iter().map(|i| i.original_path.clone()).collect();
                 Ok(trash::trash_paths(&paths, ctx))
@@ -1220,18 +1502,22 @@ impl HistoryAction {
                     .map(|(from, to)| (to.clone(), from.clone()))
                     .collect::<Vec<_>>(),
             ),
-            HistoryAction::Copy { pairs } => {
+            HistoryAction::Copy { copies } => {
                 let mut report = OpReport {
                     operation: "Undo Copy".into(),
                     ..OpReport::default()
                 };
-                for (from, to) in pairs.iter().rev() {
-                    match undo_copy(from, to) {
+                for record in copies.iter().rev() {
+                    match undo_copy(record) {
                         Ok(changed) => {
                             report.succeeded += usize::from(changed);
-                            report.completed.push((to.clone(), from.clone()));
+                            report
+                                .completed
+                                .push((record.destination.clone(), record.source.clone()));
                         }
-                        Err(e) => report.failed.push((to.clone(), format!("{e:#}"))),
+                        Err(e) => report
+                            .failed
+                            .push((record.destination.clone(), format!("{e:#}"))),
                     }
                 }
                 Ok(report)
@@ -1586,6 +1872,9 @@ impl Transfer<'_> {
         if self.moving {
             self.report.moved.push(pair);
         } else {
+            self.report
+                .receipts
+                .push(CopyRecord::capture(&pair.0, &pair.1));
             self.report.copied.push(pair);
         }
     }
@@ -1696,6 +1985,7 @@ impl Transfer<'_> {
             } else {
                 None
             };
+            let receipts = self.report.receipts.len();
             self.gio_children(file, &target, depth, exact, record)?;
             self.check()?;
             if let Some((info, modified)) = attributes {
@@ -1707,6 +1997,7 @@ impl Transfer<'_> {
             if recorded && self.report.skipped == skipped {
                 self.report.moved.truncate(moved);
                 self.report.copied.truncate(copied);
+                self.report.receipts.truncate(receipts);
             }
         }
         if recorded && record && self.report.skipped == skipped {
@@ -1736,6 +2027,14 @@ impl Transfer<'_> {
             if self.moving {
                 file.delete(gio::Cancellable::NONE)?;
             }
+        }
+        if !self.moving && depth == 0 {
+            let pair = (gio_path(file), gio_path(target));
+            self.report
+                .receipts
+                .push(CopyRecord::capture(&pair.0, &pair.1));
+            self.report.created.push(pair.1.clone());
+            self.report.copied.push(pair);
         }
         self.report.items += 1;
         Ok(())
@@ -2081,13 +2380,40 @@ mod gio_tests {
             &OpContext::default(),
         );
         assert_eq!(report.copied, vec![(src.clone(), dst.join("note"))]);
+        assert_eq!(report.copy_records().len(), 1);
         fs::remove_file(dst.join("note")).unwrap();
         let redone = gio_replay_pairs(&report.copied, false);
         assert!(redone.ok(), "{redone:?}");
+        assert_eq!(redone.copied, vec![(src.clone(), dst.join("note"))]);
+        assert_eq!(redone.copy_records().len(), 1);
         assert_eq!(fs::read(dst.join("note")).unwrap(), b"data");
         let failed = gio_replay_pairs(&report.copied, false);
         assert!(!failed.ok());
         assert_eq!(fs::read(dst.join("note")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn gio_folder_copies_keep_one_verifiable_receipt_and_detect_nested_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dst = root.join("dst");
+        fs::create_dir(&dst).unwrap();
+        let src = root.join("folder");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("nested/note"), "data").unwrap();
+        let report = gio_transfer(
+            std::slice::from_ref(&src),
+            &dst,
+            false,
+            &OpContext::default(),
+        );
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.copied, vec![(src, dst.join("folder"))]);
+        assert_eq!(report.copy_records().len(), 1);
+        let record = report.copy_records().pop().unwrap();
+        assert!(record.verify().unwrap());
+        fs::write(dst.join("folder/nested/note"), "mine").unwrap();
+        assert!(record.verify().is_err());
     }
 
     #[test]
@@ -2114,13 +2440,16 @@ mod gio_tests {
         let root = dir.path();
         let src = root.join("note");
         fs::write(&src, "data").unwrap();
-        assert!(!undo_copy(&src, &root.join("missing")).unwrap());
+        let missing = root.join("missing");
+        let record = CopyRecord::capture(&src, &missing);
+        assert!(!undo_copy(&record).unwrap());
         let copy = root.join("copy");
         fs::write(&copy, "data").unwrap();
+        let record = CopyRecord::capture(&src, &copy);
         fs::remove_file(&copy).unwrap();
         fs::create_dir(&copy).unwrap();
         fs::write(copy.join("inside"), "keep").unwrap();
-        assert!(undo_copy(&src, &copy).is_err());
+        assert!(undo_copy(&record).is_err());
         assert_eq!(fs::read(copy.join("inside")).unwrap(), b"keep");
     }
 
@@ -2306,6 +2635,128 @@ mod gio_tests {
         assert_eq!(fs::read(src.join("first")).unwrap(), b"one");
         assert_eq!(fs::read(src.join("second")).unwrap(), b"two");
         assert_eq!(fs::read_dir(dst.join("src")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn copy_undo_refuses_a_same_type_replacement_without_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("note");
+        let dst = root.join("dst");
+        fs::create_dir(&dst).unwrap();
+        fs::write(&src, "data").unwrap();
+        let report = copy(std::slice::from_ref(&src), &dst, &OpContext::default());
+        let copy = dst.join("note");
+        assert_eq!(report.copied, vec![(src.clone(), copy.clone())]);
+        fs::remove_file(&src).unwrap();
+        fs::remove_file(&copy).unwrap();
+        fs::write(&copy, "mine").unwrap();
+        let action = HistoryAction::Copy {
+            copies: report.copy_records(),
+        };
+        assert!(!action.reverse().unwrap().ok());
+        assert_eq!(fs::read(&copy).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn copy_undo_refuses_a_remounted_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("note");
+        let copy = root.join("copy");
+        fs::write(&src, "data").unwrap();
+        fs::write(&copy, "data").unwrap();
+        let mut record = CopyRecord::capture(&src, &copy);
+        let DestinationIdentity::Local { device, .. } = &mut record.identity else {
+            panic!("expected a local identity");
+        };
+        *device = device.wrapping_add(1);
+        assert!(undo_copy(&record).is_err());
+        assert_eq!(fs::read(&copy).unwrap(), b"data");
+    }
+
+    #[test]
+    fn copy_undo_refuses_an_unverifiable_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("note");
+        let copy = root.join("copy");
+        fs::write(&src, "data").unwrap();
+        fs::write(&copy, "data").unwrap();
+        let mut record = CopyRecord::capture(&src, &copy);
+        record.identity = DestinationIdentity::Unknown;
+        assert!(undo_copy(&record).is_err());
+        assert_eq!(fs::read(&copy).unwrap(), b"data");
+    }
+
+    #[test]
+    fn copy_undo_refuses_changed_nested_folder_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("folder");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("nested/note"), "data").unwrap();
+        let report = copy(std::slice::from_ref(&src), &dst, &OpContext::default());
+        let copy = dst.join("folder");
+        fs::write(copy.join("nested/note"), "mine").unwrap();
+        let action = HistoryAction::Copy {
+            copies: report.copy_records(),
+        };
+        assert!(!action.reverse().unwrap().ok());
+        assert_eq!(fs::read(copy.join("nested/note")).unwrap(), b"mine");
+        fs::write(copy.join("added"), "new").unwrap();
+        assert!(!action.reverse().unwrap().ok());
+        assert_eq!(fs::read(copy.join("added")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn copy_undo_leaves_a_renamed_copy_alone_and_redo_makes_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("note");
+        let dst = root.join("dst");
+        fs::create_dir(&dst).unwrap();
+        fs::write(&src, "data").unwrap();
+        let report = copy(std::slice::from_ref(&src), &dst, &OpContext::default());
+        let copy = dst.join("note");
+        let moved = dst.join("renamed");
+        fs::rename(&copy, &moved).unwrap();
+        let action = HistoryAction::Copy {
+            copies: report.copy_records(),
+        };
+        let undone = action.reverse().unwrap();
+        assert!(undone.ok(), "{undone:?}");
+        assert_eq!(fs::read(&moved).unwrap(), b"data");
+        assert!(!copy.exists());
+        let (redo, retry) = action.reconciled(true, &undone);
+        assert!(retry.is_none());
+        let redone = redo.unwrap().forward(&OpContext::default()).unwrap();
+        assert!(redone.ok(), "{redone:?}");
+        assert_eq!(fs::read(&copy).unwrap(), b"data");
+        assert_eq!(fs::read(&moved).unwrap(), b"data");
+    }
+
+    #[test]
+    fn copy_undo_refuses_a_replaced_folder_of_the_same_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("folder");
+        let dst = root.join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("note"), "data").unwrap();
+        let report = copy(std::slice::from_ref(&src), &dst, &OpContext::default());
+        let copy = dst.join("folder");
+        fs::remove_dir_all(&copy).unwrap();
+        fs::create_dir(&copy).unwrap();
+        fs::write(copy.join("mine"), "keep").unwrap();
+        let action = HistoryAction::Copy {
+            copies: report.copy_records(),
+        };
+        assert!(!action.reverse().unwrap().ok());
+        assert_eq!(fs::read(copy.join("mine")).unwrap(), b"keep");
     }
 
     #[test]

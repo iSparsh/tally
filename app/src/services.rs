@@ -1630,7 +1630,7 @@ impl Services {
                 let report = operations::copy(&paths, &dest, &ctx);
                 if !report.copied.is_empty() {
                     history = Some(HistoryAction::Copy {
-                        pairs: report.copied.clone(),
+                        copies: report.copy_records(),
                     });
                 }
                 report
