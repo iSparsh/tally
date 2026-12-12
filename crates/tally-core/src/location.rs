@@ -60,15 +60,12 @@ impl Location {
     }
 
     pub fn from_desktop_uri(uri: &str) -> Option<Self> {
-        use gio::prelude::*;
         if let Some(path) = uri_to_path(uri) {
             return Some(Self::local(path));
         }
         let (scheme, _) = uri.split_once("://")?;
         if is_remote_scheme(scheme) {
-            let uri = gio::File::for_uri(&crate::remote::prompt_location(uri))
-                .uri()
-                .to_string();
+            let uri = crate::remote::prompt_location(uri);
             return Some(Self::Remote {
                 label: remote_label(&uri),
                 uri,
