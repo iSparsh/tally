@@ -280,7 +280,6 @@ pub fn first_tool(names: &[&str]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn shell(script: &str) -> Command {
         let mut command = Command::new("sh");
@@ -417,11 +416,8 @@ mod tests {
     fn launched_programs_keep_their_working_directory() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("cwd");
-        let script = dir.path().join("probe");
-        std::fs::write(&script, "#!/bin/sh\npwd -P > \"$1\"\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut command = Command::new(&script);
-        command.arg(&output).current_dir(dir.path());
+        let mut command = shell("pwd -P > working && mv working cwd");
+        command.current_dir(dir.path());
         spawn_detached(&mut command).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
