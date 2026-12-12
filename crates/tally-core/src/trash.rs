@@ -51,6 +51,18 @@ pub struct TrashItem {
     pub volume_device: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restored {
+    pub original: PathBuf,
+    pub target: PathBuf,
+}
+
+impl Restored {
+    pub fn renamed(&self) -> bool {
+        self.original != self.target
+    }
+}
+
 pub fn home_trash() -> PathBuf {
     if let Some(dir) = std::env::var_os("TALLY_TRASH_DIR") {
         return PathBuf::from(dir);
@@ -476,7 +488,11 @@ pub fn restore_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
                 report
                     .moved
                     .push((item.trashed_path.clone(), target.clone()));
-                report.created.push(target);
+                report.created.push(target.clone());
+                report.restored.push(Restored {
+                    original: plan.target,
+                    target,
+                });
             }
             Err(e) => report
                 .failed
@@ -519,7 +535,7 @@ fn commit_restore(plan: &RestorePlan) -> Result<PathBuf> {
     move_restored(&plan.item.trashed_path, &plan.target, Some(plan.device))
 }
 
-pub fn restore_entry(entry: &Entry) -> Result<()> {
+pub fn restore_entry(entry: &Entry) -> Result<Restored> {
     let info_path = find_info_for(&entry.path)?;
     let meta = parse_info(&info_path)?;
     let root = info_path
@@ -533,9 +549,12 @@ pub fn restore_entry(entry: &Entry) -> Result<()> {
         .metadata()
         .context("the Trash on this volume is no longer available")?
         .dev();
-    move_restored(&entry.path, &meta.path, Some(device))?;
+    let target = move_restored(&entry.path, &meta.path, Some(device))?;
     let _ = fs::remove_file(&info_path);
-    Ok(())
+    Ok(Restored {
+        original: meta.path,
+        target,
+    })
 }
 
 fn move_restored(trashed: &Path, original: &Path, device: Option<u64>) -> Result<PathBuf> {

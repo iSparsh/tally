@@ -16,6 +16,7 @@ const TOAST_SECONDS: f64 = 5.0;
 const ERROR_TOAST_SECONDS: f64 = 10.0;
 const TOAST_LIMIT: usize = 4;
 const NAME_MAX_BYTES: usize = 255;
+const RENAMED_PATHS_SHOWN: usize = 3;
 use crate::state::{
     Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive, SpringTarget,
     Ui,
@@ -797,6 +798,36 @@ pub fn toast(ui: &mut Ui, title: &str, detail: Option<String>) {
         },
         TOAST_SECONDS,
     );
+}
+
+pub fn restore_toast(ui: &mut Ui, report: &tally_core::operations::OpReport) {
+    if let Some((title, detail)) = restore_notice(report) {
+        toast(ui, &title, Some(detail));
+    }
+}
+
+fn restore_notice(report: &tally_core::operations::OpReport) -> Option<(String, String)> {
+    let renamed: Vec<_> = report.restored.iter().filter(|r| r.renamed()).collect();
+    let title = match renamed.as_slice() {
+        [] => return None,
+        [one] => format!(
+            "Restored as “{}”",
+            one.target
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        ),
+        many => format!("Restored {} items under new names", many.len()),
+    };
+    let mut lines: Vec<String> = renamed
+        .iter()
+        .take(RENAMED_PATHS_SHOWN)
+        .map(|r| r.target.display().to_string())
+        .collect();
+    if renamed.len() > RENAMED_PATHS_SHOWN {
+        lines.push(format!("and {} more", renamed.len() - RENAMED_PATHS_SHOWN));
+    }
+    Some((title, lines.join("\n")))
 }
 
 pub fn error_toast(ui: &mut Ui, report: crate::diagnostics::ErrorReport) {
@@ -2539,4 +2570,46 @@ pub fn spring_poll(s: &mut Ui, tx: &mut Tx) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tally_core::operations::OpReport;
+    use tally_core::trash::Restored;
+
+    fn restored(original: &str, target: &str) -> Restored {
+        Restored {
+            original: original.into(),
+            target: target.into(),
+        }
+    }
+
+    #[test]
+    fn renamed_restores_name_their_real_destination() {
+        let mut report = OpReport {
+            restored: vec![restored("/d/a.txt", "/d/a.txt")],
+            ..OpReport::default()
+        };
+        assert_eq!(restore_notice(&report), None);
+
+        report.restored.push(restored("/d/b.txt", "/d/b (2).txt"));
+        assert_eq!(
+            restore_notice(&report),
+            Some(("Restored as “b (2).txt”".into(), "/d/b (2).txt".into()))
+        );
+
+        for name in ["c", "e", "f"] {
+            report.restored.push(restored(
+                &format!("/d/{name}.txt"),
+                &format!("/d/{name} (2).txt"),
+            ));
+        }
+        let (title, detail) = restore_notice(&report).unwrap();
+        assert_eq!(title, "Restored 4 items under new names");
+        assert_eq!(
+            detail,
+            "/d/b (2).txt\n/d/c (2).txt\n/d/e (2).txt\nand 1 more"
+        );
+    }
 }

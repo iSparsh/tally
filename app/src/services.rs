@@ -1681,7 +1681,13 @@ impl Services {
                 }
                 report
             }
-            Operation::Restore { entries } => restore_entries(&entries, &ctx),
+            Operation::Restore { entries } => {
+                let (report, items) = restore_entries(&entries, &ctx);
+                if !items.is_empty() {
+                    history = Some(HistoryAction::Restore { items });
+                }
+                report
+            }
             Operation::Delete { targets, in_trash } => {
                 if in_trash {
                     trash::delete_confirmed(&targets, &ctx)
@@ -1905,12 +1911,16 @@ impl Services {
     }
 }
 
-fn restore_entries(entries: &[tally_core::Entry], ctx: &OpContext) -> OpReport {
+fn restore_entries(
+    entries: &[tally_core::Entry],
+    ctx: &OpContext,
+) -> (OpReport, Vec<trash::TrashItem>) {
     let start = Instant::now();
     let mut report = OpReport {
         operation: "Restore".into(),
         ..Default::default()
     };
+    let mut items = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         if !ctx.wait_here() {
             report.cancelled = true;
@@ -1920,9 +1930,23 @@ fn restore_entries(entries: &[tally_core::Entry], ctx: &OpContext) -> OpReport {
             .verify()
             .and_then(|_| trash::restore_entry(entry));
         match result {
-            Ok(_) => {
+            Ok(restored) => {
                 report.succeeded += 1;
                 report.items += 1;
+                report
+                    .moved
+                    .push((entry.path.clone(), restored.target.clone()));
+                report.created.push(restored.target.clone());
+                items.push(trash::TrashItem {
+                    trashed_path: entry.path.clone(),
+                    info_path: PathBuf::new(),
+                    original_path: restored.target.clone(),
+                    deleted_at: None,
+                    is_dir: entry.is_dir(),
+                    size: entry.size,
+                    volume_device: (entry.dev != 0).then_some(entry.dev),
+                });
+                report.restored.push(restored);
             }
             Err(error) => report
                 .failed
@@ -1937,7 +1961,7 @@ fn restore_entries(entries: &[tally_core::Entry], ctx: &OpContext) -> OpReport {
         });
     }
     report.elapsed = start.elapsed();
-    report
+    (report, items)
 }
 
 fn enqueue_progress(inbox: &mut VecDeque<Event>, id: u64, progress: Progress) -> bool {
@@ -2025,12 +2049,50 @@ mod tests {
         std::fs::rename(&file, dir.path().join("old")).unwrap();
         std::fs::write(&file, b"replacement").unwrap();
         let ctx = OpContext::default();
-        let report = restore_entries(std::slice::from_ref(&entry), &ctx);
+        let (report, _) = restore_entries(std::slice::from_ref(&entry), &ctx);
         assert!(report.failed[0].1.contains("selected item has changed"));
         assert_eq!(std::fs::read(&file).unwrap(), b"replacement");
         ctx.cancel.store(true, Ordering::Release);
-        let report = restore_entries(&[entry], &ctx);
+        let (report, _) = restore_entries(&[entry], &ctx);
         assert!(report.cancelled && report.failed.is_empty());
+    }
+
+    #[test]
+    fn restore_reports_the_renamed_path_and_each_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trash");
+        std::fs::create_dir_all(root.join("files")).unwrap();
+        std::fs::create_dir_all(root.join("info")).unwrap();
+        let note = dir.path().join("note.txt");
+        let other = dir.path().join("other.txt");
+        std::fs::write(&note, b"old").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let first = trash::trash_one_at(&note, &root).unwrap();
+        let second = trash::trash_one_at(&other, &root).unwrap();
+        std::fs::write(&note, b"new").unwrap();
+        let entries: Vec<_> = [&first, &second]
+            .iter()
+            .map(|item| tally_core::Entry::from_path(&item.trashed_path, false))
+            .collect();
+        std::fs::remove_file(&second.info_path).unwrap();
+        let renamed = tally_core::operations::unique_path(&note);
+
+        let (report, items) = restore_entries(&entries, &OpContext::default());
+
+        assert_eq!(
+            report.restored,
+            vec![trash::Restored {
+                original: note.clone(),
+                target: renamed.clone(),
+            }]
+        );
+        assert_eq!(report.created, vec![renamed.clone()]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, second.trashed_path);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].original_path, renamed);
+        assert_eq!(std::fs::read(&note).unwrap(), b"new");
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"old");
     }
 
     #[test]

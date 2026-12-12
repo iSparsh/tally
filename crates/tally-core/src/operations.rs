@@ -197,6 +197,7 @@ pub struct OpReport {
     pub copied: Vec<(PathBuf, PathBuf)>,
     pub receipts: Vec<CopyRecord>,
     pub trashed: Vec<TrashItem>,
+    pub restored: Vec<trash::Restored>,
     pub bytes: u64,
     pub items: u64,
     pub cancelled: bool,
@@ -1264,6 +1265,9 @@ pub enum HistoryAction {
     Trash {
         items: Vec<TrashItem>,
     },
+    Restore {
+        items: Vec<TrashItem>,
+    },
     CreateDir {
         paths: Vec<PathBuf>,
     },
@@ -1354,6 +1358,7 @@ impl HistoryAction {
             HistoryAction::Copy { .. } => "Copy",
             HistoryAction::Move { .. } => "Move",
             HistoryAction::Trash { .. } => "Move to Trash",
+            HistoryAction::Restore { .. } => "Restore",
             HistoryAction::CreateDir { .. } => "Create Folder",
             HistoryAction::CreateFile { .. } => "Create File",
             HistoryAction::Link { .. } => "Create Link",
@@ -1362,6 +1367,14 @@ impl HistoryAction {
     }
 
     pub fn reconciled(self, undo: bool, report: &OpReport) -> (Option<Self>, Option<Self>) {
+        if let Self::Restore { items } = self {
+            let restore = |action: Option<Self>| match action {
+                Some(Self::Trash { items }) => Some(Self::Restore { items }),
+                other => other,
+            };
+            let (done, pending) = Self::Trash { items }.reconciled(!undo, report);
+            return (restore(done), restore(pending));
+        }
         let mut action = self;
         if let Self::Trash { items } = &mut action {
             if undo {
@@ -1468,6 +1481,10 @@ impl HistoryAction {
                 let paths: Vec<PathBuf> = items.iter().map(|i| i.original_path.clone()).collect();
                 Ok(trash::trash_paths(&paths, ctx))
             }
+            HistoryAction::Restore { items } => Ok(OpReport {
+                operation: "Restore".into(),
+                ..trash::restore_items(items, ctx)
+            }),
             HistoryAction::CreateDir { paths } => {
                 for path in paths {
                     fs::create_dir(path)?;
@@ -1571,6 +1588,13 @@ impl HistoryAction {
                 replay(pairs.iter().rev().map(|(a, b)| (b, a)), true, ctx)
             }
             HistoryAction::Trash { items } => Ok(trash::restore_items(items, ctx)),
+            HistoryAction::Restore { items } => Ok(OpReport {
+                operation: "Undo Restore".into(),
+                ..Self::Trash {
+                    items: items.clone(),
+                }
+                .forward(ctx)?
+            }),
             HistoryAction::CreateDir { paths } | HistoryAction::CreateFile { paths, .. } => {
                 let mut report = OpReport {
                     operation: "Undo Create".into(),
