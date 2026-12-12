@@ -163,6 +163,9 @@ impl Operation {
             Self::Rename { path, .. } => covered(path),
             Self::BatchRename { pairs } => pairs.iter().any(|(a, b)| covered(a) || covered(b)),
             Self::Extract { archive, dest, .. } => covered(archive) || covered(dest),
+            Self::Restore { entries } => entries
+                .iter()
+                .any(|entry| covered(&entry.path) || entry.real_path.as_ref().is_some_and(covered)),
             Self::EmptyTrash | Self::History { .. } => true,
         }
     }

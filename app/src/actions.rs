@@ -157,11 +157,7 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
         return;
     }
     if location.is_trash() {
-        if let Err(e) = tally_core::trash::restore_entry(&entry) {
-            toast(ui, "Could not restore", Some(e.to_string()));
-        } else {
-            ui.start_listing();
-        }
+        restore_entries(ui, vec![entry]);
         return;
     }
     if let Location::Archive(a) = &location {
@@ -1205,12 +1201,16 @@ pub fn open_terminal(ui: &mut Ui, path: PathBuf) {
 pub fn restore_selection(ui: &mut Ui) {
     let entries: Vec<tally_core::Entry> =
         ui.pane().selected_entries().into_iter().cloned().collect();
-    for entry in entries {
-        if let Err(e) = tally_core::trash::restore_entry(&entry) {
-            toast(ui, "Could not restore", Some(e.to_string()));
-        }
+    restore_entries(ui, entries);
+}
+
+fn restore_entries(ui: &mut Ui, entries: Vec<tally_core::Entry>) {
+    if !entries.is_empty() {
+        let id = ui
+            .services
+            .submit_operation(ui.id, Operation::Restore { entries });
+        track_job(ui, id, "Restore");
     }
-    ui.start_listing();
 }
 
 pub fn empty_trash(ui: &mut Ui) {

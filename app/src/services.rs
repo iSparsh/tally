@@ -186,6 +186,9 @@ pub enum Operation {
         paths: Vec<PathBuf>,
     },
     EmptyTrash,
+    Restore {
+        entries: Vec<tally_core::Entry>,
+    },
     DeleteTrashed {
         paths: Vec<PathBuf>,
     },
@@ -1652,6 +1655,7 @@ impl Services {
                 report
             }
             Operation::EmptyTrash => trash::empty(&ctx),
+            Operation::Restore { entries } => restore_entries(&entries, &ctx),
             Operation::DeleteTrashed { paths } => trash::delete_items(&paths, &ctx),
             Operation::Delete { paths } => operations::delete_permanently(&paths, &ctx),
             Operation::CreateDir { parent, name } => match operations::create_dir(&parent, &name) {
@@ -1859,6 +1863,51 @@ impl Services {
     }
 }
 
+fn restore_entries(entries: &[tally_core::Entry], ctx: &OpContext) -> OpReport {
+    use std::os::unix::fs::MetadataExt;
+
+    let start = Instant::now();
+    let mut report = OpReport {
+        operation: "Restore".into(),
+        ..Default::default()
+    };
+    for (index, entry) in entries.iter().enumerate() {
+        if !ctx.wait_here() {
+            report.cancelled = true;
+            break;
+        }
+        let result = entry
+            .path
+            .symlink_metadata()
+            .map_err(anyhow::Error::from)
+            .and_then(|meta| {
+                anyhow::ensure!(
+                    meta.dev() == entry.dev && meta.ino() == entry.inode,
+                    "The Trash item changed. Refresh Trash and try again."
+                );
+                trash::restore_entry(entry)
+            });
+        match result {
+            Ok(_) => {
+                report.succeeded += 1;
+                report.items += 1;
+            }
+            Err(error) => report
+                .failed
+                .push((entry.path.clone(), format!("{error:#}"))),
+        }
+        ctx.report(Progress {
+            operation: report.operation.clone(),
+            current: entry.path.clone(),
+            done_items: index as u64 + 1,
+            total_items: entries.len() as u64,
+            ..Default::default()
+        });
+    }
+    report.elapsed = start.elapsed();
+    report
+}
+
 fn enqueue_progress(inbox: &mut VecDeque<Event>, id: u64, progress: Progress) -> bool {
     if let Some(Event::Op {
         id: job,
@@ -1934,6 +1983,23 @@ fn folder_size(path: &Path, limit: u64, cancel: &AtomicBool) -> (Option<u64>, Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_rejects_reused_paths_and_honors_cancellation_before_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("item");
+        std::fs::write(&file, b"first").unwrap();
+        let entry = tally_core::Entry::from_path(&file, false);
+        std::fs::rename(&file, dir.path().join("old")).unwrap();
+        std::fs::write(&file, b"replacement").unwrap();
+        let ctx = OpContext::default();
+        let report = restore_entries(std::slice::from_ref(&entry), &ctx);
+        assert!(report.failed[0].1.contains("Trash item changed"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"replacement");
+        ctx.cancel.store(true, Ordering::Release);
+        let report = restore_entries(&[entry], &ctx);
+        assert!(report.cancelled && report.failed.is_empty());
+    }
 
     #[test]
     fn progress_bursts_preserve_the_latest_sample_and_operation_boundaries() {
