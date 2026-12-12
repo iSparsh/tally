@@ -816,7 +816,8 @@ fn remove_tree(path: &Path, mounts: &[PathBuf]) -> io::Result<()> {
     }
     let fd = open_dir_at(&parent_fd, name)?;
     let device = rustix::fs::fstat(&fd)?.st_dev;
-    remove_children(&fd, device, path, mounts)?;
+    let mount = mount_id(&fd)?;
+    remove_children(&fd, device, mount, path, mounts)?;
     unlink_at(&parent_fd, name, AtFlags::REMOVEDIR)
 }
 
@@ -851,9 +852,21 @@ fn open_dir_at(parent: &rustix::fd::OwnedFd, name: &OsStr) -> io::Result<rustix:
     }
 }
 
+fn mount_id(fd: &rustix::fd::OwnedFd) -> io::Result<Option<u64>> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+    use rustix::io::Errno;
+
+    match statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID) {
+        Ok(stat) if stat.stx_mask & StatxFlags::MNT_ID.bits() != 0 => Ok(Some(stat.stx_mnt_id)),
+        Ok(_) | Err(Errno::NOSYS) | Err(Errno::INVAL) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn remove_children(
     dir: &rustix::fd::OwnedFd,
     device: u64,
+    mount: Option<u64>,
     path: &Path,
     mounts: &[PathBuf],
 ) -> io::Result<()> {
@@ -890,13 +903,17 @@ fn remove_children(
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            if rustix::fs::fstat(&fd)?.st_dev != device {
+            if rustix::fs::fstat(&fd)?.st_dev != device
+                || mount_id(&fd)?
+                    .zip(mount)
+                    .is_some_and(|(child, root)| child != root)
+            {
                 return Err(io::Error::other(format!(
                     "{} crosses a mounted volume",
                     child.display()
                 )));
             }
-            remove_children(&fd, device, &child, mounts)?;
+            remove_children(&fd, device, mount, &child, mounts)?;
             match unlink_at(dir, name, AtFlags::REMOVEDIR) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -1211,6 +1228,43 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_trash_stops_before_the_first_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("note.txt");
+        fs::write(&source, "data").unwrap();
+        let ctx = OpContext::default();
+        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let report = trash_paths(std::slice::from_ref(&source), &ctx);
+        assert!(report.cancelled);
+        assert!(report.trashed.is_empty());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "data");
+    }
+
+    #[test]
+    fn restore_refuses_an_original_folder_that_changed_volumes() {
+        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let (dir, root, _roots) = fixture();
+        let trashed = root.join("files/note.txt");
+        fs::write(&trashed, "data").unwrap();
+        add_info_at(&root, "note.txt", &other.path().join("note.txt"));
+        let item = TrashItem {
+            trashed_path: trashed.clone(),
+            info_path: root.join("info/note.txt.trashinfo"),
+            original_path: dir.path().join("note.txt"),
+            deleted_at: None,
+            is_dir: false,
+            size: 4,
+            volume_device: None,
+        };
+        let error = restore(std::slice::from_ref(&item)).unwrap_err();
+        assert!(error.to_string().contains("different volume"), "{error}");
+        assert!(trashed.exists());
+        assert!(!other.path().join("note.txt").exists());
+    }
+
+    #[test]
     fn restoring_never_replaces_or_follows_a_link_at_the_original_name() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Trash");
@@ -1364,9 +1418,16 @@ mod tests {
     }
 
     fn add_info(root: &Path, name: &str) {
+        add_info_at(root, name, Path::new("/tmp/x"));
+    }
+
+    fn add_info_at(root: &Path, name: &str, original: &Path) {
         fs::write(
             root.join("info").join(format!("{name}.trashinfo")),
-            "[Trash Info]\nPath=/tmp/x\nDeletionDate=2024-01-01T00:00:00\n",
+            format!(
+                "[Trash Info]\nPath={}\nDeletionDate=2024-01-01T00:00:00\n",
+                original.display()
+            ),
         )
         .unwrap();
     }

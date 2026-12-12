@@ -2100,6 +2100,39 @@ mod hostile_tests {
     }
 
     #[test]
+    fn cancelling_extraction_does_not_create_pending_links() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let s = scene("cancel-links.tar");
+        Tarball::new()
+            .symlink("alias", "a")
+            .file("a", b"a")
+            .file("c", b"c")
+            .write(&s.archive);
+        let mut ctx = OpContext::default();
+        let cancel = ctx.cancel.clone();
+        let calls = AtomicUsize::new(0);
+        ctx.progress = Some(Arc::new(move |_| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }));
+        let catalog = catalog(&s.archive).unwrap();
+        let report = extract_into(
+            &catalog,
+            None,
+            &s.dest,
+            None,
+            &ctx,
+            &ExtractLimits::default(),
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(fs::read(s.dest.join("a")).unwrap(), b"a");
+        assert!(!exists(&s.dest.join("alias")));
+        assert!(!exists(&s.dest.join("c")));
+    }
+
+    #[test]
     fn a_full_disk_while_writing_a_file_is_not_treated_as_corruption() {
         struct Full;
         impl Write for Full {
