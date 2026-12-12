@@ -281,15 +281,9 @@ pub(crate) fn sanitize_with_context(input: &str, home: Option<&str>, user: Optio
         .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
         .collect();
     let s = p.pem.replace_all(&cleaned, REDACTED_KEY);
-    let s = p
-        .uri_userinfo
-        .replace_all(&s, format!("${{1}}{REDACTED}@"));
-    let s = p
-        .query_secret
-        .replace_all(&s, format!("${{1}}{REDACTED}"));
-    let s = p
-        .auth_header
-        .replace_all(&s, format!("${{1}}: {REDACTED}"));
+    let s = p.uri_userinfo.replace_all(&s, format!("${{1}}{REDACTED}@"));
+    let s = p.query_secret.replace_all(&s, format!("${{1}}{REDACTED}"));
+    let s = p.auth_header.replace_all(&s, format!("${{1}}: {REDACTED}"));
     let s = p.bearer.replace_all(&s, format!("${{1}} {REDACTED}"));
     let s = p
         .kv_secret
@@ -298,14 +292,14 @@ pub(crate) fn sanitize_with_context(input: &str, home: Option<&str>, user: Optio
     let s = p.known_tokens.replace_all(&s, REDACTED);
     let s = p.email.replace_all(&s, REDACTED_EMAIL);
     let mut text = s.into_owned();
-    if let Some(home) = home.map(|h| h.trim_end_matches('/')).filter(|h| h.len() > 1) {
+    if let Some(home) = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| h.len() > 1)
+    {
         text = replace_path_prefix(&text, home, "~");
     }
     text = p.home_path.replace_all(&text, "/home/<user>").into_owned();
-    text = p
-        .media_path
-        .replace_all(&text, "$1/<user>")
-        .into_owned();
+    text = p.media_path.replace_all(&text, "$1/<user>").into_owned();
     text = p
         .run_user
         .replace_all(&text, "/run/user/<uid>")
@@ -324,7 +318,10 @@ fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
         out.push_str(&rest[..idx]);
         let after = &rest[idx + prefix.len()..];
         let boundary = after.chars().next().is_none_or(|c| {
-            matches!(c, '/' | ':' | ';' | ',' | ')' | ']' | '"' | '\'' | '\n' | '\t' | ' ')
+            matches!(
+                c,
+                '/' | ':' | ';' | ',' | ')' | ']' | '"' | '\'' | '\n' | '\t' | ' '
+            )
         });
         if boundary {
             out.push_str(replacement);
@@ -364,10 +361,16 @@ mod tests {
         assert!(!out.contains("user=alice"), "{out}");
         assert!(!out.contains("/run/media/alice"), "{out}");
         assert!(!out.contains("/run/user/1000"), "{out}");
-        assert!(out.contains("smb://[redacted]@files.example.internal/share?token=[redacted]&mode=ro"), "{out}");
+        assert!(
+            out.contains("smb://[redacted]@files.example.internal/share?token=[redacted]&mode=ro"),
+            "{out}"
+        );
         assert!(out.contains("~/Documents/tax.pdf"), "{out}");
         assert!(out.contains("/run/media/<user>/BackupUSB/data"), "{out}");
-        assert!(out.contains("/run/user/<uid>/gvfs/sftp:host=box,user=[redacted]/share"), "{out}");
+        assert!(
+            out.contains("/run/user/<uid>/gvfs/sftp:host=box,user=[redacted]/share"),
+            "{out}"
+        );
         assert!(out.contains("/home/<user>/notes.txt"), "{out}");
     }
 
@@ -393,16 +396,16 @@ mod tests {
                 "Permission denied (os error 13)".into(),
             ));
         }
-        let report = ErrorReport::from_op_report(
-            "Copy",
-            &op,
-            Some(&Location::local("/tmp/fixture")),
-        );
+        let report =
+            ErrorReport::from_op_report("Copy", &op, Some(&Location::local("/tmp/fixture")));
         assert_eq!(report.items.len(), MAX_REPORT_ITEMS);
         assert_eq!(report.hidden_items, 5);
         let prompt = report.prompt();
         assert!(prompt.contains("Operation: Copy"), "{prompt}");
-        assert!(prompt.contains("/tmp/fixture/file-0.dat: Permission denied (os error 13)"), "{prompt}");
+        assert!(
+            prompt.contains("/tmp/fixture/file-0.dat: Permission denied (os error 13)"),
+            "{prompt}"
+        );
         assert!(prompt.contains("... and 5 more"), "{prompt}");
         assert!(prompt.contains("Location: /tmp/fixture"), "{prompt}");
     }

@@ -782,7 +782,10 @@ mod ui_feedback_tests {
         rt.frame(0.4);
         rt.frame(0.5);
         assert!(has_text(&rt, "Copied"));
-        assert_eq!(board.text().as_deref().map(String::as_str), Some(expected_prompt.as_str()));
+        assert_eq!(
+            board.text().as_deref().map(String::as_str),
+            Some(expected_prompt.as_str())
+        );
 
         rt.frame(3.5);
         assert!(has_text(&rt, "Copy Prompt"));

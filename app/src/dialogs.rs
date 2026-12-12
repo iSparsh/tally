@@ -243,10 +243,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             let drive = drive.clone();
             let mut content = body().child(body_text(k, drive.name.clone()));
             if let Some(mountpoint) = &drive.mountpoint {
-                content = content.child(muted_text(
-                    k,
-                    crate::diagnostics::sanitize_path(mountpoint),
-                ));
+                content =
+                    content.child(muted_text(k, crate::diagnostics::sanitize_path(mountpoint)));
             }
             if waiting || busy {
                 content = content.child(
@@ -329,29 +327,41 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .child(content)
                 .footer(footer(vec![
                     cancel_button(k),
-                    action_button(k, "More Info", ButtonVariant::Neutral, true, move |s: &mut Ui| {
-                        let target = format!(
-                            "{} ({})",
-                            drive_for_info.name,
-                            drive_for_info.device.display()
-                        );
-                        let mut report = crate::diagnostics::ErrorReport::new(
-                            "Could not check drive Trash before ejecting",
-                            raw_error.clone(),
-                        )
-                        .operation("Eject Check")
-                        .target(target);
-                        if let Some(mount) = &drive_for_info.mountpoint {
-                            report.push_item(Some(mount), raw_error.clone());
-                        } else {
-                            report.push_item(Some(&drive_for_info.device), raw_error.clone());
-                        }
-                        actions::open_error_report(s, report);
-                    }),
-                    action_button(k, "Eject", ButtonVariant::Submit, true, move |s: &mut Ui| {
-                        actions::eject_drive(s, drive_for_eject.clone());
-                        s.dialog = None;
-                    }),
+                    action_button(
+                        k,
+                        "More Info",
+                        ButtonVariant::Neutral,
+                        true,
+                        move |s: &mut Ui| {
+                            let target = format!(
+                                "{} ({})",
+                                drive_for_info.name,
+                                drive_for_info.device.display()
+                            );
+                            let mut report = crate::diagnostics::ErrorReport::new(
+                                "Could not check drive Trash before ejecting",
+                                raw_error.clone(),
+                            )
+                            .operation("Eject Check")
+                            .target(target);
+                            if let Some(mount) = &drive_for_info.mountpoint {
+                                report.push_item(Some(mount), raw_error.clone());
+                            } else {
+                                report.push_item(Some(&drive_for_info.device), raw_error.clone());
+                            }
+                            actions::open_error_report(s, report);
+                        },
+                    ),
+                    action_button(
+                        k,
+                        "Eject",
+                        ButtonVariant::Submit,
+                        true,
+                        move |s: &mut Ui| {
+                            actions::eject_drive(s, drive_for_eject.clone());
+                            s.dialog = None;
+                        },
+                    ),
                 ]))
                 .build(k, layer);
         }
@@ -410,9 +420,7 @@ fn error_details(
         .item("Time", report.timestamp.clone())
         .item("App", report.environment_summary());
 
-    let mut content = body()
-        .child(callout.build(k))
-        .child(details.build(k));
+    let mut content = body().child(callout.build(k)).child(details.build(k));
 
     if !report.items.is_empty() {
         let mut rows = col().w_full().gap(GAP_TIGHT);

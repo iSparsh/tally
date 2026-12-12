@@ -17,12 +17,9 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     s.services.attach(s.id, waker.clone());
     match crate::watch::Changes::new(waker) {
         Ok(watcher) => s.changes = Some(watcher),
-        Err(e) => actions::error_with_location(
-            s,
-            "Could not watch folders",
-            e.to_string(),
-            Some("Watch"),
-        ),
+        Err(e) => {
+            actions::error_with_location(s, "Could not watch folders", e.to_string(), Some("Watch"))
+        }
     }
     s.update_window_info();
     if s.chooser_request.is_none() {
@@ -411,7 +408,14 @@ fn handle_event(
                         .find(|d| d.device == device)
                         .map(|d| d.name.clone())
                         .unwrap_or_else(|| device.display().to_string());
-                    actions::error_for_drive(s, "Could not mount drive", &device, &name, error, "Mount");
+                    actions::error_for_drive(
+                        s,
+                        "Could not mount drive",
+                        &device,
+                        &name,
+                        error,
+                        "Mount",
+                    );
                 }
             }
         }
@@ -888,10 +892,7 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .get("detail")
                 .and_then(|v| v.as_str())
                 .map(str::to_owned);
-            let is_error = args
-                .get("error")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
+            let is_error = args.get("error").and_then(|v| v.as_bool()).unwrap_or(false)
                 || args.get("operation").is_some()
                 || args.get("items").is_some();
             if is_error {

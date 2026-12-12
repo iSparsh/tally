@@ -292,9 +292,12 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
         .map(|j| j.progress.done_bytes)
         .fold(0, u64::saturating_add);
     let all_known_bytes = active.iter().all(|j| j.progress.total_bytes > 0);
-    let all_finishing = active
-        .iter()
-        .all(|j| matches!(job_phase(j, s.cancelling_jobs.contains(&j.id)), JobPhase::Finishing));
+    let all_finishing = active.iter().all(|j| {
+        matches!(
+            job_phase(j, s.cancelling_jobs.contains(&j.id)),
+            JobPhase::Finishing
+        )
+    });
     let (status, bar_value) = if all_cancelling {
         ("Cancelling…".into(), None)
     } else if all_paused {
@@ -346,65 +349,64 @@ pub fn sidebar_indicator(s: &Ui, k: &Kit) -> Option<El> {
     } else {
         k.c.icon_base
     };
-    let mut card = col()
-        .key("sidebar-operations-card")
-        .role("button")
-        .label(model.a11y_label)
-        .focusable(true)
-        .w_full()
-        .padding(SIDEBAR_CARD_PAD)
-        .gap(SIDEBAR_CARD_GAP)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(
-            1.0,
-            if open {
-                k.c.border_active
-            } else {
-                k.c.border_muted
-            },
-        )
-        .hover(k.c.hover)
-        .cursor(Cursor::Pointer)
-        .help("Inspect active file operations")
-        .on_press(|s: &mut Ui| {
-            if s.operations_open && s.operations_anchor == OperationsAnchor::Sidebar {
-                s.operations_open = false;
-            } else {
-                s.operations_anchor = OperationsAnchor::Sidebar;
-                s.operations_open = true;
-            }
-        })
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(rune::icon(model.icon, SIDEBAR_ICON_SIZE).color(icon_color))
-                .child(
-                    text(model.title.clone())
-                        .font(k.ty.text_small_medium)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(
-                    text(model.status.clone())
-                        .font(k.ty.text_xsmall)
-                        .color(if model.failed {
+    let mut card =
+        col()
+            .key("sidebar-operations-card")
+            .role("button")
+            .label(model.a11y_label)
+            .focusable(true)
+            .w_full()
+            .padding(SIDEBAR_CARD_PAD)
+            .gap(SIDEBAR_CARD_GAP)
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(
+                1.0,
+                if open {
+                    k.c.border_active
+                } else {
+                    k.c.border_muted
+                },
+            )
+            .hover(k.c.hover)
+            .cursor(Cursor::Pointer)
+            .help("Inspect active file operations")
+            .on_press(|s: &mut Ui| {
+                if s.operations_open && s.operations_anchor == OperationsAnchor::Sidebar {
+                    s.operations_open = false;
+                } else {
+                    s.operations_anchor = OperationsAnchor::Sidebar;
+                    s.operations_open = true;
+                }
+            })
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .child(rune::icon(model.icon, SIDEBAR_ICON_SIZE).color(icon_color))
+                    .child(
+                        text(model.title.clone())
+                            .font(k.ty.text_small_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(text(model.status.clone()).font(k.ty.text_xsmall).color(
+                        if model.failed {
                             k.c.danger.fg
                         } else {
                             k.c.text_muted
-                        }),
-                ),
-        )
-        .child(
-            Progress::new(model.bar_value)
-                .value_text(model.status)
-                .build(k)
-                .label(model.title),
-        );
+                        },
+                    )),
+            )
+            .child(
+                Progress::new(model.bar_value)
+                    .value_text(model.status)
+                    .build(k)
+                    .label(model.title),
+            );
     if let Some(detail) = model.detail {
         card = card.child(
             text(detail)
@@ -426,9 +428,8 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     if !s.operations_open {
         return;
     }
-    let sidebar_has_anchor = s.sidebar_open
-        && s.chooser.is_none()
-        && build_indicator_model(s).is_some();
+    let sidebar_has_anchor =
+        s.sidebar_open && s.chooser.is_none() && build_indicator_model(s).is_some();
     let (popover_key, placement) = match s.operations_anchor {
         OperationsAnchor::Sidebar if sidebar_has_anchor => {
             (SIDEBAR_POPOVER_KEY, Placement::TopStart)
@@ -518,15 +519,19 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         .build(k),
                 )
                 .child(
-                    Button::new(if cancelling { "Cancelling…" } else { "Cancel" })
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .disabled(cancelling)
-                        .on_press(move |s: &mut Ui| {
-                            s.cancelling_jobs.insert(id);
-                            s.services.cancel_operation(id);
-                        })
-                        .build(k),
+                    Button::new(if cancelling {
+                        "Cancelling…"
+                    } else {
+                        "Cancel"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(cancelling)
+                    .on_press(move |s: &mut Ui| {
+                        s.cancelling_jobs.insert(id);
+                        s.services.cancel_operation(id);
+                    })
+                    .build(k),
                 );
             item = item.child(controls);
         } else if let Some(report) = &job.report
@@ -571,7 +576,12 @@ mod tests {
     use std::path::PathBuf;
     use tally_core::operations::{OpReport, Progress as OpProgress};
 
-    fn running_job(done_bytes: u64, total_bytes: u64, done_items: u64, total_items: u64) -> JobView {
+    fn running_job(
+        done_bytes: u64,
+        total_bytes: u64,
+        done_items: u64,
+        total_items: u64,
+    ) -> JobView {
         JobView {
             id: 1,
             label: "Copy".into(),

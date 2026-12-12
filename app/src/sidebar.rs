@@ -327,7 +327,12 @@ pub(crate) fn remote_has_active_job(s: &Ui, uri: &str) -> bool {
     })
 }
 
-fn drive_condition(drive: &Drive, waiting: bool, working: bool, active_transfer: bool) -> DriveCondition {
+fn drive_condition(
+    drive: &Drive,
+    waiting: bool,
+    working: bool,
+    active_transfer: bool,
+) -> DriveCondition {
     if waiting {
         if drive.root_uri().is_some() {
             DriveCondition::WaitingToDisconnect
@@ -426,9 +431,9 @@ fn drive_tooltip(drive: &Drive, condition: DriveCondition) -> String {
         DriveCondition::Disconnecting => Some("Disconnecting device…"),
         DriveCondition::Unlocking => Some("Unlocking encrypted volume…"),
         DriveCondition::Mounting => Some("Mounting volume…"),
-        DriveCondition::BusyTransfer => {
-            Some("Busy — active file operation on this drive. Ejecting will wait until it finishes.")
-        }
+        DriveCondition::BusyTransfer => Some(
+            "Busy — active file operation on this drive. Ejecting will wait until it finishes.",
+        ),
         DriveCondition::Normal => {
             if drive.protected {
                 Some("System volume — cannot be ejected.")
@@ -460,7 +465,9 @@ fn remote_tooltip(uri: &str, waiting: bool, working: bool, active_transfer: bool
     } else if working {
         lines.push("Disconnecting…".into());
     } else if active_transfer {
-        lines.push("Busy — active file operation. Disconnecting will wait until it finishes.".into());
+        lines.push(
+            "Busy — active file operation. Disconnecting will wait until it finishes.".into(),
+        );
     }
     lines.join("\n")
 }

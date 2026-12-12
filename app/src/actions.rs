@@ -135,7 +135,13 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
     let entry = pane.entries.iter().find(|e| e.path == path).cloned();
     let Some(entry) = entry else { return };
     if let Some(problem) = entry.link_problem() {
-        error_for_path(ui, "Could not open link", &entry.path, problem, Some("Open"));
+        error_for_path(
+            ui,
+            "Could not open link",
+            &entry.path,
+            problem,
+            Some("Open"),
+        );
         return;
     }
     if entry.is_dir_like() && !location.is_trash() {
@@ -1324,7 +1330,13 @@ pub fn open_properties(ui: &mut Ui, path: PathBuf) {
         .cloned()
         .unwrap_or_else(|| tally_core::Entry::from_path(&path, true));
     if let Some(error) = entry.error {
-        error_for_path(ui, "Could not read properties", &path, error, Some("Properties"));
+        error_for_path(
+            ui,
+            "Could not read properties",
+            &path,
+            error,
+            Some("Properties"),
+        );
         return;
     }
     if !entry.is_dir_like() {
