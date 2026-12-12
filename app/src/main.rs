@@ -3,10 +3,12 @@ mod browser;
 mod clipboard;
 mod decoder;
 mod dialogs;
+mod drag_card;
 mod glance;
 mod ipc;
 mod keycaps;
 mod keys;
+mod marquee;
 mod menus;
 mod palette;
 mod portal;
@@ -176,6 +178,7 @@ fn main() {
     }
 
     let services = Services::global();
+    drag_card::warm();
     let spec = windows::spec();
     let app = rune::App::new(spec)
         .init(move || Ui::new(initial.clone(), None))

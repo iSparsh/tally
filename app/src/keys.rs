@@ -3,7 +3,7 @@ use tally_core::config::ViewMode;
 use tally_core::location::Location;
 
 use crate::actions;
-use crate::state::{FocusArea, Ui};
+use crate::state::{CursorMove, FocusArea, Ui};
 
 pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let mods = ev.mods;
@@ -218,7 +218,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command(' ') {
-        actions::open_glance(s);
+        s.pane_mut().toggle_cursor();
         return true;
     }
     if mods.alt {
@@ -293,11 +293,15 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Text(t) if t == " " => {
-            actions::open_glance(s);
+            if !(mods.ctrl || mods.cmd || mods.alt || mods.shift) {
+                actions::open_glance(s);
+            }
             true
         }
         Key::Escape => {
-            if s.search_open {
+            if !s.dragging.is_empty() {
+                s.dragging.clear();
+            } else if s.search_open {
                 actions::clear_search(s);
             } else if !s.pane().selection.is_empty() {
                 s.pane_mut().clear_selection();
@@ -323,7 +327,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 actions::miller_left(s);
                 true
             } else if s.focus == FocusArea::View && matches!(s.pane().view, ViewMode::Grid) {
-                s.pane_mut().move_cursor(-1, mods.shift);
+                s.pane_mut().move_cursor(-1, CursorMove::from_mods(mods));
                 true
             } else {
                 false
@@ -333,7 +337,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if matches!(s.pane().view, ViewMode::Miller) {
                 actions::miller_right(s)
             } else if s.focus == FocusArea::View && matches!(s.pane().view, ViewMode::Grid) {
-                s.pane_mut().move_cursor(1, mods.shift);
+                s.pane_mut().move_cursor(1, CursorMove::from_mods(mods));
                 true
             } else {
                 false
@@ -342,7 +346,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Up => {
             if s.focus == FocusArea::View {
                 let step = -grid_step(s);
-                s.pane_mut().move_cursor(step, mods.shift);
+                s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
                 true
             } else {
                 false
@@ -351,28 +355,30 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Down => {
             if s.focus == FocusArea::View {
                 let step = grid_step(s);
-                s.pane_mut().move_cursor(step, mods.shift);
+                s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
                 true
             } else {
                 false
             }
         }
         Key::Home => {
-            s.pane_mut().move_cursor(isize::MIN / 2, mods.shift);
+            s.pane_mut()
+                .move_cursor(isize::MIN / 2, CursorMove::from_mods(mods));
             true
         }
         Key::End => {
-            s.pane_mut().move_cursor(isize::MAX / 2, mods.shift);
+            s.pane_mut()
+                .move_cursor(isize::MAX / 2, CursorMove::from_mods(mods));
             true
         }
         Key::PageDown => {
             let step = grid_step(s) * 10;
-            s.pane_mut().move_cursor(step, mods.shift);
+            s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
             true
         }
         Key::PageUp => {
             let step = grid_step(s) * 10;
-            s.pane_mut().move_cursor(-step, mods.shift);
+            s.pane_mut().move_cursor(-step, CursorMove::from_mods(mods));
             true
         }
         Key::Tab => false,

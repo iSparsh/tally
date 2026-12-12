@@ -2226,7 +2226,12 @@ pub fn spring_poll(s: &mut Ui, tx: &mut Tx) -> bool {
         return false;
     };
     match target {
-        SpringTarget::Folder(path) => {
+        SpringTarget::Folder(path, site) => {
+            if let crate::state::DropSite::Pane(id) = site
+                && let Some(index) = s.tab().panes.iter().position(|p| p.id == id)
+            {
+                s.tab_mut().active = index;
+            }
             if s.pane().location.native_path() != Some(path.as_path()) {
                 s.navigate(Location::local(path));
             }
