@@ -49,6 +49,7 @@ pub struct TabDrops {
     pub split: Option<DropSide>,
     pub pane: Option<PaneDrag>,
     folder_over: bool,
+    pub dragged_folders: HashSet<PathBuf>,
 }
 
 fn contains(rect: [f32; 4], point: [f32; 2]) -> bool {
@@ -147,6 +148,12 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             [0.0, 0.0, if folder_over { DROP_BORDER } else { 0.0 }, 0.0],
             k.c.border_focus,
         )
+        .accepts_drag(|s: &Ui, paths| {
+            s.dragging.is_empty()
+                || paths
+                    .iter()
+                    .any(|path| s.tab_drops.dragged_folders.contains(path))
+        })
         .on_drop_files(folder_drop)
         .on_drop_hover(|s: &mut Ui, over, _| s.tab_drops.folder_over = over)
         .drop_feedback(|_: &Ui, info| folder_feedback(info.paths().len()))
@@ -165,25 +172,40 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         )
 }
 
+pub fn dragged_folders(pane: &crate::state::Pane, paths: &HashSet<PathBuf>) -> HashSet<PathBuf> {
+    if pane.location.is_trash() || pane.location.is_archive() {
+        return HashSet::new();
+    }
+    pane.entries
+        .iter()
+        .chain(pane.miller.iter().flat_map(|column| &column.entries))
+        .filter(|entry| entry.is_dir_like() && paths.contains(&entry.path))
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
 fn folder_drop(s: &mut Ui, files: &[PathBuf], _: &mut Tx) {
     s.tab_drops.folder_over = false;
     if s.chooser_mode || files.is_empty() {
         return;
     }
-    let paths: HashSet<_> = files.iter().filter(|p| !p.is_absolute()).collect();
-    let mut remote = HashSet::new();
-    if !paths.is_empty() {
+    let mut remote: HashSet<_> = files
+        .iter()
+        .filter(|p| !p.is_absolute() && s.tab_drops.dragged_folders.contains(*p))
+        .cloned()
+        .collect();
+    if files
+        .iter()
+        .any(|p| !p.is_absolute() && !remote.contains(p))
+    {
+        let paths = files.iter().filter(|p| !p.is_absolute()).cloned().collect();
         for pane in s
             .tabs
             .iter()
             .flat_map(|tab| &tab.panes)
             .filter(|pane| pane.location.is_remote())
         {
-            for entry in &pane.entries {
-                if entry.is_dir_like() && paths.contains(&entry.path) {
-                    remote.insert(entry.path.clone());
-                }
-            }
+            remote.extend(dragged_folders(pane, &paths));
         }
     }
     s.services.probe_folders(s.id, files.to_vec(), remote);
@@ -554,6 +576,41 @@ mod tests {
             vec![Location::local(folder), Location::local(folder_link)]
         );
         assert_eq!(skipped, 5);
+    }
+
+    #[test]
+    fn archive_members_and_trash_never_become_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let archive = dir.path().join("bundle.zip");
+        std::fs::write(&archive, b"archive").unwrap();
+        let member = archive.join("docs");
+        let trashed = dir.path().join(".Trash-1000/files/old");
+        std::fs::create_dir_all(&trashed).unwrap();
+        let paths = vec![member, trashed, folder.clone()];
+
+        let (opened, skipped) = dropped_folders(&paths, &HashSet::new());
+
+        assert_eq!(opened, vec![Location::local(folder)]);
+        assert_eq!(skipped, 2);
+    }
+
+    #[test]
+    fn several_folders_open_in_the_order_they_were_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+
+        let (opened, skipped) = dropped_folders(&[second.clone(), first.clone()], &HashSet::new());
+
+        assert_eq!(
+            opened,
+            vec![Location::local(second), Location::local(first)]
+        );
+        assert_eq!(skipped, 0);
     }
 
     #[test]

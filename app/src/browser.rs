@@ -154,8 +154,15 @@ fn drag_source(e: El, s: &Ui, k: &Kit, pane_id: u64, path: &Path, whole_selectio
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
+            s.tab_drops.dragged_folders = s
+                .find_pane(pane_id)
+                .map(|pane| crate::tabs::dragged_folders(pane, &s.dragging))
+                .unwrap_or_default();
         })
-        .on_drag_end(|s: &mut Ui, _, _| s.dragging.clear())
+        .on_drag_end(|s: &mut Ui, _, _| {
+            s.dragging.clear();
+            s.tab_drops.dragged_folders.clear();
+        })
 }
 
 fn drag_paths(pane: &Pane, path: &Path, whole_selection: bool) -> Vec<PathBuf> {
