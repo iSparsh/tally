@@ -59,6 +59,12 @@ impl MountTable {
         &self.records
     }
 
+    pub fn unique_at(&self, path: &Path) -> Option<&MountRecord> {
+        let mut matches = self.records.iter().filter(|entry| entry.mountpoint == path);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
     pub fn contains_mount(&self, folder: &Path) -> bool {
         self.records
             .iter()
@@ -237,6 +243,21 @@ mod tests {
             .as_bytes(),
         );
         assert_eq!(table.for_device(&device, None, 0).len(), 1);
+    }
+
+    #[test]
+    fn queued_removal_requires_the_same_unambiguous_mount() {
+        let original = b"42 35 8:17 / /media/photos rw - ext4 /dev/sdb1 rw\n";
+        let replacement = b"43 35 8:17 / /media/photos rw - ext4 /dev/sdb1 rw\n";
+        let root = Path::new("/media/photos");
+        let table = MountTable::parse(original);
+        let saved = table.unique_at(root).unwrap();
+        assert_ne!(MountTable::parse(replacement).unique_at(root), Some(saved));
+        assert!(
+            MountTable::parse(&[original.as_slice(), replacement.as_slice()].concat())
+                .unique_at(root)
+                .is_none()
+        );
     }
 
     #[test]

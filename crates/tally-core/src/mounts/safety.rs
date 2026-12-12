@@ -167,7 +167,9 @@ pub(crate) struct Scan {
 
 pub fn plan(drive: &super::Drive, removal: Removal) -> Result<RemovalPlan, Busy> {
     let plan = recheck(drive, removal)?;
-    if drive.mountpoint != plan.roots.first().cloned() {
+    let table =
+        MountTable::read().map_err(|_| Busy::new(removal, &drive.device, Reason::Unavailable))?;
+    if drive.mountpoint != plan.roots.first().cloned() || !drive.same_mount(&table) {
         return Err(Busy::new(removal, &drive.device, Reason::Changed));
     }
     Ok(plan)

@@ -43,6 +43,7 @@ pub struct Drive {
     ejectable: bool,
     pub name: String,
     pub mountpoint: Option<PathBuf>,
+    mounted_record: Option<mountinfo::MountRecord>,
     pub fstype: String,
     pub size: u64,
     pub removable: bool,
@@ -90,6 +91,16 @@ impl Drive {
 
     pub fn root_uri(&self) -> Option<&str> {
         self.root.as_deref()
+    }
+
+    fn same_mount(&self, table: &mountinfo::MountTable) -> bool {
+        match self.mountpoint.as_deref() {
+            None => self.mounted_record.is_none(),
+            Some(path) => self
+                .mounted_record
+                .as_ref()
+                .is_some_and(|record| table.unique_at(path) == Some(record)),
+        }
     }
 
     pub fn can_unmount(&self) -> bool {
@@ -210,6 +221,7 @@ fn volume(
     objects: &Objects,
     interfaces: &HashMap<String, Properties>,
     names: &HashMap<PathBuf, String>,
+    table: &mountinfo::MountTable,
 ) -> Option<Drive> {
     let block = interfaces.get(BLOCK)?;
     let device = device_path(block)?;
@@ -271,6 +283,10 @@ fn volume(
         writable: mountpoint.as_deref().is_some_and(writable),
         read_only: property::<bool>(block, "ReadOnly")?
             || mountpoint.as_deref().is_some_and(read_only_mount),
+        mounted_record: mountpoint
+            .as_deref()
+            .and_then(|path| table.unique_at(path))
+            .cloned(),
         mountpoint,
         luks: unlocked || encrypted.is_some(),
         unlocked,
@@ -398,6 +414,7 @@ fn portable_drive(portable: &Portable) -> Drive {
         ejectable: false,
         name: portable.name.clone(),
         mountpoint: None,
+        mounted_record: None,
         fstype: String::new(),
         size: 0,
         removable: true,
@@ -490,9 +507,10 @@ impl Volumes {
 impl DesktopVolumes {
     pub fn drives(&self) -> Result<Vec<Drive>> {
         let objects = objects(&Connection::system()?)?;
+        let table = mountinfo::MountTable::read()?;
         let mut drives: Vec<_> = objects
             .values()
-            .filter_map(|interfaces| volume(&objects, interfaces, &self.names))
+            .filter_map(|interfaces| volume(&objects, interfaces, &self.names, &table))
             .collect();
         drives.extend(self.portable_drives());
         drives.sort_by_cached_key(|d| (d.removable, d.name.to_lowercase(), d.device.clone()));
@@ -678,12 +696,18 @@ pub fn unlock(drive: &Drive, passphrase: &str) -> Result<PathBuf> {
     }
 }
 
-fn unmount_block(bus: &Connection, path: &OwnedObjectPath, expected: &Path) -> Result<()> {
+fn unmount_block(
+    bus: &Connection,
+    path: &OwnedObjectPath,
+    expected: &Path,
+    drive: &Drive,
+) -> Result<()> {
     let fs = Proxy::new(bus, UDISKS, path, FILESYSTEM)?;
     let mounts: Vec<Vec<u8>> = fs.get_property("MountPoints")?;
     if mounts.len() != 1
         || mounts[0].strip_suffix(&[0]) != Some(expected.as_os_str().as_bytes())
         || protected_mount(expected)
+        || !drive.same_mount(&mountinfo::MountTable::read()?)
     {
         bail!("the mount points have changed or the drive has multiple mounts");
     }
@@ -703,7 +727,7 @@ pub fn unmount(drive: &Drive) -> Result<()> {
     let bus = Connection::system()?;
     let path = block(&bus, drive)?;
     let expected = plan.roots.first().context("not mounted")?;
-    unmount_block(&bus, &path, expected)
+    unmount_block(&bus, &path, expected, drive)
 }
 
 pub fn eject(drive: &Drive) -> Result<()> {
@@ -724,7 +748,7 @@ pub fn eject(drive: &Drive) -> Result<()> {
         bail!("this drive only supports unmounting");
     };
     if let Some(expected) = plan.roots.first() {
-        unmount_block(&bus, &path, expected)?;
+        unmount_block(&bus, &path, expected, drive)?;
     }
     let after = safety::recheck(drive, Removal::Eject)?;
     if !after.roots.is_empty() {
@@ -1051,13 +1075,13 @@ mod visibility_tests {
         )]);
         let mut interfaces = HashMap::from([(BLOCK.into(), block), (FILESYSTEM.into(), fs)]);
         let names = HashMap::from([(PathBuf::from("/dev/test1"), "Boot".into())]);
-        let drive = volume(&objects, &interfaces, &names).unwrap();
+        let drive = volume(&objects, &interfaces, &names, &Default::default()).unwrap();
         assert!(drive.can_eject());
         assert!(!drive.can_unmount());
         interfaces
             .get_mut(BLOCK)
             .unwrap()
             .insert("HintIgnore".into(), true.into());
-        assert!(volume(&objects, &interfaces, &names).is_none());
+        assert!(volume(&objects, &interfaces, &names, &Default::default()).is_none());
     }
 }
