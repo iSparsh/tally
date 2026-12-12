@@ -1,0 +1,96 @@
+use std::fs;
+
+use tally_core::operations::{self, HistoryAction, OpContext};
+
+#[test]
+fn copy_undo_and_redo_follow_the_published_destination() {
+    let trash = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("TALLY_TRASH_DIR", trash.path()) };
+    file_round_trip();
+    partial_round_trip();
+}
+
+fn file_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::write(src.join("note"), "data").unwrap();
+    let ctx = OpContext::default();
+
+    let report = operations::copy(&[src.join("note")], &dst, &ctx);
+    assert!(report.ok(), "{report:?}");
+    let action = HistoryAction::Copy {
+        copies: report.copy_records(),
+    };
+    let undone = action.reverse().unwrap();
+    assert!(undone.ok(), "{undone:?}");
+    assert!(!dst.join("note").exists());
+    let (redo, retry) = action.reconciled(true, &undone);
+    assert!(retry.is_none());
+    let redo = redo.unwrap();
+
+    let redone = redo.forward(&ctx).unwrap();
+    assert!(redone.ok(), "{redone:?}");
+    assert_eq!(fs::read(dst.join("note")).unwrap(), b"data");
+    let (undo, retry) = redo.reconciled(false, &redone);
+    assert!(retry.is_none());
+    let undo = undo.unwrap();
+
+    fs::write(dst.join("note"), "theirs").unwrap();
+    let refused = undo.reverse().unwrap();
+    assert!(!refused.ok());
+    assert_eq!(fs::read(dst.join("note")).unwrap(), b"theirs");
+
+    fs::remove_file(dst.join("note")).unwrap();
+    let report = operations::copy(&[src.join("note")], &dst, &ctx);
+    let action = HistoryAction::Copy {
+        copies: report.copy_records(),
+    };
+    fs::remove_file(dst.join("note")).unwrap();
+    fs::write(dst.join("note"), "mine").unwrap();
+    let refused = action.reverse().unwrap();
+    assert!(!refused.ok());
+    assert_eq!(fs::read(dst.join("note")).unwrap(), b"mine");
+}
+
+fn partial_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::write(src.join("a"), "one").unwrap();
+    fs::write(src.join("b"), "two").unwrap();
+    let ctx = OpContext::default();
+
+    let report = operations::copy(&[src.join("a"), src.join("b")], &dst, &ctx);
+    assert!(report.ok(), "{report:?}");
+    let action = HistoryAction::Copy {
+        copies: report.copy_records(),
+    };
+    let undone = action.reverse().unwrap();
+    assert!(undone.ok(), "{undone:?}");
+    let (redo, retry) = action.reconciled(true, &undone);
+    assert!(retry.is_none());
+    let redo = redo.unwrap();
+
+    fs::write(dst.join("b"), "occupied").unwrap();
+    let redone = redo.forward(&ctx).unwrap();
+    assert!(!redone.ok());
+    assert_eq!(fs::read(dst.join("a")).unwrap(), b"one");
+    assert_eq!(fs::read(dst.join("b")).unwrap(), b"occupied");
+    let (undo, retry) = redo.reconciled(false, &redone);
+    let undo = undo.unwrap();
+    let retry = retry.unwrap();
+    assert!(undo.reverse().unwrap().ok());
+    assert!(!dst.join("a").exists());
+
+    fs::remove_file(dst.join("b")).unwrap();
+    let redone = retry.forward(&ctx).unwrap();
+    assert!(redone.ok(), "{redone:?}");
+    assert_eq!(fs::read(dst.join("b")).unwrap(), b"two");
+}
