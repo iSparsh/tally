@@ -316,9 +316,20 @@ enum DropTarget {
 fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
     match &target {
         DropTarget::None => row,
-        DropTarget::Trash => row
-            .on_drop_files(|s: &mut Ui, files, _| actions::drop_to_trash(s, files))
-            .drop_feedback(|_: &Ui, _| DropFeedback::new(Some(rune::DragOperation::Move))),
+        DropTarget::Trash => {
+            let row = row
+                .on_drop_hover(|s: &mut Ui, over, _| s.trash_hovered = over)
+                .on_drop_files(|s: &mut Ui, files, _| {
+                    s.trash_hovered = false;
+                    actions::drop_to_trash(s, files);
+                })
+                .drop_feedback(|_: &Ui, _| DropFeedback::new(Some(rune::DragOperation::Move)));
+            if s.trash_hovered {
+                row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
+            } else {
+                row
+            }
+        }
         DropTarget::Folder(path) => {
             let spring = SpringTarget::Folder(path.clone(), DropSite::Sidebar);
             let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
