@@ -23,7 +23,7 @@ use tally_core::config::{Config, ThumbnailPolicy, Thumbnails};
 use tally_core::listing::{self, ListOptions};
 use tally_core::location::{ArchiveLocation, Location};
 use tally_core::operations::{
-    self, Conflict, ConflictChoice, HistoryAction, OpContext, OpReport, Progress,
+    self, Conflict, ConflictChoice, DeleteTarget, HistoryAction, OpContext, OpReport, Progress,
 };
 use tally_core::search::{self, SearchControl, SearchEvent, SearchOptions};
 use tally_core::state::State;
@@ -97,7 +97,7 @@ pub enum Event {
         roots: Vec<String>,
     },
     CacheSize(u64, Option<Result<usize, String>>),
-    TrashSummary(Result<(usize, u64), String>),
+    TrashSummary(Result<(Vec<DeleteTarget>, u64), String>),
     EjectCheck {
         drive: tally_core::mounts::Drive,
         result: Result<(usize, u64), String>,
@@ -185,15 +185,12 @@ pub enum Operation {
     Trash {
         paths: Vec<PathBuf>,
     },
-    EmptyTrash,
     Restore {
         entries: Vec<tally_core::Entry>,
     },
-    DeleteTrashed {
-        paths: Vec<PathBuf>,
-    },
     Delete {
-        paths: Vec<PathBuf>,
+        targets: Vec<DeleteTarget>,
+        in_trash: bool,
     },
     CreateDir {
         parent: PathBuf,
@@ -1654,10 +1651,14 @@ impl Services {
                 }
                 report
             }
-            Operation::EmptyTrash => trash::empty(&ctx),
             Operation::Restore { entries } => restore_entries(&entries, &ctx),
-            Operation::DeleteTrashed { paths } => trash::delete_items(&paths, &ctx),
-            Operation::Delete { paths } => operations::delete_permanently(&paths, &ctx),
+            Operation::Delete { targets, in_trash } => {
+                if in_trash {
+                    trash::delete_confirmed(&targets, &ctx)
+                } else {
+                    operations::delete_confirmed(&targets, &ctx)
+                }
+            }
             Operation::CreateDir { parent, name } => match operations::create_dir(&parent, &name) {
                 Ok(path) => {
                     history = (!operations::is_remote(&path)).then_some(HistoryAction::CreateDir {
@@ -1864,8 +1865,6 @@ impl Services {
 }
 
 fn restore_entries(entries: &[tally_core::Entry], ctx: &OpContext) -> OpReport {
-    use std::os::unix::fs::MetadataExt;
-
     let start = Instant::now();
     let mut report = OpReport {
         operation: "Restore".into(),
@@ -1876,17 +1875,9 @@ fn restore_entries(entries: &[tally_core::Entry], ctx: &OpContext) -> OpReport {
             report.cancelled = true;
             break;
         }
-        let result = entry
-            .path
-            .symlink_metadata()
-            .map_err(anyhow::Error::from)
-            .and_then(|meta| {
-                anyhow::ensure!(
-                    meta.dev() == entry.dev && meta.ino() == entry.inode,
-                    "The Trash item changed. Refresh Trash and try again."
-                );
-                trash::restore_entry(entry)
-            });
+        let result = DeleteTarget::selected(entry)
+            .verify()
+            .and_then(|_| trash::restore_entry(entry));
         match result {
             Ok(_) => {
                 report.succeeded += 1;
@@ -1994,7 +1985,7 @@ mod tests {
         std::fs::write(&file, b"replacement").unwrap();
         let ctx = OpContext::default();
         let report = restore_entries(std::slice::from_ref(&entry), &ctx);
-        assert!(report.failed[0].1.contains("Trash item changed"));
+        assert!(report.failed[0].1.contains("selected item has changed"));
         assert_eq!(std::fs::read(&file).unwrap(), b"replacement");
         ctx.cancel.store(true, Ordering::Release);
         let report = restore_entries(&[entry], &ctx);

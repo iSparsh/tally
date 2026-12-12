@@ -893,11 +893,11 @@ pub enum Dialog {
         keep_ext: bool,
     },
     ConfirmDelete {
-        paths: Vec<PathBuf>,
-        permanent: bool,
+        targets: Vec<tally_core::operations::DeleteTarget>,
+        in_trash: bool,
     },
     EmptyTrash {
-        count: usize,
+        targets: Vec<tally_core::operations::DeleteTarget>,
         size: u64,
     },
     Properties {

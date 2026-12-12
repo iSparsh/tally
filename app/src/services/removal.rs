@@ -155,9 +155,8 @@ impl Operation {
                 dest,
                 ..
             } => covered(dest) || paths.iter().any(covered),
-            Self::Delete { paths } | Self::Trash { paths } | Self::DeleteTrashed { paths } => {
-                paths.iter().any(covered)
-            }
+            Self::Delete { targets, .. } => targets.iter().any(|target| covered(&target.path)),
+            Self::Trash { paths } => paths.iter().any(covered),
             Self::CreateDir { parent, .. } | Self::CreateFile { parent, .. } => covered(parent),
             Self::CreateLink { target, link, .. } => covered(target) || covered(link),
             Self::Rename { path, .. } => covered(path),
@@ -166,7 +165,7 @@ impl Operation {
             Self::Restore { entries } => entries
                 .iter()
                 .any(|entry| covered(&entry.path) || entry.real_path.as_ref().is_some_and(covered)),
-            Self::EmptyTrash | Self::History { .. } => true,
+            Self::History { .. } => true,
         }
     }
 }

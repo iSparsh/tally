@@ -408,14 +408,18 @@ pub fn trash_selection(ui: &mut Ui) {
 }
 
 pub fn delete_selection(ui: &mut Ui) {
-    let paths = selected_paths(ui);
-    if paths.is_empty() {
-        return;
+    let pane = ui.pane();
+    let targets: Vec<_> = pane
+        .selected_entries()
+        .into_iter()
+        .map(tally_core::operations::DeleteTarget::selected)
+        .collect();
+    if !targets.is_empty() {
+        ui.dialog = Some(Dialog::ConfirmDelete {
+            targets,
+            in_trash: pane.location.is_trash(),
+        });
     }
-    ui.dialog = Some(Dialog::ConfirmDelete {
-        paths,
-        permanent: true,
-    });
 }
 
 pub fn copy_selection_tx(ui: &mut Ui, cut: bool, tx: &mut Tx) {
@@ -1079,24 +1083,16 @@ fn actions_toast(ui: &mut Ui, title: &str, detail: Option<String>) {
     toast(ui, title, detail);
 }
 
-pub fn confirm_delete(ui: &mut Ui, permanent: bool) {
-    let paths = match &ui.dialog {
-        Some(Dialog::ConfirmDelete { paths, .. }) => paths.clone(),
-        _ => return,
-    };
-    ui.dialog = None;
-    if paths.is_empty() {
+pub fn confirm_delete(ui: &mut Ui) {
+    if !matches!(ui.dialog, Some(Dialog::ConfirmDelete { .. })) {
         return;
     }
-    let op = if permanent && ui.pane().location.is_trash() {
-        Operation::DeleteTrashed { paths }
-    } else if permanent {
-        Operation::Delete { paths }
-    } else {
-        Operation::Trash { paths }
-    };
-    let id = ui.services.submit_operation(ui.id, op);
-    track_job(ui, id, if permanent { "Delete" } else { "Move to Trash" });
+    if let Some(Dialog::ConfirmDelete { targets, in_trash }) = ui.dialog.take() {
+        let id = ui
+            .services
+            .submit_operation(ui.id, Operation::Delete { targets, in_trash });
+        track_job(ui, id, "Delete");
+    }
 }
 
 pub fn confirm_batch_rename(ui: &mut Ui) {
@@ -1218,11 +1214,13 @@ pub fn empty_trash(ui: &mut Ui) {
     let window = ui.id;
     std::thread::spawn(move || {
         let result = tally_core::trash::list_items()
-            .map(|items| {
-                (
-                    items.len(),
-                    items.iter().fold(0u64, |n, i| n.saturating_add(i.size)),
-                )
+            .and_then(|items| {
+                let size = items.iter().fold(0u64, |n, i| n.saturating_add(i.size));
+                let targets = items
+                    .into_iter()
+                    .map(|item| tally_core::operations::DeleteTarget::local(item.trashed_path))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok((targets, size))
             })
             .map_err(|e| e.to_string());
         services.push(window, crate::services::Event::TrashSummary(result));
@@ -1620,9 +1618,19 @@ pub fn run_custom_script(ui: &mut Ui, script: tally_core::xdg::Script, paths: Ve
 }
 
 pub fn confirm_empty_trash(ui: &mut Ui) {
-    ui.dialog = None;
-    let id = ui.services.submit_operation(ui.id, Operation::EmptyTrash);
-    track_job(ui, id, "Empty Trash");
+    if !matches!(ui.dialog, Some(Dialog::EmptyTrash { .. })) {
+        return;
+    }
+    if let Some(Dialog::EmptyTrash { targets, .. }) = ui.dialog.take() {
+        let id = ui.services.submit_operation(
+            ui.id,
+            Operation::Delete {
+                targets,
+                in_trash: true,
+            },
+        );
+        track_job(ui, id, "Empty Trash");
+    }
 }
 
 pub fn resolve_conflict(ui: &mut Ui, choice: ConflictChoice) {

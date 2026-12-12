@@ -1,3 +1,4 @@
+mod target;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
@@ -6,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+pub use target::DeleteTarget;
 
 use anyhow::{Context, Result, bail};
 use gio::prelude::*;
@@ -682,6 +684,39 @@ pub fn valid_name(name: &str) -> Result<String> {
         bail!("that name cannot be used");
     }
     Ok(trimmed.to_string())
+}
+
+pub fn delete_confirmed(targets: &[DeleteTarget], ctx: &OpContext) -> OpReport {
+    let mut report = OpReport {
+        operation: "Delete".into(),
+        ..Default::default()
+    };
+    for target in targets {
+        if !ctx.wait_here() {
+            report.cancelled = true;
+            break;
+        }
+        ctx.report(Progress {
+            operation: report.operation.clone(),
+            current: target.path.clone(),
+            done_items: report.items,
+            total_items: targets.len() as u64,
+            ..Default::default()
+        });
+        if let Err(error) = target.verify() {
+            report.failed.push((target.path.clone(), error.to_string()));
+            continue;
+        }
+        let part = delete_permanently(std::slice::from_ref(&target.path), ctx);
+        report.items += part.items;
+        report.succeeded += part.succeeded;
+        report.failed.extend(part.failed);
+        if part.cancelled {
+            report.cancelled = true;
+            break;
+        }
+    }
+    report
 }
 
 pub fn delete_permanently(paths: &[PathBuf], ctx: &OpContext) -> OpReport {

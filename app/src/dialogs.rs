@@ -133,38 +133,23 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let k = crate::view::kit_for(s, cx);
     match dialog {
         DialogState::BatchRename { .. } => batch_rename(s, cx, layer),
-        DialogState::ConfirmDelete { paths, permanent } => {
-            let permanent = *permanent;
-            let summary = match paths.as_slice() {
-                [only] => file_name(only),
+        DialogState::ConfirmDelete { targets, .. } => {
+            let summary = match targets.as_slice() {
+                [only] => file_name(&only.path),
                 many => format!("{} items", many.len()),
             };
-            let (title, label, detail) = if permanent {
-                (
-                    "Delete Permanently",
-                    "Delete Permanently",
-                    "This can't be undone.",
-                )
-            } else {
-                ("Move to Trash", "Trash", "You can undo this.")
-            };
-            let variant = if permanent {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Submit
-            };
-            base("confirm-delete", title, WIDTH_NARROW)
+            base("confirm-delete", "Delete Permanently", WIDTH_NARROW)
                 .child(
                     body()
                         .child(body_text(k, summary))
-                        .child(muted_text(k, detail)),
+                        .child(muted_text(k, "This can't be undone.")),
                 )
                 .footer(confirm_footer(
                     k,
-                    label,
-                    variant,
-                    true,
-                    move |s: &mut Ui| actions::confirm_delete(s, permanent),
+                    "Delete Permanently",
+                    ButtonVariant::Danger,
+                    !targets.is_empty(),
+                    actions::confirm_delete,
                 ))
                 .build(k, layer);
         }
@@ -188,8 +173,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 ))
                 .build(k, layer);
         }
-        DialogState::EmptyTrash { count, size } => {
-            let empty = *count == 0;
+        DialogState::EmptyTrash { targets, size } => {
+            let count = targets.len();
+            let empty = targets.is_empty();
             let content = if empty {
                 body().child(body_text(k, "Trash is empty."))
             } else {
@@ -198,7 +184,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                         k,
                         format!(
                             "{count} {}, {}",
-                            if *count == 1 { "item" } else { "items" },
+                            if count == 1 { "item" } else { "items" },
                             format_size(*size)
                         ),
                     ))

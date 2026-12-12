@@ -509,8 +509,8 @@ fn handle_event(
             }
         }
         crate::services::Event::TrashSummary(result) => match result {
-            Ok((count, size)) if s.dialog.is_none() => {
-                s.dialog = Some(Dialog::EmptyTrash { count, size })
+            Ok((targets, size)) if s.dialog.is_none() => {
+                s.dialog = Some(Dialog::EmptyTrash { targets, size })
             }
             Ok(_) => (),
             Err(e) => actions::toast(s, "Could not check Trash", Some(e)),

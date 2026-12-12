@@ -11,7 +11,7 @@ use chrono::{Local, TimeZone};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode, percent_decode_str, percent_encode};
 
 use crate::entry::Entry;
-use crate::operations::{OpContext, OpReport, Progress};
+use crate::operations::{DeleteTarget, OpContext, OpReport, Progress};
 use crate::safe_fs::{create_new_private, rename_new};
 
 const FILES_DIR: &str = "files";
@@ -513,18 +513,39 @@ pub fn delete_items(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
 }
 
 fn delete_items_in(roots: &[PathBuf], paths: &[PathBuf], ctx: &OpContext) -> OpReport {
+    delete_checked(roots, paths, ctx, |path| path, |_| Ok(()))
+}
+
+pub fn delete_confirmed(targets: &[DeleteTarget], ctx: &OpContext) -> OpReport {
+    delete_checked(
+        &all_trash_roots(),
+        targets,
+        ctx,
+        |target| &target.path,
+        DeleteTarget::verify,
+    )
+}
+
+fn delete_checked<T>(
+    roots: &[PathBuf],
+    targets: &[T],
+    ctx: &OpContext,
+    path_of: impl Fn(&T) -> &PathBuf,
+    verify: impl Fn(&T) -> Result<()>,
+) -> OpReport {
     let mut report = OpReport {
         operation: "Delete".into(),
         ..OpReport::default()
     };
-    let total = paths.len() as u64;
-    for path in paths {
+    let total = targets.len() as u64;
+    for target in targets {
+        let path = path_of(target);
         if !ctx.wait_here() {
             report.cancelled = true;
             break;
         }
         report_progress(ctx, "Delete", path, report.items, total);
-        match remove_trashed(roots, path) {
+        match verify(target).and_then(|_| remove_trashed(roots, path)) {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
@@ -1006,6 +1027,29 @@ mod tests {
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn confirmed_deletion_spares_new_arrivals_and_replacements() {
+        let (dir, root, roots) = fixture();
+        let path = root.join("files/first");
+        fs::write(&path, "first").unwrap();
+        add_info(&root, "first");
+        let target = DeleteTarget::local(path.clone()).unwrap();
+        fs::rename(&path, dir.path().join("elsewhere")).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        fs::write(root.join("files/later"), "new").unwrap();
+        let report = delete_checked(
+            &roots,
+            &[target],
+            &OpContext::default(),
+            |target| &target.path,
+            DeleteTarget::verify,
+        );
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert!(root.join("info/first.trashinfo").exists());
+        assert!(root.join("files/later").exists());
     }
 
     #[test]
