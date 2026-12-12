@@ -288,26 +288,39 @@ pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
         operation: "Move to Trash".into(),
         ..Default::default()
     };
-    for path in paths {
+    let total = paths.len() as u64;
+    for (done, path) in paths.iter().enumerate() {
         if !ctx.wait_here() {
             report.cancelled = true;
             break;
         }
+        ctx.report(Progress {
+            operation: "Move to Trash".into(),
+            current: path.clone(),
+            done_items: done as u64,
+            total_items: total,
+            ..Progress::default()
+        });
         if crate::operations::is_remote(path) {
             use gio::prelude::*;
             match crate::operations::gio_file(path).trash(gio::Cancellable::NONE) {
-                Ok(()) => report.succeeded += 1,
+                Ok(()) => {
+                    report.succeeded += 1;
+                    report.items += 1;
+                }
                 Err(e) => report.failed.push((path.clone(), e.to_string())),
             }
             continue;
         }
         match trash_one(path) {
-            Ok(item) => report.trashed.push(item),
-            Err(e) => report.failed.push((path.clone(), e.to_string())),
+            Ok(item) => {
+                report.succeeded += 1;
+                report.items += 1;
+                report.trashed.push(item);
+            }
+            Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
     }
-    report.succeeded += report.trashed.len();
-    report.items = report.succeeded as u64;
     report
 }
 
@@ -1180,7 +1193,7 @@ mod tests {
         let item = trash_one_at(&source, &root).unwrap();
         let ctx = OpContext::default();
         ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        let report = restore_items(&[item.clone()], &ctx);
+        let report = restore_items(std::slice::from_ref(&item), &ctx);
         assert!(report.cancelled);
         assert!(report.created.is_empty());
         assert!(item.trashed_path.exists());
@@ -1219,6 +1232,51 @@ mod tests {
         assert!(info.windows(3).any(|window| window == b"%FF"));
         restore(&[item]).unwrap();
         assert_eq!(fs::read_to_string(&source).unwrap(), "bytes");
+    }
+
+    #[test]
+    fn a_trash_that_cannot_write_its_info_file_leaves_the_source_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, root, _roots) = fixture();
+        let source = dir.path().join("note.txt");
+        fs::write(&source, "data").unwrap();
+        fs::set_permissions(root.join("info"), fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(trash_one_at(&source, &root).is_err());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "data");
+        assert!(names(&root.join("files")).is_empty());
+        assert!(names(&root.join("info")).is_empty());
+        fs::set_permissions(root.join("info"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_trash_that_cannot_move_the_item_removes_its_new_info_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, root, _roots) = fixture();
+        let source = dir.path().join("note.txt");
+        fs::write(&source, "data").unwrap();
+        fs::set_permissions(root.join("files"), fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(trash_one_at(&source, &root).is_err());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "data");
+        assert!(names(&root.join("files")).is_empty());
+        assert!(names(&root.join("info")).is_empty());
+        fs::set_permissions(root.join("files"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_taken_trash_name_is_skipped_without_touching_its_info() {
+        let (dir, root, _roots) = fixture();
+        let source = dir.path().join("note.txt");
+        fs::write(&source, "new").unwrap();
+        let stale = root.join("info/note.txt.trashinfo");
+        fs::write(&stale, "[Trash Info]\nPath=/elsewhere\n").unwrap();
+        let item = trash_one_at(&source, &root).unwrap();
+        assert_eq!(item.trashed_path, root.join("files/note.txt.2"));
+        assert_eq!(item.info_path, root.join("info/note.txt.2.trashinfo"));
+        assert_eq!(
+            fs::read_to_string(&stale).unwrap(),
+            "[Trash Info]\nPath=/elsewhere\n"
+        );
+        assert_eq!(fs::read_to_string(item.trashed_path).unwrap(), "new");
     }
 
     #[test]
