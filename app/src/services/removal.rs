@@ -235,7 +235,24 @@ impl Services {
                 };
                 self.wake();
                 let error = blocked.then(|| "A file operation failed or was cancelled. Check its results, then try removal again.".to_owned());
-                let event = request.run(error);
+                let exclusive = if error.is_some() || matches!(*request, Removal::Check(_)) {
+                    Ok(None)
+                } else {
+                    request
+                        .root()
+                        .map(|root| {
+                            let guard = self.readers.release(&root)?;
+                            self.palette_indexes
+                                .lock()
+                                .retain(|(path, _)| !path.starts_with(&root));
+                            Ok::<_, String>(guard)
+                        })
+                        .transpose()
+                };
+                let event = match exclusive {
+                    Ok(_exclusive) => request.run(error),
+                    Err(reason) => request.run(Some(reason)),
+                };
                 self.removals.lock().0.remove(&key);
                 self.refresh_places();
                 self.push(window, event);

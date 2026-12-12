@@ -1,3 +1,4 @@
+mod readers;
 mod removal;
 pub use removal::Removal;
 use removal::{Removals, Work};
@@ -325,6 +326,7 @@ pub struct Services {
     jobs: Sender<Job>,
     operations: Sender<Work>,
     removals: Mutex<Removals>,
+    readers: readers::Readers,
     thumb_pending: Mutex<HashSet<(u64, PathBuf, bool)>>,
 
     size_pending: Mutex<HashSet<(u64, PathBuf)>>,
@@ -585,6 +587,7 @@ impl Services {
             jobs,
             operations,
             removals: Mutex::default(),
+            readers: Default::default(),
             thumb_pending: Mutex::new(HashSet::new()),
 
             size_pending: Mutex::new(HashSet::new()),
@@ -1003,6 +1006,20 @@ impl Services {
         std::thread::Builder::new()
             .name("tally-search".into())
             .spawn(move || {
+                let _lease = match services.readers.enter(&root, Some(cancel.clone())) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        services.push(
+                            window,
+                            Event::Search {
+                                pane,
+                                generation,
+                                event: SearchEvent::Failed(error),
+                            },
+                        );
+                        return;
+                    }
+                };
                 let (tx, rx) = unbounded();
                 let worker = std::thread::spawn(move || {
                     search::run(root, query, opts, SearchControl { cancel }, tx)
@@ -1092,7 +1109,9 @@ impl Services {
         }
         let services = SERVICES.get().cloned().unwrap_or_else(Services::global);
         std::thread::spawn(move || {
-            services.palette_index(&root);
+            if let Ok(_lease) = services.readers.enter(&root, None) {
+                services.palette_index(&root);
+            }
         });
     }
 
@@ -1203,6 +1222,19 @@ impl Services {
         std::thread::Builder::new()
             .name("tally-palette-search".into())
             .spawn(move || {
+                let _lease = match services.readers.enter(&root, Some(cancel.clone())) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        services.push(
+                            window,
+                            Event::PaletteSearch {
+                                generation,
+                                event: SearchEvent::Failed(error),
+                            },
+                        );
+                        return;
+                    }
+                };
                 if root != Path::new("/")
                     && services
                         .run_indexed_palette(window, generation, &root, &query, &opts, &cancel)
@@ -1390,11 +1422,20 @@ impl Services {
                 location,
                 opts,
             } => {
-                let mut listing = guarded(|| listing::list(&location, opts)).unwrap_or_else(|e| {
-                    let mut failed = tally_core::listing::Listing::empty(location.clone());
-                    failed.error = Some(e);
-                    failed
-                });
+                let path = match &location {
+                    Location::Local(path) => Some(path.as_path()),
+                    Location::Remote { uri, .. } => Some(Path::new(uri)),
+                    Location::Archive(archive) => Some(archive.source.as_path()),
+                    Location::Recent | Location::Trash => None,
+                };
+                let lease = path.map(|p| self.readers.enter(p, None)).transpose();
+                let mut listing = lease
+                    .and_then(|_lease| guarded(|| listing::list(&location, opts)))
+                    .unwrap_or_else(|e| {
+                        let mut failed = tally_core::listing::Listing::empty(location.clone());
+                        failed.error = Some(e);
+                        failed
+                    });
                 if location.is_remote() {
                     crate::auth::clear_origin(&location.uri(), window);
                 }
@@ -1413,6 +1454,7 @@ impl Services {
             }
             Job::Thumb(job) => {
                 let result = guarded(|| {
+                    let _lease = self.readers.enter(&job.path, None)?;
                     thumbnails::thumbnail_with_settings(
                         &job.path,
                         job.large,
@@ -1439,8 +1481,12 @@ impl Services {
                 );
             }
             Job::Size(job) => {
-                let (size, items) =
-                    guarded(|| folder_size(&job.path, job.limit)).unwrap_or((None, None));
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (size, items) = self
+                    .readers
+                    .enter(&job.path, Some(cancel.clone()))
+                    .and_then(|_lease| guarded(|| folder_size(&job.path, job.limit, &cancel)))
+                    .unwrap_or((None, None));
                 self.size_pending
                     .lock()
                     .remove(&(job.window, job.path.clone()));
@@ -1455,6 +1501,7 @@ impl Services {
             }
             Job::Text(job) => {
                 let result = guarded(|| {
+                    let _lease = self.readers.enter(&job.path, None)?;
                     thumbnails::read_text_preview(&job.path, job.max_bytes)
                         .map_err(|e| e.to_string())
                 })
@@ -1469,6 +1516,7 @@ impl Services {
             }
             Job::Picture { window, path, px } => {
                 let result = guarded(|| {
+                    let _lease = self.readers.enter(&path, None)?;
                     tally_core::worker::decode_animation(&path, px)
                         .and_then(crate::decoder::shown)
                         .map_err(|e| e.to_string())
@@ -1477,11 +1525,16 @@ impl Services {
                 self.push(window, Event::Picture { path, result });
             }
             Job::Media { window, path } => {
-                let info = guarded(|| thumbnails::media_info(&path)).unwrap_or_default();
+                let info = self
+                    .readers
+                    .enter(&path, None)
+                    .and_then(|_lease| guarded(|| thumbnails::media_info(&path)))
+                    .unwrap_or_default();
                 self.push(window, Event::Media { path, info });
             }
             Job::Member(job) => {
                 let result = guarded(|| {
+                    let _lease = self.readers.enter(&job.location.source, None)?;
                     archive::extract_member_to_temp(
                         &job.location,
                         &job.name,
@@ -1851,7 +1904,7 @@ fn config_mtime() -> Option<SystemTime> {
         .ok()
 }
 
-fn folder_size(path: &Path, limit: u64) -> (Option<u64>, Option<u64>) {
+fn folder_size(path: &Path, limit: u64, cancel: &AtomicBool) -> (Option<u64>, Option<u64>) {
     let mut total = 0u64;
     let mut items = 0u64;
     for entry in walkdir::WalkDir::new(path)
@@ -1859,6 +1912,9 @@ fn folder_size(path: &Path, limit: u64) -> (Option<u64>, Option<u64>) {
         .into_iter()
         .flatten()
     {
+        if cancel.load(Ordering::Acquire) {
+            return (None, None);
+        }
         if entry.path() == path {
             continue;
         }
