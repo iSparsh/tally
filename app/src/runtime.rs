@@ -7,29 +7,54 @@ use tally_core::location::Location;
 
 use crate::actions;
 use crate::services::{AppCommand, OpEvent, PortalRequest, PortalResponse};
-use crate::state::{ChooserState, Dialog, Pane, StatusNote, Ui};
+use crate::state::{Dialog, StatusNote, Ui};
 
 pub const STATUS_NOTE_TTL: Duration = Duration::from_secs(4);
+const CHOOSER_START_POLL: Duration = Duration::from_millis(100);
+const CHOOSER_START_POLLS: usize = 100;
 
 pub fn setup(s: &mut Ui, waker: Waker) {
     s.services.attach(s.id, waker.clone());
+    match crate::watch::Changes::new(waker) {
+        Ok(watcher) => s.changes = Some(watcher),
+        Err(e) => actions::toast(s, "Could not watch folders", Some(e.to_string())),
+    }
     s.update_window_info();
-    s.services.registry.focus(s.id);
+    if s.chooser_request.is_none() {
+        s.services.registry.focus(s.id);
+    }
     if s.services.config().advanced.ipc {
         crate::ipc::start(s.services.clone());
     }
     crate::portal::start(s.services.clone());
-    s.services.refresh_places(s.id);
-    actions::ensure_folder_tree(s);
-    if let Some(home) = dirs::home_dir() {
-        s.services.prewarm_palette_index(home);
+    s.services.dispatch_volumes();
+    s.services.refresh_places();
+    if s.chooser_request.is_none() {
+        actions::ensure_folder_tree(s);
+        if let Some(home) = dirs::home_dir() {
+            s.services.prewarm_palette_index(home);
+        }
     }
 }
 
 pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
+    let shown = match &s.dialog {
+        Some(Dialog::RemoteAuth { id, .. }) => Some(*id),
+        _ => None,
+    };
+    crate::auth::reconcile(s.id, shown);
+    s.services.dispatch_volumes();
     let mut changed = s.services.take_dirty(s.id);
     if s.window_size != s.last_frame_size {
         s.last_frame_size = s.window_size;
+        changed = true;
+    }
+    let config = s.services.config();
+    if config.thumbnails != s.thumbnail_settings {
+        s.thumbnail_settings = config.thumbnails.clone();
+        for pane in s.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+            pane.thumbnails.clear();
+        }
         changed = true;
     }
     let scale = crate::view::ui_scale();
@@ -41,14 +66,43 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     let events = s.services.drain(s.id);
+    let mut sizes = std::collections::HashMap::new();
     for event in events {
         changed = true;
-        handle_event(s, event, tx);
+        handle_event(s, event, tx, &mut sizes);
+    }
+    if !sizes.is_empty() {
+        for pane in s.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+            let mut updated = false;
+            for entry in &mut pane.entries {
+                if let Some(&counts) = sizes.get(&entry.path) {
+                    pane.folder_sizes.insert(entry.path.clone(), counts);
+                    (entry.folder_size, entry.folder_items) = counts;
+                    updated = true;
+                }
+            }
+            if updated
+                && matches!(
+                    pane.sort.key,
+                    tally_core::entry::SortKey::Size | tally_core::entry::SortKey::Items
+                )
+            {
+                pane.rebuild_rows();
+            }
+        }
     }
     let commands = s.services.take_commands_for(s.id);
     for command in commands {
         changed = true;
         handle_command(s, command, tx);
+    }
+    if let Some(request) = s.chooser_request
+        && s.chooser.is_none()
+    {
+        s.remember_chooser_folder();
+        s.services.release_chooser(request);
+        tx.close_window();
+        return false;
     }
     if let Some(glance) = &mut s.glance
         && glance.zoom.gliding()
@@ -63,6 +117,14 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         s.toasts
             .retain(|t| t.created.elapsed() <= Duration::from_secs(5));
         changed = true;
+    }
+    if let Some(delay) = s
+        .toasts
+        .iter()
+        .map(|t| Duration::from_secs(5).saturating_sub(t.created.elapsed()))
+        .min()
+    {
+        tx.wake_after(delay);
     }
     if let Some(edit) = &s.location_edit {
         if s.location_suggest_query.as_deref() != Some(edit.text.as_str()) {
@@ -101,6 +163,7 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         s.pending_select = None;
         changed = true;
     }
+    changed |= crate::watch::poll(s, tx, changed);
     if changed {
         s.update_window_info();
         if s.chooser.is_some() {
@@ -119,13 +182,21 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
+fn handle_event(
+    s: &mut Ui,
+    event: crate::services::Event,
+    tx: &mut Tx,
+    sizes: &mut std::collections::HashMap<PathBuf, (Option<u64>, Option<u64>)>,
+) {
     match event {
         crate::services::Event::Listed {
             pane,
             generation,
-            listing,
+            mut listing,
         } => {
+            if let Some(c) = &s.chooser {
+                listing.entries.retain(|e| c.filter.allows(e));
+            }
             let config = s.services.config();
             let found = s
                 .find_pane(pane)
@@ -198,6 +269,12 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
             generation,
             event,
         } => {
+            let mut event = event;
+            if let Some(c) = &s.chooser
+                && let tally_core::search::SearchEvent::Batch(entries) = &mut event
+            {
+                entries.retain(|e| c.filter.allows(e));
+            }
             let mut failed = None;
             if let Some(p) = s.find_pane_mut(pane)
                 && p.search
@@ -249,17 +326,29 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
             }
         }
         crate::services::Event::Thumbnail {
+            settings,
+            stamp,
             path,
             large,
             result,
         } => {
+            if settings != s.thumbnail_settings {
+                return;
+            }
             match &result {
                 Ok(Some(cached)) => {
                     let natural = if large { 512.0 } else { 256.0 };
-                    let image = s.services.images().file(cached, natural, 2.0);
+                    let image =
+                        s.services
+                            .images()
+                            .file(cached, natural, crate::browser::display_scale());
                     for tab in &mut s.tabs {
                         for pane in &mut tab.panes {
-                            if pane.entries.iter().any(|e| e.path == path) {
+                            if pane
+                                .entries
+                                .iter()
+                                .any(|e| e.path == path && (e.size, e.modified) == stamp)
+                            {
                                 pane.thumbnails.insert(path.clone(), Some(image.clone()));
                             }
                         }
@@ -268,7 +357,11 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                 Ok(None) | Err(_) => {
                     for tab in &mut s.tabs {
                         for pane in &mut tab.panes {
-                            if pane.entries.iter().any(|e| e.path == path) {
+                            if pane
+                                .entries
+                                .iter()
+                                .any(|e| e.path == path && (e.size, e.modified) == stamp)
+                            {
                                 pane.thumbnails.insert(path.clone(), None);
                             }
                         }
@@ -293,33 +386,158 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
             }
         }
         crate::services::Event::Member { result } => actions::open_extracted(s, result),
+        crate::services::Event::Mounted {
+            pane,
+            location,
+            device,
+            result,
+        } => {
+            s.drive_busy.remove(&device);
+            match result {
+                Ok(path) if s.pane().id == pane && s.pane().location == location => {
+                    s.navigate(Location::local(path))
+                }
+                Ok(_) => (),
+                Err(error) => actions::toast(s, "Could not mount drive", Some(error)),
+            }
+        }
+        crate::services::Event::Unmounted { mounts, roots } => {
+            let config = s.services.config();
+            let active = s.pane().id;
+            s.remote_busy.retain(|uri| {
+                !roots
+                    .iter()
+                    .any(|root| tally_core::mounts::root_covers(root, uri))
+            });
+            let mut reload = Vec::new();
+            for pane in s.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+                if pane.leave_unmounted(&mounts, &roots, &config) {
+                    s.services.cancel_search(pane.id);
+                    reload.push(pane.id);
+                } else if pane.location.is_trash() {
+                    reload.push(pane.id);
+                }
+            }
+            if reload.contains(&active) {
+                s.inline_edit = None;
+                s.search_open = false;
+                s.location_edit = None;
+                s.context_menu = None;
+                s.pending_select = None;
+            }
+            if s.glance.as_ref().is_some_and(|g| {
+                mounts.iter().any(|mount| g.entry.path.starts_with(mount))
+                    || g.entry.path.to_str().is_some_and(|path| {
+                        roots
+                            .iter()
+                            .any(|root| tally_core::mounts::root_covers(root, path))
+                    })
+            }) {
+                s.glance = None;
+            }
+            for id in reload {
+                s.start_pane_listing(id, &config);
+            }
+        }
+        crate::services::Event::DisconnectDone { uri, result } => {
+            s.remote_busy.remove(&uri);
+            if let Err(error) = result {
+                actions::toast(s, "Could not disconnect", Some(error));
+            }
+        }
+        crate::services::Event::RemoteAuth(id) => {
+            if s.dialog.is_none() {
+                match crate::auth::take(id) {
+                    Some(form) => s.dialog = Some(Dialog::RemoteAuth { id, form }),
+                    None => crate::auth::decline(id),
+                }
+            } else {
+                crate::auth::decline(id);
+            }
+        }
+        crate::services::Event::RemoteAuthEnded(id) => {
+            if matches!(&s.dialog, Some(Dialog::RemoteAuth { id: current, .. }) if *current == id) {
+                s.dialog = None;
+            }
+        }
+        crate::services::Event::EjectCheck { drive, result } => {
+            s.drive_busy.remove(&drive.device);
+            let confirm = s.services.config().general.confirm_drive_removal;
+            match result {
+                Ok((0, _)) if confirm => s.dialog = Some(Dialog::Eject { drive }),
+                Ok((0, _)) => actions::eject_drive(s, drive),
+                Ok((count, size)) => s.dialog = Some(Dialog::EjectTrash { drive, count, size }),
+                Err(error) => s.dialog = Some(Dialog::EjectWarning { drive, error }),
+            }
+        }
+        crate::services::Event::DriveDone {
+            device,
+            name,
+            action,
+            result,
+        } => {
+            s.drive_busy.remove(&device);
+            match result {
+                Ok(()) => actions::toast(s, action.done(), Some(name)),
+                Err(error) => actions::toast(s, action.failed(), Some(error)),
+            }
+        }
+        crate::services::Event::CacheSize(size, result) => {
+            if let Some(settings) = s.settings.as_mut() {
+                settings.cache_size = Some(size);
+            }
+            match result {
+                Some(Ok(n)) => actions::toast(
+                    s,
+                    "Thumbnail cache cleared",
+                    Some(format!("{n} files removed")),
+                ),
+                Some(Err(e)) => actions::toast(s, "Could not clear the cache", Some(e)),
+                None => (),
+            }
+        }
+        crate::services::Event::TrashSummary(result) => match result {
+            Ok((count, size)) if s.dialog.is_none() => {
+                s.dialog = Some(Dialog::EmptyTrash { count, size })
+            }
+            Ok(_) => (),
+            Err(e) => actions::toast(s, "Could not check Trash", Some(e)),
+        },
+        crate::services::Event::DriveError(e) => {
+            actions::toast(s, "Could not read drives", Some(e))
+        }
         crate::services::Event::Places {
             drives,
             remote,
             bookmarks,
         } => {
+            let added = drives
+                .iter()
+                .filter_map(|d| d.mountpoint.as_ref())
+                .any(|m| !s.drives.iter().any(|d| d.mountpoint.as_ref() == Some(m)));
+            let present: std::collections::HashSet<_> =
+                drives.iter().map(|d| d.device.clone()).collect();
+            s.drive_busy.retain(|device| present.contains(device));
             s.drives = drives;
+            if added {
+                let config = s.services.config();
+                let trash: Vec<_> = s
+                    .tabs
+                    .iter()
+                    .flat_map(|tab| &tab.panes)
+                    .filter(|p| p.location.is_trash())
+                    .map(|p| p.id)
+                    .collect();
+                for id in trash {
+                    s.start_pane_listing(id, &config);
+                }
+            }
             s.remote_mounts = remote;
             s.bookmarks = bookmarks;
             s.user_dirs = tally_core::xdg::UserDirs::load();
         }
         crate::services::Event::FolderSize { path, size, items } => {
-            for tab in &mut s.tabs {
-                for pane in &mut tab.panes {
-                    pane.folder_sizes.insert(path.clone(), (size, items));
-                    for entry in &mut pane.entries {
-                        if entry.path == path {
-                            entry.folder_size = size;
-                            entry.folder_items = items;
-                        }
-                    }
-                    if pane.sort.key == tally_core::entry::SortKey::Size
-                        || pane.sort.key == tally_core::entry::SortKey::Items
-                    {
-                        pane.rebuild_rows();
-                    }
-                }
-            }
+            sizes.insert(path, (size, items));
         }
         crate::services::Event::Op { id, event } => match event {
             OpEvent::Progress(progress) => {
@@ -328,7 +546,11 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                 }
             }
             OpEvent::Conflict { conflict, reply } => {
-                if let Some(choice) = s.conflict_default {
+                if let Some(choice) = s.conflict_default.filter(|choice| match choice {
+                    tally_core::operations::ConflictChoice::Merge => conflict.is_dir,
+                    tally_core::operations::ConflictChoice::Replace => !conflict.is_dir,
+                    _ => true,
+                }) {
                     let _ = reply.send(choice);
                 } else {
                     let apply = false;
@@ -359,6 +581,7 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
                 }
             }
             OpEvent::Done { report, .. } => {
+                crate::clipboard::finished(id, &report, tx);
                 let failed = !report.failed.is_empty();
                 let message = if failed {
                     report
@@ -405,6 +628,22 @@ fn handle_event(s: &mut Ui, event: crate::services::Event, tx: &mut Tx) {
 
 fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
     match command {
+        AppCommand::Reveal { folder, selection } => {
+            if let Some(index) = s.tabs.iter().position(|tab| {
+                let pane = tab.active_pane();
+                pane.location.same_folder(&folder) && pane.search.is_none()
+            }) {
+                s.active_tab = index;
+                let id = s.pane().id;
+                s.start_pane_listing(id, &s.services.config());
+            } else {
+                s.add_tab(folder);
+            }
+            let pane = s.pane_mut();
+            pane.pending_selection = selection;
+            pane.scroll_to_cursor = true;
+        }
+        AppCommand::Properties(path) => actions::open_properties(s, path),
         AppCommand::OpenWindow { def, reply } => {
             let id = s.services.registry.next_id();
             let mut state = Ui::new(None, None);
@@ -440,6 +679,11 @@ fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
                 }
             }
         }
+        AppCommand::CloseChooser { id, .. } => {
+            if s.chooser.as_ref().is_some_and(|c| c.request.id == id) {
+                actions::cancel_chooser(s);
+            }
+        }
         AppCommand::Chooser { request, reply } => {
             begin_chooser(s, request, reply);
         }
@@ -466,6 +710,13 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .ok_or("missing path")?;
             let location = Location::from_input(path, s.pane().location.native_path());
             s.navigate(location);
+            let active = s.active_tab;
+            if let Some(extra) = args.get("additional").and_then(|v| v.as_array()) {
+                for uri in extra.iter().filter_map(Value::as_str) {
+                    s.add_tab(Location::from_input(uri, None));
+                }
+            }
+            s.active_tab = active;
             Ok(serde_json::json!({ "location": s.pane().location.display_path() }))
         }
         "select" => {
@@ -646,6 +897,14 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
             actions::run_command(s, name);
             Ok(Value::Null)
         }
+        "clipboard-paste" => {
+            crate::clipboard::paste(s, tx);
+            Ok(Value::Null)
+        }
+        "clipboard-cut" | "clipboard-copy" => {
+            actions::copy_selection_tx(s, action == "clipboard-cut", tx);
+            Ok(Value::Null)
+        }
         "copy-text" => {
             let text = args
                 .get("text")
@@ -669,48 +928,47 @@ fn begin_chooser(
     request: PortalRequest,
     reply: crossbeam_channel::Sender<PortalResponse>,
 ) {
-    let config = s.services.config();
-    let start = request
-        .current_folder
-        .as_deref()
-        .map(|p| Location::from_input(p, None))
-        .or_else(|| {
-            s.services
-                .state
-                .lock()
-                .last_chooser_folder
-                .as_deref()
-                .map(|p| Location::from_input(p, None))
-        })
-        .unwrap_or_else(Location::home);
-    let id = s.services.registry.next_id() * 16 + 31;
-    let mut pane = Pane::new(id, start, &config);
-    pane.view = config.chooser.view_mode;
-    pane.sort.key = config.chooser.sort_by;
-    pane.sort.descending = config.chooser.sort_descending;
-    pane.show_hidden = config.chooser.show_hidden;
-    let mut name = rune::TextEdit::new(request.current_name.clone().unwrap_or_default());
-    name.focused = true;
-    s.services.start_listing(
-        s.id,
-        pane.id,
-        pane.generation,
-        pane.location.clone(),
-        pane.show_hidden,
-        config.views.show_backups,
-        true,
-        None,
-    );
-    let old_active = s.active_tab;
-    let old_tabs = std::mem::replace(&mut s.tabs, vec![crate::state::Tab::new(pane)]);
-    s.active_tab = 0;
-    s.chooser_saved_tabs = Some((old_tabs, old_active));
-    s.chooser = Some(ChooserState {
-        request,
-        reply,
-        name,
+    if s.chooser_request.is_some() {
+        let _ = reply.send(cancelled_chooser());
+        return;
+    }
+    let id = request.id;
+    let state = Ui::new_chooser(request, reply.clone());
+    let window = state.id;
+    if !s.services.claim_chooser(id, window) {
+        let _ = reply.send(cancelled_chooser());
+        s.services.detach(window);
+        return;
+    }
+    let key = format!("tally-chooser-{window}");
+    let handle = rune::open_window(crate::windows::chooser_spec(key, state));
+    let fallback = reply.clone();
+    let services = s.services.clone();
+    std::thread::spawn(move || {
+        for _ in 0..CHOOSER_START_POLLS {
+            std::thread::sleep(CHOOSER_START_POLL);
+            if handle.is_ready() {
+                return;
+            }
+            if handle.is_closed() || handle.failure().is_some() {
+                break;
+            }
+        }
+        if !handle.is_ready() && (handle.is_closed() || handle.failure().is_some()) {
+            let _ = fallback.send(cancelled_chooser());
+            services.release_chooser(id);
+            services.detach(window);
+        }
     });
-    s.chooser_mode = true;
+}
+
+fn cancelled_chooser() -> PortalResponse {
+    PortalResponse {
+        cancelled: true,
+        uris: Vec::new(),
+        choices: Vec::new(),
+        current_filter: None,
+    }
 }
 
 pub fn path_suggestions(input: &str) -> (Vec<String>, Option<String>) {

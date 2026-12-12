@@ -4,7 +4,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=tally --portal-only
+ExecStart=@TALLY_EXEC@ --portal-only
 Restart=on-failure
 
 [Install]

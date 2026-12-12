@@ -61,6 +61,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
 
     let mut display_shown = false;
     let mut order = config.appearance.toolbar_order.clone();
+    if pane.location.is_trash() && !order.contains(&tally_core::config::ToolbarItem::EmptyTrash) {
+        let at = order
+            .iter()
+            .position(|item| matches!(item, tally_core::config::ToolbarItem::Sort))
+            .unwrap_or(order.len());
+        order.insert(at, tally_core::config::ToolbarItem::EmptyTrash);
+    }
     if !order.contains(&tally_core::config::ToolbarItem::Preview) {
         order.push(tally_core::config::ToolbarItem::Preview);
     }
@@ -259,7 +266,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
     if config.appearance.show_window_close && !crate::view::tab_bar_shown(s) {
         bar = bar
             .child(el().w(1.0).h(DIVIDER_HEIGHT).mx(4.0).fill(k.c.border_muted))
-            .child(crate::view::window_close(k));
+            .child(crate::view::window_close(k).key("toolbar-close"));
     }
     bar
 }
@@ -323,6 +330,16 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
         );
     }
     let mut crumbs = s.pane().location.breadcrumbs();
+    if let Some((label, Location::Remote { uri, label: title })) = crumbs.first_mut()
+        && let Some(drive) = s.drives.iter().find(|drive| {
+            drive
+                .root_uri()
+                .is_some_and(|root| tally_core::mounts::same_root(root, uri))
+        })
+    {
+        label.clone_from(&drive.name);
+        title.clone_from(&drive.name);
+    }
     if crumbs.len() > 3 && s.window_size[0] < 1120.0 {
         let root = crumbs.first().cloned();
         let tail = crumbs.split_off(crumbs.len() - 2);

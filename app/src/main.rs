@@ -1,4 +1,5 @@
 mod actions;
+mod auth;
 mod browser;
 mod clipboard;
 mod decoder;
@@ -24,6 +25,7 @@ mod state;
 mod tabs;
 mod toolbar;
 mod view;
+mod watch;
 mod windows;
 
 use std::path::PathBuf;
@@ -154,7 +156,8 @@ fn main() {
 
     let new_window = args.iter().any(|a| a == "--new-window" || a == "-n");
     args.retain(|a| !a.starts_with("--new-window") && a != "-n" && a != "--no-portal");
-    let initial_input = args.iter().find(|a| !a.starts_with('-')).cloned();
+    let inputs: Vec<_> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    let initial_input = inputs.first().cloned();
     let initial = initial_input
         .as_deref()
         .map(|s| Location::from_input(s, None));
@@ -164,15 +167,22 @@ fn main() {
     }
     if initial.is_some() || new_window {
         let request = if new_window {
-            let def = tally_core::agent::WindowDef::single(
+            let mut def = tally_core::agent::WindowDef::single(
                 initial
                     .as_ref()
                     .map(|l| l.display_path())
                     .unwrap_or_else(|| "~".into()),
             );
+            for uri in inputs.iter().skip(1) {
+                def.tabs
+                    .extend(tally_core::agent::WindowDef::single(uri).tabs);
+            }
             ipc::open_window(&def)
         } else if let Some(input) = initial_input.as_deref() {
-            ipc::action("navigate", &serde_json::json!({ "path": input }))
+            ipc::action(
+                "navigate",
+                &serde_json::json!({ "path": input,"additional":&inputs[1..] }),
+            )
         } else {
             ipc::focus()
         };
@@ -182,12 +192,32 @@ fn main() {
     }
 
     let services = Services::global();
+    auth::install();
     drag_card::warm();
     let spec = windows::spec();
+    let primary = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let app = rune::App::new(spec)
-        .init(move || Ui::new(initial.clone(), None))
+        .init({
+            let slot = primary.clone();
+            move || {
+                let mut ui = Ui::new(initial.clone(), None);
+                slot.store(ui.id, std::sync::atomic::Ordering::Release);
+                for uri in inputs.iter().skip(1) {
+                    ui.add_tab(Location::from_input(uri, None));
+                }
+                if inputs.len() > 1 {
+                    ui.active_tab = 0;
+                }
+                ui
+            }
+        })
         .keep_running()
-        .on_close(close_window)
+        .on_close(windows::close_window)
+        .on_window({
+            let slot = primary.clone();
+            let services = services.clone();
+            move |handle| windows::attach(&services, &slot, handle)
+        })
         .on_open_files(open_files)
         .on_open_url(open_url);
     #[cfg(target_os = "linux")]
@@ -218,15 +248,6 @@ fn open_url(s: &mut Ui, url: &str, _tx: &mut Tx) {
         actions::go_to_entry(s, &path);
     } else {
         s.navigate(tally_core::location::Location::from_input(url, None));
-    }
-}
-
-fn close_window(s: &mut Ui, tx: &mut Tx) {
-    actions::save_layout(s);
-    s.services.registry.remove(s.id);
-    s.services.detach(s.id);
-    if s.services.registry.list().is_empty() {
-        tx.quit();
     }
 }
 

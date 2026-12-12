@@ -1,43 +1,331 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
+use rune::{ClipboardOffer, Tx};
+use std::collections::HashSet;
+use std::sync::Arc;
+use tally_core::location::{file_uri, uri_to_path};
 
+use crate::actions;
 use crate::state::Ui;
 
-static CLIP: Mutex<Option<(Vec<PathBuf>, bool)>> = Mutex::new(None);
+const GNOME: &str = "x-special/gnome-copied-files";
+const KDE: &str = "application/x-kde-cutselection";
+const URI_LIST: &str = "text/uri-list";
+const KDE_URIS: &str = "application/x-kde4-urilist";
 
-pub fn set(_ui: &Ui, paths: Vec<PathBuf>, cut: bool) {
-    *CLIP.lock() = Some((paths, cut));
+struct Selection {
+    paths: HashSet<PathBuf>,
+    cut: bool,
+    paste: Option<u64>,
+    owner: Arc<()>,
 }
 
-pub fn take(_ui: &Ui) -> Option<(Vec<PathBuf>, bool)> {
-    CLIP.lock().take()
+static CLIP: Mutex<Option<Selection>> = Mutex::new(None);
+
+fn offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
+    let mut gnome = String::from(if cut { "cut" } else { "copy" });
+    let mut uris = String::new();
+    let mut text = Vec::with_capacity(paths.len());
+    for path in paths {
+        let uri = if path.is_absolute() {
+            file_uri(path)
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        gnome.push('\n');
+        gnome.push_str(&uri);
+        uris.push_str(&uri);
+        uris.push_str("\r\n");
+        text.push(path.to_string_lossy());
+    }
+    ClipboardOffer::new()
+        .mime(URI_LIST, uris.clone())
+        .mime(KDE_URIS, uris)
+        .mime(GNOME, gnome)
+        .mime(KDE, if cut { "1" } else { "0" })
+        .text(text.join("\n"))
 }
 
-pub fn has() -> bool {
-    CLIP.lock().is_some()
+pub fn drag_item(paths: &[PathBuf]) -> rune::DragItem {
+    let mut item = paths
+        .iter()
+        .fold(rune::DragItem::new(), |item, path| item.file(path));
+    if paths.iter().any(|p| !p.is_absolute()) {
+        let content = offer(paths, false);
+        for mime in content.formats() {
+            if let Some(bytes) = content.resolve(mime) {
+                item = item.data(mime, bytes);
+            }
+        }
+    }
+    item
+}
+
+pub fn set(paths: Vec<PathBuf>, cut: bool, tx: &mut Tx) {
+    let owner = Arc::new(());
+    let content = offer(&paths, cut);
+    *CLIP.lock() = Some(Selection {
+        paths: paths.into_iter().collect(),
+        cut,
+        paste: None,
+        owner: owner.clone(),
+    });
+    let services = crate::services::Services::global();
+    services.wake();
+    tx.copy_formats(content.on_lost(move || {
+        let lost = CLIP.lock().take_if(|clip| Arc::ptr_eq(&owner, &clip.owner));
+        if lost.is_some() {
+            services.wake();
+        }
+    }));
+}
+
+pub fn finished(id: u64, report: &tally_core::operations::OpReport, tx: &mut Tx) {
+    let mut state = CLIP.lock();
+    let Some(clip) = state.as_mut().filter(|c| c.paste == Some(id)) else {
+        return;
+    };
+    clip.paste = None;
+    let moved: HashSet<_> = report.completed.iter().map(|(from, _)| from).collect();
+    if moved.is_empty() {
+        return;
+    }
+    let remaining: Vec<_> = clip
+        .paths
+        .iter()
+        .filter(|p| !moved.contains(*p))
+        .cloned()
+        .collect();
+    let changed = remaining.len() != clip.paths.len();
+    drop(state);
+    if changed {
+        if remaining.is_empty() {
+            set(
+                report.completed.iter().map(|(_, to)| to.clone()).collect(),
+                false,
+                tx,
+            );
+        } else {
+            set(remaining, true, tx);
+        }
+    }
+}
+
+fn uri_path(uri: &str) -> Option<PathBuf> {
+    if uri.chars().any(char::is_control) {
+        return None;
+    }
+    uri_to_path(uri).or_else(|| {
+        let (scheme, _) = uri.split_once("://")?;
+        tally_core::location::is_remote_scheme(scheme).then(|| PathBuf::from(uri))
+    })
+}
+
+fn gnome_files(data: &[u8]) -> Option<(Vec<PathBuf>, bool)> {
+    let mut lines = std::str::from_utf8(data)
+        .ok()?
+        .trim_end_matches('\0')
+        .lines();
+    let cut = match lines.next()? {
+        "cut" => true,
+        "copy" => false,
+        _ => return None,
+    };
+    let paths = lines.map(uri_path).collect::<Option<Vec<_>>>()?;
+    (!paths.is_empty()).then_some((paths, cut))
+}
+
+fn uri_list_files(data: &[u8]) -> Option<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for line in std::str::from_utf8(data)
+        .ok()?
+        .trim_end_matches('\0')
+        .lines()
+    {
+        let line = line.trim_ascii();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        paths.push(uri_path(line)?);
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+pub fn paste(s: &mut Ui, tx: &mut Tx) {
+    let location = s.pane().location.clone();
+    tx.read_clipboard_format(GNOME, move |s: &mut Ui, data, tx| {
+        if s.pane().location != location {
+            return;
+        }
+        if let Some(data) = data {
+            if let Some((paths, cut)) = gnome_files(&data) {
+                paste_files(s, paths, cut);
+            } else {
+                actions::toast(s, "Could not read the copied files", None);
+            }
+            return;
+        }
+        tx.read_clipboard(move |s: &mut Ui, content, tx| {
+            if s.pane().location != location {
+                return;
+            }
+            let offered = content.offered_types();
+            let format = [KDE_URIS, URI_LIST]
+                .into_iter()
+                .find(|format| offered.iter().any(|m| m.eq_ignore_ascii_case(format)));
+            if format.is_some() || !content.files().is_empty() {
+                let cut_mime = offered.iter().any(|mime| mime == KDE);
+                let fallback = format.is_none().then(|| content.files().to_vec());
+                let target = location.clone();
+                tx.read_clipboard_format(
+                    format.unwrap_or(URI_LIST),
+                    move |s: &mut Ui, data, tx| {
+                        if s.pane().location != target {
+                            return;
+                        }
+                        let Some(paths) = data.as_deref().map_or(fallback, uri_list_files) else {
+                            actions::toast(s, "Could not read the copied files", None);
+                            return;
+                        };
+                        if cut_mime {
+                            tx.read_clipboard_format(KDE, move |s: &mut Ui, data, _| {
+                                if s.pane().location == target {
+                                    paste_files(s, paths, data.as_deref() == Some(b"1"));
+                                }
+                            });
+                        } else {
+                            paste_files(s, paths, false);
+                        }
+                    },
+                );
+                return;
+            }
+            if let Some(image) = content.image() {
+                let Some(parent) = location.native_path().map(Path::to_path_buf) else {
+                    actions::toast(s, "Paste needs a local folder", None);
+                    return;
+                };
+                let path = tally_core::operations::unique_path(&parent.join("Pasted image.png"));
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let id = s.services.submit_operation(
+                    s.id,
+                    crate::services::Operation::CreateFile {
+                        parent,
+                        name,
+                        contents: image.png().to_vec(),
+                    },
+                );
+                actions::track_job(s, id, "Paste Image");
+            }
+        });
+    });
+}
+
+fn paste_files(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) {
+    let mut state = CLIP.lock();
+    let owned = state.as_mut().filter(|c| {
+        cut && c.cut && c.paths.len() == paths.len() && paths.iter().all(|p| c.paths.contains(p))
+    });
+    if owned.as_ref().is_some_and(|c| c.paste.is_some()) {
+        return;
+    }
+    let job = actions::paste_paths(ui, paths, cut);
+    if let Some(clip) = owned {
+        clip.paste = job;
+    }
 }
 
 pub fn summary() -> Option<(usize, bool)> {
-    CLIP.lock().as_ref().map(|(paths, cut)| (paths.len(), *cut))
+    CLIP.lock().as_ref().map(|c| (c.paths.len(), c.cut))
 }
 
-pub fn is_cut(path: &std::path::Path) -> bool {
+pub fn is_cut(path: &Path) -> bool {
     CLIP.lock()
         .as_ref()
-        .is_some_and(|(paths, cut)| *cut && paths.iter().any(|p| p == path))
+        .is_some_and(|c| c.cut && c.paths.contains(path))
 }
 
-pub fn take_matching(paths: &[PathBuf]) -> Option<bool> {
-    let mut guard = CLIP.lock();
-    let Some((stored, cut)) = guard.as_ref() else {
-        return Some(false);
-    };
-    if stored == paths {
-        let cut = *cut;
-        *guard = None;
-        Some(cut)
-    } else {
-        Some(false)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_and_local_files_are_available_to_other_desktops_and_terminals() {
+        let paths = vec![
+            PathBuf::from("/tmp/a b"),
+            PathBuf::from("sftp://example.org/x%20y"),
+        ];
+        let content = offer(&paths, false);
+        let drag = drag_item(&paths);
+        assert_eq!(drag.paths(), paths);
+        assert_eq!(
+            drag.custom_data()
+                .find(|(mime, _)| *mime == "text/uri-list")
+                .unwrap()
+                .1,
+            b"file:///tmp/a%20b\r\nsftp://example.org/x%20y\r\n"
+        );
+        assert_eq!(
+            content.resolve("text/plain").unwrap(),
+            b"/tmp/a b\nsftp://example.org/x%20y"
+        );
+        for ty in ["text/uri-list", "application/x-kde4-urilist"] {
+            assert_eq!(
+                content.resolve(ty).unwrap(),
+                b"file:///tmp/a%20b\r\nsftp://example.org/x%20y\r\n"
+            );
+        }
+        assert_eq!(
+            gnome_files(&content.resolve(GNOME).unwrap()),
+            Some((paths, false))
+        );
+    }
+
+    #[test]
+    fn cut_and_copy_use_desktop_file_formats() {
+        let paths = vec![PathBuf::from("/tmp/a#b\nc"), PathBuf::from("/tmp/x y")];
+        let content = offer(&paths, true);
+        assert_eq!(content.resolve(KDE).unwrap(), b"1");
+        assert_eq!(
+            content.resolve(GNOME).unwrap(),
+            b"cut\nfile:///tmp/a%23b%0Ac\nfile:///tmp/x%20y"
+        );
+        assert_eq!(
+            gnome_files(b"copy\r\nfile:///tmp/a%23b%0Ac\r\nfile://localhost/tmp/x%20y\r\n"),
+            Some((paths, false))
+        );
+        assert!(gnome_files(b"cut\nfile:///tmp/a\nfile://another-host/tmp/b").is_none());
+    }
+
+    #[test]
+    fn uri_lists_keep_remote_entries_but_refuse_unsupported_ones() {
+        assert_eq!(
+            uri_list_files(
+                b"# copied files\r\nfile:///tmp/a%20b\r\n\r\nsftp://user@example.org/x%20y\r\n"
+            ),
+            Some(vec![
+                PathBuf::from("/tmp/a b"),
+                PathBuf::from("sftp://user@example.org/x%20y"),
+            ])
+        );
+        assert_eq!(
+            gnome_files(b"cut\nfile:///tmp/a\nsftp://example.org/x"),
+            Some((
+                vec![
+                    PathBuf::from("/tmp/a"),
+                    PathBuf::from("sftp://example.org/x")
+                ],
+                true
+            ))
+        );
+        assert!(uri_list_files(b"file:///tmp/a\r\nfile://elsewhere/tmp/b\r\n").is_none());
+        assert!(uri_list_files(b"file:///tmp/a\r\nhttp://example.org/b\r\n").is_none());
+        assert!(uri_list_files(b"sftp://example.org/a\0b\r\n").is_none());
+        assert!(uri_list_files(b"# only comments\r\n").is_none());
     }
 }

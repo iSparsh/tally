@@ -168,6 +168,26 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 ))
                 .build(k, layer);
         }
+        DialogState::ReplaceSave(path) => {
+            let path = path.clone();
+            base("confirm-replace", "Replace File?", WIDTH_NARROW)
+                .child(
+                    body()
+                        .child(body_text(k, file_name(&path)))
+                        .child(muted_text(k, "Saving will replace the existing file.")),
+                )
+                .footer(confirm_footer(
+                    k,
+                    "Replace",
+                    ButtonVariant::Danger,
+                    true,
+                    move |s: &mut Ui| {
+                        s.dialog = None;
+                        actions::finish_chooser(s, Some(&path));
+                    },
+                ))
+                .build(k, layer);
+        }
         DialogState::EmptyTrash { count, size } => {
             let empty = *count == 0;
             let content = if empty {
@@ -222,6 +242,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 ))
                 .build(k, layer);
         }
+        DialogState::RemoteAuth { id, form } => remote_auth(form.as_ref(), *id, k, layer),
         DialogState::Compress { .. } => compress(s, cx, layer),
         DialogState::ExtractTo { .. } => extract_to(s, cx, layer),
         DialogState::Unlock { .. } => unlock(s, cx, layer),
@@ -231,6 +252,57 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .child(body_text(k, drive.name.clone()))
                 .child(muted_text(k, "Close any open files first."));
             base("eject-drive", "Eject Drive", WIDTH_NARROW)
+                .child(content)
+                .footer(confirm_footer(
+                    k,
+                    "Eject",
+                    ButtonVariant::Submit,
+                    true,
+                    move |s: &mut Ui| {
+                        actions::eject_drive(s, drive.clone());
+                        s.dialog = None;
+                    },
+                ))
+                .build(k, layer);
+        }
+        DialogState::EjectTrash { drive, count, size } => {
+            let drive = drive.clone();
+            let items = if *count == 1 {
+                "1 item".to_string()
+            } else {
+                format!("{count} items")
+            };
+            let content = body()
+                .child(body_text(k, drive.name.clone()))
+                .child(body_text(
+                    k,
+                    format!("{items} in this drive's Trash, {}.", format_size(*size)),
+                ))
+                .child(muted_text(k, "They stay in Trash after ejecting."));
+            base("eject-drive-trash", "Eject Drive", WIDTH_NARROW)
+                .child(content)
+                .footer(confirm_footer(
+                    k,
+                    "Eject",
+                    ButtonVariant::Submit,
+                    true,
+                    move |s: &mut Ui| {
+                        actions::eject_drive(s, drive.clone());
+                        s.dialog = None;
+                    },
+                ))
+                .build(k, layer);
+        }
+        DialogState::EjectWarning { drive, error } => {
+            let drive = drive.clone();
+            let content = body()
+                .child(body_text(k, drive.name.clone()))
+                .child(error_callout(k, error))
+                .child(muted_text(
+                    k,
+                    "This drive's Trash could not be checked. Items are left untouched.",
+                ));
+            base("eject-drive-warning", "Eject Drive", WIDTH_NARROW)
                 .child(content)
                 .footer(confirm_footer(
                     k,
@@ -267,6 +339,127 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .build(k, layer);
         }
     }
+}
+
+fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) {
+    let mut fields = body()
+        .child(
+            text(form.message().to_owned())
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .max_lines(6),
+        )
+        .child(
+            text(form.location().to_owned())
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .truncate_middle(),
+        );
+    let user_focus = form.needs_user() && form.user().text.is_empty();
+    let domain_focus = !user_focus && form.needs_domain() && form.domain().text.is_empty();
+    let password_focus = !user_focus && !domain_focus && form.needs_password();
+    if form.needs_user() {
+        let mut input = TextInput::new(form.user())
+            .width(None)
+            .placeholder("Username")
+            .on_edit(crate::auth::user_mut)
+            .on_submit(|s: &mut Ui, _| crate::auth::submit(s));
+        if user_focus {
+            input = input.autofocus();
+        }
+        fields = fields.child(labeled(k, "Username", input.build(k)));
+    }
+    if form.needs_domain() {
+        let mut input = TextInput::new(form.domain())
+            .width(None)
+            .placeholder("Domain")
+            .on_edit(crate::auth::domain_mut)
+            .on_submit(|s: &mut Ui, _| crate::auth::submit(s));
+        if domain_focus {
+            input = input.autofocus();
+        }
+        fields = fields.child(labeled(k, "Domain", input.build(k)));
+    }
+    if form.needs_password() {
+        let mut input = TextInput::new(form.password())
+            .width(None)
+            .secure()
+            .placeholder("Password")
+            .on_edit(crate::auth::password_mut)
+            .on_submit(|s: &mut Ui, _| crate::auth::submit(s));
+        if password_focus {
+            input = input.autofocus();
+        }
+        fields = fields.child(labeled(k, "Password", input.build(k)));
+    }
+    if let Some(selected) = form.save_index() {
+        let options = crate::auth::SAVE_OPTIONS.map(|(label, _)| label);
+        fields = fields.child(labeled(
+            k,
+            "Remember password",
+            SegmentedControl::new(&options, Some(selected))
+                .width(None)
+                .on_pick(move |s: &mut Ui, index, _| {
+                    if let Some(DialogState::RemoteAuth { id: current, form }) = &mut s.dialog
+                        && *current == id
+                    {
+                        form.select_save(index);
+                    }
+                })
+                .build(k),
+        ));
+    }
+    if let Some(error) = form.error() {
+        fields = fields.child(error_callout(k, error));
+    }
+    let mut buttons = vec![
+        Button::new("Cancel")
+            .variant(ButtonVariant::Neutral)
+            .on_press(crate::auth::cancel)
+            .build(k),
+    ];
+    if form.is_question() {
+        for (index, label) in form.choices().iter().enumerate() {
+            let lower = label.to_ascii_lowercase();
+            if lower.contains("cancel") || lower.contains("abort") {
+                continue;
+            }
+            buttons.push(
+                Button::new(label.clone())
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(move |s: &mut Ui| crate::auth::choose(s, index))
+                    .build(k),
+            );
+        }
+    } else {
+        if form.offers_anonymous() {
+            buttons.push(
+                Button::new("Continue Anonymously")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(crate::auth::submit_anonymous)
+                    .build(k),
+            );
+        }
+        buttons.push(
+            Button::new("Connect")
+                .variant(ButtonVariant::Submit)
+                .on_press(crate::auth::submit)
+                .build(k),
+        );
+    }
+    Dialog::new(format!("remote-auth-{id}"), form.title().to_owned())
+        .open(true)
+        .width(if form.is_question() {
+            WIDTH_WIDE
+        } else {
+            WIDTH_NARROW
+        })
+        .fit()
+        .body_padded(true)
+        .child(fields)
+        .footer(footer(buttons))
+        .on_close(crate::auth::cancel)
+        .build(k, layer);
 }
 
 fn summarize(paths: &[PathBuf]) -> String {
@@ -602,6 +795,7 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let mut content = body()
         .child(
             TextInput::new(name)
+                .width(None)
                 .label("Name")
                 .autofocus()
                 .select_all_on_focus(true)
@@ -616,14 +810,33 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             k,
             "Format",
             SegmentedControl::new(&formats, Some(format_index))
+                .width(None)
                 .on_pick(|s: &mut Ui, index, _| {
-                    if let Some(DialogState::Compress { format, .. }) = &mut s.dialog {
+                    if let Some(DialogState::Compress {
+                        name,
+                        format,
+                        password,
+                        error,
+                        ..
+                    }) = &mut s.dialog
+                    {
+                        let previous = format!(".{}", format.label().to_ascii_lowercase());
                         *format = match index {
                             0 => ArchiveFormat::Zip,
                             1 => ArchiveFormat::Tar,
                             2 => ArchiveFormat::TarGz,
                             _ => ArchiveFormat::SevenZip,
                         };
+                        if let Some(stem) = name.text.strip_suffix(&previous) {
+                            name.replace_text(format!(
+                                "{stem}.{}",
+                                format.label().to_ascii_lowercase()
+                            ));
+                        }
+                        if *format != ArchiveFormat::SevenZip {
+                            password.replace_text("");
+                        }
+                        *error = None;
                     }
                 })
                 .build(k),
@@ -632,6 +845,7 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             k,
             "Compression",
             SegmentedControl::new(&presets, Some(preset_index))
+                .width(None)
                 .on_pick(|s: &mut Ui, index, _| {
                     if let Some(DialogState::Compress { compression, .. }) = &mut s.dialog {
                         *compression = match index {
@@ -643,12 +857,14 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     }
                 })
                 .build(k),
-        ))
-        .child(
+        ));
+    if *format == ArchiveFormat::SevenZip {
+        content = content.child(
             TextInput::new(password)
+                .width(None)
                 .secure()
                 .label("Password")
-                .placeholder("Optional")
+                .placeholder("Password (optional)")
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::Compress { password, .. }) => password,
                     _ => unreachable!(),
@@ -656,11 +872,16 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .on_submit(|s: &mut Ui, _| actions::confirm_compress(s))
                 .build(k),
         );
+    }
     if let Some(error) = error {
         content = content.child(error_callout(k, error));
     }
     base("compress", "Compress", WIDTH_WIDE)
-        .description(format!("{} items", sources.len()))
+        .description(if sources.len() == 1 {
+            "1 item".to_owned()
+        } else {
+            format!("{} items", sources.len())
+        })
         .child(content)
         .footer(confirm_footer(
             k,
@@ -761,7 +982,7 @@ fn launch_app(s: &mut Ui, app: &AppEntry) {
         Some(DialogState::OpenWith { paths }) => paths.clone(),
         _ => return,
     };
-    if let Err(e) = tally_core::xdg::launch_app(app, &paths, None) {
+    if let Err(e) = tally_core::xdg::launch_app(app, &paths) {
         actions::toast(s, "Could not open", Some(e.to_string()));
     }
     dismiss_open_with(s);

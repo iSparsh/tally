@@ -47,6 +47,7 @@ fn description_style(k: &Kit) -> TextStyle {
 
 pub struct SettingsState {
     pub tab: usize,
+    pub cache_size: Option<u64>,
     pub search: TextEdit,
     pub terminal: TextEdit,
     pub log_level: TextEdit,
@@ -69,6 +70,7 @@ impl SettingsState {
         }
         SettingsState {
             tab: 0,
+            cache_size: None,
             search: TextEdit::new(""),
             terminal: TextEdit::new(config.general.terminal_command.clone()),
             log_level: TextEdit::new(config.advanced.log_level.clone()),
@@ -179,6 +181,11 @@ pub fn poll(s: &mut Ui, tx: &mut Tx) -> bool {
     let Some(state) = s.settings.as_mut() else {
         return false;
     };
+    if state.tab == 5 && state.cache_size.is_none() {
+        state.cache_size = Some(u64::MAX);
+        cache_task(s, false);
+        return true;
+    }
     let Some((_, at)) = &state.highlight else {
         return false;
     };
@@ -1503,6 +1510,19 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     p.finish()
 }
 
+fn cache_task(s: &Ui, clear: bool) {
+    let services = s.services.clone();
+    let window = s.id;
+    std::thread::spawn(move || {
+        let result =
+            clear.then(|| tally_core::thumbnails::clear_cache().map_err(|e| e.to_string()));
+        services.push(
+            window,
+            crate::services::Event::CacheSize(tally_core::thumbnails::cache_size(), result),
+        );
+    });
+}
+
 fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     let c = &s.services.config().thumbnails;
     let mut p = Panel::new(k, query);
@@ -1588,23 +1608,18 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             .child(
                 Button::new("Clear thumbnail cache")
                     .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Ui| match tally_core::thumbnails::clear_cache() {
-                        Ok(n) => actions::toast(
-                            s,
-                            "Thumbnail cache cleared",
-                            Some(format!("{n} files removed")),
-                        ),
-                        Err(e) => {
-                            actions::toast(s, "Could not clear the cache", Some(e.to_string()))
-                        }
-                    })
+                    .on_press(|s: &mut Ui| cache_task(s, true))
                     .build(k),
             )
             .child(
-                text(format!(
-                    "{} on disk",
-                    tally_core::entry::format_size(tally_core::thumbnails::cache_size())
-                ))
+                text(
+                    s.settings
+                        .as_ref()
+                        .and_then(|state| state.cache_size)
+                        .filter(|n| *n != u64::MAX)
+                        .map(|n| format!("{} on disk", tally_core::entry::format_size(n)))
+                        .unwrap_or_default(),
+                )
                 .font(description_style(k))
                 .color(k.c.text_muted),
             ),

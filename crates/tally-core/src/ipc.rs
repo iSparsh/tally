@@ -59,10 +59,10 @@ pub fn socket_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("TALLY_RUNTIME_DIR") {
         return PathBuf::from(dir).join("ipc.sock");
     }
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("tally/ipc.sock");
+    if let Some(dir) = dirs::runtime_dir() {
+        return dir.join("tally/ipc.sock");
     }
-    let uid = unsafe { libc::getuid() };
+    let uid = rustix::process::getuid().as_raw();
     PathBuf::from(format!("/tmp/tally-{uid}/ipc.sock"))
 }
 

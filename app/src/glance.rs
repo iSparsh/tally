@@ -206,9 +206,8 @@ pub fn request_preview(ui: &mut Ui, _request: u64) {
                 ui.id,
                 path,
                 true,
-                config.thumbnails.policy,
-                config.thumbnails.max_file_mib,
-                tally_core::mounts::is_local(&entry.path),
+                &config.thumbnails,
+                (entry.size, entry.modified),
             );
         }
         Kind::Audio => {

@@ -1,38 +1,59 @@
+use crate::{
+    entry::Entry,
+    location::{file_uri, uri_to_path},
+};
+use anyhow::{Context, Result, ensure};
+use gio::{glib::BookmarkFile, prelude::*};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result};
-use chrono::{DateTime, Local, TimeZone};
-use quick_xml::Reader;
-use quick_xml::events::Event;
+const APP: &str = "Tally";
 
-use crate::entry::Entry;
-use crate::location::{file_uri, uri_to_path};
-
-#[derive(Clone, Debug)]
-pub struct RecentItem {
-    pub href: String,
-    pub title: Option<String>,
-    pub added: Option<SystemTime>,
-    pub modified: Option<SystemTime>,
-    pub visited: Option<SystemTime>,
-    pub mime: Option<String>,
+struct RecentItem {
+    href: String,
+    title: Option<String>,
+    visited: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    mime: Option<String>,
 }
 
 pub fn xbel_path() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
-        .join("recently-used.xbel")
+    crate::xdg::data_home().join("recently-used.xbel")
 }
 
-pub fn list_items() -> Result<Vec<RecentItem>> {
-    let path = xbel_path();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    parse(&text)
+fn load(path: &Path) -> Result<(BookmarkFile, Option<gio::glib::GString>)> {
+    let mut book = BookmarkFile::new();
+    match gio::File::for_path(path).load_contents(gio::Cancellable::NONE) {
+        Ok((bytes, tag)) => {
+            book.load_from_data(&bytes)?;
+            Ok((book, tag))
+        }
+        Err(e) if e.matches(gio::IOErrorEnum::NotFound) => Ok((book, None)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn list_items() -> Result<Vec<RecentItem>> {
+    let (book, _) = load(&xbel_path())?;
+    Ok(book
+        .uris()
+        .into_iter()
+        .map(|uri| RecentItem {
+            href: uri.to_string(),
+            title: book.title(Some(&uri)).ok().map(|t| t.to_string()),
+            visited: book
+                .visited_date_time(&uri)
+                .ok()
+                .map(|d| d.to_unix())
+                .and_then(crate::entry::system_time_from_unix),
+            modified: book
+                .modified_date_time(&uri)
+                .ok()
+                .map(|d| d.to_unix())
+                .and_then(crate::entry::system_time_from_unix),
+            mime: book.mime_type(&uri).ok().map(|m| m.to_string()),
+        })
+        .collect())
 }
 
 pub fn list_entries() -> Result<Vec<Entry>> {
@@ -78,171 +99,74 @@ pub fn merge_folders(entries: &mut Vec<Entry>, folders: Vec<(PathBuf, SystemTime
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.modified));
 }
 
-pub fn parse(text: &str) -> Result<Vec<RecentItem>> {
-    let mut reader = Reader::from_str(text);
-    reader.config_mut().trim_text(true);
-    let mut out = Vec::new();
-    let mut current: Option<RecentItem> = None;
-    let mut in_title = false;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => match e.name().as_ref() {
-                b"bookmark" => {
-                    let mut item = RecentItem {
-                        href: String::new(),
-                        title: None,
-                        added: None,
-                        modified: None,
-                        visited: None,
-                        mime: None,
-                    };
-                    for attr in e.attributes().flatten() {
-                        let value = attr.unescape_value().unwrap_or_default().into_owned();
-                        match attr.key.as_ref() {
-                            b"href" => item.href = value,
-                            b"added" => item.added = parse_date(&value),
-                            b"modified" => item.modified = parse_date(&value),
-                            b"visited" => item.visited = parse_date(&value),
-                            _ => {}
-                        }
-                    }
-                    current = Some(item);
-                }
-                b"title" => in_title = true,
-                b"mime-type" => {
-                    if let Some(item) = current.as_mut() {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"type" {
-                                item.mime =
-                                    Some(attr.unescape_value().unwrap_or_default().into_owned());
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::Text(e)) => {
-                if in_title && let Some(item) = current.as_mut() {
-                    item.title = Some(e.unescape().unwrap_or_default().into_owned());
-                }
-            }
-            Ok(Event::End(e)) => match e.name().as_ref() {
-                b"title" => in_title = false,
-                b"bookmark" => {
-                    if let Some(item) = current.take().filter(|i| !i.href.is_empty()) {
-                        out.push(item);
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::Eof) => break,
-            Err(_) => break,
-            _ => {}
+fn update(path: &Path, edit: impl FnOnce(&mut BookmarkFile) -> Result<()>) -> Result<()> {
+    let (mut book, tag) = load(path)?;
+    edit(&mut book)?;
+    for uri in book.uris() {
+        ensure!(
+            book.applications(&uri).is_ok_and(|a| !a.is_empty()),
+            "Recent files contain unregistered bookmarks"
+        );
+    }
+    let data = book.to_data()?;
+    std::fs::create_dir_all(path.parent().context("missing recent files folder")?)?;
+    if tag.is_none() {
+        use std::io::Write;
+        let tmp = crate::safe_fs::temp_sibling(path);
+        let mut file = crate::safe_fs::create_new_private(&tmp)?;
+        let result = file
+            .write_all(&data)
+            .and_then(|_| crate::safe_fs::rename_new(&tmp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-    }
-    Ok(out)
-}
-
-fn parse_date(value: &str) -> Option<SystemTime> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|dt| dt.with_timezone(&Local))
-        .and_then(|dt| Local.from_local_datetime(&dt.naive_local()).single())
-        .map(SystemTime::from)
-        .or_else(|| {
-            chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%SZ")
-                .ok()
-                .and_then(|dt| Local.from_local_datetime(&dt).single())
-                .map(SystemTime::from)
-        })
-}
-
-pub fn add(path: &Path) -> Result<()> {
-    if !path.is_absolute() {
-        return Ok(());
-    }
-    let mut items = list_items().unwrap_or_default();
-    let href = file_uri(path);
-    let now = Local::now();
-    let stamp = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    if let Some(item) = items.iter_mut().find(|i| i.href == href) {
-        item.visited = Some(SystemTime::now());
-        item.modified = Some(SystemTime::now());
+        result?;
     } else {
-        items.push(RecentItem {
-            href,
-            title: path.file_name().map(|n| n.to_string_lossy().into_owned()),
-            added: Some(SystemTime::now()),
-            modified: Some(SystemTime::now()),
-            visited: Some(SystemTime::now()),
-            mime: mime_guess::from_path(path).first_raw().map(str::to_owned),
-        });
+        gio::File::for_path(path).replace_contents(
+            &data,
+            tag.as_deref(),
+            false,
+            gio::FileCreateFlags::PRIVATE | gio::FileCreateFlags::REPLACE_DESTINATION,
+            gio::Cancellable::NONE,
+        )?;
     }
-    let _ = stamp;
-    items.retain(|i| uri_to_path(&i.href).is_some_and(|p| p.exists()) || i.visited.is_none());
-    items.sort_by_key(|item| std::cmp::Reverse(item.visited));
-    items.truncate(800);
-    write(&items)
-}
-
-pub fn remove(paths: &[PathBuf]) -> Result<()> {
-    let hrefs: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
-    let mut items = list_items()?;
-    items.retain(|i| !hrefs.contains(&i.href));
-    write(&items)
-}
-
-pub fn clear() -> Result<()> {
-    write(&[])
-}
-
-fn write(items: &[RecentItem]) -> Result<()> {
-    let path = xbel_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xbel version=\"1.0\" xmlns:bookmark=\"http://www.freedesktop.org/standards/desktop-bookmarks\" xmlns:mime=\"http://www.freedesktop.org/standards/shared-mime-info\">\n",
-    );
-    for item in items {
-        let visited = item.visited.or(item.modified).map(|t| {
-            let dt: DateTime<Local> = t.into();
-            dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-        });
-        out.push_str("  <bookmark href=\"");
-        out.push_str(&escape_attr(&item.href));
-        out.push('"');
-        if let Some(visited) = &visited {
-            out.push_str(&format!(" visited=\"{visited}\" modified=\"{visited}\""));
-        }
-        out.push_str(">\n");
-        if let Some(title) = &item.title {
-            out.push_str("    <title>");
-            out.push_str(&escape_text(title));
-            out.push_str("</title>\n");
-        }
-        if let Some(mime) = &item.mime {
-            out.push_str(&format!("    <info><metadata owner=\"http://www.freedesktop.org/standards/shared-mime-info\"><mime:mime-type type=\"{}\"/></metadata></info>\n", escape_attr(mime)));
-        }
-        out.push_str("  </bookmark>\n");
-    }
-    out.push_str("</xbel>\n");
-    let tmp = path.with_extension("xbel.tmp");
-    std::fs::write(&tmp, out).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)?;
     Ok(())
 }
 
-fn escape_attr(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('"', "&quot;")
+fn register(book: &mut BookmarkFile, path: &Path) {
+    let uri = file_uri(path);
+    if !book.has_item(&uri) {
+        book.set_mime_type(&uri, &crate::xdg::detect_mime(path));
+    }
+    book.add_application(&uri, Some(APP), Some("tally %u"));
+    book.set_visited_date_time(&uri, &gio::glib::DateTime::now_utc().unwrap());
 }
 
-fn escape_text(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+pub fn add(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute(), "invalid recent file path");
+    update(&xbel_path(), |book| {
+        register(book, path);
+        Ok(())
+    })
+}
+
+pub fn remove(paths: &[PathBuf]) -> Result<()> {
+    update(&xbel_path(), |book| {
+        for path in paths {
+            let uri = file_uri(path);
+            if book.has_item(&uri) {
+                book.remove_item(&uri)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+pub fn clear() -> Result<()> {
+    update(&xbel_path(), |book| {
+        *book = BookmarkFile::new();
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -250,13 +174,104 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_xbel_bookmarks() {
-        let text = r#"<?xml version="1.0"?>
-<xbel version="1.0"><bookmark href="file:///tmp/a.txt" added="2026-01-01T10:00:00Z" visited="2026-01-02T10:00:00Z">
-<title>a.txt</title><info><metadata owner="x"><mime:mime-type type="text/plain"/></metadata></info></bookmark></xbel>"#;
-        let items = parse(text).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].href, "file:///tmp/a.txt");
-        assert_eq!(items[0].title.as_deref(), Some("a.txt"));
+    fn opening_a_file_keeps_other_applications_and_disconnected_uris() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recently-used.xbel");
+        let remote = "sftp://offline.invalid/a%20file";
+        let mut other = BookmarkFile::new();
+        other.set_mime_type(remote, "text/plain");
+        other.add_application(remote, Some("Editor"), Some("editor %u"));
+        other.add_group(remote, "notes");
+        other.set_visited_date_time(
+            remote,
+            &gio::glib::DateTime::from_unix_utc(1735689600).unwrap(),
+        );
+        other.to_file(&path).unwrap();
+        let local = dir.path().join("a & b.txt");
+        update(&path, |book| {
+            register(book, &local);
+            Ok(())
+        })
+        .unwrap();
+        let (book, _) = load(&path).unwrap();
+        book.has_application(remote, "Editor").unwrap();
+        book.has_group(remote, "notes").unwrap();
+        assert_eq!(
+            book.visited_date_time(remote).unwrap().to_unix(),
+            1735689600
+        );
+        book.has_application(&file_uri(&local), APP).unwrap();
+    }
+
+    #[test]
+    fn folders_join_recent_entries_once_and_only_when_they_are_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = dir.path().join("listed");
+        let extra = dir.path().join("extra");
+        let file = dir.path().join("notes.txt");
+        std::fs::create_dir(&listed).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        std::fs::write(&file, "notes").unwrap();
+        let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let mut entries = vec![
+            Entry::from_path(&listed, true),
+            Entry::from_path(&file, true),
+        ];
+        merge_folders(
+            &mut entries,
+            vec![
+                (listed.clone(), newer),
+                (extra.clone(), newer),
+                (file.clone(), newer),
+            ],
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, extra);
+        assert_eq!(entries[0].modified, Some(newer));
+        assert_eq!(entries.iter().filter(|e| e.path == listed).count(), 1,);
+        assert!(entries.iter().any(|e| e.path == file && !e.is_dir()));
+    }
+
+    #[test]
+    fn remembered_folders_join_recent_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::state::State::default();
+        state.remember_location(
+            &crate::location::Location::local(dir.path().to_path_buf()),
+            20,
+        );
+        state.remember_location(
+            &crate::location::Location::Remote {
+                uri: "sftp://offline.invalid/".into(),
+                label: "remote".into(),
+            },
+            20,
+        );
+        let mut entries = Vec::new();
+        merge_folders(&mut entries, state.recent_folders());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, dir.path());
+        assert!(entries[0].is_dir());
+        assert!(entries[0].modified.is_some());
+    }
+
+    #[test]
+    fn failed_reads_do_not_replace_the_shared_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recently-used.xbel");
+        for bytes in [
+            "<xbel><bookmark",
+            r#"<xbel version="1.0"><bookmark href="file:///tmp/old"/></xbel>"#,
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(
+                update(&path, |book| {
+                    register(book, Path::new("/tmp/new"));
+                    Ok(())
+                })
+                .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
     }
 }

@@ -15,7 +15,7 @@ use fff_search::{
 
 use tally_core::agent::WindowDef;
 use tally_core::archive::{self, ArchiveFormat, Compression};
-use tally_core::config::{Config, ThumbnailPolicy};
+use tally_core::config::{Config, ThumbnailPolicy, Thumbnails};
 use tally_core::listing::{self, ListOptions};
 use tally_core::location::{ArchiveLocation, Location};
 use tally_core::operations::{
@@ -29,6 +29,7 @@ use tally_core::trash;
 pub static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const PANIC_MESSAGE: &str = "Tally could not read this file safely";
+const MOUNT_POLL: Duration = Duration::from_secs(2);
 const PALETTE_INDEX_CACHE: usize = 4;
 const PALETTE_INDEX_WAIT: Duration = Duration::from_secs(8);
 const PALETTE_INDEX_POLL: Duration = Duration::from_millis(150);
@@ -51,6 +52,8 @@ pub enum Event {
         event: SearchEvent,
     },
     Thumbnail {
+        settings: Thumbnails,
+        stamp: (u64, Option<SystemTime>),
         path: PathBuf,
         large: bool,
         result: Result<Option<PathBuf>, String>,
@@ -79,6 +82,35 @@ pub enum Event {
         id: u64,
         event: OpEvent,
     },
+    Mounted {
+        pane: u64,
+        location: Location,
+        device: PathBuf,
+        result: Result<PathBuf, String>,
+    },
+    Unmounted {
+        mounts: Vec<PathBuf>,
+        roots: Vec<String>,
+    },
+    CacheSize(u64, Option<Result<usize, String>>),
+    TrashSummary(Result<(usize, u64), String>),
+    EjectCheck {
+        drive: tally_core::mounts::Drive,
+        result: Result<(usize, u64), String>,
+    },
+    DriveDone {
+        device: PathBuf,
+        name: String,
+        action: DriveAction,
+        result: Result<(), String>,
+    },
+    DriveError(String),
+    DisconnectDone {
+        uri: String,
+        result: Result<(), String>,
+    },
+    RemoteAuth(u64),
+    RemoteAuthEnded(u64),
     Places {
         drives: Vec<tally_core::mounts::Drive>,
         remote: Vec<(String, String)>,
@@ -107,6 +139,28 @@ pub enum OpEvent {
 pub enum HistoryDirection {
     Undo,
     Redo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveAction {
+    Unmount,
+    Eject,
+}
+
+impl DriveAction {
+    pub fn done(self) -> &'static str {
+        match self {
+            Self::Unmount => "Drive unmounted",
+            Self::Eject => "Drive ejected",
+        }
+    }
+
+    pub fn failed(self) -> &'static str {
+        match self {
+            Self::Unmount => "Could not unmount drive",
+            Self::Eject => "Could not eject drive",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -185,9 +239,8 @@ struct ThumbJob {
     window: u64,
     path: PathBuf,
     large: bool,
-    policy: ThumbnailPolicy,
-    max_mib: u64,
-    local: bool,
+    settings: Thumbnails,
+    stamp: (u64, Option<SystemTime>),
 }
 
 struct TextJob {
@@ -249,22 +302,26 @@ pub struct Services {
     pub last_config_check: Mutex<Instant>,
     pub registry: Arc<Registry>,
     inboxes: Mutex<HashMap<u64, VecDeque<Event>>>,
+    windows: Mutex<HashMap<u64, rune::WindowHandle>>,
+    pending_activation: Mutex<Option<String>>,
+    choosers: ChooserLinks,
+    refresh: Sender<()>,
+    desktop: RwLock<tally_core::mounts::DesktopVolumes>,
     wakers: Mutex<HashMap<u64, rune::Waker>>,
     dirty: Mutex<HashSet<u64>>,
     images: OnceLock<rune::ImageCache>,
     frecency: OnceLock<SharedFrecency>,
     jobs: Sender<Job>,
     operations: Sender<OperationRequest>,
-    thumb_pending: Mutex<HashSet<(PathBuf, bool)>>,
-    thumb_done: Mutex<HashSet<(PathBuf, bool)>>,
-    size_done: Mutex<HashSet<PathBuf>>,
+    thumb_pending: Mutex<HashSet<(u64, PathBuf, bool)>>,
+
+    size_pending: Mutex<HashSet<(u64, PathBuf)>>,
     member_pending: Mutex<HashSet<(PathBuf, Vec<String>, String)>>,
     searches: Mutex<HashMap<u64, SearchControl>>,
     palette_search: Mutex<Option<SearchControl>>,
     palette_indexes: Mutex<Vec<(PathBuf, SharedFilePicker)>>,
     op_controls: Mutex<HashMap<u64, OpControl>>,
     pub history: Mutex<History>,
-    history_pending: Mutex<HashMap<u64, (HistoryDirection, HistoryAction)>>,
     commands: Mutex<VecDeque<AppCommand>>,
 }
 
@@ -342,7 +399,56 @@ impl Registry {
     }
 }
 
+#[derive(Default)]
+pub struct ChooserLinks {
+    inner: Mutex<ChooserLinksInner>,
+}
+
+#[derive(Default)]
+struct ChooserLinksInner {
+    open: HashMap<u64, u64>,
+    cancelled: HashSet<u64>,
+}
+
+impl ChooserLinks {
+    fn claim(&self, request: u64, window: u64) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.cancelled.remove(&request) {
+            return false;
+        }
+        inner.open.insert(request, window);
+        true
+    }
+
+    fn release(&self, request: u64) {
+        let mut inner = self.inner.lock();
+        inner.open.remove(&request);
+        inner.cancelled.remove(&request);
+    }
+
+    fn close(&self, request: u64) -> Option<u64> {
+        let mut inner = self.inner.lock();
+        if let Some(window) = inner.open.get(&request).copied() {
+            return Some(window);
+        }
+        if inner.cancelled.len() >= 256 {
+            inner.cancelled.clear();
+        }
+        inner.cancelled.insert(request);
+        None
+    }
+
+    fn is_open(&self) -> bool {
+        !self.inner.lock().open.is_empty()
+    }
+}
+
 pub enum AppCommand {
+    Reveal {
+        folder: Location,
+        selection: Vec<PathBuf>,
+    },
+    Properties(PathBuf),
     OpenWindow {
         def: WindowDef,
         reply: Option<Sender<Result<u64, String>>>,
@@ -358,6 +464,10 @@ pub enum AppCommand {
         args: serde_json::Value,
         reply: Option<Sender<Result<serde_json::Value, String>>>,
     },
+    CloseChooser {
+        window: u64,
+        id: u64,
+    },
     Chooser {
         request: PortalRequest,
         reply: Sender<PortalResponse>,
@@ -371,14 +481,21 @@ pub enum AppCommand {
 impl AppCommand {
     pub fn target(&self) -> Option<u64> {
         match self {
-            AppCommand::SetWindow { window, .. } => Some(*window),
+            AppCommand::SetWindow { window, .. } | AppCommand::CloseChooser { window, .. } => {
+                Some(*window)
+            }
             AppCommand::Action { window, .. } => *window,
-            AppCommand::Chooser { .. } => None,
+            AppCommand::Chooser { .. } | AppCommand::Reveal { .. } | AppCommand::Properties(_) => {
+                None
+            }
             AppCommand::Focus { window } => *window,
             AppCommand::OpenWindow { .. } | AppCommand::Quit => None,
         }
     }
 }
+
+pub type PortalFilter = (String, Vec<(u32, String)>);
+pub type PortalChoice = (String, String, Vec<(String, String)>, String);
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PortalRequest {
@@ -389,7 +506,17 @@ pub struct PortalRequest {
     pub title: String,
     pub current_folder: Option<String>,
     pub current_name: Option<String>,
-    pub filters: Vec<(String, Vec<String>)>,
+    pub filters: Vec<PortalFilter>,
+    #[serde(default)]
+    pub current_filter: Option<PortalFilter>,
+    #[serde(default)]
+    pub choices: Vec<PortalChoice>,
+    #[serde(default)]
+    pub accept_label: Option<String>,
+    #[serde(default)]
+    pub parent_window: Option<String>,
+    #[serde(default)]
+    pub modal: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -397,6 +524,8 @@ pub struct PortalResponse {
     pub cancelled: bool,
     pub uris: Vec<String>,
     pub choices: Vec<(String, String)>,
+    #[serde(default)]
+    pub current_filter: Option<PortalFilter>,
 }
 
 static SERVICES: OnceLock<Arc<Services>> = OnceLock::new();
@@ -416,6 +545,7 @@ impl Services {
         }
         let config = Arc::new(loaded.config);
         let state = State::load();
+        let (refresh, requests) = crossbeam_channel::bounded(1);
         let (jobs, receive) = unbounded::<Job>();
         let (operations, operation_rx) = unbounded::<OperationRequest>();
         let count = if config.advanced.listing_workers > 0 {
@@ -430,6 +560,11 @@ impl Services {
             last_config_check: Mutex::new(Instant::now()),
             registry: Arc::new(Registry::new()),
             inboxes: Mutex::new(HashMap::new()),
+            windows: Mutex::new(HashMap::new()),
+            pending_activation: Mutex::new(None),
+            choosers: ChooserLinks::default(),
+            refresh,
+            desktop: Default::default(),
             wakers: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
             images: OnceLock::new(),
@@ -437,15 +572,14 @@ impl Services {
             jobs,
             operations,
             thumb_pending: Mutex::new(HashSet::new()),
-            thumb_done: Mutex::new(HashSet::new()),
-            size_done: Mutex::new(HashSet::new()),
+
+            size_pending: Mutex::new(HashSet::new()),
             member_pending: Mutex::new(HashSet::new()),
             searches: Mutex::new(HashMap::new()),
             palette_search: Mutex::new(None),
             palette_indexes: Mutex::new(Vec::new()),
             op_controls: Mutex::new(HashMap::new()),
             history: Mutex::new(History::default()),
-            history_pending: Mutex::new(HashMap::new()),
             commands: Mutex::new(VecDeque::new()),
         });
         for _ in 0..count {
@@ -469,6 +603,95 @@ impl Services {
                 }
             })
             .expect("operation worker");
+        let worker = services.clone();
+        std::thread::Builder::new()
+            .name("tally-places".into())
+            .spawn(move || {
+                use tally_core::mounts::MountSnapshot;
+
+                let mut previous = MountSnapshot::default();
+                let mut previous_roots: Vec<String> = Vec::new();
+                let mut drives = Vec::new();
+
+                let mut failed = false;
+                loop {
+                    let requested = requests.recv_timeout(MOUNT_POLL).is_ok();
+                    if tally_core::mounts::Volumes::pending() {
+                        let wake = worker.wakers.lock().values().next().cloned();
+                        if let Some(wake) = wake {
+                            wake();
+                        }
+                    }
+                    let mut removed = Vec::new();
+                    if let Ok(current) = MountSnapshot::read() {
+                        if !requested && !failed && previous == current {
+                            continue;
+                        }
+                        removed = previous.removed(&current);
+                        previous = current;
+                    } else if !requested {
+                        continue;
+                    }
+                    let windows: Vec<_> = worker.wakers.lock().keys().copied().collect();
+                    if windows.is_empty() {
+                        continue;
+                    }
+                    let volumes = worker.desktop.read().clone();
+                    let connected = volumes.connected_portable();
+                    let gone: Vec<String> = previous_roots
+                        .iter()
+                        .filter(|root| {
+                            !connected
+                                .iter()
+                                .any(|other| tally_core::mounts::same_root(root, other))
+                        })
+                        .cloned()
+                        .collect();
+                    previous_roots = connected;
+                    if !removed.is_empty() || !gone.is_empty() {
+                        let keep =
+                            |path: &Path| !removed.iter().any(|mount| path.starts_with(mount));
+
+                        worker.palette_indexes.lock().retain(|(path, _)| keep(path));
+                        for &window in &windows {
+                            worker.push(
+                                window,
+                                Event::Unmounted {
+                                    mounts: removed.clone(),
+                                    roots: gone.clone(),
+                                },
+                            );
+                        }
+                    }
+                    let scan = volumes.drives();
+                    if !failed && let Err(e) = &scan {
+                        for &window in &windows {
+                            worker.push(window, Event::DriveError(e.to_string()));
+                        }
+                    }
+                    failed = scan.is_err();
+                    match scan {
+                        Ok(current) => drives = current,
+                        Err(_) => {
+                            drives.retain(|d| d.root_uri().is_none());
+                            drives.extend(volumes.portable_drives());
+                        }
+                    }
+                    let remote = volumes.remote;
+                    let bookmarks = tally_core::xdg::read_bookmarks();
+                    for window in windows {
+                        worker.push(
+                            window,
+                            Event::Places {
+                                drives: drives.clone(),
+                                remote: remote.clone(),
+                                bookmarks: bookmarks.clone(),
+                            },
+                        );
+                    }
+                }
+            })
+            .expect("places worker");
         services
     }
 
@@ -486,7 +709,62 @@ impl Services {
     }
 
     pub fn detach(&self, window: u64) {
+        crate::auth::release_window(window);
         self.wakers.lock().remove(&window);
+        self.windows.lock().remove(&window);
+        self.inboxes.lock().remove(&window);
+        self.commands
+            .lock()
+            .retain(|command| command.target() != Some(window));
+    }
+
+    pub fn attach_window(&self, window: u64, handle: rune::WindowHandle) {
+        let pending = self.pending_activation.lock().take();
+        if let Some(token) = pending {
+            handle.activate(token);
+        }
+        self.windows.lock().insert(window, handle);
+    }
+
+    pub fn activate(&self, token: &str) -> bool {
+        let target = self
+            .registry
+            .focused()
+            .or_else(|| self.registry.list().first().map(|w| w.id));
+        let handle = {
+            let windows = self.windows.lock();
+            match target {
+                Some(id) => windows.get(&id).cloned(),
+                None => windows.values().next().cloned(),
+            }
+        };
+        let Some(handle) = handle else {
+            *self.pending_activation.lock() = Some(token.to_owned());
+            return false;
+        };
+        handle.activate(token.to_owned());
+        true
+    }
+
+    pub fn claim_chooser(&self, request: u64, window: u64) -> bool {
+        self.choosers.claim(request, window)
+    }
+
+    pub fn release_chooser(&self, request: u64) {
+        self.choosers.release(request);
+    }
+
+    pub fn close_chooser(&self, request: u64) {
+        if let Some(window) = self.choosers.close(request) {
+            self.push_command(AppCommand::CloseChooser {
+                window,
+                id: request,
+            });
+        }
+    }
+
+    pub fn chooser_open(&self) -> bool {
+        self.choosers.is_open()
     }
 
     pub fn take_dirty(&self, window: u64) -> bool {
@@ -537,8 +815,13 @@ impl Services {
         let mut next = (**guard).clone();
         f(&mut next);
         let _ = next.save();
+        let changed = guard.thumbnails != next.thumbnails;
         *guard = Arc::new(next);
+        drop(guard);
         *self.config_mtime.lock() = config_mtime();
+        if changed {
+            self.wake();
+        }
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -579,6 +862,9 @@ impl Services {
         follow_links: bool,
         archive_password: Option<String>,
     ) {
+        if location.is_remote() {
+            crate::auth::note_origin(&location.uri(), window);
+        }
         let opts = ListOptions {
             show_hidden,
             show_backups,
@@ -599,23 +885,23 @@ impl Services {
         window: u64,
         path: PathBuf,
         large: bool,
-        policy: ThumbnailPolicy,
-        max_mib: u64,
-        local: bool,
+        settings: &Thumbnails,
+        stamp: (u64, Option<SystemTime>),
     ) {
-        if self.thumb_done.lock().contains(&(path.clone(), large)) {
-            return;
-        }
-        if !self.thumb_pending.lock().insert((path.clone(), large)) {
+        if !path.is_absolute()
+            || !self
+                .thumb_pending
+                .lock()
+                .insert((window, path.clone(), large))
+        {
             return;
         }
         let _ = self.jobs.send(Job::Thumb(ThumbJob {
             window,
             path,
             large,
-            policy,
-            max_mib,
-            local,
+            settings: settings.clone(),
+            stamp,
         }));
     }
 
@@ -659,7 +945,7 @@ impl Services {
     }
 
     pub fn request_folder_size(&self, window: u64, path: PathBuf, limit: u64) {
-        if !self.size_done.lock().insert(path.clone()) {
+        if !path.is_absolute() || !self.size_pending.lock().insert((window, path.clone())) {
             return;
         }
         let _ = self.jobs.send(Job::Size(SizeJob {
@@ -992,45 +1278,29 @@ impl Services {
         *self.config_mtime.lock() = config_mtime();
     }
 
-    pub fn refresh_places(&self, window: u64) {
-        let services = SERVICES.get().cloned().unwrap_or_else(Services::global);
-        std::thread::spawn(move || {
-            let drives = tally_core::mounts::drives();
-            let remote = tally_core::remote::mounts();
-            let bookmarks = tally_core::xdg::read_bookmarks();
-            services.push(
-                window,
-                Event::Places {
-                    drives,
-                    remote,
-                    bookmarks,
-                },
-            );
-        });
+    pub fn dispatch_volumes(&self) {
+        thread_local! {
+            static VOLUMES:tally_core::mounts::Volumes=tally_core::mounts::Volumes::watch();
+        }
+        if let Some(snapshot) = VOLUMES.with(|v| v.dispatch()) {
+            *self.desktop.write() = snapshot;
+            self.refresh_places();
+        }
+    }
+
+    pub fn refresh_places(&self) {
+        let _ = self.refresh.try_send(());
     }
 
     pub fn submit_history(&self, window: u64, direction: HistoryDirection) -> Option<u64> {
+        if !self.op_controls.lock().is_empty() {
+            return None;
+        }
         let action = match direction {
             HistoryDirection::Undo => self.history.lock().undo.pop()?,
             HistoryDirection::Redo => self.history.lock().redo.pop()?,
         };
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        self.history_pending
-            .lock()
-            .insert(id, (direction, action.clone()));
-        self.op_controls.lock().insert(
-            id,
-            OpControl {
-                cancel: Arc::new(AtomicBool::new(false)),
-                paused: Arc::new(AtomicBool::new(false)),
-            },
-        );
-        let _ = self.operations.send(OperationRequest {
-            window,
-            id,
-            operation: Operation::History { action, direction },
-        });
-        Some(id)
+        Some(self.submit_operation(window, Operation::History { action, direction }))
     }
 
     fn run_job(&self, job: Job) {
@@ -1047,6 +1317,9 @@ impl Services {
                     failed.error = Some(e);
                     failed
                 });
+                if location.is_remote() {
+                    crate::auth::clear_origin(&location.uri(), window);
+                }
                 if location.is_recent() {
                     let folders = self.state.lock().recent_folders();
                     tally_core::recent::merge_folders(&mut listing.entries, folders);
@@ -1062,17 +1335,25 @@ impl Services {
             }
             Job::Thumb(job) => {
                 let result = guarded(|| {
-                    thumbnails::thumbnail(&job.path, job.large, job.policy, job.max_mib, job.local)
-                        .map_err(|e| e.to_string())
+                    thumbnails::thumbnail_with_settings(
+                        &job.path,
+                        job.large,
+                        &job.settings,
+                        job.settings.policy != ThumbnailPolicy::Local
+                            || tally_core::mounts::is_local(&job.path),
+                    )
+                    .map_err(|e| e.to_string())
                 })
                 .and_then(|result| result);
                 self.thumb_pending
                     .lock()
-                    .remove(&(job.path.clone(), job.large));
-                self.thumb_done.lock().insert((job.path.clone(), job.large));
+                    .remove(&(job.window, job.path.clone(), job.large));
+
                 self.push(
                     job.window,
                     Event::Thumbnail {
+                        settings: job.settings,
+                        stamp: job.stamp,
                         path: job.path,
                         large: job.large,
                         result,
@@ -1082,6 +1363,9 @@ impl Services {
             Job::Size(job) => {
                 let (size, items) =
                     guarded(|| folder_size(&job.path, job.limit)).unwrap_or((None, None));
+                self.size_pending
+                    .lock()
+                    .remove(&(job.window, job.path.clone()));
                 self.push(
                     job.window,
                     Event::FolderSize {
@@ -1186,7 +1470,7 @@ impl Services {
             conflict: Some(tx_conflict),
         };
         let mut history: Option<HistoryAction> = None;
-        let mut history_direction = None;
+        let mut replayed = None;
         let mut password_prompt: Option<(PathBuf, Option<Vec<String>>, PathBuf)> = None;
         let report = match operation {
             Operation::Copy { paths, dest } => {
@@ -1207,31 +1491,21 @@ impl Services {
                 }
                 report
             }
-            Operation::Trash { paths } => match trash::trash_paths(&paths) {
-                Ok(items) => {
-                    history = (!items.is_empty()).then_some(HistoryAction::Trash {
-                        items: items.clone(),
+            Operation::Trash { paths } => {
+                let report = trash::trash_paths(&paths, &ctx);
+                if !report.trashed.is_empty() {
+                    history = Some(HistoryAction::Trash {
+                        items: report.trashed.clone(),
                     });
-                    OpReport {
-                        operation: "Move to Trash".into(),
-                        succeeded: items.len(),
-                        items: items.len() as u64,
-                        trashed: items,
-                        ..OpReport::default()
-                    }
                 }
-                Err(e) => OpReport {
-                    operation: "Move to Trash".into(),
-                    failed: vec![(paths.first().cloned().unwrap_or_default(), e.to_string())],
-                    ..OpReport::default()
-                },
-            },
+                report
+            }
             Operation::EmptyTrash => trash::empty(&ctx),
             Operation::DeleteTrashed { paths } => trash::delete_items(&paths, &ctx),
             Operation::Delete { paths } => operations::delete_permanently(&paths, &ctx),
             Operation::CreateDir { parent, name } => match operations::create_dir(&parent, &name) {
                 Ok(path) => {
-                    history = Some(HistoryAction::CreateDir {
+                    history = (!operations::is_remote(&path)).then_some(HistoryAction::CreateDir {
                         paths: vec![path.clone()],
                     });
                     OpReport {
@@ -1255,6 +1529,7 @@ impl Services {
             } => match operations::create_file(&parent, &name, &contents) {
                 Ok(path) => {
                     history = Some(HistoryAction::CreateFile {
+                        contents: contents.into(),
                         paths: vec![path.clone()],
                     });
                     OpReport {
@@ -1275,6 +1550,7 @@ impl Services {
                 match operations::create_link(&target, &link, hard) {
                     Ok(()) => {
                         history = Some(HistoryAction::Link {
+                            hard,
                             links: vec![(link.clone(), target)],
                         });
                         OpReport {
@@ -1294,7 +1570,7 @@ impl Services {
             }
             Operation::Rename { path, name } => match operations::rename_one(&path, &name) {
                 Ok(new) => {
-                    history = Some(HistoryAction::Move {
+                    history = (!operations::is_remote(&path)).then_some(HistoryAction::Move {
                         pairs: vec![(path.clone(), new.clone())],
                     });
                     OpReport {
@@ -1311,56 +1587,20 @@ impl Services {
                     ..OpReport::default()
                 },
             },
-            Operation::BatchRename { pairs } => {
-                let mut report = OpReport {
+            Operation::BatchRename { pairs } => match operations::batch_rename(&pairs) {
+                Ok(report) => {
+                    history = Some(HistoryAction::Rename { pairs });
+                    report
+                }
+                Err(e) => OpReport {
                     operation: "Rename".into(),
-                    ..OpReport::default()
-                };
-                let sources: HashSet<PathBuf> =
-                    pairs.iter().map(|(from, _)| from.clone()).collect();
-                let mut staged = Vec::new();
-                for (index, (from, to)) in pairs.iter().enumerate() {
-                    if to.exists() && !sources.contains(to) {
-                        report
-                            .failed
-                            .push((from.clone(), "a file of that name already exists".into()));
-                        continue;
-                    }
-                    let temp = from
-                        .parent()
-                        .unwrap_or(Path::new("/"))
-                        .join(format!(".tally-rename-{}-{index}", std::process::id()));
-                    match std::fs::rename(from, &temp) {
-                        Ok(()) => staged.push((from.clone(), temp, to.clone())),
-                        Err(e) => report.failed.push((from.clone(), e.to_string())),
-                    }
-                }
-                let mut done = Vec::new();
-                for (from, temp, to) in staged {
-                    if to.exists() {
-                        let _ = std::fs::rename(&temp, &from);
-                        report
-                            .failed
-                            .push((from, "a file of that name already exists".into()));
-                        continue;
-                    }
-                    match std::fs::rename(&temp, &to) {
-                        Ok(()) => {
-                            report.succeeded += 1;
-                            report.items += 1;
-                            done.push((from, to));
-                        }
-                        Err(e) => {
-                            let _ = std::fs::rename(&temp, &from);
-                            report.failed.push((from, e.to_string()));
-                        }
-                    }
-                }
-                if !done.is_empty() {
-                    history = Some(HistoryAction::Move { pairs: done });
-                }
-                report
-            }
+                    failed: vec![(
+                        pairs.first().map(|p| p.0.clone()).unwrap_or_default(),
+                        e.to_string(),
+                    )],
+                    ..Default::default()
+                },
+            },
             Operation::Compress {
                 sources,
                 dest,
@@ -1412,7 +1652,7 @@ impl Services {
                     HistoryDirection::Undo => action.reverse(),
                     HistoryDirection::Redo => action.forward(&ctx),
                 };
-                history_direction = Some(direction);
+                replayed = Some((direction, action));
                 result.unwrap_or_else(|e| OpReport {
                     operation: "History".into(),
                     failed: vec![(PathBuf::from("<history>"), e.to_string())],
@@ -1420,26 +1660,21 @@ impl Services {
                 })
             }
         };
-        if let Some(action) = history.clone() {
+        if let Some(action) = history {
             let mut h = self.history.lock();
             h.undo.push(action);
             h.redo.clear();
         }
-        if let Some(direction) = history_direction
-            && let Some((_, action)) = self.history_pending.lock().remove(&id)
-        {
-            if report.ok() {
-                let mut h = self.history.lock();
-                match direction {
-                    HistoryDirection::Undo => h.redo.push(action),
-                    HistoryDirection::Redo => h.undo.push(action),
-                }
+        if let Some((direction, action)) = replayed {
+            let undo = direction == HistoryDirection::Undo;
+            let (done, retry) = action.reconciled(undo, &report);
+            let mut h = self.history.lock();
+            if undo {
+                h.redo.extend(done);
+                h.undo.extend(retry);
             } else {
-                let mut h = self.history.lock();
-                match direction {
-                    HistoryDirection::Undo => h.undo.push(action),
-                    HistoryDirection::Redo => h.redo.push(action),
-                }
+                h.undo.extend(done);
+                h.redo.extend(retry);
             }
         }
         if let Some((archive, members, dest)) = password_prompt {
@@ -1456,7 +1691,6 @@ impl Services {
             );
         }
         self.op_controls.lock().remove(&id);
-        let _ = history_direction;
         self.push(
             window,
             Event::Op {
@@ -1530,5 +1764,27 @@ mod tests {
         drop(tx);
         worker.join().unwrap();
         assert_eq!(done_rx.try_iter().collect::<Vec<_>>(), vec![5]);
+    }
+
+    #[test]
+    fn chooser_closed_before_it_opens_never_claims_a_window() {
+        let links = ChooserLinks::default();
+        assert_eq!(links.close(4), None);
+        assert!(!links.claim(4, 40));
+        assert!(!links.is_open());
+        assert!(links.claim(5, 50));
+        assert!(links.is_open());
+    }
+
+    #[test]
+    fn chooser_close_reaches_its_window_until_released() {
+        let links = ChooserLinks::default();
+        assert!(links.claim(6, 60));
+        assert_eq!(links.close(6), Some(60));
+        assert!(links.is_open());
+        links.release(6);
+        assert!(!links.is_open());
+        assert_eq!(links.close(6), None);
+        assert!(!links.claim(6, 60));
     }
 }

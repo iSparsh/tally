@@ -76,6 +76,7 @@ fn menu_icon(label: &str) -> Option<&'static Icon> {
         "Remove from Recent" => &lucide::X,
         "Clear Recent…" => &lucide::ROTATE_CCW,
         "Unmount" => &lucide::X,
+        "Disconnect" => &lucide::X,
         "Eject" => &lucide::EJECT,
         "New Folder" => &lucide::FOLDER_PLUS,
         "New File" => &lucide::FILE_TEXT,
@@ -536,7 +537,7 @@ fn tab_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, tab: usiz
 fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: Drive) {
     let icons_on = s.services.config().appearance.context_menu_icons;
     let compact = s.services.config().appearance.compact_menus;
-    let locked = drive.luks && drive.mountpoint.is_none();
+    let locked = drive.locked();
     let mut menu = Menu::new("drive-menu")
         .open(true)
         .at(point.x + 2.0, point.y + 2.0)
@@ -546,7 +547,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
         .on_close(|s: &mut Ui| s.context_menu = None);
     let open_label = if locked {
         "Unlock"
-    } else if drive.mountpoint.is_some() {
+    } else if drive.mounted() {
         "Open"
     } else {
         "Mount"
@@ -558,13 +559,30 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
             crate::sidebar::open_drive(s, drive.clone());
         }
     }));
-    if let Some(mountpoint) = drive.mountpoint.clone() {
+    let location = drive.mountpoint.clone().map(Location::local).or_else(|| {
+        drive.root_uri().map(|uri| Location::Remote {
+            uri: uri.to_owned(),
+            label: drive.name.clone(),
+        })
+    });
+    if let Some(location) = location {
         menu = menu.item(
             menu_item(icons_on, "Open in New Tab").on_select(move |s: &mut Ui| {
-                actions::open_in_new_tab(s, Location::local(mountpoint.clone()), false);
+                actions::open_in_new_tab(s, location.clone(), false);
                 s.context_menu = None;
             }),
         );
+    }
+    if let Some(uri) = drive.root_uri().filter(|_| drive.can_disconnect()) {
+        let uri = uri.to_owned();
+        menu = menu
+            .separator()
+            .item(
+                menu_item(icons_on, "Disconnect").on_select(move |s: &mut Ui| {
+                    s.context_menu = None;
+                    crate::sidebar::disconnect(s, uri.clone());
+                }),
+            );
     }
     if drive.can_unmount() || drive.can_eject() {
         menu = menu.separator();
@@ -935,8 +953,8 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             .item(
                 menu_item(icons_on, "Paste")
                     .shortcut("Ctrl+V")
-                    .on_select(|s: &mut Ui| {
-                        actions::paste(s);
+                    .on_select_tx(|s: &mut Ui, tx| {
+                        crate::clipboard::paste(s, tx);
                         s.context_menu = None;
                     }),
             )

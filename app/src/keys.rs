@@ -7,7 +7,13 @@ use crate::state::{CursorMove, FocusArea, Ui};
 
 pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let mods = ev.mods;
-    if s.chooser.is_some() && matches!(&ev.key, Key::Escape) {
+    if s.dialog.is_none()
+        && let Some(c) = s.chooser.as_mut()
+        && matches!(&ev.key, Key::Escape)
+    {
+        if c.open_select.take().is_some() {
+            return true;
+        }
         actions::cancel_chooser(s);
         return true;
     }
@@ -49,7 +55,9 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.dialog.is_some() {
         if matches!(&ev.key, Key::Escape) {
-            if matches!(s.dialog, Some(crate::state::Dialog::Conflict { .. })) {
+            if matches!(s.dialog, Some(crate::state::Dialog::RemoteAuth { .. })) {
+                crate::auth::cancel(s);
+            } else if matches!(s.dialog, Some(crate::state::Dialog::Conflict { .. })) {
                 actions::resolve_conflict(s, tally_core::operations::ConflictChoice::Skip);
             } else {
                 s.dialog = None;
@@ -119,7 +127,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('v') && !mods.alt {
-        paste_from_clipboard(s, tx);
+        crate::clipboard::paste(s, tx);
         return true;
     }
     if ev.is_command('a') && !mods.alt {
@@ -520,45 +528,6 @@ fn copy_to_clipboard(s: &mut Ui, cut: bool, tx: &mut Tx) {
     actions::copy_selection_tx(s, cut, tx);
 }
 
-fn paste_from_clipboard(s: &mut Ui, tx: &mut Tx) {
-    if crate::clipboard::has() {
-        actions::paste(s);
-        return;
-    }
-    tx.read_clipboard(|s: &mut Ui, content, _| {
-        let files = content.files();
-        if !files.is_empty() {
-            let cut = crate::clipboard::take_matching(files).unwrap_or(false);
-            actions::paste_paths(s, files.to_vec(), cut);
-            return;
-        }
-        if let Some(image) = content.image() {
-            let Some(parent) = s.pane().location.native_path().map(|p| p.to_path_buf()) else {
-                actions::toast(s, "Paste needs a local folder", None);
-                return;
-            };
-            let path = tally_core::operations::unique_path(&parent.join("Pasted image.png"));
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Pasted image.png".into());
-            let id = s.services.submit_operation(
-                s.id,
-                crate::services::Operation::CreateFile {
-                    parent,
-                    name,
-                    contents: image.png().to_vec(),
-                },
-            );
-            actions::track_job(s, id, "Paste Image");
-            return;
-        }
-        if crate::clipboard::has() {
-            actions::paste(s);
-        }
-    });
-}
-
 fn configured_shortcut(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     let config = s.services.config();
     if config.keybinds.is_empty() {
@@ -578,7 +547,7 @@ fn configured_shortcut(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
                 match id.as_str() {
                     "copy" => actions::copy_selection_tx(s, false, tx),
                     "cut" => actions::copy_selection_tx(s, true, tx),
-                    "paste" => paste_from_clipboard(s, tx),
+                    "paste" => crate::clipboard::paste(s, tx),
                     _ => actions::run_command(s, &id),
                 }
                 return Some(true);

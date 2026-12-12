@@ -117,11 +117,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
 
     let width = crate::view::preview_span(s);
     let thumb_size = (width - PAD * 2.0).max(THUMB_MIN);
-    let probe = if entry.archive_index.is_some() {
-        None
-    } else {
-        probe_for(s, &entry)
-    };
+    let local = entry.path.is_absolute() && entry.archive_index.is_none();
+    let probe = if !local { None } else { probe_for(s, &entry) };
     let info = probe.as_ref().map(|probe| &probe.info);
 
     if let Some(error) = entry
@@ -146,11 +143,20 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         return body;
     }
 
+    let location = if pane.location.is_remote() {
+        pane.location.uri()
+    } else {
+        entry
+            .path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    };
     if entry.is_dir_like() {
         let known = pane.folder_sizes.get(&entry.path).copied();
         let size = entry.folder_size.or(known.and_then(|(size, _)| size));
         let items = entry.folder_items.or(known.and_then(|(_, items)| items));
-        if size.is_none() || items.is_none() {
+        if local && known.is_none() && (size.is_none() || items.is_none()) {
             s.services.request_folder_size(
                 s.id,
                 entry.path.clone(),
@@ -185,7 +191,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 config.views.time_format,
             ),
         );
-        push_location_facts(&mut facts, k, &entry, s.pane().location.is_trash());
+        push_location_facts(
+            &mut facts,
+            k,
+            &entry,
+            s.pane().location.is_trash(),
+            local,
+            &location,
+        );
         let visual = icon_card(crate::browser::entry_icon(s, &entry, HERO_ICON, true));
         body = body.child(scroll_body(
             hero(k, visual, &entry.name, summary.join(" · ")),
@@ -198,14 +211,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .thumbnails
         .get(&entry.path)
         .and_then(|image| image.as_ref());
-    if thumb.is_none() {
+    if local && !pane.thumbnails.contains_key(&entry.path) {
         s.services.request_thumbnail(
             s.id,
             entry.path.clone(),
             true,
-            config.thumbnails.policy,
-            config.thumbnails.max_file_mib,
-            tally_core::mounts::is_local(&entry.path),
+            &config.thumbnails,
+            (entry.size, entry.modified),
         );
     }
     let (visual_w, visual_h) = visual_size(info, thumb_size);
@@ -311,7 +323,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             config.views.time_format,
         ),
     );
-    push_location_facts(&mut rows, k, &entry, trashed);
+    push_location_facts(&mut rows, k, &entry, trashed, local, &location);
     body = body.child(scroll_body(hero(k, visual, &entry.name, summary), rows));
     body
 }
@@ -335,7 +347,10 @@ fn probe_for(s: &Ui, entry: &Entry) -> Option<Probe> {
     }
     drop(waiting);
     let services = s.services.clone();
-    let entry = entry.clone();
+    let mut entry = entry.clone();
+    if s.pane().location.is_trash() {
+        entry.real_path = None;
+    }
     std::thread::Builder::new()
         .name("tally-preview".into())
         .spawn(move || {
@@ -429,28 +444,39 @@ fn scroll_body(hero: El, facts: Vec<El>) -> El {
         )
 }
 
-fn push_location_facts(rows: &mut Vec<El>, k: &Kit, entry: &Entry, trashed: bool) {
+fn push_location_facts(
+    rows: &mut Vec<El>,
+    k: &Kit,
+    entry: &Entry,
+    trashed: bool,
+    local: bool,
+    location: &str,
+) {
     let shown = if trashed {
-        entry.real_path.as_ref().unwrap_or(&entry.path)
+        entry
+            .real_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(tally_core::location::display_local)
+            .unwrap_or_else(|| location.to_owned())
     } else {
-        &entry.path
+        location.to_owned()
     };
     push_fact(
         rows,
         k,
         if trashed { "Deleted from" } else { "Location" },
-        shown
-            .parent()
-            .map(tally_core::location::display_local)
-            .unwrap_or_default(),
+        shown,
     );
-    push_fact(
-        rows,
-        k,
-        "Owner",
-        format!("{} · {}", entry.owner(), entry.group()),
-    );
-    push_fact(rows, k, "Permissions", entry.permissions());
+    if local {
+        push_fact(
+            rows,
+            k,
+            "Owner",
+            format!("{} · {}", entry.owner(), entry.group()),
+        );
+        push_fact(rows, k, "Permissions", entry.permissions());
+    }
 }
 
 fn error_card(k: &Kit, title: &str, detail: String) -> El {

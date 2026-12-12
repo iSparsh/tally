@@ -1,13 +1,19 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use gio::prelude::*;
 
 use crate::trash::{self, TrashItem};
+
+const COPY_CHUNK: u64 = 8 * 1024 * 1024;
+const GIO_CONFLICT_ATTRIBUTES: &str = "standard::type,etag::value,id::file";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictChoice {
@@ -96,6 +102,7 @@ pub struct OpReport {
     pub skipped: usize,
     pub failed: Vec<(PathBuf, String)>,
     pub created: Vec<PathBuf>,
+    pub completed: Vec<(PathBuf, PathBuf)>,
     pub moved: Vec<(PathBuf, PathBuf)>,
     pub copied: Vec<(PathBuf, PathBuf)>,
     pub trashed: Vec<TrashItem>,
@@ -123,174 +130,421 @@ impl OpReport {
 }
 
 pub fn copy(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpReport {
-    if paths.iter().any(|p| is_remote(p)) || is_remote(destination) {
-        return gio_transfer(paths, destination, false, ctx);
-    }
-    let start = Instant::now();
-    let mut report = OpReport {
-        operation: "Copy".into(),
-        ..OpReport::default()
-    };
-    if !destination.is_dir() {
-        report.failed.push((
-            destination.to_path_buf(),
-            "destination is not a folder".into(),
-        ));
-        return report;
-    }
-    let total = paths.iter().map(|p| estimate_size(p)).sum();
-    let mut done_bytes = 0u64;
-    let mut done_items = 0u64;
-    for source in paths {
-        if !ctx.wait_here() {
-            report.cancelled = true;
-            break;
-        }
-        let name = match source.file_name() {
-            Some(n) => n,
-            None => {
-                report
-                    .failed
-                    .push((source.clone(), "has no file name".into()));
-                continue;
-            }
-        };
-        let wanted = destination.join(name);
-        let (target, choice) = resolve_destination(source, &wanted, true, &mut report, ctx);
-        let Some(target) = target else { continue };
-        if choice == ConflictChoice::Skip {
-            report.skipped += 1;
-            continue;
-        }
-        let result = copy_tree(
-            source,
-            &target,
-            ctx,
-            &mut done_bytes,
-            &mut done_items,
-            total,
-            start,
-            true,
-        );
-        match result {
-            Ok(()) => {
-                report.succeeded += 1;
-                report.copied.push((source.clone(), target.clone()));
-                report.created.push(target);
-            }
-            Err(e) if e.to_string() == "cancelled" => {
-                report.cancelled = true;
-                break;
-            }
-            Err(e) => report.failed.push((source.clone(), e.to_string())),
-        }
-    }
-    report.bytes = done_bytes;
-    report.items = done_items;
-    report.elapsed = start.elapsed();
-    report
+    transfer(paths, destination, false, ctx)
 }
 
 pub fn move_paths(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpReport {
+    transfer(paths, destination, true, ctx)
+}
+
+#[derive(Default)]
+struct StagedTree {
+    originals: Vec<(PathBuf, fs::Metadata)>,
+    links: HashMap<(u64, u64), PathBuf>,
+    ancestors: HashSet<(u64, u64)>,
+}
+
+struct Transfer<'a> {
+    refreshed_ftp: HashSet<gio::glib::GString>,
+    ctx: &'a OpContext,
+    moving: bool,
+    total: u64,
+    report: OpReport,
+}
+
+fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext) -> OpReport {
     if paths.iter().any(|p| is_remote(p)) || is_remote(destination) {
-        return gio_transfer(paths, destination, true, ctx);
+        return gio_transfer(paths, destination, moving, ctx);
     }
     let start = Instant::now();
-    let mut report = OpReport {
-        operation: "Move".into(),
-        ..OpReport::default()
-    };
+    let mut job = Transfer::new(ctx, moving);
     if !destination.is_dir() {
-        report.failed.push((
-            destination.to_path_buf(),
-            "destination is not a folder".into(),
-        ));
-        return report;
+        job.report
+            .failed
+            .push((destination.into(), "destination is not a folder".into()));
+        return job.report;
+    }
+    if !moving {
+        job.total = paths
+            .iter()
+            .map(|p| estimate_size_with(p, ctx))
+            .fold(0, u64::saturating_add);
     }
     for source in paths {
-        if !ctx.wait_here() {
-            report.cancelled = true;
-            break;
-        }
         let Some(name) = source.file_name() else {
-            report
+            job.report
                 .failed
                 .push((source.clone(), "has no file name".into()));
             continue;
         };
-        if source.is_dir()
-            && let (Ok(from), Ok(to)) = (source.canonicalize(), destination.canonicalize())
-            && to.starts_with(&from)
-        {
-            report
-                .failed
-                .push((source.clone(), "cannot move a folder into itself".into()));
-            continue;
-        }
-        let wanted = destination.join(name);
-        if source == &wanted {
-            report.skipped += 1;
-            continue;
-        }
-        let (target, choice) = resolve_destination(source, &wanted, true, &mut report, ctx);
-        let Some(target) = target else { continue };
-        if choice == ConflictChoice::Skip {
-            report.skipped += 1;
-            continue;
-        }
-        let same_device = same_device(source, &target);
-        let result = if same_device && !wanted.exists() {
-            fs::rename(source, &target).map_err(Into::into)
-        } else if same_device {
-            move_replace(source, &target, choice, ctx)
-        } else {
-            let mut bytes = 0;
-            let mut items = 0;
-            let result = copy_tree(
-                source,
-                &target,
-                ctx,
-                &mut bytes,
-                &mut items,
-                estimate_size(source),
-                start,
-                true,
-            );
-            match result {
-                Ok(()) => {
-                    let _ = remove_tree(source);
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            }
-        };
-        match result {
-            Ok(()) => {
-                report.succeeded += 1;
-                report.moved.push((source.clone(), target.clone()));
-                report.items += 1;
-            }
-            Err(e) if e.to_string() == "cancelled" => {
-                report.cancelled = true;
+        if let Err(e) = job.item(source, &destination.join(name), true, false) {
+            if ctx.cancelled() {
+                job.report.cancelled = true;
                 break;
             }
-            Err(e) => report.failed.push((source.clone(), e.to_string())),
+            job.report.failed.push((source.clone(), format!("{e:#}")));
         }
     }
-    report.elapsed = start.elapsed();
-    report
+    job.report.elapsed = start.elapsed();
+    job.report
+}
+
+impl<'a> Transfer<'a> {
+    fn new(ctx: &'a OpContext, moving: bool) -> Self {
+        Self {
+            ctx,
+            moving,
+            refreshed_ftp: HashSet::new(),
+            total: 0,
+            report: OpReport {
+                operation: if moving { "Move" } else { "Copy" }.into(),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(self.ctx.wait_here(), "cancelled");
+        Ok(())
+    }
+
+    fn item(&mut self, source: &Path, wanted: &Path, top: bool, exact: bool) -> Result<()> {
+        self.check()?;
+        let meta = source.symlink_metadata()?;
+        let parent = wanted.parent().context("missing destination folder")?;
+        if meta.is_dir() {
+            let folder = source.canonicalize()?;
+            if parent.canonicalize()?.starts_with(&folder) {
+                bail!("cannot transfer a folder into itself");
+            }
+            if self.moving && top && crate::mounts::MountSnapshot::read()?.contains_mount(&folder) {
+                bail!("unmount the volumes inside this folder before moving it");
+            }
+        }
+        let mut target = wanted.to_owned();
+        let mut replaced = None;
+        match wanted.symlink_metadata() {
+            Ok(dest) => {
+                if exact {
+                    bail!("the destination already exists");
+                }
+                let both_dirs = meta.is_dir() && dest.is_dir();
+                let choice = if same_file(source, wanted) {
+                    if self.moving {
+                        ConflictChoice::Skip
+                    } else {
+                        ConflictChoice::KeepBoth
+                    }
+                } else {
+                    self.ctx.resolve(Conflict {
+                        source: source.into(),
+                        destination: wanted.into(),
+                        is_dir: both_dirs,
+                        top_level: top,
+                    })
+                };
+                self.check()?;
+                match choice {
+                    ConflictChoice::Skip => {
+                        self.report.skipped += 1;
+                        return Ok(());
+                    }
+                    ConflictChoice::KeepBoth => target = unique_target(wanted, meta.is_dir()),
+                    ConflictChoice::Merge if both_dirs => {
+                        if !unchanged(&dest, &wanted.symlink_metadata()?)
+                            || !unchanged(&meta, &source.symlink_metadata()?)
+                        {
+                            bail!("the folders changed during the merge");
+                        }
+                        if source.canonicalize()?.starts_with(wanted.canonicalize()?) {
+                            bail!("cannot merge a folder into its ancestor");
+                        }
+                        let skipped = self.report.skipped;
+                        for child in fs::read_dir(source)? {
+                            let child = child?;
+                            self.item(
+                                &child.path(),
+                                &wanted.join(child.file_name()),
+                                false,
+                                false,
+                            )?;
+                        }
+                        if self.moving && self.report.skipped == skipped {
+                            fs::remove_dir(source)?;
+                            if top {
+                                self.report.completed.push((source.into(), wanted.into()));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    ConflictChoice::Merge => bail!("only folders can be merged"),
+                    ConflictChoice::Replace if dest.is_dir() => {
+                        bail!("cannot replace an existing folder")
+                    }
+                    ConflictChoice::Replace => replaced = Some(dest),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let replace = replaced.is_some();
+        let validate = || -> Result<()> {
+            if let Some(original) = &replaced
+                && !unchanged(original, &target.symlink_metadata()?)
+            {
+                bail!("the destination changed during the transfer");
+            }
+            Ok(())
+        };
+        let renamed = if self.moving && !(replace && meta.is_dir()) {
+            validate()?;
+            match publish(source, &target, replace) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => false,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            false
+        };
+        if renamed {
+            self.report.items += 1;
+        } else {
+            let stage = crate::safe_fs::create_private_dir(parent, ".tally")?;
+            let temp = stage.join("item");
+            let mut tree = StagedTree::default();
+            let stage_meta = stage.metadata()?;
+            tree.ancestors.insert((stage_meta.dev(), stage_meta.ino()));
+            let result = self.copy_new(source, &temp, &mut tree).and_then(|()| {
+                self.check()?;
+                validate()?;
+                if replace && meta.is_dir() {
+                    use rustix::fs::{CWD, RenameFlags, renameat_with};
+                    renameat_with(CWD, &temp, CWD, &target, RenameFlags::EXCHANGE)?;
+                } else {
+                    publish(&temp, &target, replace)?;
+                }
+                Ok(())
+            });
+            let cleanup = fs::remove_dir_all(&stage);
+            result?;
+            cleanup?;
+            for (path, original) in tree.originals {
+                self.check()?;
+                let current = path.symlink_metadata()?;
+                if !unchanged(&original, &current) {
+                    bail!("{} changed during the move", path.display());
+                }
+                if original.is_dir() {
+                    fs::remove_dir(path)?;
+                } else {
+                    fs::remove_file(path)?;
+                }
+            }
+        }
+        self.report.succeeded += 1;
+        if top && self.moving && !exact {
+            self.report.completed.push((source.into(), target.clone()));
+        }
+        if replace {
+            if !self.moving {
+                self.report.created.push(target);
+            }
+            return Ok(());
+        }
+        if self.moving {
+            self.report.moved.push((source.into(), target));
+        } else {
+            self.report.copied.push((source.into(), target.clone()));
+            self.report.created.push(target);
+        }
+        Ok(())
+    }
+
+    fn copy_new(&mut self, source: &Path, target: &Path, tree: &mut StagedTree) -> Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        self.check()?;
+        let meta = source.symlink_metadata()?;
+        let key = (meta.dev(), meta.ino());
+        if meta.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(source)?, target)?;
+        } else if meta.is_file()
+            && meta.nlink() > 1
+            && let Some(existing) = tree.links.get(&key)
+            && fs::hard_link(existing, target).is_ok()
+        {
+            self.report.bytes = self.report.bytes.saturating_add(meta.len());
+        } else {
+            let (original, file) = if meta.is_dir() {
+                if !tree.ancestors.insert(key) {
+                    bail!("folder loop at {}", source.display());
+                }
+                fs::create_dir(target)?;
+                for child in fs::read_dir(source)? {
+                    let child = child?;
+                    self.copy_new(&child.path(), &target.join(child.file_name()), tree)?;
+                }
+                tree.ancestors.remove(&key);
+                let original = fs::File::options()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(source)?;
+                anyhow::ensure!(
+                    unchanged(&meta, &original.metadata()?),
+                    "source folder changed during copy"
+                );
+                (original, fs::File::open(target)?)
+            } else if meta.is_file() {
+                let mut input = fs::File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(source)?;
+                if !unchanged(&meta, &input.metadata()?) {
+                    bail!("source changed during copy");
+                }
+                let mut output = fs::File::create_new(target)?;
+                let sparse = meta.blocks().saturating_mul(512) < meta.len();
+                let mut offset = 0;
+                let mut data_end = 0;
+                loop {
+                    use rustix::fs::{SeekFrom, seek};
+                    self.check()?;
+                    let mut limit = COPY_CHUNK;
+                    if sparse {
+                        if offset == meta.len() {
+                            output.set_len(offset)?;
+                            break;
+                        }
+                        if offset >= data_end {
+                            let next = match seek(&input, SeekFrom::Data(offset)) {
+                                Ok(next) => next,
+                                Err(rustix::io::Errno::NXIO) => meta.len(),
+                                Err(e) => return Err(e.into()),
+                            };
+                            if next > offset {
+                                let skip = (next - offset).min(COPY_CHUNK);
+                                offset += skip;
+                                seek(&output, SeekFrom::Start(offset))?;
+                                self.report.bytes = self.report.bytes.saturating_add(skip);
+                                self.progress(source);
+                                continue;
+                            }
+                            data_end = seek(&input, SeekFrom::Hole(offset))?.min(meta.len());
+                            anyhow::ensure!(data_end > offset, "source changed during copy");
+                            seek(&input, SeekFrom::Start(offset))?;
+                        }
+                        limit = limit.min(data_end - offset);
+                    }
+                    let copied = io::copy(&mut input.by_ref().take(limit), &mut output)?;
+                    offset += copied;
+                    self.report.bytes = self.report.bytes.saturating_add(copied);
+                    if copied < limit {
+                        break;
+                    }
+                    self.progress(source);
+                }
+                if (self.moving || sparse) && offset != meta.len() {
+                    bail!("source size changed during transfer")
+                }
+                if !unchanged(&meta, &input.metadata()?) {
+                    bail!("source changed during copy");
+                }
+                if meta.nlink() > 1 {
+                    tree.links.insert(key, target.into());
+                }
+                (input, output)
+            } else {
+                bail!("cannot copy special file {}", source.display());
+            };
+            if let Ok(time) = meta.modified() {
+                let _ = file.set_modified(time);
+            }
+            file.set_permissions(fs::Permissions::from_mode(
+                meta.permissions().mode() & 0o777,
+            ))?;
+            copy_attributes(&original, &file, self.moving)?;
+            if self.moving && meta.is_file() {
+                file.sync_all()?;
+            }
+        }
+        if self.moving {
+            tree.originals.push((source.into(), meta));
+        }
+        self.report.items += 1;
+        self.progress(source);
+        Ok(())
+    }
+
+    fn progress(&self, source: &Path) {
+        self.ctx.report(Progress {
+            operation: self.report.operation.clone(),
+            current: source.into(),
+            done_items: self.report.items,
+            done_bytes: self.report.bytes,
+            total_bytes: self.total,
+            ..Default::default()
+        });
+    }
+}
+
+fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result<()> {
+    use rustix::fs::{
+        XattrFlags, fgetxattr, fgetxattr_query, flistxattr, flistxattr_query, fsetxattr,
+    };
+    let len = match flistxattr_query(source) {
+        Ok(0) | Err(rustix::io::Errno::NOTSUP) => return Ok(()),
+        Ok(n) => n,
+        Err(e) => return Err(e.into()),
+    };
+    let mut names = vec![0; len];
+    let used = flistxattr(source, &mut names[..])?;
+    for name in names[..used].split(|b| *b == 0) {
+        let acl = matches!(
+            name,
+            b"system.posix_acl_access" | b"system.posix_acl_default"
+        );
+        if !acl && !name.starts_with(b"user.") {
+            continue;
+        }
+        let mut data = vec![0; fgetxattr_query(source, name)?];
+        let count = fgetxattr(source, name, &mut data[..])?;
+        anyhow::ensure!(
+            count <= data.len(),
+            "file attributes changed during transfer"
+        );
+        match fsetxattr(target, name, &data[..count], XattrFlags::empty()) {
+            Ok(()) => (),
+            Err(rustix::io::Errno::NOTSUP) if !moving && !acl => (),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("could not preserve {}", String::from_utf8_lossy(name))
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && (before.is_dir()
+            || (before.len() == after.len() && before.modified().ok() == after.modified().ok()))
+}
+
+fn publish(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+    if replace {
+        fs::rename(from, to)
+    } else {
+        crate::safe_fs::rename_new(from, to)
+    }
 }
 
 pub fn create_dir(parent: &Path, name: &str) -> Result<PathBuf> {
     let name = valid_name(name)?;
-    if parent.to_string_lossy().contains("://") {
-        let uri = format!(
-            "{}/{}",
-            parent.to_string_lossy().trim_end_matches('/'),
-            name
-        );
-        run_gio(&["mkdir", &uri]).map_err(anyhow::Error::msg)?;
-        return Ok(PathBuf::from(uri));
+    if is_remote(parent) {
+        let child = gio_file(parent).child_for_display_name(&name)?;
+        child.make_directory(gio::Cancellable::NONE)?;
+        return Ok(PathBuf::from(child.uri().as_str()));
     }
     let path = parent.join(name);
     fs::create_dir(&path)?;
@@ -298,12 +552,19 @@ pub fn create_dir(parent: &Path, name: &str) -> Result<PathBuf> {
 }
 
 pub fn create_file(parent: &Path, name: &str, contents: &[u8]) -> Result<PathBuf> {
+    if is_remote(parent) {
+        bail!("creating files requires a local folder");
+    }
     let path = parent.join(valid_name(name)?);
-    fs::write(&path, contents)?;
+    use std::io::Write;
+    fs::File::create_new(&path)?.write_all(contents)?;
     Ok(path)
 }
 
 pub fn create_link(target: &Path, link: &Path, hard: bool) -> Result<()> {
+    if is_remote(target) || is_remote(link) {
+        bail!("links require local files");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -328,15 +589,88 @@ pub fn rename_one(path: &Path, new_name: &str) -> Result<PathBuf> {
     if dest == path {
         return Ok(dest);
     }
-    if path.to_string_lossy().contains("://") {
-        run_gio(&["rename", &path.to_string_lossy(), &new_name]).map_err(anyhow::Error::msg)?;
-        return Ok(dest);
+    if is_remote(path) {
+        let renamed = gio_file(path).set_display_name(&new_name, gio::Cancellable::NONE)?;
+        return Ok(PathBuf::from(renamed.uri().as_str()));
     }
     if dest.symlink_metadata().is_ok() {
+        if case_alias(path, &dest)? {
+            batch_rename(&[(path.to_owned(), dest.clone())])?;
+            return Ok(dest);
+        }
         bail!("a file of that name already exists");
     }
-    fs::rename(path, &dest)?;
+    crate::safe_fs::rename_new(path, &dest)?;
     Ok(dest)
+}
+
+fn case_alias(from: &Path, to: &Path) -> Result<bool> {
+    if !same_file(from, to) || from.parent() != to.parent() {
+        return Ok(false);
+    }
+    let parent = from.parent().context("missing parent")?;
+    for entry in fs::read_dir(parent)? {
+        if Some(entry?.file_name().as_os_str()) == to.file_name() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn batch_rename(pairs: &[(PathBuf, PathBuf)]) -> Result<OpReport> {
+    use crate::safe_fs::{random_token, rename_new};
+    let sources: HashSet<_> = pairs.iter().map(|(from, _)| from).collect();
+    let mut targets = HashSet::new();
+    if sources.len() != pairs.len() {
+        bail!("duplicate source name");
+    }
+    for (from, to) in pairs {
+        if is_remote(from) || is_remote(to) {
+            bail!("batch renaming requires local files");
+        }
+        if from.parent() != to.parent() || to.file_name().is_none() || !targets.insert(to) {
+            bail!("invalid or duplicate name: {}", to.display());
+        }
+        from.symlink_metadata()?;
+        if !sources.contains(to) && to.symlink_metadata().is_ok() && !case_alias(from, to)? {
+            bail!("{} already exists", to.display());
+        }
+    }
+    let mut staged = Vec::new();
+    let mut published = 0;
+    let result = (|| -> io::Result<()> {
+        for (from, to) in pairs {
+            let temp = from.with_file_name(format!(".tally-{}", random_token()));
+            rename_new(from, &temp)?;
+            staged.push((from, temp, to));
+        }
+        for (_, temp, to) in &staged {
+            rename_new(temp, to)?;
+            published += 1;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let mut errors = vec![e.to_string()];
+        for (_, temp, to) in staged[..published].iter().rev() {
+            if let Err(e) = rename_new(to, temp) {
+                errors.push(format!("{}: {e}", to.display()));
+            }
+        }
+        for (from, temp, _) in &staged {
+            if let Err(e) = rename_new(temp, from) {
+                errors.push(format!("{}: {e}", temp.display()));
+            }
+        }
+        bail!(errors.join("\n"));
+    }
+    Ok(OpReport {
+        operation: "Rename".into(),
+        moved: pairs.to_vec(),
+        succeeded: pairs.len(),
+        items: pairs.len() as u64,
+        ..Default::default()
+    })
 }
 
 pub fn valid_name(name: &str) -> Result<String> {
@@ -360,7 +694,14 @@ pub fn delete_permanently(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
             report.cancelled = true;
             break;
         }
-        match remove_tree(path) {
+        let removed = if is_remote(path) {
+            gio_file(path)
+                .delete(gio::Cancellable::NONE)
+                .map_err(io::Error::other)
+        } else {
+            remove_tree(path)
+        };
+        match removed {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
@@ -374,233 +715,16 @@ pub fn delete_permanently(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
     if meta.is_dir() {
+        crate::mounts::check_unmounted(path)?;
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
     }
 }
 
-fn resolve_destination(
-    source: &Path,
-    wanted: &Path,
-    top_level: bool,
-    report: &mut OpReport,
-    ctx: &OpContext,
-) -> (Option<PathBuf>, ConflictChoice) {
-    let exists = wanted.symlink_metadata().is_ok();
-    if !exists {
-        return (Some(wanted.to_path_buf()), ConflictChoice::KeepBoth);
-    }
-    let is_dir = source
-        .symlink_metadata()
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
-    let dest_is_dir = wanted
-        .symlink_metadata()
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
-    if is_dir && dest_is_dir {
-        let choice = ctx.resolve(Conflict {
-            source: source.to_path_buf(),
-            destination: wanted.to_path_buf(),
-            is_dir,
-            top_level,
-        });
-        return match choice {
-            ConflictChoice::Skip => (None, ConflictChoice::Skip),
-            ConflictChoice::KeepBoth => (Some(unique_path(wanted)), ConflictChoice::KeepBoth),
-            _ => (Some(wanted.to_path_buf()), choice),
-        };
-    }
-    if same_file(source, wanted) {
-        report.skipped += 1;
-        return (None, ConflictChoice::Skip);
-    }
-    let choice = ctx.resolve(Conflict {
-        source: source.to_path_buf(),
-        destination: wanted.to_path_buf(),
-        is_dir,
-        top_level,
-    });
-    match choice {
-        ConflictChoice::Skip => (None, ConflictChoice::Skip),
-        ConflictChoice::KeepBoth => (Some(unique_path(wanted)), ConflictChoice::KeepBoth),
-        other => (Some(wanted.to_path_buf()), other),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn copy_tree(
-    source: &Path,
-    target: &Path,
-    ctx: &OpContext,
-    done_bytes: &mut u64,
-    done_items: &mut u64,
-    total_bytes: u64,
-    start: Instant,
-    top: bool,
-) -> Result<()> {
-    if !ctx.wait_here() {
-        return Err(anyhow::anyhow!("cancelled"));
-    }
-    let meta = source.symlink_metadata()?;
-    if meta.file_type().is_symlink() {
-        if target.symlink_metadata().is_ok() {
-            remove_tree(target)?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let link = fs::read_link(source)?;
-            symlink(link, target)?;
-        }
-        *done_items += 1;
-        return Ok(());
-    }
-    if meta.is_dir() {
-        if target.symlink_metadata().is_ok() {
-            if !target.is_dir() {
-                remove_tree(target)?;
-                fs::create_dir_all(target)?;
-            }
-        } else {
-            fs::create_dir_all(target)?;
-        }
-        copy_permissions(&meta, target);
-        let read = fs::read_dir(source)?;
-        for child in read.flatten() {
-            if !ctx.wait_here() {
-                return Err(anyhow::anyhow!("cancelled"));
-            }
-            let name = child.file_name();
-            let child_target = target.join(&name);
-            if child_target.symlink_metadata().is_ok() {
-                let choice = ctx.resolve(Conflict {
-                    source: child.path(),
-                    destination: child_target.clone(),
-                    is_dir: child.path().is_dir(),
-                    top_level: false,
-                });
-                match choice {
-                    ConflictChoice::Skip => continue,
-                    ConflictChoice::KeepBoth => {
-                        copy_tree(
-                            &child.path(),
-                            &unique_path(&child_target),
-                            ctx,
-                            done_bytes,
-                            done_items,
-                            total_bytes,
-                            start,
-                            false,
-                        )?;
-                        continue;
-                    }
-                    ConflictChoice::Replace => {
-                        remove_tree(&child_target)?;
-                    }
-                    ConflictChoice::Merge => {}
-                }
-            }
-            copy_tree(
-                &child.path(),
-                &child_target,
-                ctx,
-                done_bytes,
-                done_items,
-                total_bytes,
-                start,
-                false,
-            )?;
-        }
-        *done_items += 1;
-        return Ok(());
-    }
-    if target.symlink_metadata().is_ok() && target.is_dir() {
-        remove_tree(target)?;
-    }
-    let copied = fs::copy(source, target)?;
-    *done_bytes += copied;
-    *done_items += 1;
-    copy_permissions(&meta, target);
-    copy_modified(&meta, target);
-    ctx.report(Progress {
-        operation: "Copy".into(),
-        current: source.to_path_buf(),
-        done_items: *done_items,
-        total_items: 0,
-        done_bytes: *done_bytes,
-        total_bytes,
-        paused: false,
-    });
-    let _ = start;
-    let _ = top;
-    Ok(())
-}
-
-fn copy_modified(meta: &fs::Metadata, target: &Path) {
-    if let Ok(modified) = meta.modified()
-        && let Ok(file) = fs::OpenOptions::new().write(true).open(target)
-    {
-        let times = fs::FileTimes::new().set_modified(modified);
-        let _ = file.set_times(times);
-    }
-}
-
-fn copy_permissions(meta: &fs::Metadata, target: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(
-            target,
-            fs::Permissions::from_mode(meta.permissions().mode()),
-        );
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = fs::set_permissions(target, meta.permissions());
-    }
-}
-
-fn move_replace(
-    source: &Path,
-    target: &Path,
-    choice: ConflictChoice,
-    _ctx: &OpContext,
-) -> Result<()> {
-    if target.symlink_metadata().is_ok() {
-        if choice == ConflictChoice::Merge && target.is_dir() && source.is_dir() {
-            merge_dirs(source, target)?;
-            return Ok(());
-        }
-        remove_tree(target)?;
-    }
-    fs::rename(source, target)?;
-    Ok(())
-}
-
-fn merge_dirs(source: &Path, target: &Path) -> Result<()> {
-    for child in fs::read_dir(source)?.flatten() {
-        let dest = target.join(child.file_name());
-        if dest.symlink_metadata().is_ok() {
-            if child.path().is_dir() && dest.is_dir() {
-                merge_dirs(&child.path(), &dest)?;
-            } else {
-                remove_tree(&dest)?;
-                fs::rename(child.path(), &dest)?;
-            }
-        } else {
-            fs::rename(child.path(), &dest)?;
-        }
-    }
-    let _ = fs::remove_dir(source);
-    Ok(())
-}
-
 fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         if let (Ok(am), Ok(bm)) = (a.symlink_metadata(), b.symlink_metadata()) {
             return am.dev() == bm.dev() && am.ino() == bm.ino();
         }
@@ -608,34 +732,32 @@ fn same_file(a: &Path, b: &Path) -> bool {
     false
 }
 
-fn same_device(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let dev = |p: &Path| p.parent().and_then(|p| p.metadata().ok()).map(|m| m.dev());
-        dev(a) == dev(b)
+fn duplicate_name(path: &Path, directory: bool, number: u64) -> std::ffi::OsString {
+    let mut name = if directory {
+        path.file_name()
+    } else {
+        path.file_stem()
     }
-    #[cfg(not(unix))]
-    {
-        true
+    .unwrap_or_default()
+    .to_owned();
+    name.push(format!(" ({number})"));
+    if !directory && let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
     }
+    name
 }
 
 pub fn unique_path(wanted: &Path) -> PathBuf {
+    unique_target(wanted, false)
+}
+
+fn unique_target(wanted: &Path, directory: bool) -> PathBuf {
     if wanted.symlink_metadata().is_err() {
         return wanted.to_path_buf();
     }
-    let parent = wanted.parent().unwrap_or_else(|| Path::new("/"));
-    let stem = wanted
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "item".into());
-    let ext = wanted
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
     for i in 2.. {
-        let candidate = parent.join(format!("{stem} ({i}){ext}"));
+        let candidate = wanted.with_file_name(duplicate_name(wanted, directory, i));
         if candidate.symlink_metadata().is_err() {
             return candidate;
         }
@@ -643,7 +765,10 @@ pub fn unique_path(wanted: &Path) -> PathBuf {
     wanted.to_path_buf()
 }
 
-pub fn estimate_size(path: &Path) -> u64 {
+fn estimate_size_with(path: &Path, ctx: &OpContext) -> u64 {
+    if !ctx.wait_here() {
+        return 0;
+    }
     let Ok(meta) = path.symlink_metadata() else {
         return 0;
     };
@@ -651,16 +776,19 @@ pub fn estimate_size(path: &Path) -> u64 {
         return meta.len();
     }
     if meta.is_dir() {
-        let mut total = 0;
+        let mut total = 0u64;
         for entry in walkdir::WalkDir::new(path)
             .follow_links(false)
             .into_iter()
             .flatten()
         {
+            if !ctx.wait_here() {
+                break;
+            }
             if let Ok(meta) = entry.metadata()
                 && meta.is_file()
             {
-                total += meta.len();
+                total = total.saturating_add(meta.len());
             }
         }
         return total;
@@ -670,18 +798,106 @@ pub fn estimate_size(path: &Path) -> u64 {
 
 #[derive(Clone, Debug)]
 pub enum HistoryAction {
-    Copy { pairs: Vec<(PathBuf, PathBuf)> },
-    Move { pairs: Vec<(PathBuf, PathBuf)> },
-    Trash { items: Vec<TrashItem> },
-    CreateDir { paths: Vec<PathBuf> },
-    CreateFile { paths: Vec<PathBuf> },
-    Link { links: Vec<(PathBuf, PathBuf)> },
+    Rename {
+        pairs: Vec<(PathBuf, PathBuf)>,
+    },
+    Copy {
+        pairs: Vec<(PathBuf, PathBuf)>,
+    },
+    Move {
+        pairs: Vec<(PathBuf, PathBuf)>,
+    },
+    Trash {
+        items: Vec<TrashItem>,
+    },
+    CreateDir {
+        paths: Vec<PathBuf>,
+    },
+    CreateFile {
+        paths: Vec<PathBuf>,
+        contents: Arc<[u8]>,
+    },
+    Link {
+        links: Vec<(PathBuf, PathBuf)>,
+        hard: bool,
+    },
     Batch(Vec<HistoryAction>),
+}
+
+fn replay<'a>(
+    pairs: impl Iterator<Item = (&'a PathBuf, &'a PathBuf)>,
+    moving: bool,
+    ctx: &OpContext,
+) -> Result<OpReport> {
+    let mut job = Transfer::new(ctx, moving);
+    for (from, to) in pairs {
+        match job.replay_pair(from, to) {
+            Ok(()) => job.report.completed.push((from.clone(), to.clone())),
+            Err(e) => {
+                job.report.failed.push((from.clone(), format!("{e:#}")));
+                if ctx.cancelled() {
+                    job.report.cancelled = true;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(job.report)
+}
+
+impl Transfer<'_> {
+    fn replay_pair(&mut self, from: &Path, to: &Path) -> Result<()> {
+        if needs_gio(from) || needs_gio(to) {
+            return self.gio_replay(from, to);
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        self.item(from, to, true, true)
+    }
+}
+
+fn undo_copy(source: &Path, copy: &Path) -> Result<bool> {
+    if needs_gio(copy) {
+        let copy = gio_file(copy);
+        let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
+        let copied = match copy.query_info("standard::type", flags, gio::Cancellable::NONE) {
+            Ok(info) => info,
+            Err(e) if e.matches(gio::IOErrorEnum::NotFound) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if let Ok(original) =
+            gio_file(source).query_info("standard::type", flags, gio::Cancellable::NONE)
+        {
+            anyhow::ensure!(
+                original.file_type() == copied.file_type(),
+                "the copy is no longer the item that was transferred"
+            );
+        }
+        copy.trash(gio::Cancellable::NONE)?;
+        return Ok(true);
+    }
+    let copied = match copy.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if let Ok(original) = source.symlink_metadata() {
+        anyhow::ensure!(
+            original.is_dir() == copied.is_dir()
+                && original.is_file() == copied.is_file()
+                && original.is_symlink() == copied.is_symlink(),
+            "the copy is no longer the item that was transferred"
+        );
+    }
+    trash::trash_one(copy)?;
+    Ok(true)
 }
 
 impl HistoryAction {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Rename { .. } => "Rename",
             HistoryAction::Copy { .. } => "Copy",
             HistoryAction::Move { .. } => "Move",
             HistoryAction::Trash { .. } => "Move to Trash",
@@ -692,66 +908,70 @@ impl HistoryAction {
         }
     }
 
+    pub fn reconciled(self, undo: bool, report: &OpReport) -> (Option<Self>, Option<Self>) {
+        let mut action = self;
+        if let Self::Trash { items } = &mut action {
+            if undo && report.ok() {
+                for (item, path) in items.iter_mut().zip(&report.created) {
+                    item.original_path.clone_from(path);
+                }
+            } else if !undo && !report.trashed.is_empty() {
+                let completed: HashSet<_> = report
+                    .trashed
+                    .iter()
+                    .map(|item| &item.original_path)
+                    .collect();
+                items.retain(|item| !completed.contains(&item.original_path));
+                return (
+                    Some(Self::Trash {
+                        items: report.trashed.clone(),
+                    }),
+                    (!items.is_empty()).then_some(action),
+                );
+            }
+        }
+        if report.ok() {
+            return (Some(action), None);
+        }
+        let moving = matches!(action, Self::Move { .. });
+        let (Self::Move { pairs } | Self::Copy { pairs }) = action else {
+            return (None, Some(action));
+        };
+        let completed: HashSet<_> = report
+            .completed
+            .iter()
+            .map(|(from, to)| if undo { (to, from) } else { (from, to) })
+            .collect();
+        let (done, pending): (Vec<_>, Vec<_>) = pairs
+            .into_iter()
+            .partition(|(a, b)| completed.contains(&(a, b)));
+        let wrap = |pairs: Vec<_>| {
+            (!pairs.is_empty()).then_some({
+                if moving {
+                    Self::Move { pairs }
+                } else {
+                    Self::Copy { pairs }
+                }
+            })
+        };
+        (wrap(done), wrap(pending))
+    }
+
     pub fn forward(&self, ctx: &OpContext) -> Result<OpReport> {
         match self {
-            HistoryAction::Copy { pairs } => {
-                let mut report = OpReport {
-                    operation: "Copy".into(),
-                    ..OpReport::default()
-                };
-                for (from, to) in pairs {
-                    if to.exists() {
-                        report
-                            .failed
-                            .push((to.clone(), "the destination already exists".into()));
-                        continue;
-                    }
-                    if let Some(parent) = to.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    let mut bytes = 0;
-                    let mut items = 0;
-                    match copy_tree(
-                        from,
-                        to,
-                        ctx,
-                        &mut bytes,
-                        &mut items,
-                        0,
-                        Instant::now(),
-                        true,
-                    ) {
-                        Ok(()) => report.succeeded += 1,
-                        Err(e) => report.failed.push((from.clone(), e.to_string())),
-                    }
-                }
-                Ok(report)
-            }
-            HistoryAction::Move { pairs } => Ok(move_paths(
-                &pairs
-                    .iter()
-                    .map(|(from, _)| from.clone())
-                    .collect::<Vec<_>>(),
-                pairs
-                    .first()
-                    .and_then(|(_, to)| to.parent())
-                    .unwrap_or_else(|| Path::new("/")),
+            Self::Rename { pairs } => batch_rename(pairs),
+            HistoryAction::Copy { pairs } | HistoryAction::Move { pairs } => replay(
+                pairs.iter().map(|(a, b)| (a, b)),
+                matches!(self, Self::Move { .. }),
                 ctx,
-            )),
+            ),
             HistoryAction::Trash { items } => {
                 let paths: Vec<PathBuf> = items.iter().map(|i| i.original_path.clone()).collect();
-                let trashed = trash::trash_paths(&paths)?;
-                Ok(OpReport {
-                    operation: "Move to Trash".into(),
-                    trashed,
-                    succeeded: paths.len(),
-                    items: paths.len() as u64,
-                    ..OpReport::default()
-                })
+                Ok(trash::trash_paths(&paths, ctx))
             }
             HistoryAction::CreateDir { paths } => {
                 for path in paths {
-                    fs::create_dir_all(path)?;
+                    fs::create_dir(path)?;
                 }
                 Ok(OpReport {
                     operation: "Create Folder".into(),
@@ -761,12 +981,13 @@ impl HistoryAction {
                     ..OpReport::default()
                 })
             }
-            HistoryAction::CreateFile { paths } => {
+            HistoryAction::CreateFile { paths, contents } => {
+                use std::io::Write;
                 for path in paths {
                     if let Some(parent) = path.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    fs::write(path, b"")?;
+                    fs::File::create_new(path)?.write_all(contents)?;
                 }
                 Ok(OpReport {
                     operation: "Create File".into(),
@@ -776,9 +997,9 @@ impl HistoryAction {
                     ..OpReport::default()
                 })
             }
-            HistoryAction::Link { links } => {
+            HistoryAction::Link { links, hard } => {
                 for (link, target) in links {
-                    create_link(target, link, false)?;
+                    create_link(target, link, *hard)?;
                 }
                 Ok(OpReport {
                     operation: "Create Link".into(),
@@ -802,71 +1023,73 @@ impl HistoryAction {
 
     pub fn reverse(&self) -> Result<OpReport> {
         match self {
+            Self::Rename { pairs } => batch_rename(
+                &pairs
+                    .iter()
+                    .map(|(from, to)| (to.clone(), from.clone()))
+                    .collect::<Vec<_>>(),
+            ),
             HistoryAction::Copy { pairs } => {
                 let mut report = OpReport {
                     operation: "Undo Copy".into(),
                     ..OpReport::default()
                 };
-                for (_, to) in pairs.iter().rev() {
-                    if to.symlink_metadata().is_ok() {
-                        match remove_tree(to) {
-                            Ok(()) => report.succeeded += 1,
-                            Err(e) => report.failed.push((to.clone(), e.to_string())),
-                        }
-                    }
-                }
-                Ok(report)
-            }
-            HistoryAction::Move { pairs } => {
-                let mut report = OpReport {
-                    operation: "Undo Move".into(),
-                    ..OpReport::default()
-                };
                 for (from, to) in pairs.iter().rev() {
-                    if to.exists() {
-                        if let Some(parent) = from.parent() {
-                            let _ = fs::create_dir_all(parent);
+                    match undo_copy(from, to) {
+                        Ok(changed) => {
+                            report.succeeded += usize::from(changed);
+                            report.completed.push((to.clone(), from.clone()));
                         }
-                        match fs::rename(to, from) {
-                            Ok(()) => report.succeeded += 1,
-                            Err(e) => report.failed.push((to.clone(), e.to_string())),
-                        }
-                    } else {
-                        report
-                            .failed
-                            .push((to.clone(), "the moved item is gone".into()));
+                        Err(e) => report.failed.push((to.clone(), format!("{e:#}"))),
                     }
                 }
                 Ok(report)
             }
+            HistoryAction::Move { pairs } => replay(
+                pairs.iter().rev().map(|(a, b)| (b, a)),
+                true,
+                &OpContext::default(),
+            ),
             HistoryAction::Trash { items } => {
-                trash::restore(items)?;
+                let created = trash::restore_paths(items)?;
                 Ok(OpReport {
+                    created,
                     operation: "Undo Move to Trash".into(),
                     succeeded: items.len(),
                     items: items.len() as u64,
                     ..OpReport::default()
                 })
             }
-            HistoryAction::CreateDir { paths } | HistoryAction::CreateFile { paths } => {
+            HistoryAction::CreateDir { paths } | HistoryAction::CreateFile { paths, .. } => {
                 let mut report = OpReport {
                     operation: "Undo Create".into(),
                     ..OpReport::default()
                 };
                 for path in paths.iter().rev() {
-                    match remove_tree(path) {
+                    match if matches!(self, Self::CreateDir { .. }) {
+                        fs::remove_dir(path)
+                    } else {
+                        trash::trash_one(path).map(|_| ()).map_err(io::Error::other)
+                    } {
                         Ok(()) => report.succeeded += 1,
                         Err(e) => report.failed.push((path.clone(), e.to_string())),
                     }
                 }
                 Ok(report)
             }
-            HistoryAction::Link { links } => {
+            HistoryAction::Link { links, .. } => {
                 let mut report = OpReport {
                     operation: "Undo Link".into(),
                     ..OpReport::default()
                 };
-                for (link, _) in links.iter().rev() {
+                for (link, target) in links.iter().rev() {
+                    if !same_file(target, link) && fs::read_link(link).ok().as_ref() != Some(target)
+                    {
+                        report
+                            .failed
+                            .push((link.clone(), "the link has changed".into()));
+                        continue;
+                    }
                     match fs::remove_file(link) {
                         Ok(()) => report.succeeded += 1,
                         Err(e) => report.failed.push((link.clone(), e.to_string())),
@@ -948,69 +1171,691 @@ mod merge_tests {
         assert!(dst.join("src/new.txt").exists());
         assert!(dst.join("old.txt").exists());
     }
-}
 
-fn is_remote(path: &Path) -> bool {
-    path.to_string_lossy().contains("://")
-}
-
-fn run_gio(args: &[&str]) -> Result<(), String> {
-    let output = std::process::Command::new("gio")
-        .args(args)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let text = String::from_utf8_lossy(&output.stderr);
-        Err(if text.trim().is_empty() {
-            "the remote operation failed".into()
-        } else {
-            text.trim().to_string()
-        })
+    #[test]
+    fn overwritten_items_are_not_recorded_for_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("note");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(&src, "new").unwrap();
+        std::fs::write(dst.join("note"), "old").unwrap();
+        let ctx = OpContext {
+            conflict: Some(Arc::new(|_| ConflictChoice::Replace)),
+            ..OpContext::default()
+        };
+        let report = copy(std::slice::from_ref(&src), &dst, &ctx);
+        assert!(report.ok(), "{:?}", report.failed);
+        assert!(report.copied.is_empty());
+        assert_eq!(report.created, vec![dst.join("note")]);
+        assert_eq!(std::fs::read_to_string(dst.join("note")).unwrap(), "new");
+        let report = move_paths(std::slice::from_ref(&src), &dst, &ctx);
+        assert!(report.ok(), "{:?}", report.failed);
+        assert!(report.moved.is_empty());
+        assert!(!src.exists());
+        assert_eq!(std::fs::read_to_string(dst.join("note")).unwrap(), "new");
     }
 }
 
-fn gio_transfer(paths: &[PathBuf], destination: &Path, move_it: bool, ctx: &OpContext) -> OpReport {
+pub fn is_remote(path: &Path) -> bool {
+    if path.is_absolute() {
+        return crate::remote::is_gvfs(path);
+    }
+    path.to_str()
+        .and_then(|p| p.split_once("://"))
+        .is_some_and(|(scheme, _)| crate::location::is_remote_scheme(scheme))
+}
+
+fn is_uri(path: &Path) -> bool {
+    !path.is_absolute()
+        && path
+            .to_str()
+            .and_then(|p| p.split_once("://"))
+            .is_some_and(|(scheme, rest)| !scheme.is_empty() && !rest.is_empty())
+}
+
+fn needs_gio(path: &Path) -> bool {
+    is_remote(path) || is_uri(path)
+}
+
+pub(crate) fn gio_file(path: &Path) -> gio::File {
+    if is_uri(path) {
+        gio::File::for_uri(&path.to_string_lossy())
+    } else {
+        gio::File::for_path(path)
+    }
+}
+
+fn gio_transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext) -> OpReport {
     let start = Instant::now();
-    let mut report = OpReport {
-        operation: if move_it {
-            "Move".into()
-        } else {
-            "Copy".into()
-        },
-        ..OpReport::default()
-    };
-    let verb = if move_it { "move" } else { "copy" };
-    let destination_uri = destination.to_string_lossy().into_owned();
+    let mut job = Transfer::new(ctx, moving);
+    let folder = gio_file(destination);
     for source in paths {
-        if !ctx.wait_here() {
-            report.cancelled = true;
-            break;
+        let file = gio_file(source);
+        let skipped = job.report.skipped;
+        let result = file
+            .basename()
+            .context("missing file name")
+            .and_then(|name| job.gio_item(&file, &folder.child(name), 0, false, true));
+        match result {
+            Ok(()) if job.report.skipped == skipped => job.report.succeeded += 1,
+            Ok(()) => (),
+            Err(_) if ctx.cancelled() => {
+                job.report.cancelled = true;
+                break;
+            }
+            Err(e) => job.report.failed.push((source.clone(), format!("{e:#}"))),
         }
-        let source_uri = source.to_string_lossy().into_owned();
-        match run_gio(&[verb, &source_uri, &destination_uri]) {
-            Ok(()) => {
-                report.succeeded += 1;
-                report.items += 1;
-                if move_it {
-                    report.moved.push((
-                        source.clone(),
-                        destination.join(source.file_name().unwrap_or_default()),
-                    ));
-                } else {
-                    report.copied.push((
-                        source.clone(),
-                        destination.join(source.file_name().unwrap_or_default()),
-                    ));
-                    report
-                        .created
-                        .push(destination.join(source.file_name().unwrap_or_default()));
+    }
+    job.report.elapsed = start.elapsed();
+    job.report
+}
+
+fn gio_path(file: &gio::File) -> PathBuf {
+    if file.is_native()
+        && let Some(path) = file.path()
+    {
+        return path;
+    }
+    PathBuf::from(file.uri().as_str())
+}
+
+impl Transfer<'_> {
+    fn gio_attempt(
+        &self,
+        file: &gio::File,
+        target: &gio::File,
+        overwrite: bool,
+    ) -> Result<bool, gio::glib::Error> {
+        let cancel = gio::Cancellable::new();
+        let path = gio_path(file);
+        let mut progress = |done: i64, total: i64| {
+            if !self.ctx.wait_here() {
+                cancel.cancel();
+            }
+            self.ctx.report(Progress {
+                operation: self.report.operation.clone(),
+                current: path.clone(),
+                done_bytes: done.max(0) as u64,
+                total_bytes: total.max(0) as u64,
+                done_items: self.report.items,
+                ..Default::default()
+            });
+        };
+        let mut flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
+        if overwrite {
+            flags |= gio::FileCopyFlags::OVERWRITE;
+        }
+        let result = if self.moving {
+            file.move_(
+                target,
+                flags | gio::FileCopyFlags::ALL_METADATA,
+                Some(&cancel),
+                Some(&mut progress),
+            )
+        } else {
+            file.copy(target, flags, Some(&cancel), Some(&mut progress))
+        };
+        match result {
+            Err(e) if e.matches(gio::IOErrorEnum::WouldRecurse) => {
+                target.make_directory(Some(&cancel)).map(|_| true)
+            }
+            other => other.map(|_| false),
+        }
+    }
+
+    fn record_transfer(&mut self, from: &gio::File, to: &gio::File) {
+        let pair = (gio_path(from), gio_path(to));
+        if self.moving {
+            self.report.moved.push(pair);
+        } else {
+            self.report.copied.push(pair);
+        }
+    }
+
+    fn gio_item(
+        &mut self,
+        file: &gio::File,
+        wanted: &gio::File,
+        depth: usize,
+        exact: bool,
+        record: bool,
+    ) -> Result<()> {
+        self.check()?;
+        anyhow::ensure!(depth < 256, "folder nesting limit exceeded");
+        anyhow::ensure!(
+            !wanted.has_prefix(file),
+            "cannot transfer a folder into itself"
+        );
+        let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
+        if exact {
+            return self.gio_exact(file, wanted, depth);
+        }
+        let mut target = wanted.clone();
+        let skipped = self.report.skipped;
+        let mut number = 1;
+        let (recurse, recorded) = loop {
+            self.check()?;
+            if !file.equal(&target) {
+                match self.gio_attempt(file, &target, false) {
+                    Ok(recurse) => break (recurse, true),
+                    Err(e)
+                        if e.matches(gio::IOErrorEnum::Exists)
+                            || e.matches(gio::IOErrorEnum::WouldMerge)
+                            || e.matches(gio::IOErrorEnum::IsDirectory) => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
-            Err(e) => report.failed.push((source.clone(), e)),
+            let directory =
+                file.query_file_type(flags, gio::Cancellable::NONE) == gio::FileType::Directory;
+            let info = || target.query_info(GIO_CONFLICT_ATTRIBUTES, flags, gio::Cancellable::NONE);
+            let dest = info()?;
+            let both_dirs = directory && dest.file_type() == gio::FileType::Directory;
+            let choice = if number > 1 || (file.equal(&target) && !self.moving) {
+                ConflictChoice::KeepBoth
+            } else if file.equal(&target) {
+                ConflictChoice::Skip
+            } else {
+                self.ctx.resolve(Conflict {
+                    source: gio_path(file),
+                    destination: gio_path(&target),
+                    is_dir: both_dirs,
+                    top_level: depth == 0,
+                })
+            };
+            self.check()?;
+            match choice {
+                ConflictChoice::Skip => {
+                    self.report.skipped += 1;
+                    return Ok(());
+                }
+                ConflictChoice::KeepBoth => {
+                    number += 1;
+                    let name = wanted.basename().context("missing destination name")?;
+                    target = wanted
+                        .parent()
+                        .context("missing destination folder")?
+                        .child(duplicate_name(&name, directory, number));
+                }
+                ConflictChoice::Merge if both_dirs => {
+                    anyhow::ensure!(
+                        !file.has_prefix(&target),
+                        "cannot merge a folder into its ancestor"
+                    );
+                    let current = info()?;
+                    anyhow::ensure!(
+                        current.file_type() == gio::FileType::Directory
+                            && current.attribute_string("id::file")
+                                == dest.attribute_string("id::file"),
+                        "destination changed during merge"
+                    );
+                    break (true, false);
+                }
+                ConflictChoice::Replace
+                    if !directory && dest.file_type() == gio::FileType::Regular =>
+                {
+                    let current = info()?;
+                    anyhow::ensure!(
+                        current.file_type() == dest.file_type()
+                            && current.etag() == dest.etag()
+                            && current.attribute_string("id::file")
+                                == dest.attribute_string("id::file"),
+                        "destination changed during replacement"
+                    );
+                    self.gio_attempt(file, &target, true)?;
+                    break (false, false);
+                }
+                _ => bail!("cannot replace a folder or special file"),
+            }
+        };
+        if recurse {
+            let moved = self.report.moved.len();
+            let copied = self.report.copied.len();
+            self.gio_children(file, &target, depth, exact, record)?;
+            self.check()?;
+            if self.moving && self.report.skipped == skipped {
+                file.delete(gio::Cancellable::NONE)?;
+            }
+            if recorded && self.report.skipped == skipped {
+                self.report.moved.truncate(moved);
+                self.report.copied.truncate(copied);
+            }
+        }
+        if recorded && record && self.report.skipped == skipped {
+            self.record_transfer(file, &target);
+        }
+        self.report.items += 1;
+        if depth == 0 && self.report.skipped == skipped {
+            if self.moving {
+                self.report
+                    .completed
+                    .push((gio_path(file), gio_path(&target)));
+            }
+            self.report.created.push(gio_path(&target));
+        }
+        Ok(())
+    }
+
+    fn gio_exact(&mut self, file: &gio::File, target: &gio::File, depth: usize) -> Result<()> {
+        let recurse = self.gio_attempt(file, target, false)?;
+        if recurse {
+            self.gio_children(file, target, depth, true, false)?;
+            self.check()?;
+            if self.moving {
+                file.delete(gio::Cancellable::NONE)?;
+            }
+        }
+        self.report.items += 1;
+        Ok(())
+    }
+
+    fn gio_children(
+        &mut self,
+        file: &gio::File,
+        target: &gio::File,
+        depth: usize,
+        exact: bool,
+        record: bool,
+    ) -> Result<()> {
+        let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
+        let children = file.enumerate_children("standard::name", flags, gio::Cancellable::NONE)?;
+        while let Some(info) = children.next_file(gio::Cancellable::NONE)? {
+            self.check()?;
+            let name = info.name();
+            anyhow::ensure!(
+                name.file_name() == Some(name.as_os_str()),
+                "invalid folder entry"
+            );
+            self.gio_item(
+                &children.child(&info),
+                &target.child(name),
+                depth + 1,
+                exact,
+                record,
+            )?;
+        }
+        if let (_, Some(error)) = children.close(gio::Cancellable::NONE) {
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    fn gio_replay(&mut self, from: &Path, to: &Path) -> Result<()> {
+        let source = gio_file(from);
+        let target = gio_file(to);
+        anyhow::ensure!(!source.equal(&target), "cannot replay an item onto itself");
+        self.check()?;
+        if let Some(parent) = target.parent() {
+            if !parent.query_exists(gio::Cancellable::NONE) {
+                parent.make_directory_with_parents(gio::Cancellable::NONE)?;
+            }
+            if (parent.has_uri_scheme("ftp")
+                || parent.has_uri_scheme("ftps")
+                || parent.has_uri_scheme("ftpis"))
+                && !self.refreshed_ftp.contains(&parent.uri())
+            {
+                let entries = parent.enumerate_children(
+                    "standard::name",
+                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                    gio::Cancellable::NONE,
+                )?;
+                if let (_, Some(error)) = entries.close(gio::Cancellable::NONE) {
+                    return Err(error.into());
+                }
+                self.refreshed_ftp.insert(parent.uri());
+            }
+        }
+        self.gio_item(&source, &target, 0, true, false)?;
+        self.report.succeeded += 1;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod gio_tests {
+    use super::*;
+
+    #[test]
+    fn merge_moves_only_accepted_children_and_leaves_the_source_when_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source/project");
+        let dest = dir.path().join("target");
+        let existing = dest.join("project");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("old"), "original").unwrap();
+        fs::write(source.join("old"), "skipped").unwrap();
+        fs::write(source.join("new"), "moved").unwrap();
+        let ctx = OpContext {
+            conflict: Some(Arc::new(|c| {
+                if c.is_dir {
+                    ConflictChoice::Merge
+                } else {
+                    ConflictChoice::Skip
+                }
+            })),
+            ..Default::default()
+        };
+        let report = gio_transfer(std::slice::from_ref(&source), &dest, true, &ctx);
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.skipped, 1);
+        assert_eq!(fs::read(source.join("old")).unwrap(), b"skipped");
+        assert_eq!(fs::read(existing.join("old")).unwrap(), b"original");
+        assert_eq!(fs::read(existing.join("new")).unwrap(), b"moved");
+        assert!(!source.join("new").exists());
+    }
+
+    #[test]
+    fn keep_both_preserves_dotted_directory_names_and_file_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("project.v1");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("notes.txt"), "child").unwrap();
+        fs::write(root.join("notes.txt"), "file").unwrap();
+        let paths = [source.clone(), root.join("notes.txt")];
+        let ctx = OpContext::default();
+        let report = gio_transfer(&paths, root, false, &ctx);
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(
+            report.copied,
+            vec![
+                (source.clone(), root.join("project.v1 (2)")),
+                (root.join("notes.txt"), root.join("notes (2).txt")),
+            ]
+        );
+        assert_eq!(
+            fs::read(root.join("project.v1 (2)/notes.txt")).unwrap(),
+            b"child"
+        );
+        assert_eq!(fs::read(root.join("notes (2).txt")).unwrap(), b"file");
+        let report = copy(&paths, root, &ctx);
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(
+            fs::read(root.join("project.v1 (3)/notes.txt")).unwrap(),
+            b"child"
+        );
+        assert_eq!(fs::read(root.join("notes (3).txt")).unwrap(), b"file");
+    }
+
+    fn gio_replay_pairs(pairs: &[(PathBuf, PathBuf)], moving: bool) -> OpReport {
+        let ctx = OpContext::default();
+        let mut job = Transfer::new(&ctx, moving);
+        for (from, to) in pairs {
+            if let Err(e) = job.gio_replay(from, to) {
+                job.report.failed.push((from.clone(), format!("{e:#}")));
+            }
+        }
+        job.report
+    }
+
+    fn merge_skipping_files() -> OpContext {
+        OpContext {
+            conflict: Some(Arc::new(|c| {
+                if c.is_dir {
+                    ConflictChoice::Merge
+                } else {
+                    ConflictChoice::Skip
+                }
+            })),
+            ..Default::default()
         }
     }
-    report.elapsed = start.elapsed();
-    report
+
+    #[test]
+    fn merged_move_records_only_the_transferred_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source/project");
+        let dest = dir.path().join("target");
+        let existing = dest.join("project");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("old"), "kept").unwrap();
+        fs::write(source.join("old"), "skipped").unwrap();
+        fs::create_dir(source.join("nested")).unwrap();
+        fs::write(source.join("nested/leaf"), "leaf").unwrap();
+        let report = gio_transfer(
+            std::slice::from_ref(&source),
+            &dest,
+            true,
+            &merge_skipping_files(),
+        );
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(
+            report.moved,
+            vec![(source.join("nested"), existing.join("nested"))]
+        );
+        assert_eq!(report.skipped, 1);
+        assert!(source.join("nested").symlink_metadata().is_err());
+        assert_eq!(fs::read(existing.join("old")).unwrap(), b"kept");
+        assert_eq!(fs::read(source.join("old")).unwrap(), b"skipped");
+    }
+
+    #[test]
+    fn merged_move_undo_moves_only_the_recorded_children_back_and_redo_applies_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source/project");
+        let dest = dir.path().join("target");
+        let existing = dest.join("project");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("old"), "kept").unwrap();
+        fs::write(source.join("old"), "skipped").unwrap();
+        fs::create_dir(source.join("nested")).unwrap();
+        fs::write(source.join("nested/leaf"), "leaf").unwrap();
+        let report = gio_transfer(
+            std::slice::from_ref(&source),
+            &dest,
+            true,
+            &merge_skipping_files(),
+        );
+        assert!(report.failed.is_empty(), "{report:?}");
+        let reversed: Vec<_> = report
+            .moved
+            .iter()
+            .rev()
+            .map(|(from, to)| (to.clone(), from.clone()))
+            .collect();
+        let undone = gio_replay_pairs(&reversed, true);
+        assert!(undone.ok(), "{undone:?}");
+        assert_eq!(fs::read(source.join("nested/leaf")).unwrap(), b"leaf");
+        assert!(existing.join("nested").symlink_metadata().is_err());
+        assert_eq!(fs::read(existing.join("old")).unwrap(), b"kept");
+        assert_eq!(fs::read(source.join("old")).unwrap(), b"skipped");
+        let redone = gio_replay_pairs(&report.moved, true);
+        assert!(redone.ok(), "{redone:?}");
+        assert_eq!(fs::read(existing.join("nested/leaf")).unwrap(), b"leaf");
+        assert!(source.join("nested").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn merged_move_undo_rebuilds_a_source_folder_that_was_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source/project");
+        let dest = dir.path().join("target");
+        let existing = dest.join("project");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(source.join("first"), "one").unwrap();
+        fs::write(source.join("second"), "two").unwrap();
+        let report = gio_transfer(
+            std::slice::from_ref(&source),
+            &dest,
+            true,
+            &merge_skipping_files(),
+        );
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.moved.len(), 2);
+        assert!(source.symlink_metadata().is_err());
+        let reversed: Vec<_> = report
+            .moved
+            .iter()
+            .rev()
+            .map(|(from, to)| (to.clone(), from.clone()))
+            .collect();
+        let undone = gio_replay_pairs(&reversed, true);
+        assert!(undone.ok(), "{undone:?}");
+        assert_eq!(fs::read(source.join("first")).unwrap(), b"one");
+        assert_eq!(fs::read(source.join("second")).unwrap(), b"two");
+        assert_eq!(fs::read_dir(&existing).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn move_undo_refuses_a_recreated_source_and_leaves_both_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("note");
+        let dst = dir.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        fs::write(&src, "moved").unwrap();
+        let report = gio_transfer(
+            std::slice::from_ref(&src),
+            &dst,
+            true,
+            &OpContext::default(),
+        );
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.moved, vec![(src.clone(), dst.join("note"))]);
+        fs::write(&src, "mine").unwrap();
+        let failed = gio_replay_pairs(&[(dst.join("note"), src.clone())], true);
+        assert!(!failed.ok());
+        assert_eq!(fs::read(&src).unwrap(), b"mine");
+        assert_eq!(fs::read(dst.join("note")).unwrap(), b"moved");
+        fs::remove_file(&src).unwrap();
+        let undone = gio_replay_pairs(&[(dst.join("note"), src.clone())], true);
+        assert!(undone.ok(), "{undone:?}");
+        assert_eq!(fs::read(&src).unwrap(), b"moved");
+    }
+
+    #[test]
+    fn move_redo_refuses_to_overwrite_a_recreated_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("note");
+        let dst = dir.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        fs::write(&src, "moved").unwrap();
+        let report = gio_transfer(
+            std::slice::from_ref(&src),
+            &dst,
+            true,
+            &OpContext::default(),
+        );
+        assert!(report.ok(), "{report:?}");
+        let undone = gio_replay_pairs(&[(dst.join("note"), src.clone())], true);
+        assert!(undone.ok(), "{undone:?}");
+        fs::write(dst.join("note"), "theirs").unwrap();
+        let failed = gio_replay_pairs(&report.moved, true);
+        assert!(!failed.ok());
+        assert_eq!(fs::read(dst.join("note")).unwrap(), b"theirs");
+        assert_eq!(fs::read(&src).unwrap(), b"moved");
+    }
+
+    #[test]
+    fn copy_records_new_items_only_and_never_overwritten_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dst = root.join("dst");
+        fs::create_dir(&dst).unwrap();
+        let fresh = root.join("fresh");
+        let over = root.join("over");
+        fs::write(&fresh, "new").unwrap();
+        fs::write(&over, "new").unwrap();
+        fs::write(dst.join("over"), "old").unwrap();
+        let ctx = OpContext {
+            conflict: Some(Arc::new(|_| ConflictChoice::Replace)),
+            ..Default::default()
+        };
+        let report = gio_transfer(&[fresh.clone(), over.clone()], &dst, false, &ctx);
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.copied, vec![(fresh, dst.join("fresh"))]);
+        assert_eq!(fs::read(dst.join("over")).unwrap(), b"new");
+        let ctx = OpContext {
+            conflict: Some(Arc::new(|_| ConflictChoice::Skip)),
+            ..Default::default()
+        };
+        let report = gio_transfer(&[over], &dst, false, &ctx);
+        assert_eq!(report.skipped, 1);
+        assert!(report.copied.is_empty());
+        assert_eq!(fs::read(dst.join("over")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn copy_redo_restores_the_recorded_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dst = root.join("dst");
+        fs::create_dir(&dst).unwrap();
+        let src = root.join("note");
+        fs::write(&src, "data").unwrap();
+        let report = gio_transfer(
+            std::slice::from_ref(&src),
+            &dst,
+            false,
+            &OpContext::default(),
+        );
+        assert_eq!(report.copied, vec![(src.clone(), dst.join("note"))]);
+        fs::remove_file(dst.join("note")).unwrap();
+        let redone = gio_replay_pairs(&report.copied, false);
+        assert!(redone.ok(), "{redone:?}");
+        assert_eq!(fs::read(dst.join("note")).unwrap(), b"data");
+        let failed = gio_replay_pairs(&report.copied, false);
+        assert!(!failed.ok());
+        assert_eq!(fs::read(dst.join("note")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn history_replay_routes_uris_through_gio_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("note");
+        let dst = dir.path().join("moved");
+        fs::write(&src, "data").unwrap();
+        let from = PathBuf::from(gio_file(&src).uri().as_str());
+        let to = PathBuf::from(gio_file(&dst).uri().as_str());
+        let ctx = OpContext::default();
+        let mut job = Transfer::new(&ctx, true);
+        job.replay_pair(&from, &to).unwrap();
+        assert!(dst.exists() && !src.exists());
+        fs::write(&src, "mine").unwrap();
+        assert!(job.replay_pair(&to, &from).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"mine");
+        assert_eq!(fs::read(&dst).unwrap(), b"data");
+    }
+
+    #[test]
+    fn copy_undo_skips_missing_copies_and_refuses_changed_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("note");
+        fs::write(&src, "data").unwrap();
+        assert!(!undo_copy(&src, &root.join("missing")).unwrap());
+        let copy = root.join("copy");
+        fs::write(&copy, "data").unwrap();
+        fs::remove_file(&copy).unwrap();
+        fs::create_dir(&copy).unwrap();
+        fs::write(copy.join("inside"), "keep").unwrap();
+        assert!(undo_copy(&src, &copy).is_err());
+        assert_eq!(fs::read(copy.join("inside")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn replacing_a_link_through_gio_is_refused_and_leaves_the_target_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dst = root.join("dst");
+        fs::create_dir(&dst).unwrap();
+        let outside = root.join("outside");
+        fs::write(&outside, "original").unwrap();
+        std::os::unix::fs::symlink(&outside, dst.join("note")).unwrap();
+        let src = root.join("note");
+        fs::write(&src, "copy").unwrap();
+        let ctx = OpContext {
+            conflict: Some(Arc::new(|_| ConflictChoice::Replace)),
+            ..Default::default()
+        };
+        let report = gio_transfer(std::slice::from_ref(&src), &dst, false, &ctx);
+        assert!(!report.ok());
+        assert_eq!(fs::read(&outside).unwrap(), b"original");
+        assert_eq!(fs::read(dst.join("note")).unwrap(), b"original");
+        assert!(dst.join("note").is_symlink());
+        assert_eq!(fs::read(&src).unwrap(), b"copy");
+    }
 }

@@ -56,12 +56,13 @@ const TILE_LABEL_LINES: f32 = 2.0;
 const TILE_PAD: f32 = 8.0;
 const TILE_ICON_GLYPH_SCALE: f32 = 0.75;
 const TILE_ICON_GLYPH_MAX: f32 = 128.0;
+const EMBLEM_SIZE: f32 = 16.0;
 const DEFAULT_SCALE: f32 = 2.0;
 const WHEEL_ZOOM_DIRECTION: f32 = 1.0;
 
 static SCALE_BITS: AtomicU32 = AtomicU32::new(DEFAULT_SCALE.to_bits());
 
-fn display_scale() -> f32 {
+pub(crate) fn display_scale() -> f32 {
     f32::from_bits(SCALE_BITS.load(Ordering::Relaxed))
 }
 
@@ -143,9 +144,7 @@ fn drag_source(e: El, s: &Ui, k: &Kit, pane_id: u64, path: &Path, whole_selectio
             }
             let pane = s.find_pane(pane_id)?;
             let paths = drag_paths(pane, &carried, whole_selection);
-            let item = paths
-                .iter()
-                .fold(rune::DragItem::new(), |item, p| item.file(p));
+            let item = crate::clipboard::drag_item(&paths);
             Some(with_card(s, pane, &carried, paths.len(), card, item))
         })
         .on_drag_start(move |s: &mut Ui, _| {
@@ -293,7 +292,7 @@ fn context_handler(
 }
 
 fn current_folder(pane: &Pane) -> Option<PathBuf> {
-    pane.location.native_path().map(Path::to_path_buf)
+    pane.location.transfer_destination()
 }
 
 pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
@@ -1160,28 +1159,7 @@ fn system_icon_names(entry: &Entry) -> Vec<String> {
         return names;
     }
     if let Some(mime) = entry.mime.as_deref().filter(|m| !m.is_empty()) {
-        names.push(mime.replace('/', "-"));
-        let major = mime.split('/').next().unwrap_or("");
-        match major {
-            "image" | "video" | "audio" | "text" | "font" => {
-                names.push(format!("{major}-x-generic"))
-            }
-            _ => {}
-        }
-        if mime == "application/pdf" || mime.contains("document") || mime.contains("office") {
-            names.push("x-office-document".into());
-        }
-        if mime.contains("zip")
-            || mime.contains("tar")
-            || mime.contains("compress")
-            || mime.contains("rar")
-            || mime.contains("7z")
-        {
-            names.push("package-x-generic".into());
-        }
-        if mime.starts_with("application/") || mime.starts_with("inode/") {
-            names.push("application-x-generic".into());
-        }
+        return tally_core::xdg::mime_icons(mime);
     }
     names.push("text-x-generic".into());
     names
@@ -1197,17 +1175,16 @@ fn entry_visual(
     tile: bool,
 ) -> El {
     let thumb = pane.thumbnails.get(&entry.path).and_then(|i| i.as_ref());
-    if thumb.is_none() && !entry.is_dir_like() {
+    if !pane.thumbnails.contains_key(&entry.path) && !entry.is_dir_like() {
         s.services.request_thumbnail(
             s.id,
             entry.path.clone(),
             false,
-            config.thumbnails.policy,
-            config.thumbnails.max_file_mib,
-            tally_core::mounts::is_local(&entry.path),
+            &config.thumbnails,
+            (entry.size, entry.modified),
         );
     }
-    match thumb {
+    let visual = match thumb {
         Some(image) if tile => el()
             .size(size, size)
             .radius(k.radius.md)
@@ -1224,7 +1201,34 @@ fn entry_visual(
             .center()
             .child(entry_icon(s, entry, size, true)),
         None => entry_icon(s, entry, size, false),
+    };
+    if !config.views.show_emblems {
+        return visual;
     }
+    let (names, icon): (&[&str], &'static rune::Icon) = if entry.is_symlink() {
+        (&["emblem-symbolic-link"], &crate::lucide::LINK)
+    } else if entry.is_dir()
+        && s.drives
+            .iter()
+            .any(|d| d.mountpoint.as_ref() == Some(&entry.path))
+    {
+        (
+            &["drive-harddisk-symbolic", "drive-harddisk"],
+            &crate::lucide::HARD_DRIVE,
+        )
+    } else {
+        return visual;
+    };
+    let side = EMBLEM_SIZE.min(size * 0.6);
+    let badge = el()
+        .size(side, side)
+        .center()
+        .radius(k.radius.sm)
+        .fill(k.c.bg_deep)
+        .child(theme_glyph(s, names, icon, side, k.c.icon_muted));
+    el().size(size, size)
+        .child(visual)
+        .child(badge.absolute(0.0, size - side))
 }
 
 fn system_icon(s: &Ui, entry: &Entry, side: f32) -> Option<rune::Image> {
@@ -1441,7 +1445,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config, _focused: bool)
                         }
                     }),
                 pane_id,
-                location.native_path().map(Path::to_path_buf),
+                location.transfer_destination(),
             )
             .child(rows)
         };

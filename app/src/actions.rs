@@ -81,7 +81,7 @@ pub fn set_view(ui: &mut Ui, view: ViewMode) {
 
 pub fn persist_view(ui: &Ui) {
     let config = ui.services.config();
-    if config.views.remember_folder_views {
+    if ui.chooser_request.is_none() && config.views.remember_folder_views {
         let state = ui.pane().view_folder_state(&config);
         ui.services
             .state
@@ -119,10 +119,20 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
     let location = pane.location.clone();
     let entry = pane.entries.iter().find(|e| e.path == path).cloned();
     let Some(entry) = entry else { return };
+    if let Some(problem) = entry.link_problem() {
+        toast(ui, "Could not open link", Some(problem.into()));
+        return;
+    }
     if ui.chooser.is_some() {
         if entry.is_dir_like() {
             ui.navigate(Location::local(entry.path.clone()));
         } else {
+            if let Some(c) = ui.chooser.as_mut()
+                && c.request.save
+            {
+                c.name.replace_text(&entry.name);
+                return;
+            }
             ui.pane_mut().select_only(entry.path.clone());
             accept_chooser(ui);
         }
@@ -160,7 +170,10 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
         }
         return;
     }
-    if config.general.browse_archives && archive::format_for(&entry.path).is_some() {
+    if !location.is_remote()
+        && config.general.browse_archives
+        && archive::format_for(&entry.path).is_some()
+    {
         ui.navigate(Location::Archive(ArchiveLocation {
             source: entry.path.clone(),
             inner: Vec::new(),
@@ -197,16 +210,19 @@ pub fn open_extracted(ui: &mut Ui, result: Result<PathBuf, String>) {
 
 fn open_file(ui: &mut Ui, path: &Path) {
     let config = ui.services.config();
-    if config.general.remember_recent {
-        let _ = tally_core::recent::add(path);
-    }
-    ui.services.track_open(path);
     if let Err(e) = tally_core::xdg::open_default(path) {
         toast(
             ui,
             "Could not open",
             Some(format!("{}: {e}", path.display())),
         );
+        return;
+    }
+    ui.services.track_open(path);
+    if config.general.remember_recent
+        && let Err(error) = tally_core::recent::add(path)
+    {
+        toast(ui, "Could not update recent files", Some(error.to_string()));
     }
 }
 
@@ -280,7 +296,7 @@ pub fn commit_inline_edit(ui: &mut Ui) {
             if name == original {
                 return;
             }
-            match name_problem(target.parent(), &name) {
+            match name_problem(None, &name) {
                 Some(NameProblem::Exists) => {
                     toast(ui, &format!("“{name}” already exists here"), None)
                 }
@@ -387,10 +403,7 @@ pub fn trash_selection(ui: &mut Ui) {
     if paths.is_empty() {
         return;
     }
-    if ui.pane().location.is_trash()
-        || ui.pane().location.is_remote()
-        || paths.iter().any(|p| p.to_string_lossy().contains("://"))
-    {
+    if ui.pane().location.is_trash() {
         delete_selection(ui);
         return;
     }
@@ -411,74 +424,17 @@ pub fn delete_selection(ui: &mut Ui) {
     });
 }
 
-fn paste_destination(ui: &Ui) -> Option<PathBuf> {
-    ui.pane()
-        .location
-        .native_path()
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            ui.pane()
-                .location
-                .is_remote()
-                .then(|| PathBuf::from(ui.pane().location.uri()))
-        })
-}
-
-pub fn copy_selection(ui: &mut Ui, cut: bool) {
-    let paths = selected_paths(ui);
-    if paths.is_empty() {
-        return;
-    }
-    crate::clipboard::set(ui, paths, cut);
-}
-
 pub fn copy_selection_tx(ui: &mut Ui, cut: bool, tx: &mut Tx) {
     let paths = selected_paths(ui);
-    if paths.is_empty() {
-        return;
+    if !paths.is_empty() {
+        crate::clipboard::set(paths, cut, tx);
     }
-    crate::clipboard::set(ui, paths.clone(), cut);
-    tx.copy_rich(rune::ClipboardContent::default().with_files(paths));
 }
 
-pub fn paste(ui: &mut Ui) {
-    let Some((paths, cut)) = crate::clipboard::take(ui) else {
-        tx_paste_from_os(ui);
-        return;
-    };
-    let Some(dest) = ui.pane().location.native_path().map(Path::to_path_buf) else {
-        toast(ui, "Paste needs a local folder", None);
-        return;
-    };
-    let op = if cut {
-        Operation::Move { paths, dest }
-    } else {
-        Operation::Copy { paths, dest }
-    };
-    let label = if cut { "Move" } else { "Copy" };
-    let id = ui.services.submit_operation(ui.id, op);
-    track_job(ui, id, label);
-}
-
-fn tx_paste_from_os(ui: &mut Ui) {
-    let Some(dest) = ui.pane().location.native_path().map(Path::to_path_buf) else {
-        return;
-    };
-    let window = ui.id;
-    ui.services
-        .push_command(crate::services::AppCommand::Action {
-            window: Some(window),
-            action: "paste-os".into(),
-            args: serde_json::Value::Null,
-            reply: None,
-        });
-    let _ = dest;
-}
-
-pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) {
-    let Some(dest) = paste_destination(ui) else {
+pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) -> Option<u64> {
+    let Some(dest) = ui.pane().location.transfer_destination() else {
         toast(ui, "Paste needs a folder", None);
-        return;
+        return None;
     };
     let op = if cut {
         Operation::Move { paths, dest }
@@ -488,11 +444,13 @@ pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) {
     let label = if cut { "Move" } else { "Copy" };
     let id = ui.services.submit_operation(ui.id, op);
     track_job(ui, id, label);
+    Some(id)
 }
 
 pub fn refresh(ui: &mut Ui) {
+    ui.pane_mut().folder_sizes.clear();
     ui.start_listing();
-    ui.services.refresh_places(ui.id);
+    ui.services.refresh_places();
 }
 
 pub fn toggle_hidden(ui: &mut Ui) {
@@ -993,24 +951,37 @@ pub fn go_home(ui: &mut Ui) {
 }
 
 pub fn mount_drive_async(ui: &mut Ui, drive: tally_core::mounts::Drive) {
+    mount_or_unlock(ui, drive, None);
+}
+
+fn begin_drive(ui: &mut Ui, drive: &tally_core::mounts::Drive) -> bool {
+    ui.drive_busy.insert(drive.device.clone())
+}
+
+fn mount_or_unlock(ui: &mut Ui, drive: tally_core::mounts::Drive, password: Option<String>) {
+    if !begin_drive(ui, &drive) {
+        return;
+    }
     let services = ui.services.clone();
     let window = ui.id;
-    std::thread::spawn(move || match tally_core::mounts::mount(&drive) {
-        Ok(path) => {
-            services.refresh_places(window);
-            services.push_command(crate::services::AppCommand::Action {
-                window: Some(window),
-                action: "navigate".into(),
-                args: serde_json::json!({ "path": path.display().to_string() }),
-                reply: None,
-            })
-        }
-        Err(e) => services.push_command(crate::services::AppCommand::Action {
-            window: Some(window),
-            action: "toast".into(),
-            args: serde_json::json!({ "title": "Could not mount drive", "detail": e.to_string() }),
-            reply: None,
-        }),
+    let pane = ui.pane().id;
+    let location = ui.pane().location.clone();
+    let device = drive.device.clone();
+    std::thread::spawn(move || {
+        let result = match password {
+            Some(password) => tally_core::mounts::unlock(&drive, &password),
+            None => tally_core::mounts::mount(&drive),
+        };
+        services.refresh_places();
+        services.push(
+            window,
+            crate::services::Event::Mounted {
+                pane,
+                location,
+                device,
+                result: result.map_err(|e| e.to_string()),
+            },
+        );
     });
 }
 
@@ -1035,34 +1006,45 @@ pub fn place_context(ui: &mut Ui, place: Location, point: PointerPress) {
 }
 
 pub fn request_eject(ui: &mut Ui, drive: tally_core::mounts::Drive) {
-    if ui.services.config().general.confirm_drive_removal {
-        ui.dialog = Some(Dialog::Eject { drive });
-    } else {
-        eject_drive(ui, drive);
+    if !begin_drive(ui, &drive) {
+        return;
     }
+    let Some(mountpoint) = drive.mountpoint.clone() else {
+        ui.drive_busy.remove(&drive.device);
+        eject_drive(ui, drive);
+        return;
+    };
+    let services = ui.services.clone();
+    let window = ui.id;
+    std::thread::spawn(move || {
+        let result = tally_core::trash::volume_summary(&mountpoint).map_err(|e| e.to_string());
+        services.push(window, crate::services::Event::EjectCheck { drive, result });
+    });
 }
 
 fn drive_job(
     ui: &mut Ui,
     drive: tally_core::mounts::Drive,
     work: fn(&tally_core::mounts::Drive) -> anyhow::Result<()>,
-    done: &'static str,
-    failed: &'static str,
+    action: crate::services::DriveAction,
 ) {
+    if !begin_drive(ui, &drive) {
+        return;
+    }
     let services = ui.services.clone();
     let window = ui.id;
     std::thread::spawn(move || {
-        let (title, detail) = match work(&drive) {
-            Ok(()) => (done, drive.name.clone()),
-            Err(e) => (failed, e.to_string()),
-        };
-        services.refresh_places(window);
-        services.push_command(crate::services::AppCommand::Action {
-            window: Some(window),
-            action: "toast".into(),
-            args: serde_json::json!({ "title": title, "detail": detail }),
-            reply: None,
-        });
+        let result = work(&drive).map_err(|e| e.to_string());
+        services.refresh_places();
+        services.push(
+            window,
+            crate::services::Event::DriveDone {
+                device: drive.device.clone(),
+                name: drive.name.clone(),
+                action,
+                result,
+            },
+        );
     });
 }
 
@@ -1071,8 +1053,7 @@ pub fn eject_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
         ui,
         drive,
         tally_core::mounts::eject,
-        "Drive ejected",
-        "Could not eject drive",
+        crate::services::DriveAction::Eject,
     );
 }
 
@@ -1088,9 +1069,8 @@ pub fn unmount_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
     drive_job(
         ui,
         drive,
-        |d| tally_core::mounts::unmount(d, false),
-        "Drive unmounted",
-        "Could not unmount drive",
+        tally_core::mounts::unmount,
+        crate::services::DriveAction::Unmount,
     );
 }
 
@@ -1183,6 +1163,10 @@ pub fn confirm_batch_rename(ui: &mut Ui) {
             stem.replace(&find, &replace)
         };
         let new_name = format!("{renamed}{ext}");
+        if let Err(e) = tally_core::operations::valid_name(&new_name) {
+            toast(ui, "Invalid file name", Some(e.to_string()));
+            return;
+        }
         if new_name != name
             && let Some(parent) = path.parent().map(Path::to_path_buf)
         {
@@ -1199,9 +1183,15 @@ pub fn confirm_batch_rename(ui: &mut Ui) {
 }
 
 pub fn open_properties(ui: &mut Ui, path: PathBuf) {
-    let Some(entry) = ui.pane().entry(&path).cloned() else {
+    let entry = ui
+        .pane()
+        .entry(&path)
+        .cloned()
+        .unwrap_or_else(|| tally_core::Entry::from_path(&path, true));
+    if let Some(error) = entry.error {
+        toast(ui, "Could not read properties", Some(error));
         return;
-    };
+    }
     if !entry.is_dir_like() {
         ui.services.request_media_info(ui.id, entry.path.clone());
     }
@@ -1213,9 +1203,10 @@ pub fn open_with_dialog(ui: &mut Ui) {
     if paths.is_empty() {
         return;
     }
-    let apps = tally_core::xdg::apps_for(&paths[0], &tally_core::xdg::desktop_entries());
+    let mime = tally_core::xdg::detect_mime(&paths[0]);
+    let apps = tally_core::xdg::apps_for(&mime);
     ui.open_with_apps = apps;
-    ui.open_with_default = tally_core::xdg::default_app(&tally_core::xdg::detect_mime(&paths[0]));
+    ui.open_with_default = tally_core::xdg::default_app(&mime);
     ui.open_with_filter.replace_text("");
     ui.open_with_selected = 0;
     ui.dialog = Some(Dialog::OpenWith { paths });
@@ -1240,14 +1231,18 @@ pub fn restore_selection(ui: &mut Ui) {
 }
 
 pub fn empty_trash(ui: &mut Ui) {
-    let items = tally_core::trash::list_items().unwrap_or_default();
-    if items.is_empty() {
-        return;
-    }
-    let size: u64 = items.iter().map(|i| i.size).sum();
-    ui.dialog = Some(Dialog::EmptyTrash {
-        count: items.len(),
-        size,
+    let services = ui.services.clone();
+    let window = ui.id;
+    std::thread::spawn(move || {
+        let result = tally_core::trash::list_items()
+            .map(|items| {
+                (
+                    items.len(),
+                    items.iter().fold(0u64, |n, i| n.saturating_add(i.size)),
+                )
+            })
+            .map_err(|e| e.to_string());
+        services.push(window, crate::services::Event::TrashSummary(result));
     });
 }
 
@@ -1346,17 +1341,14 @@ pub fn confirm_compress(ui: &mut Ui) {
         toast(ui, "Compress needs a local folder", None);
         return;
     };
-    if name.is_empty() {
+    if let Err(e) = tally_core::operations::valid_name(&name) {
+        if let Some(Dialog::Compress { error, .. }) = &mut ui.dialog {
+            *error = Some(e.to_string());
+        }
         return;
     }
-    let suffix = match format {
-        ArchiveFormat::Zip => ".zip",
-        ArchiveFormat::Tar => ".tar",
-        ArchiveFormat::TarGz => ".tar.gz",
-        ArchiveFormat::SevenZip => ".7z",
-        _ => ".zip",
-    };
-    let name = if name.ends_with(suffix) {
+    let suffix = format!(".{}", format.label().to_ascii_lowercase());
+    let name = if name.ends_with(&suffix) {
         name
     } else {
         format!("{name}{suffix}")
@@ -1412,12 +1404,23 @@ pub fn confirm_archive_password(ui: &mut Ui) {
     }
 }
 
-fn same_filesystem(a: &Path, b: &Path) -> bool {
+fn same_filesystem(files: &[PathBuf], dest: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev(),
-        _ => false,
+    if tally_core::operations::is_remote(dest)
+        || files.iter().any(|p| tally_core::operations::is_remote(p))
+    {
+        return false;
     }
+    let Ok(target) = dest.metadata() else {
+        return false;
+    };
+    let mut parents = std::collections::HashSet::new();
+    !files.is_empty()
+        && files.iter().all(|file| {
+            file.parent().is_some_and(|parent| {
+                !parents.insert(parent) || parent.metadata().is_ok_and(|m| m.dev() == target.dev())
+            })
+        })
 }
 
 fn droppable(dest: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
@@ -1426,7 +1429,7 @@ fn droppable(dest: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
         .filter(|p| {
             p.parent() != Some(dest)
                 && !dest.starts_with(p.as_path())
-                && p.symlink_metadata().is_ok()
+                && (p.is_absolute() || tally_core::operations::is_remote(p))
         })
         .cloned()
         .collect()
@@ -1442,11 +1445,9 @@ pub fn drop_files(
     let Some(pane) = ui.find_pane(pane_id) else {
         return;
     };
-    let dest = target
-        .filter(|p| p.is_dir())
-        .or_else(|| pane.location.native_path().map(Path::to_path_buf));
+    let dest = target.or_else(|| pane.location.transfer_destination());
     let Some(dest) = dest else {
-        toast(ui, "Drops need a local folder", None);
+        toast(ui, "Drops need a folder", None);
         return;
     };
     drop_into(ui, dest, files, mods);
@@ -1467,17 +1468,11 @@ pub fn drop_operation(
         _ => {}
     }
     match ui.services.config().general.drop_action {
-        DropAction::Auto => Some(
-            if files
-                .first()
-                .and_then(|f| f.parent())
-                .is_some_and(|p| same_filesystem(p, dest))
-            {
-                DragOperation::Move
-            } else {
-                DragOperation::Copy
-            },
-        ),
+        DropAction::Auto => Some(if same_filesystem(files, dest) {
+            DragOperation::Move
+        } else {
+            DragOperation::Copy
+        }),
         DropAction::Copy => Some(DragOperation::Copy),
         DropAction::Move => Some(DragOperation::Move),
         DropAction::Menu => None,
@@ -1504,6 +1499,12 @@ pub fn drop_into(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], mods: Mods) {
     let (operation, label) = match kind {
         DragOperation::Move => (Operation::Move { paths: files, dest }, "Move"),
         DragOperation::Link => {
+            if tally_core::operations::is_remote(&dest)
+                || files.iter().any(|p| tally_core::operations::is_remote(p))
+            {
+                toast(ui, "Creating links requires local files and folders", None);
+                return;
+            }
             for path in &files {
                 let Some(name) = path.file_name() else {
                     continue;
@@ -1579,12 +1580,12 @@ pub fn create_link(ui: &mut Ui, hard: bool) {
     let paths = selected_paths(ui);
     let mut ops = Vec::new();
     for target in paths {
-        let name = target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "item".into());
+        let Some(mut name) = target.file_name().map(|n| n.to_owned()) else {
+            continue;
+        };
+        name.push(" (link)");
         let parent = target.parent().unwrap_or(Path::new("/"));
-        let link = tally_core::operations::unique_path(&parent.join(format!("{name} (link)")));
+        let link = tally_core::operations::unique_path(&parent.join(name));
         ops.push(Operation::CreateLink { target, link, hard });
     }
     if ops.is_empty() {
@@ -1661,18 +1662,8 @@ pub fn confirm_unlock(ui: &mut Ui) {
     };
     let drive = drive.clone();
     let passphrase = edit.text.clone();
-    match tally_core::mounts::unlock(&drive, &passphrase) {
-        Ok(path) => {
-            ui.dialog = None;
-            ui.services.refresh_places(ui.id);
-            ui.navigate(Location::local(path));
-        }
-        Err(e) => {
-            if let Some(Dialog::Unlock { error, .. }) = &mut ui.dialog {
-                *error = Some(e.to_string());
-            }
-        }
-    }
+    ui.dialog = None;
+    mount_or_unlock(ui, drive, Some(passphrase));
 }
 
 pub struct Command {
@@ -2068,9 +2059,14 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         "rename" => start_rename(ui),
         "new-folder" => new_folder(ui),
         "new-file" => new_file(ui),
-        "cut" => copy_selection(ui, true),
-        "copy" => copy_selection(ui, false),
-        "paste" => paste(ui),
+        "cut" | "copy" | "paste" => ui
+            .services
+            .push_command(crate::services::AppCommand::Action {
+                window: Some(ui.id),
+                action: format!("clipboard-{id}"),
+                args: serde_json::Value::Null,
+                reply: None,
+            }),
         "trash" => trash_selection(ui),
         "delete" => delete_selection(ui),
         "properties" => {
@@ -2121,28 +2117,49 @@ pub fn run_command(ui: &mut Ui, id: &str) {
 }
 
 pub fn cancel_chooser(ui: &mut Ui) {
+    if matches!(ui.dialog, Some(Dialog::ReplaceSave(_))) {
+        ui.dialog = None;
+    }
     if let Some(chooser) = ui.chooser.take() {
         let _ = chooser.reply.send(crate::services::PortalResponse {
             cancelled: true,
             uris: Vec::new(),
             choices: Vec::new(),
+            current_filter: None,
         });
         ui.chooser_mode = false;
-        if let Some((tabs, active)) = ui.chooser_saved_tabs.take() {
-            ui.tabs = tabs;
-            ui.active_tab = active.min(ui.tabs.len().saturating_sub(1));
-        }
     }
 }
 
 pub fn accept_chooser(ui: &mut Ui) {
+    finish_chooser(ui, None)
+}
+
+pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&Path>) {
     let Some(chooser) = ui.chooser.take() else {
         return;
     };
     let current = ui.pane().location.clone();
+    if current.is_archive() || current.is_trash() || current.is_remote() {
+        ui.chooser = Some(chooser);
+        toast(ui, "Choose a local folder", None);
+        return;
+    }
     let mut uris: Vec<String> = if chooser.request.directory {
-        let selected = ui.pane().selection.iter().find(|p| p.is_dir()).cloned();
-        vec![selected.map_or_else(|| current.uri(), |p| tally_core::location::file_uri(&p))]
+        let mut folders: Vec<_> = ui
+            .pane()
+            .selection
+            .iter()
+            .filter(|p| p.is_dir())
+            .map(|p| tally_core::location::file_uri(p))
+            .collect();
+        if !chooser.request.multiple {
+            folders.truncate(1);
+        }
+        if folders.is_empty() && current.is_native() {
+            folders.push(current.uri());
+        }
+        folders
     } else if chooser.request.multiple {
         ui.pane()
             .selection
@@ -2164,25 +2181,58 @@ pub fn accept_chooser(ui: &mut Ui) {
             .collect()
     };
     if chooser.request.save {
+        let Some(dir) = current.native_path() else {
+            ui.chooser = Some(chooser);
+            toast(ui, "Choose a local folder", None);
+            return;
+        };
         let name = chooser.name.text.trim();
-        if !name.is_empty() {
-            let path = current.native_path().unwrap_or(Path::new("/")).join(name);
-            uris = vec![tally_core::location::file_uri(&path)];
+        if name_problem(None, name).is_some() || dir.join(name).is_dir() {
+            ui.chooser = Some(chooser);
+            toast(ui, "Enter a valid file name", None);
+            return;
         }
+        let path = dir.join(name);
+        if path.symlink_metadata().is_ok() && confirmed != Some(path.as_path()) {
+            ui.chooser = Some(chooser);
+            ui.dialog = Some(Dialog::ReplaceSave(path));
+            return;
+        }
+        uris = vec![tally_core::location::file_uri(&path)];
     }
-    if chooser.request.directory && uris.is_empty() {
-        uris = vec![current.uri()];
+    if !chooser.request.save
+        && uris.iter().any(|uri| {
+            tally_core::location::uri_to_path(uri).is_none_or(|path| {
+                !path.exists()
+                    || (!chooser.request.directory
+                        && ui
+                            .pane()
+                            .entry(&path)
+                            .is_none_or(|e| !chooser.filter.allows(e)))
+            })
+        })
+    {
+        ui.chooser = Some(chooser);
+        toast(ui, "Choose an available file", None);
+        return;
+    }
+    if uris.is_empty() {
+        ui.chooser = Some(chooser);
+        toast(ui, "Choose a file", None);
+        return;
     }
     let _ = chooser.reply.send(crate::services::PortalResponse {
         cancelled: false,
         uris,
-        choices: Vec::new(),
+        choices: chooser
+            .request
+            .choices
+            .into_iter()
+            .map(|(id, _, _, value)| (id, value))
+            .collect(),
+        current_filter: chooser.request.current_filter,
     });
     ui.chooser_mode = false;
-    if let Some((tabs, active)) = ui.chooser_saved_tabs.take() {
-        ui.tabs = tabs;
-        ui.active_tab = active.min(ui.tabs.len().saturating_sub(1));
-    }
 }
 
 pub fn save_layout(ui: &Ui) {
@@ -2256,8 +2306,13 @@ pub fn spring_poll(s: &mut Ui, tx: &mut Tx) -> bool {
             {
                 s.tab_mut().active = index;
             }
-            if s.pane().location.native_path() != Some(path.as_path()) {
-                s.navigate(Location::local(path));
+            if s.pane().location.transfer_destination().as_ref() != Some(&path) {
+                let location = if path.is_absolute() {
+                    Location::local(path)
+                } else {
+                    Location::from_input(&path.to_string_lossy(), None)
+                };
+                s.navigate(location);
             }
         }
         SpringTarget::Section(id) => {

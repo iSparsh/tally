@@ -181,7 +181,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let tab_bar = tab_bar(s, k, &mut layer);
     let toolbar = crate::toolbar::view(s, cx, &mut layer);
     let content_el = if s.chooser.is_some() {
-        chooser(s, cx)
+        chooser(s, cx, &mut layer)
     } else {
         let narrow = s.window_size[0] < NARROW_WIDTH;
         let sidebar = if s.sidebar_open && !narrow {
@@ -501,7 +501,7 @@ fn tab_panes(s: &Ui, cx: &mut Cx<Ui>) -> El {
     crate::tabs::panes_area(split)
 }
 
-fn chooser(s: &Ui, cx: &mut Cx<Ui>) -> El {
+fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
     let k = kit_for(s, cx);
     let Some(chooser) = &s.chooser else {
         return el();
@@ -516,16 +516,93 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>) -> El {
     } else {
         el()
     };
-    let filters = if chooser.request.filters.is_empty() {
-        String::new()
+    let mut select = |index: usize, options: Vec<rune_kit::SelectOption>, current: Option<&str>| {
+        rune_kit::Select::options(format!("chooser-option-{index}"), options)
+            .label(if index == 0 {
+                "File type".to_string()
+            } else {
+                chooser.request.choices[index - 1].1.replace('_', "")
+            })
+            .current(current)
+            .open(chooser.open_select == Some(index))
+            .on_toggle(move |s: &mut Ui| {
+                if let Some(c) = s.chooser.as_mut() {
+                    c.open_select = if c.open_select == Some(index) {
+                        None
+                    } else {
+                        Some(index)
+                    }
+                }
+            })
+            .on_close(|s: &mut Ui| {
+                if let Some(c) = s.chooser.as_mut() {
+                    c.open_select = None
+                }
+            })
+            .on_choose(move |s: &mut Ui, value, _| {
+                let Some(c) = s.chooser.as_mut() else { return };
+                c.open_select = None;
+                if index == 0 {
+                    let Some(f) = value
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| c.request.filters.get(i))
+                    else {
+                        return;
+                    };
+                    c.request.current_filter = Some(f.clone());
+                    c.filter = crate::state::ChooserFilter::new(Some(f), c.request.directory);
+                    s.pane_mut().selection.clear();
+                    s.pane_mut().cursor = None;
+                    s.start_listing();
+                } else if let Some(choice) = c.request.choices.get_mut(index - 1) {
+                    choice.3 = value.to_owned();
+                }
+            })
+            .build(k, layer)
+    };
+    let request = &chooser.request;
+    let mut controls = col().w_full().gap(4.0);
+    for (i, (_, label, options, selected)) in request.choices.iter().enumerate() {
+        let options = if options.is_empty() {
+            vec![
+                rune_kit::SelectOption::new("true", "Yes"),
+                rune_kit::SelectOption::new("false", "No"),
+            ]
+        } else {
+            options
+                .iter()
+                .map(|(id, name)| rune_kit::SelectOption::new(id, name))
+                .collect()
+        };
+        controls = controls.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .items_center()
+                .child(
+                    text(label.replace('_', ""))
+                        .font(k.ty.text_xsmall)
+                        .grow(1.0),
+                )
+                .child(select(i + 1, options, Some(selected))),
+        );
+    }
+    let filters = if request.filters.is_empty() {
+        el()
     } else {
-        chooser
-            .request
+        let options = request
             .filters
             .iter()
-            .map(|(n, _)| n.clone())
-            .collect::<Vec<_>>()
-            .join(", ")
+            .enumerate()
+            .map(|(i, (name, _))| rune_kit::SelectOption::new(i.to_string(), name))
+            .collect();
+        let current = request
+            .filters
+            .iter()
+            .position(|f| Some(f) == request.current_filter.as_ref())
+            .map(|i| i.to_string());
+        select(0, options, current.as_deref())
     };
     let footer = row()
         .w_full()
@@ -535,12 +612,8 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .items_center()
         .justify_end()
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
-        .child(
-            text(filters)
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .grow(1.0),
-        )
+        .child(filters)
+        .child(el().grow(1.0))
         .child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Ghost)
@@ -548,10 +621,22 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .build(k),
         )
         .child(
-            Button::new(if chooser.request.save { "Save" } else { "Open" })
-                .variant(ButtonVariant::Submit)
-                .on_press(|s: &mut Ui| actions::accept_chooser(s))
-                .build(k),
+            Button::new(
+                request
+                    .accept_label
+                    .as_ref()
+                    .map(|s| s.replace('_', ""))
+                    .unwrap_or_else(|| {
+                        if request.save {
+                            "Save".into()
+                        } else {
+                            "Open".into()
+                        }
+                    }),
+            )
+            .variant(ButtonVariant::Submit)
+            .on_press(|s: &mut Ui| actions::accept_chooser(s))
+            .build(k),
         );
     col()
         .key("chooser")
@@ -564,6 +649,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>) -> El {
         } else {
             el()
         })
+        .child(controls)
         .child(footer)
 }
 

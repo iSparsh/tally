@@ -208,9 +208,23 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 uri: uri.clone(),
                 label: name.clone(),
             };
-            remote = remote.row(nav_row_selected(
-                k, s, name, REMOTE, &location, current, ROW_HEIGHT,
-            ));
+            let button = disconnect_button(k, s, uri);
+            let menu = location.clone();
+            remote = remote.row(
+                with_glyph(SidebarRow::new(name), s, k, REMOTE)
+                    .height(ROW_HEIGHT)
+                    .selected(current.same_folder(&location))
+                    .trailing(row().child(button))
+                    .on_select(move |s: &mut Ui, tx| {
+                        s.navigate(location.clone());
+                        tx.blur();
+                    })
+                    .build(k)
+                    .on_secondary_press(move |s: &mut Ui, point, _| {
+                        actions::place_context(s, menu.clone(), point)
+                    })
+                    .key(format!("mount-{uri}")),
+            );
         }
         sidebar = sidebar.section(remote);
     }
@@ -239,10 +253,11 @@ fn place_icon(label: &str) -> Glyph {
 }
 
 fn drive_subtitle(drive: &Drive) -> String {
-    match (drive.mountpoint.is_some(), drive.free) {
+    match (drive.mounted(), drive.free) {
         (true, Some(free)) => format!("{} free", tally_core::entry::format_size(free)),
+        (true, None) if drive.root_uri().is_some() => drive.subtitle(),
         (true, None) => drive.fstype.clone(),
-        (false, _) if drive.luks => "Locked".into(),
+        (false, _) if drive.locked() => "Locked".into(),
         (false, _) => "Not mounted".into(),
     }
 }
@@ -344,13 +359,22 @@ fn eject_button(s: &Ui) -> IconButton {
 }
 
 fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
-    let selected = drive
-        .mountpoint
-        .as_ref()
-        .is_some_and(|p| current.native_path().is_some_and(|c| c == p));
-    let mounted = drive.mountpoint.is_some();
+    let selected = match drive.root_uri() {
+        Some(root) => match current {
+            Location::Remote { uri, .. } => tally_core::mounts::root_covers(root, uri),
+            _ => false,
+        },
+        None => drive
+            .mountpoint
+            .as_ref()
+            .is_some_and(|p| current.native_path().is_some_and(|c| c == p)),
+    };
+    let mounted = drive.mounted();
     let tip = {
         let mut lines = vec![drive.subtitle()];
+        if drive.root_uri().is_some() {
+            lines.insert(0, drive.name.clone());
+        }
         if let Some(mountpoint) = &drive.mountpoint {
             lines.push(format!("Mounted at {}", mountpoint.display()));
         }
@@ -363,7 +387,7 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
         }
         lines.join("\n")
     };
-    let icon = if drive.luks && !mounted {
+    let icon = if drive.locked() {
         LOCKED
     } else if drive.can_eject() {
         REMOVABLE
@@ -381,15 +405,25 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
             tx.blur();
         });
     sidebar_row = with_centered_glyph(sidebar_row, s, k, icon, selected);
-    if drive.can_eject() && mounted {
+    if let Some(root) = drive.root_uri() {
+        if drive.can_disconnect() {
+            sidebar_row = sidebar_row.trailing(row().child(disconnect_button(k, s, root)));
+        }
+    } else if drive.can_eject() && mounted {
         let target = drive.clone();
+        let working = s.drive_busy.contains(&drive.device);
         sidebar_row = sidebar_row.trailing(
             row().child(
                 eject_button(s)
                     .variant(IconButtonVariant::GhostMuted)
-                    .help("Eject drive")
+                    .help(if working {
+                        "Ejecting…"
+                    } else {
+                        "Eject drive"
+                    })
                     .on_press(move |s: &mut Ui| actions::request_eject(s, target.clone()))
-                    .build(k),
+                    .build(k)
+                    .disabled(working),
             ),
         );
     }
@@ -402,13 +436,51 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
     let target = drive
         .mountpoint
         .as_ref()
-        .filter(|p| !drive.read_only && tally_core::mounts::writable(p))
+        .filter(|_| !drive.read_only && drive.writable)
         .map_or(DropTarget::None, |p| DropTarget::Folder(p.clone()));
     drop_target(k, s, built, target)
 }
 
+fn disconnect_button(k: &Kit, s: &Ui, uri: &str) -> El {
+    let working = s.remote_busy.contains(uri);
+    let target = uri.to_owned();
+    eject_button(s)
+        .variant(IconButtonVariant::GhostMuted)
+        .help(if working {
+            "Disconnecting…"
+        } else {
+            "Disconnect"
+        })
+        .on_press(move |s: &mut Ui| disconnect(s, target.clone()))
+        .build(k)
+        .disabled(working)
+}
+
+pub fn disconnect(s: &mut Ui, uri: String) {
+    let services = s.services.clone();
+    let window = s.id;
+    if !s.remote_busy.insert(uri.clone()) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = tally_core::remote::unmount(&uri).map_err(|e| e.to_string());
+        services.refresh_places();
+        services.push(
+            window,
+            crate::services::Event::DisconnectDone { uri, result },
+        );
+    });
+}
+
 pub fn open_drive(s: &mut Ui, drive: Drive) {
-    if drive.luks && drive.mountpoint.is_none() {
+    if let Some(root) = drive.root_uri().map(str::to_owned) {
+        s.navigate(Location::Remote {
+            uri: root,
+            label: drive.name.clone(),
+        });
+        return;
+    }
+    if drive.locked() {
         s.dialog = Some(Dialog::Unlock {
             drive,
             edit: rune::TextEdit::new(""),

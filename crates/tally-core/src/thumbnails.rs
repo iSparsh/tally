@@ -1,14 +1,15 @@
 use std::fs;
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageFormat, Limits};
 
-use crate::config::ThumbnailPolicy;
+use crate::config::{ThumbnailPolicy, Thumbnails};
 use crate::location::file_uri;
 use crate::process::{self, PROBE_STDOUT_BYTES};
 use crate::safe_fs;
@@ -33,19 +34,28 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const SANDBOX_DIR_PREFIX: &str = ".sandbox";
 const SANDBOX_INPUT: &str = "/tmp/input";
 const SANDBOX_OUT_DIR: &str = "/tmp/out";
+const SANDBOX_OUTPUT_STEM: &str = "/tmp/out/thumb";
 const SANDBOX_OUTPUT: &str = "/tmp/out/thumb.png";
 const SANDBOX_OUTPUT_NAME: &str = "thumb.png";
-const SANDBOX_PATH: &str = "/usr/bin:/bin";
+const SANDBOX_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/run/current-system/sw/bin";
+const SANDBOX_HOME: &str = "/tmp";
+const SANDBOX_LOCALE: &str = "C";
 const SANDBOX_READ_ONLY: &[&str] = &[
-    "/lib",
-    "/lib64",
+    "/usr",
     "/bin",
     "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/nix/store",
+    "/run/current-system",
     "/etc/ld.so.cache",
     "/etc/fonts",
     "/etc/alternatives",
 ];
+const SANDBOX_PROGRAMS: &[&str] = &["bwrap", "/usr/bin/bwrap", "/bin/bwrap"];
 const INPUT_EXT_MAX: usize = 8;
+const STALE_AFTER: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Debug, Default)]
 pub struct MediaInfo {
@@ -62,56 +72,136 @@ pub struct MediaInfo {
 }
 
 pub fn thumbnails_root() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".cache"))
+    dirs::cache_dir()
+        .expect("missing user cache directory")
         .join("thumbnails")
 }
 
 pub fn cache_path(uri: &str, large: bool) -> PathBuf {
     let digest = md5::compute(uri.as_bytes());
     thumbnails_root()
-        .join(if large { "large" } else { "normal" })
+        .join(if large { "x-large" } else { "large" })
         .join(format!("{digest:x}.png"))
 }
 
-pub fn cached(path: &Path, large: bool) -> Option<PathBuf> {
-    let uri = file_uri(path);
-    let cache = cache_path(&uri, large);
-    let cache_meta = fs::symlink_metadata(&cache).ok()?;
-    if !cache_meta.is_file() {
+#[derive(PartialEq)]
+struct Source {
+    uri: String,
+    mtime: i64,
+    nanos: i64,
+    size: u64,
+    inode: u64,
+}
+
+impl Source {
+    fn read(path: &Path) -> Result<Self> {
+        let meta = safe_fs::open_regular(path)?.metadata()?;
+        Ok(Self {
+            uri: file_uri(path),
+            mtime: meta.mtime(),
+            nanos: meta.mtime_nsec(),
+            size: meta.len(),
+            inode: meta.ino(),
+        })
+    }
+
+    fn valid(&self, cache: &Path) -> bool {
+        let Ok(info) = thumbnail_info(cache) else {
+            return false;
+        };
+        let field = |key: &str| {
+            info.uncompressed_latin1_text
+                .iter()
+                .find(|t| t.keyword == key)
+                .map(|t| t.text.as_str())
+        };
+        field("Thumb::URI") == Some(self.uri.as_str())
+            && field("Thumb::MTime").and_then(|t| t.parse().ok()) == Some(self.mtime)
+            && field("Thumb::Size").is_none_or(|t| t.parse().ok() == Some(self.size))
+            && field("Tally::Nsec").is_none_or(|t| t.parse().ok() == Some(self.nanos))
+            && field("Tally::Inode").is_none_or(|t| t.parse().ok() == Some(self.inode))
+    }
+
+    fn write(&self, rgba: Rgba, out: &Path, path: &Path) -> Result<()> {
+        let frame = rgba.into_first_frame();
+        safe_fs::write_atomic(out, |file| {
+            let mut encoder = png::Encoder::new(file, frame.width, frame.height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            for (key, value) in [
+                ("Thumb::URI", self.uri.clone()),
+                ("Thumb::MTime", self.mtime.to_string()),
+                ("Thumb::Size", self.size.to_string()),
+                ("Tally::Nsec", self.nanos.to_string()),
+                ("Tally::Inode", self.inode.to_string()),
+                ("Software", "Tally".to_string()),
+            ] {
+                encoder.add_text_chunk(key.into(), value)?;
+            }
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&frame.pixels)?;
+            writer.finish()?;
+            anyhow::ensure!(
+                *self == Self::read(path)?,
+                "file changed during thumbnail generation"
+            );
+            Ok(())
+        })
+    }
+
+    fn settle(&self, temp: &Path, out: &Path, size: u32, path: &Path) -> bool {
+        settle_with(temp, size, |rgba| self.write(rgba, out, path))
+    }
+}
+
+fn open_cache_file(path: &Path) -> Result<fs::File> {
+    anyhow::ensure!(
+        !fs::symlink_metadata(path)?.file_type().is_symlink(),
+        "invalid thumbnail"
+    );
+    let file = safe_fs::open_regular(path)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= THUMBNAIL_MAX_BYTES,
+        "invalid thumbnail"
+    );
+    Ok(file)
+}
+
+fn thumbnail_info(path: &Path) -> Result<png::Info<'static>> {
+    let decoder = png::Decoder::new(std::io::BufReader::new(open_cache_file(path)?));
+    Ok(decoder.read_info()?.info().clone())
+}
+
+fn eligible_mime(path: &Path, settings: &Thumbnails, local: bool) -> Option<String> {
+    if settings.policy == ThumbnailPolicy::Never
+        || (settings.policy == ThumbnailPolicy::Local && !local)
+    {
         return None;
     }
-    let source_meta = path.metadata().ok()?;
-    let source_mtime = source_meta.modified().ok()?;
-    if cache_meta.modified().ok()? < source_mtime {
+    let meta = path.metadata().ok()?;
+    let limit = settings.max_file_mib.saturating_mul(1024 * 1024);
+    if !meta.is_file() || meta.len() > limit {
         return None;
     }
-    Some(cache)
+    let mime = crate::xdg::detect_mime(path);
+    let eligible = (mime.starts_with("image/") && meta.len() <= IMAGE_MAX_BYTES)
+        || (settings.show_video && mime.starts_with("video/") && meta.len() <= VIDEO_MAX_BYTES)
+        || (settings.show_pdf && mime == "application/pdf");
+    eligible.then_some(mime)
 }
 
 pub fn can_thumbnail(path: &Path, policy: ThumbnailPolicy, max_mib: u64, local: bool) -> bool {
-    if policy == ThumbnailPolicy::Never {
-        return false;
-    }
-    if policy == ThumbnailPolicy::Local && !local {
-        return false;
-    }
-    let Ok(meta) = path.metadata() else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    let limit = max_mib.saturating_mul(1024 * 1024);
-    let mime = crate::xdg::detect_mime(path);
-    if mime.starts_with("image/") {
-        return meta.len() <= limit.min(IMAGE_MAX_BYTES);
-    }
-    if mime.starts_with("video/") {
-        return meta.len() <= VIDEO_MAX_BYTES;
-    }
-    mime == "application/pdf" && meta.len() <= limit
+    eligible_mime(
+        path,
+        &Thumbnails {
+            policy,
+            max_file_mib: max_mib,
+            ..Default::default()
+        },
+        local,
+    )
+    .is_some()
 }
 
 pub fn thumbnail(
@@ -121,25 +211,51 @@ pub fn thumbnail(
     max_mib: u64,
     local: bool,
 ) -> Result<Option<PathBuf>> {
-    if !can_thumbnail(path, policy, max_mib, local) {
+    thumbnail_with_settings(
+        path,
+        large,
+        &Thumbnails {
+            policy,
+            max_file_mib: max_mib,
+            ..Default::default()
+        },
+        local,
+    )
+}
+
+pub fn thumbnail_with_settings(
+    path: &Path,
+    large: bool,
+    settings: &Thumbnails,
+    local: bool,
+) -> Result<Option<PathBuf>> {
+    if path.starts_with(thumbnails_root()) {
         return Ok(None);
     }
-    if let Some(hit) = cached(path, large) {
+    let Some(mime) = eligible_mime(path, settings, local) else {
+        return Ok(None);
+    };
+    let source = Source::read(path)?;
+    let hit = cache_path(&source.uri, large);
+    if source.valid(&hit) {
         return Ok(Some(hit));
     }
-    if let Some(hit) = installed_thumbnailer(path, large)? {
+    let size = if large { LARGE } else { NORMAL };
+    let out = prepare_output(path, large)?;
+    let sandbox = Sandbox::detect();
+    if let Some(hit) = installed_thumbnailer(sandbox.as_ref(), path, size, &out, &source)? {
         return Ok(Some(hit));
     }
-    let mime = crate::xdg::detect_mime(path);
-    if mime.starts_with("image/") {
-        generate_image(path, large)
+    let made = if mime.starts_with("image/") {
+        generate_image(path, size, &out, &source)?
     } else if mime == "application/pdf" {
-        generate_pdf(path, large)
+        generate_pdf(sandbox.as_ref(), path, size, &out, &source)?
     } else if mime.starts_with("video/") {
-        generate_video(path, large)
+        generate_video(sandbox.as_ref(), path, size, &out, &source)?
     } else {
-        Ok(None)
-    }
+        false
+    };
+    Ok(made.then_some(out))
 }
 
 pub fn image_limits() -> Limits {
@@ -179,96 +295,106 @@ pub fn write_rgba(rgba: Rgba, out: &Path) -> Result<()> {
 }
 
 pub fn settle(temp: &Path, out: &Path, max_px: u32) -> bool {
+    settle_with(temp, max_px, |rgba| write_rgba(rgba, out))
+}
+
+fn settle_with(temp: &Path, max_px: u32, write: impl FnOnce(Rgba) -> Result<()>) -> bool {
     let settled = fs::symlink_metadata(temp)
         .is_ok_and(|m| m.is_file() && m.len() <= THUMBNAIL_MAX_BYTES)
-        && worker::decode_image(temp, max_px)
-            .and_then(|rgba| write_rgba(rgba, out))
-            .is_ok();
+        && worker::decode_image(temp, max_px).and_then(write).is_ok();
     let _ = fs::remove_file(temp);
     settled
 }
 
-fn generate_image(path: &Path, large: bool) -> Result<Option<PathBuf>> {
-    let size = if large { LARGE } else { NORMAL };
+fn generate_image(path: &Path, size: u32, out: &Path, source: &Source) -> Result<bool> {
     let rgba = worker::decode_image(path, size)?;
-    let out = prepare_output(path, large)?;
-    write_rgba(rgba, &out)?;
-    Ok(Some(out))
+    source.write(rgba, out, path)?;
+    Ok(true)
 }
 
-fn generate_video(path: &Path, large: bool) -> Result<Option<PathBuf>> {
-    let out = prepare_output(path, large)?;
-    let size = if large { LARGE } else { NORMAL };
-    let temp = safe_fs::temp_sibling(&out);
+fn generate_video(
+    sandbox: Option<&Sandbox>,
+    path: &Path,
+    size: u32,
+    out: &Path,
+    source: &Source,
+) -> Result<bool> {
+    let Some(sandbox) = sandbox else {
+        return Ok(false);
+    };
+    let input = sandbox_input(path);
+    let mut attempts = Vec::new();
     if let Some(tool) = crate::xdg::which("ffmpegthumbnailer") {
-        let mut command = Command::new(tool);
-        command
-            .arg("-i")
-            .arg(process::path_arg(path))
-            .arg("-o")
-            .arg(&temp)
-            .args(["-s", &size.to_string(), "-q", "8", "-f"]);
-        let ran = process::run_limited(&mut command, process::TOOL_TIMEOUT, TOOL_STDOUT_BYTES);
-        if ran.is_ok_and(|o| o.status.success()) && settle(&temp, &out, size) {
-            return Ok(Some(out));
-        }
-        let _ = fs::remove_file(&temp);
+        attempts.push(vec![
+            tool.to_string_lossy().into_owned(),
+            "-i".into(),
+            input.clone(),
+            "-o".into(),
+            SANDBOX_OUTPUT.into(),
+            "-s".into(),
+            size.to_string(),
+            "-q".into(),
+            "8".into(),
+            "-f".into(),
+        ]);
     }
     if let Some(tool) = crate::xdg::which("ffmpeg") {
-        let mut command = Command::new(tool);
-        command
-            .args([
-                "-nostdin",
-                "-v",
-                "quiet",
-                "-xerror",
-                "-n",
-                "-protocol_whitelist",
-                "file,pipe",
-                "-ss",
-                VIDEO_SEEK,
-                "-i",
-            ])
-            .arg(process::file_arg(path))
-            .args(["-frames:v", "1", "-vf", &format!("scale={size}:-2")])
-            .arg(&temp);
-        let ran = process::run_limited(&mut command, process::TOOL_TIMEOUT, TOOL_STDOUT_BYTES);
-        if ran.is_ok_and(|o| o.status.success()) && settle(&temp, &out, size) {
-            return Ok(Some(out));
+        for seek in [VIDEO_SEEK, "0"] {
+            attempts.push(ffmpeg_frame_argv(&tool, &input, size, seek));
         }
-        let _ = fs::remove_file(&temp);
     }
-    Ok(None)
+    run_generator(sandbox, out, path, attempts, size, source)
 }
 
-fn generate_pdf(path: &Path, large: bool) -> Result<Option<PathBuf>> {
-    let Some(tool) = crate::xdg::which("pdftoppm") else {
-        return Ok(None);
+fn ffmpeg_frame_argv(tool: &Path, input: &str, size: u32, seek: &str) -> Vec<String> {
+    vec![
+        tool.to_string_lossy().into_owned(),
+        "-nostdin".into(),
+        "-v".into(),
+        "quiet".into(),
+        "-xerror".into(),
+        "-n".into(),
+        "-protocol_whitelist".into(),
+        "file,pipe".into(),
+        "-ss".into(),
+        seek.into(),
+        "-i".into(),
+        format!("file:{input}"),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        format!("scale={size}:{size}:force_original_aspect_ratio=decrease"),
+        SANDBOX_OUTPUT.into(),
+    ]
+}
+
+fn generate_pdf(
+    sandbox: Option<&Sandbox>,
+    path: &Path,
+    size: u32,
+    out: &Path,
+    source: &Source,
+) -> Result<bool> {
+    let Some(sandbox) = sandbox else {
+        return Ok(false);
     };
-    let out = prepare_output(path, large)?;
-    let temp = safe_fs::temp_sibling(&out);
-    let prefix = temp.with_extension("");
-    let size = if large { LARGE } else { NORMAL };
-    let mut command = Command::new(tool);
-    command
-        .args([
-            "-f",
-            "1",
-            "-l",
-            "1",
-            "-singlefile",
-            "-scale-to",
-            &size.to_string(),
-            "-png",
-        ])
-        .arg(process::path_arg(path))
-        .arg(&prefix);
-    let ran = process::run_limited(&mut command, process::TOOL_TIMEOUT, TOOL_STDOUT_BYTES);
-    if ran.is_ok_and(|o| o.status.success()) && settle(&temp, &out, size) {
-        return Ok(Some(out));
-    }
-    let _ = fs::remove_file(&temp);
-    Ok(None)
+    let Some(tool) = crate::xdg::which("pdftoppm") else {
+        return Ok(false);
+    };
+    let argv = vec![
+        tool.to_string_lossy().into_owned(),
+        "-f".into(),
+        "1".into(),
+        "-l".into(),
+        "1".into(),
+        "-singlefile".into(),
+        "-scale-to".into(),
+        size.to_string(),
+        "-png".into(),
+        sandbox_input(path),
+        SANDBOX_OUTPUT_STEM.into(),
+    ];
+    run_generator(sandbox, out, path, vec![argv], size, source)
 }
 
 fn expand_token(token: &str, input: &str, output: &str, uri: &str, size: u32) -> String {
@@ -321,21 +447,62 @@ fn sandbox_extension(path: &Path) -> String {
         .unwrap_or_else(|| "bin".into())
 }
 
-pub fn sandbox_command(bwrap: &Path, argv: &[String], input: &Path, out_dir: &Path) -> Command {
-    let ext = sandbox_extension(input);
+fn sandbox_input(path: &Path) -> String {
+    format!("{SANDBOX_INPUT}.{}", sandbox_extension(path))
+}
+
+struct Sandbox {
+    program: PathBuf,
+}
+
+impl Sandbox {
+    fn detect() -> Option<Sandbox> {
+        SANDBOX_PROGRAMS
+            .iter()
+            .find_map(|name| crate::xdg::which(name))
+            .map(|program| Sandbox { program })
+    }
+
+    fn run(&self, argv: &[String], input: &Path, work: &Path) -> Result<Option<PathBuf>> {
+        let produced = work.join(SANDBOX_OUTPUT_NAME);
+        let _ = fs::remove_file(&produced);
+        let mut command = sandbox_command(&self.program, argv, input, work);
+        let ran = process::run_limited(&mut command, THUMBNAILER_TIMEOUT, TOOL_STDOUT_BYTES)?;
+        if !ran.status.success() {
+            return Ok(None);
+        }
+        let magic = safe_fs::read_prefix(&produced, PNG_SIGNATURE.len()).unwrap_or_default();
+        Ok((magic == PNG_SIGNATURE).then_some(produced))
+    }
+
+    fn probe(&self, argv: &[String], input: &Path) -> Result<Output> {
+        let mut command = sandbox_probe_command(&self.program, argv, input);
+        process::run_limited(&mut command, THUMBNAILER_TIMEOUT, PROBE_STDOUT_BYTES)
+    }
+}
+
+fn sandbox_base(bwrap: &Path, input: &Path) -> Command {
     let mut command = Command::new(bwrap);
     command
         .args([
             "--unshare-all",
             "--die-with-parent",
             "--new-session",
+            "--cap-drop",
+            "ALL",
             "--clearenv",
             "--setenv",
             "PATH",
             SANDBOX_PATH,
-            "--ro-bind",
-            "/usr",
-            "/usr",
+            "--setenv",
+            "HOME",
+            SANDBOX_HOME,
+            "--setenv",
+            "TMPDIR",
+            SANDBOX_HOME,
+            "--setenv",
+            "LANG",
+            SANDBOX_LOCALE,
         ])
         .args(
             SANDBOX_READ_ONLY
@@ -345,12 +512,39 @@ pub fn sandbox_command(bwrap: &Path, argv: &[String], input: &Path, out_dir: &Pa
         .args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
         .arg("--ro-bind")
         .arg(process::path_arg(input))
-        .arg(format!("{SANDBOX_INPUT}.{ext}"))
+        .arg(sandbox_input(input));
+    command
+}
+
+pub fn sandbox_command(bwrap: &Path, argv: &[String], input: &Path, out_dir: &Path) -> Command {
+    let mut command = sandbox_base(bwrap, input);
+    command
         .arg("--bind")
         .arg(out_dir)
         .arg(SANDBOX_OUT_DIR)
         .args(argv);
     command
+}
+
+fn sandbox_probe_command(bwrap: &Path, argv: &[String], input: &Path) -> Command {
+    let mut command = sandbox_base(bwrap, input);
+    command.args(argv);
+    command
+}
+
+fn run_thumbnailer_in(
+    sandbox: &Sandbox,
+    exec: &str,
+    input: &Path,
+    size: u32,
+    work: &Path,
+) -> Result<Option<PathBuf>> {
+    let input_arg = sandbox_input(input);
+    let uri = format!("file://{input_arg}");
+    let Some(argv) = thumbnailer_argv(exec, &input_arg, SANDBOX_OUTPUT, &uri, size) else {
+        return Ok(None);
+    };
+    sandbox.run(&argv, input, work)
 }
 
 pub fn run_thumbnailer(
@@ -360,24 +554,85 @@ pub fn run_thumbnailer(
     size: u32,
     out_dir: &Path,
 ) -> Result<Option<PathBuf>> {
-    let ext = sandbox_extension(input);
-    let sandbox_input = format!("{SANDBOX_INPUT}.{ext}");
-    let uri = format!("file://{sandbox_input}");
-    let Some(argv) = thumbnailer_argv(exec, &sandbox_input, SANDBOX_OUTPUT, &uri, size) else {
-        return Ok(None);
+    let sandbox = Sandbox {
+        program: bwrap.to_path_buf(),
     };
-    let mut command = sandbox_command(bwrap, &argv, input, out_dir);
-    let output = process::run_limited(&mut command, THUMBNAILER_TIMEOUT, TOOL_STDOUT_BYTES)?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let produced = out_dir.join(SANDBOX_OUTPUT_NAME);
-    let head = safe_fs::read_prefix(&produced, PNG_SIGNATURE.len())?;
-    Ok((head == PNG_SIGNATURE).then_some(produced))
+    run_thumbnailer_in(&sandbox, exec, input, size, out_dir)
 }
 
-fn installed_thumbnailer(path: &Path, large: bool) -> Result<Option<PathBuf>> {
-    let Some(bwrap) = crate::xdg::which("bwrap") else {
+fn sandbox_work(out: &Path) -> Result<PathBuf> {
+    let root = out
+        .parent()
+        .and_then(Path::parent)
+        .context("the thumbnail cache has no root folder")?;
+    safe_fs::create_private_dir(root, SANDBOX_DIR_PREFIX)
+        .context("the sandbox folder could not be created")
+}
+
+fn run_generator(
+    sandbox: &Sandbox,
+    out: &Path,
+    input: &Path,
+    attempts: Vec<Vec<String>>,
+    size: u32,
+    source: &Source,
+) -> Result<bool> {
+    if attempts.is_empty() {
+        return Ok(false);
+    }
+    let work = sandbox_work(out)?;
+    let mut produced = None;
+    for argv in attempts {
+        match sandbox.run(&argv, input, &work) {
+            Ok(Some(file)) => {
+                produced = Some(file);
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    let published = produced.is_some_and(|file| source.settle(&file, out, size, input));
+    let _ = fs::remove_dir_all(&work);
+    Ok(published)
+}
+
+fn thumbnailer_exec(text: &str, mime: &str) -> Option<String> {
+    let mut exec = None;
+    let mut try_exec = None;
+    let mut hidden = false;
+    let mut handles = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("Exec=") {
+            exec = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("TryExec=") {
+            try_exec = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("Hidden=") {
+            hidden |= value.trim().eq_ignore_ascii_case("true");
+        } else if let Some(value) = line.strip_prefix("MimeType=") {
+            handles |= value.split(';').any(|m| m.trim() == mime);
+        }
+    }
+    if hidden || !handles {
+        return None;
+    }
+    if let Some(try_exec) = try_exec.filter(|name| !name.is_empty())
+        && crate::xdg::which(&try_exec).is_none()
+    {
+        return None;
+    }
+    exec.filter(|exec| !exec.is_empty())
+}
+
+fn installed_thumbnailer(
+    sandbox: Option<&Sandbox>,
+    path: &Path,
+    size: u32,
+    out: &Path,
+    source: &Source,
+) -> Result<Option<PathBuf>> {
+    let Some(sandbox) = sandbox else {
         return Ok(None);
     };
     let mime = crate::xdg::detect_mime(path);
@@ -387,43 +642,40 @@ fn installed_thumbnailer(path: &Path, large: bool) -> Result<Option<PathBuf>> {
             .iter()
             .map(|d| d.join("thumbnailers")),
     );
-    let size = if large { LARGE } else { NORMAL };
+    let mut seen: Vec<String> = Vec::new();
     for dir in dirs {
         let Ok(read) = fs::read_dir(dir) else {
             continue;
         };
-        for entry in read.flatten() {
-            let config = entry.path();
-            if config.extension().and_then(|e| e.to_str()) != Some("thumbnailer") {
+        let mut configs: Vec<PathBuf> = read
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|config| config.extension().and_then(|e| e.to_str()) == Some("thumbnailer"))
+            .collect();
+        configs.sort();
+        for config in configs {
+            let name = config
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if seen.contains(&name) {
                 continue;
             }
+            seen.push(name);
             let Ok(bytes) = safe_fs::read_prefix(&config, THUMBNAILER_CONFIG_BYTES) else {
                 continue;
             };
             let text = String::from_utf8_lossy(&bytes);
-            let mut exec = None;
-            let mut handles = false;
-            for line in text.lines() {
-                let line = line.trim();
-                if let Some(value) = line.strip_prefix("Exec=") {
-                    exec = Some(value.to_string());
-                } else if let Some(value) = line.strip_prefix("MimeType=") {
-                    handles = value.split(';').any(|m| m == mime);
-                }
-            }
-            let Some(exec) = exec.filter(|_| handles) else {
+            let Some(exec) = thumbnailer_exec(&text, &mime) else {
                 continue;
             };
-            let out = prepare_output(path, large)?;
-            let Some(root) = out.parent().and_then(Path::parent) else {
-                continue;
-            };
-            let work = safe_fs::create_private_dir(root, SANDBOX_DIR_PREFIX)?;
-            let produced = run_thumbnailer(&bwrap, &exec, path, size, &work);
-            let published = matches!(&produced, Ok(Some(file)) if settle(file, &out, size));
+            let work = sandbox_work(out)?;
+            let produced = run_thumbnailer_in(sandbox, &exec, path, size, &work);
+            let published =
+                matches!(&produced, Ok(Some(file)) if source.settle(file, out, size, path));
             let _ = fs::remove_dir_all(&work);
             if published {
-                return Ok(Some(out));
+                return Ok(Some(out.to_path_buf()));
             }
         }
     }
@@ -464,20 +716,19 @@ pub fn media_info(path: &Path) -> MediaInfo {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_uppercase());
     } else if mime == "application/pdf" {
-        info.pages = pdf_pages(path);
+        info.pages = pdf_pages(Sandbox::detect().as_ref(), path);
         info.format = Some("PDF".into());
     } else if mime.starts_with("video/") || mime.starts_with("audio/") {
-        ffprobe(path, &mut info);
+        ffprobe(Sandbox::detect().as_ref(), path, &mut info);
     }
     info
 }
 
-fn pdf_pages(path: &Path) -> Option<u32> {
+fn pdf_pages(sandbox: Option<&Sandbox>, path: &Path) -> Option<u32> {
+    let sandbox = sandbox?;
     let tool = crate::xdg::which("pdfinfo")?;
-    let mut command = Command::new(tool);
-    command.arg(process::path_arg(path));
-    let output =
-        process::run_limited(&mut command, process::TOOL_TIMEOUT, PROBE_STDOUT_BYTES).ok()?;
+    let argv = vec![tool.to_string_lossy().into_owned(), sandbox_input(path)];
+    let output = sandbox.probe(&argv, path).ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("Pages:") {
@@ -487,31 +738,34 @@ fn pdf_pages(path: &Path) -> Option<u32> {
     None
 }
 
-fn ffprobe(path: &Path, info: &mut MediaInfo) {
+fn ffprobe(sandbox: Option<&Sandbox>, path: &Path, info: &mut MediaInfo) {
+    let Some(sandbox) = sandbox else {
+        return;
+    };
     let Some(tool) = crate::xdg::which("ffprobe") else {
         return;
     };
-    let mut command = Command::new(tool);
-    command
-        .args([
-            "-v",
-            "quiet",
-            "-nostdin",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-probesize",
-            PROBE_BYTES,
-            "-analyzeduration",
-            PROBE_BYTES,
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            "-i",
-        ])
-        .arg(process::file_arg(path));
-    let output = process::run_limited(&mut command, process::TOOL_TIMEOUT, PROBE_STDOUT_BYTES);
-    let Ok(output) = output else { return };
+    let argv = vec![
+        tool.to_string_lossy().into_owned(),
+        "-v".into(),
+        "quiet".into(),
+        "-nostdin".into(),
+        "-protocol_whitelist".into(),
+        "file,pipe".into(),
+        "-probesize".into(),
+        PROBE_BYTES.into(),
+        "-analyzeduration".into(),
+        PROBE_BYTES.into(),
+        "-print_format".into(),
+        "json".into(),
+        "-show_format".into(),
+        "-show_streams".into(),
+        "-i".into(),
+        format!("file:{}", sandbox_input(path)),
+    ];
+    let Ok(output) = sandbox.probe(&argv, path) else {
+        return;
+    };
     let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
         return;
     };
@@ -568,18 +822,69 @@ fn ffprobe(path: &Path, info: &mut MediaInfo) {
     }
 }
 
+fn own_thumbnail(entry: &fs::DirEntry) -> bool {
+    entry.path().extension().is_some_and(|e| e == "png")
+        && thumbnail_info(&entry.path()).is_ok_and(|i| {
+            i.uncompressed_latin1_text
+                .iter()
+                .any(|t| t.keyword == "Software" && t.text == "Tally")
+        })
+}
+
+fn leftover(entry: &fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    if name.starts_with(SANDBOX_DIR_PREFIX) {
+        return true;
+    }
+    name.starts_with('.') && name.ends_with(".png")
+}
+
+fn prune_leftovers(dir: &Path) -> usize {
+    let Ok(read) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in read.flatten().filter(leftover) {
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age >= STALE_AFTER);
+        if !stale {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+        let gone = if is_dir {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if gone.is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub fn clear_cache() -> Result<usize> {
     let root = thumbnails_root();
     let mut removed = 0;
-    for dir in [root.join("normal"), root.join("large")] {
-        let Ok(read) = fs::read_dir(dir) else {
+    for dir in [root.clone(), root.join("large"), root.join("x-large")] {
+        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(read) = fs::read_dir(&dir) else {
             continue;
         };
-        for entry in read.flatten() {
+        for entry in read.flatten().filter(own_thumbnail) {
             if fs::remove_file(entry.path()).is_ok() {
                 removed += 1;
             }
         }
+        removed += prune_leftovers(&dir);
     }
     Ok(removed)
 }
@@ -587,11 +892,14 @@ pub fn clear_cache() -> Result<usize> {
 pub fn cache_size() -> u64 {
     let root = thumbnails_root();
     let mut total = 0;
-    for dir in [root.join("normal"), root.join("large")] {
+    for dir in [root.join("large"), root.join("x-large")] {
+        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
         let Ok(read) = fs::read_dir(dir) else {
             continue;
         };
-        for entry in read.flatten() {
+        for entry in read.flatten().filter(own_thumbnail) {
             if let Ok(meta) = entry.metadata() {
                 total += meta.len();
             }
@@ -615,6 +923,22 @@ mod tests {
 
     fn write_png(path: &Path, width: u32, height: u32) {
         image::RgbImage::new(width, height).save(path).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_freshness_uses_source_metadata_and_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x #ü");
+        let out = dir.path().join("thumb.png");
+        fs::write(&path, b"before").unwrap();
+        let source = Source::read(&path).unwrap();
+        let pixel = || Rgba::new(1, 1, vec![0; 4], 1).unwrap();
+        source.write(pixel(), &out, &path).unwrap();
+        assert!(source.valid(&out));
+        fs::write(&path, b"after").unwrap();
+        assert!(!Source::read(&path).unwrap().valid(&out));
+        assert!(source.write(pixel(), &out, &path).is_err());
+        assert!(source.valid(&out));
     }
 
     #[test]
@@ -702,45 +1026,376 @@ mod tests {
         assert!(!rejected.exists() && !temp.exists());
     }
 
-    fn bwrap_usable() -> Option<PathBuf> {
-        let bwrap = crate::xdg::which("bwrap")?;
+    fn sandbox() -> Option<Sandbox> {
+        let sandbox = Sandbox::detect()?;
         let dir = tempfile::tempdir().ok()?;
         let input = dir.path().join("probe.txt");
         fs::write(&input, "x").ok()?;
-        let mut probe = sandbox_command(&bwrap, &["/usr/bin/true".into()], &input, dir.path());
-        process::run_limited(&mut probe, Duration::from_secs(10), 1024)
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|_| bwrap)
+        let tool = ["/usr/bin/true", "/bin/true"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())?;
+        let argv = vec![tool.to_string()];
+        matches!(sandbox.run(&argv, &input, dir.path()), Ok(None)).then_some(sandbox)
+    }
+
+    fn sandbox_output(sandbox: &Sandbox, argv: &[String], input: &Path, work: &Path) -> Output {
+        let mut command = sandbox_command(&sandbox.program, argv, input, work);
+        process::run_limited(&mut command, THUMBNAILER_TIMEOUT, TOOL_STDOUT_BYTES).unwrap()
+    }
+
+    fn cache_out(dir: &Path) -> PathBuf {
+        let sub = dir.join("large");
+        fs::create_dir_all(&sub).unwrap();
+        sub.join("thumb.png")
+    }
+
+    fn assert_no_leftovers(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(SANDBOX_DIR_PREFIX), "leftover {name}");
+            assert!(!name.starts_with('.'), "leftover {name}");
+        }
+    }
+
+    fn minimal_pdf() -> Vec<u8> {
+        let content = b"0 0 1 rg\n0 0 100 100 re\nf\n";
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << >> >>"
+                .to_vec(),
+            [
+                format!("<< /Length {} >>\nstream\n", content.len()).into_bytes(),
+                content.to_vec(),
+                b"endstream".to_vec(),
+            ]
+            .concat(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+            pdf.extend_from_slice(object);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let start = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n").as_bytes(),
+        );
+        pdf
+    }
+
+    fn set_times(path: &Path, secs: i64, nanos: i64) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: secs as libc::time_t,
+                tv_nsec: nanos as libc::c_long,
+            },
+        ];
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, name.as_ptr(), times.as_ptr(), 0) },
+            0
+        );
+    }
+
+    #[test]
+    fn replaced_files_with_restored_timestamps_are_still_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same.bin");
+        fs::write(&path, b"aaaa").unwrap();
+        let out = dir.path().join("thumb.png");
+        let source = Source::read(&path).unwrap();
+        source
+            .write(Rgba::new(1, 1, vec![0; 4], 1).unwrap(), &out, &path)
+            .unwrap();
+        assert!(source.valid(&out));
+        let replacement = dir.path().join("replacement.bin");
+        fs::write(&replacement, b"bbbb").unwrap();
+        set_times(&replacement, source.mtime, source.nanos);
+        fs::rename(&replacement, &path).unwrap();
+        let replaced = Source::read(&path).unwrap();
+        assert_eq!(replaced.mtime, source.mtime);
+        assert_eq!(replaced.nanos, source.nanos);
+        assert_eq!(replaced.size, source.size);
+        assert_ne!(replaced.inode, source.inode);
+        assert!(!replaced.valid(&out));
+    }
+
+    #[test]
+    fn cache_hits_are_rejected_when_the_cache_is_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.bin");
+        fs::write(&path, b"x").unwrap();
+        let real = dir.path().join("real.png");
+        let link = dir.path().join("link.png");
+        let source = Source::read(&path).unwrap();
+        source
+            .write(Rgba::new(1, 1, vec![0; 4], 1).unwrap(), &real, &path)
+            .unwrap();
+        assert!(source.valid(&real));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(!source.valid(&link));
+    }
+
+    #[test]
+    fn thumbnailer_entries_can_be_disabled_or_unavailable() {
+        let entry = "Exec=/usr/bin/cp %i %o\nMimeType=image/png;\n";
+        assert_eq!(
+            thumbnailer_exec(entry, "image/png").as_deref(),
+            Some("/usr/bin/cp %i %o")
+        );
+        assert!(thumbnailer_exec(entry, "image/jpeg").is_none());
+        let hidden = "Exec=/usr/bin/cp %i %o\nHidden=true\nMimeType=image/png;\n";
+        assert!(thumbnailer_exec(hidden, "image/png").is_none());
+        let absent = "Exec=/usr/bin/cp %i %o\nTryExec=tally-missing-tool\nMimeType=image/png;\n";
+        assert!(thumbnailer_exec(absent, "image/png").is_none());
+        let present = "Exec=/usr/bin/cp %i %o\nTryExec=cp\nMimeType=image/png;image/jpeg;\n";
+        assert_eq!(
+            thumbnailer_exec(present, "image/jpeg").as_deref(),
+            Some("/usr/bin/cp %i %o")
+        );
+    }
+
+    #[test]
+    fn video_and_pdf_switches_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("file.pdf");
+        let video = dir.path().join("clip.mp4");
+        fs::write(&pdf, minimal_pdf()).unwrap();
+        fs::write(&video, b"\0\0\0\x18ftypmp42").unwrap();
+        let mut options = Thumbnails {
+            show_pdf: false,
+            ..Default::default()
+        };
+        assert!(eligible_mime(&video, &options, true).is_some());
+        assert!(
+            thumbnail_with_settings(&pdf, false, &options, true)
+                .unwrap()
+                .is_none()
+        );
+        options.show_video = false;
+        options.show_pdf = true;
+        assert!(eligible_mime(&pdf, &options, true).is_some());
+        assert!(
+            thumbnail_with_settings(&video, false, &options, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_disable_policy_stops_every_generator() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("page.pdf");
+        fs::write(&pdf, minimal_pdf()).unwrap();
+        assert!(!can_thumbnail(&pdf, ThumbnailPolicy::Never, 64, true));
+        assert_eq!(
+            thumbnail(&pdf, false, ThumbnailPolicy::Never, 64, true).unwrap(),
+            None
+        );
+        assert!(!cache_path(&file_uri(&pdf), false).exists());
+        let image = dir.path().join("picture.png");
+        write_png(&image, 8, 8);
+        assert!(!can_thumbnail(&image, ThumbnailPolicy::Local, 64, false));
+        assert!(!can_thumbnail(&pdf, ThumbnailPolicy::Local, 64, false));
+        assert!(can_thumbnail(&image, ThumbnailPolicy::All, 64, false));
+        assert!(can_thumbnail(&image, ThumbnailPolicy::Local, 64, true));
+        assert!(can_thumbnail(&pdf, ThumbnailPolicy::Local, 64, true));
+    }
+
+    #[test]
+    fn generators_refuse_to_run_without_a_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("page.pdf");
+        fs::write(&pdf, minimal_pdf()).unwrap();
+        let clip = dir.path().join("clip.avi");
+        fs::write(&clip, b"not a real clip").unwrap();
+        let out = cache_out(dir.path());
+        let source = Source::read(&pdf).unwrap();
+        assert!(!generate_pdf(None, &pdf, NORMAL, &out, &source).unwrap());
+        let source = Source::read(&clip).unwrap();
+        assert!(!generate_video(None, &clip, NORMAL, &out, &source).unwrap());
+        assert!(
+            installed_thumbnailer(None, &pdf, NORMAL, &out, &source)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!out.exists());
+        assert_eq!(fs::read_dir(out.parent().unwrap()).unwrap().count(), 0);
+        assert_no_leftovers(dir.path());
+    }
+
+    #[test]
+    fn sandbox_hides_the_users_files() {
+        let Some(sandbox) = sandbox() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.txt");
+        fs::write(&input, "x").unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let env = ["/usr/bin/env", "/bin/env"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .unwrap();
+        let output = sandbox_output(&sandbox, &[env.to_string()], &input, &work);
+        assert!(output.status.success());
+        let environment = String::from_utf8_lossy(&output.stdout);
+        assert!(environment.lines().any(|line| line == "HOME=/tmp"));
+        assert!(!environment.contains(dir.path().to_str().unwrap()));
+        if let Some(home) = std::env::var_os("HOME").filter(|home| home != "/") {
+            assert!(!environment.contains(home.to_string_lossy().as_ref()));
+        }
+        let test = ["/usr/bin/test", "/bin/test"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .unwrap();
+        let cat = ["/usr/bin/cat", "/bin/cat"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .unwrap();
+        let net = sandbox_output(
+            &sandbox,
+            &[cat.to_string(), "/proc/net/dev".into()],
+            &input,
+            &work,
+        );
+        assert!(net.status.success());
+        let net = String::from_utf8_lossy(&net.stdout).into_owned();
+        for name in ["eth", "wlan", "enp", "enx", "docker"] {
+            assert!(!net.contains(name), "{net}");
+        }
+        let visible = sandbox_output(
+            &sandbox,
+            &[test.to_string(), "-e".into(), sandbox_input(&input)],
+            &input,
+            &work,
+        );
+        assert!(visible.status.success());
+        for hidden in [
+            dir.path().to_string_lossy().into_owned(),
+            input.to_string_lossy().into_owned(),
+        ] {
+            let probe = sandbox_output(
+                &sandbox,
+                &[test.to_string(), "-e".into(), hidden],
+                &input,
+                &work,
+            );
+            assert!(!probe.status.success());
+        }
     }
 
     #[test]
     fn installed_thumbnailers_run_inside_the_sandbox() {
-        let Some(bwrap) = bwrap_usable() else { return };
+        let Some(sandbox) = sandbox() else { return };
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in put; $(x).png");
         write_png(&input, 8, 8);
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();
-        let copied = run_thumbnailer(&bwrap, "/usr/bin/cp %i %o", &input, NORMAL, &work).unwrap();
+        let copied =
+            run_thumbnailer(&sandbox.program, "/usr/bin/cp %i %o", &input, NORMAL, &work).unwrap();
         assert_eq!(copied, Some(work.join("thumb.png")));
         let secret = dir.path().join("secret.txt");
         fs::write(&secret, "secret").unwrap();
         let stolen = dir.path().join("stolen.txt");
         let exec = format!("/usr/bin/cp {} {}", secret.display(), stolen.display());
-        let _ = run_thumbnailer(&bwrap, &exec, &input, NORMAL, &work);
+        let _ = run_thumbnailer(&sandbox.program, &exec, &input, NORMAL, &work);
         assert!(!stolen.exists());
+        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]
     fn thumbnailers_that_write_other_files_are_ignored() {
-        let Some(bwrap) = bwrap_usable() else { return };
+        let Some(sandbox) = sandbox() else { return };
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.txt");
         fs::write(&input, "not a png").unwrap();
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();
-        let result = run_thumbnailer(&bwrap, "/usr/bin/cp %i %o", &input, NORMAL, &work);
+        let result = run_thumbnailer(&sandbox.program, "/usr/bin/cp %i %o", &input, NORMAL, &work);
         assert!(!matches!(result, Ok(Some(_))));
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn pdf_thumbnails_are_rendered_inside_the_sandbox() {
+        let Some(sandbox) = sandbox() else { return };
+        if crate::xdg::which("pdftoppm").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.pdf");
+        fs::write(&path, minimal_pdf()).unwrap();
+        let source = Source::read(&path).unwrap();
+        let out = cache_out(dir.path());
+        assert!(generate_pdf(Some(&sandbox), &path, NORMAL, &out, &source).unwrap());
+        assert_eq!(image::image_dimensions(&out).unwrap(), (NORMAL, NORMAL));
+        assert!(source.valid(&out));
+        assert_eq!(pdf_pages(Some(&sandbox), &path), Some(1));
+        assert_no_leftovers(dir.path());
+    }
+
+    #[test]
+    fn video_thumbnails_stay_inside_the_box_and_the_sandbox() {
+        let Some(sandbox) = sandbox() else { return };
+        let Some(ffmpeg) = crate::xdg::which("ffmpeg") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("portrait.avi");
+        let made = Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=240x320:d=2",
+                "-c:v",
+                "mpeg4",
+                "-f",
+                "avi",
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let source = Source::read(&clip).unwrap();
+        let out = cache_out(dir.path());
+        assert!(generate_video(Some(&sandbox), &clip, NORMAL, &out, &source).unwrap());
+        let (width, height) = image::image_dimensions(&out).unwrap();
+        assert_eq!(width.max(height), NORMAL);
+        assert!(height > width);
+        assert!(source.valid(&out));
+        assert_no_leftovers(dir.path());
+    }
+
+    #[test]
+    fn broken_media_leaves_no_temporary_files() {
+        let Some(sandbox) = sandbox() else { return };
+        if crate::xdg::which("ffmpeg").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.mp4");
+        fs::write(&path, b"definitely not a video").unwrap();
+        let source = Source::read(&path).unwrap();
+        let out = cache_out(dir.path());
+        assert!(!generate_video(Some(&sandbox), &path, NORMAL, &out, &source).unwrap());
+        assert!(!out.exists());
+        assert_no_leftovers(dir.path());
     }
 }
