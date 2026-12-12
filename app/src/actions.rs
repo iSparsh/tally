@@ -1215,9 +1215,9 @@ pub fn unmount_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
 pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {
     let mut bookmarks = tally_core::xdg::read_bookmarks();
     let uri = tally_core::location::file_uri(&path);
-    if let Some(index) = bookmarks.iter().position(|b| b.uri == uri) {
+    let title = if let Some(index) = bookmarks.iter().position(|b| b.uri == uri) {
         bookmarks.remove(index);
-        actions_toast(ui, "Unpinned", Some(path.display().to_string()));
+        "Unpinned"
     } else {
         bookmarks.push(tally_core::xdg::Bookmark {
             uri,
@@ -1226,10 +1226,13 @@ pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string()),
         });
-        actions_toast(ui, "Pinned to sidebar", Some(path.display().to_string()));
-    }
+        "Pinned to sidebar"
+    };
     match tally_core::xdg::write_bookmarks(&bookmarks) {
-        Ok(()) => ui.bookmarks = bookmarks,
+        Ok(()) => {
+            ui.bookmarks = bookmarks;
+            toast(ui, title, Some(path.display().to_string()));
+        }
         Err(e) => error_for_path(
             ui,
             "Could not update bookmarks",
@@ -1238,10 +1241,6 @@ pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {
             Some("Bookmarks"),
         ),
     }
-}
-
-fn actions_toast(ui: &mut Ui, title: &str, detail: Option<String>) {
-    toast(ui, title, detail);
 }
 
 pub fn confirm_delete(ui: &mut Ui) {
