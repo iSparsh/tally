@@ -245,11 +245,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                 .items_center()
                 .radius(k.radius.md)
                 .fill(if active {
-                    k.c.layer_02
+                    k.c.pressed
                 } else {
                     rune::Color::TRANSPARENT
                 })
-                .hover(if active { k.c.layer_02 } else { k.c.hover })
+                .hover(if active { k.c.pressed } else { k.c.hover })
                 .on_press(move |s: &mut Ui| {
                     if let Some(state) = &mut s.settings {
                         state.tab = index;
