@@ -1355,11 +1355,28 @@ impl HistoryAction {
     pub fn reconciled(self, undo: bool, report: &OpReport) -> (Option<Self>, Option<Self>) {
         let mut action = self;
         if let Self::Trash { items } = &mut action {
-            if undo && report.ok() {
-                for (item, path) in items.iter_mut().zip(&report.created) {
-                    item.original_path.clone_from(path);
+            if undo {
+                let restored: HashMap<_, _> = report
+                    .moved
+                    .iter()
+                    .map(|(trashed, target)| (trashed.clone(), target.clone()))
+                    .collect();
+                let mut done = Vec::new();
+                let mut pending = Vec::new();
+                for item in items.drain(..) {
+                    match restored.get(&item.trashed_path) {
+                        Some(target) => {
+                            let mut item = item;
+                            item.original_path.clone_from(target);
+                            done.push(item);
+                        }
+                        None => pending.push(item),
+                    }
                 }
-            } else if !undo && !report.trashed.is_empty() {
+                let wrap =
+                    |items: Vec<TrashItem>| (!items.is_empty()).then_some(Self::Trash { items });
+                return (wrap(done), wrap(pending));
+            } else if !report.trashed.is_empty() {
                 let completed: HashSet<_> = report
                     .trashed
                     .iter()
@@ -1528,14 +1545,7 @@ impl HistoryAction {
                 &OpContext::default(),
             ),
             HistoryAction::Trash { items } => {
-                let created = trash::restore_paths(items)?;
-                Ok(OpReport {
-                    created,
-                    operation: "Undo Move to Trash".into(),
-                    succeeded: items.len(),
-                    items: items.len() as u64,
-                    ..OpReport::default()
-                })
+                Ok(trash::restore_items(items, &OpContext::default()))
             }
             HistoryAction::CreateDir { paths } | HistoryAction::CreateFile { paths, .. } => {
                 let mut report = OpReport {
