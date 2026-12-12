@@ -366,9 +366,7 @@ pub fn start_rename(ui: &mut Ui) {
     edit.anchor = 0;
     edit.focus = stem_len;
     edit.focused = true;
-    let pane = ui.pane_mut();
-    pane.scroll_to_cursor = true;
-    let pane = pane.id;
+    let pane = ui.pane().id;
     ui.inline_edit = Some(InlineEdit {
         pane,
         kind: InlineKind::Rename(entry.path),

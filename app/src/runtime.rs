@@ -644,7 +644,6 @@ fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
             }
             let pane = s.pane_mut();
             pane.pending_selection = selection;
-            pane.scroll_to_cursor = true;
         }
         AppCommand::Properties(path) => actions::open_properties(s, path),
         AppCommand::OpenWindow { def, reply } => {

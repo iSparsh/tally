@@ -131,7 +131,6 @@ pub struct Pane {
     pub thumbnails: HashMap<PathBuf, Option<Image>>,
     pub folder_sizes: HashMap<PathBuf, (Option<u64>, Option<u64>)>,
     pub sizes_requested: HashSet<PathBuf>,
-    pub scroll_to_cursor: bool,
     pub pending_selection: Vec<PathBuf>,
     pub archive_password: Option<String>,
     pub miller_scroll_end: bool,
@@ -175,7 +174,6 @@ impl Pane {
             thumbnails: HashMap::new(),
             folder_sizes: HashMap::new(),
             sizes_requested: HashSet::new(),
-            scroll_to_cursor: false,
             pending_selection: Vec::new(),
             archive_password: None,
             miller_scroll_end: false,
@@ -213,7 +211,6 @@ impl Pane {
             thumbnails: HashMap::new(),
             folder_sizes: Default::default(),
             sizes_requested: Default::default(),
-            scroll_to_cursor: false,
             pending_selection: Vec::new(),
             archive_password: self.archive_password.clone(),
             miller_scroll_end: self.miller_scroll_end,
@@ -687,7 +684,6 @@ impl Pane {
         self.selection.insert(path.clone());
         self.cursor = Some(path.clone());
         self.anchor = Some(path);
-        self.scroll_to_cursor = true;
     }
 
     pub fn toggle_select(&mut self, path: PathBuf) {
@@ -698,46 +694,55 @@ impl Pane {
         }
         self.cursor = Some(path.clone());
         self.anchor = Some(path);
-        self.scroll_to_cursor = true;
     }
 
     pub fn select_range_to(&mut self, path: PathBuf) {
-        let visible: Vec<PathBuf> = self.visible_entries().map(|e| e.path.clone()).collect();
-        let Some(anchor) = self.anchor.clone().or_else(|| self.cursor.clone()) else {
+        let Some(anchor) = self.anchor.as_ref().or(self.cursor.as_ref()) else {
             self.select_only(path);
             return;
         };
-        let Some(a) = visible.iter().position(|p| p == &anchor) else {
+        let position = |target: &PathBuf| {
+            self.rows
+                .iter()
+                .position(|row| matches!(row, Row::Entry(i) if &self.entries[*i].path == target))
+        };
+        let Some(a) = position(anchor) else {
             self.select_only(path);
             return;
         };
-        let Some(b) = visible.iter().position(|p| p == &path) else {
+        let Some(b) = position(&path) else {
             return;
         };
-        let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        self.selection.extend(visible[start..=end].iter().cloned());
+        for row in &self.rows[a.min(b)..=a.max(b)] {
+            if let Row::Entry(i) = row
+                && let Some(entry) = self.entries.get(*i)
+            {
+                self.selection.insert(entry.path.clone());
+            }
+        }
         self.cursor = Some(path);
-        self.scroll_to_cursor = true;
     }
 
     pub fn move_cursor(&mut self, delta: isize, how: CursorMove) {
-        let visible: Vec<PathBuf> = self.visible_entries().map(|e| e.path.clone()).collect();
-        if visible.is_empty() {
-            return;
-        }
         let current = self
             .cursor
             .as_ref()
-            .and_then(|c| visible.iter().position(|p| p == c))
-            .unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, visible.len() as isize - 1) as usize;
-        let path = visible[next].clone();
+            .and_then(|path| self.visible_entries().position(|entry| &entry.path == path))
+            .unwrap_or(0);
+        let next = current.saturating_add_signed(delta);
+        let Some(path) = self
+            .visible_entries()
+            .take(next.saturating_add(1))
+            .last()
+            .map(|entry| entry.path.clone())
+        else {
+            return;
+        };
         match how {
             CursorMove::Select => self.select_only(path),
             CursorMove::Extend => self.select_range_to(path),
             CursorMove::Focus => {
                 self.cursor = Some(path);
-                self.scroll_to_cursor = true;
             }
         }
     }
