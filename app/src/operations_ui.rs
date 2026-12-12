@@ -213,27 +213,16 @@ fn sidebar_detail(job: &JobView, phase: JobPhase) -> Option<String> {
     let p = &job.progress;
     match phase {
         JobPhase::Cancelling => Some("Stopping operation…".into()),
-        JobPhase::Finishing => match current {
-            Some(name) => Some(format!("{name} · Finishing writes")),
-            None => Some("Finishing writes".into()),
-        },
+        JobPhase::Finishing => Some("Finishing writes…".into()),
         JobPhase::Running { .. } | JobPhase::Paused { .. } => {
             if p.total_bytes > 0 {
-                let bytes = format!(
+                Some(format!(
                     "{} / {}",
                     format_size(p.done_bytes),
                     format_size(p.total_bytes)
-                );
-                Some(match current {
-                    Some(name) => format!("{name} · {bytes}"),
-                    None => bytes,
-                })
+                ))
             } else if p.total_items > 0 {
-                let items = format!("{} / {} items", p.done_items, p.total_items);
-                Some(match current {
-                    Some(name) => format!("{name} · {items}"),
-                    None => items,
-                })
+                Some(format!("{} / {} items", p.done_items, p.total_items))
             } else {
                 current
             }
@@ -412,9 +401,9 @@ pub fn sidebar_indicator(s: &Ui, k: &Kit) -> Option<El> {
         )
         .child(
             Progress::new(model.bar_value)
-                .label(model.title)
                 .value_text(model.status)
-                .build(k),
+                .build(k)
+                .label(model.title),
         );
     if let Some(detail) = model.detail {
         card = card.child(
@@ -499,9 +488,9 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             )
             .child(
                 Progress::new(bar_value)
-                    .label(job.label.clone())
                     .value_text(summary)
-                    .build(k),
+                    .build(k)
+                    .label(job.label.clone()),
             );
         if running && let Some(current) = current_item_name(job) {
             item = item.child(
