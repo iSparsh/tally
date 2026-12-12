@@ -150,3 +150,39 @@ fn gio_confirmations_reject_same_size_replacements_before_delete() {
     assert_eq!(report.failed.len(), 1);
     assert_eq!(fs::read(&path).unwrap(), b"other");
 }
+
+#[test]
+fn replacing_the_staged_payload_cannot_trigger_source_deletion() {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let source = tempfile::tempdir().unwrap();
+    let Ok(destination) = tempfile::tempdir_in("/dev/shm") else {
+        return;
+    };
+    if source.path().metadata().unwrap().dev() == destination.path().metadata().unwrap().dev() {
+        return;
+    }
+    let path = source.path().join("photo");
+    fs::write(&path, "original").unwrap();
+    let dest = destination.path().to_owned();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let ctx = OpContext {
+        progress: Some(Arc::new({
+            let swapped = swapped.clone();
+            move |progress| {
+                if progress.done_items != 1 || swapped.swap(true, Ordering::Relaxed) {
+                    return;
+                }
+                let stage = fs::read_dir(&dest).unwrap().next().unwrap().unwrap().path();
+                fs::rename(stage.join("item"), dest.join("displaced")).unwrap();
+                fs::write(stage.join("item"), "unrelated").unwrap();
+            }
+        })),
+        ..Default::default()
+    };
+    let report = operations::move_paths(std::slice::from_ref(&path), destination.path(), &ctx);
+    assert!(swapped.load(Ordering::Relaxed));
+    assert!(!report.ok() && report.completed.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert!(!destination.path().join("photo").exists());
+}

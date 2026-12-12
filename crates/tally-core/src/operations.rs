@@ -141,7 +141,7 @@ pub fn move_paths(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpR
 
 #[derive(Default)]
 struct StagedTree {
-    originals: Vec<(PathBuf, fs::Metadata)>,
+    originals: Vec<(PathBuf, fs::Metadata, fs::Metadata)>,
     links: HashMap<(u64, u64), PathBuf>,
     ancestors: HashSet<(u64, u64)>,
 }
@@ -349,10 +349,12 @@ impl<'a> Transfer<'a> {
             tree.ancestors.insert((stage_meta.dev(), stage_meta.ino()));
             let base_items = self.report.items;
             let base_bytes = self.report.bytes;
-            let mut exchanged = false;
+            let mut preserve_stage = false;
             let result = self.copy_new(source, &temp, &mut tree).and_then(|()| {
                 self.check()?;
-                self.verify_sources(&tree)?;
+                preserve_stage = true;
+                self.verify_move(&tree, source, &temp)?;
+                preserve_stage = false;
                 validate()?;
                 sync_dir(&stage)?;
                 self.check()?;
@@ -368,11 +370,11 @@ impl<'a> Transfer<'a> {
                 let staged = temp.symlink_metadata()?;
                 if let Some(expected) = &replaced {
                     exchange(&temp, &target)?;
-                    exchanged = true;
+                    preserve_stage = true;
                     if !unchanged(expected, &temp.symlink_metadata()?) {
                         if same_identity(&staged, &target.symlink_metadata()?) {
                             exchange(&temp, &target)?;
-                            exchanged = false;
+                            preserve_stage = false;
                         }
                         bail!("the destination changed during the transfer");
                     }
@@ -394,7 +396,7 @@ impl<'a> Transfer<'a> {
             if let Err(e) = result {
                 self.report.items = base_items;
                 self.report.bytes = base_bytes;
-                if exchanged || !stage_intact {
+                if preserve_stage || !stage_intact {
                     return Err(
                         e.context(format!("check the transfer folder at {}", stage.display()))
                     );
@@ -419,8 +421,9 @@ impl<'a> Transfer<'a> {
                 fs::remove_file(&temp)?;
             }
             fs::remove_dir(&stage)?;
-            self.verify_sources(&tree)?;
-            for (path, original) in tree.originals {
+            self.verify_move(&tree, source, &target)?;
+            for (path, original, copied) in tree.originals {
+                verify_published(&path, source, &target, &copied)?;
                 let current = path.symlink_metadata()?;
                 let same = if original.is_dir() {
                     same_identity(&original, &current)
@@ -461,14 +464,16 @@ impl<'a> Transfer<'a> {
         self.check()?;
         let meta = source.symlink_metadata()?;
         let key = (meta.dev(), meta.ino());
-        if meta.is_symlink() {
+        let copied = if meta.is_symlink() {
             std::os::unix::fs::symlink(fs::read_link(source)?, target)?;
+            target.symlink_metadata()?
         } else if meta.is_file()
             && meta.nlink() > 1
             && let Some(existing) = tree.links.get(&key)
             && fs::hard_link(existing, target).is_ok()
         {
             self.report.bytes = self.report.bytes.saturating_add(meta.len());
+            target.symlink_metadata()?
         } else {
             let (original, file) = if meta.is_dir() {
                 if !tree.ancestors.insert(key) {
@@ -560,17 +565,19 @@ impl<'a> Transfer<'a> {
             copy_attributes(&original, &file, self.moving)?;
             file.sync_all()
                 .with_context(|| format!("flushing the copy of {}", source.display()))?;
-        }
+            file.metadata()?
+        };
         if self.moving {
-            tree.originals.push((source.into(), meta));
+            tree.originals.push((source.into(), meta, copied));
         }
         self.report.items += 1;
         self.progress(source);
         Ok(())
     }
 
-    fn verify_sources(&self, tree: &StagedTree) -> Result<()> {
-        for (path, original) in &tree.originals {
+    fn verify_move(&self, tree: &StagedTree, source: &Path, target: &Path) -> Result<()> {
+        for (path, original, copied) in &tree.originals {
+            verify_published(path, source, target, copied)?;
             let current = path.symlink_metadata()?;
             anyhow::ensure!(
                 unchanged(original, &current),
@@ -592,6 +599,25 @@ impl<'a> Transfer<'a> {
             ..Default::default()
         });
     }
+}
+
+fn verify_published(
+    path: &Path,
+    source: &Path,
+    target: &Path,
+    expected: &fs::Metadata,
+) -> Result<()> {
+    let copy = if path == source {
+        target.to_owned()
+    } else {
+        target.join(path.strip_prefix(source)?)
+    };
+    anyhow::ensure!(
+        unchanged(expected, &copy.symlink_metadata()?),
+        "the copy at {} changed during the move",
+        copy.display()
+    );
+    Ok(())
 }
 
 fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result<()> {
