@@ -846,12 +846,6 @@ fn remove_in(
     use rustix::fs::{AtFlags, FileType, statat};
     use rustix::io::Errno;
 
-    if let Some(mount) = mounted_subtree(path, mounts) {
-        return Err(io::Error::other(format!(
-            "unmount {} before deleting this folder",
-            mount.display()
-        )));
-    }
     let meta = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(meta) => meta,
         Err(Errno::NOENT) => return Ok(()),
@@ -860,9 +854,16 @@ fn remove_in(
     if FileType::from_raw_mode(meta.st_mode) != FileType::Directory {
         return unlink_at(dir, name, AtFlags::empty());
     }
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(mount) = mounted_subtree(&resolved, mounts) {
+        return Err(io::Error::other(format!(
+            "unmount {} before deleting this folder",
+            mount.display()
+        )));
+    }
     let fd = open_dir_at(dir, name)?;
     let device = rustix::fs::fstat(&fd)?.st_dev;
-    let mount = mount_id(&fd)?;
+    let mount = mount_id(&fd);
     remove_children(&fd, device, mount, path, mounts)?;
     unlink_at(dir, name, AtFlags::REMOVEDIR)
 }
@@ -898,14 +899,12 @@ fn open_dir_at(parent: &rustix::fd::OwnedFd, name: &OsStr) -> io::Result<rustix:
     }
 }
 
-fn mount_id(fd: &rustix::fd::OwnedFd) -> io::Result<Option<u64>> {
+fn mount_id(fd: &rustix::fd::OwnedFd) -> Option<u64> {
     use rustix::fs::{AtFlags, StatxFlags, statx};
-    use rustix::io::Errno;
 
     match statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID) {
-        Ok(stat) if stat.stx_mask & StatxFlags::MNT_ID.bits() != 0 => Ok(Some(stat.stx_mnt_id)),
-        Ok(_) | Err(Errno::NOSYS) | Err(Errno::INVAL) => Ok(None),
-        Err(e) => Err(e.into()),
+        Ok(stat) if stat.stx_mask & StatxFlags::MNT_ID.bits() != 0 => Some(stat.stx_mnt_id),
+        _ => None,
     }
 }
 
@@ -950,7 +949,7 @@ fn remove_children(
                 Err(e) => return Err(e),
             };
             if rustix::fs::fstat(&fd)?.st_dev != device
-                || mount_id(&fd)?
+                || mount_id(&fd)
                     .zip(mount)
                     .is_some_and(|(child, root)| child != root)
             {
