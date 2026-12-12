@@ -756,9 +756,16 @@ pub fn track_job(ui: &mut Ui, id: u64, label: &str) {
         paused: false,
         report: None,
     });
-    ui.jobs.retain(|j| j.running || j.report.is_some());
-    if ui.jobs.len() > 12 {
-        ui.jobs.remove(0);
+    trim_jobs(&mut ui.jobs);
+}
+
+pub fn trim_jobs(jobs: &mut Vec<crate::services::JobView>) {
+    const RECENT_JOBS: usize = 12;
+    while jobs.len() > RECENT_JOBS {
+        let Some(index) = jobs.iter().position(|job| !job.running) else {
+            break;
+        };
+        jobs.remove(index);
     }
 }
 

@@ -593,11 +593,16 @@ fn handle_event(
                     None
                 };
                 s.conflict_default = None;
+                s.conflicts.retain(|(job, ..)| *job != id);
+                if s.conflicts.is_empty() && matches!(s.dialog, Some(Dialog::Conflict { .. })) {
+                    s.dialog = None;
+                }
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
                     job.report = Some(report.clone());
                     job.running = false;
                     job.paused = false;
                 }
+                actions::trim_jobs(&mut s.jobs);
                 if failed {
                     actions::toast(s, "Some items could not be changed", message);
                 }

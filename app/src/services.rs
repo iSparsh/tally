@@ -342,6 +342,7 @@ pub struct History {
 
 #[derive(Clone)]
 pub struct OpControl {
+    window: u64,
     pub cancel: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
 }
@@ -719,6 +720,14 @@ impl Services {
 
     pub fn detach(&self, window: u64) {
         crate::auth::release_window(window);
+        for control in self
+            .op_controls
+            .lock()
+            .values()
+            .filter(|op| op.window == window)
+        {
+            control.cancel.store(true, Ordering::Release);
+        }
         self.wakers.lock().remove(&window);
         self.windows.lock().remove(&window);
         self.inboxes.lock().remove(&window);
@@ -1231,6 +1240,7 @@ impl Services {
         self.op_controls.lock().insert(
             id,
             OpControl {
+                window,
                 cancel: Arc::new(AtomicBool::new(false)),
                 paused: Arc::new(AtomicBool::new(false)),
             },
@@ -1455,6 +1465,7 @@ impl Services {
             .get(&id)
             .cloned()
             .unwrap_or(OpControl {
+                window,
                 cancel: Arc::new(AtomicBool::new(false)),
                 paused: Arc::new(AtomicBool::new(false)),
             });
@@ -1462,17 +1473,16 @@ impl Services {
         let tx_progress = {
             let services = services.clone();
             Arc::new(move |progress: Progress| {
-                services.push(
-                    window,
-                    Event::Op {
-                        id,
-                        event: OpEvent::Progress(progress),
-                    },
-                );
+                let mut inboxes = services.inboxes.lock();
+                if enqueue_progress(inboxes.entry(window).or_default(), id, progress) {
+                    drop(inboxes);
+                    services.wake();
+                }
             })
         };
         let tx_conflict = {
             let services = services.clone();
+            let cancel = control.cancel.clone();
             Arc::new(move |conflict: &Conflict| {
                 let (tx, rx) = unbounded();
                 services.push(
@@ -1485,8 +1495,7 @@ impl Services {
                         },
                     },
                 );
-                rx.recv_timeout(Duration::from_secs(600))
-                    .unwrap_or(ConflictChoice::Skip)
+                conflict_reply(&rx, &cancel)
             })
         };
         let ctx = OpContext {
@@ -1495,6 +1504,24 @@ impl Services {
             progress: Some(tx_progress),
             conflict: Some(tx_conflict),
         };
+        if !ctx.wait_here() {
+            if let Operation::History { action, direction } = operation {
+                let mut history = self.history.lock();
+                match direction {
+                    HistoryDirection::Undo => history.undo.push(action),
+                    HistoryDirection::Redo => history.redo.push(action),
+                }
+            }
+            self.finish_operation(
+                window,
+                id,
+                OpReport {
+                    cancelled: true,
+                    ..Default::default()
+                },
+            );
+            return;
+        }
         let mut history: Option<HistoryAction> = None;
         let mut replayed = None;
         let mut password_prompt: Option<(PathBuf, Option<Vec<String>>, PathBuf)> = None;
@@ -1716,6 +1743,10 @@ impl Services {
                 },
             );
         }
+        self.finish_operation(window, id, report);
+    }
+
+    fn finish_operation(&self, window: u64, id: u64, report: OpReport) {
         self.op_controls.lock().remove(&id);
         self.push(
             window,
@@ -1725,6 +1756,39 @@ impl Services {
             },
         );
     }
+}
+
+fn enqueue_progress(inbox: &mut VecDeque<Event>, id: u64, progress: Progress) -> bool {
+    if let Some(Event::Op {
+        id: job,
+        event: OpEvent::Progress(previous),
+    }) = inbox.back_mut()
+        && *job == id
+    {
+        *previous = progress;
+        return false;
+    }
+    inbox.push_back(Event::Op {
+        id,
+        event: OpEvent::Progress(progress),
+    });
+    true
+}
+
+fn conflict_reply(
+    rx: &crossbeam_channel::Receiver<ConflictChoice>,
+    cancel: &AtomicBool,
+) -> ConflictChoice {
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(choice) => return choice,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => (),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    cancel.store(true, Ordering::Release);
+    ConflictChoice::Skip
 }
 
 fn available_parallelism() -> usize {
@@ -1766,6 +1830,50 @@ fn folder_size(path: &Path, limit: u64) -> (Option<u64>, Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_bursts_preserve_the_latest_sample_and_operation_boundaries() {
+        let mut events = VecDeque::new();
+        for done_bytes in 0..5000 {
+            enqueue_progress(
+                &mut events,
+                1,
+                Progress {
+                    done_bytes,
+                    ..Default::default()
+                },
+            );
+        }
+        enqueue_progress(&mut events, 2, Progress::default());
+        assert_eq!(events.len(), 2);
+        assert!(
+            matches!(events.front(), Some(Event::Op { id: 1, event: OpEvent::Progress(p) }) if p.done_bytes == 4999)
+        );
+    }
+
+    #[test]
+    fn cancelling_a_conflict_does_not_wait_for_a_dialog() {
+        let (_sender, receiver) = unbounded();
+        assert!(matches!(
+            conflict_reply(&receiver, &AtomicBool::new(true)),
+            ConflictChoice::Skip
+        ));
+    }
+
+    #[test]
+    fn a_busy_queue_keeps_every_active_job() {
+        let mut jobs: Vec<_> = (0..16)
+            .map(|id| JobView {
+                id,
+                running: true,
+                ..Default::default()
+            })
+            .collect();
+        jobs[3].running = false;
+        crate::actions::trim_jobs(&mut jobs);
+        assert_eq!(jobs.len(), 15);
+        assert!(jobs.iter().all(|job| job.running));
+    }
 
     #[test]
     fn a_panicking_job_reports_instead_of_unwinding() {
