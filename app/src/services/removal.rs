@@ -25,6 +25,11 @@ impl Removal {
     fn run(self, error: Option<String>) -> Event {
         match self {
             Self::Check(drive) if error.is_none() => {
+                if let Err(reason) = guarded(|| drive.plan(mounts::Removal::Eject))
+                    .and_then(|plan| plan.map_err(|e| e.to_string()))
+                {
+                    return Self::Check(drive).run(Some(reason));
+                }
                 let result = guarded(|| match drive.mountpoint.as_deref() {
                     Some(path) => trash::volume_summary(path).map_err(|e| format!("{e:#}")),
                     None => Ok((0, 0)),
@@ -43,9 +48,18 @@ impl Removal {
                 result: Err(error.unwrap()),
             },
             Self::Drive(drive, action) => {
-                let result = perform(error, || match action {
-                    DriveAction::Unmount => mounts::unmount(&drive),
-                    DriveAction::Eject => mounts::eject(&drive),
+                let result = perform(error, || {
+                    match action {
+                        DriveAction::Unmount => mounts::unmount(&drive),
+                        DriveAction::Eject => mounts::eject(&drive),
+                    }
+                    .map_err(|e| {
+                        let root = drive
+                            .mountpoint
+                            .as_deref()
+                            .filter(|path| !drive.protected && path.parent().is_some());
+                        anyhow::Error::msg(removal_error(root, &e))
+                    })
                 });
                 Event::DriveDone {
                     device: drive.device,
@@ -56,6 +70,29 @@ impl Removal {
             }
         }
     }
+}
+
+fn removal_error(root: Option<&Path>, error: &anyhow::Error) -> String {
+    let mut message = format!("{error:#}");
+    let Some(root) = root else { return message };
+    let busy = error.chain().any(|cause| {
+        matches!(cause.downcast_ref::<zbus::Error>(), Some(zbus::Error::MethodError(name, ..))
+            if name.as_str() == "org.freedesktop.UDisks2.Error.DeviceBusy")
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::ResourceBusy)
+    });
+    if busy {
+        let report = mounts::holders(&[root.to_owned()]);
+        message.push_str("\nClose files and folders on this volume, then try again.");
+        for holder in report.holders.iter().take(8) {
+            message.push_str(&format!("\n{} (PID {})", holder.process, holder.pid));
+        }
+        if !report.complete || report.holders.len() > 8 {
+            message.push_str("\nSome processes could not be shown.");
+        }
+    }
+    message
 }
 
 fn perform(error: Option<String>, work: impl FnOnce() -> anyhow::Result<()>) -> Result<(), String> {
@@ -266,6 +303,21 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_busy_errors_expose_open_file_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let _file = std::fs::File::create(dir.path().join("private-name")).unwrap();
+        let busy = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ResourceBusy))
+            .context("Unmount failed");
+        let message = removal_error(Some(dir.path()), &busy);
+        assert!(message.contains(&format!("PID {}", std::process::id())));
+        assert!(!message.contains("private-name"));
+        assert_eq!(
+            removal_error(Some(dir.path()), &anyhow::anyhow!("Access denied")),
+            "Access denied"
+        );
+    }
 
     fn copy(source: &str, dest: &str) -> Operation {
         Operation::Copy {
