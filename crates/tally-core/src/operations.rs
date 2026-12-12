@@ -338,6 +338,10 @@ impl<'a> Transfer<'a> {
             self.report.items += 1;
             self.progress(source);
         } else {
+            let destination = fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(parent)?;
             let stage = crate::safe_fs::create_private_dir(parent, ".tally")?;
             let temp = stage.join("item");
             let mut tree = StagedTree::default();
@@ -345,37 +349,77 @@ impl<'a> Transfer<'a> {
             tree.ancestors.insert((stage_meta.dev(), stage_meta.ino()));
             let base_items = self.report.items;
             let base_bytes = self.report.bytes;
+            let mut exchanged = false;
             let result = self.copy_new(source, &temp, &mut tree).and_then(|()| {
                 self.check()?;
                 self.verify_sources(&tree)?;
                 validate()?;
-                if self.moving {
-                    sync_dir(&stage)?;
-                }
+                sync_dir(&stage)?;
                 self.check()?;
+                anyhow::ensure!(
+                    same_identity(&destination.metadata()?, &parent.metadata()?)
+                        && same_identity(&stage_meta, &stage.symlink_metadata()?),
+                    "the destination folder changed during the transfer"
+                );
+                anyhow::ensure!(
+                    unchanged(&meta, &source.symlink_metadata()?),
+                    "the source changed during the transfer"
+                );
                 let staged = temp.symlink_metadata()?;
                 if let Some(expected) = &replaced {
-                    publish_replacing(&temp, &target, expected)?;
+                    exchange(&temp, &target)?;
+                    exchanged = true;
+                    if !unchanged(expected, &temp.symlink_metadata()?) {
+                        if same_identity(&staged, &target.symlink_metadata()?) {
+                            exchange(&temp, &target)?;
+                            exchanged = false;
+                        }
+                        bail!("the destination changed during the transfer");
+                    }
                 } else {
                     publish(&temp, &target, false)?;
                 }
+                destination
+                    .sync_all()
+                    .context("could not flush the destination folder")?;
                 anyhow::ensure!(
                     same_identity(&staged, &target.symlink_metadata()?),
                     "the destination changed during the transfer"
                 );
                 Ok(())
             });
-            let cleanup = fs::remove_dir_all(&stage);
+            let stage_intact = stage
+                .symlink_metadata()
+                .is_ok_and(|current| same_identity(&stage_meta, &current));
             if let Err(e) = result {
                 self.report.items = base_items;
                 self.report.bytes = base_bytes;
-                let _ = cleanup;
+                if exchanged || !stage_intact {
+                    return Err(
+                        e.context(format!("check the transfer folder at {}", stage.display()))
+                    );
+                }
+                if let Err(cleanup) = fs::remove_dir_all(&stage) {
+                    return Err(
+                        e.context(format!("could not clean up {}: {cleanup}", stage.display()))
+                    );
+                }
                 return Err(e);
             }
-            cleanup?;
-            if self.moving {
-                sync_dir(parent)?;
+            anyhow::ensure!(
+                stage_intact,
+                "the transfer folder changed during publication"
+            );
+            if let Some(expected) = &replaced {
+                anyhow::ensure!(
+                    unchanged(expected, &temp.symlink_metadata()?),
+                    "the previous destination changed at {}",
+                    temp.display()
+                );
+                fs::remove_file(&temp)?;
             }
+            fs::remove_dir(&stage)?;
+            self.verify_sources(&tree)?;
             for (path, original) in tree.originals {
                 let current = path.symlink_metadata()?;
                 let same = if original.is_dir() {
@@ -514,9 +558,8 @@ impl<'a> Transfer<'a> {
                 meta.permissions().mode() & 0o777,
             ))?;
             copy_attributes(&original, &file, self.moving)?;
-            if self.moving {
-                file.sync_all()?;
-            }
+            file.sync_all()
+                .with_context(|| format!("flushing the copy of {}", source.display()))?;
         }
         if self.moving {
             tree.originals.push((source.into(), meta));
@@ -590,8 +633,7 @@ fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result
 }
 
 fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    before.dev() == after.dev()
-        && before.ino() == after.ino()
+    same_identity(before, after)
         && (before.is_dir() || before.len() == after.len())
         && before.modified().ok() == after.modified().ok()
 }
@@ -622,31 +664,16 @@ fn publish(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     }
 }
 
-fn publish_replacing(from: &Path, to: &Path, expected: &fs::Metadata) -> Result<()> {
+fn exchange(from: &Path, to: &Path) -> Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    match renameat_with(CWD, from, CWD, to, RenameFlags::EXCHANGE) {
-        Ok(()) => {
-            let moved = from.symlink_metadata()?;
-            if unchanged(expected, &moved) {
-                return Ok(());
-            }
-            let _ = renameat_with(CWD, from, CWD, to, RenameFlags::EXCHANGE);
-            bail!("the destination changed during the transfer");
-        }
-        Err(e)
-            if e == rustix::io::Errno::INVAL
-                || e == rustix::io::Errno::NOSYS
-                || e == rustix::io::Errno::NOTSUP =>
-        {
-            anyhow::ensure!(
-                unchanged(expected, &to.symlink_metadata()?),
-                "the destination changed during the transfer"
-            );
-            fs::rename(from, to)?;
-            Ok(())
-        }
-        Err(e) => Err(e.into()),
-    }
+    renameat_with(CWD, from, CWD, to, RenameFlags::EXCHANGE).with_context(|| {
+        format!(
+            "could not safely exchange {} and {}",
+            from.display(),
+            to.display()
+        )
+    })?;
+    Ok(())
 }
 
 pub fn create_dir(parent: &Path, name: &str) -> Result<PathBuf> {
