@@ -230,7 +230,6 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
     } else {
         pane.clear_selection();
     }
-    ui.menus.copy_sub_open = false;
     ui.context_menu = Some(ContextMenuState {
         point,
         target,
@@ -1012,7 +1011,6 @@ pub fn mount_drive_async(ui: &mut Ui, drive: tally_core::mounts::Drive) {
 }
 
 pub fn drive_context(ui: &mut Ui, drive: tally_core::mounts::Drive, point: PointerPress) {
-    ui.menus.copy_sub_open = false;
     ui.context_menu = Some(ContextMenuState {
         point,
         target: None,

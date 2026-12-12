@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::lucide;
 use parking_lot::Mutex;
 use rune::{
     Cx, El, Key, KeyEvent, Player, PlayerState, SpringPair, SurfaceFit, Transition, Tx, col, el,
@@ -17,7 +18,6 @@ use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, ImageZoom, Kit, Preview, PreviewFrame,
     Progress, Spinner,
 };
-use crate::lucide;
 
 use tally_core::Entry;
 use tally_core::entry::format_size;
@@ -543,7 +543,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
     let facts = facts_snapshot(entry);
     let kind = facts.kind.unwrap_or_else(|| kind_of(entry, None));
     let pdf = kind == Kind::Pdf;
-    let chrome = crate::view::base_kit(true);
+    let chrome = crate::view::chrome_kit(s);
     let media = matches!(kind, Kind::Video | Kind::Audio);
     let framed = |body: El, on_key: fn(&mut Ui, &KeyEvent, &mut Tx) -> bool| {
         frame(chrome, body, s, glance, pdf, media, on_key)
@@ -711,7 +711,7 @@ fn title(k: &Kit, entry: &Entry) -> El {
 
 fn open_pill(k: &Kit, media: bool) -> El {
     let button = Button::new("Open")
-        .variant(ButtonVariant::Ghost)
+        .variant(ButtonVariant::Submit)
         .help("Open with the default app");
     let button = if media {
         button

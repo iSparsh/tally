@@ -133,7 +133,7 @@ pub fn listening(k: &Kit, key: impl Into<String>, label: &str, held: &[String]) 
     };
     well_row(k, key)
         .h(size.height() + 2.0 * TRAY_PADDING)
-        .pl(TRAY_PADDING + size.face_padding())
+        .px(TRAY_PADDING + size.face_padding())
         .gap(LISTEN_GAP)
         .child(
             el().key("dot")
@@ -144,11 +144,6 @@ pub fn listening(k: &Kit, key: impl Into<String>, label: &str, held: &[String]) 
                 .a11y_hidden(),
         )
         .child(prompt)
-        .child(
-            cap(k, "Esc", size, false)
-                .key("escape")
-                .label("Esc to cancel"),
-        )
 }
 
 fn well_row(k: &Kit, key: impl Into<String>) -> El {

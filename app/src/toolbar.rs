@@ -1,6 +1,6 @@
+use crate::lucide;
 use rune::{Cx, El, TextEdit, el, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, PopupItem, PopupList, TextInput};
-use crate::lucide;
 
 use tally_core::config::TypingMode;
 use tally_core::location::Location;
@@ -12,7 +12,7 @@ const DIVIDER_HEIGHT: f32 = 16.0;
 const CRUMB_CHEVRON: f32 = 12.0;
 const STATUS_HEIGHT: f32 = 24.0;
 const STATUS_PAD_X: f32 = 12.0;
-const VIEW_SWITCH_MIN_WIDTH: f32 = 960.0;
+const VIEW_SWITCH_MIN_WIDTH: f32 = 760.0;
 const VIEW_SEGMENT: [f32; 2] = [28.0, 24.0];
 const FREE_SPACE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 use crate::state::{FocusArea, Ui};

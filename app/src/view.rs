@@ -1,7 +1,7 @@
+use crate::lucide;
 use rune::{Cx, El, ScrollSpec, col, el, row, text};
 use rune_kit::shell::{SplitPane, TabItem, TabOverflow, TabStrip};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
-use crate::lucide;
 use rune_theme_opencode::kit;
 
 use tally_core::config::ColorScheme;
@@ -16,6 +16,8 @@ pub const MAGNIFIED_SCALE: f32 = 1.15;
 const EDGE_GUTTER: f32 = 8.0;
 pub const NARROW_WIDTH: f32 = 760.0;
 const CONTENT_MIN_WIDTH: f32 = 560.0;
+const PREVIEW_DRAWER_CLOSE_INSET: f32 = 8.0;
+const PREVIEW_DRAWER_CLOSE_SIZE: f32 = 28.0;
 const PREVIEW_DRAWER_WIDTH: f32 = 320.0;
 const PREVIEW_MIN_WIDTH: f32 = 208.0;
 const SIDEBAR_MIN: f32 = 160.0;
@@ -85,10 +87,7 @@ pub fn kit_for(s: &Ui, cx: &mut Cx<Ui>) -> &'static Kit {
     cx.reduced_motion(config.appearance.reduce_animations);
     cx.time_scale(ANIMATION_SPEED);
     cx.keyboard_focus_only();
-    let k = match config.appearance.accent.as_deref() {
-        Some(accent) if !accent.is_empty() => accent_kit(accent, dark),
-        _ => base_kit(dark),
-    };
+    let k = themed_kit(config.appearance.accent.as_deref(), dark);
     cx.foreground(k.c.text_base);
     cx.focus_ring(2.0, 2.0, k.c.border_focus);
     k
@@ -100,6 +99,17 @@ const LIGHT_LAYER_01: &str = "#f4f4f6";
 const LIGHT_HOVER: &str = "#16161e0d";
 const LIGHT_PRESSED: &str = "#16161e17";
 const LIGHT_TEXT_FAINT: &str = "#767679";
+
+pub fn chrome_kit(s: &Ui) -> &'static Kit {
+    themed_kit(s.services.config().appearance.accent.as_deref(), true)
+}
+
+fn themed_kit(accent: Option<&str>, dark: bool) -> &'static Kit {
+    match accent {
+        Some(accent) if !accent.is_empty() => accent_kit(accent, dark),
+        _ => base_kit(dark),
+    }
+}
 
 pub fn base_kit(dark: bool) -> &'static Kit {
     use std::sync::OnceLock;
@@ -303,20 +313,20 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         );
     }
     if s.preview_open && !preview_fits(s) && s.chooser.is_none() {
-        layer.push(
-            el().key("preview-drawer-scrim")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .fill(k.c.scrim)
-                .on_press(|s: &mut Ui| s.preview_open = false),
-        );
         let top = crate::toolbar::TOOLBAR_HEIGHT
             + if tab_bar_shown(s) {
                 TAB_BAR_HEIGHT
             } else {
                 0.0
             };
+        layer.push(
+            el().key("preview-drawer-scrim")
+                .absolute(0.0, top)
+                .w_full()
+                .h((s.window_size[1] - top).max(0.0))
+                .fill(k.c.scrim)
+                .on_press(|s: &mut Ui| s.preview_open = false),
+        );
         let width = PREVIEW_DRAWER_WIDTH.min(s.window_size[0] - edge_gutter() * 2.0);
         layer.push(
             crate::depth::raised(
@@ -328,7 +338,20 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     .radius(k.radius.lg)
                     .clip_rounded(k.radius.lg)
                     .fill(k.c.bg_base)
-                    .child(crate::preview::view(s, cx)),
+                    .child(crate::preview::view(s, cx))
+                    .child(
+                        rune_kit::IconButton::new(&lucide::X)
+                            .variant(rune_kit::IconButtonVariant::GhostMuted)
+                            .help("Close preview")
+                            .shortcut("Esc")
+                            .on_press(|s: &mut Ui| s.preview_open = false)
+                            .build(k)
+                            .key("preview-drawer-close")
+                            .absolute(
+                                width - PREVIEW_DRAWER_CLOSE_INSET - PREVIEW_DRAWER_CLOSE_SIZE,
+                                PREVIEW_DRAWER_CLOSE_INSET,
+                            ),
+                    ),
             )
             .absolute(s.window_size[0] - width - edge_gutter(), top)
             .transition(

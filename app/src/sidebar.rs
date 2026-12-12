@@ -17,33 +17,21 @@ const ICON_SIZE: f32 = 16.0;
 #[derive(Clone, Copy)]
 struct Glyph(&'static [&'static str], &'static Icon);
 
-const RECENT: Glyph = Glyph(
-    &["document-open-recent-symbolic"],
-    &crate::lucide::HISTORY,
-);
+const RECENT: Glyph = Glyph(&["document-open-recent-symbolic"], &crate::lucide::HISTORY);
 const HOME: Glyph = Glyph(&["user-home-symbolic"], &crate::lucide::HOUSE);
 const ROOT: Glyph = Glyph(
     &["drive-harddisk-system-symbolic", "drive-harddisk-symbolic"],
     &crate::lucide::HARD_DRIVE,
 );
-const DRIVE: Glyph = Glyph(
-    &["drive-harddisk-symbolic"],
-    &crate::lucide::HARD_DRIVE,
-);
+const DRIVE: Glyph = Glyph(&["drive-harddisk-symbolic"], &crate::lucide::HARD_DRIVE);
 const REMOVABLE: Glyph = Glyph(
     &["drive-removable-media-symbolic", "drive-harddisk-symbolic"],
     &crate::lucide::USB,
 );
 const LOCKED: Glyph = Glyph(&["channel-secure-symbolic"], &crate::lucide::LOCK);
-const TRASH: Glyph = Glyph(
-    &["user-trash-symbolic"],
-    &crate::lucide::TRASH_2,
-);
+const TRASH: Glyph = Glyph(&["user-trash-symbolic"], &crate::lucide::TRASH_2);
 const PINNED: Glyph = Glyph(&["folder-symbolic"], &crate::lucide::FOLDER);
-const NETWORK: Glyph = Glyph(
-    &["network-workgroup-symbolic"],
-    &crate::lucide::GLOBE,
-);
+const NETWORK: Glyph = Glyph(&["network-workgroup-symbolic"], &crate::lucide::GLOBE);
 const REMOTE: Glyph = Glyph(
     &["folder-remote-symbolic", "network-server-symbolic"],
     &crate::lucide::SERVER,
@@ -52,14 +40,34 @@ const EJECT_NAMES: &[&str] = &["media-eject-symbolic"];
 
 fn with_glyph(row: SidebarRow, s: &Ui, k: &Kit, glyph: Glyph) -> SidebarRow {
     match crate::browser::theme_image(s, glyph.0, ICON_SIZE) {
-        Some(image) => row.avatar(
-            rune::el()
-                .size(ICON_SIZE, ICON_SIZE)
-                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
-                .pixels_tint(k.c.icon_muted),
-        ),
+        Some(image) => row.avatar(themed_icon(k, &image)),
         None => row.icon(glyph.1),
     }
+}
+
+fn themed_icon(k: &Kit, image: &rune::Image) -> El {
+    rune::el()
+        .size(ICON_SIZE, ICON_SIZE)
+        .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+        .pixels_tint(k.c.icon_muted)
+}
+
+fn with_centered_glyph(
+    row: SidebarRow,
+    s: &Ui,
+    k: &Kit,
+    glyph: Glyph,
+    selected: bool,
+) -> SidebarRow {
+    let icon = match crate::browser::theme_image(s, glyph.0, ICON_SIZE) {
+        Some(image) => themed_icon(k, &image),
+        None => rune::icon(glyph.1, ICON_SIZE).color(if selected {
+            k.c.icon_base
+        } else {
+            k.c.icon_muted
+        }),
+    };
+    row.avatar(icon.offset(0.0, k.caption().line_height / 2.0))
 }
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
@@ -357,7 +365,7 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
             open_drive(s, open.clone());
             tx.blur();
         });
-    sidebar_row = with_glyph(sidebar_row, s, k, icon);
+    sidebar_row = with_centered_glyph(sidebar_row, s, k, icon, selected);
     if drive.can_eject() && mounted {
         let target = drive.clone();
         sidebar_row = sidebar_row.trailing(

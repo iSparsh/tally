@@ -26,6 +26,8 @@ const RECENT_FOLDERS: usize = 10;
 const PATH_SUGGESTIONS: usize = 8;
 const PANEL_WIDTH: f32 = 680.0;
 const SCOPE_HEIGHT: f32 = 30.0;
+const LIST_PAD_LEADING: f32 = 6.0;
+const LIST_PAD_TRAILING: f32 = 16.0;
 const LIST_PAD_BOTTOM: f32 = 12.0;
 const PANEL_MAX_HEIGHT: f32 = 600.0;
 const ROW_HEIGHT: f32 = 32.0;
@@ -667,9 +669,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted),
         )
-        .child(
-            icon(&crate::lucide::CHEVRONS_UP_DOWN, 12.0).color(k.c.icon_faint),
-        );
+        .child(icon(&crate::lucide::CHEVRONS_UP_DOWN, 12.0).color(k.c.icon_faint));
     let mut field = TextInput::new(&palette.edit)
         .plain()
         .width(None)
@@ -705,7 +705,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
     let head = if searching { head.child(scope) } else { head };
     let mut list = col()
         .w_full()
-        .px(6.0)
+        .pl(LIST_PAD_LEADING)
+        .pr(LIST_PAD_TRAILING)
         .pb(LIST_PAD_BOTTOM)
         .gap(1.0)
         .scroll(ScrollSpec {
@@ -745,9 +746,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
                 let query = palette.edit.text.clone();
                 move |s: &mut Ui, tx: &mut Tx| run_match(s, tx, &query, mode, index)
             })
-            .children(matches!(item.entry, Entry::Setting(_)).then(|| {
-                icon(&crate::lucide::SETTINGS, 16.0).color(k.c.icon_muted)
-            }))
+            .children(
+                matches!(item.entry, Entry::Setting(_))
+                    .then(|| icon(&crate::lucide::SETTINGS, 16.0).color(k.c.icon_muted)),
+            )
             .child(
                 text(item.label.clone())
                     .font(k.ty.ui_compact)

@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
+use crate::lucide;
 use rune::{El, Icon, PointerPress};
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuEntry, MenuItem,
 };
-use crate::lucide;
 
 use tally_core::entry::{GroupKey, SortKey};
 use tally_core::location::Location;
@@ -20,7 +20,6 @@ pub struct Menus {
     pub main_open: bool,
     pub display_open: bool,
     pub sort_sub_open: bool,
-    pub copy_sub_open: bool,
     pub group_sub_open: bool,
 }
 
@@ -32,9 +31,15 @@ pub fn view_icon(view: tally_core::config::ViewMode) -> &'static Icon {
     }
 }
 
+static NO_ICON: Icon = Icon::svg(
+    "tally-no-icon",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"/>"#,
+);
+
 fn menu_icon(label: &str) -> Option<&'static Icon> {
     Some(match label {
-        "Open" | "Mount" => &lucide::CORNER_DOWN_LEFT,
+        "Open" => &NO_ICON,
+        "Mount" => &lucide::CORNER_DOWN_LEFT,
         "Browse Archive" => &lucide::ARCHIVE,
         "Unlock" => &lucide::LOCK,
         "Quick Look" => &lucide::EYE,
@@ -42,8 +47,7 @@ fn menu_icon(label: &str) -> Option<&'static Icon> {
         "Show in Containing Folder" => &lucide::FOLDER,
         "Cut" => &lucide::SCISSORS,
         "Copy" => &lucide::COPY,
-        "Copy Path" => &lucide::COPY,
-        "Copy As" => &lucide::COPY,
+        "Copy Path" => &lucide::CLIPBOARD,
         "Copy Name" => &lucide::TYPE,
         "Copy URI" => &lucide::GLOBE,
         "Paste" => &lucide::ARROW_DOWN_TO_LINE,
@@ -73,7 +77,7 @@ fn menu_icon(label: &str) -> Option<&'static Icon> {
         "Grid" => &lucide::LAYOUT_GRID,
         "List" => &lucide::LIST,
         "Columns" => &lucide::COLUMNS_3,
-        "Sort by" => &lucide::SLIDERS_HORIZONTAL,
+        "Sort by" => &lucide::ARROW_UP_DOWN,
         "Group by" => &lucide::GROUP,
         "Folders first" => &lucide::FOLDER,
         "Hidden last" => &lucide::EYE_OFF,
@@ -453,7 +457,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
     menu.build(k, layer);
 }
 
-fn copy_as_entries(icons_on: bool) -> Vec<MenuEntry> {
+fn copy_as_items(icons_on: bool) -> Vec<MenuItem> {
     let copy = |s: &mut Ui, tx: &mut rune::Tx, f: fn(&std::path::Path) -> Option<String>| {
         let text = actions::selected_paths(s)
             .iter()
@@ -464,25 +468,19 @@ fn copy_as_entries(icons_on: bool) -> Vec<MenuEntry> {
         s.context_menu = None;
     };
     vec![
-        MenuEntry::item(
-            menu_item(icons_on, "Copy Path")
-                .shortcut("Ctrl+Alt+C")
-                .on_select_tx(move |s: &mut Ui, tx| copy(s, tx, |p| Some(p.display().to_string()))),
-        ),
-        MenuEntry::item(
-            menu_item(icons_on, "Copy Name").on_select_tx(move |s: &mut Ui, tx| {
-                copy(s, tx, |p| {
-                    p.file_name().map(|n| n.to_string_lossy().into_owned())
-                })
+        menu_item(icons_on, "Copy Path")
+            .shortcut("Ctrl+Alt+C")
+            .on_select_tx(move |s: &mut Ui, tx| copy(s, tx, |p| Some(p.display().to_string()))),
+        menu_item(icons_on, "Copy Name").on_select_tx(move |s: &mut Ui, tx| {
+            copy(s, tx, |p| {
+                p.file_name().map(|n| n.to_string_lossy().into_owned())
+            })
+        }),
+        menu_item(icons_on, "Copy URI")
+            .shortcut("Ctrl+Alt+U")
+            .on_select_tx(move |s: &mut Ui, tx| {
+                copy(s, tx, |p| Some(tally_core::location::file_uri(p)))
             }),
-        ),
-        MenuEntry::item(
-            menu_item(icons_on, "Copy URI")
-                .shortcut("Ctrl+Alt+U")
-                .on_select_tx(move |s: &mut Ui, tx| {
-                    copy(s, tx, |p| Some(tally_core::location::file_uri(p)))
-                }),
-        ),
     ]
 }
 
@@ -506,7 +504,6 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         .inner_border(0.0)
         .on_close(|s: &mut Ui| {
             s.context_menu = None;
-            s.menus.copy_sub_open = false;
         });
     if let Some(path) = target.clone() {
         let entry = s.pane().entry(&path).cloned();
@@ -662,12 +659,11 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         actions::copy_selection_tx(s, false, tx);
                         s.context_menu = None;
                     },
-                ))
-                .item(
-                    menu_item(icons_on, "Copy As")
-                        .submenu(copy_as_entries(icons_on), s.menus.copy_sub_open)
-                        .on_submenu(|s: &mut Ui, open| s.menus.copy_sub_open = open),
-                )
+                ));
+            for item in copy_as_items(icons_on) {
+                menu = menu.item(item);
+            }
+            menu = menu
                 .separator()
                 .item(
                     menu_item(icons_on, "Rename")
@@ -770,7 +766,6 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             s.context_menu = None;
                         }),
                 )
-                .separator()
                 .item(
                     menu_item(icons_on, "Delete Permanently")
                         .danger(true)

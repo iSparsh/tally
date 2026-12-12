@@ -18,8 +18,8 @@ const FACT_LABEL_W: f32 = 88.0;
 const PAD: f32 = 16.0;
 const HERO_ICON: f32 = 96.0;
 const HERO_HEIGHT: f32 = 112.0;
-const STACK_ICON: f32 = 64.0;
-const STACK_STEP: f32 = 8.0;
+const STACK_ICON: f32 = 72.0;
+const STACK_STEP: f32 = 14.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
@@ -89,24 +89,15 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     .sum(),
             ));
         }
-        body = body.child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .center()
-                .gap(8.0)
-                .child(stack)
-                .child(
-                    text(format!("{} items selected", selected.len()))
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
-                )
-                .child(
-                    text(summary.join(" · "))
-                        .font(k.ty.text_small)
-                        .color(k.c.text_muted),
-                ),
-        );
+        body = body.child(scroll_body(
+            hero(
+                k,
+                icon_card(stack),
+                &format!("{} items selected", selected.len()),
+                summary.join(" · "),
+            ),
+            Vec::new(),
+        ));
         return body;
     }
     let Some(entry) = entry else {

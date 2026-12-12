@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::lucide;
 use rune::{
     Cx, El, Key, KeyEvent, ScrollSpec, Shortcut, ShortcutError, TextEdit, TextStyle, Tx, col, el,
     row, text,
@@ -9,7 +10,6 @@ use rune_kit::{
     SegmentedControl, ShortcutRecorderState, Slider, State, Switch, TextInput, headless,
     shortcut_rejection_message,
 };
-use crate::lucide;
 
 use tally_core::config::{
     ActivationMode, ColorScheme, Config, DateFormat, Density, DropAction, FilenameTruncation,
@@ -1828,20 +1828,19 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             );
         }
         if recorder.is_recording() && recorder.rejection().is_none() {
-            control = control.child(
-                row()
-                    .key(format!("clear-hint-{}", command.id))
-                    .gap(4.0)
-                    .mr(4.0)
-                    .items_center()
-                    .child(crate::keycaps::cap(
-                        k,
-                        "⌫",
-                        crate::keycaps::KeySize::Small,
-                        false,
-                    ))
-                    .child(text("Clear").font(k.ty.text_xsmall).color(k.c.text_muted)),
-            );
+            control = control
+                .child(recorder_hint(
+                    k,
+                    format!("clear-hint-{}", command.id),
+                    "⌫",
+                    "Clear",
+                ))
+                .child(recorder_hint(
+                    k,
+                    format!("cancel-hint-{}", command.id),
+                    "Esc",
+                    "Cancel",
+                ));
         }
         control = control.child(recorder_el);
         if saved {
@@ -2511,4 +2510,23 @@ fn accent_swatches(config: &Config, k: &Kit, dark: bool) -> El {
         );
     }
     row
+}
+
+fn recorder_hint(k: &Kit, key: String, cap: &str, label: &str) -> El {
+    row()
+        .key(key)
+        .gap(4.0)
+        .mr(4.0)
+        .items_center()
+        .child(crate::keycaps::cap(
+            k,
+            cap,
+            crate::keycaps::KeySize::Small,
+            false,
+        ))
+        .child(
+            text(label.to_owned())
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted),
+        )
 }

@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 
+use crate::lucide;
 use rune::{Cx, El, Key, KeyEvent, ScrollSpec, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, Callout, Checkbox, DescriptionList, Dialog, Kit, ListRow,
     SegmentedControl, TextInput,
 };
-use crate::lucide;
 use rune_theme_opencode::file_icons;
 
 use tally_core::archive::{ArchiveFormat, Compression};
