@@ -59,50 +59,29 @@ pub fn job_phase(job: &JobView, cancelling: bool) -> JobPhase {
         return JobPhase::Cancelling;
     }
     let p = &job.progress;
-    let bytes_finishing = p.total_bytes > 0 && p.done_bytes >= p.total_bytes;
-    let items_finishing = p.total_bytes == 0 && p.total_items > 0 && p.done_items >= p.total_items;
+    let (done, total) = if p.total_bytes > 0 {
+        (p.done_bytes, p.total_bytes)
+    } else {
+        (p.done_items, p.total_items)
+    };
+    let progress = running_progress(done, total);
     if job.paused {
-        let (fraction, percent) = if p.total_bytes > 0 {
-            let pct = ((p.done_bytes.saturating_mul(100)) / p.total_bytes)
-                .min(u64::from(MAX_RUNNING_PERCENT)) as u8;
-            let frac = (p.done_bytes as f64 / p.total_bytes as f64)
-                .clamp(0.0, f64::from(MAX_RUNNING_FRACTION)) as f32;
-            (Some(frac), Some(pct))
-        } else if p.total_items > 0 {
-            let pct = ((p.done_items.saturating_mul(100)) / p.total_items)
-                .min(u64::from(MAX_RUNNING_PERCENT)) as u8;
-            let frac = (p.done_items as f64 / p.total_items as f64)
-                .clamp(0.0, f64::from(MAX_RUNNING_FRACTION)) as f32;
-            (Some(frac), Some(pct))
-        } else {
-            (None, None)
-        };
+        let (fraction, percent) = progress.unzip();
         return JobPhase::Paused { fraction, percent };
     }
-    if bytes_finishing || items_finishing {
-        return JobPhase::Finishing;
+    match progress {
+        None => JobPhase::Preparing,
+        Some(_) if done >= total => JobPhase::Finishing,
+        Some((fraction, percent)) => JobPhase::Running { fraction, percent },
     }
-    if p.total_bytes > 0 {
-        let pct = ((p.done_bytes.saturating_mul(100)) / p.total_bytes)
-            .min(u64::from(MAX_RUNNING_PERCENT)) as u8;
-        let frac = (p.done_bytes as f64 / p.total_bytes as f64)
-            .clamp(0.0, f64::from(MAX_RUNNING_FRACTION)) as f32;
-        return JobPhase::Running {
-            fraction: frac,
-            percent: pct,
-        };
-    }
-    if p.total_items > 0 {
-        let pct = ((p.done_items.saturating_mul(100)) / p.total_items)
-            .min(u64::from(MAX_RUNNING_PERCENT)) as u8;
-        let frac = (p.done_items as f64 / p.total_items as f64)
-            .clamp(0.0, f64::from(MAX_RUNNING_FRACTION)) as f32;
-        return JobPhase::Running {
-            fraction: frac,
-            percent: pct,
-        };
-    }
-    JobPhase::Preparing
+}
+
+fn running_progress(done: u64, total: u64) -> Option<(f32, u8)> {
+    let percent = (u128::from(done) * 100)
+        .checked_div(u128::from(total))?
+        .min(u128::from(MAX_RUNNING_PERCENT)) as u8;
+    let fraction = (done as f64 / total as f64).min(f64::from(MAX_RUNNING_FRACTION)) as f32;
+    Some((fraction, percent))
 }
 
 pub fn progress_bar_value(phase: JobPhase) -> Option<f32> {
@@ -304,16 +283,10 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
         ("Paused".into(), None)
     } else if all_finishing {
         ("Finishing…".into(), None)
-    } else if all_known_bytes && total_bytes > 0 {
-        if done_bytes >= total_bytes {
-            ("Finishing…".into(), None)
-        } else {
-            let pct = ((done_bytes.saturating_mul(100)) / total_bytes)
-                .min(u64::from(MAX_RUNNING_PERCENT)) as u8;
-            let frac = (done_bytes as f64 / total_bytes as f64)
-                .clamp(0.0, f64::from(MAX_RUNNING_FRACTION)) as f32;
-            (format!("{pct}%"), Some(frac))
-        }
+    } else if all_known_bytes
+        && let Some((fraction, percent)) = running_progress(done_bytes, total_bytes)
+    {
+        (format!("{percent}%"), Some(fraction))
     } else {
         ("Running…".into(), None)
     };
@@ -534,23 +507,14 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     .build(k),
                 );
             item = item.child(controls);
-        } else if let Some(report) = &job.report
-            && !report.failed.is_empty()
-        {
-            let label = job.label.clone();
-            let report = report.clone();
+        } else if let Some(diagnostic) = job.diagnostic.clone() {
             item = item.child(
                 row().justify_end().child(
                     Button::new("More Info")
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut Ui| {
-                            let diagnostic = crate::diagnostics::ErrorReport::from_op_report(
-                                &label,
-                                &report,
-                                Some(&s.pane().location),
-                            );
-                            actions::open_error_report(s, diagnostic);
+                            actions::open_error_report(s, diagnostic.clone());
                         })
                         .build(k),
                 ),
@@ -596,7 +560,7 @@ mod tests {
             },
             running: true,
             paused: false,
-            report: None,
+            ..Default::default()
         }
     }
 

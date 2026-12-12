@@ -240,6 +240,8 @@ pub struct JobView {
     pub running: bool,
     pub paused: bool,
     pub report: Option<OpReport>,
+    pub origin: Option<Location>,
+    pub diagnostic: Option<crate::diagnostics::ErrorReport>,
 }
 
 struct ThumbJob {

@@ -770,6 +770,8 @@ pub fn track_job(ui: &mut Ui, id: u64, label: &str) {
         running: true,
         paused: false,
         report: None,
+        origin: Some(ui.pane().location.clone()),
+        diagnostic: None,
     });
     trim_jobs(&mut ui.jobs);
 }
@@ -879,9 +881,13 @@ pub fn error_for_drive(
     error_toast(ui, report);
 }
 
-pub fn error_for_op(ui: &mut Ui, label: &str, report: &tally_core::operations::OpReport) {
-    let diagnostic =
-        crate::diagnostics::ErrorReport::from_op_report(label, report, Some(&ui.pane().location));
+pub fn error_for_op(ui: &mut Ui, id: u64, label: &str, report: &tally_core::operations::OpReport) {
+    let job = ui.jobs.iter_mut().find(|j| j.id == id);
+    let origin = job.as_ref().and_then(|j| j.origin.as_ref());
+    let diagnostic = crate::diagnostics::ErrorReport::from_op_report(label, report, origin);
+    if let Some(job) = job {
+        job.diagnostic = Some(diagnostic.clone());
+    }
     error_toast(ui, diagnostic);
 }
 
@@ -1177,7 +1183,7 @@ fn queue_removal(ui: &mut Ui, request: crate::services::Removal) {
     }
     if let Err(error) = ui.services.submit_removal(ui.id, request) {
         ui.drive_busy.remove(&key);
-        toast(ui, "Could not queue removal", Some(error));
+        error_for_drive(ui, "Could not queue removal", &key, "", error, "Remove");
     }
 }
 

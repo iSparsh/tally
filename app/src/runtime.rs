@@ -487,10 +487,13 @@ fn handle_event(
         crate::services::Event::EjectCheck { drive, result } => {
             s.drive_busy.remove(&drive.device);
             if s.dialog.is_some() {
-                actions::toast(
+                actions::error_for_drive(
                     s,
                     "Could not confirm removal",
-                    Some("Close the open dialog and try again.".into()),
+                    &drive.device,
+                    &drive.name,
+                    "Close the open dialog and try again.",
+                    "Eject",
                 );
                 return;
             }
@@ -652,7 +655,7 @@ fn handle_event(
                 }
                 actions::trim_jobs(&mut s.jobs);
                 if failed {
-                    actions::error_for_op(s, &label, &report);
+                    actions::error_for_op(s, id, &label, &report);
                 }
                 if let Some(first) = report.trashed.first() {
                     let text = match report.trashed.len() {

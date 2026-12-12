@@ -92,9 +92,7 @@ impl ErrorReport {
             self.hidden_items += 1;
             return;
         }
-        let path = path
-            .map(|p| sanitize_path(p))
-            .filter(|value| !value.is_empty());
+        let path = path.map(sanitize_path).filter(|value| !value.is_empty());
         let message = sanitize_text(&message.into());
         self.items.push(ErrorItem { path, message });
     }
@@ -117,6 +115,7 @@ impl ErrorReport {
             format!("{label}: {count} items failed")
         };
         let summary = match report.failed.first() {
+            Some((path, err)) if path.as_os_str().is_empty() => err.clone(),
             Some((path, err)) if count == 1 => format!("{}: {err}", path.display()),
             Some((path, err)) => format!(
                 "{}: {err} (and {} more)",

@@ -750,7 +750,7 @@ pub fn disconnect(s: &mut Ui, uri: String) {
         .submit_removal(s.id, crate::services::Removal::Disconnect(uri.clone()))
     {
         s.remote_busy.remove(&uri);
-        actions::toast(s, "Could not disconnect", Some(error));
+        actions::error_for_remote(s, "Could not disconnect", &uri, error, "Disconnect");
     }
 }
 

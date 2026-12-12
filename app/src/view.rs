@@ -814,7 +814,7 @@ mod ui_feedback_tests {
             },
             running: true,
             paused: false,
-            report: None,
+            ..Default::default()
         });
         rt.frame(0.0);
 
@@ -875,7 +875,7 @@ mod ui_feedback_tests {
             },
             running: true,
             paused: false,
-            report: None,
+            ..Default::default()
         });
         rt.frame(0.0);
 
@@ -905,7 +905,7 @@ mod ui_feedback_tests {
             "Read-only file system".into(),
         ));
         rt.update(move |s, _| {
-            actions::error_for_op(s, "Copy", &report);
+            actions::error_for_op(s, 42, "Copy", &report);
         });
         rt.frame(0.1);
         let more_info = rt
