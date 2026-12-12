@@ -551,12 +551,7 @@ fn move_restored(trashed: &Path, original: &Path, device: Option<u64>) -> Result
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let target_fd = openat(
-        rustix::fs::CWD,
-        target_parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
+    let target_fd = open_dir_chain(target_parent)?;
     if let Some(device) = device {
         anyhow::ensure!(
             fstat(&target_fd)?.st_dev == device,
@@ -583,6 +578,21 @@ fn move_restored(trashed: &Path, original: &Path, device: Option<u64>) -> Result
         }
     }
     Err(last)
+}
+
+fn open_dir_chain(path: &Path) -> io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut fd = openat(CWD, Path::new("/"), flags, Mode::empty())?;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => fd = openat(&fd, name, flags, Mode::empty())?,
+            _ => return Err(io::Error::other("invalid original path")),
+        }
+    }
+    Ok(fd)
 }
 
 fn create_parent_chain(path: &Path) -> Result<()> {
@@ -1243,6 +1253,56 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path().join("first")).unwrap(), "one");
         assert!(second.trashed_path.exists());
         assert!(!dir.path().join("second").exists());
+    }
+
+    #[test]
+    fn a_restore_that_cannot_recreate_its_folder_keeps_the_item_trashed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trash");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("info")).unwrap();
+        let folder = dir.path().join("Documents");
+        fs::create_dir(&folder).unwrap();
+        let source = folder.join("note.txt");
+        fs::write(&source, "data").unwrap();
+        let item = trash_one_at(&source, &root).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+        let report = restore_items(std::slice::from_ref(&item), &OpContext::default());
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.failed.len(), 1);
+        assert!(item.trashed_path.exists());
+        assert!(item.info_path.exists());
+        assert!(!source.exists());
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_failed_bulk_restore_returns_moved_items_to_the_trash() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trash");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("info")).unwrap();
+        let open = dir.path().join("open");
+        let locked = dir.path().join("locked");
+        fs::create_dir(&open).unwrap();
+        fs::create_dir(&locked).unwrap();
+        let first = open.join("first");
+        let second = locked.join("second");
+        fs::write(&first, "one").unwrap();
+        fs::write(&second, "two").unwrap();
+        let first = trash_one_at(&first, &root).unwrap();
+        let second = trash_one_at(&second, &root).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(restore(&[first.clone(), second.clone()]).is_err());
+        assert!(first.trashed_path.exists());
+        assert!(second.trashed_path.exists());
+        assert!(first.info_path.exists());
+        assert!(second.info_path.exists());
+        assert!(!open.join("first").exists());
+        assert!(!locked.join("second").exists());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
