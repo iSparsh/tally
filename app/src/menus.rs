@@ -753,19 +753,19 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     actions::open_with_dialog(s);
                     s.context_menu = None;
                 }));
-            if is_dir && s.chooser.is_none() {
+            if s.chooser.is_none()
+                && let Some(folder) = entry
+                    .as_ref()
+                    .and_then(|e| actions::folder_location(&s.pane().location, e))
+            {
                 menu = menu
                     .item(
                         menu_item(icons_on, "Open in New Tab")
                             .shortcut("Ctrl+Return")
                             .on_select({
-                                let path = path.clone();
+                                let folder = folder.clone();
                                 move |s: &mut Ui| {
-                                    actions::open_in_new_tab(
-                                        s,
-                                        tally_core::location::Location::local(path.clone()),
-                                        false,
-                                    );
+                                    actions::open_in_new_tab(s, folder.clone(), false);
                                     s.context_menu = None;
                                 }
                             }),
@@ -774,9 +774,9 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         menu_item(icons_on, "Open in Split View")
                             .shortcut("Ctrl+Alt+Return")
                             .on_select({
-                                let path = path.clone();
+                                let folder = folder.clone();
                                 move |s: &mut Ui| {
-                                    actions::open_in_other_pane(s, Location::local(path.clone()));
+                                    actions::open_in_other_pane(s, folder.clone());
                                     s.context_menu = None;
                                 }
                             }),
@@ -785,12 +785,9 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         menu_item(icons_on, "Open in New Window")
                             .shortcut("Shift+Return")
                             .on_select({
-                                let path = path.clone();
+                                let folder = folder.clone();
                                 move |s: &mut Ui| {
-                                    actions::new_window(
-                                        s,
-                                        tally_core::location::Location::local(path.clone()),
-                                    );
+                                    actions::new_window(s, folder.clone());
                                     s.context_menu = None;
                                 }
                             }),

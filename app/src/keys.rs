@@ -1,6 +1,5 @@
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use tally_core::config::ViewMode;
-use tally_core::location::Location;
 
 use crate::actions;
 use crate::state::{CursorMove, FocusArea, Ui};
@@ -254,16 +253,6 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 actions::go_home(s);
                 return true;
             }
-            Key::Enter => {
-                if mods.ctrl {
-                    if let Some(path) = s.pane().cursor.clone() {
-                        actions::open_in_other_pane(s, Location::local(path));
-                    }
-                } else if let Some(path) = s.pane().cursor.clone() {
-                    actions::open_properties(s, path);
-                }
-                return true;
-            }
             Key::Text(t) if t.chars().next().is_some_and(|c| c.is_ascii_digit()) => {
                 let n = t.chars().next().unwrap().to_digit(10).unwrap_or(0) as usize;
                 if n >= 1 && n <= s.tabs.len() {
@@ -287,16 +276,22 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Enter => {
             if let Some(path) = s.pane().cursor.clone() {
-                if mods.ctrl && mods.alt {
-                    actions::open_in_other_pane(s, Location::local(path));
-                } else if mods.shift && mods.ctrl {
-                    actions::open_in_new_tab(s, Location::local(path), true);
-                } else if mods.shift {
-                    actions::new_window(s, Location::local(path));
-                } else if mods.ctrl {
-                    actions::open_in_new_tab(s, Location::local(path), false);
-                } else if mods.alt {
+                if mods.alt && !mods.ctrl {
                     actions::open_properties(s, path);
+                } else if mods.ctrl || mods.shift {
+                    if let Some(folder) = s
+                        .pane()
+                        .entry(&path)
+                        .and_then(|entry| actions::folder_location(&s.pane().location, entry))
+                    {
+                        if mods.alt {
+                            actions::open_in_other_pane(s, folder);
+                        } else if mods.ctrl {
+                            actions::open_in_new_tab(s, folder, mods.shift);
+                        } else {
+                            actions::new_window(s, folder);
+                        }
+                    }
                 } else if matches!(s.pane().view, ViewMode::Miller)
                     && s.pane().entry(&path).is_some_and(|e| e.is_dir_like())
                 {
