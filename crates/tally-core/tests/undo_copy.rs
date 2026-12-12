@@ -4,8 +4,20 @@ use tally_core::operations::{self, HistoryAction, OpContext};
 
 #[test]
 fn copy_undo_and_redo_follow_the_published_destination() {
-    let trash = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("TALLY_TRASH_DIR", trash.path()) };
+    if std::env::var_os("TALLY_UNDO_FIXTURE").is_none() {
+        let trash = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "copy_undo_and_redo_follow_the_published_destination",
+            ])
+            .env("TALLY_UNDO_FIXTURE", "1")
+            .env("TALLY_TRASH_DIR", trash.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     file_round_trip();
     partial_round_trip();
 }
