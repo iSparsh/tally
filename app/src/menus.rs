@@ -316,33 +316,36 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .inner_border(0.0)
         .min_width(220.0)
         .on_close(|s: &mut Ui| s.menus.main_open = false);
+    if s.chooser.is_none() {
+        menu = menu
+            .item(
+                menu_item(icons_on, "New tab")
+                    .shortcut("Ctrl+T")
+                    .on_select(|s: &mut Ui| {
+                        let location = s.pane().location.clone();
+                        s.add_tab(location);
+                        s.menus.main_open = false;
+                    }),
+            )
+            .item(
+                menu_item(icons_on, "New window")
+                    .shortcut("Ctrl+N")
+                    .on_select(|s: &mut Ui| {
+                        s.menus.main_open = false;
+                        actions::new_window(s, s.pane().location.clone());
+                    }),
+            )
+            .item(
+                menu_item(icons_on, "Split view")
+                    .shortcut("F3")
+                    .on_select(|s: &mut Ui| {
+                        s.toggle_split();
+                        s.menus.main_open = false;
+                    }),
+            )
+            .separator();
+    }
     menu = menu
-        .item(
-            menu_item(icons_on, "New tab")
-                .shortcut("Ctrl+T")
-                .on_select(|s: &mut Ui| {
-                    let location = s.pane().location.clone();
-                    s.add_tab(location);
-                    s.menus.main_open = false;
-                }),
-        )
-        .item(
-            menu_item(icons_on, "New window")
-                .shortcut("Ctrl+N")
-                .on_select(|s: &mut Ui| {
-                    s.menus.main_open = false;
-                    actions::new_window(s, s.pane().location.clone());
-                }),
-        )
-        .item(
-            menu_item(icons_on, "Split view")
-                .shortcut("F3")
-                .on_select(|s: &mut Ui| {
-                    s.toggle_split();
-                    s.menus.main_open = false;
-                }),
-        )
-        .separator()
         .item(
             menu_item(icons_on, "Search files…")
                 .shortcut("Ctrl+F")
@@ -750,7 +753,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     actions::open_with_dialog(s);
                     s.context_menu = None;
                 }));
-            if is_dir {
+            if is_dir && s.chooser.is_none() {
                 menu = menu
                     .item(
                         menu_item(icons_on, "Open in New Tab")

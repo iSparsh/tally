@@ -11,7 +11,6 @@ use crate::state::{Dialog, DropSite, SpringTarget, Ui};
 
 const ROW_HEIGHT: f32 = 32.0;
 const DRIVE_ROW_HEIGHT: f32 = 44.0;
-const TRASH_KEY: &str = "trash";
 const ICON_SIZE: f32 = 16.0;
 
 #[derive(Clone, Copy)]
@@ -81,6 +80,16 @@ fn section(s: &Ui, title: &str, key: &'static str) -> SidebarSection {
         })
 }
 
+fn spring_section(s: &Ui, key: &'static str, section: SidebarSection, k: &Kit) -> El {
+    let el = section.build(k);
+    if !s.collapsed_sections.contains(key) {
+        return el;
+    }
+    el.on_drop_hover_within(move |s: &mut Ui, over, tx| {
+        actions::spring_hover(s, SpringTarget::Section(key), over, tx)
+    })
+}
+
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = crate::view::kit_for(s, cx);
     let config = s.services.config();
@@ -137,7 +146,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         current,
         ROW_HEIGHT,
     ));
-    sidebar = sidebar.section(places);
+    sidebar = sidebar.child(spring_section(s, "places", places, k));
 
     if config.appearance.sidebar_tree
         && let Some(_tree) = &s.folder_tree
@@ -156,7 +165,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .h(280.0)
         .w_full();
         let section = section(s, "Folders", "folders").row(tree_el);
-        sidebar = sidebar.section(section);
+        sidebar = sidebar.child(spring_section(s, "folders", section, k));
     }
 
     if !s.bookmarks.is_empty() {
@@ -173,7 +182,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 ROW_HEIGHT,
             ));
         }
-        sidebar = sidebar.section(pins);
+        sidebar = sidebar.child(spring_section(s, "pins", pins, k));
     }
 
     let listed: Vec<&Drive> = s
@@ -186,7 +195,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         for drive in listed {
             drives = drives.row(drive_row(k, s, drive, current));
         }
-        sidebar = sidebar.section(drives);
+        sidebar = sidebar.child(spring_section(s, "drives", drives, k));
     }
 
     if config.appearance.show_network {
@@ -226,7 +235,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     .key(format!("mount-{uri}")),
             );
         }
-        sidebar = sidebar.section(remote);
+        sidebar = sidebar.child(spring_section(s, "remote", remote, k));
     }
 
     col()
@@ -305,44 +314,37 @@ enum DropTarget {
 }
 
 fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
-    let spring = match &target {
-        DropTarget::None => return row,
-        DropTarget::Trash => SpringTarget::Section(TRASH_KEY.into()),
-        DropTarget::Folder(path) => SpringTarget::Folder(path.clone(), DropSite::Sidebar),
-    };
-    let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
-    let hover = spring.clone();
-    let feedback = match &target {
-        DropTarget::Folder(path) => Some(path.clone()),
-        _ => None,
-    };
-    let row = match &target {
+    match &target {
+        DropTarget::None => row,
+        DropTarget::Trash => row
+            .on_drop_files(|s: &mut Ui, files, _| actions::drop_to_trash(s, files))
+            .drop_feedback(|_: &Ui, _| DropFeedback::new(Some(rune::DragOperation::Move))),
         DropTarget::Folder(path) => {
+            let spring = SpringTarget::Folder(path.clone(), DropSite::Sidebar);
+            let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
+            let hover = spring;
             let path = path.clone();
             let refuse = path.clone();
-            row.accepts_drag(move |_: &Ui, paths| {
-                !paths
-                    .iter()
-                    .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
-            })
-            .on_drop_files(move |s: &mut Ui, files, tx| {
-                actions::drop_into(s, path.clone(), files, tx.drag_mods())
-            })
+            let feedback = path.clone();
+            let row = row
+                .accepts_drag(move |_: &Ui, paths| {
+                    !paths
+                        .iter()
+                        .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
+                })
+                .on_drop_files(move |s: &mut Ui, files, tx| {
+                    actions::drop_into(s, path.clone(), files, tx.drag_mods())
+                })
+                .on_drop_hover(move |s: &mut Ui, over, tx| {
+                    actions::spring_hover(s, hover.clone(), over, tx)
+                })
+                .drop_feedback(move |s: &Ui, info| actions::drop_feedback(s, &feedback, info));
+            if hot {
+                row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
+            } else {
+                row
+            }
         }
-        _ => row.on_drop_files(|s: &mut Ui, files, _| actions::drop_to_trash(s, files)),
-    };
-    let row = row
-        .on_drop_hover(move |s: &mut Ui, over, tx| {
-            actions::spring_hover(s, hover.clone(), over, tx)
-        })
-        .drop_feedback(move |s: &Ui, info| match &feedback {
-            Some(dest) => actions::drop_feedback(s, dest, info),
-            None => DropFeedback::new(Some(rune::DragOperation::Move)),
-        });
-    if hot {
-        row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
-    } else {
-        row
     }
 }
 

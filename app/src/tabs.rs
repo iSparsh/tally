@@ -327,9 +327,9 @@ pub fn pane_grip(header: El, pane: usize) -> El {
                         s.move_pane_to_new_tab(tab, dragged.pane, at);
                     } else if !inside_window(s, Some(point))
                         && !s.services.config().general.single_window
-                        && let Some(location) = s.take_pane(tab, dragged.pane)
+                        && let Some(pane) = s.take_pane(tab, dragged.pane)
                     {
-                        crate::windows::open_new_window(s, location);
+                        crate::windows::open_pane_window(s, &pane);
                     }
                 }
             }

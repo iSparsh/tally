@@ -101,14 +101,12 @@ fn quit_chooser(s: &mut Ui, _tx: &mut rune::Tx) {
 
 pub fn open_tab_window(s: &Ui, tab: &crate::state::Tab) {
     let key = format!("tally-window-{}", s.services.registry.next_id());
-    let mut state = Ui::new(Some(tab.panes[0].location.clone()), None);
-    if let Some(second) = tab.panes.get(1) {
-        state.toggle_split();
-        state.navigate(second.location.clone());
-        state.tab_mut().active = tab.active;
-        state.tab_mut().split_ratio = tab.split_ratio;
-    }
-    let _ = rune::open_window(window_spec(key, state));
+    let _ = rune::open_window(window_spec(key, Ui::detached_tab(tab)));
+}
+
+pub fn open_pane_window(s: &Ui, pane: &crate::state::Pane) {
+    let key = format!("tally-window-{}", s.services.registry.next_id());
+    let _ = rune::open_window(window_spec(key, Ui::detached_pane(pane)));
 }
 
 pub fn open_new_window(s: &Ui, location: tally_core::location::Location) {

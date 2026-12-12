@@ -82,6 +82,9 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if s.chooser.is_some() && chooser_reserved(ev) {
+        return true;
+    }
     if any_shortcut_cleared(s, ev, tx) {
         return true;
     }
@@ -168,15 +171,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('w') {
-        if mods.alt {
-            let tab = s.tab_mut();
-            if tab.panes.len() > 1 {
-                tab.panes.truncate(1);
-                tab.active = 0;
-            }
-        } else {
-            actions::run_command(s, "close-tab");
-        }
+        actions::run_command(s, if mods.alt { "close-pane" } else { "close-tab" });
         return true;
     }
     if ev.is_command('n') {
@@ -473,6 +468,16 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => false,
     }
+}
+
+fn chooser_reserved(ev: &KeyEvent) -> bool {
+    let mods = ev.mods;
+    ev.is_command('t')
+        || ev.is_command('w')
+        || (ev.is_command('n') && !mods.shift && !mods.alt)
+        || (mods.ctrl && !mods.alt && matches!(&ev.key, Key::Tab))
+        || matches!(&ev.key, Key::Function(3) | Key::Function(6))
+        || (matches!(&ev.key, Key::Enter) && (mods.shift || mods.ctrl || mods.cmd || mods.alt))
 }
 
 fn typeahead(s: &mut Ui, text: &str) {

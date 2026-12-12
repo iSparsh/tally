@@ -29,7 +29,7 @@ pub struct StatusNote {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpringTarget {
     Folder(PathBuf, DropSite),
-    Section(String),
+    Section(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +184,42 @@ impl Pane {
         };
         pane.rebuild_rows();
         pane
+    }
+
+    pub fn detached(&self, id: u64) -> Pane {
+        Pane {
+            id,
+            location: self.location.clone(),
+            history: self.history.clone(),
+            history_index: self.history_index,
+            entries: Default::default(),
+            order: Default::default(),
+            rows: Default::default(),
+            loading: true,
+            error: None,
+            generation: self.generation + 1,
+            view: self.view,
+            sort: self.sort,
+            group: self.group,
+            show_hidden: self.show_hidden,
+            selection: self.selection.clone(),
+            cursor: self.cursor.clone(),
+            anchor: self.anchor.clone(),
+            scroll_key: format!("pane-{id}-scroll"),
+            filter: self.filter.clone(),
+            search: Default::default(),
+            search_backup: Default::default(),
+            miller: Default::default(),
+            thumbnails: HashMap::new(),
+            folder_sizes: Default::default(),
+            sizes_requested: Default::default(),
+            scroll_to_cursor: false,
+            pending_selection: Vec::new(),
+            archive_password: self.archive_password.clone(),
+            miller_scroll_end: self.miller_scroll_end,
+            miller_active: self.miller_active,
+            miller_pending: None,
+        }
     }
 
     pub fn leave_unmounted(
@@ -804,6 +840,20 @@ impl Tab {
         }
     }
 
+    pub fn detached(&self, window: u64) -> Tab {
+        let panes: Vec<Pane> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| pane.detached(window * 16 + index as u64 + 1))
+            .collect();
+        Tab {
+            active: self.active.min(panes.len().saturating_sub(1)),
+            panes,
+            split_ratio: self.split_ratio,
+        }
+    }
+
     pub fn active_pane(&self) -> &Pane {
         &self.panes[self.active.min(self.panes.len() - 1)]
     }
@@ -1055,7 +1105,6 @@ pub struct Ui {
     pub chooser: Option<ChooserState>,
     pub chooser_request: Option<u64>,
     pub icon_size: Option<f32>,
-    pub sidebar_section_open: HashMap<String, bool>,
     pub spring: Option<(SpringTarget, Instant)>,
     pub dragging: HashSet<PathBuf>,
     pub marquee: Option<crate::marquee::Marquee>,
@@ -1124,10 +1173,6 @@ impl Ui {
             Some(other) => (other, None),
             None => (Location::home(), None),
         };
-        let mut sidebar_section_open = HashMap::new();
-        sidebar_section_open.insert("places".into(), true);
-        sidebar_section_open.insert("drives".into(), true);
-        sidebar_section_open.insert("remote".into(), true);
         let mut pane = Pane::new(id * 16 + 1, location, &config);
         if chooser.is_some() {
             pane.view = config.chooser.view_mode;
@@ -1138,6 +1183,44 @@ impl Ui {
         if let Some(path) = pending_selection {
             pane.pending_selection.push(path);
         }
+        let mut ui = Ui::with_tabs(id, services, &config, chooser, vec![Tab::new(pane)]);
+        ui.start_listing();
+        ui
+    }
+
+    pub fn detached_tab(tab: &Tab) -> Ui {
+        let services = Services::global();
+        let config = services.config();
+        let id = services.registry.next_id();
+        let mut ui = Ui::with_tabs(id, services, &config, None, vec![tab.detached(id)]);
+        ui.load_detached_panes(&config);
+        ui
+    }
+
+    pub fn detached_pane(pane: &Pane) -> Ui {
+        let services = Services::global();
+        let config = services.config();
+        let id = services.registry.next_id();
+        let tab = Tab::new(pane.detached(id * 16 + 1));
+        let mut ui = Ui::with_tabs(id, services, &config, None, vec![tab]);
+        ui.load_detached_panes(&config);
+        ui
+    }
+
+    fn load_detached_panes(&mut self, config: &Config) {
+        for index in 0..self.tab().panes.len() {
+            let id = self.tab().panes[index].id;
+            self.request_listing(id, config);
+        }
+    }
+
+    fn with_tabs(
+        id: u64,
+        services: Arc<Services>,
+        config: &Config,
+        chooser: Option<ChooserState>,
+        tabs: Vec<Tab>,
+    ) -> Ui {
         let chooser_request = chooser.as_ref().map(|c| c.request.id);
         let chooser_mode = chooser.is_some();
         let mut ui = Ui {
@@ -1145,7 +1228,7 @@ impl Ui {
             thumbnail_settings: config.thumbnails.clone(),
             id,
             services,
-            tabs: vec![Tab::new(pane)],
+            tabs,
             active_tab: 0,
             focus: FocusArea::View,
             collapsed_sections: Default::default(),
@@ -1178,7 +1261,6 @@ impl Ui {
             chooser,
             chooser_request,
             icon_size: None,
-            sidebar_section_open,
             spring: None,
             dragging: HashSet::new(),
             marquee: None,
@@ -1213,7 +1295,6 @@ impl Ui {
             ui.preview_open = false;
         }
         ui.update_window_info();
-        ui.start_listing();
         ui
     }
 
@@ -1315,6 +1396,13 @@ impl Ui {
             pane.group = view.group_by;
             pane.show_hidden = view.show_hidden;
         }
+        self.request_listing(pane_id, config);
+    }
+
+    fn request_listing(&mut self, pane_id: u64, config: &Config) {
+        let Some(pane) = self.find_pane_mut(pane_id) else {
+            return;
+        };
         pane.loading = true;
         pane.error = None;
         pane.generation += 1;
@@ -1597,7 +1685,7 @@ impl Ui {
         self.update_window_info();
     }
 
-    pub fn take_pane(&mut self, tab: usize, pane: usize) -> Option<Location> {
+    pub fn take_pane(&mut self, tab: usize, pane: usize) -> Option<Pane> {
         let source = self.tabs.get_mut(tab)?;
         if source.panes.len() < 2 || pane >= source.panes.len() {
             return None;
@@ -1605,7 +1693,7 @@ impl Ui {
         let moved = source.panes.remove(pane);
         source.active = 0;
         self.update_window_info();
-        Some(moved.location)
+        Some(moved)
     }
 
     pub fn move_tab(&mut self, from: usize, to: usize) {
@@ -2326,5 +2414,107 @@ mod chooser_tests {
         );
         assert_eq!(explicit.filters[0].0, "Documents");
         assert_eq!(explicit.filters[1].0, "Images");
+    }
+}
+
+#[cfg(test)]
+mod detach_tests {
+    use super::*;
+    use tally_core::entry::SortKey;
+
+    fn root() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        (dir, root)
+    }
+
+    fn configured_pane(id: u64, root: &Path, name: &str, view: ViewMode, sort: SortKey) -> Pane {
+        let folder = root.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let selected = folder.join("selected.txt");
+        std::fs::write(&selected, "x").unwrap();
+        let mut pane = Pane::new(id, Location::local(folder.clone()), &Config::default());
+        pane.view = view;
+        pane.sort.key = sort;
+        pane.sort.descending = true;
+        pane.group = GroupKey::Type;
+        pane.show_hidden = true;
+        pane.history = vec![
+            Location::local(root.to_path_buf()),
+            Location::local(folder.clone()),
+        ];
+        pane.history_index = 1;
+        pane.entries = vec![Entry::from_path(selected.clone(), true)];
+        pane.select_only(selected);
+        pane.archive_password = Some("secret".into());
+        pane
+    }
+
+    #[test]
+    fn detaching_a_tab_keeps_each_pane_settings_layout_and_archive_access() {
+        let (_dir, root) = root();
+        let first = configured_pane(21, &root, "one", ViewMode::Grid, SortKey::Size);
+        let second = configured_pane(22, &root, "two", ViewMode::Miller, SortKey::Modified);
+        let source = Tab {
+            panes: vec![first, second],
+            active: 1,
+            split_ratio: 0.62,
+        };
+
+        let moved = source.detached(9);
+
+        assert_eq!(moved.panes.len(), 2);
+        assert_eq!(moved.active, 1);
+        assert_eq!(moved.split_ratio, 0.62);
+        assert_eq!(moved.panes[0].id, 9 * 16 + 1);
+        assert_eq!(moved.panes[1].id, 9 * 16 + 2);
+        assert_eq!(source.panes[0].id, 21);
+        assert_eq!(source.panes[1].id, 22);
+        for ((pane, view), sort) in moved
+            .panes
+            .iter()
+            .zip([ViewMode::Grid, ViewMode::Miller])
+            .zip([SortKey::Size, SortKey::Modified])
+        {
+            assert_eq!(pane.view, view);
+            assert_eq!(pane.sort.key, sort);
+            assert!(pane.sort.descending);
+            assert_eq!(pane.group, GroupKey::Type);
+            assert!(pane.show_hidden);
+            assert_eq!(pane.archive_password.as_deref(), Some("secret"));
+            assert!(pane.loading);
+            assert!(pane.entries.is_empty());
+            assert!(pane.order.is_empty());
+            assert!(pane.rows.is_empty());
+            assert!(pane.miller.is_empty());
+            assert!(pane.search.is_none());
+            assert!(pane.folder_sizes.is_empty());
+            assert!(pane.pending_selection.is_empty());
+            assert!(pane.thumbnails.is_empty());
+        }
+        assert_eq!(moved.panes[0].location, source.panes[0].location);
+        assert_eq!(moved.panes[0].history, source.panes[0].history);
+        assert_eq!(moved.panes[0].history_index, 1);
+        assert_eq!(moved.panes[0].selection, source.panes[0].selection);
+        assert_eq!(moved.panes[0].cursor, source.panes[0].cursor);
+        assert_eq!(moved.panes[0].scroll_key, "pane-145-scroll");
+    }
+
+    #[test]
+    fn detaching_a_pane_leaves_the_source_untouched_and_keeps_its_access() {
+        let (_dir, root) = root();
+        let pane = configured_pane(31, &root, "solo", ViewMode::Miller, SortKey::Items);
+
+        let moved = pane.detached(5 * 16 + 1);
+
+        assert_eq!(moved.id, 81);
+        assert_eq!(moved.view, ViewMode::Miller);
+        assert_eq!(moved.sort.key, SortKey::Items);
+        assert_eq!(moved.group, GroupKey::Type);
+        assert!(moved.show_hidden);
+        assert_eq!(moved.archive_password.as_deref(), Some("secret"));
+        assert_eq!(pane.id, 31);
+        assert_eq!(pane.scroll_key, "pane-31-scroll");
+        assert_eq!(pane.archive_password.as_deref(), Some("secret"));
     }
 }

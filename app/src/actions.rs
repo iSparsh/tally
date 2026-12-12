@@ -2002,7 +2002,24 @@ pub fn default_shortcut(id: &str) -> Option<&'static str> {
         .filter(|s| !s.is_empty())
 }
 
+fn browser_command(id: &str) -> bool {
+    matches!(
+        id,
+        "new-tab"
+            | "close-tab"
+            | "next-tab"
+            | "previous-tab"
+            | "split"
+            | "close-pane"
+            | "switch-pane"
+            | "new-window"
+    )
+}
+
 pub fn run_command(ui: &mut Ui, id: &str) {
+    if ui.chooser.is_some() && browser_command(id) {
+        return;
+    }
     {
         let mut state = ui.services.state.lock();
         state.remember_command(id, 8);
@@ -2251,6 +2268,9 @@ pub fn save_layout(ui: &Ui) {
 }
 
 pub fn new_window(ui: &mut Ui, location: Location) {
+    if ui.chooser.is_some() {
+        return;
+    }
     if ui.services.config().general.single_window {
         ui.add_tab(location);
     } else {
@@ -2259,14 +2279,21 @@ pub fn new_window(ui: &mut Ui, location: Location) {
 }
 
 pub fn open_in_other_pane(ui: &mut Ui, location: Location) {
+    if ui.chooser.is_some() {
+        return;
+    }
     if ui.tab().panes.len() == 1 {
         ui.toggle_split();
+    } else {
+        ui.switch_pane();
     }
-    ui.tab_mut().active = (ui.tab().active + 1) % ui.tab().panes.len();
     ui.navigate(location);
 }
 
 pub fn open_in_new_tab(ui: &mut Ui, location: Location, background: bool) {
+    if ui.chooser.is_some() {
+        return;
+    }
     let current = ui.active_tab;
     ui.add_tab(location);
     if background {
@@ -2276,6 +2303,12 @@ pub fn open_in_new_tab(ui: &mut Ui, location: Location, background: bool) {
 }
 
 pub fn spring_hover(s: &mut Ui, target: SpringTarget, over: bool, tx: &mut Tx) {
+    if over
+        && let SpringTarget::Section(key) = &target
+        && !s.collapsed_sections.contains(key)
+    {
+        return;
+    }
     let current = s.spring.as_ref().map(|(t, _)| t);
     if over {
         if current != Some(&target) {
@@ -2316,7 +2349,7 @@ pub fn spring_poll(s: &mut Ui, tx: &mut Tx) -> bool {
             }
         }
         SpringTarget::Section(id) => {
-            s.sidebar_section_open.insert(id, true);
+            s.collapsed_sections.remove(id);
         }
     }
     true
