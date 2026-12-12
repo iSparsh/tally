@@ -16,6 +16,7 @@ use crate::trash::{self, TrashItem};
 
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
 const GIO_CONFLICT_ATTRIBUTES: &str = "standard::type,etag::value,id::file";
+const GIO_DIRECTORY_ATTRIBUTES: &str = "unix::mode,time::modified,time::modified-usec";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictChoice {
@@ -560,7 +561,7 @@ impl<'a> Transfer<'a> {
                 let _ = file.set_modified(time);
             }
             file.set_permissions(fs::Permissions::from_mode(
-                meta.permissions().mode() & 0o777,
+                meta.permissions().mode() & if meta.is_dir() { 0o1777 } else { 0o777 },
             ))?;
             copy_attributes(&original, &file, self.moving)?;
             file.sync_all()
@@ -1450,48 +1451,134 @@ fn gio_path(file: &gio::File) -> PathBuf {
     PathBuf::from(file.uri().as_str())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GioOutcome {
+    Copied,
+    Created,
+}
+
 impl Transfer<'_> {
     fn gio_attempt(
-        &self,
+        &mut self,
         file: &gio::File,
         target: &gio::File,
         overwrite: bool,
-    ) -> Result<bool, gio::glib::Error> {
+    ) -> Result<GioOutcome, gio::glib::Error> {
         let cancel = gio::Cancellable::new();
         let path = gio_path(file);
-        let mut progress = |done: i64, total: i64| {
-            if !self.ctx.wait_here() {
-                cancel.cancel();
+        let mut written = 0;
+        let result = {
+            let mut progress = |done: i64, total: i64| {
+                if !self.ctx.wait_here() {
+                    cancel.cancel();
+                }
+                written = written.max(done.max(0) as u64);
+                self.ctx.report(Progress {
+                    operation: self.report.operation.clone(),
+                    current: path.clone(),
+                    done_bytes: done.max(0) as u64,
+                    total_bytes: total.max(0) as u64,
+                    done_items: self.report.items,
+                    ..Default::default()
+                });
+            };
+            let mut flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
+            if overwrite {
+                flags |= gio::FileCopyFlags::OVERWRITE;
             }
-            self.ctx.report(Progress {
-                operation: self.report.operation.clone(),
-                current: path.clone(),
-                done_bytes: done.max(0) as u64,
-                total_bytes: total.max(0) as u64,
-                done_items: self.report.items,
-                ..Default::default()
-            });
-        };
-        let mut flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
-        if overwrite {
-            flags |= gio::FileCopyFlags::OVERWRITE;
-        }
-        let result = if self.moving {
-            file.move_(
-                target,
-                flags | gio::FileCopyFlags::ALL_METADATA,
-                Some(&cancel),
-                Some(&mut progress),
-            )
-        } else {
-            file.copy(target, flags, Some(&cancel), Some(&mut progress))
+            if self.moving {
+                file.move_(
+                    target,
+                    flags | gio::FileCopyFlags::ALL_METADATA,
+                    Some(&cancel),
+                    Some(&mut progress),
+                )
+            } else {
+                file.copy(target, flags, Some(&cancel), Some(&mut progress))
+            }
         };
         match result {
-            Err(e) if e.matches(gio::IOErrorEnum::WouldRecurse) => {
-                target.make_directory(Some(&cancel)).map(|_| true)
+            Err(e) if e.matches(gio::IOErrorEnum::WouldRecurse) => target
+                .make_directory(Some(&cancel))
+                .map(|_| GioOutcome::Created),
+            Ok(()) => {
+                self.report.bytes = self.report.bytes.saturating_add(written);
+                Ok(GioOutcome::Copied)
             }
-            other => other.map(|_| false),
+            Err(e) => Err(e),
         }
+    }
+
+    fn gio_directory_snapshot(
+        source: &gio::File,
+    ) -> Option<(gio::FileInfo, Option<std::time::SystemTime>)> {
+        let info = source
+            .query_info(
+                GIO_DIRECTORY_ATTRIBUTES,
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                gio::Cancellable::NONE,
+            )
+            .ok()?;
+        let modified = source
+            .path()
+            .and_then(|path| fs::symlink_metadata(path).ok())
+            .and_then(|meta| meta.modified().ok());
+        Some((info, modified))
+    }
+
+    fn gio_apply_directory_attributes(
+        &self,
+        source: &gio::File,
+        target: &gio::File,
+        info: &gio::FileInfo,
+        modified: Option<std::time::SystemTime>,
+    ) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if source.is_native()
+            && target.is_native()
+            && let (Some(from), Some(to)) = (source.path(), target.path())
+        {
+            let mut options = fs::File::options();
+            options
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+            let from = options.open(&from)?;
+            let to = options.open(&to)?;
+            if info.has_attribute("unix::mode") {
+                to.set_permissions(fs::Permissions::from_mode(
+                    info.attribute_uint32("unix::mode") & 0o1777,
+                ))?;
+            }
+            copy_attributes(&from, &to, self.moving)?;
+            if let Some(time) = modified {
+                let _ = to.set_modified(time);
+            }
+            return Ok(());
+        }
+        let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
+        if info.has_attribute("unix::mode") {
+            let mode = info.attribute_uint32("unix::mode") & 0o1777;
+            let _ = target.set_attribute_uint32("unix::mode", mode, flags, gio::Cancellable::NONE);
+        }
+        if info.has_attribute("time::modified") {
+            let modified = info.attribute_uint64("time::modified");
+            let _ = target.set_attribute_uint64(
+                "time::modified",
+                modified,
+                flags,
+                gio::Cancellable::NONE,
+            );
+        }
+        if info.has_attribute("time::modified-usec") {
+            let usec = info.attribute_uint32("time::modified-usec");
+            let _ = target.set_attribute_uint32(
+                "time::modified-usec",
+                usec,
+                flags,
+                gio::Cancellable::NONE,
+            );
+        }
+        Ok(())
     }
 
     fn record_transfer(&mut self, from: &gio::File, to: &gio::File) {
@@ -1524,11 +1611,14 @@ impl Transfer<'_> {
         let mut target = wanted.clone();
         let skipped = self.report.skipped;
         let mut number = 1;
-        let (recurse, recorded) = loop {
+        let (recurse, created, recorded) = loop {
             self.check()?;
             if !file.equal(&target) {
                 match self.gio_attempt(file, &target, false) {
-                    Ok(recurse) => break (recurse, true),
+                    Ok(outcome) => {
+                        let created = outcome == GioOutcome::Created;
+                        break (created, created, true);
+                    }
                     Err(e)
                         if e.matches(gio::IOErrorEnum::Exists)
                             || e.matches(gio::IOErrorEnum::WouldMerge)
@@ -1579,7 +1669,7 @@ impl Transfer<'_> {
                                 == dest.attribute_string("id::file"),
                         "destination changed during merge"
                     );
-                    break (true, false);
+                    break (true, false, false);
                 }
                 ConflictChoice::Replace
                     if !directory && dest.file_type() == gio::FileType::Regular =>
@@ -1593,7 +1683,7 @@ impl Transfer<'_> {
                         "destination changed during replacement"
                     );
                     self.gio_attempt(file, &target, true)?;
-                    break (false, false);
+                    break (false, false, false);
                 }
                 _ => bail!("cannot replace a folder or special file"),
             }
@@ -1601,8 +1691,16 @@ impl Transfer<'_> {
         if recurse {
             let moved = self.report.moved.len();
             let copied = self.report.copied.len();
+            let attributes = if created {
+                Self::gio_directory_snapshot(file)
+            } else {
+                None
+            };
             self.gio_children(file, &target, depth, exact, record)?;
             self.check()?;
+            if let Some((info, modified)) = attributes {
+                self.gio_apply_directory_attributes(file, &target, &info, modified)?;
+            }
             if self.moving && self.report.skipped == skipped {
                 file.delete(gio::Cancellable::NONE)?;
             }
@@ -1627,10 +1725,14 @@ impl Transfer<'_> {
     }
 
     fn gio_exact(&mut self, file: &gio::File, target: &gio::File, depth: usize) -> Result<()> {
-        let recurse = self.gio_attempt(file, target, false)?;
-        if recurse {
+        let outcome = self.gio_attempt(file, target, false)?;
+        if outcome == GioOutcome::Created {
+            let attributes = Self::gio_directory_snapshot(file);
             self.gio_children(file, target, depth, true, false)?;
             self.check()?;
+            if let Some((info, modified)) = attributes {
+                self.gio_apply_directory_attributes(file, target, &info, modified)?;
+            }
             if self.moving {
                 file.delete(gio::Cancellable::NONE)?;
             }
@@ -1656,13 +1758,9 @@ impl Transfer<'_> {
                 name.file_name() == Some(name.as_os_str()),
                 "invalid folder entry"
             );
-            self.gio_item(
-                &children.child(&info),
-                &target.child(name),
-                depth + 1,
-                exact,
-                record,
-            )?;
+            let child = children.child(&info);
+            self.gio_item(&child, &target.child(name), depth + 1, exact, record)
+                .with_context(|| gio_path(&child).display().to_string())?;
         }
         if let (_, Some(error)) = children.close(gio::Cancellable::NONE) {
             return Err(error.into());
@@ -2024,6 +2122,190 @@ mod gio_tests {
         fs::write(copy.join("inside"), "keep").unwrap();
         assert!(undo_copy(&src, &copy).is_err());
         assert_eq!(fs::read(copy.join("inside")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn directory_copy_keeps_permissions_attributes_and_times() {
+        use rustix::fs::{XattrFlags, getxattr, getxattr_query, setxattr};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        setxattr(&src, "user.note", b"folder", XattrFlags::empty()).unwrap();
+        fs::write(src.join("child.txt"), b"data").unwrap();
+        fs::set_permissions(src.join("child.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(src.join("child.txt"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        setxattr(
+            src.join("child.txt"),
+            "user.note",
+            b"file",
+            XattrFlags::empty(),
+        )
+        .unwrap();
+        fs::File::open(&src).unwrap().set_modified(old).unwrap();
+
+        let report = gio_transfer(
+            std::slice::from_ref(&src),
+            &dst,
+            false,
+            &OpContext::default(),
+        );
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.bytes, 4);
+        let out = dst.join("src");
+        assert_eq!(
+            fs::metadata(&out).unwrap().permissions().mode() & 0o7777,
+            0o750
+        );
+        assert_eq!(fs::metadata(&out).unwrap().modified().unwrap(), old);
+        assert_eq!(
+            fs::metadata(out.join("child.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o640
+        );
+        assert_eq!(
+            fs::metadata(out.join("child.txt"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            old
+        );
+        for (path, expected) in [
+            (&out, &b"folder"[..]),
+            (&out.join("child.txt"), &b"file"[..]),
+        ] {
+            let len = getxattr_query(path, "user.note").unwrap();
+            let mut value = vec![0; len];
+            let count = getxattr(path, "user.note", &mut value).unwrap();
+            assert_eq!(&value[..count], expected);
+        }
+    }
+
+    #[test]
+    fn cancellation_never_unlinks_a_competing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        fs::write(&source, "source").unwrap();
+        fs::write(&target, "keep").unwrap();
+        let ctx = OpContext::default();
+        ctx.cancel.store(true, Ordering::Release);
+        let mut transfer = Transfer::new(&ctx, false);
+        assert!(
+            transfer
+                .gio_attempt(&gio_file(&source), &gio_file(&target), false)
+                .is_err()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert_eq!(transfer.report.bytes, 0);
+    }
+
+    #[test]
+    fn partial_directory_move_reports_moved_children_and_the_failing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("a"), "a").unwrap();
+        fs::create_dir(src.join("bdir")).unwrap();
+        fs::write(src.join("bdir/leaf"), "leaf").unwrap();
+        fs::write(src.join("c"), "c").unwrap();
+        fs::create_dir(dst.join("src")).unwrap();
+        fs::create_dir(dst.join("src/c")).unwrap();
+        let ctx = OpContext {
+            conflict: Some(Arc::new(|c| {
+                if c.is_dir {
+                    ConflictChoice::Merge
+                } else {
+                    ConflictChoice::Replace
+                }
+            })),
+            ..Default::default()
+        };
+        let report = gio_transfer(std::slice::from_ref(&src), &dst, true, &ctx);
+        assert!(!report.ok());
+        assert!(report.completed.is_empty());
+        assert_eq!(report.moved.len(), 2);
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].1.contains("src/c"), "{report:?}");
+        assert_eq!(fs::read(src.join("c")).unwrap(), b"c");
+        assert!(src.join("a").symlink_metadata().is_err());
+        assert_eq!(fs::read(dst.join("src/a")).unwrap(), b"a");
+        assert_eq!(fs::read(dst.join("src/bdir/leaf")).unwrap(), b"leaf");
+        assert_eq!(fs::read_dir(dst.join("src/c")).unwrap().count(), 0);
+
+        let reversed: Vec<_> = report
+            .moved
+            .iter()
+            .rev()
+            .map(|(from, to)| (to.clone(), from.clone()))
+            .collect();
+        let undone = gio_replay_pairs(&reversed, true);
+        assert!(undone.ok(), "{undone:?}");
+        assert_eq!(fs::read(src.join("a")).unwrap(), b"a");
+        assert_eq!(fs::read(src.join("bdir/leaf")).unwrap(), b"leaf");
+        assert_eq!(fs::read(src.join("c")).unwrap(), b"c");
+        assert!(dst.join("src/a").symlink_metadata().is_err());
+        assert!(dst.join("src/bdir").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn cancelling_a_merged_move_reports_only_the_children_already_moved() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(dst.join("src")).unwrap();
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("first"), "one").unwrap();
+        fs::write(src.join("second"), "two").unwrap();
+        fs::write(dst.join("src/second"), "theirs").unwrap();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let ctx = OpContext {
+            cancel,
+            conflict: Some(Arc::new(move |c| {
+                if c.is_dir {
+                    ConflictChoice::Merge
+                } else {
+                    trigger.store(true, Ordering::Relaxed);
+                    ConflictChoice::Skip
+                }
+            })),
+            ..Default::default()
+        };
+        let report = gio_transfer(std::slice::from_ref(&src), &dst, true, &ctx);
+        assert!(report.cancelled, "{report:?}");
+        assert_eq!(
+            report.moved,
+            vec![(src.join("first"), dst.join("src/first"))]
+        );
+        assert!(report.completed.is_empty());
+        assert_eq!(fs::read(src.join("second")).unwrap(), b"two");
+        assert_eq!(fs::read(dst.join("src/second")).unwrap(), b"theirs");
+        assert_eq!(fs::read(dst.join("src/first")).unwrap(), b"one");
+
+        let undone = gio_replay_pairs(&[(dst.join("src/first"), src.join("first"))], true);
+        assert!(undone.ok(), "{undone:?}");
+        assert_eq!(fs::read(src.join("first")).unwrap(), b"one");
+        assert_eq!(fs::read(src.join("second")).unwrap(), b"two");
+        assert_eq!(fs::read_dir(dst.join("src")).unwrap().count(), 1);
     }
 
     #[test]

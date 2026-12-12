@@ -340,6 +340,97 @@ fn a_replacement_decision_does_not_apply_to_a_different_file() {
     assert_eq!(fs::read_to_string(dest.join("file")).unwrap(), "after");
 }
 
+fn acl_blob(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+    let mut blob = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in entries {
+        blob.extend_from_slice(&tag.to_le_bytes());
+        blob.extend_from_slice(&perm.to_le_bytes());
+        blob.extend_from_slice(&id.to_le_bytes());
+    }
+    blob
+}
+
+fn read_xattr(path: &Path, name: &str) -> Vec<u8> {
+    use rustix::fs::{getxattr, getxattr_query};
+    let len = getxattr_query(path, name).unwrap();
+    let mut value = vec![0; len];
+    let count = getxattr(path, name, &mut value).unwrap();
+    value.truncate(count);
+    value
+}
+
+#[test]
+fn copies_keep_access_and_default_acls() {
+    use rustix::fs::{XattrFlags, setxattr};
+    const NONE: u32 = u32::MAX;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    let access = acl_blob(&[
+        (1, 6, NONE),
+        (2, 4, 0),
+        (4, 4, NONE),
+        (16, 4, NONE),
+        (32, 0, NONE),
+    ]);
+    let default = acl_blob(&[(1, 7, NONE), (4, 5, NONE), (32, 0, NONE)]);
+    let file = src.join("file");
+    fs::write(&file, "data").unwrap();
+    setxattr(
+        &file,
+        "system.posix_acl_access",
+        &access,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    let folder = src.join("folder");
+    fs::create_dir(&folder).unwrap();
+    setxattr(
+        &folder,
+        "system.posix_acl_default",
+        &default,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    assert!(operations::copy(&[file], &dst, &OpContext::default()).ok());
+    assert!(operations::copy(&[folder], &dst, &OpContext::default()).ok());
+    assert_eq!(
+        read_xattr(&dst.join("file"), "system.posix_acl_access"),
+        access
+    );
+    assert_eq!(
+        read_xattr(&dst.join("folder"), "system.posix_acl_default"),
+        default
+    );
+}
+
+#[test]
+fn copies_keep_sticky_directories_without_granting_setid_privileges() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir_all(src.join("shared")).unwrap();
+    fs::create_dir(&dst).unwrap();
+    let program = src.join("program");
+    fs::write(&program, "binary").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o6755)).unwrap();
+    fs::set_permissions(src.join("shared"), fs::Permissions::from_mode(0o1777)).unwrap();
+    assert!(operations::copy(&[src], &dst, &OpContext::default()).ok());
+    let copied = dst.join("src");
+    for (path, mode) in [
+        (copied.join("program"), 0o755),
+        (copied.join("shared"), 0o1777),
+    ] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            mode
+        );
+    }
+}
+
 #[test]
 fn sparse_transfer_keeps_holes_and_user_attributes() {
     use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
