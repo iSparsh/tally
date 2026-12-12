@@ -1,8 +1,12 @@
 use rune::{Cursor, El, Icon, ScrollSpec, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, Popover, Progress};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, Kit, Placement,
+    Popover, Progress,
+};
 use tally_core::entry::format_size;
 
 use crate::actions;
+use crate::depth;
 use crate::lucide;
 use crate::services::JobView;
 use crate::state::{OperationsAnchor, Ui};
@@ -13,9 +17,12 @@ pub const SIDEBAR_POPOVER_KEY: &str = "operations-sidebar";
 const OPERATIONS_WIDTH: f32 = 360.0;
 const OPERATIONS_LIST_MAX: f32 = 280.0;
 const OPERATIONS_GAP: f32 = 8.0;
-const OPERATIONS_PADDING: f32 = 10.0;
+const OPERATIONS_PADDING: f32 = 12.0;
+const JOB_LIST_GAP: f32 = 8.0;
+const JOB_ROW_GAP: f32 = 4.0;
 const SIDEBAR_CARD_PAD: f32 = 8.0;
-const SIDEBAR_CARD_GAP: f32 = 6.0;
+const SIDEBAR_CARD_GAP: f32 = 4.0;
+const SIDEBAR_HEADER_GAP: f32 = 8.0;
 const SIDEBAR_ICON_SIZE: f32 = 14.0;
 const MAX_RUNNING_PERCENT: u8 = 99;
 const MAX_RUNNING_FRACTION: f32 = 0.99;
@@ -190,7 +197,7 @@ fn current_item_name(job: &JobView) -> Option<String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())?;
-    Some(crate::diagnostics::sanitize_text(&name))
+    Some(crate::diagnostics::sanitize_path_str(&name))
 }
 
 fn sidebar_detail(job: &JobView, phase: JobPhase) -> Option<String> {
@@ -301,25 +308,25 @@ pub fn sidebar_indicator(s: &Ui, k: &Kit) -> Option<El> {
     } else {
         k.c.icon_base
     };
+    let surface_fill = if open {
+        if k.dark { k.c.layer_02 } else { k.c.layer_01 }
+    } else if k.dark {
+        k.c.layer_01
+    } else {
+        k.c.bg_base
+    };
     let mut card =
         col()
             .key("sidebar-operations-card")
             .role("button")
             .label(model.a11y_label)
             .focusable(true)
+            .press_on_return()
             .w_full()
             .padding(SIDEBAR_CARD_PAD)
             .gap(SIDEBAR_CARD_GAP)
             .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .border(
-                1.0,
-                if open {
-                    k.c.border_active
-                } else {
-                    k.c.border_muted
-                },
-            )
+            .fill(surface_fill)
             .hover(k.c.hover)
             .cursor(Cursor::Pointer)
             .help("Inspect active file operations")
@@ -334,7 +341,7 @@ pub fn sidebar_indicator(s: &Ui, k: &Kit) -> Option<El> {
             .child(
                 row()
                     .w_full()
-                    .gap(6.0)
+                    .gap(SIDEBAR_HEADER_GAP)
                     .items_center()
                     .child(rune::icon(model.icon, SIDEBAR_ICON_SIZE).color(icon_color))
                     .child(
@@ -343,7 +350,8 @@ pub fn sidebar_indicator(s: &Ui, k: &Kit) -> Option<El> {
                             .color(k.c.text_base)
                             .truncate()
                             .grow(1.0)
-                            .shrink(),
+                            .shrink()
+                            .min_w(0.0),
                     )
                     .child(text(model.status.clone()).font(k.ty.text_xsmall).color(
                         if model.failed {
@@ -365,15 +373,26 @@ pub fn sidebar_indicator(s: &Ui, k: &Kit) -> Option<El> {
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_faint)
                 .truncate_middle()
-                .w_full(),
+                .w_full()
+                .min_w(0.0),
         );
     }
+    let card = k.focus_ring(depth::raised(k, card), 2.0, 2.0);
     Some(
         Popover::new(SIDEBAR_POPOVER_KEY)
             .trigger(card)
             .open(open)
             .build_trigger(k),
     )
+}
+
+fn phase_status(k: &Kit, phase: JobPhase, summary: String) -> El {
+    match phase {
+        JobPhase::Queued => Badge::new(summary).variant(BadgeVariant::Subtle).build(k),
+        JobPhase::Paused { .. } => Badge::new(summary).variant(BadgeVariant::Warning).build(k),
+        JobPhase::Failed { .. } => Badge::new(summary).variant(BadgeVariant::Danger).build(k),
+        _ => text(summary).font(k.ty.text_xsmall).color(k.c.text_muted),
+    }
 }
 
 pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
@@ -397,15 +416,20 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         );
     }
     let mut job_list = col()
+        .role("list")
+        .label("File operations")
         .w_full()
-        .gap(10.0)
+        .gap(JOB_LIST_GAP)
         .max_h(OPERATIONS_LIST_MAX)
         .shrink()
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
-    for job in s.jobs.iter().rev() {
+    for (index, job) in s.jobs.iter().rev().enumerate() {
+        if index > 0 {
+            job_list = job_list.child(Divider::horizontal().build(k));
+        }
         let id = job.id;
         let running = job.running;
         let paused = job.paused;
@@ -413,49 +437,65 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         let phase = job_phase(job, cancelling);
         let summary = job_summary(job, phase);
         let bar_value = progress_bar_value(phase);
+        let failed = matches!(phase, JobPhase::Failed { .. });
         let mut item = col()
             .key(format!("operation-job-{id}"))
+            .role("listitem")
+            .label(format!("{}, {}", job.label, summary))
             .w_full()
-            .gap(4.0)
+            .gap(JOB_ROW_GAP)
             .child(
                 row()
                     .w_full()
-                    .gap(8.0)
+                    .gap(OPERATIONS_GAP)
                     .justify_between()
                     .items_center()
                     .child(
-                        text(job.label.clone())
-                            .font(k.ty.text_small_medium)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .shrink(),
+                        row()
+                            .gap(SIDEBAR_HEADER_GAP)
+                            .items_center()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .child(rune::icon(job_icon(&job.label), SIDEBAR_ICON_SIZE).color(
+                                if failed {
+                                    k.c.danger.icon
+                                } else {
+                                    k.c.icon_muted
+                                },
+                            ))
+                            .child(
+                                text(job.label.clone())
+                                    .font(k.ty.text_small_medium)
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .shrink()
+                                    .min_w(0.0),
+                            ),
                     )
-                    .child(
-                        text(summary.clone())
-                            .font(k.ty.text_xsmall)
-                            .color(match phase {
-                                JobPhase::Failed { .. } => k.c.danger.fg,
-                                _ => k.c.text_muted,
-                            }),
-                    ),
-            )
-            .child(
+                    .child(phase_status(k, phase, summary.clone())),
+            );
+        if !failed || job.diagnostic.is_none() {
+            item = item.child(
                 Progress::new(bar_value)
                     .value_text(summary)
                     .build(k)
                     .label(job.label.clone()),
             );
+        }
         if running && let Some(current) = current_item_name(job) {
             item = item.child(
                 text(current)
                     .font(k.ty.text_xsmall)
                     .color(k.c.text_faint)
-                    .truncate_middle(),
+                    .truncate_middle()
+                    .w_full()
+                    .min_w(0.0),
             );
         }
         if running {
             let controls = row()
-                .gap(4.0)
+                .gap(JOB_ROW_GAP)
                 .justify_end()
                 .child(
                     Button::new(if paused { "Resume" } else { "Pause" })
@@ -487,17 +527,28 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 );
             item = item.child(controls);
         } else if let Some(diagnostic) = job.diagnostic.clone() {
-            item = item.child(
-                row().justify_end().child(
-                    Button::new("More Info")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut Ui| {
-                            actions::open_error_report(s, diagnostic.clone());
-                        })
-                        .build(k),
-                ),
+            let mut callout = Callout::danger().hide_icon();
+            if let Some(detail) = diagnostic.toast_detail() {
+                callout = callout.child(
+                    text(detail)
+                        .font(k.ty.text_small)
+                        .color(k.c.text_base)
+                        .wrap_anywhere()
+                        .w_full(),
+                );
+            } else {
+                callout = callout.description(diagnostic.title.clone());
+            }
+            callout = callout.action(
+                Button::new("More Info")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut Ui| {
+                        actions::open_error_report(s, diagnostic.clone());
+                    })
+                    .build(k),
             );
+            item = item.child(callout.build(k));
         }
         job_list = job_list.child(item);
     }
@@ -601,5 +652,159 @@ mod tests {
         assert_eq!(phase, JobPhase::Completed);
         assert_eq!(progress_bar_value(phase), Some(1.0));
         assert!(job_summary(&job, phase).contains("1 item"));
+    }
+
+    #[test]
+    fn error_details_preview_is_byte_identical_to_clipboard_and_wraps_long_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let board = rune::clipboard::memory();
+        let mut ui = Ui::new(
+            Some(tally_core::location::Location::local(
+                tmp.path().to_path_buf(),
+            )),
+            None,
+        );
+        ui.window_size = [1280.0, 800.0];
+        ui.last_frame_size = [1280.0, 800.0];
+        let mut rt = rune::Runtime::new(
+            ui,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.use_clipboard(&board);
+
+        let long_dir = "segment_without_spaces_".repeat(12);
+        let tricky = PathBuf::from(format!("/tmp/fixture/{long_dir}/line1\nline2.dat"));
+        let mut op = OpReport {
+            operation: "Copy".into(),
+            ..Default::default()
+        };
+        op.failed.push((
+            tricky,
+            "Failed writing smb://alice:s3cr3t@nas.local/share?password=hidden".into(),
+        ));
+        let report = crate::diagnostics::ErrorReport::from_op_report(
+            "Copy",
+            &op,
+            Some(&tally_core::location::Location::local(format!(
+                "/tmp/fixture/{long_dir}"
+            ))),
+        );
+        let expected = report.prompt();
+        rt.update(move |s, _| actions::open_error_report(s, report));
+        rt.frame(0.0);
+
+        let dialog_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "dialog")
+            .expect("error details dialog")
+            .rect;
+        let preview_code = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.path.contains("error-prompt-preview")
+                    && e.text.as_deref() == Some(expected.as_str())
+            })
+            .expect("prompt preview text node matching report.prompt() byte-for-byte");
+        assert!(
+            preview_code.rect[2] <= dialog_rect[2] + 1.0,
+            "preview width {} exceeded dialog width {}",
+            preview_code.rect[2],
+            dialog_rect[2]
+        );
+        let items_box = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("error-items-box"))
+            .expect("affected items box");
+        assert!(
+            items_box.rect[2] <= dialog_rect[2] + 1.0,
+            "items box width {} exceeded dialog width {}",
+            items_box.rect[2],
+            dialog_rect[2]
+        );
+
+        rt.click("copy-prompt-button");
+        rt.frame(0.1);
+        rt.frame(0.2);
+        assert_eq!(
+            board.text().as_deref().map(String::as_str),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            preview_code.text.as_deref(),
+            board.text().as_deref().map(String::as_str)
+        );
+    }
+
+    #[test]
+    fn failed_job_in_inspector_opens_error_details_and_escapes_multiline_item_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ui = Ui::new(
+            Some(tally_core::location::Location::local(
+                tmp.path().to_path_buf(),
+            )),
+            None,
+        );
+        ui.sidebar_open = true;
+        ui.window_size = [1280.0, 800.0];
+        ui.last_frame_size = [1280.0, 800.0];
+        let mut op = OpReport {
+            operation: "Copy".into(),
+            ..Default::default()
+        };
+        op.failed.push((
+            PathBuf::from("/tmp/fixture/alpha\nbeta.txt"),
+            "Permission denied".into(),
+        ));
+        let diagnostic = crate::diagnostics::ErrorReport::from_op_report(
+            "Copy",
+            &op,
+            Some(&tally_core::location::Location::local("/tmp/fixture")),
+        );
+        ui.jobs.push(JobView {
+            id: 77,
+            label: "Copy".into(),
+            progress: OpProgress {
+                operation: "Copy".into(),
+                current: PathBuf::from("/tmp/fixture/alpha\nbeta.txt"),
+                done_items: 1,
+                total_items: 1,
+                ..Default::default()
+            },
+            running: false,
+            report: Some(op),
+            diagnostic: Some(diagnostic),
+            ..Default::default()
+        });
+        assert_eq!(
+            current_item_name(&ui.jobs[0]).as_deref(),
+            Some("alpha\\nbeta.txt")
+        );
+        ui.operations_open = true;
+        ui.operations_anchor = OperationsAnchor::Sidebar;
+
+        let mut rt = rune::Runtime::new(
+            ui,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let more_info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("More Info"))
+            .expect("More Info button inside failed job callout");
+        rt.click(&more_info.path);
+        rt.frame(0.1);
+        assert!(matches!(
+            rt.state.dialog,
+            Some(crate::state::Dialog::ErrorDetails { .. })
+        ));
     }
 }

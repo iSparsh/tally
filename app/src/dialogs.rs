@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use crate::lucide;
 use rune::{Cx, El, Key, KeyEvent, ScrollSpec, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Callout, Checkbox, DescriptionList, Dialog, Kit, ListRow,
-    SegmentedControl, TextInput,
+    Button, ButtonVariant, Callout, Checkbox, CodeView, ControlSize, DescriptionList, Dialog,
+    Divider, Kit, ListRow, SegmentedControl, TextInput,
 };
 use rune_theme_opencode::file_icons;
 
@@ -426,17 +426,32 @@ fn error_details(
 ) {
     let mut callout = Callout::danger().title(report.title.clone());
     if !report.summary.is_empty() && report.summary != report.title {
-        callout = callout.description(report.summary.clone());
+        callout = callout.child(
+            text(report.summary.clone())
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .wrap_anywhere()
+                .selectable(true)
+                .w_full(),
+        );
     }
+    let mono_value = |value: String| {
+        text(value)
+            .font(k.ty.mono)
+            .color(k.c.text_base)
+            .wrap_anywhere()
+            .selectable(true)
+            .w_full()
+    };
     let mut details = list();
     if let Some(operation) = &report.operation {
         details = details.item("Operation", operation.clone());
     }
     if let Some(location) = &report.location {
-        details = details.item_mono("Location", location.clone());
+        details = details.item_el("Location", mono_value(location.clone()));
     }
     if let Some(target) = &report.target {
-        details = details.item_mono("Target", target.clone());
+        details = details.item_el("Target", mono_value(target.clone()));
     }
     details = details
         .item("Time", report.timestamp.clone())
@@ -445,75 +460,94 @@ fn error_details(
     let mut content = body().child(callout.build(k)).child(details.build(k));
 
     if !report.items.is_empty() {
-        let mut rows = col().w_full().gap(GAP_TIGHT);
+        let mut rows = col().role("list").label("Affected items").w_full();
         for (idx, item) in report.items.iter().enumerate() {
-            let mut entry = col().key(format!("error-item-{idx}")).w_full().gap(2.0);
-            if let Some(path) = &item.path {
-                entry = entry.child(
-                    text(path.clone())
-                        .font(k.ty.mono)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .selectable(true)
-                        .w_full(),
-                );
+            if idx > 0 {
+                rows = rows.child(Divider::horizontal().build(k));
             }
-            entry = entry.child(
-                text(item.message.clone())
-                    .font(k.ty.text_small)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .selectable(true)
-                    .w_full(),
-            );
-            rows = rows.child(entry);
+            let a11y_title = match &item.path {
+                Some(path) => format!("{path}: {}", item.message),
+                None => item.message.clone(),
+            };
+            let path_text = item.path.clone();
+            let msg_text = item.message.clone();
+            let mono_font = k.ty.mono;
+            let small_font = k.ty.text_small;
+            let muted_color = k.c.text_muted;
+            let row_item = ListRow::new(a11y_title)
+                .key(format!("error-item-{idx}"))
+                .control_size(ControlSize::Small)
+                .title_with(move |_, ink| {
+                    let mut entry = col().w_full().gap(GAP_LABEL);
+                    if let Some(path) = path_text {
+                        entry = entry.child(
+                            text(path)
+                                .font(mono_font)
+                                .color(ink)
+                                .wrap_anywhere()
+                                .selectable(true)
+                                .w_full(),
+                        );
+                    }
+                    entry.child(
+                        text(msg_text)
+                            .font(small_font)
+                            .color(muted_color)
+                            .wrap_anywhere()
+                            .selectable(true)
+                            .w_full(),
+                    )
+                })
+                .build(k);
+            rows = rows.child(row_item);
         }
         if report.hidden_items > 0 {
-            rows = rows.child(
-                text(format!("… and {} more", report.hidden_items))
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_faint),
+            rows = rows.child(Divider::horizontal().build(k)).child(
+                ListRow::new(format!("… and {} more", report.hidden_items))
+                    .key("error-items-more")
+                    .control_size(ControlSize::Small)
+                    .build(k),
             );
         }
-        let items_box = el()
+        let radius = k.radius.md;
+        let items_surface = col()
             .key("error-items-box")
             .w_full()
             .max_h(ERROR_ITEMS_MAX_HEIGHT)
-            .padding(10.0)
-            .radius(k.radius.md)
-            .fill(k.c.surface_base)
-            .border(1.0, k.c.border_muted)
+            .padding(GAP_LABEL)
+            .radius(radius)
+            .clip_rounded(radius)
+            .fill(k.c.bg_base)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
             .child(rows);
-        content = content.child(labeled(k, "Affected items", items_box));
+        content = content.child(labeled(
+            k,
+            "Affected items",
+            k.elevate(items_surface, k.elevation.input()),
+        ));
     }
 
     let prompt = report.prompt();
-    let prompt_box = el()
-        .key("error-prompt-preview")
-        .w_full()
-        .max_h(PROMPT_MAX_HEIGHT)
-        .padding(10.0)
-        .radius(k.radius.md)
-        .fill(k.c.surface_base)
-        .border(1.0, k.c.border_muted)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(
-            text(prompt.clone())
-                .font(k.ty.mono)
-                .color(k.c.text_base)
-                .wrap()
-                .selectable(true)
-                .w_full(),
-        );
+    let prompt_box = CodeView::new(&prompt)
+        .label("Diagnostic prompt")
+        .line_numbers(false)
+        .wrap_anywhere(true)
+        .max_height(PROMPT_MAX_HEIGHT)
+        .padding(GAP, GAP_TIGHT)
+        .scroll_bar(true)
+        .build(k)
+        .key("error-prompt-preview");
     content = content.child(labeled(k, "Diagnostic prompt", prompt_box));
 
     if let Some(err) = copy_error {
-        content = content.child(error_callout(k, err));
+        content = content.child(
+            Callout::danger()
+                .role("alert")
+                .description(err.to_owned())
+                .build(k),
+        );
     }
 
     let copied = copy_state.is_copied();
@@ -544,7 +578,8 @@ fn error_details(
                 });
             });
         if copied {
-            btn = btn.leading(rune::icon(&lucide::CHECK, 14.0).color(k.c.submit_icon));
+            let icon_size = k.text_size(14.0);
+            btn = btn.leading(rune::icon(&lucide::CHECK, icon_size).color(k.c.submit_icon));
         } else {
             btn = btn.icon(&lucide::COPY);
         }
