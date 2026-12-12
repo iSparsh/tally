@@ -17,6 +17,8 @@ const ERROR_TOAST_SECONDS: f64 = 10.0;
 const TOAST_LIMIT: usize = 4;
 const NAME_MAX_BYTES: usize = 255;
 const RENAMED_PATHS_SHOWN: usize = 3;
+const WRITABLE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
 use crate::state::{
     Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive, SpringTarget,
     Ui,
@@ -356,7 +358,67 @@ pub fn cancel_inline_edit(ui: &mut Ui) {
     ui.inline_edit = None;
 }
 
+type WritableCache =
+    parking_lot::Mutex<std::collections::HashMap<PathBuf, (std::time::Instant, Option<bool>)>>;
+
+fn writable_cache() -> &'static WritableCache {
+    static CACHE: std::sync::OnceLock<WritableCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub fn can_write_into(ui: &Ui, folder: &Path) -> bool {
+    let mut cache = writable_cache().lock();
+    let cached = cache.get(folder).copied();
+    if let Some((at, known)) = cached
+        && at.elapsed() < WRITABLE_TTL
+    {
+        return known.unwrap_or(true);
+    }
+    if !tally_core::operations::is_remote(folder) {
+        let writable = tally_core::operations::can_write_into(folder);
+        cache.insert(
+            folder.to_path_buf(),
+            (std::time::Instant::now(), Some(writable)),
+        );
+        return writable;
+    }
+    let previous = cached.and_then(|(_, known)| known);
+    cache.insert(folder.to_path_buf(), (std::time::Instant::now(), previous));
+    drop(cache);
+    let folder = folder.to_path_buf();
+    let services = ui.services.clone();
+    std::thread::spawn(move || {
+        let writable = tally_core::operations::can_write_into(&folder);
+        writable_cache()
+            .lock()
+            .insert(folder, (std::time::Instant::now(), Some(writable)));
+        if previous != Some(writable) {
+            services.wake();
+        }
+    });
+    previous.unwrap_or(true)
+}
+
+pub fn command_allowed(ui: &Ui, id: &str) -> bool {
+    if !WRITE_COMMANDS.contains(&id) {
+        return true;
+    }
+    let pane = ui.pane();
+    let folder = match id {
+        "rename" => pane
+            .cursor_entry()
+            .and_then(|entry| entry.path.parent())
+            .map(Path::to_path_buf),
+        "paste" => pane.location.transfer_destination(),
+        _ => pane.location.native_path().map(Path::to_path_buf),
+    };
+    folder.is_none_or(|folder| can_write_into(ui, &folder))
+}
+
 pub fn start_rename(ui: &mut Ui) {
+    if !command_allowed(ui, "rename") {
+        return;
+    }
     let Some(entry) = ui.pane().cursor_entry().cloned() else {
         tracing::warn!("rename: no cursor");
         return;
@@ -392,6 +454,9 @@ fn start_new_item(ui: &mut Ui, kind: InlineKind, unsupported: &str) {
     let location = ui.pane().location.clone();
     if !location.is_native() {
         toast(ui, unsupported, None);
+        return;
+    }
+    if !command_allowed(ui, "new-folder") {
         return;
     }
     let mut edit = TextEdit::new("");
@@ -1676,6 +1741,9 @@ pub fn drop_operation(
 }
 
 pub fn drop_feedback(ui: &Ui, dest: &Path, info: &rune::DropInfo) -> rune::DropFeedback {
+    if !can_write_into(ui, dest) {
+        return rune::DropFeedback::none();
+    }
     match drop_operation(ui, dest, info.paths(), info.mods()) {
         Some(op) => rune::DropFeedback::from(op),
         None => rune::DropFeedback::from(rune::DragOperation::Copy),
@@ -1685,7 +1753,7 @@ pub fn drop_feedback(ui: &Ui, dest: &Path, info: &rune::DropInfo) -> rune::DropF
 pub fn drop_into(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], mods: Mods) {
     use rune::DragOperation;
     let files = droppable(&dest, files);
-    if files.is_empty() {
+    if files.is_empty() || !can_write_into(ui, &dest) {
         return;
     }
     let Some(kind) = drop_operation(ui, &dest, &files, mods) else {
@@ -2583,6 +2651,87 @@ mod tests {
             original: original.into(),
             target: target.into(),
         }
+    }
+
+    fn folder_ui(folder: &Path) -> Ui {
+        let note = folder.join("note.txt");
+        let mut ui = Ui::new(Some(Location::local(folder.to_path_buf())), None);
+        let pane = ui.pane_mut();
+        pane.entries = vec![tally_core::Entry::from_path(&note, false)];
+        pane.cursor = Some(note);
+        ui
+    }
+
+    fn click_background_menu(folder: &Path, label: &str) -> Ui {
+        let mut ui = folder_ui(folder);
+        ui.window_size = [1280.0, 800.0];
+        ui.last_frame_size = [1280.0, 800.0];
+        ui.context_menu = Some(ContextMenuState {
+            point: rune::PointerPress { x: 600.0, y: 300.0 },
+            target: None,
+            drive: None,
+            place: None,
+            tab: None,
+        });
+        let mut rt = rune::Runtime::new(
+            ui,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let item = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some(label) || e.text.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("{label} is in the menu"));
+        let _ = rt.try_click(&item.path);
+        rt.frame(0.1);
+        rt.state
+    }
+
+    #[test]
+    fn a_locked_folder_disables_every_way_to_write_into_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let open = tmp.path().join("Open");
+        let locked = tmp.path().join("Locked");
+        let loose = tmp.path().join("loose.txt");
+        for folder in [&open, &locked] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("note.txt"), "x").unwrap();
+        }
+        std::fs::write(&loose, "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&loose).unwrap()) == 0 {
+            return;
+        }
+
+        for (folder, writable) in [(&open, true), (&locked, false)] {
+            let mut ui = folder_ui(folder);
+            for id in WRITE_COMMANDS {
+                assert_eq!(command_allowed(&ui, id), writable, "{id} in {folder:?}");
+            }
+            for start in [new_folder, new_file, start_rename] {
+                ui.inline_edit = None;
+                start(&mut ui);
+                assert_eq!(ui.inline_edit.is_some(), writable, "{folder:?}");
+            }
+            ui.inline_edit = None;
+            drop_into(
+                &mut ui,
+                folder.clone(),
+                std::slice::from_ref(&loose),
+                Mods::default(),
+            );
+            assert_eq!(ui.jobs.is_empty(), !writable, "drop into {folder:?}");
+
+            for label in ["New Folder", "New File"] {
+                let ui = click_background_menu(folder, label);
+                assert_eq!(ui.inline_edit.is_some(), writable, "{label} in {folder:?}");
+            }
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

@@ -16,6 +16,7 @@ use gio::prelude::*;
 use crate::trash::{self, TrashItem};
 
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
+const GIO_CAN_WRITE: &str = "access::can-write";
 const GIO_CONFLICT_ATTRIBUTES: &str = "standard::type,etag::value,id::file";
 const GIO_DIRECTORY_ATTRIBUTES: &str = "unix::mode,time::modified,time::modified-usec";
 const COPY_IDENTITY_ATTRIBUTES: &str =
@@ -967,6 +968,44 @@ fn read_identity(destination: &Path) -> Result<Option<DestinationIdentity>> {
     }))
 }
 
+pub fn can_write_into(folder: &Path) -> bool {
+    if needs_gio(folder) {
+        return gio_file(folder)
+            .query_info(
+                GIO_CAN_WRITE,
+                gio::FileQueryInfoFlags::NONE,
+                gio::Cancellable::NONE,
+            )
+            .map_or(true, |info| {
+                !info.has_attribute(GIO_CAN_WRITE) || info.boolean(GIO_CAN_WRITE)
+            });
+    }
+    match rustix::fs::access(
+        folder,
+        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+    ) {
+        Ok(()) => true,
+        Err(e) => !matches!(
+            e,
+            rustix::io::Errno::ACCESS | rustix::io::Errno::PERM | rustix::io::Errno::ROFS
+        ),
+    }
+}
+
+fn write_denied(error: io::Error, folder: &Path) -> anyhow::Error {
+    let name = folder.file_name().map_or_else(
+        || folder.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => {
+            anyhow::anyhow!("You do not have permission to change “{name}”")
+        }
+        io::ErrorKind::ReadOnlyFilesystem => anyhow::anyhow!("“{name}” is on a read-only drive"),
+        _ => error.into(),
+    }
+}
+
 pub fn create_dir(parent: &Path, name: &str) -> Result<PathBuf> {
     let name = valid_name(name)?;
     if is_remote(parent) {
@@ -975,7 +1014,7 @@ pub fn create_dir(parent: &Path, name: &str) -> Result<PathBuf> {
         return Ok(PathBuf::from(child.uri().as_str()));
     }
     let path = parent.join(name);
-    fs::create_dir(&path)?;
+    fs::create_dir(&path).map_err(|e| write_denied(e, parent))?;
     Ok(path)
 }
 
@@ -985,7 +1024,9 @@ pub fn create_file(parent: &Path, name: &str, contents: &[u8]) -> Result<PathBuf
     }
     let path = parent.join(valid_name(name)?);
     use std::io::Write;
-    fs::File::create_new(&path)?.write_all(contents)?;
+    fs::File::create_new(&path)
+        .map_err(|e| write_denied(e, parent))?
+        .write_all(contents)?;
     Ok(path)
 }
 
@@ -1028,7 +1069,7 @@ pub fn rename_one(path: &Path, new_name: &str) -> Result<PathBuf> {
         }
         bail!("a file of that name already exists");
     }
-    crate::safe_fs::rename_new(path, &dest)?;
+    crate::safe_fs::rename_new(path, &dest).map_err(|e| write_denied(e, parent))?;
     Ok(dest)
 }
 
@@ -1648,6 +1689,34 @@ impl HistoryAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locked_folder_refuses_new_items_with_a_clear_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("Locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("note.txt"), "x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+
+        assert!(can_write_into(dir.path()));
+        assert!(!can_write_into(&locked));
+        for error in [
+            create_dir(&locked, "New Folder").unwrap_err(),
+            create_file(&locked, "new.txt", b"").unwrap_err(),
+            rename_one(&locked.join("note.txt"), "renamed.txt").unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "You do not have permission to change “Locked”"
+            );
+        }
+        assert!(locked.join("note.txt").exists());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     #[test]
     fn copy_and_move_round_trip() {

@@ -1020,7 +1020,7 @@ fn command_ready(s: &Ui, id: &str) -> bool {
     match id {
         "back" => pane.history_index > 0,
         "forward" => pane.history_index + 1 < pane.history.len(),
-        _ => true,
+        _ => actions::command_allowed(s, id),
     }
 }
 

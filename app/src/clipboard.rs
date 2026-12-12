@@ -153,6 +153,9 @@ fn uri_list_files(data: &[u8]) -> Option<Vec<PathBuf>> {
 }
 
 pub fn paste(s: &mut Ui, tx: &mut Tx) {
+    if !actions::command_allowed(s, "paste") {
+        return;
+    }
     let pane_id = s.pane().id;
     let location = s.pane().location.clone();
     let current = move |ui: &Ui| ui.pane().id == pane_id && ui.pane().location == location;

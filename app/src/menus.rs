@@ -66,9 +66,10 @@ trait CommandShortcut {
 
 impl CommandShortcut for MenuItem {
     fn command_shortcut(self, s: &Ui, id: &str) -> Self {
+        let item = self.disabled(!actions::command_allowed(s, id));
         match command_shortcut(s, id) {
-            Some(shortcut) => self.shortcut(shortcut),
-            None => self,
+            Some(shortcut) => item.shortcut(shortcut),
+            None => item,
         }
     }
 }
