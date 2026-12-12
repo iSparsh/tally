@@ -43,7 +43,7 @@ pub struct Drive {
     ejectable: bool,
     pub name: String,
     pub mountpoint: Option<PathBuf>,
-    mounted_record: Option<mountinfo::MountRecord>,
+    mounted_record: Option<std::sync::Arc<mountinfo::MountRecord>>,
     pub fstype: String,
     pub size: u64,
     pub removable: bool,
@@ -98,7 +98,7 @@ impl Drive {
             None => self.mounted_record.is_none(),
             Some(path) => self
                 .mounted_record
-                .as_ref()
+                .as_deref()
                 .is_some_and(|record| table.unique_at(path) == Some(record)),
         }
     }
@@ -286,7 +286,8 @@ fn volume(
         mounted_record: mountpoint
             .as_deref()
             .and_then(|path| table.unique_at(path))
-            .cloned(),
+            .cloned()
+            .map(std::sync::Arc::new),
         mountpoint,
         luks: unlocked || encrypted.is_some(),
         unlocked,
