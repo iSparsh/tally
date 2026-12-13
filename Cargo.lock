@@ -4651,6 +4651,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tally-tear-transfers"
+version = "0.1.0-alpha.3"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tally-core",
+ "tear-host",
+ "tempfile",
+]
+
+[[package]]
 name = "tar"
 version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
