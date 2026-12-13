@@ -311,6 +311,32 @@ struct OperationRequest {
     operation: Operation,
 }
 
+fn stream_search(
+    root: PathBuf,
+    query: String,
+    opts: SearchOptions,
+    control: SearchControl,
+    deliver: impl Fn(SearchEvent),
+) {
+    if control.cancelled() {
+        return;
+    }
+    let (tx, rx) = unbounded();
+    let worker_control = control.clone();
+    let worker = std::thread::spawn(move || search::run(root, query, opts, worker_control, tx));
+    for event in rx {
+        if control.cancelled() {
+            break;
+        }
+        let done = matches!(event, SearchEvent::Done { .. } | SearchEvent::Failed(_));
+        deliver(event);
+        if done {
+            break;
+        }
+    }
+    let _ = worker.join();
+}
+
 pub struct Services {
     pub config: RwLock<Arc<Config>>,
     pub state: Mutex<State>,
@@ -1080,24 +1106,7 @@ impl Services {
                         return;
                     }
                 };
-                let (tx, rx) = unbounded();
-                let worker_cancel = cancel.clone();
-                let worker = std::thread::spawn(move || {
-                    search::run(
-                        root,
-                        query,
-                        opts,
-                        SearchControl {
-                            cancel: worker_cancel,
-                        },
-                        tx,
-                    )
-                });
-                while let Ok(event) = rx.recv() {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let done = matches!(event, SearchEvent::Done { .. } | SearchEvent::Failed(_));
+                stream_search(root, query, opts, SearchControl { cancel }, |event| {
                     services.push(
                         window,
                         Event::Search {
@@ -1106,11 +1115,7 @@ impl Services {
                             event,
                         },
                     );
-                    if done {
-                        break;
-                    }
-                }
-                let _ = worker.join();
+                });
             })
             .ok();
         control
@@ -1321,33 +1326,9 @@ impl Services {
                 {
                     return;
                 }
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let (tx, rx) = unbounded();
-                let worker_cancel = cancel.clone();
-                let worker = std::thread::spawn(move || {
-                    search::run(
-                        root,
-                        query,
-                        opts,
-                        SearchControl {
-                            cancel: worker_cancel,
-                        },
-                        tx,
-                    )
-                });
-                while let Ok(event) = rx.recv() {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let done = matches!(event, SearchEvent::Done { .. } | SearchEvent::Failed(_));
+                stream_search(root, query, opts, SearchControl { cancel }, |event| {
                     services.push(window, Event::PaletteSearch { generation, event });
-                    if done {
-                        break;
-                    }
-                }
-                let _ = worker.join();
+                });
             })
             .ok();
     }

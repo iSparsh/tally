@@ -583,13 +583,7 @@ impl Pane {
             }
         }
         self.entries = entries;
-        if let Some(cursor) = self.cursor.clone()
-            && !self.entries.iter().any(|e| e.path == cursor)
-        {
-            self.cursor = None;
-        }
-        self.selection
-            .retain(|p| self.entries.iter().any(|e| &e.path == p));
+        self.retain_listing_selection();
         if !self.pending_selection.is_empty() {
             self.selection = self
                 .pending_selection
@@ -802,22 +796,31 @@ impl Pane {
         }
     }
 
+    fn retain_listing_selection(&mut self) {
+        let paths = (self.selection.len() > 1).then(|| {
+            self.entries
+                .iter()
+                .map(|entry| &entry.path)
+                .collect::<HashSet<_>>()
+        });
+        let present = |path: &PathBuf| match &paths {
+            Some(paths) => paths.contains(path),
+            None => self.entries.iter().any(|entry| &entry.path == path),
+        };
+        self.selection.retain(present);
+        if self.cursor.as_ref().is_some_and(|p| !present(p)) {
+            self.cursor = None;
+        }
+        if self.anchor.as_ref().is_some_and(|p| !present(p)) {
+            self.anchor = self.cursor.clone();
+        }
+    }
+
     pub fn clear_search_state(&mut self) {
         self.search = None;
         if let Some(entries) = self.search_backup.take() {
             self.entries = entries;
-            if let Some(cursor) = self.cursor.as_ref()
-                && !self.entries.iter().any(|e| &e.path == cursor)
-            {
-                self.cursor = None;
-            }
-            self.selection
-                .retain(|p| self.entries.iter().any(|e| &e.path == p));
-            if let Some(anchor) = self.anchor.as_ref()
-                && !self.entries.iter().any(|e| &e.path == anchor)
-            {
-                self.anchor = self.cursor.clone();
-            }
+            self.retain_listing_selection();
         }
         self.rebuild_rows();
     }

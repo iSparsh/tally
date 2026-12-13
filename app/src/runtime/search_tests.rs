@@ -245,7 +245,16 @@ fn switching_to_filter_and_escape_cancel_only_the_active_pane_and_restore_folder
         b.rt.state.focus_pane_id(right);
         let search = b.search();
         assert_eq!(b.rt.state.pane().entries.len(), 2);
+        b.rt.state.pane_mut().select_all();
+        assert_eq!(b.rt.state.pane().selection.len(), 2);
         b.click("Searching subfolders");
+        assert!(
+            b.rt.state
+                .pane()
+                .selection
+                .iter()
+                .eq([&home.join("alpha.txt")])
+        );
         b.assert_restored(&search);
         assert!(!other.cancelled());
         assert_eq!(b.rt.state.search_scope, TypingMode::Filter);

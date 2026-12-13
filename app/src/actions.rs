@@ -1085,85 +1085,64 @@ pub fn set_search_scope(ui: &mut Ui, scope: TypingMode) {
 
 pub fn run_search(ui: &mut Ui) {
     let query = ui.search_edit.text.trim().to_string();
-    let scope = ui.search_scope;
     let pane_id = ui.pane().id;
-    if query.is_empty() {
+    if query.is_empty() || ui.search_scope != TypingMode::Search {
         ui.services.cancel_search(pane_id);
         let pane = ui.pane_mut();
-        pane.filter = None;
+        pane.filter = (!query.is_empty()).then_some(query);
         pane.clear_search_state();
         return;
     }
-    match scope {
-        TypingMode::Filter | TypingMode::TypeAhead => {
-            ui.services.cancel_search(pane_id);
-            let pane = ui.pane_mut();
-            pane.clear_search_state();
-            pane.filter = Some(query);
-            pane.rebuild_rows();
-        }
-        TypingMode::Search => {
-            let config = ui.services.config();
-            let Some((root_path, generation, show_hidden)) = ({
-                let pane = ui.pane_mut();
-                let root = pane.location.clone();
-                root.native_path().map(|path| {
-                    let root_path = path.to_path_buf();
-                    if pane.search_backup.is_none() {
-                        pane.search_backup = Some(std::mem::take(&mut pane.entries));
-                    } else {
-                        pane.entries.clear();
-                    }
-                    pane.filter = None;
-                    pane.rows.clear();
-                    pane.order.clear();
-                    pane.generation += 1;
-                    let generation = pane.generation;
-                    pane.search = Some(crate::state::SearchView {
-                        results: Vec::new(),
-                        scanned: 0,
-                        done: false,
-                        generation,
-                        loading: true,
-                    });
-                    (root_path, generation, pane.show_hidden)
-                })
-            }) else {
-                ui.services.cancel_search(pane_id);
-                return;
-            };
-            ui.services.start_search(
-                ui.id,
-                pane_id,
-                generation,
-                root_path,
-                query,
-                SearchOptions {
-                    list: tally_core::listing::ListOptions {
-                        show_hidden,
-                        show_backups: config.views.show_backups,
-                        follow_links: true,
-                        archive_password: None,
-                    },
-                    max_results: 20_000,
-                    max_depth: 0,
-                    skip: Vec::new(),
-                    priority: Vec::new(),
-                    respect_ignore: true,
-                },
-            );
-        }
+    let Some(root_path) = ui.pane().location.native_path().map(Path::to_path_buf) else {
+        ui.services.cancel_search(pane_id);
+        return;
+    };
+    let config = ui.services.config();
+    let pane = ui.pane_mut();
+    if pane.search_backup.is_none() {
+        pane.search_backup = Some(std::mem::take(&mut pane.entries));
+    } else {
+        pane.entries.clear();
     }
+    pane.filter = None;
+    pane.rows.clear();
+    pane.order.clear();
+    pane.generation += 1;
+    let generation = pane.generation;
+    let show_hidden = pane.show_hidden;
+    pane.search = Some(crate::state::SearchView {
+        results: Vec::new(),
+        scanned: 0,
+        done: false,
+        generation,
+        loading: true,
+    });
+    ui.services.start_search(
+        ui.id,
+        pane_id,
+        generation,
+        root_path,
+        query,
+        SearchOptions {
+            list: tally_core::listing::ListOptions {
+                show_hidden,
+                show_backups: config.views.show_backups,
+                follow_links: true,
+                archive_password: None,
+            },
+            max_results: 20_000,
+            max_depth: 0,
+            skip: Vec::new(),
+            priority: Vec::new(),
+            respect_ignore: true,
+        },
+    );
 }
 
 pub fn clear_search(ui: &mut Ui) {
     ui.search_edit = TextEdit::new("");
     ui.search_open = false;
-    let pane_id = ui.pane().id;
-    ui.services.cancel_search(pane_id);
-    let pane = ui.pane_mut();
-    pane.filter = None;
-    pane.clear_search_state();
+    run_search(ui);
 }
 
 pub fn show_settings(ui: &mut Ui, tab: Option<usize>) {
