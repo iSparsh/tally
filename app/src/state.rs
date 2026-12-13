@@ -806,6 +806,18 @@ impl Pane {
         self.search = None;
         if let Some(entries) = self.search_backup.take() {
             self.entries = entries;
+            if let Some(cursor) = self.cursor.as_ref()
+                && !self.entries.iter().any(|e| &e.path == cursor)
+            {
+                self.cursor = None;
+            }
+            self.selection
+                .retain(|p| self.entries.iter().any(|e| &e.path == p));
+            if let Some(anchor) = self.anchor.as_ref()
+                && !self.entries.iter().any(|e| &e.path == anchor)
+            {
+                self.anchor = self.cursor.clone();
+            }
         }
         self.rebuild_rows();
     }
@@ -1568,6 +1580,7 @@ impl Ui {
             for tab in &mut self.tabs {
                 for pane in &mut tab.panes {
                     if pane.search.is_some() {
+                        self.services.cancel_search(pane.id);
                         pane.clear_search_state();
                     }
                 }
@@ -1822,7 +1835,10 @@ impl Ui {
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        for pane in &removed.panes {
+            self.services.cancel_search(pane.id);
+        }
         if index < self.active_tab {
             self.active_tab -= 1;
         }
@@ -1850,9 +1866,14 @@ impl Ui {
             tab.active = 1;
             self.request_listing(new_id, &config);
         } else {
-            let kept = tab.panes.remove(tab.active.min(tab.panes.len() - 1));
+            let active = tab.active.min(tab.panes.len() - 1);
+            let kept = tab.panes.remove(active);
+            let dropped: Vec<u64> = tab.panes.iter().map(|pane| pane.id).collect();
             tab.panes = vec![kept];
             tab.active = 0;
+            for id in dropped {
+                self.services.cancel_search(id);
+            }
         }
         self.update_window_info();
     }
@@ -1864,8 +1885,9 @@ impl Ui {
         if tab.panes.len() < 2 || pane >= tab.panes.len() {
             return;
         }
-        tab.panes.remove(pane);
+        let removed = tab.panes.remove(pane);
         tab.active = 0;
+        self.services.cancel_search(removed.id);
         self.update_window_info();
     }
 

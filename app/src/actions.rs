@@ -1080,30 +1080,23 @@ fn push_toast(ui: &mut Ui, options: crate::state::ToastState, secs: f64) {
 
 pub fn set_search_scope(ui: &mut Ui, scope: TypingMode) {
     ui.search_scope = scope;
-    if ui.search_edit.text.trim().is_empty() {
-        ui.pane_mut().filter = None;
-        return;
-    }
     run_search(ui);
 }
 
 pub fn run_search(ui: &mut Ui) {
     let query = ui.search_edit.text.trim().to_string();
     let scope = ui.search_scope;
+    let pane_id = ui.pane().id;
     if query.is_empty() {
-        ui.pane_mut().filter = None;
-        ui.pane_mut().search = None;
-        ui.pane_mut().rebuild_rows();
+        ui.services.cancel_search(pane_id);
+        let pane = ui.pane_mut();
+        pane.filter = None;
+        pane.clear_search_state();
         return;
     }
     match scope {
-        TypingMode::Filter => {
-            let pane = ui.pane_mut();
-            pane.clear_search_state();
-            pane.filter = Some(query);
-            pane.rebuild_rows();
-        }
-        TypingMode::TypeAhead => {
+        TypingMode::Filter | TypingMode::TypeAhead => {
+            ui.services.cancel_search(pane_id);
             let pane = ui.pane_mut();
             pane.clear_search_state();
             pane.filter = Some(query);
@@ -1111,31 +1104,34 @@ pub fn run_search(ui: &mut Ui) {
         }
         TypingMode::Search => {
             let config = ui.services.config();
-            let (root_path, pane_id, generation, show_hidden, root) = {
+            let Some((root_path, generation, show_hidden)) = ({
                 let pane = ui.pane_mut();
                 let root = pane.location.clone();
-                let Some(root_path) = root.native_path().map(Path::to_path_buf) else {
-                    return;
-                };
-                if pane.search_backup.is_none() {
-                    pane.search_backup = Some(std::mem::take(&mut pane.entries));
-                } else {
-                    pane.entries.clear();
-                }
-                pane.rows.clear();
-                pane.order.clear();
-                pane.generation += 1;
-                let generation = pane.generation;
-                pane.search = Some(crate::state::SearchView {
-                    results: Vec::new(),
-                    scanned: 0,
-                    done: false,
-                    generation,
-                    loading: true,
-                });
-                (root_path, pane.id, generation, pane.show_hidden, root)
+                root.native_path().map(|path| {
+                    let root_path = path.to_path_buf();
+                    if pane.search_backup.is_none() {
+                        pane.search_backup = Some(std::mem::take(&mut pane.entries));
+                    } else {
+                        pane.entries.clear();
+                    }
+                    pane.filter = None;
+                    pane.rows.clear();
+                    pane.order.clear();
+                    pane.generation += 1;
+                    let generation = pane.generation;
+                    pane.search = Some(crate::state::SearchView {
+                        results: Vec::new(),
+                        scanned: 0,
+                        done: false,
+                        generation,
+                        loading: true,
+                    });
+                    (root_path, generation, pane.show_hidden)
+                })
+            }) else {
+                ui.services.cancel_search(pane_id);
+                return;
             };
-            let _ = root;
             ui.services.start_search(
                 ui.id,
                 pane_id,
@@ -1163,6 +1159,8 @@ pub fn run_search(ui: &mut Ui) {
 pub fn clear_search(ui: &mut Ui) {
     ui.search_edit = TextEdit::new("");
     ui.search_open = false;
+    let pane_id = ui.pane().id;
+    ui.services.cancel_search(pane_id);
     let pane = ui.pane_mut();
     pane.filter = None;
     pane.clear_search_state();

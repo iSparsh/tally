@@ -1313,6 +1313,11 @@ impl Services {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn search_control(&self, pane: u64) -> Option<SearchControl> {
+        self.searches.lock().get(&pane).cloned()
+    }
+
     pub fn submit_operation(&self, window: u64, operation: Operation) -> u64 {
         let pending = self.removals.lock();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);

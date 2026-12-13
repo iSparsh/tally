@@ -1135,3 +1135,379 @@ fn action_paths(args: &Value) -> Vec<PathBuf> {
         .or_else(|| args.as_str().map(|p| vec![PathBuf::from(p)]))
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod search_tests {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use rune::{Env, Key, KeyEvent, Mods, Runtime, Tx};
+    use tally_core::config::TypingMode;
+    use tally_core::location::Location;
+
+    use crate::state::Ui;
+
+    const ISOLATED_ENV: &str = "TALLY_SEARCH_TEST_ISOLATED";
+    const SIZE: (f32, f32) = (1280.0, 800.0);
+
+    fn run_isolated(test_path: &str, body: impl FnOnce()) {
+        if std::env::var_os(ISOLATED_ENV).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let sub = |name: &str| {
+                let path = root.path().join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                path
+            };
+            let home = sub("home");
+            let config = sub("config");
+            let state = sub("state");
+            let cache = sub("cache");
+            let data = sub("data");
+            let runtime = sub("runtime");
+            let trash = sub("trash");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_path, "--nocapture"])
+                .env(ISOLATED_ENV, "1")
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &config)
+                .env("XDG_STATE_HOME", &state)
+                .env("XDG_CACHE_HOME", &cache)
+                .env("XDG_DATA_HOME", &data)
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env("TALLY_RUNTIME_DIR", &runtime)
+                .env("TALLY_TRASH_DIR", &trash)
+                .env("DBUS_SESSION_BUS_ADDRESS", "")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated test failed ({:?}):\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        body();
+    }
+
+    fn test_poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        let mut sizes = std::collections::HashMap::new();
+        for event in s.services.drain(s.id) {
+            changed = true;
+            super::handle_event(s, event, tx, &mut sizes);
+        }
+        changed |= crate::keys::settle_focus(s, tx);
+        changed
+    }
+
+    fn make_runtime(initial: PathBuf, dark: bool) -> Runtime<Ui> {
+        let mut ui = Ui::new(Some(Location::local(initial)), None);
+        ui.window_size = [SIZE.0, SIZE.1];
+        ui.last_frame_size = [SIZE.0, SIZE.1];
+        let mut rt = Runtime::new(ui, crate::view::view, SIZE, Env::new(dark, 1.0));
+        rt.on_key = Some(crate::keys::on_key);
+        rt.poll = Some(test_poll);
+        rt
+    }
+
+    fn pump_until(rt: &mut Runtime<Ui>, now: &mut f64, predicate: impl Fn(&Ui) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            *now += 0.05;
+            rt.frame(*now);
+            if predicate(&rt.state) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for UI state");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn entry_names(ui: &Ui) -> Vec<String> {
+        let mut names: Vec<String> = ui.pane().entries.iter().map(|e| e.name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    fn row_labels(rt: &Runtime<Ui>) -> Vec<String> {
+        let mut labels: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "option")
+            .filter_map(|e| e.label)
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    fn home_dir() -> PathBuf {
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+    }
+
+    fn write_file(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"fixture").unwrap();
+    }
+
+    fn type_text(rt: &mut Runtime<Ui>, now: &mut f64, text: &str) {
+        for ch in text.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            *now += 0.05;
+            rt.frame(*now);
+        }
+    }
+
+    fn focus_search_input(rt: &mut Runtime<Ui>, now: &mut f64) {
+        let input = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.path.contains("search-field") && e.role == "textbox")
+            .expect("search-field textbox");
+        rt.click(&input.path);
+        *now += 0.05;
+        rt.frame(*now);
+    }
+
+    #[test]
+    fn empty_search_and_clear_button_restore_folder_and_cancel_search() {
+        run_isolated(
+            "runtime::search_tests::empty_search_and_clear_button_restore_folder_and_cancel_search",
+            || {
+                let folder = home_dir().join("workspace");
+                write_file(&folder.join("alpha.txt"));
+                write_file(&folder.join("beta.txt"));
+                write_file(&folder.join("sub/gamma.txt"));
+
+                for dark in [true, false] {
+                    let mut rt = make_runtime(folder.clone(), dark);
+                    let mut now = 0.0;
+                    pump_until(&mut rt, &mut now, |s| {
+                        !s.pane().loading && s.pane().entries.len() == 3
+                    });
+                    let pane_id = rt.state.pane().id;
+
+                    type_text(&mut rt, &mut now, "gamma");
+                    let first_ctrl = rt.state.services.search_control(pane_id).unwrap();
+                    pump_until(&mut rt, &mut now, |s| {
+                        s.pane().search.as_ref().is_some_and(|sv| sv.done)
+                    });
+                    assert_eq!(entry_names(&rt.state), vec!["gamma.txt"]);
+                    assert_eq!(row_labels(&rt), vec!["gamma.txt"]);
+
+                    focus_search_input(&mut rt, &mut now);
+                    for _ in 0.."gamma".len() {
+                        rt.key(KeyEvent {
+                            key: Key::Backspace,
+                            mods: Mods::default(),
+                        });
+                        now += 0.05;
+                        rt.frame(now);
+                    }
+                    assert!(first_ctrl.cancelled());
+                    assert!(rt.state.pane().search.is_none());
+                    assert!(rt.state.pane().search_backup.is_none());
+                    assert_eq!(entry_names(&rt.state), vec!["alpha.txt", "beta.txt", "sub"]);
+                    assert_eq!(row_labels(&rt), vec!["alpha.txt", "beta.txt", "sub"]);
+
+                    type_text(&mut rt, &mut now, "gamma");
+                    let second_ctrl = rt.state.services.search_control(pane_id).unwrap();
+                    pump_until(&mut rt, &mut now, |s| {
+                        s.pane().search.as_ref().is_some_and(|sv| sv.done)
+                    });
+                    assert_eq!(entry_names(&rt.state), vec!["gamma.txt"]);
+
+                    let field_rect = rt
+                        .elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some("search-field"))
+                        .expect("search-field")
+                        .rect;
+                    let scope_btn = rt
+                        .elements()
+                        .into_iter()
+                        .find(|e| {
+                            e.path.contains("search-field")
+                                && e.role == "button"
+                                && e.help.as_deref() == Some("Searching subfolders")
+                        })
+                        .expect("trailing scope button");
+                    let clear_btn = rt
+                        .elements()
+                        .into_iter()
+                        .find(|e| {
+                            e.path.contains("search-field")
+                                && e.role == "button"
+                                && e.label.as_deref() == Some("Clear")
+                        })
+                        .expect("clear button");
+                    assert!(scope_btn.rect[2] > 0.0 && clear_btn.rect[2] > 0.0);
+                    assert!(
+                        scope_btn.rect[0] + scope_btn.rect[2] <= clear_btn.rect[0] + 0.5,
+                        "scope {:?} overlapped clear {:?}",
+                        scope_btn.rect,
+                        clear_btn.rect
+                    );
+                    assert!(
+                        clear_btn.rect[0] + clear_btn.rect[2]
+                            <= field_rect[0] + field_rect[2] + 0.5,
+                        "clear {:?} overflowed search-field {:?}",
+                        clear_btn.rect,
+                        field_rect
+                    );
+
+                    rt.click(&clear_btn.path);
+                    now += 0.05;
+                    rt.frame(now);
+                    assert!(second_ctrl.cancelled());
+                    assert!(rt.state.search_open);
+                    assert_eq!(rt.state.search_edit.text, "");
+                    assert!(rt.state.pane().search.is_none());
+                    assert!(rt.state.pane().search_backup.is_none());
+                    assert_eq!(entry_names(&rt.state), vec!["alpha.txt", "beta.txt", "sub"]);
+                    assert_eq!(row_labels(&rt), vec!["alpha.txt", "beta.txt", "sub"]);
+
+                    let clear_btn = rt
+                        .elements()
+                        .into_iter()
+                        .find(|e| {
+                            e.path.contains("search-field")
+                                && e.role == "button"
+                                && e.label.as_deref() == Some("Clear")
+                        })
+                        .expect("clear button on empty search");
+                    rt.click(&clear_btn.path);
+                    now += 0.05;
+                    rt.frame(now);
+                    assert!(!rt.state.search_open);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn switching_to_filter_and_escape_cancel_only_the_active_pane_and_restore_folder() {
+        run_isolated(
+            "runtime::search_tests::switching_to_filter_and_escape_cancel_only_the_active_pane_and_restore_folder",
+            || {
+                let folder = home_dir().join("split_ws");
+                write_file(&folder.join("alpha.txt"));
+                write_file(&folder.join("beta.txt"));
+                write_file(&folder.join("sub/alpha_nested.txt"));
+
+                let mut rt = make_runtime(folder.clone(), true);
+                let mut now = 0.0;
+                pump_until(&mut rt, &mut now, |s| {
+                    !s.pane().loading && s.pane().entries.len() == 3
+                });
+
+                rt.update(|s, _| s.toggle_split());
+                pump_until(&mut rt, &mut now, |s| {
+                    s.tab().panes.len() == 2
+                        && s.tab()
+                            .panes
+                            .iter()
+                            .all(|p| !p.loading && p.entries.len() == 3)
+                });
+                let pane_left = rt.state.tab().panes[0].id;
+                let pane_right = rt.state.tab().panes[1].id;
+                assert_eq!(rt.state.pane().id, pane_right);
+
+                rt.update(|s, _| {
+                    s.focus_pane_id(pane_left);
+                    s.search_open = true;
+                    s.search_scope = TypingMode::Search;
+                    s.search_edit.replace_text("alpha");
+                    crate::actions::run_search(s);
+                });
+                let left_ctrl = rt.state.services.search_control(pane_left).unwrap();
+
+                rt.update(|s, _| {
+                    s.focus_pane_id(pane_right);
+                    s.search_open = true;
+                    s.search_scope = TypingMode::Search;
+                    s.search_edit.replace_text("alpha");
+                    crate::actions::run_search(s);
+                });
+                let right_ctrl = rt.state.services.search_control(pane_right).unwrap();
+                pump_until(&mut rt, &mut now, |s| {
+                    s.find_pane(pane_right)
+                        .and_then(|p| p.search.as_ref())
+                        .is_some_and(|sv| sv.done)
+                });
+                assert_eq!(
+                    entry_names(&rt.state),
+                    vec!["alpha.txt", "alpha_nested.txt"]
+                );
+
+                let scope_btn = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| {
+                        e.path.contains("search-field")
+                            && e.role == "button"
+                            && e.help.as_deref() == Some("Searching subfolders")
+                    })
+                    .expect("trailing scope button");
+                rt.click(&scope_btn.path);
+                now += 0.05;
+                rt.frame(now);
+
+                assert_eq!(rt.state.search_scope, TypingMode::Filter);
+                assert!(right_ctrl.cancelled());
+                assert!(!left_ctrl.cancelled());
+                assert!(rt.state.pane().search.is_none());
+                assert!(rt.state.pane().search_backup.is_none());
+                assert_eq!(entry_names(&rt.state), vec!["alpha.txt", "beta.txt", "sub"]);
+                let visible: Vec<String> = rt
+                    .state
+                    .pane()
+                    .visible_entries()
+                    .map(|e| e.name.clone())
+                    .collect();
+                assert_eq!(visible, vec!["alpha.txt"]);
+
+                let scope_btn = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| {
+                        e.path.contains("search-field")
+                            && e.role == "button"
+                            && e.help.as_deref() == Some("Include subfolders")
+                    })
+                    .expect("trailing scope button in filter mode");
+                rt.click(&scope_btn.path);
+                now += 0.05;
+                rt.frame(now);
+                let right_ctrl_2 = rt.state.services.search_control(pane_right).unwrap();
+                pump_until(&mut rt, &mut now, |s| {
+                    s.find_pane(pane_right)
+                        .and_then(|p| p.search.as_ref())
+                        .is_some_and(|sv| sv.done)
+                });
+
+                focus_search_input(&mut rt, &mut now);
+                rt.key(KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                });
+                now += 0.05;
+                rt.frame(now);
+
+                assert!(right_ctrl_2.cancelled());
+                assert!(!left_ctrl.cancelled());
+                assert!(!rt.state.search_open);
+                assert!(rt.state.pane().search.is_none());
+                assert!(rt.state.pane().search_backup.is_none());
+                assert_eq!(rt.state.pane().filter, None);
+                assert_eq!(entry_names(&rt.state), vec!["alpha.txt", "beta.txt", "sub"]);
+            },
+        );
+    }
+}
