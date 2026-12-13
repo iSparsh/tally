@@ -292,6 +292,7 @@ fn collapse_whitespace(input: &str) -> String {
 struct Patterns {
     ansi: Regex,
     pem: Regex,
+    uri: Regex,
     uri_userinfo: Regex,
     bare_userinfo: Regex,
     query_secret: Regex,
@@ -316,7 +317,8 @@ fn patterns() -> &'static Patterns {
             r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|\z)",
         )
         .unwrap(),
-        uri_userinfo: Regex::new(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^\s/?#]+)@").unwrap(),
+        uri: Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s"'<>]*"#).unwrap(),
+        uri_userinfo: Regex::new(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^\s/]+)@").unwrap(),
         bare_userinfo: Regex::new(
             r#"(?i)\b[^\s:/@?#"'()\[\]]+:[^\s/@?#"'()\[\]]+@([A-Za-z0-9._-]+|\[[0-9a-f:]+\])"#,
         )
@@ -365,6 +367,9 @@ pub(crate) fn sanitize_with_context(input: &str, home: Option<&str>, user: Optio
         .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
         .collect();
     let s = p.pem.replace_all(&cleaned, REDACTED_KEY);
+    let s = p.uri.replace_all(&s, |uri: &regex::Captures| {
+        tally_core::remote::prompt_location(&uri[0])
+    });
     let s = p.uri_userinfo.replace_all(&s, format!("${{1}}{REDACTED}@"));
     let s = p
         .bare_userinfo
@@ -546,6 +551,28 @@ partial-key"#;
         assert_eq!(session_kind_for("wayland"), Some("Wayland"));
         assert_eq!(session_kind_for("x11"), None);
         assert_eq!(session_kind_for("X11"), None);
+    }
+
+    #[test]
+    fn ambiguous_and_reserved_uri_passwords_never_reach_a_report() {
+        let raw = concat!(
+            "Error opening sftp://u:CANARY1/w@host/x: Connection refused\n",
+            "smb://DOM;me:CANARY2/word@host/share failed\n",
+            "sftp://me:CANARY3?ss#word@host/x?y\n",
+            "sftp://u:CANARY4%2Fw@host/x\n",
+            "kept sftp://host:22/a@b and sftp://[fe80::1]:22/x and gphoto2://[usb:001,002]/DCIM"
+        );
+        let out = sanitize_with_context(raw, None, None);
+        assert!(!out.contains("CANARY"), "{out}");
+        assert!(
+            out.contains("Error opening sftp:// Connection refused"),
+            "{out}"
+        );
+        assert!(out.contains("smb:// failed"), "{out}");
+        assert!(out.contains("sftp://[redacted]@host/x?y"), "{out}");
+        assert!(out.contains("sftp://host:22/a@b"), "{out}");
+        assert!(out.contains("sftp://[fe80::1]:22/x"), "{out}");
+        assert!(out.contains("gphoto2://[usb:001,002]/DCIM"), "{out}");
     }
 
     #[test]
