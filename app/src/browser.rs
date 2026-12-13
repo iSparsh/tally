@@ -669,6 +669,7 @@ fn list(
         s,
         k,
         key_prefix,
+        format!("{}-scroll", pane.scroll_key_for()),
         marquee::Layout::List {
             width: viewport[0],
             row_height: height,
@@ -1063,6 +1064,7 @@ fn grid(
         s,
         k,
         key_prefix,
+        format!("{}-scroll", pane.scroll_key_for()),
         marquee::Layout::Grid(layout),
         viewport_h,
     )
@@ -1497,6 +1499,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
     let height = row_height(config.views.density, icon_size);
     let count = pane.miller.len().max(1);
     let active_index = pane.miller_active.min(count - 1);
+    let marqueeing = s.marquee.as_ref().is_some_and(|m| m.active_in(pane.id));
     let mut columns = row().w_full().h_full().min_h(0.0);
     for index in 0..count {
         let column = pane.miller.get(index);
@@ -1540,10 +1543,13 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                     move |_s: &Ui, i| format!("miller-{pane_id}-{index}-{i}").into(),
                     move |s: &Ui, i| miller_row(s, pane_id, index, i, &kit, icon_size, height),
                 )
-                .reveal_selected(active)
+                .reveal_selected(active && !marqueeing)
                 .virtual_selected_row(selected_key.as_deref());
-            background_drop(
+            let scroll_key = format!("miller-{}-{index}-scroll", pane.id);
+            let viewport = cx.layout_size(&scroll_key).unwrap_or([width, 0.0]);
+            let scroll = background_drop(
                 col()
+                    .key(scroll_key.clone())
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
@@ -1563,8 +1569,24 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                     }),
                 pane_id,
                 location.transfer_destination(),
-            )
-            .child(rows)
+            );
+            if active {
+                marquee::attach(
+                    scroll,
+                    rows,
+                    s,
+                    &k,
+                    pane_id,
+                    scroll_key,
+                    marquee::Layout::Column {
+                        width: viewport[0],
+                        row_height: height,
+                    },
+                    viewport[1],
+                )
+            } else {
+                scroll.child(rows)
+            }
         };
         let last = index + 1 == count;
         let frame = col()
@@ -1859,6 +1881,7 @@ fn grid_grouped(
         s,
         k,
         key_prefix,
+        format!("{}-scroll", pane.scroll_key_for()),
         marquee::Layout::Grid(layout),
         viewport_h,
     )
