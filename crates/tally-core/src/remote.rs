@@ -61,6 +61,8 @@ static NEXT_AUTH: AtomicU64 = AtomicU64::new(0);
 static AGENT_TURN: Mutex<()> = Mutex::new(());
 
 pub fn list(uri: &str) -> Result<Vec<Entry>> {
+    let cleaned = prompt_location(uri);
+    let uri = cleaned.as_str();
     ensure_server(uri)?;
     let cancel = gio::Cancellable::new();
     std::thread::scope(|scope| {
@@ -141,6 +143,8 @@ pub fn mount(uri: &str) -> Result<()> {
 }
 
 fn mount_with(uri: &str, cancel: &gio::Cancellable) -> Result<()> {
+    let cleaned = prompt_location(uri);
+    let uri = cleaned.as_str();
     ensure_server(uri)?;
     if cancel.is_cancelled() {
         bail!("connection cancelled");
@@ -538,10 +542,25 @@ fn valid_host(host: &str) -> bool {
     port.bytes().all(|b| b.is_ascii_digit())
 }
 
+pub(crate) fn has_server(uri: &str) -> bool {
+    let Some((_, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    !host.is_empty() && !host.starts_with([':', '?', '#']) && valid_host(host)
+}
+
 fn ensure_server(uri: &str) -> Result<()> {
+    let virtual_root = uri.split_once("://").is_some_and(|(scheme, rest)| {
+        rest.starts_with('/')
+            && matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "file" | "network" | "smb" | "dns-sd"
+            )
+    });
     anyhow::ensure!(
-        uri.split_once("://")
-            .is_none_or(|(_, rest)| !rest.is_empty()),
+        virtual_root || has_server(uri),
         "This address has no server. Write / in a user name or password as %2F."
     );
     Ok(())
@@ -826,8 +845,20 @@ mod tests {
     }
 
     #[test]
+    fn browsing_virtual_roots_does_not_require_a_server() {
+        for uri in ["file:///tmp", "network:///", "smb:///", "dns-sd:///"] {
+            ensure_server(uri).unwrap();
+        }
+    }
+
+    #[test]
     fn an_address_without_a_server_is_refused_before_gio() {
-        for uri in ["sftp://", &prompt_location("sftp://u:p/w@host/x")] {
+        for uri in [
+            "sftp://",
+            "sftp:///folder",
+            "sftp://u:p/w@host/x",
+            "sftp://u@/folder",
+        ] {
             let error = list(uri).unwrap_err().to_string();
             assert!(error.contains("no server"), "{error}");
             let error = mount(uri).unwrap_err().to_string();

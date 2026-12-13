@@ -211,7 +211,9 @@ impl Location {
             Self::Local(path) => Some(path.clone()),
             Self::Remote { uri, .. }
                 if uri.split_once("://").is_some_and(|(scheme, _)| {
-                    is_remote_scheme(scheme) && !scheme.eq_ignore_ascii_case("network")
+                    is_remote_scheme(scheme)
+                        && !scheme.eq_ignore_ascii_case("network")
+                        && crate::remote::has_server(uri)
                 }) =>
             {
                 Some(PathBuf::from(uri))
@@ -603,11 +605,7 @@ mod tests {
                 Location::from_desktop_uri(raw).unwrap(),
             ] {
                 assert!(location.parent().is_none());
-                assert!(
-                    location
-                        .transfer_destination()
-                        .is_some_and(|p| { p.to_str().is_some_and(|p| p.ends_with("://")) })
-                );
+                assert!(location.transfer_destination().is_none());
                 shown.extend([
                     location.uri(),
                     location.title(),
