@@ -669,6 +669,7 @@ fn list(
         s,
         k,
         key_prefix,
+        format!("{}-scroll", pane.scroll_key_for()),
         marquee::Layout::List {
             width: viewport[0],
             row_height: height,
@@ -1063,6 +1064,7 @@ fn grid(
         s,
         k,
         key_prefix,
+        format!("{}-scroll", pane.scroll_key_for()),
         marquee::Layout::Grid(layout),
         viewport_h,
     )
@@ -1437,18 +1439,50 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
 }
 
 fn empty_state(pane: &Pane, k: &Kit) -> El {
-    let message = if let Some(error) = &pane.error {
-        error.clone()
-    } else if pane.filter.is_some() {
-        "Nothing matches this filter".into()
+    if let Some(error) = &pane.error {
+        let location = pane.location.clone();
+        let err = error.clone();
+        let display_error = crate::diagnostics::sanitize_text(error);
+        return col()
+            .w_full()
+            .h_full()
+            .center()
+            .gap(12.0)
+            .child(rune::icon(&crate::lucide::CIRCLE_X, 32.0).color(k.c.danger.icon))
+            .child(
+                text(display_error)
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .max_w(420.0),
+            )
+            .child(
+                rune_kit::Button::new("More Info")
+                    .variant(rune_kit::ButtonVariant::Neutral)
+                    .on_press(move |s: &mut Ui| {
+                        let report = crate::diagnostics::ErrorReport::new(
+                            "Could not open folder",
+                            err.clone(),
+                        )
+                        .operation("Open Folder")
+                        .location(&location)
+                        .target(location.display_path());
+                        actions::open_error_report(s, report);
+                    })
+                    .build(k)
+                    .key("pane-error-more-info"),
+            );
+    }
+    let message = if pane.filter.is_some() {
+        "Nothing matches this filter"
     } else if pane.search.as_ref().is_some_and(|search| search.loading) {
-        "Searching…".into()
+        "Searching…"
     } else if pane.search.is_some() {
-        "Nothing matches this search".into()
+        "Nothing matches this search"
     } else if pane.location.is_trash() {
-        "Trash is empty".into()
+        "Trash is empty"
     } else {
-        "This folder is empty".into()
+        "This folder is empty"
     };
     col()
         .w_full()
@@ -1465,6 +1499,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
     let height = row_height(config.views.density, icon_size);
     let count = pane.miller.len().max(1);
     let active_index = pane.miller_active.min(count - 1);
+    let marqueeing = s.marquee.as_ref().is_some_and(|m| m.active_in(pane.id));
     let mut columns = row().w_full().h_full().min_h(0.0);
     for index in 0..count {
         let column = pane.miller.get(index);
@@ -1508,10 +1543,13 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                     move |_s: &Ui, i| format!("miller-{pane_id}-{index}-{i}").into(),
                     move |s: &Ui, i| miller_row(s, pane_id, index, i, &kit, icon_size, height),
                 )
-                .reveal_selected(active)
+                .reveal_selected(active && !marqueeing)
                 .virtual_selected_row(selected_key.as_deref());
-            background_drop(
+            let scroll_key = format!("miller-{}-{index}-scroll", pane.id);
+            let viewport = cx.layout_size(&scroll_key).unwrap_or([width, 0.0]);
+            let scroll = background_drop(
                 col()
+                    .key(scroll_key.clone())
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
@@ -1531,8 +1569,24 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                     }),
                 pane_id,
                 location.transfer_destination(),
-            )
-            .child(rows)
+            );
+            if active {
+                marquee::attach(
+                    scroll,
+                    rows,
+                    s,
+                    k,
+                    pane_id,
+                    scroll_key,
+                    marquee::Layout::Column {
+                        width: viewport[0],
+                        row_height: height,
+                    },
+                    viewport[1],
+                )
+            } else {
+                scroll.child(rows)
+            }
         };
         let last = index + 1 == count;
         let frame = col()
@@ -1827,6 +1881,7 @@ fn grid_grouped(
         s,
         k,
         key_prefix,
+        format!("{}-scroll", pane.scroll_key_for()),
         marquee::Layout::Grid(layout),
         viewport_h,
     )

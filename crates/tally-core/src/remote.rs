@@ -12,14 +12,58 @@ use anyhow::{Context, Result, bail};
 
 use crate::entry::{Entry, EntryKind, system_time_from_unix};
 
-const ATTRIBUTES: &str = "standard::name,standard::type,standard::size,standard::content-type,standard::is-hidden,standard::is-backup,standard::symlink-target,time::modified,standard::target-uri";
+const ATTRIBUTES: &str = "standard::name,standard::type,standard::size,standard::content-type,standard::is-hidden,standard::is-backup,standard::symlink-target,time::modified,standard::target-uri,id::file,id::filesystem,etag::value";
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(120);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(100);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Version {
+    filesystem: Option<String>,
+    id: Option<String>,
+    etag: Option<String>,
+    kind: gio::FileType,
+    size: Option<u64>,
+    modified: Option<u64>,
+}
+
+impl Version {
+    fn from_info(info: &gio::FileInfo) -> Self {
+        let number = |name: &str| {
+            info.has_attribute(name)
+                .then(|| info.attribute_uint64(name))
+        };
+        Self {
+            filesystem: info.attribute_string("id::filesystem").map(Into::into),
+            id: info.attribute_string("id::file").map(Into::into),
+            etag: info.etag().map(Into::into),
+            kind: info.file_type(),
+            size: number("standard::size"),
+            modified: number("time::modified"),
+        }
+    }
+
+    pub(crate) fn verify(&self, path: &std::path::Path) -> Result<()> {
+        let file = crate::operations::gio_file(path);
+        let info = file.query_info(
+            ATTRIBUTES,
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            gio::Cancellable::NONE,
+        )?;
+        anyhow::ensure!(
+            self == &Self::from_info(&info),
+            "The remote item changed. Refresh the folder and try again."
+        );
+        Ok(())
+    }
+}
 
 static NEXT_AUTH: AtomicU64 = AtomicU64::new(0);
 static AGENT_TURN: Mutex<()> = Mutex::new(());
 
 pub fn list(uri: &str) -> Result<Vec<Entry>> {
+    let cleaned = prompt_location(uri);
+    let uri = cleaned.as_str();
+    ensure_server(uri)?;
     let cancel = gio::Cancellable::new();
     std::thread::scope(|scope| {
         let (finish, done) = crossbeam_channel::bounded::<()>(1);
@@ -62,6 +106,7 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
     while let Some(info) = children.next_file(Some(cancel))? {
         let child = children.child(&info);
         let mut entry = Entry::unlisted(PathBuf::from(child.uri().as_str()));
+        entry.remote_version = Some(Box::new(Version::from_info(&info)));
         entry.raw_name = info.name().into_os_string();
         entry.name = entry.raw_name.to_string_lossy().into_owned();
         entry.kind = match info.file_type() {
@@ -98,6 +143,9 @@ pub fn mount(uri: &str) -> Result<()> {
 }
 
 fn mount_with(uri: &str, cancel: &gio::Cancellable) -> Result<()> {
+    let cleaned = prompt_location(uri);
+    let uri = cleaned.as_str();
+    ensure_server(uri)?;
     if cancel.is_cancelled() {
         bail!("connection cancelled");
     }
@@ -461,13 +509,61 @@ pub fn prompt_location(uri: &str) -> String {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return uri.to_owned();
     };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let end = rest.find('/').unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
     let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return uri.to_owned();
+        return if valid_host(authority) {
+            uri.to_owned()
+        } else {
+            format!("{scheme}://")
+        };
     };
-    let user = userinfo.split(':').next().unwrap_or(userinfo);
-    format!("{scheme}://{user}@{host}{tail}")
+    if !valid_host(host) {
+        return format!("{scheme}://");
+    }
+    match userinfo.split(':').next().unwrap_or(userinfo) {
+        "" => format!("{scheme}://{host}{tail}"),
+        user => format!("{scheme}://{user}@{host}{tail}"),
+    }
+}
+
+fn valid_host(host: &str) -> bool {
+    let port = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((_, "")) => return true,
+            Some((_, after)) => match after.strip_prefix(':') {
+                Some(port) => port,
+                None => return false,
+            },
+            None => return false,
+        },
+        None => host.split_once(':').map_or("", |(_, port)| port),
+    };
+    port.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn has_server(uri: &str) -> bool {
+    let Some((_, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    !host.is_empty() && !host.starts_with([':', '?', '#']) && valid_host(host)
+}
+
+fn ensure_server(uri: &str) -> Result<()> {
+    let virtual_root = uri.split_once("://").is_some_and(|(scheme, rest)| {
+        rest.starts_with('/')
+            && matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "file" | "network" | "smb" | "dns-sd"
+            )
+    });
+    anyhow::ensure!(
+        virtual_root || has_server(uri),
+        "This address has no server. Write / in a user name or password as %2F."
+    );
+    Ok(())
 }
 
 fn saving(request: &prompt::Request) -> bool {
@@ -716,6 +812,58 @@ mod tests {
             prompt_location("ftp://anonymous@host/x"),
             "ftp://anonymous@host/x"
         );
+        assert_eq!(
+            prompt_location("sftp://me:pa?ss#word@host/x?y"),
+            "sftp://me@host/x?y"
+        );
+        assert_eq!(prompt_location("sftp://:s3cret@host"), "sftp://host");
+        assert_eq!(
+            prompt_location("smb://DOM;me:s3cret@host:445/a@b"),
+            "smb://DOM;me@host:445/a@b"
+        );
+        assert_eq!(prompt_location("davs://host/a?b@c"), "davs://host/a?b@c");
+        assert_eq!(prompt_location("sftp://u:p/w@host/x"), "sftp://");
+        assert_eq!(
+            prompt_location("smb://DOM;me:pass/word@host/share"),
+            "smb://"
+        );
+        assert_eq!(prompt_location("sftp://u:a@b:c/d@host"), "sftp://");
+        assert_eq!(prompt_location("sftp://u:p%2Fw@host/x"), "sftp://u@host/x");
+        assert_eq!(prompt_location("sftp://host:22/a@b"), "sftp://host:22/a@b");
+        assert_eq!(prompt_location("sftp://host:/a"), "sftp://host:/a");
+        assert_eq!(
+            prompt_location("sftp://me:x@[fe80::1]:22/a@b"),
+            "sftp://me@[fe80::1]:22/a@b"
+        );
+        assert_eq!(prompt_location("sftp://[::1]/a"), "sftp://[::1]/a");
+        assert_eq!(prompt_location("sftp://[::1]x/a"), "sftp://");
+        assert_eq!(
+            prompt_location("gphoto2://[usb:001,002]/DCIM"),
+            "gphoto2://[usb:001,002]/DCIM"
+        );
+        assert_eq!(prompt_location("file:///tmp/a@b"), "file:///tmp/a@b");
+    }
+
+    #[test]
+    fn browsing_virtual_roots_does_not_require_a_server() {
+        for uri in ["file:///tmp", "network:///", "smb:///", "dns-sd:///"] {
+            ensure_server(uri).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_address_without_a_server_is_refused_before_gio() {
+        for uri in [
+            "sftp://",
+            "sftp:///folder",
+            "sftp://u:p/w@host/x",
+            "sftp://u@/folder",
+        ] {
+            let error = list(uri).unwrap_err().to_string();
+            assert!(error.contains("no server"), "{error}");
+            let error = mount(uri).unwrap_err().to_string();
+            assert!(error.contains("no server"), "{error}");
+        }
     }
 
     #[test]

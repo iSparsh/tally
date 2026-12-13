@@ -4,6 +4,7 @@ mod browser;
 mod clipboard;
 mod decoder;
 mod depth;
+mod diagnostics;
 mod dialogs;
 mod drag_card;
 mod glance;
@@ -13,6 +14,7 @@ mod keys;
 mod lucide;
 mod marquee;
 mod menus;
+mod operations_ui;
 mod palette;
 mod portal;
 mod preview;
@@ -77,6 +79,7 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--portal-only" || a == "--portal") {
+        let _ = std::env::set_current_dir("/");
         if let Err(e) = portal::run_daemon() {
             eprintln!("tally portal: {e}");
             std::process::exit(1);
@@ -156,7 +159,12 @@ fn main() {
 
     let new_window = args.iter().any(|a| a == "--new-window" || a == "-n");
     args.retain(|a| !a.starts_with("--new-window") && a != "-n" && a != "--no-portal");
-    let inputs: Vec<_> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    let cwd = std::env::current_dir().ok();
+    let inputs: Vec<_> = args
+        .into_iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(|arg| Location::from_input(&arg, cwd.as_deref()).uri())
+        .collect();
     let initial_input = inputs.first().cloned();
     let initial = initial_input
         .as_deref()
@@ -170,7 +178,7 @@ fn main() {
             let mut def = tally_core::agent::WindowDef::single(
                 initial
                     .as_ref()
-                    .map(|l| l.display_path())
+                    .map(Location::uri)
                     .unwrap_or_else(|| "~".into()),
             );
             for uri in inputs.iter().skip(1) {
@@ -191,6 +199,7 @@ fn main() {
         }
     }
 
+    let _ = std::env::set_current_dir("/");
     let services = Services::global();
     auth::install();
     drag_card::warm();

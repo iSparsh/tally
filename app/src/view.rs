@@ -13,6 +13,7 @@ use crate::state::Ui;
 pub const ANIMATION_SPEED: f32 = 4.0;
 const SPLIT_GUTTER: f32 = 8.0;
 const GUTTER_MIN: f32 = 4.0;
+const SPLIT_HANDLE: f32 = 16.0;
 pub const MAGNIFIED_SCALE: f32 = 1.15;
 const EDGE_GUTTER: f32 = 8.0;
 pub const NARROW_WIDTH: f32 = 760.0;
@@ -25,6 +26,9 @@ const SIDEBAR_MIN: f32 = 160.0;
 const SIDEBAR_MAX: f32 = 400.0;
 const SETTINGS_PANEL: [f32; 2] = [1040.0, 800.0];
 const SETTINGS_MARGIN: f32 = 32.0;
+pub const CHOOSER_NAME_KEY: &str = "chooser-name";
+const PANE_RING_WIDTH: f32 = 2.0;
+const PANE_RING_OFFSET: f32 = -2.0;
 
 static UI_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
@@ -362,6 +366,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     }
     crate::tabs::split_drop(s, k, &mut layer);
     crate::tabs::pane_ghost(s, k, &mut layer);
+    crate::operations_ui::overlay(s, k, &mut layer);
     crate::menus::context_menu(s, k, &mut layer);
     crate::dialogs::view(s, cx, &mut layer);
     if let Some(palette) = &s.palette {
@@ -462,11 +467,25 @@ fn browser_pane(s: &Ui, cx: &mut Cx<Ui>, k: &Kit, index: usize) -> El {
     let tab = s.tab();
     let active = tab.active == index;
     let model = &tab.panes[index];
+    let pane_id = model.id;
+    let focus_key = crate::state::pane_focus_key(pane_id);
     let mut body = col().w_full().h_full().min_h(0.0).child(
-        el().w_full()
+        el().key(focus_key.clone())
+            .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(crate::browser::browser(s, cx, model.id, active)),
+            .role("group")
+            .label(model.location.title())
+            .focusable(true)
+            .no_focus_ring()
+            .on_key(crate::keys::on_key)
+            .on_focus_change(move |s: &mut Ui, focused, _| {
+                if focused {
+                    s.focus_pane_id(pane_id);
+                    s.focus = crate::state::FocusArea::View;
+                }
+            })
+            .child(crate::browser::browser(s, cx, pane_id, active)),
     );
     if crate::toolbar::status_wanted(s, model, active) {
         body = body.child(crate::toolbar::status_bar(s, k, model, active));
@@ -474,6 +493,17 @@ fn browser_pane(s: &Ui, cx: &mut Cx<Ui>, k: &Kit, index: usize) -> El {
     if tab.panes.len() > 1 {
         body = body.child(crate::tabs::pane_close(k, index));
     }
+    body = body.child(
+        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .a11y_hidden()
+            .focus_ring_for(
+                focus_key,
+                PANE_RING_WIDTH,
+                PANE_RING_OFFSET,
+                k.c.border_focus,
+            )
+            .focus_ring_radius(k.radius.xl),
+    );
     pane(k, body).hover_group()
 }
 
@@ -490,6 +520,7 @@ fn tab_panes(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .min_first(260.0)
         .min_second(260.0)
         .divider_width(split_gutter())
+        .handle_size(SPLIT_HANDLE)
         .divider_color(k.c.bg_deep)
         .active_color(k.c.border_focus)
         .on_change(|s: &mut Ui, ratio| s.tab_mut().split_ratio = ratio.clamp(0.2, 0.8))
@@ -503,11 +534,45 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         return el();
     };
     let browser = tab_panes(s, cx);
-    let name_el = if chooser.request.save {
-        rune_kit::TextInput::new(&chooser.name)
+    let saving_files = !chooser.request.files.is_empty();
+    let name_el = if saving_files {
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                text(if chooser.request.files.len() == 1 {
+                    "1 file".to_string()
+                } else {
+                    format!("{} files", chooser.request.files.len())
+                })
+                .font(k.ty.text_small)
+                .color(k.c.text_muted),
+            )
+            .child(
+                text(chooser.request.files.join(", "))
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .max_lines(2),
+            )
+    } else if chooser.request.save {
+        let error = chooser.name_error.map(|e| e.message());
+        let input = rune_kit::TextInput::new(&chooser.name)
+            .width(None)
             .label("File name")
+            .invalid(error.is_some())
             .on_edit(|s: &mut Ui| &mut s.chooser.as_mut().unwrap().name)
-            .on_submit(|s: &mut Ui, _| actions::accept_chooser(s))
+            .on_change(|s: &mut Ui, _| {
+                if let Some(c) = s.chooser.as_mut() {
+                    c.name_changed();
+                }
+            })
+            .on_submit(actions::accept_chooser_tx)
+            .build(k)
+            .key(CHOOSER_NAME_KEY);
+        rune_kit::Field::new()
+            .label("File name")
+            .error_opt(error)
+            .control(input)
             .build(k)
     } else {
         el()
@@ -517,7 +582,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             .label(if index == 0 {
                 "File type".to_string()
             } else {
-                chooser.request.choices[index - 1].1.replace('_', "")
+                crate::state::mnemonic_label(&chooser.request.choices[index - 1].1)
             })
             .current(current)
             .open(chooser.open_select == Some(index))
@@ -577,7 +642,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 .px(12.0)
                 .items_center()
                 .child(
-                    text(label.replace('_', ""))
+                    text(crate::state::mnemonic_label(label))
                         .font(k.ty.text_xsmall)
                         .grow(1.0),
                 )
@@ -621,7 +686,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 request
                     .accept_label
                     .as_ref()
-                    .map(|s| s.replace('_', ""))
+                    .map(|s| crate::state::mnemonic_label(s))
                     .unwrap_or_else(|| {
                         if request.save {
                             "Save".into()
@@ -631,7 +696,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     }),
             )
             .variant(ButtonVariant::Submit)
-            .on_press(|s: &mut Ui| actions::accept_chooser(s))
+            .on_press_tx(actions::accept_chooser_tx)
             .build(k),
         );
     col()
@@ -649,6 +714,16 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         .child(footer)
 }
 
+fn sync_toast_pause(s: &mut Ui) {
+    let now = s.toast_clock.elapsed().as_secs_f64();
+    let event = if s.toast_hovered || s.toast_focused {
+        rune_kit::ToastEvent::PointerOver { now }
+    } else {
+        rune_kit::ToastEvent::PointerLeft { now }
+    };
+    let _ = s.toasts.step(event);
+}
+
 fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     if s.toasts.entries().is_empty() {
         return;
@@ -657,6 +732,14 @@ fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     for entry in s.toasts.entries() {
         let id = entry.id;
         let mut toast = rune_kit::Toast::new(format!("toast-{id}"), entry.options.title.clone())
+            .on_hover_change(|s: &mut Ui, hovered, _| {
+                s.toast_hovered = hovered;
+                sync_toast_pause(s);
+            })
+            .on_focus_within_change(|s: &mut Ui, focused, _| {
+                s.toast_focused = focused;
+                sync_toast_pause(s);
+            })
             .on_close(move |s: &mut Ui| {
                 let _ = s.toasts.step(rune_kit::ToastEvent::Dismissed {
                     id: Some(id),
@@ -666,7 +749,316 @@ fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         if let Some(detail) = &entry.options.detail {
             toast = toast.description(detail.clone());
         }
+        if entry.options.error.is_some() {
+            toast = toast
+                .role("alert")
+                .lead(rune::icon(&lucide::CIRCLE_X, 16.0).color(k.c.danger.icon))
+                .action(k, "More Info", true, move |s: &mut Ui, _| {
+                    actions::open_error_details(s, id)
+                });
+        }
         region = region.toast(toast.build(k));
     }
     layer.push(region.build(k));
+}
+
+#[cfg(test)]
+mod ui_feedback_tests {
+    use std::path::PathBuf;
+
+    use rune::{Env, Runtime};
+    use tally_core::config::OperationsButton;
+    use tally_core::location::Location;
+    use tally_core::operations::Progress as OpProgress;
+
+    use crate::actions;
+    use crate::services::JobView;
+    use crate::state::{Dialog, OperationsAnchor, Ui};
+
+    fn test_poll(s: &mut Ui, now: f64, _tx: &mut rune::Tx) -> bool {
+        if let Some(Dialog::ErrorDetails { copy_state, .. }) = &mut s.dialog {
+            return copy_state.poll(now);
+        }
+        false
+    }
+
+    fn test_runtime(tmp: &tempfile::TempDir) -> Runtime<Ui> {
+        let mut ui = Ui::new(Some(Location::local(tmp.path().to_path_buf())), None);
+        ui.sidebar_open = true;
+        ui.window_size = [1280.0, 800.0];
+        ui.last_frame_size = [1280.0, 800.0];
+        let mut rt = Runtime::new(ui, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(test_poll);
+        rt
+    }
+
+    fn has_text(rt: &Runtime<Ui>, needle: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .any(|t| t.contains(needle))
+    }
+
+    #[test]
+    fn error_toast_more_info_opens_sanitized_prompt_and_copies_only_on_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let board = rune::clipboard::memory();
+        let mut rt = test_runtime(&tmp);
+        rt.use_clipboard(&board);
+
+        actions::error_for_remote(
+            &mut rt.state,
+            "Could not disconnect",
+            "smb://alice:hunter2@nas.local/docs?token=tok_secret_999",
+            "Failed auth for smb://alice:hunter2@nas.local/docs?token=tok_secret_999",
+            "Disconnect",
+        );
+        rt.frame(0.0);
+
+        assert!(has_text(&rt, "More Info"));
+        let more_info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("More Info"))
+            .expect("More Info button on error toast");
+        rt.click(&more_info.path);
+        rt.frame(0.1);
+
+        let expected_prompt = match &rt.state.dialog {
+            Some(Dialog::ErrorDetails { report, .. }) => report.prompt(),
+            _ => panic!("expected ErrorDetails dialog"),
+        };
+        assert!(!expected_prompt.contains("hunter2"));
+        assert!(!expected_prompt.contains("tok_secret_999"));
+        assert!(expected_prompt.contains("smb://[redacted]@nas.local/docs?token=[redacted]"));
+        assert!(has_text(&rt, "Copy Prompt"));
+
+        board.fail_writes(Some("clipboard locked"));
+        rt.click("copy-prompt-button");
+        rt.frame(0.2);
+        rt.frame(0.3);
+        assert!(has_text(&rt, "Copy Prompt"));
+        assert!(!has_text(&rt, "Copied"));
+        assert!(has_text(&rt, "clipboard locked"));
+
+        board.fail_writes(None);
+        rt.click("copy-prompt-button");
+        rt.frame(0.4);
+        rt.frame(0.5);
+        assert!(has_text(&rt, "Copied"));
+        assert_eq!(
+            board.text().as_deref().map(String::as_str),
+            Some(expected_prompt.as_str())
+        );
+
+        rt.frame(3.5);
+        assert!(has_text(&rt, "Copy Prompt"));
+    }
+
+    #[test]
+    fn sidebar_operations_indicator_works_with_hidden_toolbar_button() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rt = test_runtime(&tmp);
+        let prev = rt.state.services.config().appearance.operations_button;
+        rt.state
+            .services
+            .update_config_silent(|c| c.appearance.operations_button = OperationsButton::Never);
+
+        rt.state.jobs.push(JobView {
+            id: 9001,
+            label: "Copy".into(),
+            progress: OpProgress {
+                operation: "Copy".into(),
+                current: PathBuf::from("/tmp/fixture/large.bin"),
+                done_items: 0,
+                total_items: 1,
+                done_bytes: 50_000_000,
+                total_bytes: 100_000_000,
+                paused: false,
+            },
+            running: true,
+            paused: false,
+            ..Default::default()
+        });
+        rt.frame(0.0);
+
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("sidebar-operations-card"))
+        );
+        assert!(has_text(&rt, "Copying"));
+        assert!(has_text(&rt, "50%"));
+
+        rt.click("sidebar-operations-card");
+        rt.frame(0.1);
+        assert!(rt.state.operations_open);
+        assert_eq!(rt.state.operations_anchor, OperationsAnchor::Sidebar);
+        assert!(has_text(&rt, "File Operations"));
+        assert!(has_text(&rt, "Cancel"));
+
+        rt.update(|s, _| {
+            s.jobs[0].progress.done_bytes = 100_000_000;
+        });
+        rt.frame(0.2);
+        assert!(has_text(&rt, "Finishing…"));
+        assert!(!has_text(&rt, "100%"));
+
+        let cancel_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("Cancel"))
+            .expect("Cancel button in operations inspector");
+        rt.click(&cancel_btn.path);
+        rt.frame(0.3);
+        assert!(rt.state.cancelling_jobs.contains(&9001));
+        assert!(has_text(&rt, "Cancelling…"));
+
+        rt.state
+            .services
+            .update_config_silent(move |c| c.appearance.operations_button = prev);
+    }
+
+    #[test]
+    fn multi_file_op_failure_and_remote_busy_conditions_surface_in_ui() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rt = test_runtime(&tmp);
+        let uri = "sftp://alice:secret@files.example.internal/share".to_string();
+        rt.state.remote_mounts = vec![("Work Share".into(), uri.clone())];
+        rt.state.jobs.push(JobView {
+            id: 42,
+            label: "Copy".into(),
+            progress: OpProgress {
+                operation: "Copy".into(),
+                current: PathBuf::from(format!("{uri}/report.pdf")),
+                done_items: 0,
+                total_items: 2,
+                done_bytes: 100,
+                total_bytes: 200,
+                paused: false,
+            },
+            running: true,
+            paused: false,
+            ..Default::default()
+        });
+        rt.frame(0.0);
+
+        let mount_row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&format!("mount-{uri}")))
+            .expect("remote mount row");
+        assert!(has_text(&rt, "Busy"));
+        assert!(
+            mount_row
+                .help
+                .as_deref()
+                .is_some_and(|tip| tip.contains("Busy") && !tip.contains("secret"))
+        );
+
+        let mut report = tally_core::operations::OpReport {
+            operation: "Copy".into(),
+            ..Default::default()
+        };
+        report.failed.push((
+            PathBuf::from("/tmp/fixture/alpha.txt"),
+            "Permission denied".into(),
+        ));
+        report.failed.push((
+            PathBuf::from("/tmp/fixture/beta.txt"),
+            "Read-only file system".into(),
+        ));
+        rt.update(move |s, _| {
+            actions::error_for_op(s, 42, "Copy", &report);
+        });
+        rt.frame(0.1);
+        let more_info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("More Info"))
+            .expect("More Info button for multi-file op failure");
+        rt.click(&more_info.path);
+        rt.frame(0.2);
+
+        assert!(has_text(&rt, "/tmp/fixture/alpha.txt"));
+        assert!(has_text(&rt, "/tmp/fixture/beta.txt"));
+        assert!(has_text(&rt, "Permission denied"));
+        assert!(has_text(&rt, "Read-only file system"));
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use rune::{Env, Runtime};
+    use tally_core::config::ViewMode;
+    use tally_core::location::Location;
+
+    use crate::state::Ui;
+
+    const SIZE: (f32, f32) = (1280.0, 800.0);
+    const BESIDE: f32 = 2.0;
+    const PULL: f32 = 80.0;
+
+    fn rect(rt: &Runtime<Ui>, path: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.path.ends_with(path))
+            .map(|e| e.rect)
+            .expect(path)
+    }
+
+    fn split(dir: &tempfile::TempDir) -> Runtime<Ui> {
+        let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+        ui.window_size = [SIZE.0, SIZE.1];
+        ui.last_frame_size = [SIZE.0, SIZE.1];
+        ui.toggle_split();
+        for pane in &mut ui.tab_mut().panes {
+            pane.view = ViewMode::List;
+        }
+        let mut rt = Runtime::new(ui, super::view, SIZE, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.02);
+        rt
+    }
+
+    fn pull_header_beside_divider(right: bool) -> Runtime<Ui> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), b"").unwrap();
+        let mut rt = split(&dir);
+        let divider = rect(&rt, "pane-split/split-panes/split-divider");
+        let header = rect(&rt, "list-header");
+        let x = if right {
+            divider[0] + divider[2] + BESIDE
+        } else {
+            divider[0] - BESIDE
+        };
+        let y = header[1] + header[3] / 2.0;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.04);
+        for (i, step) in [PULL / 2.0, PULL].into_iter().enumerate() {
+            rt.pointer_move(x - step, y + 2.0);
+            rt.frame(0.06 + i as f64 * 0.02);
+        }
+        assert!(
+            rt.state.tab_drops.pane.is_none(),
+            "header started a tear-out"
+        );
+        rt.pointer_up(x - PULL, y + 2.0);
+        rt.frame(0.12);
+        rt
+    }
+
+    #[test]
+    fn dragging_a_header_beside_the_divider_resizes_instead_of_tearing() {
+        for right in [false, true] {
+            let rt = pull_header_beside_divider(right);
+            assert_eq!(rt.state.tab().panes.len(), 2);
+            assert!(
+                rt.state.tab().split_ratio < 0.5,
+                "right side {right}: split stayed at {}",
+                rt.state.tab().split_ratio
+            );
+        }
+    }
 }

@@ -1,11 +1,14 @@
+mod target;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+pub use target::DeleteTarget;
 
 use anyhow::{Context, Result, bail};
 use gio::prelude::*;
@@ -13,7 +16,11 @@ use gio::prelude::*;
 use crate::trash::{self, TrashItem};
 
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
+const GIO_CAN_WRITE: &str = "access::can-write";
 const GIO_CONFLICT_ATTRIBUTES: &str = "standard::type,etag::value,id::file";
+const GIO_DIRECTORY_ATTRIBUTES: &str = "unix::mode,time::modified,time::modified-usec";
+const COPY_IDENTITY_ATTRIBUTES: &str =
+    "standard::type,standard::size,time::modified,time::modified-usec,id::file,etag::value";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictChoice {
@@ -95,6 +102,112 @@ impl OpContext {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum NodeKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TreeStamp {
+    digest: [u8; 16],
+    sum: u64,
+    count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DestinationIdentity {
+    Local {
+        device: u64,
+        inode: u64,
+        birth: Option<std::time::SystemTime>,
+        kind: NodeKind,
+        size: u64,
+        modified: Option<std::time::SystemTime>,
+        link: Option<PathBuf>,
+        tree: Option<TreeStamp>,
+    },
+    Remote {
+        id: Option<String>,
+        etag: Option<String>,
+        kind: NodeKind,
+        size: Option<u64>,
+        modified: Option<(u64, u32)>,
+    },
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct CopyRecord {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    identity: DestinationIdentity,
+}
+
+impl CopyRecord {
+    pub fn unverified(source: PathBuf, destination: PathBuf) -> Self {
+        Self {
+            source,
+            destination,
+            identity: DestinationIdentity::Unknown,
+        }
+    }
+
+    fn capture(source: &Path, destination: &Path) -> Self {
+        let identity = read_identity(destination)
+            .ok()
+            .flatten()
+            .unwrap_or(DestinationIdentity::Unknown);
+        Self {
+            source: source.to_path_buf(),
+            destination: destination.to_path_buf(),
+            identity,
+        }
+    }
+
+    pub(crate) fn track(source: &Path, relocate: impl FnOnce() -> Result<PathBuf>) -> Result<Self> {
+        let before = read_identity(source).ok().flatten();
+        let destination = relocate()?;
+        let identity = match (before, read_identity(&destination).ok().flatten()) {
+            (Some(before), Some(after)) if before == after => after,
+            _ => DestinationIdentity::Unknown,
+        };
+        Ok(Self {
+            source: source.to_path_buf(),
+            destination,
+            identity,
+        })
+    }
+
+    fn check(&self) -> Result<Check> {
+        Ok(match read_identity(&self.destination)? {
+            None => Check::Missing,
+            Some(_) if matches!(self.identity, DestinationIdentity::Unknown) => Check::Unverifiable,
+            Some(identity) if identity == self.identity => Check::Intact,
+            Some(_) => Check::Changed,
+        })
+    }
+
+    fn verify(&self) -> Result<bool> {
+        match self.check()? {
+            Check::Missing => Ok(false),
+            Check::Intact => Ok(true),
+            Check::Unverifiable => bail!("the copy cannot be verified"),
+            Check::Changed => bail!("the copy changed since it was made"),
+        }
+    }
+}
+
+enum Check {
+    Missing,
+    Intact,
+    Unverifiable,
+    Changed,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct OpReport {
     pub operation: String,
@@ -105,7 +218,9 @@ pub struct OpReport {
     pub completed: Vec<(PathBuf, PathBuf)>,
     pub moved: Vec<(PathBuf, PathBuf)>,
     pub copied: Vec<(PathBuf, PathBuf)>,
+    pub receipts: Vec<CopyRecord>,
     pub trashed: Vec<TrashItem>,
+    pub restored: Vec<trash::Restored>,
     pub bytes: u64,
     pub items: u64,
     pub cancelled: bool,
@@ -117,15 +232,38 @@ impl OpReport {
         self.failed.is_empty() && !self.cancelled
     }
 
+    pub fn copy_records(&self) -> Vec<CopyRecord> {
+        self.copied
+            .iter()
+            .enumerate()
+            .map(|(index, (source, destination))| {
+                self.receipts
+                    .get(index)
+                    .filter(|record| &record.source == source && &record.destination == destination)
+                    .cloned()
+                    .unwrap_or_else(|| CopyRecord::unverified(source.clone(), destination.clone()))
+            })
+            .collect()
+    }
+
     pub fn summary(&self) -> String {
-        if !self.failed.is_empty() {
-            return format!("{} failed", self.failed.len());
-        }
+        let mut parts = Vec::new();
         if self.cancelled {
-            return "Cancelled".into();
+            parts.push("Cancelled".to_string());
         }
-        let noun = if self.items == 1 { "item" } else { "items" };
-        format!("{} {noun}", self.items)
+        if !self.failed.is_empty() {
+            parts.push(format!("{} failed", self.failed.len()));
+        }
+        if parts.is_empty() {
+            let noun = if self.items == 1 { "item" } else { "items" };
+            parts.push(format!("{} {noun}", self.items));
+        } else if self.items > 0 {
+            parts.push(format!("{} done", self.items));
+        }
+        if self.skipped > 0 {
+            parts.push(format!("{} skipped", self.skipped));
+        }
+        parts.join(" · ")
     }
 }
 
@@ -139,7 +277,7 @@ pub fn move_paths(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpR
 
 #[derive(Default)]
 struct StagedTree {
-    originals: Vec<(PathBuf, fs::Metadata)>,
+    originals: Vec<(PathBuf, fs::Metadata, fs::Metadata)>,
     links: HashMap<(u64, u64), PathBuf>,
     ancestors: HashSet<(u64, u64)>,
 }
@@ -149,6 +287,7 @@ struct Transfer<'a> {
     ctx: &'a OpContext,
     moving: bool,
     total: u64,
+    total_items: u64,
     report: OpReport,
 }
 
@@ -165,10 +304,11 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
         return job.report;
     }
     if !moving {
-        job.total = paths
-            .iter()
-            .map(|p| estimate_size_with(p, ctx))
-            .fold(0, u64::saturating_add);
+        for path in paths {
+            let (bytes, items) = estimate_work(path, ctx);
+            job.total = job.total.saturating_add(bytes);
+            job.total_items = job.total_items.saturating_add(items);
+        }
     }
     for source in paths {
         let Some(name) = source.file_name() else {
@@ -196,6 +336,7 @@ impl<'a> Transfer<'a> {
             moving,
             refreshed_ftp: HashSet::new(),
             total: 0,
+            total_items: 0,
             report: OpReport {
                 operation: if moving { "Move" } else { "Copy" }.into(),
                 ..Default::default()
@@ -270,6 +411,10 @@ impl<'a> Transfer<'a> {
                             )?;
                         }
                         if self.moving && self.report.skipped == skipped {
+                            anyhow::ensure!(
+                                same_identity(&meta, &source.symlink_metadata()?),
+                                "the source changed during the merge"
+                            );
                             fs::remove_dir(source)?;
                             if top {
                                 self.report.completed.push((source.into(), wanted.into()));
@@ -287,6 +432,11 @@ impl<'a> Transfer<'a> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        self.check()?;
+        anyhow::ensure!(
+            unchanged(&meta, &source.symlink_metadata()?),
+            "the source changed during the transfer"
+        );
         let replace = replaced.is_some();
         let validate = || -> Result<()> {
             if let Some(original) = &replaced
@@ -296,42 +446,134 @@ impl<'a> Transfer<'a> {
             }
             Ok(())
         };
+        let mut receipt = None;
         let renamed = if self.moving && !(replace && meta.is_dir()) {
             validate()?;
+            self.check()?;
+            anyhow::ensure!(
+                unchanged(&meta, &source.symlink_metadata()?),
+                "the source changed during the move"
+            );
             match publish(source, &target, replace) {
                 Ok(()) => true,
-                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => false,
+                Err(e) if crosses_devices(&e) => {
+                    let (bytes, items) = estimate_work(source, self.ctx);
+                    self.total = self.total.saturating_add(bytes);
+                    self.total_items = self.report.items.saturating_add(items);
+                    false
+                }
                 Err(e) => return Err(e.into()),
             }
         } else {
             false
         };
         if renamed {
+            anyhow::ensure!(
+                same_identity(&meta, &target.symlink_metadata()?),
+                "the destination changed during the move"
+            );
             self.report.items += 1;
+            self.progress(source);
         } else {
+            let destination = fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(parent)?;
             let stage = crate::safe_fs::create_private_dir(parent, ".tally")?;
             let temp = stage.join("item");
             let mut tree = StagedTree::default();
             let stage_meta = stage.metadata()?;
             tree.ancestors.insert((stage_meta.dev(), stage_meta.ino()));
+            let base_items = self.report.items;
+            let base_bytes = self.report.bytes;
+            let mut preserve_stage = false;
             let result = self.copy_new(source, &temp, &mut tree).and_then(|()| {
                 self.check()?;
-                validate()?;
-                if replace && meta.is_dir() {
-                    use rustix::fs::{CWD, RenameFlags, renameat_with};
-                    renameat_with(CWD, &temp, CWD, &target, RenameFlags::EXCHANGE)?;
-                } else {
-                    publish(&temp, &target, replace)?;
+                preserve_stage = true;
+                self.verify_move(&tree, source, &temp)?;
+                preserve_stage = false;
+                if !self.moving && !replace {
+                    let mut copy = CopyRecord::capture(source, &temp);
+                    copy.destination.clone_from(&target);
+                    receipt = Some(copy);
+                    self.check()?;
                 }
+                validate()?;
+                sync_dir(&stage)?;
+                self.check()?;
+                anyhow::ensure!(
+                    same_identity(&destination.metadata()?, &parent.metadata()?)
+                        && same_identity(&stage_meta, &stage.symlink_metadata()?),
+                    "the destination folder changed during the transfer"
+                );
+                anyhow::ensure!(
+                    unchanged(&meta, &source.symlink_metadata()?),
+                    "the source changed during the transfer"
+                );
+                let staged = temp.symlink_metadata()?;
+                if let Some(expected) = &replaced {
+                    exchange(&temp, &target)?;
+                    preserve_stage = true;
+                    if !unchanged(expected, &temp.symlink_metadata()?) {
+                        if same_identity(&staged, &target.symlink_metadata()?) {
+                            exchange(&temp, &target)?;
+                            preserve_stage = false;
+                        }
+                        bail!("the destination changed during the transfer");
+                    }
+                } else {
+                    publish(&temp, &target, false)?;
+                }
+                destination
+                    .sync_all()
+                    .context("could not flush the destination folder")?;
+                anyhow::ensure!(
+                    same_identity(&staged, &target.symlink_metadata()?),
+                    "the destination changed during the transfer"
+                );
                 Ok(())
             });
-            let cleanup = fs::remove_dir_all(&stage);
-            result?;
-            cleanup?;
-            for (path, original) in tree.originals {
-                self.check()?;
+            let stage_intact = stage
+                .symlink_metadata()
+                .is_ok_and(|current| same_identity(&stage_meta, &current));
+            if let Err(e) = result {
+                self.report.items = base_items;
+                self.report.bytes = base_bytes;
+                if preserve_stage || !stage_intact {
+                    return Err(
+                        e.context(format!("check the transfer folder at {}", stage.display()))
+                    );
+                }
+                if let Err(cleanup) = fs::remove_dir_all(&stage) {
+                    return Err(
+                        e.context(format!("could not clean up {}: {cleanup}", stage.display()))
+                    );
+                }
+                return Err(e);
+            }
+            anyhow::ensure!(
+                stage_intact,
+                "the transfer folder changed during publication"
+            );
+            if let Some(expected) = &replaced {
+                anyhow::ensure!(
+                    unchanged(expected, &temp.symlink_metadata()?),
+                    "the previous destination changed at {}",
+                    temp.display()
+                );
+                fs::remove_file(&temp)?;
+            }
+            fs::remove_dir(&stage)?;
+            self.verify_move(&tree, source, &target)?;
+            for (path, original, copied) in tree.originals {
+                verify_published(&path, source, &target, &copied)?;
                 let current = path.symlink_metadata()?;
-                if !unchanged(&original, &current) {
+                let same = if original.is_dir() {
+                    same_identity(&original, &current)
+                } else {
+                    unchanged(&original, &current)
+                };
+                if !same {
                     bail!("{} changed during the move", path.display());
                 }
                 if original.is_dir() {
@@ -355,24 +597,29 @@ impl<'a> Transfer<'a> {
             self.report.moved.push((source.into(), target));
         } else {
             self.report.copied.push((source.into(), target.clone()));
+            if let Some(receipt) = receipt {
+                self.report.receipts.push(receipt);
+            }
             self.report.created.push(target);
         }
         Ok(())
     }
 
     fn copy_new(&mut self, source: &Path, target: &Path, tree: &mut StagedTree) -> Result<()> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         self.check()?;
         let meta = source.symlink_metadata()?;
         let key = (meta.dev(), meta.ino());
-        if meta.is_symlink() {
+        let copied = if meta.is_symlink() {
             std::os::unix::fs::symlink(fs::read_link(source)?, target)?;
+            target.symlink_metadata()?
         } else if meta.is_file()
             && meta.nlink() > 1
             && let Some(existing) = tree.links.get(&key)
             && fs::hard_link(existing, target).is_ok()
         {
             self.report.bytes = self.report.bytes.saturating_add(meta.len());
+            target.symlink_metadata()?
         } else {
             let (original, file) = if meta.is_dir() {
                 if !tree.ancestors.insert(key) {
@@ -459,18 +706,31 @@ impl<'a> Transfer<'a> {
                 let _ = file.set_modified(time);
             }
             file.set_permissions(fs::Permissions::from_mode(
-                meta.permissions().mode() & 0o777,
+                meta.permissions().mode() & if meta.is_dir() { 0o1777 } else { 0o777 },
             ))?;
             copy_attributes(&original, &file, self.moving)?;
-            if self.moving && meta.is_file() {
-                file.sync_all()?;
-            }
-        }
+            file.sync_all()
+                .with_context(|| format!("flushing the copy of {}", source.display()))?;
+            file.metadata()?
+        };
         if self.moving {
-            tree.originals.push((source.into(), meta));
+            tree.originals.push((source.into(), meta, copied));
         }
         self.report.items += 1;
         self.progress(source);
+        Ok(())
+    }
+
+    fn verify_move(&self, tree: &StagedTree, source: &Path, target: &Path) -> Result<()> {
+        for (path, original, copied) in &tree.originals {
+            verify_published(path, source, target, copied)?;
+            let current = path.symlink_metadata()?;
+            anyhow::ensure!(
+                unchanged(original, &current),
+                "{} changed during the move",
+                path.display()
+            );
+        }
         Ok(())
     }
 
@@ -479,11 +739,31 @@ impl<'a> Transfer<'a> {
             operation: self.report.operation.clone(),
             current: source.into(),
             done_items: self.report.items,
+            total_items: self.total_items,
             done_bytes: self.report.bytes,
             total_bytes: self.total,
             ..Default::default()
         });
     }
+}
+
+fn verify_published(
+    path: &Path,
+    source: &Path,
+    target: &Path,
+    expected: &fs::Metadata,
+) -> Result<()> {
+    let copy = if path == source {
+        target.to_owned()
+    } else {
+        target.join(path.strip_prefix(source)?)
+    };
+    anyhow::ensure!(
+        unchanged(expected, &copy.symlink_metadata()?),
+        "the copy at {} changed during the move",
+        copy.display()
+    );
+    Ok(())
 }
 
 fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result<()> {
@@ -525,10 +805,27 @@ fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result
 }
 
 fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    same_identity(before, after)
+        && (before.is_dir() || before.len() == after.len())
+        && before.modified().ok() == after.modified().ok()
+}
+
+fn same_identity(before: &fs::Metadata, after: &fs::Metadata) -> bool {
     before.dev() == after.dev()
         && before.ino() == after.ino()
-        && (before.is_dir()
-            || (before.len() == after.len() && before.modified().ok() == after.modified().ok()))
+        && before.file_type() == after.file_type()
+}
+
+fn crosses_devices(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::CrossesDevices || error.raw_os_error() == Some(libc::EXDEV)
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?
+        .sync_all()
 }
 
 fn publish(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
@@ -536,6 +833,207 @@ fn publish(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
         fs::rename(from, to)
     } else {
         crate::safe_fs::rename_new(from, to)
+    }
+}
+
+fn exchange(from: &Path, to: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::EXCHANGE).with_context(|| {
+        format!(
+            "could not safely exchange {} and {}",
+            from.display(),
+            to.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn node_kind(meta: &fs::Metadata) -> NodeKind {
+    if meta.is_symlink() {
+        NodeKind::Symlink
+    } else if meta.is_dir() {
+        NodeKind::Directory
+    } else if meta.is_file() {
+        NodeKind::File
+    } else {
+        NodeKind::Other
+    }
+}
+
+fn node_kind_of(file_type: gio::FileType) -> NodeKind {
+    match file_type {
+        gio::FileType::Regular => NodeKind::File,
+        gio::FileType::Directory => NodeKind::Directory,
+        gio::FileType::SymbolicLink => NodeKind::Symlink,
+        _ => NodeKind::Other,
+    }
+}
+
+fn tree_stamp(root: &Path) -> io::Result<TreeStamp> {
+    fn walk(
+        dir: &Path,
+        relative: &Path,
+        stamp: &mut TreeStamp,
+        ancestors: &mut HashSet<(u64, u64)>,
+    ) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let path = entry.path();
+            let relative = relative.join(&name);
+            let meta = path.symlink_metadata()?;
+            let mut data = relative.as_os_str().as_bytes().to_vec();
+            data.push(node_kind(&meta) as u8);
+            data.extend_from_slice(&meta.dev().to_le_bytes());
+            data.extend_from_slice(&meta.ino().to_le_bytes());
+            data.extend_from_slice(&meta.size().to_le_bytes());
+            if let Ok(modified) = meta.modified()
+                && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                data.extend_from_slice(&duration.as_secs().to_le_bytes());
+                data.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
+            }
+            if meta.is_symlink() {
+                data.extend_from_slice(fs::read_link(&path)?.as_os_str().as_bytes());
+            }
+            let digest = md5::compute(&data);
+            for (slot, byte) in stamp.digest.iter_mut().zip(digest.0) {
+                *slot ^= byte;
+            }
+            let mut sum = [0u8; 8];
+            sum.copy_from_slice(&digest.0[..8]);
+            stamp.sum = stamp.sum.wrapping_add(u64::from_le_bytes(sum));
+            stamp.count = stamp.count.wrapping_add(1);
+            if meta.is_dir() {
+                let key = (meta.dev(), meta.ino());
+                if !ancestors.insert(key) {
+                    return Err(io::Error::other("folder loop"));
+                }
+                walk(&path, &relative, stamp, ancestors)?;
+                ancestors.remove(&key);
+            }
+        }
+        Ok(())
+    }
+    let root_meta = root.symlink_metadata()?;
+    let mut stamp = TreeStamp::default();
+    let mut ancestors = HashSet::from([(root_meta.dev(), root_meta.ino())]);
+    walk(root, Path::new(""), &mut stamp, &mut ancestors)?;
+    Ok(stamp)
+}
+
+fn local_identity(path: &Path, meta: &fs::Metadata) -> io::Result<DestinationIdentity> {
+    let kind = node_kind(meta);
+    let (size, modified) = match kind {
+        NodeKind::File | NodeKind::Other => (meta.size(), meta.modified().ok()),
+        NodeKind::Directory | NodeKind::Symlink => (0, None),
+    };
+    let link = (kind == NodeKind::Symlink)
+        .then(|| fs::read_link(path))
+        .transpose()?;
+    let tree = (kind == NodeKind::Directory)
+        .then(|| tree_stamp(path))
+        .transpose()?;
+    Ok(DestinationIdentity::Local {
+        device: meta.dev(),
+        inode: meta.ino(),
+        birth: meta.created().ok(),
+        kind,
+        size,
+        modified,
+        link,
+        tree,
+    })
+}
+
+fn native_path(path: &Path) -> Option<PathBuf> {
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    gio_file(path).path()
+}
+
+fn read_identity(destination: &Path) -> Result<Option<DestinationIdentity>> {
+    if let Some(path) = native_path(destination) {
+        return match path.symlink_metadata() {
+            Ok(meta) => Ok(Some(local_identity(&path, &meta)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        };
+    }
+    let file = gio_file(destination);
+    let info = match file.query_info(
+        COPY_IDENTITY_ATTRIBUTES,
+        gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+        gio::Cancellable::NONE,
+    ) {
+        Ok(info) => info,
+        Err(e) if e.matches(gio::IOErrorEnum::NotFound) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let id = info
+        .attribute_string("id::file")
+        .map(|id| id.to_string())
+        .filter(|id| !id.is_empty());
+    let etag = info
+        .etag()
+        .map(|etag| etag.to_string())
+        .filter(|etag| !etag.is_empty());
+    if id.is_none() && etag.is_none() {
+        return Ok(Some(DestinationIdentity::Unknown));
+    }
+    let modified = info.has_attribute("time::modified").then(|| {
+        (
+            info.attribute_uint64("time::modified"),
+            info.attribute_uint32("time::modified-usec"),
+        )
+    });
+    Ok(Some(DestinationIdentity::Remote {
+        id,
+        etag,
+        kind: node_kind_of(info.file_type()),
+        size: info
+            .has_attribute("standard::size")
+            .then(|| info.size().max(0) as u64),
+        modified,
+    }))
+}
+
+pub fn can_write_into(folder: &Path) -> bool {
+    if needs_gio(folder) {
+        return gio_file(folder)
+            .query_info(
+                GIO_CAN_WRITE,
+                gio::FileQueryInfoFlags::NONE,
+                gio::Cancellable::NONE,
+            )
+            .map_or(true, |info| {
+                !info.has_attribute(GIO_CAN_WRITE) || info.boolean(GIO_CAN_WRITE)
+            });
+    }
+    match rustix::fs::access(
+        folder,
+        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+    ) {
+        Ok(()) => true,
+        Err(e) => !matches!(
+            e,
+            rustix::io::Errno::ACCESS | rustix::io::Errno::PERM | rustix::io::Errno::ROFS
+        ),
+    }
+}
+
+fn write_denied(error: io::Error, folder: &Path) -> anyhow::Error {
+    let name = folder.file_name().map_or_else(
+        || folder.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => {
+            anyhow::anyhow!("You do not have permission to change “{name}”")
+        }
+        io::ErrorKind::ReadOnlyFilesystem => anyhow::anyhow!("“{name}” is on a read-only drive"),
+        _ => error.into(),
     }
 }
 
@@ -547,7 +1045,7 @@ pub fn create_dir(parent: &Path, name: &str) -> Result<PathBuf> {
         return Ok(PathBuf::from(child.uri().as_str()));
     }
     let path = parent.join(name);
-    fs::create_dir(&path)?;
+    fs::create_dir(&path).map_err(|e| write_denied(e, parent))?;
     Ok(path)
 }
 
@@ -557,7 +1055,9 @@ pub fn create_file(parent: &Path, name: &str, contents: &[u8]) -> Result<PathBuf
     }
     let path = parent.join(valid_name(name)?);
     use std::io::Write;
-    fs::File::create_new(&path)?.write_all(contents)?;
+    fs::File::create_new(&path)
+        .map_err(|e| write_denied(e, parent))?
+        .write_all(contents)?;
     Ok(path)
 }
 
@@ -600,7 +1100,7 @@ pub fn rename_one(path: &Path, new_name: &str) -> Result<PathBuf> {
         }
         bail!("a file of that name already exists");
     }
-    crate::safe_fs::rename_new(path, &dest)?;
+    crate::safe_fs::rename_new(path, &dest).map_err(|e| write_denied(e, parent))?;
     Ok(dest)
 }
 
@@ -684,17 +1184,42 @@ pub fn valid_name(name: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+pub fn delete_confirmed(targets: &[DeleteTarget], ctx: &OpContext) -> OpReport {
+    delete_each(targets.iter().map(|t| (t.path.as_path(), Some(t))), ctx)
+}
+
 pub fn delete_permanently(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
+    delete_each(paths.iter().map(|p| (p.as_path(), None)), ctx)
+}
+
+fn delete_each<'a>(
+    items: impl ExactSizeIterator<Item = (&'a Path, Option<&'a DeleteTarget>)>,
+    ctx: &OpContext,
+) -> OpReport {
     let mut report = OpReport {
         operation: "Delete".into(),
-        ..OpReport::default()
+        ..Default::default()
     };
-    for path in paths {
+    let total_items = items.len() as u64;
+    for (path, target) in items {
         if !ctx.wait_here() {
             report.cancelled = true;
             break;
         }
-        let removed = if is_remote(path) {
+        ctx.report(Progress {
+            operation: report.operation.clone(),
+            current: path.to_owned(),
+            done_items: report.items,
+            total_items,
+            ..Default::default()
+        });
+        if let Some(target) = target
+            && let Err(error) = target.verify()
+        {
+            report.failed.push((path.to_owned(), error.to_string()));
+            continue;
+        }
+        let removed = if needs_gio(path) {
             gio_file(path)
                 .delete(gio::Cancellable::NONE)
                 .map_err(io::Error::other)
@@ -706,7 +1231,7 @@ pub fn delete_permanently(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
                 report.succeeded += 1;
                 report.items += 1;
             }
-            Err(e) => report.failed.push((path.clone(), e.to_string())),
+            Err(e) => report.failed.push((path.to_owned(), e.to_string())),
         }
     }
     report
@@ -765,18 +1290,19 @@ fn unique_target(wanted: &Path, directory: bool) -> PathBuf {
     wanted.to_path_buf()
 }
 
-fn estimate_size_with(path: &Path, ctx: &OpContext) -> u64 {
+fn estimate_work(path: &Path, ctx: &OpContext) -> (u64, u64) {
     if !ctx.wait_here() {
-        return 0;
+        return (0, 0);
     }
     let Ok(meta) = path.symlink_metadata() else {
-        return 0;
+        return (0, 0);
     };
     if meta.is_file() {
-        return meta.len();
+        return (meta.len(), 1);
     }
     if meta.is_dir() {
-        let mut total = 0u64;
+        let mut bytes = 0u64;
+        let mut items = 0u64;
         for entry in walkdir::WalkDir::new(path)
             .follow_links(false)
             .into_iter()
@@ -785,15 +1311,16 @@ fn estimate_size_with(path: &Path, ctx: &OpContext) -> u64 {
             if !ctx.wait_here() {
                 break;
             }
+            items = items.saturating_add(1);
             if let Ok(meta) = entry.metadata()
                 && meta.is_file()
             {
-                total = total.saturating_add(meta.len());
+                bytes = bytes.saturating_add(meta.len());
             }
         }
-        return total;
+        return (bytes, items);
     }
-    0
+    (0, 1)
 }
 
 #[derive(Clone, Debug)]
@@ -802,12 +1329,15 @@ pub enum HistoryAction {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
     Copy {
-        pairs: Vec<(PathBuf, PathBuf)>,
+        copies: Vec<CopyRecord>,
     },
     Move {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
     Trash {
+        items: Vec<TrashItem>,
+    },
+    Restore {
         items: Vec<TrashItem>,
     },
     CreateDir {
@@ -857,41 +1387,103 @@ impl Transfer<'_> {
     }
 }
 
-fn undo_copy(source: &Path, copy: &Path) -> Result<bool> {
-    if needs_gio(copy) {
-        let copy = gio_file(copy);
-        let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
-        let copied = match copy.query_info("standard::type", flags, gio::Cancellable::NONE) {
-            Ok(info) => info,
-            Err(e) if e.matches(gio::IOErrorEnum::NotFound) => return Ok(false),
-            Err(e) => return Err(e.into()),
-        };
-        if let Ok(original) =
-            gio_file(source).query_info("standard::type", flags, gio::Cancellable::NONE)
-        {
-            anyhow::ensure!(
-                original.file_type() == copied.file_type(),
-                "the copy is no longer the item that was transferred"
-            );
+fn undo_copy(record: &CopyRecord) -> Result<bool> {
+    if !record.verify()? {
+        return Ok(false);
+    }
+    if needs_gio(&record.destination) {
+        if !record.verify()? {
+            return Ok(false);
         }
-        copy.trash(gio::Cancellable::NONE)?;
+        gio_file(&record.destination).trash(gio::Cancellable::NONE)?;
         return Ok(true);
     }
-    let copied = match copy.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    if let Ok(original) = source.symlink_metadata() {
-        anyhow::ensure!(
-            original.is_dir() == copied.is_dir()
-                && original.is_file() == copied.is_file()
-                && original.is_symlink() == copied.is_symlink(),
-            "the copy is no longer the item that was transferred"
-        );
+    trash_intact(record, "copy").map(|_| true)
+}
+
+fn trash_intact(record: &CopyRecord, noun: &str) -> Result<TrashItem> {
+    let item = trash::trash_one(&record.destination)?;
+    let intact = read_identity(&item.trashed_path)
+        .ok()
+        .flatten()
+        .is_some_and(|identity| identity == record.identity);
+    if !intact {
+        match trash::restore_paths(std::slice::from_ref(&item)) {
+            Ok(_) => bail!("the {noun} changed while it was being removed"),
+            Err(e) => {
+                bail!("the {noun} changed while it was being removed and is in the Trash: {e:#}")
+            }
+        }
     }
-    trash::trash_one(copy)?;
-    Ok(true)
+    Ok(item)
+}
+
+fn verified_restore(item: &TrashItem) -> Result<Option<&CopyRecord>> {
+    let record = item
+        .receipt
+        .as_ref()
+        .filter(|record| record.destination == item.original_path)
+        .context("the restored item cannot be verified")?;
+    match record.check()? {
+        Check::Missing => Ok(None),
+        Check::Intact => Ok(Some(record)),
+        Check::Unverifiable => bail!("the restored item cannot be verified"),
+        Check::Changed => bail!("the item changed after it was restored"),
+    }
+}
+
+fn trash_restored_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
+    let mut report = OpReport {
+        operation: "Move to Trash".into(),
+        ..OpReport::default()
+    };
+    for (done, item) in items.iter().enumerate() {
+        if !ctx.wait_here() {
+            report.cancelled = true;
+            break;
+        }
+        ctx.report(Progress {
+            operation: report.operation.clone(),
+            current: item.original_path.clone(),
+            done_items: done as u64,
+            total_items: items.len() as u64,
+            ..Progress::default()
+        });
+        let verified = verified_restore(item);
+        if ctx.cancelled() {
+            report.cancelled = true;
+            break;
+        }
+        match verified.and_then(|record| record.map(|r| trash_intact(r, "item")).transpose()) {
+            Ok(Some(trashed)) => {
+                report.succeeded += 1;
+                report.items += 1;
+                report
+                    .completed
+                    .push((item.original_path.clone(), trashed.trashed_path.clone()));
+                report.trashed.push(trashed);
+            }
+            Ok(None) => {
+                report.skipped += 1;
+                report
+                    .completed
+                    .push((item.original_path.clone(), item.original_path.clone()));
+            }
+            Err(e) => report
+                .failed
+                .push((item.original_path.clone(), format!("{e:#}"))),
+        }
+    }
+    report
+}
+
+fn refreshed_copy(record: CopyRecord, report: &OpReport) -> CopyRecord {
+    report
+        .receipts
+        .iter()
+        .find(|fresh| fresh.source == record.source && fresh.destination == record.destination)
+        .cloned()
+        .unwrap_or_else(|| CopyRecord::unverified(record.source, record.destination))
 }
 
 impl HistoryAction {
@@ -901,6 +1493,7 @@ impl HistoryAction {
             HistoryAction::Copy { .. } => "Copy",
             HistoryAction::Move { .. } => "Move",
             HistoryAction::Trash { .. } => "Move to Trash",
+            HistoryAction::Restore { .. } => "Restore",
             HistoryAction::CreateDir { .. } => "Create Folder",
             HistoryAction::CreateFile { .. } => "Create File",
             HistoryAction::Link { .. } => "Create Link",
@@ -909,32 +1502,90 @@ impl HistoryAction {
     }
 
     pub fn reconciled(self, undo: bool, report: &OpReport) -> (Option<Self>, Option<Self>) {
+        if let Self::Restore { items } = self {
+            let restore = |action: Option<Self>| match action {
+                Some(Self::Trash { items }) => Some(Self::Restore { items }),
+                other => other,
+            };
+            let (done, pending) = Self::Trash { items }.reconciled(!undo, report);
+            return (restore(done), restore(pending));
+        }
         let mut action = self;
         if let Self::Trash { items } = &mut action {
-            if undo && report.ok() {
-                for (item, path) in items.iter_mut().zip(&report.created) {
-                    item.original_path.clone_from(path);
-                }
-            } else if !undo && !report.trashed.is_empty() {
-                let completed: HashSet<_> = report
-                    .trashed
-                    .iter()
-                    .map(|item| &item.original_path)
-                    .collect();
+            let wrap = |items: Vec<TrashItem>| (!items.is_empty()).then_some(Self::Trash { items });
+            if !undo {
+                let completed: HashSet<_> = report.completed.iter().map(|(from, _)| from).collect();
                 items.retain(|item| !completed.contains(&item.original_path));
-                return (
-                    Some(Self::Trash {
-                        items: report.trashed.clone(),
-                    }),
-                    (!items.is_empty()).then_some(action),
-                );
+                return (wrap(report.trashed.clone()), wrap(std::mem::take(items)));
             }
+            let restored: HashMap<_, _> = report
+                .moved
+                .iter()
+                .map(|(trashed, target)| (trashed, target))
+                .collect();
+            let receipts: HashMap<_, _> = report
+                .receipts
+                .iter()
+                .map(|record| (&record.source, record))
+                .collect();
+            let mut done = Vec::new();
+            let mut pending = Vec::new();
+            for mut item in items.drain(..) {
+                match restored.get(&item.trashed_path) {
+                    Some(&target) => {
+                        item.receipt = receipts
+                            .get(&item.trashed_path)
+                            .filter(|record| &record.destination == target)
+                            .map(|&record| record.clone());
+                        item.original_path.clone_from(target);
+                        done.push(item);
+                    }
+                    None => pending.push(item),
+                }
+            }
+            return (wrap(done), wrap(pending));
         }
+        let action = match action {
+            Self::Copy { copies } => {
+                if report.ok() {
+                    let copies = if undo {
+                        copies
+                    } else {
+                        copies
+                            .into_iter()
+                            .map(|record| refreshed_copy(record, report))
+                            .collect()
+                    };
+                    return (Some(Self::Copy { copies }), None);
+                }
+                let completed: HashSet<_> = report
+                    .completed
+                    .iter()
+                    .map(|(from, to)| if undo { (to, from) } else { (from, to) })
+                    .collect();
+                let (done, pending): (Vec<_>, Vec<_>) = copies
+                    .into_iter()
+                    .partition(|record| completed.contains(&(&record.source, &record.destination)));
+                let done = done
+                    .into_iter()
+                    .map(|record| {
+                        if undo {
+                            record
+                        } else {
+                            refreshed_copy(record, report)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let wrap =
+                    |copies: Vec<CopyRecord>| (!copies.is_empty()).then_some(Self::Copy { copies });
+                return (wrap(done), wrap(pending));
+            }
+            other => other,
+        };
         if report.ok() {
             return (Some(action), None);
         }
-        let moving = matches!(action, Self::Move { .. });
-        let (Self::Move { pairs } | Self::Copy { pairs }) = action else {
+        let Self::Move { pairs } = action else {
             return (None, Some(action));
         };
         let completed: HashSet<_> = report
@@ -945,30 +1596,24 @@ impl HistoryAction {
         let (done, pending): (Vec<_>, Vec<_>) = pairs
             .into_iter()
             .partition(|(a, b)| completed.contains(&(a, b)));
-        let wrap = |pairs: Vec<_>| {
-            (!pairs.is_empty()).then_some({
-                if moving {
-                    Self::Move { pairs }
-                } else {
-                    Self::Copy { pairs }
-                }
-            })
-        };
+        let wrap = |pairs: Vec<_>| (!pairs.is_empty()).then_some(Self::Move { pairs });
         (wrap(done), wrap(pending))
     }
 
     pub fn forward(&self, ctx: &OpContext) -> Result<OpReport> {
         match self {
             Self::Rename { pairs } => batch_rename(pairs),
-            HistoryAction::Copy { pairs } | HistoryAction::Move { pairs } => replay(
-                pairs.iter().map(|(a, b)| (a, b)),
-                matches!(self, Self::Move { .. }),
+            HistoryAction::Copy { copies } => replay(
+                copies.iter().map(|copy| (&copy.source, &copy.destination)),
+                false,
                 ctx,
             ),
-            HistoryAction::Trash { items } => {
-                let paths: Vec<PathBuf> = items.iter().map(|i| i.original_path.clone()).collect();
-                Ok(trash::trash_paths(&paths, ctx))
-            }
+            HistoryAction::Move { pairs } => replay(pairs.iter().map(|(a, b)| (a, b)), true, ctx),
+            HistoryAction::Trash { items } => Ok(trash_restored_items(items, ctx)),
+            HistoryAction::Restore { items } => Ok(OpReport {
+                operation: "Restore".into(),
+                ..trash::restore_items(items, ctx)
+            }),
             HistoryAction::CreateDir { paths } => {
                 for path in paths {
                     fs::create_dir(path)?;
@@ -1022,6 +1667,10 @@ impl HistoryAction {
     }
 
     pub fn reverse(&self) -> Result<OpReport> {
+        self.reverse_with(&OpContext::default())
+    }
+
+    pub fn reverse_with(&self, ctx: &OpContext) -> Result<OpReport> {
         match self {
             Self::Rename { pairs } => batch_rename(
                 &pairs
@@ -1029,37 +1678,52 @@ impl HistoryAction {
                     .map(|(from, to)| (to.clone(), from.clone()))
                     .collect::<Vec<_>>(),
             ),
-            HistoryAction::Copy { pairs } => {
+            HistoryAction::Copy { copies } => {
                 let mut report = OpReport {
                     operation: "Undo Copy".into(),
                     ..OpReport::default()
                 };
-                for (from, to) in pairs.iter().rev() {
-                    match undo_copy(from, to) {
+                for (index, record) in copies.iter().rev().enumerate() {
+                    if !ctx.wait_here() {
+                        report.cancelled = true;
+                        break;
+                    }
+                    ctx.report(Progress {
+                        operation: report.operation.clone(),
+                        current: record.destination.clone(),
+                        done_items: index as u64,
+                        total_items: copies.len() as u64,
+                        ..Default::default()
+                    });
+                    if !ctx.wait_here() {
+                        report.cancelled = true;
+                        break;
+                    }
+                    match undo_copy(record) {
                         Ok(changed) => {
                             report.succeeded += usize::from(changed);
-                            report.completed.push((to.clone(), from.clone()));
+                            report
+                                .completed
+                                .push((record.destination.clone(), record.source.clone()));
                         }
-                        Err(e) => report.failed.push((to.clone(), format!("{e:#}"))),
+                        Err(e) => report
+                            .failed
+                            .push((record.destination.clone(), format!("{e:#}"))),
                     }
                 }
                 Ok(report)
             }
-            HistoryAction::Move { pairs } => replay(
-                pairs.iter().rev().map(|(a, b)| (b, a)),
-                true,
-                &OpContext::default(),
-            ),
-            HistoryAction::Trash { items } => {
-                let created = trash::restore_paths(items)?;
-                Ok(OpReport {
-                    created,
-                    operation: "Undo Move to Trash".into(),
-                    succeeded: items.len(),
-                    items: items.len() as u64,
-                    ..OpReport::default()
-                })
+            HistoryAction::Move { pairs } => {
+                replay(pairs.iter().rev().map(|(a, b)| (b, a)), true, ctx)
             }
+            HistoryAction::Trash { items } => Ok(trash::restore_items(items, ctx)),
+            HistoryAction::Restore { items } => Ok(OpReport {
+                operation: "Undo Restore".into(),
+                ..Self::Trash {
+                    items: items.clone(),
+                }
+                .forward(ctx)?
+            }),
             HistoryAction::CreateDir { paths } | HistoryAction::CreateFile { paths, .. } => {
                 let mut report = OpReport {
                     operation: "Undo Create".into(),
@@ -1100,7 +1764,7 @@ impl HistoryAction {
             HistoryAction::Batch(actions) => {
                 let mut report = OpReport::default();
                 for action in actions.iter().rev() {
-                    let r = action.reverse()?;
+                    let r = action.reverse_with(ctx)?;
                     report.succeeded += r.succeeded;
                     report.failed.extend(r.failed);
                 }
@@ -1113,6 +1777,60 @@ impl HistoryAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_move_reports_done_skipped_failed_and_cancelled_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        for name in ["a", "b"] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        fs::write(dst.join("b"), "kept").unwrap();
+        let skip = OpContext {
+            conflict: Some(Arc::new(|_| ConflictChoice::Skip)),
+            ..Default::default()
+        };
+        let paths = [src.join("a"), src.join("b"), src.join("gone")];
+
+        let report = move_paths(&paths, &dst, &skip);
+
+        assert_eq!(report.summary(), "1 failed · 1 done · 1 skipped");
+        assert_eq!(report.completed, vec![(src.join("a"), dst.join("a"))]);
+        assert_eq!(fs::read(dst.join("b")).unwrap(), b"kept");
+        skip.cancel.store(true, Ordering::Release);
+        let report = move_paths(&[src.join("b")], &dst, &skip);
+        assert_eq!(report.summary(), "Cancelled");
+    }
+
+    #[test]
+    fn a_locked_folder_refuses_new_items_with_a_clear_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("Locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("note.txt"), "x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+
+        assert!(can_write_into(dir.path()));
+        assert!(!can_write_into(&locked));
+        for error in [
+            create_dir(&locked, "New Folder").unwrap_err(),
+            create_file(&locked, "new.txt", b"").unwrap_err(),
+            rename_one(&locked.join("note.txt"), "renamed.txt").unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "You do not have permission to change “Locked”"
+            );
+        }
+        assert!(locked.join("note.txt").exists());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     #[test]
     fn copy_and_move_round_trip() {
@@ -1260,48 +1978,134 @@ fn gio_path(file: &gio::File) -> PathBuf {
     PathBuf::from(file.uri().as_str())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GioOutcome {
+    Copied,
+    Created,
+}
+
 impl Transfer<'_> {
     fn gio_attempt(
-        &self,
+        &mut self,
         file: &gio::File,
         target: &gio::File,
         overwrite: bool,
-    ) -> Result<bool, gio::glib::Error> {
+    ) -> Result<GioOutcome, gio::glib::Error> {
         let cancel = gio::Cancellable::new();
         let path = gio_path(file);
-        let mut progress = |done: i64, total: i64| {
-            if !self.ctx.wait_here() {
-                cancel.cancel();
+        let mut written = 0;
+        let result = {
+            let mut progress = |done: i64, total: i64| {
+                if !self.ctx.wait_here() {
+                    cancel.cancel();
+                }
+                written = written.max(done.max(0) as u64);
+                self.ctx.report(Progress {
+                    operation: self.report.operation.clone(),
+                    current: path.clone(),
+                    done_bytes: done.max(0) as u64,
+                    total_bytes: total.max(0) as u64,
+                    done_items: self.report.items,
+                    ..Default::default()
+                });
+            };
+            let mut flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
+            if overwrite {
+                flags |= gio::FileCopyFlags::OVERWRITE;
             }
-            self.ctx.report(Progress {
-                operation: self.report.operation.clone(),
-                current: path.clone(),
-                done_bytes: done.max(0) as u64,
-                total_bytes: total.max(0) as u64,
-                done_items: self.report.items,
-                ..Default::default()
-            });
-        };
-        let mut flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
-        if overwrite {
-            flags |= gio::FileCopyFlags::OVERWRITE;
-        }
-        let result = if self.moving {
-            file.move_(
-                target,
-                flags | gio::FileCopyFlags::ALL_METADATA,
-                Some(&cancel),
-                Some(&mut progress),
-            )
-        } else {
-            file.copy(target, flags, Some(&cancel), Some(&mut progress))
+            if self.moving {
+                file.move_(
+                    target,
+                    flags | gio::FileCopyFlags::ALL_METADATA,
+                    Some(&cancel),
+                    Some(&mut progress),
+                )
+            } else {
+                file.copy(target, flags, Some(&cancel), Some(&mut progress))
+            }
         };
         match result {
-            Err(e) if e.matches(gio::IOErrorEnum::WouldRecurse) => {
-                target.make_directory(Some(&cancel)).map(|_| true)
+            Err(e) if e.matches(gio::IOErrorEnum::WouldRecurse) => target
+                .make_directory(Some(&cancel))
+                .map(|_| GioOutcome::Created),
+            Ok(()) => {
+                self.report.bytes = self.report.bytes.saturating_add(written);
+                Ok(GioOutcome::Copied)
             }
-            other => other.map(|_| false),
+            Err(e) => Err(e),
         }
+    }
+
+    fn gio_directory_snapshot(
+        source: &gio::File,
+    ) -> Option<(gio::FileInfo, Option<std::time::SystemTime>)> {
+        let info = source
+            .query_info(
+                GIO_DIRECTORY_ATTRIBUTES,
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                gio::Cancellable::NONE,
+            )
+            .ok()?;
+        let modified = source
+            .path()
+            .and_then(|path| fs::symlink_metadata(path).ok())
+            .and_then(|meta| meta.modified().ok());
+        Some((info, modified))
+    }
+
+    fn gio_apply_directory_attributes(
+        &self,
+        source: &gio::File,
+        target: &gio::File,
+        info: &gio::FileInfo,
+        modified: Option<std::time::SystemTime>,
+    ) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if source.is_native()
+            && target.is_native()
+            && let (Some(from), Some(to)) = (source.path(), target.path())
+        {
+            let mut options = fs::File::options();
+            options
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+            let from = options.open(&from)?;
+            let to = options.open(&to)?;
+            if info.has_attribute("unix::mode") {
+                to.set_permissions(fs::Permissions::from_mode(
+                    info.attribute_uint32("unix::mode") & 0o1777,
+                ))?;
+            }
+            copy_attributes(&from, &to, self.moving)?;
+            if let Some(time) = modified {
+                let _ = to.set_modified(time);
+            }
+            return Ok(());
+        }
+        let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
+        if info.has_attribute("unix::mode") {
+            let mode = info.attribute_uint32("unix::mode") & 0o1777;
+            let _ = target.set_attribute_uint32("unix::mode", mode, flags, gio::Cancellable::NONE);
+        }
+        if info.has_attribute("time::modified") {
+            let modified = info.attribute_uint64("time::modified");
+            let _ = target.set_attribute_uint64(
+                "time::modified",
+                modified,
+                flags,
+                gio::Cancellable::NONE,
+            );
+        }
+        if info.has_attribute("time::modified-usec") {
+            let usec = info.attribute_uint32("time::modified-usec");
+            let _ = target.set_attribute_uint32(
+                "time::modified-usec",
+                usec,
+                flags,
+                gio::Cancellable::NONE,
+            );
+        }
+        Ok(())
     }
 
     fn record_transfer(&mut self, from: &gio::File, to: &gio::File) {
@@ -1309,6 +2113,9 @@ impl Transfer<'_> {
         if self.moving {
             self.report.moved.push(pair);
         } else {
+            self.report
+                .receipts
+                .push(CopyRecord::capture(&pair.0, &pair.1));
             self.report.copied.push(pair);
         }
     }
@@ -1334,11 +2141,14 @@ impl Transfer<'_> {
         let mut target = wanted.clone();
         let skipped = self.report.skipped;
         let mut number = 1;
-        let (recurse, recorded) = loop {
+        let (recurse, created, recorded) = loop {
             self.check()?;
             if !file.equal(&target) {
                 match self.gio_attempt(file, &target, false) {
-                    Ok(recurse) => break (recurse, true),
+                    Ok(outcome) => {
+                        let created = outcome == GioOutcome::Created;
+                        break (created, created, true);
+                    }
                     Err(e)
                         if e.matches(gio::IOErrorEnum::Exists)
                             || e.matches(gio::IOErrorEnum::WouldMerge)
@@ -1389,7 +2199,7 @@ impl Transfer<'_> {
                                 == dest.attribute_string("id::file"),
                         "destination changed during merge"
                     );
-                    break (true, false);
+                    break (true, false, false);
                 }
                 ConflictChoice::Replace
                     if !directory && dest.file_type() == gio::FileType::Regular =>
@@ -1403,7 +2213,7 @@ impl Transfer<'_> {
                         "destination changed during replacement"
                     );
                     self.gio_attempt(file, &target, true)?;
-                    break (false, false);
+                    break (false, false, false);
                 }
                 _ => bail!("cannot replace a folder or special file"),
             }
@@ -1411,14 +2221,24 @@ impl Transfer<'_> {
         if recurse {
             let moved = self.report.moved.len();
             let copied = self.report.copied.len();
+            let attributes = if created {
+                Self::gio_directory_snapshot(file)
+            } else {
+                None
+            };
+            let receipts = self.report.receipts.len();
             self.gio_children(file, &target, depth, exact, record)?;
             self.check()?;
+            if let Some((info, modified)) = attributes {
+                self.gio_apply_directory_attributes(file, &target, &info, modified)?;
+            }
             if self.moving && self.report.skipped == skipped {
                 file.delete(gio::Cancellable::NONE)?;
             }
             if recorded && self.report.skipped == skipped {
                 self.report.moved.truncate(moved);
                 self.report.copied.truncate(copied);
+                self.report.receipts.truncate(receipts);
             }
         }
         if recorded && record && self.report.skipped == skipped {
@@ -1437,13 +2257,25 @@ impl Transfer<'_> {
     }
 
     fn gio_exact(&mut self, file: &gio::File, target: &gio::File, depth: usize) -> Result<()> {
-        let recurse = self.gio_attempt(file, target, false)?;
-        if recurse {
+        let outcome = self.gio_attempt(file, target, false)?;
+        if outcome == GioOutcome::Created {
+            let attributes = Self::gio_directory_snapshot(file);
             self.gio_children(file, target, depth, true, false)?;
             self.check()?;
+            if let Some((info, modified)) = attributes {
+                self.gio_apply_directory_attributes(file, target, &info, modified)?;
+            }
             if self.moving {
                 file.delete(gio::Cancellable::NONE)?;
             }
+        }
+        if !self.moving && depth == 0 {
+            let pair = (gio_path(file), gio_path(target));
+            self.report
+                .receipts
+                .push(CopyRecord::capture(&pair.0, &pair.1));
+            self.report.created.push(pair.1.clone());
+            self.report.copied.push(pair);
         }
         self.report.items += 1;
         Ok(())
@@ -1466,13 +2298,9 @@ impl Transfer<'_> {
                 name.file_name() == Some(name.as_os_str()),
                 "invalid folder entry"
             );
-            self.gio_item(
-                &children.child(&info),
-                &target.child(name),
-                depth + 1,
-                exact,
-                record,
-            )?;
+            let child = children.child(&info);
+            self.gio_item(&child, &target.child(name), depth + 1, exact, record)
+                .with_context(|| gio_path(&child).display().to_string())?;
         }
         if let (_, Some(error)) = children.close(gio::Cancellable::NONE) {
             return Err(error.into());
@@ -1793,13 +2621,40 @@ mod gio_tests {
             &OpContext::default(),
         );
         assert_eq!(report.copied, vec![(src.clone(), dst.join("note"))]);
+        assert_eq!(report.copy_records().len(), 1);
         fs::remove_file(dst.join("note")).unwrap();
         let redone = gio_replay_pairs(&report.copied, false);
         assert!(redone.ok(), "{redone:?}");
+        assert_eq!(redone.copied, vec![(src.clone(), dst.join("note"))]);
+        assert_eq!(redone.copy_records().len(), 1);
         assert_eq!(fs::read(dst.join("note")).unwrap(), b"data");
         let failed = gio_replay_pairs(&report.copied, false);
         assert!(!failed.ok());
         assert_eq!(fs::read(dst.join("note")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn gio_folder_copies_keep_one_verifiable_receipt_and_detect_nested_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dst = root.join("dst");
+        fs::create_dir(&dst).unwrap();
+        let src = root.join("folder");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("nested/note"), "data").unwrap();
+        let report = gio_transfer(
+            std::slice::from_ref(&src),
+            &dst,
+            false,
+            &OpContext::default(),
+        );
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.copied, vec![(src, dst.join("folder"))]);
+        assert_eq!(report.copy_records().len(), 1);
+        let record = report.copy_records().pop().unwrap();
+        assert!(record.verify().unwrap());
+        fs::write(dst.join("folder/nested/note"), "mine").unwrap();
+        assert!(record.verify().is_err());
     }
 
     #[test]
@@ -1826,14 +2681,323 @@ mod gio_tests {
         let root = dir.path();
         let src = root.join("note");
         fs::write(&src, "data").unwrap();
-        assert!(!undo_copy(&src, &root.join("missing")).unwrap());
+        let missing = root.join("missing");
+        let record = CopyRecord::capture(&src, &missing);
+        assert!(!undo_copy(&record).unwrap());
         let copy = root.join("copy");
         fs::write(&copy, "data").unwrap();
+        let record = CopyRecord::capture(&src, &copy);
         fs::remove_file(&copy).unwrap();
         fs::create_dir(&copy).unwrap();
         fs::write(copy.join("inside"), "keep").unwrap();
-        assert!(undo_copy(&src, &copy).is_err());
+        assert!(undo_copy(&record).is_err());
         assert_eq!(fs::read(copy.join("inside")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn directory_copy_keeps_permissions_attributes_and_times() {
+        use rustix::fs::{XattrFlags, getxattr, getxattr_query, setxattr};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        setxattr(&src, "user.note", b"folder", XattrFlags::empty()).unwrap();
+        fs::write(src.join("child.txt"), b"data").unwrap();
+        fs::set_permissions(src.join("child.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(src.join("child.txt"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        setxattr(
+            src.join("child.txt"),
+            "user.note",
+            b"file",
+            XattrFlags::empty(),
+        )
+        .unwrap();
+        fs::File::open(&src).unwrap().set_modified(old).unwrap();
+
+        let report = gio_transfer(
+            std::slice::from_ref(&src),
+            &dst,
+            false,
+            &OpContext::default(),
+        );
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.bytes, 4);
+        let out = dst.join("src");
+        assert_eq!(
+            fs::metadata(&out).unwrap().permissions().mode() & 0o7777,
+            0o750
+        );
+        assert_eq!(fs::metadata(&out).unwrap().modified().unwrap(), old);
+        assert_eq!(
+            fs::metadata(out.join("child.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o640
+        );
+        assert_eq!(
+            fs::metadata(out.join("child.txt"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            old
+        );
+        for (path, expected) in [
+            (&out, &b"folder"[..]),
+            (&out.join("child.txt"), &b"file"[..]),
+        ] {
+            let len = getxattr_query(path, "user.note").unwrap();
+            let mut value = vec![0; len];
+            let count = getxattr(path, "user.note", &mut value).unwrap();
+            assert_eq!(&value[..count], expected);
+        }
+    }
+
+    #[test]
+    fn cancellation_never_unlinks_a_competing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        fs::write(&source, "source").unwrap();
+        fs::write(&target, "keep").unwrap();
+        let ctx = OpContext::default();
+        ctx.cancel.store(true, Ordering::Release);
+        let mut transfer = Transfer::new(&ctx, false);
+        assert!(
+            transfer
+                .gio_attempt(&gio_file(&source), &gio_file(&target), false)
+                .is_err()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert_eq!(transfer.report.bytes, 0);
+    }
+
+    #[test]
+    fn partial_directory_move_reports_moved_children_and_the_failing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("a"), "a").unwrap();
+        fs::create_dir(src.join("bdir")).unwrap();
+        fs::write(src.join("bdir/leaf"), "leaf").unwrap();
+        fs::write(src.join("c"), "c").unwrap();
+        fs::create_dir(dst.join("src")).unwrap();
+        fs::create_dir(dst.join("src/c")).unwrap();
+        let ctx = OpContext {
+            conflict: Some(Arc::new(|c| {
+                if c.is_dir {
+                    ConflictChoice::Merge
+                } else {
+                    ConflictChoice::Replace
+                }
+            })),
+            ..Default::default()
+        };
+        let report = gio_transfer(std::slice::from_ref(&src), &dst, true, &ctx);
+        assert!(!report.ok());
+        assert!(report.completed.is_empty());
+        assert_eq!(report.moved.len(), 2);
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].1.contains("src/c"), "{report:?}");
+        assert_eq!(fs::read(src.join("c")).unwrap(), b"c");
+        assert!(src.join("a").symlink_metadata().is_err());
+        assert_eq!(fs::read(dst.join("src/a")).unwrap(), b"a");
+        assert_eq!(fs::read(dst.join("src/bdir/leaf")).unwrap(), b"leaf");
+        assert_eq!(fs::read_dir(dst.join("src/c")).unwrap().count(), 0);
+
+        let reversed: Vec<_> = report
+            .moved
+            .iter()
+            .rev()
+            .map(|(from, to)| (to.clone(), from.clone()))
+            .collect();
+        let undone = gio_replay_pairs(&reversed, true);
+        assert!(undone.ok(), "{undone:?}");
+        assert_eq!(fs::read(src.join("a")).unwrap(), b"a");
+        assert_eq!(fs::read(src.join("bdir/leaf")).unwrap(), b"leaf");
+        assert_eq!(fs::read(src.join("c")).unwrap(), b"c");
+        assert!(dst.join("src/a").symlink_metadata().is_err());
+        assert!(dst.join("src/bdir").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn cancelling_a_merged_move_reports_only_the_children_already_moved() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(dst.join("src")).unwrap();
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("first"), "one").unwrap();
+        fs::write(src.join("second"), "two").unwrap();
+        fs::write(dst.join("src/second"), "theirs").unwrap();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let ctx = OpContext {
+            cancel,
+            conflict: Some(Arc::new(move |c| {
+                if c.is_dir {
+                    ConflictChoice::Merge
+                } else {
+                    trigger.store(true, Ordering::Relaxed);
+                    ConflictChoice::Skip
+                }
+            })),
+            ..Default::default()
+        };
+        let report = gio_transfer(std::slice::from_ref(&src), &dst, true, &ctx);
+        assert!(report.cancelled, "{report:?}");
+        assert_eq!(
+            report.moved,
+            vec![(src.join("first"), dst.join("src/first"))]
+        );
+        assert!(report.completed.is_empty());
+        assert_eq!(fs::read(src.join("second")).unwrap(), b"two");
+        assert_eq!(fs::read(dst.join("src/second")).unwrap(), b"theirs");
+        assert_eq!(fs::read(dst.join("src/first")).unwrap(), b"one");
+
+        let undone = gio_replay_pairs(&[(dst.join("src/first"), src.join("first"))], true);
+        assert!(undone.ok(), "{undone:?}");
+        assert_eq!(fs::read(src.join("first")).unwrap(), b"one");
+        assert_eq!(fs::read(src.join("second")).unwrap(), b"two");
+        assert_eq!(fs::read_dir(dst.join("src")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn copy_undo_refuses_a_same_type_replacement_without_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("note");
+        let dst = root.join("dst");
+        fs::create_dir(&dst).unwrap();
+        fs::write(&src, "data").unwrap();
+        let report = copy(std::slice::from_ref(&src), &dst, &OpContext::default());
+        let copy = dst.join("note");
+        assert_eq!(report.copied, vec![(src.clone(), copy.clone())]);
+        fs::remove_file(&src).unwrap();
+        fs::remove_file(&copy).unwrap();
+        fs::write(&copy, "mine").unwrap();
+        let action = HistoryAction::Copy {
+            copies: report.copy_records(),
+        };
+        assert!(!action.reverse().unwrap().ok());
+        assert_eq!(fs::read(&copy).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn copy_undo_refuses_a_remounted_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("note");
+        let copy = root.join("copy");
+        fs::write(&src, "data").unwrap();
+        fs::write(&copy, "data").unwrap();
+        let mut record = CopyRecord::capture(&src, &copy);
+        let DestinationIdentity::Local { device, .. } = &mut record.identity else {
+            panic!("expected a local identity");
+        };
+        *device = device.wrapping_add(1);
+        assert!(undo_copy(&record).is_err());
+        assert_eq!(fs::read(&copy).unwrap(), b"data");
+    }
+
+    #[test]
+    fn copy_undo_refuses_an_unverifiable_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("note");
+        let copy = root.join("copy");
+        fs::write(&src, "data").unwrap();
+        fs::write(&copy, "data").unwrap();
+        let mut record = CopyRecord::capture(&src, &copy);
+        record.identity = DestinationIdentity::Unknown;
+        assert!(undo_copy(&record).is_err());
+        assert_eq!(fs::read(&copy).unwrap(), b"data");
+    }
+
+    #[test]
+    fn copy_undo_refuses_changed_nested_folder_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("folder");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("nested/note"), "data").unwrap();
+        let report = copy(std::slice::from_ref(&src), &dst, &OpContext::default());
+        let copy = dst.join("folder");
+        fs::write(copy.join("nested/note"), "mine").unwrap();
+        let action = HistoryAction::Copy {
+            copies: report.copy_records(),
+        };
+        assert!(!action.reverse().unwrap().ok());
+        assert_eq!(fs::read(copy.join("nested/note")).unwrap(), b"mine");
+        fs::write(copy.join("added"), "new").unwrap();
+        assert!(!action.reverse().unwrap().ok());
+        assert_eq!(fs::read(copy.join("added")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn copy_undo_leaves_a_renamed_copy_alone_and_redo_makes_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("note");
+        let dst = root.join("dst");
+        fs::create_dir(&dst).unwrap();
+        fs::write(&src, "data").unwrap();
+        let report = copy(std::slice::from_ref(&src), &dst, &OpContext::default());
+        let copy = dst.join("note");
+        let moved = dst.join("renamed");
+        fs::rename(&copy, &moved).unwrap();
+        let action = HistoryAction::Copy {
+            copies: report.copy_records(),
+        };
+        let undone = action.reverse().unwrap();
+        assert!(undone.ok(), "{undone:?}");
+        assert_eq!(fs::read(&moved).unwrap(), b"data");
+        assert!(!copy.exists());
+        let (redo, retry) = action.reconciled(true, &undone);
+        assert!(retry.is_none());
+        let redone = redo.unwrap().forward(&OpContext::default()).unwrap();
+        assert!(redone.ok(), "{redone:?}");
+        assert_eq!(fs::read(&copy).unwrap(), b"data");
+        assert_eq!(fs::read(&moved).unwrap(), b"data");
+    }
+
+    #[test]
+    fn copy_undo_refuses_a_replaced_folder_of_the_same_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("folder");
+        let dst = root.join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("note"), "data").unwrap();
+        let report = copy(std::slice::from_ref(&src), &dst, &OpContext::default());
+        let copy = dst.join("folder");
+        fs::remove_dir_all(&copy).unwrap();
+        fs::create_dir(&copy).unwrap();
+        fs::write(copy.join("mine"), "keep").unwrap();
+        let action = HistoryAction::Copy {
+            copies: report.copy_records(),
+        };
+        assert!(!action.reverse().unwrap().ok());
+        assert_eq!(fs::read(copy.join("mine")).unwrap(), b"keep");
     }
 
     #[test]

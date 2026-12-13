@@ -1,0 +1,270 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use super::decode_mount;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MountRecord {
+    pub id: u64,
+    pub parent: u64,
+    pub major: u32,
+    pub minor: u32,
+    pub root: PathBuf,
+    pub mountpoint: PathBuf,
+    pub fstype: String,
+    pub source: PathBuf,
+}
+
+impl MountRecord {
+    pub fn number(&self) -> u64 {
+        libc::makedev(self.major, self.minor)
+    }
+
+    fn same_mount(&self, other: &Self) -> bool {
+        self.mountpoint == other.mountpoint
+            && self.major == other.major
+            && self.minor == other.minor
+            && self.root == other.root
+            && self.fstype == other.fstype
+            && self.source == other.source
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MountTable {
+    records: Vec<MountRecord>,
+    by_id: HashMap<u64, usize>,
+}
+
+impl MountTable {
+    pub fn read() -> std::io::Result<Self> {
+        Ok(Self::parse(&std::fs::read("/proc/self/mountinfo")?))
+    }
+
+    pub fn parse(bytes: &[u8]) -> Self {
+        let mut records: Vec<_> = bytes
+            .split(|&byte| byte == b'\n')
+            .filter_map(parse_record)
+            .collect();
+        records.sort_by_key(|record| record.id);
+        let by_id = records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| (record.id, index))
+            .collect();
+        Self { records, by_id }
+    }
+
+    pub fn records(&self) -> &[MountRecord] {
+        &self.records
+    }
+
+    pub fn unique_at(&self, path: &Path) -> Option<&MountRecord> {
+        let mut matches = self.records.iter().filter(|entry| entry.mountpoint == path);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
+    pub fn contains_mount(&self, folder: &Path) -> bool {
+        self.records
+            .iter()
+            .any(|record| record.mountpoint.starts_with(folder))
+    }
+
+    pub fn under(&self, root: &Path) -> Vec<&MountRecord> {
+        self.records
+            .iter()
+            .filter(|record| record.mountpoint != root && record.mountpoint.starts_with(root))
+            .collect()
+    }
+
+    pub fn for_device(
+        &self,
+        device: &Path,
+        parent: Option<&Path>,
+        number: u64,
+    ) -> Vec<&MountRecord> {
+        self.records
+            .iter()
+            .filter(|record| {
+                (number != 0 && record.number() == number)
+                    || same_source(&record.source, device)
+                    || parent.is_some_and(|parent| same_source(&record.source, parent))
+            })
+            .collect()
+    }
+
+    pub fn removed(&self, current: &Self) -> Vec<PathBuf> {
+        self.records
+            .iter()
+            .filter(|record| record.mountpoint != Path::new("/"))
+            .filter(|record| {
+                current
+                    .by_id
+                    .get(&record.id)
+                    .map(|&index| !record.same_mount(&current.records[index]))
+                    .unwrap_or(true)
+            })
+            .map(|record| record.mountpoint.clone())
+            .collect()
+    }
+}
+
+fn same_source(left: &Path, right: &Path) -> bool {
+    left == right
+        || left
+            .canonicalize()
+            .ok()
+            .is_some_and(|left| right.canonicalize().ok().as_deref() == Some(left.as_path()))
+}
+
+fn parse_record(line: &[u8]) -> Option<MountRecord> {
+    let mut fields = line.split(|&byte| byte == b' ');
+    let id = number(fields.next()?)?;
+    let parent = number(fields.next()?)?;
+    let (major, minor) = device(fields.next()?)?;
+    let root = decode_mount(fields.next()?);
+    let mountpoint = decode_mount(fields.next()?);
+    fields.next()?;
+    for field in fields.by_ref() {
+        if field == b"-" {
+            break;
+        }
+    }
+    let fstype = std::str::from_utf8(fields.next()?).ok()?.to_owned();
+    let source = decode_mount(fields.next()?);
+    Some(MountRecord {
+        id,
+        parent,
+        major,
+        minor,
+        root,
+        mountpoint,
+        fstype,
+        source,
+    })
+}
+
+fn number(bytes: &[u8]) -> Option<u64> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn device(bytes: &[u8]) -> Option<(u32, u32)> {
+    let (major, minor) = std::str::from_utf8(bytes).ok()?.split_once(':')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &[u8] = b"36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext4 /dev/root rw\n\
+        37 36 8:17 / /run/media/me/disk rw,nosuid - ext4 /dev/sdb1 rw\n\
+        38 37 8:17 /photos /run/media/me/disk/photos rw,nosuid - ext4 /dev/sdb1 rw\n\
+        39 37 0:58 / /run/media/me/other\\040name rw - btrfs /dev/sdc1 rw\n\
+        40 37 0:58 /@home /home rw - btrfs /dev/sdc1 rw\n";
+
+    #[test]
+    fn mountinfo_keeps_roots_sources_and_escaped_paths() {
+        let table = MountTable::parse(SAMPLE);
+        assert_eq!(table.records().len(), 5);
+        let first = &table.records()[0];
+        assert_eq!(first.id, 36);
+        assert_eq!(first.parent, 35);
+        assert_eq!(first.root, Path::new("/mnt1"));
+        assert_eq!(first.mountpoint, Path::new("/mnt2"));
+        assert_eq!(first.fstype, "ext4");
+        assert_eq!(first.source, Path::new("/dev/root"));
+        assert_eq!(
+            table.records()[3].mountpoint,
+            Path::new("/run/media/me/other name")
+        );
+    }
+
+    #[test]
+    fn bind_and_subvolume_mounts_share_a_device_but_keep_their_roots() {
+        let table = MountTable::parse(SAMPLE);
+        let mounts = table.for_device(Path::new("/dev/sdb1"), None, 0);
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[1].root, Path::new("/photos"));
+        let btrfs = table.for_device(Path::new("/dev/sdc1"), None, 0);
+        assert_eq!(btrfs.len(), 2);
+        assert_eq!(btrfs[1].root, Path::new("/@home"));
+    }
+
+    #[test]
+    fn device_numbers_match_mounts_whose_source_is_not_the_block_path() {
+        let table = MountTable::parse(SAMPLE);
+        let mounts = table.for_device(Path::new("/dev/other"), None, libc::makedev(8, 17));
+        assert_eq!(mounts.len(), 2);
+    }
+
+    #[test]
+    fn nested_mounts_are_found_below_a_root() {
+        let table = MountTable::parse(SAMPLE);
+        let nested = table.under(Path::new("/run/media/me/disk"));
+        assert_eq!(
+            nested
+                .iter()
+                .map(|record| record.mountpoint.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("/run/media/me/disk/photos")]
+        );
+    }
+
+    #[test]
+    fn a_reused_mount_id_at_a_new_device_invalidates_the_old_mount() {
+        let old = MountTable::parse(
+            b"42 35 8:17 / /run/media/me/disk rw - ext4 /dev/sdb1 rw\n\
+              43 35 8:18 / /run/media/me/old rw - ext4 /dev/sdb2 rw\n",
+        );
+        let new = MountTable::parse(b"42 35 8:19 / /run/media/me/disk rw - ext4 /dev/sdc1 rw\n");
+        assert_eq!(
+            old.removed(&new),
+            [
+                Path::new("/run/media/me/disk").to_path_buf(),
+                Path::new("/run/media/me/old").to_path_buf()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_device_symlink_matches_the_mount_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let device = directory.path().join("dm-0");
+        let link = directory.path().join("luks");
+        std::fs::write(&device, []).unwrap();
+        std::os::unix::fs::symlink(&device, &link).unwrap();
+        let table = MountTable::parse(
+            format!(
+                "42 35 253:0 / /run/media/me/disk rw - btrfs {} rw\n",
+                link.display()
+            )
+            .as_bytes(),
+        );
+        assert_eq!(table.for_device(&device, None, 0).len(), 1);
+    }
+
+    #[test]
+    fn queued_removal_requires_the_same_unambiguous_mount() {
+        let original = b"42 35 8:17 / /media/photos rw - ext4 /dev/sdb1 rw\n";
+        let replacement = b"43 35 8:17 / /media/photos rw - ext4 /dev/sdb1 rw\n";
+        let root = Path::new("/media/photos");
+        let table = MountTable::parse(original);
+        let saved = table.unique_at(root).unwrap();
+        assert_ne!(MountTable::parse(replacement).unique_at(root), Some(saved));
+        assert!(
+            MountTable::parse(&[original.as_slice(), replacement.as_slice()].concat())
+                .unique_at(root)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_mount_that_only_remounts_keeps_its_identity() {
+        let old = MountTable::parse(b"42 35 8:17 / /run/media/me/disk rw - ext4 /dev/sdb1 rw\n");
+        let new = MountTable::parse(b"42 35 8:17 / /run/media/me/disk ro - ext4 /dev/sdb1 ro\n");
+        assert!(old.removed(&new).is_empty());
+        assert!(new.removed(&old).is_empty());
+    }
+}

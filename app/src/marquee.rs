@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use rune::{El, el};
+use rune::{El, Tx, el};
 use rune_kit::Kit;
+use rune_kit::sortable::{AutoScrollConfig, compute_auto_scroll_axis};
 
 use crate::browser::{
     GRID_PAD, GRID_ROW_GAP, GROUP_HEADER_HEIGHT, GridLayout, GridRow, LIST_INSET, build_grid_rows,
@@ -11,6 +12,7 @@ use crate::state::{FocusArea, Pane, Row, Ui};
 
 const THRESHOLD: f32 = 4.0;
 const BORDER: f32 = 1.0;
+const MAX_STEP_SECS: f32 = 0.05;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -25,8 +27,12 @@ pub struct Marquee {
     from: [f32; 2],
     to: [f32; 2],
     base: BTreeSet<PathBuf>,
+    base_cursor: Option<PathBuf>,
+    base_anchor: Option<PathBuf>,
     mode: Mode,
     active: bool,
+    viewport: Option<[f32; 4]>,
+    tick: Option<f64>,
 }
 
 impl Marquee {
@@ -48,24 +54,104 @@ impl Marquee {
 pub enum Layout {
     List { width: f32, row_height: f32 },
     Grid(GridLayout),
+    Column { width: f32, row_height: f32 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct View {
+    top: f32,
+    height: f32,
+    offset: f32,
+    max: f32,
+    width: f32,
+}
+
+impl View {
+    fn measure(
+        viewport: [f32; 4],
+        window: [f32; 2],
+        local: [f32; 2],
+        content: [f32; 2],
+    ) -> Option<View> {
+        let height = viewport[3];
+        if height.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        let max = (content[1] - height).max(0.0);
+        Some(View {
+            top: viewport[1],
+            height,
+            offset: (viewport[1] - (window[1] - local[1])).clamp(0.0, max),
+            max,
+            width: content[0].max(0.0),
+        })
+    }
+
+    fn clamp(&self, point: [f32; 2]) -> [f32; 2] {
+        [
+            point[0].clamp(0.0, self.width),
+            point[1].clamp(self.offset, self.offset + self.height),
+        ]
+    }
+
+    fn step(&self, pointer_y: f32, dt: f32) -> Option<f32> {
+        compute_auto_scroll_axis(
+            &AutoScrollConfig::default(),
+            pointer_y,
+            self.top,
+            self.height,
+            self.offset,
+            self.max,
+            dt,
+        )
+        .map(|step| step.next_offset)
+    }
+
+    fn engaged(&self, pointer_y: f32) -> bool {
+        rune_kit::sortable::can_auto_scroll_axis(
+            &AutoScrollConfig::default(),
+            pointer_y,
+            self.top,
+            self.height,
+            self.offset,
+            self.max,
+        )
+    }
+}
+
+fn elapsed(last: Option<f64>, now: f64) -> f32 {
+    last.map_or(0.0, |last| ((now - last) as f32).clamp(0.0, MAX_STEP_SECS))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn attach(
     scroll: El,
     rows: El,
     s: &Ui,
     k: &Kit,
     pane_id: u64,
+    scroll_key: String,
     layout: Layout,
     viewport_h: f32,
 ) -> El {
-    scroll
-        .child(overlay(s, pane_id, k))
-        .child(gesture(rows.min_h(viewport_h), pane_id, layout))
+    scroll.child(overlay(s, pane_id, k)).child(gesture(
+        rows.min_h(viewport_h),
+        pane_id,
+        scroll_key,
+        layout,
+    ))
 }
 
-fn gesture(rows: El, pane_id: u64, layout: Layout) -> El {
-    rows.on_drag(move |s: &mut Ui, d, _| match d.phase {
+fn measure_viewport(tx: &mut Tx, scroll_key: &str) {
+    tx.read_layout(scroll_key.to_owned(), |s: &mut Ui, rect, _| {
+        if let Some(marquee) = s.marquee.as_mut() {
+            marquee.viewport = rect;
+        }
+    });
+}
+
+fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
+    rows.on_drag(move |s: &mut Ui, d, tx| match d.phase {
         rune::Phase::Down => {
             s.focus_pane_id(pane_id);
             let mods = d.press_mods();
@@ -76,9 +162,15 @@ fn gesture(rows: El, pane_id: u64, layout: Layout) -> El {
             } else {
                 Mode::Replace
             };
-            let base = s
+            let (base, base_cursor, base_anchor) = s
                 .find_pane(pane_id)
-                .map(|pane| pane.selection.clone())
+                .map(|pane| {
+                    (
+                        pane.selection.clone(),
+                        pane.cursor.clone(),
+                        pane.anchor.clone(),
+                    )
+                })
                 .unwrap_or_default();
             s.focus = FocusArea::View;
             s.marquee = Some(Marquee {
@@ -86,19 +178,41 @@ fn gesture(rows: El, pane_id: u64, layout: Layout) -> El {
                 from: [d.start_x, d.start_y],
                 to: [d.x, d.y],
                 base,
+                base_cursor,
+                base_anchor,
                 mode,
                 active: false,
+                viewport: None,
+                tick: None,
             });
+            measure_viewport(tx, &scroll_key);
         }
         rune::Phase::Move => {
             let Some(marquee) = s.marquee.as_mut() else {
                 return;
             };
-            marquee.to = [d.x, d.y];
             if !marquee.active && d.dx.hypot(d.dy) < THRESHOLD {
+                marquee.to = [d.x, d.y];
                 return;
             }
             marquee.active = true;
+            let window = d.window_point();
+            let view = marquee
+                .viewport
+                .and_then(|viewport| View::measure(viewport, window, [d.x, d.y], [d.w, d.h]));
+            marquee.to = view.map_or([d.x, d.y], |view| view.clamp([d.x, d.y]));
+            match view.filter(|view| view.engaged(window[1])) {
+                Some(view) => {
+                    let now = tx.clock();
+                    if let Some(next) = view.step(window[1], elapsed(marquee.tick, now)) {
+                        tx.scroll_to_y(scroll_key.clone(), next);
+                    }
+                    marquee.tick = Some(now);
+                    tx.drag_repeat_after(AutoScrollConfig::default().interval);
+                }
+                None => marquee.tick = None,
+            }
+            measure_viewport(tx, &scroll_key);
             let marquee = marquee.clone();
             if let Some(pane) = s.find_pane_mut(pane_id) {
                 select(pane, &marquee, layout);
@@ -113,6 +227,8 @@ fn gesture(rows: El, pane_id: u64, layout: Layout) -> El {
             };
             if d.cancelled() {
                 pane.selection = marquee.base;
+                pane.cursor = marquee.base_cursor;
+                pane.anchor = marquee.base_anchor;
             } else if !marquee.active && marquee.mode == Mode::Replace {
                 pane.clear_selection();
             }
@@ -143,29 +259,36 @@ fn select(pane: &mut Pane, marquee: &Marquee, layout: Layout) {
     let mut hits = Vec::new();
     each_item(pane, layout, |index, item| {
         if overlaps(rect, item) {
-            hits.push(index);
+            hits.push((index, item));
         }
     });
-    let hits: Vec<PathBuf> = hits
-        .into_iter()
-        .filter_map(|index| pane.entries.get(index).map(|e| e.path.clone()))
-        .collect();
+    let nearest = |point: [f32; 2]| {
+        hits.iter()
+            .min_by(|a, b| distance(a.1, point).total_cmp(&distance(b.1, point)))
+            .and_then(|(index, _)| pane.entries.get(*index))
+            .map(|e| e.path.clone())
+    };
+    let anchor = nearest(marquee.from);
+    let cursor = nearest(marquee.to);
     let mut selection = match marquee.mode {
         Mode::Replace => BTreeSet::new(),
         Mode::Extend | Mode::Toggle => marquee.base.clone(),
     };
-    for path in &hits {
+    for path in hits
+        .iter()
+        .filter_map(|(index, _)| pane.entries.get(*index).map(|e| &e.path))
+    {
         if marquee.mode == Mode::Toggle && marquee.base.contains(path) {
             selection.remove(path);
         } else {
             selection.insert(path.clone());
         }
     }
-    if let Some(first) = hits.first() {
-        pane.anchor = Some(first.clone());
+    if anchor.is_some() {
+        pane.anchor = anchor;
     }
-    if let Some(last) = hits.last() {
-        pane.cursor = Some(last.clone());
+    if cursor.is_some() {
+        pane.cursor = cursor;
     }
     pane.selection = selection;
 }
@@ -184,6 +307,15 @@ fn each_item(pane: &Pane, layout: Layout, mut f: impl FnMut(usize, [f32; 4])) {
                         y += row_height;
                     }
                 }
+            }
+        }
+        Layout::Column { width, row_height } => {
+            let width = (width - LIST_INSET * 2.0).max(0.0);
+            for (i, index) in pane.order.iter().enumerate() {
+                f(
+                    *index,
+                    [LIST_INSET, i as f32 * row_height, width, row_height],
+                );
             }
         }
         Layout::Grid(grid) => {
@@ -217,4 +349,400 @@ fn each_item(pane: &Pane, layout: Layout, mut f: impl FnMut(usize, [f32; 4])) {
 
 fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+fn distance(rect: [f32; 4], point: [f32; 2]) -> f32 {
+    let dx = (rect[0] - point[0])
+        .max(point[0] - rect[0] - rect[2])
+        .max(0.0);
+    let dy = (rect[1] - point[1])
+        .max(point[1] - rect[1] - rect[3])
+        .max(0.0);
+    dx.hypot(dy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tally_core::config::Config;
+    use tally_core::entry::{Entry, GroupKey};
+    use tally_core::location::Location;
+
+    const ROW: f32 = 28.0;
+    const WIDTH: f32 = 600.0;
+    const VIEWPORT: [f32; 4] = [0.0, 100.0, WIDTH, 400.0];
+
+    fn pane(count: usize) -> Pane {
+        let mut pane = Pane::new(1, Location::local("/nowhere"), &Config::default());
+        pane.entries = (0..count)
+            .map(|i| Entry::from_path(format!("/nowhere/marquee-{i:04}"), false))
+            .collect();
+        pane.order = (0..count).collect();
+        pane.rows = pane.order.iter().copied().map(Row::Entry).collect();
+        pane
+    }
+
+    fn marquee(from: [f32; 2], to: [f32; 2], mode: Mode, base: &BTreeSet<PathBuf>) -> Marquee {
+        Marquee {
+            pane: 1,
+            from,
+            to,
+            base: base.clone(),
+            base_cursor: None,
+            base_anchor: None,
+            mode,
+            active: true,
+            viewport: Some(VIEWPORT),
+            tick: None,
+        }
+    }
+
+    fn names(pane: &Pane) -> Vec<usize> {
+        pane.selection
+            .iter()
+            .map(|p| {
+                p.to_string_lossy()
+                    .rsplit('-')
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .expect("fixture name")
+            })
+            .collect()
+    }
+
+    fn index_of(pane: &Pane, path: &Option<PathBuf>) -> usize {
+        pane.entries
+            .iter()
+            .position(|e| Some(&e.path) == path.as_ref())
+            .expect("path in pane")
+    }
+
+    fn view(offset: f32, content_h: f32) -> View {
+        let window_y = 300.0;
+        let local_y = window_y - VIEWPORT[1] + offset;
+        View::measure(
+            VIEWPORT,
+            [10.0, window_y],
+            [10.0, local_y],
+            [WIDTH, content_h],
+        )
+        .expect("view")
+    }
+
+    #[test]
+    fn scroll_offset_and_bounds_come_from_pointer_geometry() {
+        let v = view(2000.0, 14_000.0);
+        assert_eq!(v.offset, 2000.0);
+        assert_eq!(v.max, 14_000.0 - VIEWPORT[3]);
+        assert_eq!(v.clamp([-5.0, 0.0]), [0.0, 2000.0]);
+        assert_eq!(v.clamp([WIDTH + 40.0, 9000.0]), [WIDTH, 2400.0]);
+        assert_eq!(
+            View::measure([0.0, 0.0, 10.0, 0.0], [0.0; 2], [0.0; 2], [1.0; 2]),
+            None
+        );
+    }
+
+    #[test]
+    fn centre_of_viewport_never_scrolls() {
+        let v = view(500.0, 14_000.0);
+        let centre = VIEWPORT[1] + VIEWPORT[3] / 2.0;
+        assert!(!v.engaged(centre));
+        assert_eq!(v.step(centre, 0.016), None);
+    }
+
+    #[test]
+    fn speed_grows_with_distance_into_and_past_the_edge() {
+        let v = view(500.0, 14_000.0);
+        let bottom = VIEWPORT[1] + VIEWPORT[3];
+        let travel = |y: f32| v.step(y, 0.016).expect("scrolls") - v.offset;
+        let shallow = travel(bottom - 40.0);
+        let deep = travel(bottom - 10.0);
+        let edge = travel(bottom);
+        let past = travel(bottom + 200.0);
+        assert!(
+            0.0 < shallow && shallow < deep && deep < edge,
+            "{shallow} {deep} {edge}"
+        );
+        assert_eq!(edge, past);
+        let up = v.step(VIEWPORT[1] - 200.0, 0.016).expect("scrolls up") - v.offset;
+        assert_eq!(up, -past);
+    }
+
+    #[test]
+    fn edges_stop_at_scroll_limits() {
+        let top = view(0.0, 14_000.0);
+        assert!(!top.engaged(VIEWPORT[1] - 50.0));
+        assert!(top.engaged(VIEWPORT[1] + VIEWPORT[3] + 50.0));
+        let end = view(14_000.0 - VIEWPORT[3], 14_000.0);
+        assert!(!end.engaged(VIEWPORT[1] + VIEWPORT[3] + 50.0));
+        let short = view(0.0, VIEWPORT[3]);
+        assert!(!short.engaged(VIEWPORT[1] + VIEWPORT[3] + 50.0));
+    }
+
+    #[test]
+    fn late_frames_never_jump_far() {
+        assert_eq!(elapsed(None, 3.0), 0.0);
+        assert_eq!(elapsed(Some(1.0), 3.0), MAX_STEP_SECS);
+        assert!((elapsed(Some(1.0), 1.016) - 0.016).abs() < 1e-4);
+    }
+
+    #[test]
+    fn list_selection_reaches_rows_that_started_offscreen() {
+        let mut p = pane(500);
+        let layout = Layout::List {
+            width: WIDTH,
+            row_height: ROW,
+        };
+        let from = [20.0, LIST_INSET + ROW * 2.0 + 4.0];
+        let to = view(3000.0, 14_000.0).clamp([20.0, 3000.0 + VIEWPORT[3] + 300.0]);
+        select(
+            &mut p,
+            &marquee(from, to, Mode::Replace, &BTreeSet::new()),
+            layout,
+        );
+        let last = ((to[1] - LIST_INSET) / ROW) as usize;
+        assert_eq!(names(&p), (2..=last).collect::<Vec<_>>());
+        assert!(last > 100);
+        assert_eq!(index_of(&p, &p.anchor), 2);
+        assert_eq!(index_of(&p, &p.cursor), last);
+    }
+
+    #[test]
+    fn upward_drag_keeps_the_cursor_at_the_pointer() {
+        let mut p = pane(500);
+        let layout = Layout::List {
+            width: WIDTH,
+            row_height: ROW,
+        };
+        let from = [20.0, LIST_INSET + ROW * 300.0 + 4.0];
+        let to = [20.0, LIST_INSET + ROW * 40.0 + 4.0];
+        select(
+            &mut p,
+            &marquee(from, to, Mode::Replace, &BTreeSet::new()),
+            layout,
+        );
+        assert_eq!(names(&p), (40..=300).collect::<Vec<_>>());
+        assert_eq!(index_of(&p, &p.cursor), 40);
+        assert_eq!(index_of(&p, &p.anchor), 300);
+    }
+
+    #[test]
+    fn grouped_list_headers_shift_rows_and_are_never_selected() {
+        let mut p = pane(6);
+        p.rows = vec![
+            Row::Group("A".into()),
+            Row::Entry(0),
+            Row::Entry(1),
+            Row::Group("B".into()),
+            Row::Entry(2),
+            Row::Entry(3),
+            Row::Group("C".into()),
+            Row::Entry(4),
+            Row::Entry(5),
+        ];
+        let layout = Layout::List {
+            width: WIDTH,
+            row_height: ROW,
+        };
+        let header_b = LIST_INSET + GROUP_HEADER_HEIGHT + ROW * 2.0;
+        let from = [20.0, header_b + 2.0];
+        let to = [20.0, header_b + GROUP_HEADER_HEIGHT + ROW * 2.0 + 2.0];
+        select(
+            &mut p,
+            &marquee(from, to, Mode::Replace, &BTreeSet::new()),
+            layout,
+        );
+        assert_eq!(names(&p), vec![2, 3]);
+    }
+
+    #[test]
+    fn extend_and_toggle_build_on_the_base_selection() {
+        let mut p = pane(50);
+        let layout = Layout::List {
+            width: WIDTH,
+            row_height: ROW,
+        };
+        p.selection = [0, 5].iter().map(|i| p.entries[*i].path.clone()).collect();
+        let base = p.selection.clone();
+        let from = [20.0, LIST_INSET + ROW * 4.0 + 4.0];
+        let to = [20.0, LIST_INSET + ROW * 6.0 + 4.0];
+        select(&mut p, &marquee(from, to, Mode::Extend, &base), layout);
+        assert_eq!(names(&p), vec![0, 4, 5, 6]);
+        p.selection = base.clone();
+        select(&mut p, &marquee(from, to, Mode::Toggle, &base), layout);
+        assert_eq!(names(&p), vec![0, 4, 6]);
+    }
+
+    #[test]
+    fn grouped_grid_selects_tiles_below_the_first_screen() {
+        let mut p = pane(40);
+        p.group = GroupKey::Type;
+        p.rows = vec![Row::Group("A".into())];
+        p.rows.extend((0..10).map(Row::Entry));
+        p.rows.push(Row::Group("B".into()));
+        p.rows.extend((10..40).map(Row::Entry));
+        let grid = GridLayout {
+            columns: 4,
+            tile_w: 96.0,
+            tile_h: 120.0,
+            cell_w: 120.0,
+        };
+        let row = grid.tile_h + GRID_ROW_GAP;
+        let group_b = GROUP_HEADER_HEIGHT + row * 3.0;
+        let tiles_b = group_b + GROUP_HEADER_HEIGHT;
+        let from = [2.0, tiles_b + row * 4.0 + 10.0];
+        let to = [WIDTH, group_b + 4.0];
+        select(
+            &mut p,
+            &marquee(from, to, Mode::Replace, &BTreeSet::new()),
+            Layout::Grid(grid),
+        );
+        assert_eq!(names(&p), (10..30).collect::<Vec<_>>());
+        assert_eq!(index_of(&p, &p.anchor), 26);
+        assert_eq!(index_of(&p, &p.cursor), 13);
+    }
+
+    #[test]
+    fn column_selection_follows_sorted_order_without_inset_top() {
+        let mut p = pane(300);
+        p.order.reverse();
+        let layout = Layout::Column {
+            width: 240.0,
+            row_height: ROW,
+        };
+        let from = [10.0, ROW * 1.0 + 2.0];
+        let to = [10.0, ROW * 200.0 + 2.0];
+        select(
+            &mut p,
+            &marquee(from, to, Mode::Replace, &BTreeSet::new()),
+            layout,
+        );
+        assert_eq!(names(&p), (99..=298).collect::<Vec<_>>());
+        assert_eq!(index_of(&p, &p.anchor), 298);
+        assert_eq!(index_of(&p, &p.cursor), 99);
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use tally_core::config::ViewMode;
+    use tally_core::location::Location;
+
+    use crate::state::Ui;
+
+    const SIZE: (f32, f32) = (1280.0, 800.0);
+    const FRAME: f64 = 1.0 / 60.0;
+
+    fn runtime(dir: &tempfile::TempDir, view: ViewMode) -> Runtime<Ui> {
+        for n in 0..500 {
+            std::fs::write(dir.path().join(format!("file-{n:03}.txt")), b"").unwrap();
+        }
+        let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+        ui.window_size = [SIZE.0, SIZE.1];
+        ui.last_frame_size = [SIZE.0, SIZE.1];
+        let config = ui.services.config();
+        let listing = tally_core::listing::list(&ui.pane().location, Default::default());
+        let pane = ui.pane_mut();
+        pane.view = view;
+        pane.apply_listing(listing, &config);
+        pane.clear_selection();
+        let mut rt = Runtime::new(ui, crate::view::view, SIZE, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(FRAME);
+        rt
+    }
+
+    fn viewport(rt: &Runtime<Ui>) -> [f32; 4] {
+        let key = format!("{}-scroll", rt.state.pane().scroll_key_for());
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .map(|e| e.rect)
+            .expect("scroll viewport")
+    }
+
+    fn position(rt: &Runtime<Ui>, path: &Option<std::path::PathBuf>) -> usize {
+        let pane = rt.state.pane();
+        pane.order
+            .iter()
+            .position(|i| Some(&pane.entries[*i].path) == path.as_ref())
+            .expect("cursor in listing")
+    }
+
+    fn hold(rt: &mut Runtime<Ui>, mut now: f64, secs: f64) -> f64 {
+        let end = now + secs;
+        while now < end {
+            now += FRAME;
+            rt.frame(now);
+        }
+        now
+    }
+
+    fn drag_past_bottom(rt: &mut Runtime<Ui>) -> ([f32; 4], f64) {
+        let [x, y, w, h] = viewport(rt);
+        rt.pointer_move(x + 6.0, y + 6.0);
+        rt.pointer_down(x + 6.0, y + 6.0);
+        rt.frame(2.0 * FRAME);
+        rt.pointer_move(x + 40.0, y + 60.0);
+        rt.frame(3.0 * FRAME);
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.frame(4.0 * FRAME);
+        let before = rt.state.pane().selection.len();
+        let now = hold(rt, 4.0 * FRAME, 0.5);
+        assert_eq!(
+            rt.state.pane().selection.len(),
+            before,
+            "the centre of the view never scrolls"
+        );
+        rt.pointer_move(x + w / 2.0, y + h + 40.0);
+        ([x, y, w, h], hold(rt, now, 2.0))
+    }
+
+    #[test]
+    fn grid_marquee_scrolls_and_selects_past_the_first_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir, ViewMode::Grid);
+        let shown = {
+            let [_, _, _, h] = viewport(&rt);
+            let icon = rt.state.services.config().views.grid_icon_size;
+            let grid = crate::browser::grid_layout(viewport(&rt)[2], icon);
+            let rows = (h / (grid.tile_h + super::GRID_ROW_GAP)).ceil() as usize + 1;
+            rows * grid.columns
+        };
+        let ([x, y, w, h], now) = drag_past_bottom(&mut rt);
+        let pane = rt.state.pane();
+        assert!(
+            pane.selection.len() > shown,
+            "{} selected, {shown} fit on screen",
+            pane.selection.len()
+        );
+        assert_eq!(position(&rt, &pane.anchor.clone()), 0);
+        assert!(position(&rt, &pane.cursor.clone()) > shown);
+        rt.pointer_up(x + w / 2.0, y + h + 40.0);
+        rt.frame(now + FRAME);
+        assert!(rt.state.marquee.is_none());
+        assert!(rt.state.pane().selection.len() > shown);
+    }
+
+    #[test]
+    fn escape_restores_the_selection_from_before_the_drag() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir, ViewMode::Grid);
+        let first = rt.state.pane().entries[rt.state.pane().order[3]]
+            .path
+            .clone();
+        rt.state.pane_mut().select_only(first.clone());
+        let base = rt.state.pane().selection.clone();
+        let (_, now) = drag_past_bottom(&mut rt);
+        assert!(rt.state.pane().selection.len() > 1);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(now + FRAME);
+        assert!(rt.state.marquee.is_none());
+        assert_eq!(rt.state.pane().selection, base);
+        assert_eq!(rt.state.pane().cursor.as_ref(), Some(&first));
+    }
 }

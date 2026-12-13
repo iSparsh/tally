@@ -13,8 +13,12 @@ use crate::services::Operation;
 
 pub const SPRING_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
 const TOAST_SECONDS: f64 = 5.0;
+const ERROR_TOAST_SECONDS: f64 = 10.0;
 const TOAST_LIMIT: usize = 4;
 const NAME_MAX_BYTES: usize = 255;
+const NOTICE_PATHS_SHOWN: usize = 3;
+const WRITABLE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
 use crate::state::{
     Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive, SpringTarget,
     Ui,
@@ -134,14 +138,26 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
     let entry = pane.entries.iter().find(|e| e.path == path).cloned();
     let Some(entry) = entry else { return };
     if let Some(problem) = entry.link_problem() {
-        toast(ui, "Could not open link", Some(problem.into()));
+        error_for_path(
+            ui,
+            "Could not open link",
+            &entry.path,
+            problem,
+            Some("Open"),
+        );
         return;
     }
     if entry.is_dir_like() && !location.is_trash() {
         if let Some(folder) = folder_location(&location, &entry) {
             ui.navigate(folder);
         } else {
-            toast(ui, "Could not open folder", Some(entry.name));
+            error_for_path(
+                ui,
+                "Could not open folder",
+                &entry.path,
+                entry.name,
+                Some("Open"),
+            );
         }
         return;
     }
@@ -150,6 +166,7 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
             && c.request.save
         {
             c.name.replace_text(&entry.name);
+            c.name_changed();
             return;
         }
         ui.pane_mut().select_only(entry.path.clone());
@@ -157,11 +174,7 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
         return;
     }
     if location.is_trash() {
-        if let Err(e) = tally_core::trash::restore_entry(&entry) {
-            toast(ui, "Could not restore", Some(e.to_string()));
-        } else {
-            ui.start_listing();
-        }
+        restore_entries(ui, vec![entry]);
         return;
     }
     if let Location::Archive(a) = &location {
@@ -183,7 +196,7 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
     if location.is_remote() {
         let uri = entry.path.to_string_lossy().into_owned();
         if let Err(e) = tally_core::xdg::open_uri(&uri) {
-            toast(ui, "Could not open", Some(e.to_string()));
+            error_for_remote(ui, "Could not open", &uri, e.to_string(), "Open");
         }
         return;
     }
@@ -204,25 +217,27 @@ pub fn open_extracted(ui: &mut Ui, result: Result<PathBuf, String>) {
                 open_file(ui, &temp);
             }
         }
-        Err(e) => toast(ui, "Could not open", Some(e)),
+        Err(e) => error_with_location(ui, "Could not open", e, Some("Extract")),
     }
 }
 
 fn open_file(ui: &mut Ui, path: &Path) {
     let config = ui.services.config();
     if let Err(e) = tally_core::xdg::open_default(path) {
-        toast(
-            ui,
-            "Could not open",
-            Some(format!("{}: {e}", path.display())),
-        );
+        error_for_path(ui, "Could not open", path, e.to_string(), Some("Open"));
         return;
     }
     ui.services.track_open(path);
     if config.general.remember_recent
         && let Err(error) = tally_core::recent::add(path)
     {
-        toast(ui, "Could not update recent files", Some(error.to_string()));
+        error_for_path(
+            ui,
+            "Could not update recent files",
+            path,
+            error.to_string(),
+            Some("Recent"),
+        );
     }
 }
 
@@ -344,7 +359,67 @@ pub fn cancel_inline_edit(ui: &mut Ui) {
     ui.inline_edit = None;
 }
 
+type WritableCache =
+    parking_lot::Mutex<std::collections::HashMap<PathBuf, (std::time::Instant, Option<bool>)>>;
+
+fn writable_cache() -> &'static WritableCache {
+    static CACHE: std::sync::OnceLock<WritableCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub fn can_write_into(ui: &Ui, folder: &Path) -> bool {
+    let mut cache = writable_cache().lock();
+    let cached = cache.get(folder).copied();
+    if let Some((at, known)) = cached
+        && at.elapsed() < WRITABLE_TTL
+    {
+        return known.unwrap_or(true);
+    }
+    if !tally_core::operations::is_remote(folder) {
+        let writable = tally_core::operations::can_write_into(folder);
+        cache.insert(
+            folder.to_path_buf(),
+            (std::time::Instant::now(), Some(writable)),
+        );
+        return writable;
+    }
+    let previous = cached.and_then(|(_, known)| known);
+    cache.insert(folder.to_path_buf(), (std::time::Instant::now(), previous));
+    drop(cache);
+    let folder = folder.to_path_buf();
+    let services = ui.services.clone();
+    std::thread::spawn(move || {
+        let writable = tally_core::operations::can_write_into(&folder);
+        writable_cache()
+            .lock()
+            .insert(folder, (std::time::Instant::now(), Some(writable)));
+        if previous != Some(writable) {
+            services.wake();
+        }
+    });
+    previous.unwrap_or(true)
+}
+
+pub fn command_allowed(ui: &Ui, id: &str) -> bool {
+    if !WRITE_COMMANDS.contains(&id) {
+        return true;
+    }
+    let pane = ui.pane();
+    let folder = match id {
+        "rename" => pane
+            .cursor_entry()
+            .and_then(|entry| entry.path.parent())
+            .map(Path::to_path_buf),
+        "paste" => pane.location.transfer_destination(),
+        _ => pane.location.native_path().map(Path::to_path_buf),
+    };
+    folder.is_none_or(|folder| can_write_into(ui, &folder))
+}
+
 pub fn start_rename(ui: &mut Ui) {
+    if !command_allowed(ui, "rename") {
+        return;
+    }
     let Some(entry) = ui.pane().cursor_entry().cloned() else {
         tracing::warn!("rename: no cursor");
         return;
@@ -382,6 +457,9 @@ fn start_new_item(ui: &mut Ui, kind: InlineKind, unsupported: &str) {
         toast(ui, unsupported, None);
         return;
     }
+    if !command_allowed(ui, "new-folder") {
+        return;
+    }
     let mut edit = TextEdit::new("");
     edit.focused = true;
     let pane = ui.pane().id;
@@ -412,14 +490,18 @@ pub fn trash_selection(ui: &mut Ui) {
 }
 
 pub fn delete_selection(ui: &mut Ui) {
-    let paths = selected_paths(ui);
-    if paths.is_empty() {
-        return;
+    let pane = ui.pane();
+    let targets: Vec<_> = pane
+        .selected_entries()
+        .into_iter()
+        .map(tally_core::operations::DeleteTarget::selected)
+        .collect();
+    if !targets.is_empty() {
+        ui.dialog = Some(Dialog::ConfirmDelete {
+            targets,
+            in_trash: pane.location.is_trash(),
+        });
     }
-    ui.dialog = Some(Dialog::ConfirmDelete {
-        paths,
-        permanent: true,
-    });
 }
 
 pub fn copy_selection_tx(ui: &mut Ui, cut: bool, tx: &mut Tx) {
@@ -749,28 +831,243 @@ pub fn compress_dialog(ui: &mut Ui) {
 
 pub fn track_job(ui: &mut Ui, id: u64, label: &str) {
     ui.jobs.push(crate::services::JobView {
+        queued: true,
         id,
         label: label.to_string(),
         progress: Default::default(),
         running: true,
         paused: false,
         report: None,
+        origin: Some(ui.pane().location.clone()),
+        diagnostic: None,
     });
-    ui.jobs.retain(|j| j.running || j.report.is_some());
-    if ui.jobs.len() > 12 {
-        ui.jobs.remove(0);
+    trim_jobs(&mut ui.jobs);
+}
+
+pub fn trim_jobs(jobs: &mut Vec<crate::services::JobView>) {
+    const RECENT_JOBS: usize = 12;
+    while jobs.len() > RECENT_JOBS {
+        let Some(index) = jobs.iter().position(|job| !job.running) else {
+            break;
+        };
+        jobs.remove(index);
     }
 }
 
 pub fn toast(ui: &mut Ui, title: &str, detail: Option<String>) {
-    let now = ui.toast_clock.elapsed().as_secs_f64();
-    let _ = ui.toasts.step(rune_kit::ToastEvent::Shown {
-        key: format!("{title}\0{}", detail.as_deref().unwrap_or_default()),
-        options: crate::state::ToastState {
-            title: title.into(),
+    let title = crate::diagnostics::sanitize_toast_text(title);
+    let detail = detail
+        .map(|value| crate::diagnostics::sanitize_toast_text(&value))
+        .filter(|value| !value.is_empty());
+    push_toast(
+        ui,
+        crate::state::ToastState {
+            title,
             detail,
+            error: None,
         },
-        secs: Some(TOAST_SECONDS),
+        TOAST_SECONDS,
+    );
+}
+
+pub fn report_notices(ui: &mut Ui, id: u64, report: &tally_core::operations::OpReport) {
+    if let Some((title, detail)) = restore_notice(report) {
+        toast(ui, &title, Some(detail));
+    }
+    if report.cancelled && report.failed.is_empty() && !ui.jobs.iter().any(|job| job.id == id) {
+        let (title, detail) = closed_window_notice(report);
+        toast(ui, &title, Some(detail));
+    }
+}
+
+fn closed_window_notice(report: &tally_core::operations::OpReport) -> (String, String) {
+    let operation = if report.operation.is_empty() {
+        "File operation"
+    } else {
+        &report.operation
+    };
+    let mut finished: Vec<&PathBuf> = report
+        .completed
+        .iter()
+        .chain(&report.moved)
+        .chain(&report.copied)
+        .map(|(_, to)| to)
+        .chain(&report.created)
+        .collect();
+    finished.sort();
+    finished.dedup();
+    let mut lines = vec![report.summary()];
+    lines.extend(
+        finished
+            .iter()
+            .take(NOTICE_PATHS_SHOWN)
+            .map(|path| path.display().to_string()),
+    );
+    if finished.len() > NOTICE_PATHS_SHOWN {
+        lines.push(format!("and {} more", finished.len() - NOTICE_PATHS_SHOWN));
+    }
+    (
+        format!("{operation} stopped when its window closed"),
+        lines.join("\n"),
+    )
+}
+
+fn restore_notice(report: &tally_core::operations::OpReport) -> Option<(String, String)> {
+    let renamed: Vec<_> = report.restored.iter().filter(|r| r.renamed()).collect();
+    let title = match renamed.as_slice() {
+        [] => return None,
+        [one] => format!(
+            "Restored as “{}”",
+            one.target
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        ),
+        many => format!("Restored {} items under new names", many.len()),
+    };
+    let mut lines: Vec<String> = renamed
+        .iter()
+        .take(NOTICE_PATHS_SHOWN)
+        .map(|r| r.target.display().to_string())
+        .collect();
+    if renamed.len() > NOTICE_PATHS_SHOWN {
+        lines.push(format!("and {} more", renamed.len() - NOTICE_PATHS_SHOWN));
+    }
+    Some((title, lines.join("\n")))
+}
+
+pub fn error_toast(ui: &mut Ui, report: crate::diagnostics::ErrorReport) {
+    let title = report.title.clone();
+    let detail = report.toast_detail();
+    push_toast(
+        ui,
+        crate::state::ToastState {
+            title,
+            detail,
+            error: Some(report),
+        },
+        ERROR_TOAST_SECONDS,
+    );
+}
+
+pub fn error_with_location(
+    ui: &mut Ui,
+    title: &str,
+    detail: impl Into<String>,
+    operation: Option<&str>,
+) {
+    let mut report =
+        crate::diagnostics::ErrorReport::new(title, detail).location(&ui.pane().location);
+    if let Some(operation) = operation {
+        report = report.operation(operation);
+    }
+    error_toast(ui, report);
+}
+
+pub fn error_for_path(
+    ui: &mut Ui,
+    title: &str,
+    path: &Path,
+    detail: impl Into<String>,
+    operation: Option<&str>,
+) {
+    let message = detail.into();
+    let mut report = crate::diagnostics::ErrorReport::new(title, message.clone())
+        .location(&ui.pane().location)
+        .target_path(path);
+    if let Some(operation) = operation {
+        report = report.operation(operation);
+    }
+    report.push_item(Some(path), message);
+    error_toast(ui, report);
+}
+
+pub fn error_for_remote(
+    ui: &mut Ui,
+    title: &str,
+    uri: &str,
+    detail: impl Into<String>,
+    operation: &str,
+) {
+    let message = detail.into();
+    let mut report = crate::diagnostics::ErrorReport::new(title, message.clone())
+        .operation(operation)
+        .location(&ui.pane().location)
+        .target(uri);
+    report.push_item_str(Some(uri), message);
+    error_toast(ui, report);
+}
+
+pub fn error_for_drive(
+    ui: &mut Ui,
+    title: &str,
+    device: &Path,
+    name: &str,
+    detail: impl Into<String>,
+    operation: &str,
+) {
+    let message = detail.into();
+    let target = if name.is_empty() || name == device.display().to_string() {
+        device.display().to_string()
+    } else {
+        format!("{name} ({})", device.display())
+    };
+    let mut report = crate::diagnostics::ErrorReport::new(title, message.clone())
+        .operation(operation)
+        .target(target);
+    report.push_item(Some(device), message);
+    error_toast(ui, report);
+}
+
+pub fn error_for_op(ui: &mut Ui, id: u64, label: &str, report: &tally_core::operations::OpReport) {
+    let job = ui.jobs.iter_mut().find(|j| j.id == id);
+    let origin = job.as_ref().and_then(|j| j.origin.as_ref());
+    let diagnostic = crate::diagnostics::ErrorReport::from_op_report(label, report, origin);
+    if let Some(job) = job {
+        job.diagnostic = Some(diagnostic.clone());
+    }
+    error_toast(ui, diagnostic);
+}
+
+pub fn open_error_details(ui: &mut Ui, toast_id: u64) {
+    let report = ui
+        .toasts
+        .entries()
+        .iter()
+        .find(|entry| entry.id == toast_id)
+        .and_then(|entry| entry.options.error.clone());
+    let Some(report) = report else {
+        return;
+    };
+    let now = ui.toast_clock.elapsed().as_secs_f64();
+    let _ = ui.toasts.step(rune_kit::ToastEvent::Dismissed {
+        id: Some(toast_id),
+        now,
+    });
+    open_error_report(ui, report);
+}
+
+pub fn open_error_report(ui: &mut Ui, report: crate::diagnostics::ErrorReport) {
+    ui.operations_open = false;
+    ui.dialog = Some(Dialog::ErrorDetails {
+        report,
+        copy_state: rune_kit::CopyButtonState::new(),
+        copy_error: None,
+    });
+}
+
+fn push_toast(ui: &mut Ui, options: crate::state::ToastState, secs: f64) {
+    let now = ui.toast_clock.elapsed().as_secs_f64();
+    let key = format!(
+        "{}\0{}\0{}",
+        options.title,
+        options.detail.as_deref().unwrap_or_default(),
+        options.error.is_some()
+    );
+    let _ = ui.toasts.step(rune_kit::ToastEvent::Shown {
+        key,
+        options,
+        secs: Some(secs),
         now,
     });
     if ui.toasts.entries().len() > TOAST_LIMIT {
@@ -1014,80 +1311,51 @@ pub fn place_context(ui: &mut Ui, place: Location, point: PointerPress) {
 }
 
 pub fn request_eject(ui: &mut Ui, drive: tally_core::mounts::Drive) {
-    if !begin_drive(ui, &drive) {
-        return;
-    }
-    let Some(mountpoint) = drive.mountpoint.clone() else {
-        ui.drive_busy.remove(&drive.device);
-        eject_drive(ui, drive);
-        return;
-    };
-    let services = ui.services.clone();
-    let window = ui.id;
-    std::thread::spawn(move || {
-        let result = tally_core::trash::volume_summary(&mountpoint).map_err(|e| e.to_string());
-        services.push(window, crate::services::Event::EjectCheck { drive, result });
-    });
+    queue_removal(ui, crate::services::Removal::Check(drive));
 }
 
-fn drive_job(
-    ui: &mut Ui,
-    drive: tally_core::mounts::Drive,
-    work: fn(&tally_core::mounts::Drive) -> anyhow::Result<()>,
-    action: crate::services::DriveAction,
-) {
-    if !begin_drive(ui, &drive) {
+fn queue_removal(ui: &mut Ui, request: crate::services::Removal) {
+    let key = request.key().to_owned();
+    if !ui.drive_busy.insert(key.clone()) {
         return;
     }
-    let services = ui.services.clone();
-    let window = ui.id;
-    std::thread::spawn(move || {
-        let result = work(&drive).map_err(|e| e.to_string());
-        services.refresh_places();
-        services.push(
-            window,
-            crate::services::Event::DriveDone {
-                device: drive.device.clone(),
-                name: drive.name.clone(),
-                action,
-                result,
-            },
-        );
-    });
+    if let Err(error) = ui.services.submit_removal(ui.id, request) {
+        ui.drive_busy.remove(&key);
+        error_for_drive(ui, "Could not queue removal", &key, "", error, "Remove");
+    }
 }
 
 pub fn eject_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
-    drive_job(
+    queue_removal(
         ui,
-        drive,
-        tally_core::mounts::eject,
-        crate::services::DriveAction::Eject,
+        crate::services::Removal::Drive(drive, crate::services::DriveAction::Eject),
     );
 }
 
 pub fn unmount_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
     if !drive.can_unmount() {
-        toast(
+        error_for_drive(
             ui,
             "Could not unmount drive",
-            Some("This volume holds the running system".into()),
+            &drive.device,
+            &drive.name,
+            "This volume holds the running system",
+            "Unmount",
         );
         return;
     }
-    drive_job(
+    queue_removal(
         ui,
-        drive,
-        tally_core::mounts::unmount,
-        crate::services::DriveAction::Unmount,
+        crate::services::Removal::Drive(drive, crate::services::DriveAction::Unmount),
     );
 }
 
 pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {
     let mut bookmarks = tally_core::xdg::read_bookmarks();
     let uri = tally_core::location::file_uri(&path);
-    if let Some(index) = bookmarks.iter().position(|b| b.uri == uri) {
+    let title = if let Some(index) = bookmarks.iter().position(|b| b.uri == uri) {
         bookmarks.remove(index);
-        actions_toast(ui, "Unpinned", Some(path.display().to_string()));
+        "Unpinned"
     } else {
         bookmarks.push(tally_core::xdg::Bookmark {
             uri,
@@ -1096,36 +1364,33 @@ pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string()),
         });
-        actions_toast(ui, "Pinned to sidebar", Some(path.display().to_string()));
-    }
-    match tally_core::xdg::write_bookmarks(&bookmarks) {
-        Ok(()) => ui.bookmarks = bookmarks,
-        Err(e) => toast(ui, "Could not update bookmarks", Some(e.to_string())),
-    }
-}
-
-fn actions_toast(ui: &mut Ui, title: &str, detail: Option<String>) {
-    toast(ui, title, detail);
-}
-
-pub fn confirm_delete(ui: &mut Ui, permanent: bool) {
-    let paths = match &ui.dialog {
-        Some(Dialog::ConfirmDelete { paths, .. }) => paths.clone(),
-        _ => return,
+        "Pinned to sidebar"
     };
-    ui.dialog = None;
-    if paths.is_empty() {
+    match tally_core::xdg::write_bookmarks(&bookmarks) {
+        Ok(()) => {
+            ui.bookmarks = bookmarks;
+            toast(ui, title, Some(path.display().to_string()));
+        }
+        Err(e) => error_for_path(
+            ui,
+            "Could not update bookmarks",
+            &path,
+            e.to_string(),
+            Some("Bookmarks"),
+        ),
+    }
+}
+
+pub fn confirm_delete(ui: &mut Ui) {
+    if !matches!(ui.dialog, Some(Dialog::ConfirmDelete { .. })) {
         return;
     }
-    let op = if permanent && ui.pane().location.is_trash() {
-        Operation::DeleteTrashed { paths }
-    } else if permanent {
-        Operation::Delete { paths }
-    } else {
-        Operation::Trash { paths }
-    };
-    let id = ui.services.submit_operation(ui.id, op);
-    track_job(ui, id, if permanent { "Delete" } else { "Move to Trash" });
+    if let Some(Dialog::ConfirmDelete { targets, in_trash }) = ui.dialog.take() {
+        let id = ui
+            .services
+            .submit_operation(ui.id, Operation::Delete { targets, in_trash });
+        track_job(ui, id, "Delete");
+    }
 }
 
 pub fn confirm_batch_rename(ui: &mut Ui) {
@@ -1161,7 +1426,12 @@ pub fn confirm_batch_rename(ui: &mut Ui) {
             match regex::Regex::new(&find) {
                 Ok(re) => re.replace_all(&stem, replace.as_str()).into_owned(),
                 Err(e) => {
-                    toast(ui, "Invalid regular expression", Some(e.to_string()));
+                    error_with_location(
+                        ui,
+                        "Invalid regular expression",
+                        e.to_string(),
+                        Some("Batch Rename"),
+                    );
                     return;
                 }
             }
@@ -1172,7 +1442,13 @@ pub fn confirm_batch_rename(ui: &mut Ui) {
         };
         let new_name = format!("{renamed}{ext}");
         if let Err(e) = tally_core::operations::valid_name(&new_name) {
-            toast(ui, "Invalid file name", Some(e.to_string()));
+            error_for_path(
+                ui,
+                "Invalid file name",
+                &path,
+                e.to_string(),
+                Some("Batch Rename"),
+            );
             return;
         }
         if new_name != name
@@ -1197,7 +1473,13 @@ pub fn open_properties(ui: &mut Ui, path: PathBuf) {
         .cloned()
         .unwrap_or_else(|| tally_core::Entry::from_path(&path, true));
     if let Some(error) = entry.error {
-        toast(ui, "Could not read properties", Some(error));
+        error_for_path(
+            ui,
+            "Could not read properties",
+            &path,
+            error,
+            Some("Properties"),
+        );
         return;
     }
     if !entry.is_dir_like() {
@@ -1223,19 +1505,29 @@ pub fn open_with_dialog(ui: &mut Ui) {
 pub fn open_terminal(ui: &mut Ui, path: PathBuf) {
     let config = ui.services.config();
     if let Err(e) = tally_core::xdg::open_terminal(&path, &config.general.terminal_command) {
-        toast(ui, "Could not open a terminal", Some(e.to_string()));
+        error_for_path(
+            ui,
+            "Could not open a terminal",
+            &path,
+            e.to_string(),
+            Some("Open Terminal"),
+        );
     }
 }
 
 pub fn restore_selection(ui: &mut Ui) {
     let entries: Vec<tally_core::Entry> =
         ui.pane().selected_entries().into_iter().cloned().collect();
-    for entry in entries {
-        if let Err(e) = tally_core::trash::restore_entry(&entry) {
-            toast(ui, "Could not restore", Some(e.to_string()));
-        }
+    restore_entries(ui, entries);
+}
+
+fn restore_entries(ui: &mut Ui, entries: Vec<tally_core::Entry>) {
+    if !entries.is_empty() {
+        let id = ui
+            .services
+            .submit_operation(ui.id, Operation::Restore { entries });
+        track_job(ui, id, "Restore");
     }
-    ui.start_listing();
 }
 
 pub fn empty_trash(ui: &mut Ui) {
@@ -1243,11 +1535,13 @@ pub fn empty_trash(ui: &mut Ui) {
     let window = ui.id;
     std::thread::spawn(move || {
         let result = tally_core::trash::list_items()
-            .map(|items| {
-                (
-                    items.len(),
-                    items.iter().fold(0u64, |n, i| n.saturating_add(i.size)),
-                )
+            .and_then(|items| {
+                let size = items.iter().fold(0u64, |n, i| n.saturating_add(i.size));
+                let targets = items
+                    .into_iter()
+                    .map(|item| tally_core::operations::DeleteTarget::local(item.trashed_path))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok((targets, size))
             })
             .map_err(|e| e.to_string());
         services.push(window, crate::services::Event::TrashSummary(result));
@@ -1488,6 +1782,9 @@ pub fn drop_operation(
 }
 
 pub fn drop_feedback(ui: &Ui, dest: &Path, info: &rune::DropInfo) -> rune::DropFeedback {
+    if !can_write_into(ui, dest) {
+        return rune::DropFeedback::none();
+    }
     match drop_operation(ui, dest, info.paths(), info.mods()) {
         Some(op) => rune::DropFeedback::from(op),
         None => rune::DropFeedback::from(rune::DragOperation::Copy),
@@ -1497,7 +1794,7 @@ pub fn drop_feedback(ui: &Ui, dest: &Path, info: &rune::DropInfo) -> rune::DropF
 pub fn drop_into(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], mods: Mods) {
     use rune::DragOperation;
     let files = droppable(&dest, files);
-    if files.is_empty() {
+    if files.is_empty() || !can_write_into(ui, &dest) {
         return;
     }
     let Some(kind) = drop_operation(ui, &dest, &files, mods) else {
@@ -1572,14 +1869,16 @@ pub fn run_program(ui: &mut Ui, path: PathBuf, terminal: bool) {
         tally_core::xdg::run_program(&path)
     };
     if let Err(e) = result {
-        toast(
+        error_for_path(
             ui,
             if terminal {
                 "Could not run in a terminal"
             } else {
                 "Could not run the program"
             },
-            Some(e.to_string()),
+            &path,
+            e.to_string(),
+            Some("Run Program"),
         );
     }
 }
@@ -1608,14 +1907,24 @@ pub fn create_link(ui: &mut Ui, hard: bool) {
 pub fn remove_recent(ui: &mut Ui) {
     let paths = selected_paths(ui);
     if let Err(e) = tally_core::recent::remove(&paths) {
-        toast(ui, "Could not update recent files", Some(e.to_string()));
+        error_with_location(
+            ui,
+            "Could not update recent files",
+            e.to_string(),
+            Some("Recent"),
+        );
     }
     ui.start_listing();
 }
 
 pub fn clear_recent(ui: &mut Ui) {
     if let Err(e) = tally_core::recent::clear() {
-        toast(ui, "Could not clear recent files", Some(e.to_string()));
+        error_with_location(
+            ui,
+            "Could not clear recent files",
+            e.to_string(),
+            Some("Recent"),
+        );
     }
     ui.start_listing();
 }
@@ -1640,14 +1949,30 @@ pub fn run_custom_script(ui: &mut Ui, script: tally_core::xdg::Script, paths: Ve
         .map(Path::to_path_buf)
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
     if let Err(e) = tally_core::xdg::run_script(&script, &paths, &cwd) {
-        toast(ui, "Could not run the script", Some(e.to_string()));
+        error_for_path(
+            ui,
+            "Could not run the script",
+            &script.path,
+            e.to_string(),
+            Some("Run Script"),
+        );
     }
 }
 
 pub fn confirm_empty_trash(ui: &mut Ui) {
-    ui.dialog = None;
-    let id = ui.services.submit_operation(ui.id, Operation::EmptyTrash);
-    track_job(ui, id, "Empty Trash");
+    if !matches!(ui.dialog, Some(Dialog::EmptyTrash { .. })) {
+        return;
+    }
+    if let Some(Dialog::EmptyTrash { targets, .. }) = ui.dialog.take() {
+        let id = ui.services.submit_operation(
+            ui.id,
+            Operation::Delete {
+                targets,
+                in_trash: true,
+            },
+        );
+        track_job(ui, id, "Empty Trash");
+    }
 }
 
 pub fn resolve_conflict(ui: &mut Ui, choice: ConflictChoice) {
@@ -2160,7 +2485,30 @@ pub fn accept_chooser(ui: &mut Ui) {
     finish_chooser(ui, None)
 }
 
-pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&Path>) {
+pub fn accept_chooser_tx(ui: &mut Ui, tx: &mut Tx) {
+    accept_chooser(ui);
+    focus_chooser_name(ui, tx);
+}
+
+pub fn focus_chooser_name(ui: &mut Ui, tx: &mut Tx) {
+    if ui.dialog.is_none()
+        && let Some(chooser) = ui.chooser.as_mut()
+        && chooser.request.save
+        && chooser.name.focused
+    {
+        tx.focus(crate::view::CHOOSER_NAME_KEY, true);
+    }
+}
+
+pub fn cancel_replace_save(ui: &mut Ui, tx: &mut Tx) {
+    ui.dialog = None;
+    if let Some(chooser) = ui.chooser.as_mut() {
+        chooser.cancel_replace();
+    }
+    focus_chooser_name(ui, tx);
+}
+
+pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&[PathBuf]>) {
     let Some(chooser) = ui.chooser.take() else {
         return;
     };
@@ -2170,7 +2518,48 @@ pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&Path>) {
         toast(ui, "Choose a local folder", None);
         return;
     }
-    let mut uris: Vec<String> = if chooser.request.directory {
+    if chooser.request.save {
+        let selected: Vec<&PathBuf> = ui.pane().selection.iter().filter(|p| p.is_dir()).collect();
+        let dir = match selected.as_slice() {
+            [only] if !chooser.request.files.is_empty() => Some(only.to_path_buf()),
+            _ => current.native_path().map(Path::to_path_buf),
+        };
+        let Some(dir) = dir else {
+            ui.chooser = Some(chooser);
+            toast(ui, "Choose a local folder", None);
+            return;
+        };
+        let mut chooser = chooser;
+        match chooser.save_step(&dir, confirmed) {
+            crate::state::SaveStep::Stay => {
+                ui.chooser = Some(chooser);
+                return;
+            }
+            crate::state::SaveStep::Refuse(name, error) => {
+                ui.chooser = Some(chooser);
+                toast(
+                    ui,
+                    &format!("Can’t save “{name}” here"),
+                    Some(error.message().into()),
+                );
+                return;
+            }
+            crate::state::SaveStep::Confirm(paths) => {
+                ui.chooser = Some(chooser);
+                ui.dialog = Some(Dialog::ReplaceSave(paths));
+                return;
+            }
+            crate::state::SaveStep::Accept(paths) => {
+                let uris = paths
+                    .iter()
+                    .map(|p| tally_core::location::file_uri(p))
+                    .collect();
+                send_chooser(ui, chooser, uris);
+                return;
+            }
+        }
+    }
+    let uris: Vec<String> = if chooser.request.directory {
         let mut folders: Vec<_> = ui
             .pane()
             .selection
@@ -2205,38 +2594,16 @@ pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&Path>) {
             .map(|p| tally_core::location::file_uri(p))
             .collect()
     };
-    if chooser.request.save {
-        let Some(dir) = current.native_path() else {
-            ui.chooser = Some(chooser);
-            toast(ui, "Choose a local folder", None);
-            return;
-        };
-        let name = chooser.name.text.trim();
-        if name_problem(None, name).is_some() || dir.join(name).is_dir() {
-            ui.chooser = Some(chooser);
-            toast(ui, "Enter a valid file name", None);
-            return;
-        }
-        let path = dir.join(name);
-        if path.symlink_metadata().is_ok() && confirmed != Some(path.as_path()) {
-            ui.chooser = Some(chooser);
-            ui.dialog = Some(Dialog::ReplaceSave(path));
-            return;
-        }
-        uris = vec![tally_core::location::file_uri(&path)];
-    }
-    if !chooser.request.save
-        && uris.iter().any(|uri| {
-            tally_core::location::uri_to_path(uri).is_none_or(|path| {
-                !path.exists()
-                    || (!chooser.request.directory
-                        && ui
-                            .pane()
-                            .entry(&path)
-                            .is_none_or(|e| !chooser.filter.allows(e)))
-            })
+    if uris.iter().any(|uri| {
+        tally_core::location::uri_to_path(uri).is_none_or(|path| {
+            !path.exists()
+                || (!chooser.request.directory
+                    && ui
+                        .pane()
+                        .entry(&path)
+                        .is_none_or(|e| !chooser.filter.allows(e)))
         })
-    {
+    }) {
         ui.chooser = Some(chooser);
         toast(ui, "Choose an available file", None);
         return;
@@ -2246,6 +2613,10 @@ pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&Path>) {
         toast(ui, "Choose a file", None);
         return;
     }
+    send_chooser(ui, chooser, uris);
+}
+
+fn send_chooser(ui: &mut Ui, chooser: crate::state::ChooserState, uris: Vec<String>) {
     let _ = chooser.reply.send(crate::services::PortalResponse {
         cancelled: false,
         uris,
@@ -2354,4 +2725,166 @@ pub fn spring_poll(s: &mut Ui, tx: &mut Tx) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tally_core::operations::OpReport;
+    use tally_core::trash::Restored;
+
+    fn restored(original: &str, target: &str) -> Restored {
+        Restored {
+            original: original.into(),
+            target: target.into(),
+        }
+    }
+
+    fn folder_ui(folder: &Path) -> Ui {
+        let note = folder.join("note.txt");
+        let mut ui = Ui::new(Some(Location::local(folder.to_path_buf())), None);
+        let pane = ui.pane_mut();
+        pane.entries = vec![tally_core::Entry::from_path(&note, false)];
+        pane.cursor = Some(note);
+        ui
+    }
+
+    fn click_background_menu(folder: &Path, label: &str) -> Ui {
+        let mut ui = folder_ui(folder);
+        ui.window_size = [1280.0, 800.0];
+        ui.last_frame_size = [1280.0, 800.0];
+        ui.context_menu = Some(ContextMenuState {
+            point: rune::PointerPress { x: 600.0, y: 300.0 },
+            target: None,
+            drive: None,
+            place: None,
+            tab: None,
+        });
+        let mut rt = rune::Runtime::new(
+            ui,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let item = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some(label) || e.text.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("{label} is in the menu"));
+        let _ = rt.try_click(&item.path);
+        rt.frame(0.1);
+        rt.state
+    }
+
+    fn toolbar_new_folder_enabled(folder: &Path) -> bool {
+        let mut ui = folder_ui(folder);
+        ui.window_size = [1280.0, 800.0];
+        ui.last_frame_size = [1280.0, 800.0];
+        let mut rt = rune::Runtime::new(
+            ui,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some("New folder"))
+            .expect("toolbar has a New folder button")
+            .focusable
+    }
+
+    #[test]
+    fn a_locked_folder_disables_every_way_to_write_into_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let open = tmp.path().join("Open");
+        let locked = tmp.path().join("Locked");
+        let loose = tmp.path().join("loose.txt");
+        for folder in [&open, &locked] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("note.txt"), "x").unwrap();
+        }
+        std::fs::write(&loose, "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&loose).unwrap()) == 0 {
+            return;
+        }
+
+        for (folder, writable) in [(&open, true), (&locked, false)] {
+            let mut ui = folder_ui(folder);
+            for id in WRITE_COMMANDS {
+                assert_eq!(command_allowed(&ui, id), writable, "{id} in {folder:?}");
+            }
+            for start in [new_folder, new_file, start_rename] {
+                ui.inline_edit = None;
+                start(&mut ui);
+                assert_eq!(ui.inline_edit.is_some(), writable, "{folder:?}");
+            }
+            ui.inline_edit = None;
+            drop_into(
+                &mut ui,
+                folder.clone(),
+                std::slice::from_ref(&loose),
+                Mods::default(),
+            );
+            assert_eq!(ui.jobs.is_empty(), !writable, "drop into {folder:?}");
+
+            for label in ["New Folder", "New File"] {
+                let ui = click_background_menu(folder, label);
+                assert_eq!(ui.inline_edit.is_some(), writable, "{label} in {folder:?}");
+            }
+            assert_eq!(toolbar_new_folder_enabled(folder), writable, "{folder:?}");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_job_stopped_by_a_closed_window_lists_what_finished() {
+        let report = OpReport {
+            operation: "Move".into(),
+            items: 1,
+            skipped: 1,
+            cancelled: true,
+            completed: vec![("/a/x".into(), "/b/x".into())],
+            moved: vec![("/a/x".into(), "/b/x".into())],
+            ..OpReport::default()
+        };
+        assert_eq!(
+            closed_window_notice(&report),
+            (
+                "Move stopped when its window closed".into(),
+                "Cancelled · 1 done · 1 skipped\n/b/x".into()
+            )
+        );
+    }
+
+    #[test]
+    fn renamed_restores_name_their_real_destination() {
+        let mut report = OpReport {
+            restored: vec![restored("/d/a.txt", "/d/a.txt")],
+            ..OpReport::default()
+        };
+        assert_eq!(restore_notice(&report), None);
+
+        report.restored.push(restored("/d/b.txt", "/d/b (2).txt"));
+        assert_eq!(
+            restore_notice(&report),
+            Some(("Restored as “b (2).txt”".into(), "/d/b (2).txt".into()))
+        );
+
+        for name in ["c", "e", "f"] {
+            report.restored.push(restored(
+                &format!("/d/{name}.txt"),
+                &format!("/d/{name} (2).txt"),
+            ));
+        }
+        let (title, detail) = restore_notice(&report).unwrap();
+        assert_eq!(title, "Restored 4 items under new names");
+        assert_eq!(
+            detail,
+            "/d/b (2).txt\n/d/c (2).txt\n/d/e (2).txt\nand 1 more"
+        );
+    }
 }

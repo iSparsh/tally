@@ -1490,6 +1490,8 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                     )
                     .child(
                         Slider::new(format!("col-width-{}", key.id()), width)
+                            .label(format!("{} width", key.label()))
+                            .hide_label()
                             .range(0.0..=400.0)
                             .step(4.0)
                             .width(160.0)
@@ -1869,12 +1871,7 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
                 }
                 _ => shortcut_rejection_message(rejection, recorder.refused()),
             };
-            control = control.child(
-                text(copy)
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.danger.fg)
-                    .wrap(),
-            );
+            control = control.child(crate::keycaps::rejection_alert(k, copy));
         }
 
         p.custom(
@@ -2064,6 +2061,7 @@ fn interface_stepper(k: &Kit, scale: f32) -> El {
     let label = format!("{:.0}%", scale * 100.0);
     row()
         .key("interface-size")
+        .role("group")
         .gap(4.0)
         .items_center()
         .child(
@@ -2106,7 +2104,7 @@ fn toggle_row(
     title: &str,
     description: &str,
     value: bool,
-    toggle: impl Fn(&mut Ui) + 'static,
+    toggle: impl Fn(&mut Ui) + Clone + 'static,
 ) -> El {
     row()
         .w_full()
@@ -2115,7 +2113,7 @@ fn toggle_row(
         .py(ROW_PY)
         .gap(ROW_GAP)
         .items_center()
-        .child(row_text(k, title, description))
+        .child(row_text(k, title, description).on_press(toggle.clone()))
         .child(
             Switch::new(value)
                 .label(title)
@@ -2134,7 +2132,7 @@ fn choice_row(k: &Kit, title: &str, description: &str, control: El) -> El {
         .gap(ROW_GAP)
         .items_center()
         .child(row_text(k, title, description))
-        .child(control)
+        .child(control.label(title.to_owned()))
 }
 
 fn field_row(k: &Kit, title: &str, description: &str, field: El) -> El {
@@ -2188,6 +2186,8 @@ fn slider_row(
         )
         .child(
             Slider::new(key.to_owned(), value)
+                .label(title.to_owned())
+                .hide_label()
                 .range(min..=max)
                 .width(180.0)
                 .value_text(shown)
@@ -2356,7 +2356,7 @@ impl<'a> Panel<'a> {
         title: &str,
         description: &str,
         value: bool,
-        toggle: impl Fn(&mut Ui) + 'static,
+        toggle: impl Fn(&mut Ui) + Clone + 'static,
     ) {
         if let Some(key) = self.admit(title, description) {
             let row = toggle_row(self.k, title, description, value, toggle);
@@ -2485,6 +2485,11 @@ fn accent_swatches(config: &Config, k: &Kit, dark: bool) -> El {
     ];
     let swatch = |key: String, color: rune::Color, selected: bool, tip: String| {
         el().key(key)
+            .role("radio")
+            .label(tip.clone())
+            .checked(selected)
+            .focus_selected(selected)
+            .focusable(true)
             .size(ACCENT_SWATCH, ACCENT_SWATCH)
             .radius(ACCENT_SWATCH / 2.0)
             .fill(color)
@@ -2501,6 +2506,9 @@ fn accent_swatches(config: &Config, k: &Kit, dark: bool) -> El {
     };
     let default_color = rune_theme_opencode::kit(dark).c.bg_accent;
     let mut row = row()
+        .role("radiogroup")
+        .label("Accent")
+        .focus_group()
         .gap(8.0)
         .items_center()
         .py(2.0)
@@ -2517,6 +2525,7 @@ fn accent_swatches(config: &Config, k: &Kit, dark: bool) -> El {
             text("Default")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
+                .a11y_hidden()
                 .mr(8.0),
         );
     for name in names {
@@ -2575,4 +2584,77 @@ pub fn segment_kit(k: &Kit) -> &Kit {
         lifted.c.bg_base = k.c.layer_03;
         Box::leak(Box::new(lifted))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use crate::keys::tests::Fixture;
+    use crate::state::Ui;
+
+    const NAMED_ROLES: [&str; 4] = ["slider", "radiogroup", "switch", "radio"];
+
+    #[test]
+    fn every_setting_control_has_a_name() {
+        let mut f = Fixture::new(&["a.txt"]);
+        for tab in 0..super::TABS.len() {
+            f.set(|s| crate::actions::show_settings(s, Some(tab)));
+            for e in f.rt.elements() {
+                if NAMED_ROLES.contains(&e.role) {
+                    let named = e.label.as_deref().is_some_and(|l| !l.trim().is_empty());
+                    assert!(named, "unnamed {} {:?} on tab {tab}", e.role, e.key);
+                }
+            }
+        }
+    }
+
+    fn switch_view(s: &Ui, cx: &mut rune::Cx<Ui>) -> rune::El {
+        let k = crate::view::kit_for(s, cx);
+        super::toggle_row(
+            k,
+            "Show previews",
+            "Shows the preview column.",
+            s.preview_open,
+            |s: &mut Ui| s.preview_open = !s.preview_open,
+        )
+        .key("row")
+    }
+
+    #[test]
+    fn clicking_a_switch_label_toggles_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = Ui::new(
+            Some(tally_core::location::Location::local(
+                dir.path().to_path_buf(),
+            )),
+            None,
+        );
+        ui.preview_open = false;
+        let mut rt = Runtime::new(ui, switch_view, (600.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let title = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some("Show previews"))
+            .expect("title text");
+        let [x, y, w, h] = title.rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(0.1);
+        assert!(
+            rt.state.preview_open,
+            "clicking the title should turn the switch on"
+        );
+        let description = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some("Shows the preview column."))
+            .expect("description text");
+        let [x, y, w, h] = description.rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(0.2);
+        assert!(!rt.state.preview_open);
+    }
 }

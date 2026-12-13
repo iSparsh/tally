@@ -1,12 +1,13 @@
 use gio::prelude::*;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
 use crate::location::{Location, uri_to_path};
 
 const MIME_SNIFF_BYTES: usize = 4096;
+const NEUTRAL_DIR: &str = "/";
 
 #[derive(Clone, Debug, Default)]
 pub struct UserDirs {
@@ -132,7 +133,7 @@ pub fn read_bookmarks_from(path: &Path) -> Vec<Bookmark> {
         if label.is_empty() {
             let label = uri_to_path(&uri)
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| uri.clone());
+                .unwrap_or_else(|| crate::remote::prompt_location(&uri));
             out.push(Bookmark { uri, label });
         } else {
             out.push(Bookmark { uri, label });
@@ -309,19 +310,26 @@ pub fn open_terminal(path: &Path, configured: &str) -> Result<()> {
         .unwrap_or("");
     match name {
         "gnome-terminal" | "kgx" | "ptyxis" => {
-            cmd.arg("--working-directory").arg(path);
+            cmd.current_dir(NEUTRAL_DIR)
+                .arg("--working-directory")
+                .arg(path);
         }
         "konsole" => {
-            cmd.arg("--workdir").arg(path);
+            cmd.current_dir(NEUTRAL_DIR).arg("--workdir").arg(path);
         }
         "xfce4-terminal" => {
-            cmd.arg("--working-directory").arg(path);
+            cmd.current_dir(NEUTRAL_DIR)
+                .arg("--working-directory")
+                .arg(path);
         }
         "kitty" => {
-            cmd.arg("--directory").arg(path);
+            cmd.current_dir(NEUTRAL_DIR).arg("--directory").arg(path);
         }
         "wezterm" => {
-            cmd.arg("start").arg("--cwd").arg(path);
+            cmd.current_dir(NEUTRAL_DIR)
+                .arg("start")
+                .arg("--cwd")
+                .arg(path);
         }
         "foot" | "alacritty" | "ghostty" | "xterm" | "x-terminal-emulator" => {
             cmd.current_dir(path);
@@ -330,11 +338,7 @@ pub fn open_terminal(path: &Path, configured: &str) -> Result<()> {
             cmd.current_dir(path);
         }
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("launching {program}"))?;
+    crate::process::spawn_detached(&mut cmd).with_context(|| format!("launching {program}"))?;
     Ok(())
 }
 
@@ -350,6 +354,7 @@ pub fn run_in_terminal(path: &Path, configured: &str) -> Result<()> {
     let program = parts.remove(0);
     let mut cmd = Command::new(&program);
     cmd.args(&parts);
+    cmd.current_dir(path.parent().unwrap_or_else(|| Path::new(NEUTRAL_DIR)));
     let name = Path::new(&program)
         .file_name()
         .and_then(|n| n.to_str())
@@ -365,21 +370,15 @@ pub fn run_in_terminal(path: &Path, configured: &str) -> Result<()> {
             cmd.arg("-e").arg(path);
         }
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    crate::process::spawn_detached(&mut cmd)?;
     Ok(())
 }
 
 pub fn run_program(path: &Path) -> Result<()> {
-    let cwd = path.parent().unwrap_or_else(|| Path::new("/"));
-    Command::new(path)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    let cwd = path.parent().unwrap_or_else(|| Path::new(NEUTRAL_DIR));
+    let mut cmd = Command::new(path);
+    cmd.current_dir(cwd);
+    crate::process::spawn_detached(&mut cmd)
         .with_context(|| format!("running {}", path.display()))?;
     Ok(())
 }
@@ -443,14 +442,9 @@ pub fn scripts() -> Vec<Script> {
 }
 
 pub fn run_script(script: &Script, paths: &[PathBuf], cwd: &Path) -> Result<()> {
-    Command::new(&script.path)
-        .args(paths)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("running {}", script.name))?;
+    let mut cmd = Command::new(&script.path);
+    cmd.args(paths).current_dir(cwd);
+    crate::process::spawn_detached(&mut cmd).with_context(|| format!("running {}", script.name))?;
     Ok(())
 }
 
@@ -468,7 +462,6 @@ pub fn location_for_bookmark(bookmark: &Bookmark) -> Location {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn identifies_content_without_a_file_extension() {
         let tmp = tempfile::tempdir().unwrap();
@@ -492,5 +485,15 @@ mod tests {
         }];
         write_bookmarks_to(&path, &items).unwrap();
         assert_eq!(read_bookmarks_from(&path), items);
+    }
+
+    #[test]
+    fn unlabelled_remote_bookmarks_never_show_a_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        std::fs::write(&path, "sftp://me:s3cret@host/srv\n").unwrap();
+        let bookmarks = read_bookmarks_from(&path);
+        assert_eq!(bookmarks[0].label, "sftp://me@host/srv");
+        assert_eq!(bookmarks[0].uri, "sftp://me:s3cret@host/srv");
     }
 }

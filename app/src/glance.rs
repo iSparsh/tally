@@ -654,7 +654,7 @@ fn image_view(
         size,
         body,
     )
-    .on_close(actions::close_glance)
+    .on_close(close)
     .on_key(gallery_key)
     .leading(nav_pill(chrome, s, glance, false))
     .trailing(open_pill(chrome, false))
@@ -671,7 +671,7 @@ fn frame(
     on_key: impl Fn(&mut Ui, &KeyEvent, &mut Tx) -> bool + 'static,
 ) -> El {
     PreviewFrame::new(body)
-        .on_close(|s: &mut Ui, tx| actions::close_glance(s, tx))
+        .on_close(close)
         .on_key(on_key)
         .leading(nav_pill(k, s, glance, pdf))
         .trailing(open_pill(k, media))
@@ -810,6 +810,13 @@ pub fn step(ui: &mut Ui, delta: isize) {
     request_preview(ui, request);
 }
 
+fn close(s: &mut Ui, tx: &mut Tx) {
+    actions::close_glance(s, tx);
+    if s.glance.is_none() {
+        crate::keys::back_to_pane(s, tx);
+    }
+}
+
 fn gallery_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Enter if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift => {
@@ -817,7 +824,7 @@ fn gallery_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Text(t) if t == " " && !ev.mods.ctrl && !ev.mods.cmd => {
-            actions::close_glance(s, tx);
+            close(s, tx);
             true
         }
         Key::Left => {

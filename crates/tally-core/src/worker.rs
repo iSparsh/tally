@@ -439,4 +439,15 @@ mod tests {
         let error = run_program(&helper, Job::Size, input).unwrap_err();
         assert_eq!(error.to_string(), "bad[2Jfile");
     }
+
+    #[test]
+    fn helpers_do_not_inherit_the_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper");
+        std::fs::write(&helper, "#!/bin/sh\npwd -P >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let input = File::open(png(dir.path(), 4, 4)).unwrap();
+        let error = run_program(&helper, Job::Size, input).unwrap_err();
+        assert_eq!(error.to_string(), "/");
+    }
 }

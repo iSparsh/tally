@@ -664,6 +664,65 @@ mod tests {
     }
 
     #[test]
+    fn return_never_trusts_an_unknown_host_and_escape_cancels_the_prompt() {
+        let mut f = crate::keys::tests::Fixture::new(&["a.txt"]);
+        let window = f.rt.state.id;
+        let request = Request::Question(prompt::Question {
+            location: "sftp://host".into(),
+            message: "The host key is unknown.".into(),
+            choices: vec!["Log In Anyway".into(), "Cancel".into()],
+        });
+        let (send, receive) = bounded(1);
+        let worker = std::thread::spawn(move || {
+            ask_in(
+                request,
+                &Cancel::default(),
+                Duration::from_secs(10),
+                window,
+                move |_, id| send.send(id).unwrap(),
+                |_, _| {},
+            )
+        });
+        let id = receive.recv_timeout(Duration::from_secs(1)).unwrap();
+        let form = take(id).unwrap();
+        f.set(|s| s.dialog = Some(Dialog::RemoteAuth { id, form }));
+        f.assert_return_never_confirms(&format!("remote-auth-{id}"), |s| {
+            matches!(s.dialog, Some(Dialog::RemoteAuth { .. }))
+        });
+        f.press(rune::Key::Escape);
+        assert!(f.rt.state.dialog.is_none());
+        assert!(matches!(worker.join().unwrap(), Reply::Cancel));
+    }
+
+    #[test]
+    fn password_fields_never_expose_their_value() {
+        let mut f = crate::keys::tests::Fixture::new(&["a.txt"]);
+        let mut form = Form::new(password_request("alice", offered()));
+        form.password.replace_text("hunter2-secret");
+        f.set(|s| {
+            s.dialog = Some(Dialog::RemoteAuth {
+                id: 0,
+                form: Box::new(form),
+            })
+        });
+        let field =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some("Password") && e.focusable)
+                .expect("password field");
+        assert!(f.rt.element_is_secure(&field.path));
+        let leaked = f.rt.elements().into_iter().any(|e| {
+            [e.text, e.label, e.description, e.help]
+                .into_iter()
+                .flatten()
+                .any(|t| t.contains("hunter2"))
+        });
+        assert!(!leaked, "an element exposes the password");
+        assert!(!format!("{:?}", f.rt.accessibility_tree()).contains("hunter2"));
+        f.set(|s| s.dialog = None);
+    }
+
+    #[test]
     fn an_ambiguous_origin_declines_instead_of_guessing() {
         assert_eq!(pick_window(vec![4], vec![2, 4]), Some(4));
         assert_eq!(pick_window(vec![], vec![3]), Some(3));

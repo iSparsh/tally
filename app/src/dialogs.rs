@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use crate::lucide;
 use rune::{Cx, El, Key, KeyEvent, ScrollSpec, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Callout, Checkbox, DescriptionList, Dialog, Kit, ListRow,
-    SegmentedControl, TextInput,
+    Button, ButtonVariant, Callout, Checkbox, CodeView, ControlSize, DescriptionList, Dialog,
+    Divider, Kit, ListRow, SegmentedControl, TextInput,
 };
 use rune_theme_opencode::file_icons;
 
@@ -18,6 +18,7 @@ use crate::state::{Dialog as DialogState, Ui};
 
 const WIDTH_NARROW: f32 = 400.0;
 const WIDTH_WIDE: f32 = 520.0;
+const WIDTH_ERROR: f32 = 560.0;
 const GAP: f32 = 12.0;
 const GAP_TIGHT: f32 = 8.0;
 const GAP_LABEL: f32 = 4.0;
@@ -25,8 +26,13 @@ const SECTION_GAP: f32 = 16.0;
 const HEADER_ICON: f32 = 40.0;
 const APP_ICON: f32 = 24.0;
 const LIST_MAX_HEIGHT: f32 = 312.0;
+const PROMPT_MAX_HEIGHT: f32 = 180.0;
+const ERROR_ITEMS_MAX_HEIGHT: f32 = 148.0;
+const COPIED_DURATION_SECS: f64 = 2.5;
 const LABEL_WIDTH: f32 = 96.0;
 const SUMMARY_NAMES: usize = 3;
+const OPEN_WITH_LIST: &str = "open-with-list";
+const OPEN_WITH_PAGE: usize = 8;
 
 fn close(s: &mut Ui) {
     s.dialog = None;
@@ -57,9 +63,9 @@ fn action_button(
 ) -> El {
     Button::new(label.to_owned())
         .variant(variant)
+        .disabled(!enabled)
         .on_press(on_press)
         .build(k)
-        .disabled(!enabled)
 }
 
 fn footer(buttons: Vec<El>) -> El {
@@ -81,6 +87,48 @@ fn confirm_footer(
         cancel_button(k),
         action_button(k, label, variant, enabled, on_press),
     ])
+}
+
+fn replace_save(k: &Kit, layer: &mut Vec<El>, paths: Vec<std::path::PathBuf>) {
+    let summary = match paths.as_slice() {
+        [only] => file_name(only),
+        many => format!("{} files", many.len()),
+    };
+    let detail = if paths.len() == 1 {
+        "Saving will replace the existing file."
+    } else {
+        "Saving will replace the existing files."
+    };
+    base("confirm-replace", "Replace File?", WIDTH_NARROW)
+        .on_close(|s: &mut Ui| {
+            s.dialog = None;
+            if let Some(c) = s.chooser.as_mut() {
+                c.cancel_replace();
+            }
+        })
+        .child(
+            body()
+                .child(body_text(k, summary))
+                .child(muted_text(k, detail)),
+        )
+        .footer(footer(vec![
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press_tx(actions::cancel_replace_save)
+                .build(k)
+                .autofocus(),
+            action_button(
+                k,
+                "Replace",
+                ButtonVariant::Danger,
+                true,
+                move |s: &mut Ui| {
+                    s.dialog = None;
+                    actions::finish_chooser(s, Some(&paths));
+                },
+            ),
+        ]))
+        .build(k, layer);
 }
 
 fn body() -> El {
@@ -125,71 +173,35 @@ fn file_name(path: &Path) -> String {
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let Some(dialog) = &s.dialog else {
-        if let Some((_, conflict, _reply, apply)) = s.conflicts.first() {
-            conflict_dialog(s, cx, layer, conflict, *apply);
-        }
         return;
     };
     let k = crate::view::kit_for(s, cx);
     match dialog {
         DialogState::BatchRename { .. } => batch_rename(s, cx, layer),
-        DialogState::ConfirmDelete { paths, permanent } => {
-            let permanent = *permanent;
-            let summary = match paths.as_slice() {
-                [only] => file_name(only),
+        DialogState::ConfirmDelete { targets, .. } => {
+            let summary = match targets.as_slice() {
+                [only] => file_name(&only.path),
                 many => format!("{} items", many.len()),
             };
-            let (title, label, detail) = if permanent {
-                (
-                    "Delete Permanently",
-                    "Delete Permanently",
-                    "This can't be undone.",
-                )
-            } else {
-                ("Move to Trash", "Trash", "You can undo this.")
-            };
-            let variant = if permanent {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Submit
-            };
-            base("confirm-delete", title, WIDTH_NARROW)
+            base("confirm-delete", "Delete Permanently", WIDTH_NARROW)
                 .child(
                     body()
                         .child(body_text(k, summary))
-                        .child(muted_text(k, detail)),
+                        .child(muted_text(k, "This can't be undone.")),
                 )
                 .footer(confirm_footer(
                     k,
-                    label,
-                    variant,
-                    true,
-                    move |s: &mut Ui| actions::confirm_delete(s, permanent),
-                ))
-                .build(k, layer);
-        }
-        DialogState::ReplaceSave(path) => {
-            let path = path.clone();
-            base("confirm-replace", "Replace File?", WIDTH_NARROW)
-                .child(
-                    body()
-                        .child(body_text(k, file_name(&path)))
-                        .child(muted_text(k, "Saving will replace the existing file.")),
-                )
-                .footer(confirm_footer(
-                    k,
-                    "Replace",
+                    "Delete Permanently",
                     ButtonVariant::Danger,
-                    true,
-                    move |s: &mut Ui| {
-                        s.dialog = None;
-                        actions::finish_chooser(s, Some(&path));
-                    },
+                    !targets.is_empty(),
+                    actions::confirm_delete,
                 ))
                 .build(k, layer);
         }
-        DialogState::EmptyTrash { count, size } => {
-            let empty = *count == 0;
+        DialogState::ReplaceSave(paths) => replace_save(k, layer, paths.clone()),
+        DialogState::EmptyTrash { targets, size } => {
+            let count = targets.len();
+            let empty = targets.is_empty();
             let content = if empty {
                 body().child(body_text(k, "Trash is empty."))
             } else {
@@ -198,7 +210,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                         k,
                         format!(
                             "{count} {}, {}",
-                            if *count == 1 { "item" } else { "items" },
+                            if count == 1 { "item" } else { "items" },
                             format_size(*size)
                         ),
                     ))
@@ -248,15 +260,31 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::ExtractTo { .. } => extract_to(s, cx, layer),
         DialogState::Unlock { .. } => unlock(s, cx, layer),
         DialogState::Eject { drive } => {
+            let busy = crate::sidebar::drive_has_active_job(s, drive);
+            let waiting = s.services.removal_waiting(&drive.device);
             let drive = drive.clone();
-            let content = body()
-                .child(body_text(k, drive.name.clone()))
-                .child(muted_text(k, "Close any open files first."));
+            let mut content = body().child(body_text(k, drive.name.clone()));
+            if let Some(mountpoint) = &drive.mountpoint {
+                content =
+                    content.child(muted_text(k, crate::diagnostics::sanitize_path(mountpoint)));
+            }
+            if waiting || busy {
+                content = content.child(
+                    Callout::warning()
+                        .title("Operations in progress")
+                        .description(
+                            "Ejecting will wait until active file operations on this drive finish.",
+                        )
+                        .build(k),
+                );
+            } else {
+                content = content.child(muted_text(k, "Close any open files first."));
+            }
             base("eject-drive", "Eject Drive", WIDTH_NARROW)
                 .child(content)
                 .footer(confirm_footer(
                     k,
-                    "Eject",
+                    if busy { "Queue Eject" } else { "Eject" },
                     ButtonVariant::Submit,
                     true,
                     move |s: &mut Ui| {
@@ -267,24 +295,35 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .build(k, layer);
         }
         DialogState::EjectTrash { drive, count, size } => {
+            let busy = crate::sidebar::drive_has_active_job(s, drive);
             let drive = drive.clone();
             let items = if *count == 1 {
                 "1 item".to_string()
             } else {
                 format!("{count} items")
             };
-            let content = body()
+            let mut content = body()
                 .child(body_text(k, drive.name.clone()))
                 .child(body_text(
                     k,
                     format!("{items} in this drive's Trash, {}.", format_size(*size)),
                 ))
                 .child(muted_text(k, "They stay in Trash after ejecting."));
+            if busy {
+                content = content.child(
+                    Callout::warning()
+                        .title("Operations in progress")
+                        .description(
+                            "Ejecting will wait until active file operations on this drive finish.",
+                        )
+                        .build(k),
+                );
+            }
             base("eject-drive-trash", "Eject Drive", WIDTH_NARROW)
                 .child(content)
                 .footer(confirm_footer(
                     k,
-                    "Eject",
+                    if busy { "Queue Eject" } else { "Eject" },
                     ButtonVariant::Submit,
                     true,
                     move |s: &mut Ui| {
@@ -295,26 +334,57 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .build(k, layer);
         }
         DialogState::EjectWarning { drive, error } => {
-            let drive = drive.clone();
+            let drive_for_eject = drive.clone();
+            let drive_for_info = drive.clone();
+            let sanitized = crate::diagnostics::sanitize_text(error);
+            let raw_error = error.clone();
             let content = body()
                 .child(body_text(k, drive.name.clone()))
-                .child(error_callout(k, error))
+                .child(error_callout(k, &sanitized))
                 .child(muted_text(
                     k,
                     "This drive's Trash could not be checked. Items are left untouched.",
                 ));
             base("eject-drive-warning", "Eject Drive", WIDTH_NARROW)
                 .child(content)
-                .footer(confirm_footer(
-                    k,
-                    "Eject",
-                    ButtonVariant::Submit,
-                    true,
-                    move |s: &mut Ui| {
-                        actions::eject_drive(s, drive.clone());
-                        s.dialog = None;
-                    },
-                ))
+                .footer(footer(vec![
+                    cancel_button(k),
+                    action_button(
+                        k,
+                        "More Info",
+                        ButtonVariant::Neutral,
+                        true,
+                        move |s: &mut Ui| {
+                            let target = format!(
+                                "{} ({})",
+                                drive_for_info.name,
+                                drive_for_info.device.display()
+                            );
+                            let mut report = crate::diagnostics::ErrorReport::new(
+                                "Could not check drive Trash before ejecting",
+                                raw_error.clone(),
+                            )
+                            .operation("Eject Check")
+                            .target(target);
+                            if let Some(mount) = &drive_for_info.mountpoint {
+                                report.push_item(Some(mount), raw_error.clone());
+                            } else {
+                                report.push_item(Some(&drive_for_info.device), raw_error.clone());
+                            }
+                            actions::open_error_report(s, report);
+                        },
+                    ),
+                    action_button(
+                        k,
+                        "Eject",
+                        ButtonVariant::Submit,
+                        true,
+                        move |s: &mut Ui| {
+                            actions::eject_drive(s, drive_for_eject.clone());
+                            s.dialog = None;
+                        },
+                    ),
+                ]))
                 .build(k, layer);
         }
         DialogState::OpenWith { .. } => open_with(s, cx, layer),
@@ -339,7 +409,194 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 ]))
                 .build(k, layer);
         }
+        DialogState::ErrorDetails {
+            report,
+            copy_state,
+            copy_error,
+        } => error_details(k, layer, report, copy_state, copy_error.as_deref()),
     }
+}
+
+fn error_details(
+    k: &Kit,
+    layer: &mut Vec<El>,
+    report: &crate::diagnostics::ErrorReport,
+    copy_state: &rune_kit::CopyButtonState,
+    copy_error: Option<&str>,
+) {
+    let mut callout = Callout::danger().title(report.title.clone());
+    if !report.summary.is_empty() && report.summary != report.title {
+        callout = callout.child(
+            text(report.summary.clone())
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .wrap_anywhere()
+                .selectable(true)
+                .w_full(),
+        );
+    }
+    let mono_value = |value: String| {
+        text(value)
+            .font(k.ty.mono)
+            .color(k.c.text_base)
+            .wrap_anywhere()
+            .selectable(true)
+            .w_full()
+    };
+    let mut details = list();
+    if let Some(operation) = &report.operation {
+        details = details.item("Operation", operation.clone());
+    }
+    if let Some(location) = &report.location {
+        details = details.item_el("Location", mono_value(location.clone()));
+    }
+    if let Some(target) = &report.target {
+        details = details.item_el("Target", mono_value(target.clone()));
+    }
+    details = details
+        .item("Time", report.timestamp.clone())
+        .item("App", report.environment_summary());
+
+    let mut content = body().child(callout.build(k)).child(details.build(k));
+
+    if !report.items.is_empty() {
+        let mut rows = col().role("list").label("Affected items").w_full();
+        for (idx, item) in report.items.iter().enumerate() {
+            if idx > 0 {
+                rows = rows.child(Divider::horizontal().build(k));
+            }
+            let a11y_title = match &item.path {
+                Some(path) => format!("{path}: {}", item.message),
+                None => item.message.clone(),
+            };
+            let path_text = item.path.clone();
+            let msg_text = item.message.clone();
+            let mono_font = k.ty.mono;
+            let small_font = k.ty.text_small;
+            let muted_color = k.c.text_muted;
+            let row_item = ListRow::new(a11y_title)
+                .key(format!("error-item-{idx}"))
+                .control_size(ControlSize::Small)
+                .title_with(move |_, ink| {
+                    let mut entry = col().w_full().gap(GAP_LABEL);
+                    if let Some(path) = path_text {
+                        entry = entry.child(
+                            text(path)
+                                .font(mono_font)
+                                .color(ink)
+                                .wrap_anywhere()
+                                .selectable(true)
+                                .w_full(),
+                        );
+                    }
+                    entry.child(
+                        text(msg_text)
+                            .font(small_font)
+                            .color(muted_color)
+                            .wrap_anywhere()
+                            .selectable(true)
+                            .w_full(),
+                    )
+                })
+                .build(k);
+            rows = rows.child(row_item);
+        }
+        if report.hidden_items > 0 {
+            rows = rows.child(Divider::horizontal().build(k)).child(
+                ListRow::new(format!("… and {} more", report.hidden_items))
+                    .key("error-items-more")
+                    .control_size(ControlSize::Small)
+                    .build(k),
+            );
+        }
+        let radius = k.radius.md;
+        let items_surface = col()
+            .key("error-items-box")
+            .w_full()
+            .max_h(ERROR_ITEMS_MAX_HEIGHT)
+            .padding(GAP_LABEL)
+            .radius(radius)
+            .clip_rounded(radius)
+            .fill(k.c.bg_base)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(rows);
+        content = content.child(labeled(
+            k,
+            "Affected items",
+            k.elevate(items_surface, k.elevation.input()),
+        ));
+    }
+
+    let prompt = report.prompt();
+    let prompt_box = CodeView::new(&prompt)
+        .label("Diagnostic prompt")
+        .line_numbers(false)
+        .wrap_anywhere(true)
+        .max_height(PROMPT_MAX_HEIGHT)
+        .padding(GAP, GAP_TIGHT)
+        .scroll_bar(true)
+        .build(k)
+        .key("error-prompt-preview");
+    content = content.child(labeled(k, "Diagnostic prompt", prompt_box));
+
+    if let Some(err) = copy_error {
+        content = content.child(
+            Callout::danger()
+                .role("alert")
+                .description(err.to_owned())
+                .build(k),
+        );
+    }
+
+    let copied = copy_state.is_copied();
+    let copy_button = {
+        let mut btn = Button::new(if copied { "Copied" } else { "Copy Prompt" })
+            .variant(ButtonVariant::Submit)
+            .help("Copy the sanitized diagnostic prompt to the clipboard")
+            .on_press_tx(move |_: &mut Ui, tx| {
+                tx.copy_then(prompt.clone(), |s: &mut Ui, result, tx| {
+                    if let Some(DialogState::ErrorDetails {
+                        copy_state,
+                        copy_error,
+                        ..
+                    }) = &mut s.dialog
+                    {
+                        match result {
+                            Ok(()) => {
+                                *copy_error = None;
+                                copy_state.trigger_tx(COPIED_DURATION_SECS, tx);
+                                tx.announce("Copied", rune::LiveRegion::Polite);
+                            }
+                            Err(err) => {
+                                copy_state.reset();
+                                *copy_error = Some(format!("Could not copy to clipboard: {err}"));
+                            }
+                        }
+                    }
+                });
+            });
+        if copied {
+            let icon_size = k.text_size(14.0);
+            btn = btn.leading(rune::icon(&lucide::CHECK, icon_size).color(k.c.submit_icon));
+        } else {
+            btn = btn.icon(&lucide::COPY);
+        }
+        btn.build(k).key("copy-prompt-button")
+    };
+
+    base("error-details", "Error Details", WIDTH_ERROR)
+        .body_scrollable(true)
+        .child(content)
+        .footer(footer(vec![
+            Button::new("Close")
+                .variant(ButtonVariant::Neutral)
+                .on_press(close)
+                .build(k),
+            copy_button,
+        ]))
+        .build(k, layer);
 }
 
 fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) {
@@ -988,7 +1245,13 @@ fn launch_app(s: &mut Ui, app: &AppEntry) {
         _ => return,
     };
     if let Err(e) = tally_core::xdg::launch_app(app, &paths) {
-        actions::toast(s, "Could not open", Some(e.to_string()));
+        let mut report = crate::diagnostics::ErrorReport::new("Could not open", e.to_string())
+            .operation(format!("Open with {}", app.name))
+            .location(&s.pane().location);
+        for path in &paths {
+            report.push_item(Some(path), e.to_string());
+        }
+        actions::error_toast(s, report);
     }
     dismiss_open_with(s);
 }
@@ -1001,19 +1264,26 @@ fn open_selected(s: &mut Ui) {
     }
 }
 
-fn open_with_key(s: &mut Ui, ev: &KeyEvent) -> bool {
-    let count = filtered_apps(s).len();
-    match &ev.key {
-        Key::Down => {
-            s.open_with_selected = (s.open_with_selected + 1).min(count.saturating_sub(1));
-            true
-        }
-        Key::Up => {
-            s.open_with_selected = s.open_with_selected.saturating_sub(1);
-            true
-        }
-        _ => false,
+fn app_row_key(app: &AppEntry) -> String {
+    format!("app-{}", app.id)
+}
+
+fn open_with_key(s: &mut Ui, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    let apps = filtered_apps(s);
+    let last = apps.len().saturating_sub(1);
+    let current = s.open_with_selected.min(last);
+    let next = match &ev.key {
+        Key::Down => (current + 1).min(last),
+        Key::Up => current.saturating_sub(1),
+        Key::PageDown => (current + OPEN_WITH_PAGE).min(last),
+        Key::PageUp => current.saturating_sub(OPEN_WITH_PAGE),
+        _ => return false,
+    };
+    s.open_with_selected = next;
+    if let Some(app) = apps.get(next) {
+        tx.scroll_into_view_in(OPEN_WITH_LIST, app_row_key(app));
     }
+    true
 }
 
 fn app_icon_el(s: &Ui, name: Option<&str>) -> El {
@@ -1040,22 +1310,31 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let apps = filtered_apps(s);
     let selected = s.open_with_selected.min(apps.len().saturating_sub(1));
 
+    let active = apps.get(selected).map(app_row_key);
     let search = TextInput::new(&s.open_with_filter)
         .label("Search applications")
         .placeholder("Search applications")
         .leading_icon(&lucide::SEARCH)
         .autofocus()
+        .auto_complete(rune::AutoComplete::List)
+        .active_descendant(active)
         .on_edit(|s: &mut Ui| &mut s.open_with_filter)
         .on_change(|s: &mut Ui, _| s.open_with_selected = 0)
-        .on_key(|s: &mut Ui, ev, _| open_with_key(s, ev))
+        .on_key(open_with_key)
         .on_submit(|s: &mut Ui, _| open_selected(s))
         .build(k);
 
-    let mut rows = col().w_full().gap(2.0);
+    let mut rows = col()
+        .key(OPEN_WITH_LIST)
+        .role("listbox")
+        .label("Applications")
+        .focus_group()
+        .w_full()
+        .gap(2.0);
     for (index, app) in apps.iter().enumerate() {
         let is_default = s.open_with_default.as_deref() == Some(app.id.as_str());
         let mut item = ListRow::new(app.name.clone())
-            .key(format!("app-{}", app.id))
+            .key(app_row_key(app))
             .leading(app_icon_el(s, app.icon.as_deref()))
             .selected(index == selected)
             .on_press({
@@ -1072,12 +1351,19 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         rows = rows.child(item.build(k));
     }
     let list = if apps.is_empty() {
+        let query = s.open_with_filter.text.trim();
+        let title = if s.open_with_apps.is_empty() {
+            "No applications for this file type".to_owned()
+        } else {
+            format!("No applications match \u{201c}{query}\u{201d}")
+        };
         col()
+            .key("open-with-empty")
             .w_full()
             .h(LIST_MAX_HEIGHT / 2.0)
             .items_center()
             .justify_center()
-            .child(muted_text(k, "No matching applications"))
+            .child(body_text(k, title).live_region(rune::LiveRegion::Polite))
     } else {
         rows.scroll(ScrollSpec {
             stick_bottom: false,

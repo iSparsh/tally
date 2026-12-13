@@ -92,7 +92,37 @@ impl State {
         let Ok(text) = std::fs::read_to_string(path) else {
             return State::default();
         };
-        toml::from_str(&text).unwrap_or_default()
+        toml::from_str::<State>(&text)
+            .unwrap_or_default()
+            .without_passwords()
+    }
+
+    fn without_passwords(mut self) -> Self {
+        let clean = |uri: &str| crate::remote::prompt_location(uri);
+        let mut seen = std::collections::HashSet::new();
+        self.recent_locations = self
+            .recent_locations
+            .iter()
+            .map(|uri| clean(uri))
+            .filter(|uri| seen.insert(uri.clone()))
+            .collect();
+        for (uri, at) in std::mem::take(&mut self.recent_visits) {
+            let latest = self.recent_visits.entry(clean(&uri)).or_default();
+            *latest = at.max(*latest);
+        }
+        self.folder_views = std::mem::take(&mut self.folder_views)
+            .into_iter()
+            .map(|(uri, view)| (clean(&uri), view))
+            .collect();
+        self.last_chooser_folder = self.last_chooser_folder.as_deref().map(clean);
+        if let Some(window) = &mut self.last_window {
+            for tab in &mut window.tabs {
+                for pane in &mut tab.panes {
+                    *pane = clean(pane);
+                }
+            }
+        }
+        self
     }
 
     pub fn save(&self) {
@@ -103,10 +133,16 @@ impl State {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let text = toml::to_string_pretty(self).context("serializing state")?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)?;
+        use gio::prelude::FileExt;
+        let text = toml::to_string_pretty(&self.clone().without_passwords())
+            .context("serializing state")?;
+        gio::File::for_path(path).replace_contents(
+            text.as_bytes(),
+            None,
+            false,
+            gio::FileCreateFlags::PRIVATE | gio::FileCreateFlags::REPLACE_DESTINATION,
+            gio::Cancellable::NONE,
+        )?;
         Ok(())
     }
 
@@ -188,5 +224,52 @@ mod tests {
         let loaded = State::load_from(&path);
         assert_eq!(loaded.recent_locations.len(), 1);
         assert!(loaded.folder_view(&Location::home()).unwrap().show_hidden);
+    }
+
+    #[test]
+    fn saved_passwords_are_dropped_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.toml");
+        let mut state = State {
+            recent_locations: vec![
+                "sftp://me:CANARY@host/a@b".into(),
+                "sftp://me@host/a@b".into(),
+                "sftp://u:CANARY/w@host".into(),
+                "file:///tmp/a@b".into(),
+            ],
+            last_chooser_folder: Some("smb://me:CANARY@nas/share".into()),
+            last_window: Some(SavedWindow {
+                tabs: vec![SavedTab {
+                    panes: vec!["sftp://u:CANARY/w@host/x".into()],
+                    active_pane: 0,
+                    split: None,
+                }],
+                active_tab: 0,
+            }),
+            ..State::default()
+        };
+        state
+            .recent_visits
+            .insert("sftp://me:CANARY@host/a@b".into(), 1);
+        state
+            .folder_views
+            .insert("sftp://u:CANARY/w@host".into(), FolderView::default());
+        state.recent_visits.insert("sftp://me@host/a@b".into(), 0);
+        state.save_to(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("CANARY"));
+        std::fs::write(&path, toml::to_string(&state).unwrap()).unwrap();
+        let loaded = State::load_from(&path);
+        assert_eq!(loaded.recent_visits["sftp://me@host/a@b"], 1);
+        loaded.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("CANARY"), "{text}");
+        assert_eq!(
+            loaded.recent_locations,
+            ["sftp://me@host/a@b", "sftp://", "file:///tmp/a@b"]
+        );
+        assert_eq!(
+            loaded.last_chooser_folder.as_deref(),
+            Some("smb://me@nas/share")
+        );
     }
 }

@@ -2,20 +2,36 @@ use rune::{Key, KeyEvent, PointerPress, TextEdit, Tx};
 use tally_core::config::ViewMode;
 
 use crate::actions;
-use crate::state::{CursorMove, FocusArea, Ui};
+use crate::state::{CursorMove, FocusArea, Ui, pane_focus_key};
 
 pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let mods = ev.mods;
-    if s.dialog.is_none()
-        && let Some(c) = s.chooser.as_mut()
-        && matches!(&ev.key, Key::Escape)
-    {
-        if c.open_select.take().is_some() {
-            return true;
-        }
-        actions::cancel_chooser(s);
-        return true;
+    s.surface_conflict();
+    let was_open = s.overlay_open();
+    let handled = route(s, ev, tx);
+    let open = s.overlay_open();
+    if was_open && !open && returns_to_pane(s) {
+        tx.focus(pane_focus_key(s.pane().id), true);
     }
+    s.overlay_was_open = open;
+    handled
+}
+
+pub fn back_to_pane(s: &mut Ui, tx: &mut Tx) {
+    s.overlay_was_open = s.overlay_open();
+    if !s.overlay_was_open && returns_to_pane(s) {
+        tx.focus(
+            pane_focus_key(s.pane().id),
+            tx.by_keys() || tx.focus_visible(),
+        );
+    }
+}
+
+fn returns_to_pane(s: &Ui) -> bool {
+    s.focus == FocusArea::View && s.inline_edit.is_none() && s.location_edit.is_none()
+}
+
+fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let mods = ev.mods;
     if s.glance.is_some() {
         return match &ev.key {
             Key::Escape => {
@@ -54,7 +70,9 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.dialog.is_some() {
         if matches!(&ev.key, Key::Escape) {
-            if matches!(s.dialog, Some(crate::state::Dialog::RemoteAuth { .. })) {
+            if matches!(s.dialog, Some(crate::state::Dialog::ReplaceSave(_))) {
+                actions::cancel_replace_save(s, tx);
+            } else if matches!(s.dialog, Some(crate::state::Dialog::RemoteAuth { .. })) {
                 crate::auth::cancel(s);
             } else if matches!(s.dialog, Some(crate::state::Dialog::Conflict { .. })) {
                 actions::resolve_conflict(s, tally_core::operations::ConflictChoice::Skip);
@@ -73,6 +91,11 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.focus = FocusArea::View;
         return true;
     }
+    if s.operations_open && matches!(&ev.key, Key::Escape) {
+        s.operations_open = false;
+        s.focus = FocusArea::View;
+        return true;
+    }
     if let Some(settings) = &s.settings {
         let recording = settings.recorders.values().any(|r| r.is_recording());
         if matches!(&ev.key, Key::Escape) || (!recording && command_shortcut(s, ev, tx, "settings"))
@@ -81,6 +104,15 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+    if let Some(c) = s.chooser.as_mut()
+        && matches!(&ev.key, Key::Escape)
+    {
+        if c.open_select.take().is_some() {
+            return true;
+        }
+        actions::cancel_chooser(s);
+        return true;
     }
     if s.chooser.is_some() && chooser_reserved(ev) {
         return true;
@@ -314,6 +346,12 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Escape => {
+            let pane = pane_focus_key(s.pane().id);
+            if tx.focused().is_some_and(|focused| focused != pane) {
+                s.focus = FocusArea::View;
+                tx.focus(pane, true);
+                return true;
+            }
             if !s.dragging.is_empty() {
                 s.dragging.clear();
             } else if s.preview_open && !crate::view::preview_fits(s) {
@@ -326,6 +364,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.pane_mut().clear_selection();
             }
             s.focus = FocusArea::View;
+            tx.focus(pane_focus_key(s.pane().id), true);
             true
         }
         Key::Delete => {
@@ -468,6 +507,18 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => false,
     }
+}
+
+pub fn settle_focus(s: &mut Ui, tx: &mut Tx) -> bool {
+    let surfaced = s.dialog.is_none() && !s.conflicts.is_empty();
+    s.surface_conflict();
+    let open = s.overlay_open();
+    let closed = s.overlay_was_open && !open;
+    s.overlay_was_open = open;
+    if closed && returns_to_pane(s) {
+        tx.focus(pane_focus_key(s.pane().id), tx.focus_visible());
+    }
+    surfaced || closed
 }
 
 fn rebound_default(s: &Ui, ev: &KeyEvent, tx: &Tx) -> bool {
@@ -626,4 +677,437 @@ fn command_shortcut(s: &Ui, ev: &KeyEvent, tx: &Tx, id: &str) -> bool {
         .iter()
         .filter_map(|chord| rune::Chord::parse(chord).ok())
         .any(|chord| chord.matches_tx(ev, tx))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::PathBuf;
+
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use tally_core::location::Location;
+    use tally_core::operations::{Conflict, ConflictChoice, DeleteTarget};
+
+    use crate::state::{Dialog, Ui, pane_focus_key};
+
+    const SIZE: (f32, f32) = (1280.0, 800.0);
+    const STEP: f64 = 0.05;
+    const TAB_LIMIT: usize = 12;
+
+    pub(crate) struct Fixture {
+        pub rt: Runtime<Ui>,
+        pub dir: tempfile::TempDir,
+        now: f64,
+    }
+
+    impl Fixture {
+        pub fn new(files: &[&str]) -> Fixture {
+            let dir = tempfile::tempdir().unwrap();
+            for name in files {
+                std::fs::write(dir.path().join(name), "x").unwrap();
+            }
+            let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+            ui.window_size = [SIZE.0, SIZE.1];
+            ui.last_frame_size = [SIZE.0, SIZE.1];
+            let config = ui.services.config();
+            let listing = tally_core::listing::list(&ui.pane().location, Default::default());
+            ui.pane_mut().apply_listing(listing, &config);
+            let first = ui.pane().visible_entries().next().map(|e| e.path.clone());
+            if let Some(first) = first {
+                ui.pane_mut().select_only(first);
+            }
+            let mut rt = Runtime::new(ui, crate::view::view, SIZE, Env::new(true, 1.0));
+            rt.on_key = Some(super::on_key);
+            rt.poll = Some(|s: &mut Ui, _, tx: &mut rune::Tx| super::settle_focus(s, tx));
+            let mut fixture = Fixture { rt, dir, now: 0.0 };
+            fixture.frame();
+            fixture
+        }
+
+        pub fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        pub fn frame(&mut self) {
+            self.now += STEP;
+            self.rt.frame(self.now);
+            self.now += STEP;
+            self.rt.frame(self.now);
+        }
+
+        pub fn press(&mut self, key: Key) {
+            self.press_with(key, Mods::default());
+        }
+
+        pub fn press_with(&mut self, key: Key, mods: Mods) {
+            self.rt.key(KeyEvent { key, mods });
+            self.frame();
+        }
+
+        pub fn type_text(&mut self, text: &str) {
+            for c in text.chars() {
+                self.press(Key::Text(c.to_string()));
+            }
+        }
+
+        pub fn focused(&self) -> Option<(String, bool)> {
+            self.rt
+                .elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .map(|e| (e.key.unwrap_or(e.path), e.focus_visible))
+        }
+
+        pub fn focused_key(&self) -> Option<String> {
+            self.focused().map(|(key, _)| key)
+        }
+
+        pub fn set(&mut self, f: impl FnOnce(&mut Ui)) {
+            self.rt.update(|s, _| f(s));
+            self.frame();
+        }
+
+        pub fn focused_path(&self) -> Option<String> {
+            self.rt
+                .elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .map(|e| e.path)
+        }
+
+        pub fn blur(&mut self) {
+            self.rt.update(|_, tx| tx.blur());
+            self.frame();
+        }
+
+        pub fn assert_return_never_confirms(&mut self, dialog: &str, open: impl Fn(&Ui) -> bool) {
+            self.frame();
+            assert!(open(&self.rt.state), "{dialog} is not showing");
+            self.blur();
+            self.press(Key::Enter);
+            assert!(
+                open(&self.rt.state),
+                "Return with nothing focused confirmed {dialog}"
+            );
+            let mut seen = Vec::new();
+            for _ in 0..TAB_LIMIT {
+                self.press(Key::Tab);
+                let path = self.focused_path().unwrap_or_default();
+                assert!(path.contains(dialog), "Tab left {dialog} for {path}");
+                self.press(Key::Enter);
+                assert!(open(&self.rt.state), "Return on {path} confirmed {dialog}");
+                if !seen.contains(&path) {
+                    seen.push(path);
+                }
+            }
+            assert!(
+                seen.len() >= 2,
+                "{dialog} has too few focus stops: {seen:?}"
+            );
+        }
+    }
+
+    fn shift() -> Mods {
+        Mods {
+            shift: true,
+            ..Mods::default()
+        }
+    }
+
+    fn pane_key(f: &Fixture) -> String {
+        pane_focus_key(f.rt.state.pane().id)
+    }
+
+    fn assert_pane_ring(f: &Fixture, context: &str) {
+        assert_eq!(
+            f.focused(),
+            Some((pane_key(f), true)),
+            "{context}: the active pane should hold keyboard focus with its ring"
+        );
+    }
+
+    #[test]
+    fn escape_returns_keyboard_focus_from_any_chrome_control_to_the_pane() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        let pane = pane_key(&f);
+        let mut visited = Vec::new();
+        for _ in 0..TAB_LIMIT {
+            f.press(Key::Tab);
+            let Some(at) = f.focused_key() else { continue };
+            if at == pane || visited.contains(&at) {
+                continue;
+            }
+            visited.push(at.clone());
+            f.press(Key::Escape);
+            assert_pane_ring(&f, &format!("Escape from {at}"));
+            let before = f.rt.state.pane().cursor.clone();
+            f.press(Key::Down);
+            assert_ne!(
+                f.rt.state.pane().cursor,
+                before,
+                "Down after Escape from {at}"
+            );
+            f.press(Key::Up);
+            for _ in 0..visited.len() {
+                f.press(Key::Tab);
+            }
+        }
+        assert!(
+            visited.len() >= 3,
+            "Tab visited too few controls: {visited:?}"
+        );
+    }
+
+    #[test]
+    fn escape_from_chrome_keeps_the_selection_and_space_opens_quick_look() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        let selected = f.rt.state.pane().selection.clone();
+        f.press(Key::Tab);
+        f.press(Key::Tab);
+        assert_ne!(f.focused_key(), Some(pane_key(&f)));
+        f.press(Key::Escape);
+        assert_pane_ring(&f, "Escape from chrome");
+        assert_eq!(f.rt.state.pane().selection, selected);
+        f.press(Key::Text(" ".into()));
+        assert!(f.rt.state.glance.is_some(), "Space should open Quick Look");
+        f.press(Key::Escape);
+        assert!(f.rt.state.glance.is_none());
+        assert_pane_ring(&f, "closing Quick Look");
+        f.press(Key::Down);
+        assert_eq!(f.rt.state.pane().cursor, Some(f.path("b.txt")));
+    }
+
+    #[test]
+    fn closing_a_modal_or_context_menu_from_the_keyboard_refocuses_the_pane() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.press(Key::Escape);
+        let file = f.path("a.txt");
+        f.set(|s| crate::actions::open_properties(s, file));
+        assert!(matches!(f.rt.state.dialog, Some(Dialog::Properties { .. })));
+        f.press(Key::Tab);
+        f.press(Key::Escape);
+        assert!(f.rt.state.dialog.is_none());
+        assert_pane_ring(&f, "closing Properties");
+
+        f.press_with(Key::Function(10), shift());
+        assert!(f.rt.state.context_menu.is_some());
+        f.press(Key::Escape);
+        assert!(f.rt.state.context_menu.is_none());
+        assert_pane_ring(&f, "closing the context menu");
+        f.press(Key::Down);
+        assert_eq!(f.rt.state.pane().cursor, Some(f.path("b.txt")));
+    }
+
+    #[test]
+    fn escape_cancels_one_layer_at_a_time() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.set(|s| crate::actions::show_settings(s, None));
+        let file = f.path("a.txt");
+        f.set(|s| crate::actions::open_properties(s, file));
+        f.press(Key::Escape);
+        assert!(f.rt.state.dialog.is_none());
+        assert!(
+            f.rt.state.settings.is_some(),
+            "Escape closed Settings with the dialog"
+        );
+        f.press(Key::Escape);
+        assert!(f.rt.state.settings.is_none());
+        assert_eq!(
+            f.rt.state.pane().selection.len(),
+            1,
+            "Escape reached the file view"
+        );
+    }
+
+    #[test]
+    fn return_never_deletes_permanently() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.press_with(Key::Delete, shift());
+        let file = f.path("a.txt");
+        f.assert_return_never_confirms("confirm-delete", |s| {
+            matches!(s.dialog, Some(Dialog::ConfirmDelete { .. })) && file.exists()
+        });
+        f.press(Key::Escape);
+        assert!(f.rt.state.dialog.is_none());
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn return_never_empties_trash() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let entry = f.rt.state.pane().cursor_entry().cloned().unwrap();
+        f.set(|s| {
+            s.dialog = Some(Dialog::EmptyTrash {
+                targets: vec![DeleteTarget::selected(&entry)],
+                size: 1,
+            })
+        });
+        let file = f.path("a.txt");
+        f.assert_return_never_confirms("empty-trash", |s| {
+            matches!(s.dialog, Some(Dialog::EmptyTrash { .. })) && file.exists()
+        });
+        f.press(Key::Escape);
+        assert!(f.rt.state.dialog.is_none());
+    }
+
+    #[test]
+    fn return_never_replaces_a_saved_file() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let file = f.path("a.txt");
+        f.set(|s| s.dialog = Some(Dialog::ReplaceSave(vec![file])));
+        f.assert_return_never_confirms("confirm-replace", |s| {
+            matches!(s.dialog, Some(Dialog::ReplaceSave(_)))
+        });
+        f.press(Key::Escape);
+        assert!(f.rt.state.dialog.is_none());
+    }
+
+    fn conflict(f: &Fixture) -> Conflict {
+        Conflict {
+            source: f.path("a.txt"),
+            destination: f.path("b.txt"),
+            is_dir: false,
+            top_level: true,
+        }
+    }
+
+    #[test]
+    fn return_never_replaces_on_conflict_and_escape_skips() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        let (reply, answers) = crossbeam_channel::unbounded();
+        let conflict = conflict(&f);
+        f.set(|s| {
+            s.conflicts.push((1, conflict.clone(), reply, false));
+            s.dialog = Some(Dialog::Conflict {
+                conflict,
+                apply_to_all: false,
+            });
+        });
+        f.assert_return_never_confirms("conflict", |s| {
+            matches!(s.dialog, Some(Dialog::Conflict { .. }))
+        });
+        assert!(answers.try_recv().is_err(), "Return answered the conflict");
+        f.press(Key::Escape);
+        assert!(matches!(answers.try_recv(), Ok(ConflictChoice::Skip)));
+        assert!(f.rt.state.dialog.is_none());
+        assert!(f.rt.state.conflicts.is_empty());
+    }
+
+    #[test]
+    fn a_queued_conflict_blocks_background_shortcuts() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        let file = f.path("a.txt");
+        let (reply, answers) = crossbeam_channel::unbounded();
+        let conflict = conflict(&f);
+        f.set(|s| {
+            crate::actions::open_properties(s, file);
+            s.conflicts.push((1, conflict, reply, false));
+        });
+        assert!(matches!(f.rt.state.dialog, Some(Dialog::Properties { .. })));
+        f.press(Key::Escape);
+        assert!(
+            matches!(f.rt.state.dialog, Some(Dialog::Conflict { .. })),
+            "the queued conflict should become the open dialog"
+        );
+        f.press_with(Key::Delete, shift());
+        assert!(matches!(f.rt.state.dialog, Some(Dialog::Conflict { .. })));
+        f.press(Key::Down);
+        assert_eq!(f.rt.state.pane().cursor, Some(f.path("a.txt")));
+        assert!(answers.try_recv().is_err());
+        f.press(Key::Escape);
+        assert!(matches!(answers.try_recv(), Ok(ConflictChoice::Skip)));
+        assert!(f.rt.state.dialog.is_none());
+    }
+
+    fn apps(count: usize) -> Vec<tally_core::xdg::AppEntry> {
+        (0..count)
+            .map(|i| tally_core::xdg::AppEntry {
+                id: format!("app{i:02}.desktop"),
+                name: format!("Editor {i:02}"),
+                icon: None,
+                comment: None,
+            })
+            .collect()
+    }
+
+    fn open_with(f: &mut Fixture, count: usize) {
+        let paths = vec![f.path("a.txt")];
+        f.set(|s| {
+            s.open_with_apps = apps(count);
+            s.open_with_default = None;
+            s.open_with_selected = 0;
+            s.dialog = Some(Dialog::OpenWith { paths });
+        });
+    }
+
+    fn row_visible(f: &Fixture, key: &str) -> bool {
+        let list =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("open-with-list"))
+                .expect("application list");
+        let Some(row) =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+        else {
+            return false;
+        };
+        let [_, top, _, height] = row.visible;
+        let [_, list_top, _, list_height] = list.visible;
+        height > 0.0 && top >= list_top - 0.5 && top + height <= list_top + list_height + 0.5
+    }
+
+    #[test]
+    fn open_with_arrows_follow_the_active_row_and_tab_skips_the_list() {
+        let mut f = Fixture::new(&["a.txt"]);
+        open_with(&mut f, 40);
+        for _ in 0..30 {
+            f.press(Key::Down);
+        }
+        assert_eq!(f.rt.state.open_with_selected, 30);
+        assert!(
+            row_visible(&f, "app-app30.desktop"),
+            "active row scrolled offscreen"
+        );
+        f.press(Key::PageUp);
+        assert_eq!(f.rt.state.open_with_selected, 22);
+        assert!(row_visible(&f, "app-app22.desktop"));
+
+        let start = f.focused_key();
+        let mut stops = Vec::new();
+        for _ in 0..TAB_LIMIT {
+            f.press(Key::Tab);
+            let at = f.focused_key().unwrap_or_default();
+            if Some(&at) == start.as_ref() {
+                break;
+            }
+            stops.push(at);
+        }
+        let rows = stops.iter().filter(|k| k.starts_with("app-")).count();
+        assert!(
+            rows <= 1,
+            "Tab walked through {rows} application rows: {stops:?}"
+        );
+        assert!(stops.len() < 8, "too many Tab stops: {stops:?}");
+    }
+
+    #[test]
+    fn open_with_zero_matches_shows_an_empty_state_and_return_does_nothing() {
+        let mut f = Fixture::new(&["a.txt"]);
+        open_with(&mut f, 12);
+        f.type_text("zzqq");
+        assert_eq!(f.rt.state.open_with_filter.text, "zzqq");
+        let texts: Vec<String> = f.rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("No applications match") && t.contains("zzqq")),
+            "{texts:?}"
+        );
+        f.press(Key::Enter);
+        assert!(matches!(f.rt.state.dialog, Some(Dialog::OpenWith { .. })));
+        f.press(Key::Escape);
+        assert!(f.rt.state.dialog.is_none());
+        assert!(f.rt.state.open_with_filter.text.is_empty());
+    }
 }

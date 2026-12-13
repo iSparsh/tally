@@ -11,7 +11,7 @@ use chrono::{Local, TimeZone};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode, percent_decode_str, percent_encode};
 
 use crate::entry::Entry;
-use crate::operations::{OpContext, OpReport, Progress};
+use crate::operations::{CopyRecord, DeleteTarget, OpContext, OpReport, Progress};
 use crate::safe_fs::{create_new_private, rename_new};
 
 const FILES_DIR: &str = "files";
@@ -21,6 +21,7 @@ const INFO_TEMP_SUFFIX: &str = ".trashinfo.tmp";
 const DIRECTORY_SIZES: &str = "directorysizes";
 const STICKY_BIT: u32 = 0o1000;
 const REMOVABLE_DIR_MODE: u32 = 0o700;
+const ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 const PATH_ENCODE: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -48,6 +49,19 @@ pub struct TrashItem {
     pub is_dir: bool,
     pub size: u64,
     pub volume_device: Option<u64>,
+    pub receipt: Option<CopyRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restored {
+    pub original: PathBuf,
+    pub target: PathBuf,
+}
+
+impl Restored {
+    pub fn renamed(&self) -> bool {
+        self.original != self.target
+    }
 }
 
 pub fn home_trash() -> PathBuf {
@@ -153,6 +167,7 @@ fn collect_items(roots: &[PathBuf]) -> Result<Vec<TrashItem>> {
                 is_dir,
                 size,
                 volume_device,
+                receipt: None,
             });
         }
     }
@@ -239,10 +254,21 @@ fn parse_info(path: &Path) -> Result<InfoMeta> {
     }
     let deleted_at = deleted
         .and_then(|value| std::str::from_utf8(value).ok())
-        .and_then(|value| chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").ok())
-        .and_then(|dt| Local.from_local_datetime(&dt).single())
-        .map(SystemTime::from);
+        .and_then(parse_local_time);
     Ok(InfoMeta { path, deleted_at })
+}
+
+fn parse_local_time(value: &str) -> Option<SystemTime> {
+    let value = value.trim();
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(date) = chrono::NaiveDateTime::parse_from_str(value, format) {
+            return Local
+                .from_local_datetime(&date)
+                .single()
+                .map(SystemTime::from);
+        }
+    }
+    None
 }
 
 fn info_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -288,26 +314,39 @@ pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
         operation: "Move to Trash".into(),
         ..Default::default()
     };
-    for path in paths {
+    let total = paths.len() as u64;
+    for (done, path) in paths.iter().enumerate() {
         if !ctx.wait_here() {
             report.cancelled = true;
             break;
         }
+        ctx.report(Progress {
+            operation: "Move to Trash".into(),
+            current: path.clone(),
+            done_items: done as u64,
+            total_items: total,
+            ..Progress::default()
+        });
         if crate::operations::is_remote(path) {
             use gio::prelude::*;
             match crate::operations::gio_file(path).trash(gio::Cancellable::NONE) {
-                Ok(()) => report.succeeded += 1,
+                Ok(()) => {
+                    report.succeeded += 1;
+                    report.items += 1;
+                }
                 Err(e) => report.failed.push((path.clone(), e.to_string())),
             }
             continue;
         }
         match trash_one(path) {
-            Ok(item) => report.trashed.push(item),
-            Err(e) => report.failed.push((path.clone(), e.to_string())),
+            Ok(item) => {
+                report.succeeded += 1;
+                report.items += 1;
+                report.trashed.push(item);
+            }
+            Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
     }
-    report.succeeded += report.trashed.len();
-    report.items = report.succeeded as u64;
     report
 }
 
@@ -392,6 +431,7 @@ pub fn trash_one_at(path: &Path, root: &Path) -> Result<TrashItem> {
             is_dir: meta.is_dir(),
             size: meta.len(),
             volume_device: volume_root(root).and_then(|_| root.metadata().ok().map(|m| m.dev())),
+            receipt: None,
         });
     }
     bail!("no free Trash name")
@@ -402,40 +442,81 @@ pub fn restore(items: &[TrashItem]) -> Result<usize> {
 }
 
 pub(crate) fn restore_paths(items: &[TrashItem]) -> Result<Vec<PathBuf>> {
-    let mut moved: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+    let mut plans = Vec::with_capacity(items.len());
     for item in items {
-        match prepare_restore(item) {
-            Ok((info_path, target)) => moved.push((item.trashed_path.clone(), info_path, target)),
+        plans.push(plan_restore(item)?);
+    }
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for plan in &plans {
+        match commit_restore(plan) {
+            Ok(target) => moved.push((target, plan.item.trashed_path.clone())),
             Err(e) => {
-                for (trashed, _, target) in moved.iter().rev() {
-                    let _ = rename_new(target, trashed);
+                let mut stuck = Vec::new();
+                for (target, trashed) in moved.iter().rev() {
+                    if let Err(error) = crate::safe_fs::rename_new(target, trashed) {
+                        stuck.push(format!("{}: {error}", target.display()));
+                    }
                 }
-                return Err(e);
+                if stuck.is_empty() {
+                    return Err(e);
+                }
+                bail!("{e:#}; items left outside Trash: {}", stuck.join(", "));
             }
         }
     }
-    for (_, info_path, _) in &moved {
-        let _ = fs::remove_file(info_path);
+    for plan in &plans {
+        let _ = fs::remove_file(&plan.info_path);
     }
-    Ok(moved.into_iter().map(|(_, _, target)| target).collect())
+    Ok(moved.into_iter().map(|(target, _)| target).collect())
 }
 
-pub fn restore_entry(entry: &Entry) -> Result<()> {
-    let info_path = find_info_for(&entry.path)?;
-    let meta = parse_info(&info_path)?;
-    let root = info_path
-        .parent()
-        .and_then(Path::parent)
-        .context("invalid Trash folder")?;
-    if let Some(volume) = volume_root(root) {
-        ensure_volume(root, volume, (entry.dev != 0).then_some(entry.dev))?;
+pub fn restore_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
+    let mut report = OpReport {
+        operation: "Undo Move to Trash".into(),
+        ..OpReport::default()
+    };
+    let total = items.len() as u64;
+    for item in items {
+        if !ctx.wait_here() {
+            report.cancelled = true;
+            break;
+        }
+        report_progress(ctx, "Restore", &item.trashed_path, report.items, total);
+        let restored = plan_restore(item).and_then(|plan| {
+            CopyRecord::track(&item.trashed_path, || commit_restore(&plan)).map(|r| (plan, r))
+        });
+        match restored {
+            Ok((plan, receipt)) => {
+                let _ = fs::remove_file(&plan.info_path);
+                let target = receipt.destination.clone();
+                report.receipts.push(receipt);
+                report.succeeded += 1;
+                report.items += 1;
+                report
+                    .moved
+                    .push((item.trashed_path.clone(), target.clone()));
+                report.created.push(target.clone());
+                report.restored.push(Restored {
+                    original: plan.target,
+                    target,
+                });
+            }
+            Err(e) => report
+                .failed
+                .push((item.trashed_path.clone(), format!("{e:#}"))),
+        }
     }
-    move_restored(&entry.path, &meta.path)?;
-    let _ = fs::remove_file(&info_path);
-    Ok(())
+    report
 }
 
-fn prepare_restore(item: &TrashItem) -> Result<(PathBuf, PathBuf)> {
+struct RestorePlan {
+    item: TrashItem,
+    info_path: PathBuf,
+    target: PathBuf,
+    device: u64,
+}
+
+fn plan_restore(item: &TrashItem) -> Result<RestorePlan> {
     let info_path = find_info_for(&item.trashed_path)?;
     let meta = parse_info(&info_path)?;
     let root = info_path
@@ -445,24 +526,114 @@ fn prepare_restore(item: &TrashItem) -> Result<(PathBuf, PathBuf)> {
     if let Some(volume) = volume_root(root) {
         ensure_volume(root, volume, item.volume_device)?;
     }
-    let target = move_restored(&item.trashed_path, &meta.path)?;
-    Ok((info_path, target))
+    let device = root
+        .metadata()
+        .context("the Trash on this volume is no longer available")?
+        .dev();
+    Ok(RestorePlan {
+        item: item.clone(),
+        info_path,
+        target: meta.path,
+        device,
+    })
 }
 
-fn move_restored(trashed: &Path, original: &Path) -> Result<PathBuf> {
+fn commit_restore(plan: &RestorePlan) -> Result<PathBuf> {
+    move_restored(&plan.item.trashed_path, &plan.target, Some(plan.device))
+}
+
+pub fn restore_entry(entry: &Entry) -> Result<(Restored, TrashItem)> {
+    let info_path = find_info_for(&entry.path)?;
+    let meta = parse_info(&info_path)?;
+    let root = info_path
+        .parent()
+        .and_then(Path::parent)
+        .context("invalid Trash folder")?;
+    if let Some(volume) = volume_root(root) {
+        ensure_volume(root, volume, (entry.dev != 0).then_some(entry.dev))?;
+    }
+    let device = root
+        .metadata()
+        .context("the Trash on this volume is no longer available")?
+        .dev();
+    let receipt = CopyRecord::track(&entry.path, || {
+        move_restored(&entry.path, &meta.path, Some(device))
+    })?;
+    let _ = fs::remove_file(&info_path);
+    let target = receipt.destination.clone();
+    Ok((
+        Restored {
+            original: meta.path,
+            target: target.clone(),
+        },
+        TrashItem {
+            trashed_path: entry.path.clone(),
+            info_path,
+            original_path: target,
+            deleted_at: None,
+            is_dir: entry.is_dir(),
+            size: entry.size,
+            volume_device: (entry.dev != 0).then_some(entry.dev),
+            receipt: Some(receipt),
+        },
+    ))
+}
+
+fn move_restored(trashed: &Path, original: &Path, device: Option<u64>) -> Result<PathBuf> {
+    use rustix::fs::{Mode, OFlags, RenameFlags, fstat, openat, renameat_with};
+    use rustix::io::Errno;
+
     create_parent_chain(original)?;
+    let source_parent = trashed.parent().context("not inside a Trash folder")?;
+    let target_parent = original.parent().context("original path has no parent")?;
+    let source_fd = openat(
+        rustix::fs::CWD,
+        source_parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let target_fd = open_dir_chain(target_parent)?;
+    if let Some(device) = device {
+        anyhow::ensure!(
+            fstat(&target_fd)?.st_dev == device,
+            "the original folder is on a different volume than its Trash"
+        );
+    }
+    let source_name = trashed.file_name().context("no Trash name")?;
     let mut last = anyhow::anyhow!("no free name to restore to");
     for _ in 0..32 {
         let target = crate::operations::unique_path(original);
-        match rename_new(trashed, &target) {
+        let name = target.file_name().context("invalid restore name")?;
+        match renameat_with(
+            &source_fd,
+            source_name,
+            &target_fd,
+            name,
+            RenameFlags::NOREPLACE,
+        ) {
             Ok(()) => return Ok(target),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e.into(),
+            Err(e) if e == Errno::EXIST => last = e.into(),
             Err(e) => {
                 return Err(e).with_context(|| format!("restoring {}", trashed.display()));
             }
         }
     }
     Err(last)
+}
+
+fn open_dir_chain(path: &Path) -> io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut fd = openat(CWD, Path::new("/"), flags, Mode::empty())?;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => fd = openat(&fd, name, flags, Mode::empty())?,
+            _ => return Err(io::Error::other("invalid original path")),
+        }
+    }
+    Ok(fd)
 }
 
 fn create_parent_chain(path: &Path) -> Result<()> {
@@ -513,18 +684,40 @@ pub fn delete_items(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
 }
 
 fn delete_items_in(roots: &[PathBuf], paths: &[PathBuf], ctx: &OpContext) -> OpReport {
+    delete_checked(roots, paths, ctx, |path| path, |_| Ok(()))
+}
+
+pub fn delete_confirmed(targets: &[DeleteTarget], ctx: &OpContext) -> OpReport {
+    delete_checked(
+        &all_trash_roots(),
+        targets,
+        ctx,
+        |target| &target.path,
+        DeleteTarget::verify,
+    )
+}
+
+fn delete_checked<T>(
+    roots: &[PathBuf],
+    targets: &[T],
+    ctx: &OpContext,
+    path_of: impl Fn(&T) -> &PathBuf,
+    verify: impl Fn(&T) -> Result<()>,
+) -> OpReport {
     let mut report = OpReport {
         operation: "Delete".into(),
         ..OpReport::default()
     };
-    let total = paths.len() as u64;
-    for path in paths {
+    let total = targets.len() as u64;
+    let mounts = removal_mounts();
+    for target in targets {
+        let path = path_of(target);
         if !ctx.wait_here() {
             report.cancelled = true;
             break;
         }
         report_progress(ctx, "Delete", path, report.items, total);
-        match remove_trashed(roots, path) {
+        match verify(target).and_then(|_| remove_trashed(roots, path, &mounts)) {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
@@ -551,6 +744,7 @@ fn empty_in(roots: &[PathBuf], ctx: &OpContext) -> OpReport {
         };
         work.extend(read.flatten().map(|e| e.path()));
     }
+    let mounts = removal_mounts();
     let total = work.len() as u64;
     for path in &work {
         if !ctx.wait_here() {
@@ -558,7 +752,7 @@ fn empty_in(roots: &[PathBuf], ctx: &OpContext) -> OpReport {
             return report;
         }
         report_progress(ctx, "Empty Trash", path, report.items, total);
-        match remove_trashed(roots, path) {
+        match remove_trashed(roots, path, &mounts) {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
@@ -585,7 +779,16 @@ fn report_progress(ctx: &OpContext, operation: &str, current: &Path, done: u64, 
     });
 }
 
-fn locate_trashed(roots: &[PathBuf], path: &Path) -> Result<(PathBuf, OsString)> {
+struct TrashedPath {
+    root: PathBuf,
+    name: OsString,
+    target: PathBuf,
+    files: rustix::fd::OwnedFd,
+}
+
+fn locate_trashed(roots: &[PathBuf], path: &Path) -> Result<TrashedPath> {
+    use rustix::fs::{Mode, OFlags, openat};
+
     let outside = || anyhow::anyhow!("not inside Trash");
     if !path.is_absolute()
         || path
@@ -600,61 +803,214 @@ fn locate_trashed(roots: &[PathBuf], path: &Path) -> Result<(PathBuf, OsString)>
         return Err(outside());
     }
     let files = fs::canonicalize(files).map_err(|_| outside())?;
-    roots
+    let root = roots
         .iter()
         .find(|root| fs::canonicalize(root.join(FILES_DIR)).is_ok_and(|c| c == files))
-        .map(|root| (root.clone(), name.to_os_string()))
-        .ok_or_else(outside)
+        .ok_or_else(outside)?;
+    let fd = openat(
+        rustix::fs::CWD,
+        &files,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| outside())?;
+    Ok(TrashedPath {
+        root: root.clone(),
+        name: name.to_os_string(),
+        target: root.join(FILES_DIR).join(name),
+        files: fd,
+    })
 }
 
-fn remove_trashed(roots: &[PathBuf], path: &Path) -> Result<()> {
-    let (root, name) = locate_trashed(roots, path)?;
-    let target = root.join(FILES_DIR).join(&name);
-    remove_ignoring_missing(&target)
-        .with_context(|| format!("could not remove {}", name.to_string_lossy()))?;
-    match fs::remove_file(root.join(INFO_DIR).join(info_file_name(&name))) {
+fn remove_trashed(roots: &[PathBuf], path: &Path, mounts: &[PathBuf]) -> Result<()> {
+    let located = locate_trashed(roots, path)?;
+    remove_in(&located.files, &located.name, &located.target, mounts)
+        .with_context(|| format!("could not remove {}", located.name.to_string_lossy()))?;
+    match fs::remove_file(
+        located
+            .root
+            .join(INFO_DIR)
+            .join(info_file_name(&located.name)),
+    ) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    forget_directory_size(&root, &name);
+    forget_directory_size(&located.root, &located.name);
     Ok(())
 }
 
-fn remove_ignoring_missing(path: &Path) -> io::Result<()> {
-    let meta = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+fn removal_mounts() -> Vec<PathBuf> {
+    let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
     };
-    let result = if meta.is_dir() {
-        crate::mounts::check_unmounted(path)?;
-        fs::remove_dir_all(path).or_else(|e| {
-            if e.kind() != io::ErrorKind::PermissionDenied {
-                return Err(e);
-            }
-            make_removable(path);
-            fs::remove_dir_all(path)
+    text.lines()
+        .filter_map(|line| {
+            line.split(' ')
+                .nth(4)
+                .map(|mount| crate::mounts::decode_mount(mount.as_bytes()))
         })
-    } else {
-        fs::remove_file(path)
+        .collect()
+}
+
+fn mounted_subtree<'a>(path: &Path, mounts: &'a [PathBuf]) -> Option<&'a Path> {
+    mounts
+        .iter()
+        .map(PathBuf::as_path)
+        .find(|mount| *mount == path || mount.starts_with(path))
+}
+
+#[cfg(test)]
+fn remove_ignoring_missing(path: &Path, mounts: &[PathBuf]) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("cannot delete a filesystem root"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("invalid Trash folder"))?;
+    let parent_fd = openat(
+        rustix::fs::CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    remove_in(&parent_fd, name, path, mounts)
+}
+
+fn remove_in(
+    dir: &rustix::fd::OwnedFd,
+    name: &OsStr,
+    path: &Path,
+    mounts: &[PathBuf],
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    use rustix::io::Errno;
+
+    let meta = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(meta) => meta,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
     };
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
+    if FileType::from_raw_mode(meta.st_mode) != FileType::Directory {
+        return unlink_at(dir, name, AtFlags::empty());
+    }
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(mount) = mounted_subtree(&resolved, mounts) {
+        return Err(io::Error::other(format!(
+            "unmount {} before deleting this folder",
+            mount.display()
+        )));
+    }
+    let fd = open_dir_at(dir, name)?;
+    let device = rustix::fs::fstat(&fd)?.st_dev;
+    let mount = mount_id(&fd);
+    remove_children(&fd, device, mount, path, mounts)?;
+    unlink_at(dir, name, AtFlags::REMOVEDIR)
+}
+
+fn unlink_at(
+    dir: &rustix::fd::OwnedFd,
+    name: &OsStr,
+    flags: rustix::fs::AtFlags,
+) -> io::Result<()> {
+    use rustix::fs::{Mode, fchmod, unlinkat};
+    use rustix::io::Errno;
+
+    match unlinkat(dir, name, flags) {
+        Err(e) if e == Errno::ACCESS || e == Errno::PERM => {
+            fchmod(dir, Mode::RWXU)?;
+            Ok(unlinkat(dir, name, flags)?)
+        }
+        other => Ok(other?),
     }
 }
 
-fn make_removable(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if fs::set_permissions(dir, fs::Permissions::from_mode(REMOVABLE_DIR_MODE)).is_err() {
-        return;
+fn open_dir_at(parent: &rustix::fd::OwnedFd, name: &OsStr) -> io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{AtFlags, Mode, OFlags, chmodat, openat};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(parent, name, flags, Mode::empty()) {
+        Err(e) if e == Errno::ACCESS || e == Errno::PERM => {
+            chmodat(parent, name, Mode::RWXU, AtFlags::empty())?;
+            Ok(openat(parent, name, flags, Mode::empty())?)
+        }
+        other => Ok(other?),
     }
-    let Ok(read) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in read.flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            make_removable(&entry.path());
+}
+
+fn mount_id(fd: &rustix::fd::OwnedFd) -> Option<u64> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+
+    match statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID) {
+        Ok(stat) if stat.stx_mask & StatxFlags::MNT_ID.bits() != 0 => Some(stat.stx_mnt_id),
+        _ => None,
+    }
+}
+
+fn remove_children(
+    dir: &rustix::fd::OwnedFd,
+    device: u64,
+    mount: Option<u64>,
+    path: &Path,
+    mounts: &[PathBuf],
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, statat};
+    use rustix::io::Errno;
+
+    let mut entries = Dir::read_from(dir)?;
+    loop {
+        let Some(entry) = entries.next() else {
+            return Ok(());
+        };
+        let entry = entry?;
+        let name = entry.file_name();
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let name = OsStr::from_bytes(bytes);
+        let child = path.join(name);
+        if let Some(mount) = mounted_subtree(&child, mounts) {
+            return Err(io::Error::other(format!(
+                "unmount {} before deleting this folder",
+                mount.display()
+            )));
+        }
+        let meta = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(meta) => meta,
+            Err(Errno::NOENT) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if FileType::from_raw_mode(meta.st_mode) == FileType::Directory {
+            let fd = match open_dir_at(dir, name) {
+                Ok(fd) => fd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if rustix::fs::fstat(&fd)?.st_dev != device
+                || mount_id(&fd)
+                    .zip(mount)
+                    .is_some_and(|(child, root)| child != root)
+            {
+                return Err(io::Error::other(format!(
+                    "{} crosses a mounted volume",
+                    child.display()
+                )));
+            }
+            remove_children(&fd, device, mount, &child, mounts)?;
+            match unlink_at(dir, name, AtFlags::REMOVEDIR) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                Ok(()) => {}
+            }
+        } else {
+            match unlink_at(dir, name, AtFlags::empty()) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                Ok(()) => {}
+            }
         }
     }
 }
@@ -666,6 +1022,15 @@ fn purge_orphan_infos(root: &Path) -> usize {
     };
     let mut removed = 0;
     for entry in read.flatten() {
+        let fresh = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age < ORPHAN_GRACE);
+        if fresh {
+            continue;
+        }
         let file_name = entry.file_name();
         let file_name = file_name.as_bytes();
         let stem = file_name
@@ -904,6 +1269,170 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_restore_reports_moved_items_and_keeps_the_rest_trashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trash");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("info")).unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        fs::write(&first, "one").unwrap();
+        fs::write(&second, "two").unwrap();
+        let first = trash_one_at(&first, &root).unwrap();
+        let second = trash_one_at(&second, &root).unwrap();
+        fs::remove_file(&second.info_path).unwrap();
+        let report = restore_items(&[first.clone(), second.clone()], &OpContext::default());
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.items, 1);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.created, [dir.path().join("first")]);
+        assert_eq!(
+            report.moved,
+            [(first.trashed_path.clone(), dir.path().join("first"))]
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("first")).unwrap(), "one");
+        assert!(second.trashed_path.exists());
+        assert!(!dir.path().join("second").exists());
+    }
+
+    #[test]
+    fn a_restore_that_cannot_recreate_its_folder_keeps_the_item_trashed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trash");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("info")).unwrap();
+        let folder = dir.path().join("Documents");
+        fs::create_dir(&folder).unwrap();
+        let source = folder.join("note.txt");
+        fs::write(&source, "data").unwrap();
+        let item = trash_one_at(&source, &root).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+        let report = restore_items(std::slice::from_ref(&item), &OpContext::default());
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.failed.len(), 1);
+        assert!(item.trashed_path.exists());
+        assert!(item.info_path.exists());
+        assert!(!source.exists());
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_failed_bulk_restore_returns_moved_items_to_the_trash() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trash");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("info")).unwrap();
+        let open = dir.path().join("open");
+        let locked = dir.path().join("locked");
+        fs::create_dir(&open).unwrap();
+        fs::create_dir(&locked).unwrap();
+        let first = open.join("first");
+        let second = locked.join("second");
+        fs::write(&first, "one").unwrap();
+        fs::write(&second, "two").unwrap();
+        let first = trash_one_at(&first, &root).unwrap();
+        let second = trash_one_at(&second, &root).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(restore(&[first.clone(), second.clone()]).is_err());
+        assert!(first.trashed_path.exists());
+        assert!(second.trashed_path.exists());
+        assert!(first.info_path.exists());
+        assert!(second.info_path.exists());
+        assert!(!open.join("first").exists());
+        assert!(!locked.join("second").exists());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_restore_moves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trash");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("info")).unwrap();
+        let source = dir.path().join("note.txt");
+        fs::write(&source, "data").unwrap();
+        let item = trash_one_at(&source, &root).unwrap();
+        let ctx = OpContext::default();
+        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let report = restore_items(std::slice::from_ref(&item), &ctx);
+        assert!(report.cancelled);
+        assert!(report.created.is_empty());
+        assert!(item.trashed_path.exists());
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn cancelled_trash_stops_before_the_first_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("note.txt");
+        fs::write(&source, "data").unwrap();
+        let ctx = OpContext::default();
+        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let report = trash_paths(std::slice::from_ref(&source), &ctx);
+        assert!(report.cancelled);
+        assert!(report.trashed.is_empty());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "data");
+    }
+
+    #[test]
+    fn restore_refuses_an_original_folder_that_changed_volumes() {
+        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let (dir, root, _roots) = fixture();
+        let trashed = root.join("files/note.txt");
+        fs::write(&trashed, "data").unwrap();
+        add_info_at(&root, "note.txt", &other.path().join("note.txt"));
+        let item = TrashItem {
+            trashed_path: trashed.clone(),
+            info_path: root.join("info/note.txt.trashinfo"),
+            original_path: dir.path().join("note.txt"),
+            deleted_at: None,
+            is_dir: false,
+            size: 4,
+            volume_device: None,
+            receipt: None,
+        };
+        let error = restore(std::slice::from_ref(&item)).unwrap_err();
+        assert!(error.to_string().contains("different volume"), "{error}");
+        assert!(trashed.exists());
+        assert!(!other.path().join("note.txt").exists());
+    }
+
+    #[test]
+    fn restoring_never_replaces_or_follows_a_link_at_the_original_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trash");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("info")).unwrap();
+        let source = dir.path().join("note.txt");
+        fs::write(&source, "old").unwrap();
+        let item = trash_one_at(&source, &root).unwrap();
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, &source).unwrap();
+        let expected = crate::operations::unique_path(&source);
+        assert!(restore_items(&[item], &OpContext::default()).ok());
+        assert!(source.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&expected).unwrap(), "old");
+    }
+
+    #[test]
+    fn trash_info_dates_with_fractional_seconds_are_read() {
+        let (_dir, root, _roots) = fixture();
+        let info = root.join("info/note.trashinfo");
+        fs::write(
+            &info,
+            "[Trash Info]\nPath=/tmp/note\nDeletionDate=2024-01-01T00:00:00.123\n",
+        )
+        .unwrap();
+        assert!(parse_info(&info).unwrap().deleted_at.is_some());
+    }
+
+    #[test]
     fn trash_info_keeps_non_utf8_names_intact() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Trash");
@@ -916,6 +1445,51 @@ mod tests {
         assert!(info.windows(3).any(|window| window == b"%FF"));
         restore(&[item]).unwrap();
         assert_eq!(fs::read_to_string(&source).unwrap(), "bytes");
+    }
+
+    #[test]
+    fn a_trash_that_cannot_write_its_info_file_leaves_the_source_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, root, _roots) = fixture();
+        let source = dir.path().join("note.txt");
+        fs::write(&source, "data").unwrap();
+        fs::set_permissions(root.join("info"), fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(trash_one_at(&source, &root).is_err());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "data");
+        assert!(names(&root.join("files")).is_empty());
+        assert!(names(&root.join("info")).is_empty());
+        fs::set_permissions(root.join("info"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_trash_that_cannot_move_the_item_removes_its_new_info_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, root, _roots) = fixture();
+        let source = dir.path().join("note.txt");
+        fs::write(&source, "data").unwrap();
+        fs::set_permissions(root.join("files"), fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(trash_one_at(&source, &root).is_err());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "data");
+        assert!(names(&root.join("files")).is_empty());
+        assert!(names(&root.join("info")).is_empty());
+        fs::set_permissions(root.join("files"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_taken_trash_name_is_skipped_without_touching_its_info() {
+        let (dir, root, _roots) = fixture();
+        let source = dir.path().join("note.txt");
+        fs::write(&source, "new").unwrap();
+        let stale = root.join("info/note.txt.trashinfo");
+        fs::write(&stale, "[Trash Info]\nPath=/elsewhere\n").unwrap();
+        let item = trash_one_at(&source, &root).unwrap();
+        assert_eq!(item.trashed_path, root.join("files/note.txt.2"));
+        assert_eq!(item.info_path, root.join("info/note.txt.2.trashinfo"));
+        assert_eq!(
+            fs::read_to_string(&stale).unwrap(),
+            "[Trash Info]\nPath=/elsewhere\n"
+        );
+        assert_eq!(fs::read_to_string(item.trashed_path).unwrap(), "new");
     }
 
     #[test]
@@ -993,11 +1567,24 @@ mod tests {
     }
 
     fn add_info(root: &Path, name: &str) {
+        add_info_at(root, name, Path::new("/tmp/x"));
+    }
+
+    fn add_info_at(root: &Path, name: &str, original: &Path) {
         fs::write(
             root.join("info").join(format!("{name}.trashinfo")),
-            "[Trash Info]\nPath=/tmp/x\nDeletionDate=2024-01-01T00:00:00\n",
+            format!(
+                "[Trash Info]\nPath={}\nDeletionDate=2024-01-01T00:00:00\n",
+                original.display()
+            ),
         )
         .unwrap();
+    }
+
+    fn backdate(path: &Path) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -1006,6 +1593,29 @@ mod tests {
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn confirmed_deletion_spares_new_arrivals_and_replacements() {
+        let (dir, root, roots) = fixture();
+        let path = root.join("files/first");
+        fs::write(&path, "first").unwrap();
+        add_info(&root, "first");
+        let target = DeleteTarget::local(path.clone()).unwrap();
+        fs::rename(&path, dir.path().join("elsewhere")).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        fs::write(root.join("files/later"), "new").unwrap();
+        let report = delete_checked(
+            &roots,
+            &[target],
+            &OpContext::default(),
+            |target| &target.path,
+            DeleteTarget::verify,
+        );
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert!(root.join("info/first.trashinfo").exists());
+        assert!(root.join("files/later").exists());
     }
 
     #[test]
@@ -1089,6 +1699,8 @@ mod tests {
         fs::write(root.join("files/no-info"), "n").unwrap();
         add_info(&root, "orphan");
         fs::write(root.join("info/half.trashinfo.tmp"), "").unwrap();
+        backdate(&root.join("info/orphan.trashinfo"));
+        backdate(&root.join("info/half.trashinfo.tmp"));
         fs::write(root.join("directorysizes"), "5 1 d\n").unwrap();
         let report = empty_in(&roots, &OpContext::default());
         assert!(report.ok());
@@ -1096,6 +1708,15 @@ mod tests {
         assert!(names(&root.join("info")).is_empty());
         assert!(root.join("files").is_dir() && root.join("info").is_dir());
         assert!(!root.join("directorysizes").exists());
+    }
+
+    #[test]
+    fn empty_keeps_a_fresh_orphan_info_from_a_trash_in_progress() {
+        let (_dir, root, roots) = fixture();
+        add_info(&root, "pending");
+        let report = empty_in(&roots, &OpContext::default());
+        assert!(report.ok());
+        assert_eq!(names(&root.join("info")), ["pending.trashinfo"]);
     }
 
     #[test]
@@ -1154,5 +1775,74 @@ mod tests {
         let report = delete_items_in(&roots, std::slice::from_ref(&locked), &OpContext::default());
         assert!(report.ok(), "{:?}", report.failed);
         assert!(locked.symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn removing_a_folder_refuses_to_cross_a_mounted_subtree() {
+        let (_dir, root, _roots) = fixture();
+        let folder = root.join("files/folder");
+        fs::create_dir_all(folder.join("volume")).unwrap();
+        fs::write(folder.join("volume/keep"), "keep").unwrap();
+        let mounts = vec![folder.join("volume")];
+        let error = remove_ignoring_missing(&folder, &mounts).unwrap_err();
+        assert!(error.to_string().contains("unmount"), "{error}");
+        assert_eq!(
+            fs::read_to_string(folder.join("volume/keep")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[test]
+    fn a_trash_folder_swapped_for_a_link_is_not_followed() {
+        use rustix::fs::{Mode, OFlags};
+
+        let (dir, root, _roots) = fixture();
+        let victim = dir.path().join("victim");
+        fs::create_dir(&victim).unwrap();
+        fs::write(victim.join("keep"), "keep").unwrap();
+        fs::write(root.join("files/item"), "data").unwrap();
+        let files = rustix::fs::openat(
+            rustix::fs::CWD,
+            root.join("files"),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        fs::rename(root.join("files"), root.join("files-real")).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("files")).unwrap();
+        let target = root.join("files/item");
+        remove_in(&files, OsStr::new("item"), &target, &[]).unwrap();
+        assert!(!root.join("files-real/item").exists());
+        assert_eq!(fs::read_to_string(victim.join("keep")).unwrap(), "keep");
+        assert!(!victim.join("item").exists());
+    }
+
+    #[test]
+    fn only_mounts_inside_an_item_count_as_crossings() {
+        let item = Path::new("/home/me/.local/share/Trash/files/item");
+        let inside = Path::new("/home/me/.local/share/Trash/files/item/volume");
+        let sibling = Path::new("/home/me/.local/share/Trash/files/other");
+        let mounts = vec![inside.to_path_buf(), sibling.to_path_buf()];
+        assert_eq!(mounted_subtree(item, &mounts), Some(inside));
+        assert_eq!(mounted_subtree(sibling, &mounts), Some(sibling));
+        assert_eq!(mounted_subtree(Path::new("/srv"), &mounts), None);
+    }
+
+    #[test]
+    fn removing_nested_links_never_reaches_their_targets() {
+        let (dir, root, _roots) = fixture();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(outside.join("deep")).unwrap();
+        fs::write(outside.join("deep/keep.txt"), "keep").unwrap();
+        let folder = root.join("files/folder");
+        fs::create_dir_all(folder.join("a/b")).unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("a/b/link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("deep/keep.txt"), folder.join("a/file")).unwrap();
+        remove_ignoring_missing(&folder, &[]).unwrap();
+        assert!(folder.symlink_metadata().is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("deep/keep.txt")).unwrap(),
+            "keep"
+        );
     }
 }
