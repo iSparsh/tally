@@ -2773,6 +2773,24 @@ mod tests {
         rt.state
     }
 
+    fn toolbar_new_folder_enabled(folder: &Path) -> bool {
+        let mut ui = folder_ui(folder);
+        ui.window_size = [1280.0, 800.0];
+        ui.last_frame_size = [1280.0, 800.0];
+        let mut rt = rune::Runtime::new(
+            ui,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some("New folder"))
+            .expect("toolbar has a New folder button")
+            .focusable
+    }
+
     #[test]
     fn a_locked_folder_disables_every_way_to_write_into_it() {
         use std::os::unix::fs::PermissionsExt;
@@ -2813,6 +2831,7 @@ mod tests {
                 let ui = click_background_menu(folder, label);
                 assert_eq!(ui.inline_edit.is_some(), writable, "{label} in {folder:?}");
             }
+            assert_eq!(toolbar_new_folder_enabled(folder), writable, "{folder:?}");
         }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     }

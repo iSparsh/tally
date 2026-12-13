@@ -155,6 +155,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .variant(IconButtonVariant::GhostMuted)
                             .help("New folder")
                             .shortcut("Ctrl+Shift+N")
+                            .disabled(!actions::command_allowed(s, "new-folder"))
                             .on_press(|s: &mut Ui| actions::new_folder(s))
                             .build(k),
                     )
