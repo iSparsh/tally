@@ -4638,6 +4638,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tally-tear-history"
+version = "0.1.0-alpha.3"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tally-core",
+ "tear-host",
+ "tempfile",
+]
+
+[[package]]
 name = "tar"
 version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4653,6 +4665,26 @@ name = "target-lexicon"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
+
+[[package]]
+name = "tear-host"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=ddecb8dcef31f320f67fc771985454e550497307#ddecb8dcef31f320f67fc771985454e550497307"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tear-protocol",
+]
+
+[[package]]
+name = "tear-protocol"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=ddecb8dcef31f320f67fc771985454e550497307#ddecb8dcef31f320f67fc771985454e550497307"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "tempfile"
