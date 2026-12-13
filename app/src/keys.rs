@@ -1111,3 +1111,6 @@ pub(crate) mod tests {
         assert!(f.rt.state.open_with_filter.text.is_empty());
     }
 }
+
+#[cfg(test)]
+mod focus_pbt;
