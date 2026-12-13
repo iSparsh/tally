@@ -224,7 +224,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
         .min_width(MENU_MIN_WIDTH)
         .on_close_tx(|s: &mut Ui, tx: &mut Tx| {
             close_display(s);
-            tx.blur();
+            crate::keys::back_to_pane(s, tx);
         })
         .group_label("View");
     for (view, label, id) in [
@@ -366,7 +366,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_width(MENU_MIN_WIDTH)
         .on_close_tx(|s: &mut Ui, tx: &mut Tx| {
             s.menus.main_open = false;
-            tx.blur();
+            crate::keys::back_to_pane(s, tx);
         });
     if s.chooser.is_none() {
         menu = menu

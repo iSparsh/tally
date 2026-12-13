@@ -7,9 +7,10 @@ use crate::state::{CursorMove, FocusArea, Ui, pane_focus_key};
 pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.surface_conflict();
     let was_open = s.overlay_open();
+    let pane = s.pane().id;
     let handled = route(s, ev, tx);
     let open = s.overlay_open();
-    if was_open && !open && returns_to_pane(s) {
+    if (was_open || pane != s.pane().id) && !open && returns_to_pane(s) {
         tx.focus(pane_focus_key(s.pane().id), true);
     }
     s.overlay_was_open = open;

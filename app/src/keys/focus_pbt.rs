@@ -680,7 +680,6 @@ fn focus_routing_renders_dark_and_light_frames() {
 }
 
 #[test]
-#[ignore = "Known F6 leaves rendered focus on inactive split pane, see #19"]
 fn pbt_f6_moves_rendered_focus_to_the_active_split_pane() {
     crate::isolated_test::run(
         "keys::focus_pbt::pbt_f6_moves_rendered_focus_to_the_active_split_pane",
@@ -705,7 +704,6 @@ fn pbt_f6_moves_rendered_focus_to_the_active_split_pane() {
 }
 
 #[test]
-#[ignore = "Known Ctrl+Tab moves rendered focus to toolbar instead of active pane, see #19"]
 fn pbt_ctrl_tab_moves_rendered_focus_to_the_active_tab_pane() {
     crate::isolated_test::run(
         "keys::focus_pbt::pbt_ctrl_tab_moves_rendered_focus_to_the_active_tab_pane",
@@ -731,7 +729,6 @@ fn pbt_ctrl_tab_moves_rendered_focus_to_the_active_tab_pane() {
 }
 
 #[test]
-#[ignore = "Known toolbar menu Escape blurs focus instead of returning to pane, see #19"]
 fn pbt_escape_from_menus_returns_rendered_focus_to_intended_pane() {
     crate::isolated_test::run(
         "keys::focus_pbt::pbt_escape_from_menus_returns_rendered_focus_to_intended_pane",
@@ -753,7 +750,6 @@ fn pbt_escape_from_menus_returns_rendered_focus_to_intended_pane() {
 }
 
 #[test]
-#[ignore = "Known Display menu Escape blurs focus instead of returning to pane, see #19"]
 fn pbt_escape_from_display_menu_returns_rendered_focus_to_intended_pane() {
     crate::isolated_test::run(
         "keys::focus_pbt::pbt_escape_from_display_menu_returns_rendered_focus_to_intended_pane",
@@ -778,7 +774,6 @@ fn pbt_escape_from_display_menu_returns_rendered_focus_to_intended_pane() {
 }
 
 #[test]
-#[ignore = "Ctrl+Tab sends Space to the preview toggle, see #19"]
 fn space_after_switching_tabs_opens_quick_look_for_the_new_selection() {
     crate::isolated_test::run(
         "keys::focus_pbt::space_after_switching_tabs_opens_quick_look_for_the_new_selection",
