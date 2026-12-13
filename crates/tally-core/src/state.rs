@@ -92,7 +92,37 @@ impl State {
         let Ok(text) = std::fs::read_to_string(path) else {
             return State::default();
         };
-        toml::from_str(&text).unwrap_or_default()
+        toml::from_str::<State>(&text)
+            .unwrap_or_default()
+            .without_passwords()
+    }
+
+    fn without_passwords(mut self) -> Self {
+        let clean = |uri: &str| crate::remote::prompt_location(uri);
+        let mut seen = std::collections::HashSet::new();
+        self.recent_locations = self
+            .recent_locations
+            .iter()
+            .map(|uri| clean(uri))
+            .filter(|uri| seen.insert(uri.clone()))
+            .collect();
+        self.recent_visits = std::mem::take(&mut self.recent_visits)
+            .into_iter()
+            .map(|(uri, at)| (clean(&uri), at))
+            .collect();
+        self.folder_views = std::mem::take(&mut self.folder_views)
+            .into_iter()
+            .map(|(uri, view)| (clean(&uri), view))
+            .collect();
+        self.last_chooser_folder = self.last_chooser_folder.as_deref().map(clean);
+        if let Some(window) = &mut self.last_window {
+            for tab in &mut window.tabs {
+                for pane in &mut tab.panes {
+                    *pane = clean(pane);
+                }
+            }
+        }
+        self
     }
 
     pub fn save(&self) {
@@ -188,5 +218,48 @@ mod tests {
         let loaded = State::load_from(&path);
         assert_eq!(loaded.recent_locations.len(), 1);
         assert!(loaded.folder_view(&Location::home()).unwrap().show_hidden);
+    }
+
+    #[test]
+    fn saved_passwords_are_dropped_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.toml");
+        let mut state = State {
+            recent_locations: vec![
+                "sftp://me:CANARY@host/a@b".into(),
+                "sftp://me@host/a@b".into(),
+                "sftp://u:CANARY/w@host".into(),
+                "file:///tmp/a@b".into(),
+            ],
+            last_chooser_folder: Some("smb://me:CANARY@nas/share".into()),
+            last_window: Some(SavedWindow {
+                tabs: vec![SavedTab {
+                    panes: vec!["sftp://u:CANARY/w@host/x".into()],
+                    active_pane: 0,
+                    split: None,
+                }],
+                active_tab: 0,
+            }),
+            ..State::default()
+        };
+        state
+            .recent_visits
+            .insert("sftp://me:CANARY@host/a@b".into(), 1);
+        state
+            .folder_views
+            .insert("sftp://u:CANARY/w@host".into(), FolderView::default());
+        state.save_to(&path).unwrap();
+        let loaded = State::load_from(&path);
+        loaded.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("CANARY"), "{text}");
+        assert_eq!(
+            loaded.recent_locations,
+            ["sftp://me@host/a@b", "sftp://", "file:///tmp/a@b"]
+        );
+        assert_eq!(
+            loaded.last_chooser_folder.as_deref(),
+            Some("smb://me@nas/share")
+        );
     }
 }
