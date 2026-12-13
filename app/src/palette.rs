@@ -481,6 +481,7 @@ fn search_root(s: &Ui, scope: PaletteSearch) -> Option<PathBuf> {
 }
 
 fn restart_files(s: &mut Ui) {
+    let window = s.id;
     let near = s.pane().location.native_path().map(Path::to_path_buf);
     let Some(palette) = s.palette.as_mut() else {
         return;
@@ -488,17 +489,19 @@ fn restart_files(s: &mut Ui) {
     let query = palette.edit.text.trim().to_lowercase();
     let scope = palette.scope;
     let searching = palette.mode == PaletteMode::Search;
-    palette.generation = palette.generation.wrapping_add(1).max(1);
+    palette.generation =
+        crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let generation = palette.generation;
     palette.files.clear();
     palette.files_done = true;
     palette.files_loading = false;
     palette.searched.clear();
     if !searching || query.chars().count() < 2 {
-        s.services.cancel_palette_search();
+        s.services.cancel_palette_search(window);
         return;
     }
     let Some(root) = search_root(s, scope) else {
+        s.services.cancel_palette_search(window);
         return;
     };
     let Some(palette) = s.palette.as_mut() else {
@@ -529,7 +532,6 @@ fn restart_files(s: &mut Ui) {
         priority: near.into_iter().collect(),
         respect_ignore: true,
     };
-    let window = s.id;
     s.services
         .start_palette_search(window, generation, root, query, opts);
 }
@@ -567,7 +569,7 @@ pub fn set_mode(s: &mut Ui, mode: PaletteMode) {
 }
 
 pub fn close(s: &mut Ui, _tx: &mut Tx) {
-    s.services.cancel_palette_search();
+    s.services.cancel_palette_search(s.id);
     s.palette = None;
 }
 
@@ -621,7 +623,7 @@ fn drag_source(backing: Color, path: PathBuf) -> impl Fn(&Ui) -> Option<rune::Dr
 }
 
 fn close_on_drag(s: &mut Ui, _: &mut Tx) {
-    s.services.cancel_palette_search();
+    s.services.cancel_palette_search(s.id);
     s.palette = None;
 }
 

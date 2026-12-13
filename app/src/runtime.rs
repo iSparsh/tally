@@ -249,6 +249,8 @@ fn handle_event(
                 .map(|path| path.to_path_buf());
             if let Some(palette) = s.palette.as_mut()
                 && palette.generation == generation
+                && palette.mode == crate::palette::PaletteMode::Search
+                && !palette.searched.is_empty()
             {
                 match event {
                     tally_core::search::SearchEvent::Batch(mut entries) => {
@@ -1144,7 +1146,9 @@ mod search_tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime, Tx};
     use tally_core::config::TypingMode;
     use tally_core::location::Location;
+    use tally_core::search::SearchEvent;
 
+    use crate::services::Event;
     use crate::state::Ui;
 
     const ISOLATED_ENV: &str = "TALLY_SEARCH_TEST_ISOLATED";
@@ -1507,6 +1511,210 @@ mod search_tests {
                 assert!(rt.state.pane().search_backup.is_none());
                 assert_eq!(rt.state.pane().filter, None);
                 assert_eq!(entry_names(&rt.state), vec!["alpha.txt", "beta.txt", "sub"]);
+            },
+        );
+    }
+
+    fn ctrl() -> Mods {
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        }
+    }
+
+    #[test]
+    fn late_palette_batch_done_and_failed_are_ignored_across_reopen() {
+        run_isolated(
+            "runtime::search_tests::late_palette_batch_done_and_failed_are_ignored_across_reopen",
+            || {
+                let home = home_dir();
+                write_file(&home.join("alpha_one.txt"));
+                write_file(&home.join("bravo_two.txt"));
+
+                let mut rt = make_runtime(home.clone(), true);
+                let mut now = 0.0;
+                pump_until(&mut rt, &mut now, |s| !s.pane().loading);
+
+                rt.poll = None;
+                rt.key(KeyEvent {
+                    key: Key::Command('p'),
+                    mods: ctrl(),
+                });
+                now += 0.05;
+                rt.frame(now);
+                assert!(rt.state.palette.is_some());
+
+                type_text(&mut rt, &mut now, "alpha");
+                let first_gen = rt.state.palette.as_ref().unwrap().generation;
+                assert!(first_gen > 0);
+                let first_ctrl = rt
+                    .state
+                    .services
+                    .palette_search_control(rt.state.id)
+                    .unwrap();
+
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut captured_batch: Option<Event> = None;
+                let mut captured_done: Option<Event> = None;
+                while captured_batch.is_none() || captured_done.is_none() {
+                    for ev in rt.state.services.drain(rt.state.id) {
+                        if let Event::PaletteSearch {
+                            generation,
+                            ref event,
+                        } = ev
+                            && generation == first_gen
+                        {
+                            match event {
+                                SearchEvent::Batch(entries) if !entries.is_empty() => {
+                                    captured_batch = Some(ev);
+                                }
+                                SearchEvent::Done { .. } => {
+                                    captured_done = Some(ev);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if captured_batch.is_some() && captured_done.is_some() {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for session-1 palette events"
+                    );
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+
+                rt.key(KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                });
+                now += 0.05;
+                rt.frame(now);
+                assert!(rt.state.palette.is_none());
+                assert!(first_ctrl.cancelled());
+
+                rt.key(KeyEvent {
+                    key: Key::Command('p'),
+                    mods: ctrl(),
+                });
+                now += 0.05;
+                rt.frame(now);
+                assert!(rt.state.palette.is_some());
+                assert_eq!(rt.state.palette.as_ref().unwrap().generation, 0);
+
+                type_text(&mut rt, &mut now, "zzqqq");
+                let second_gen = rt.state.palette.as_ref().unwrap().generation;
+                assert!(second_gen > first_gen);
+                assert!(rt.state.palette.as_ref().unwrap().files_loading);
+                assert!(!rt.state.palette.as_ref().unwrap().files_done);
+
+                rt.update(|s, tx| {
+                    let mut sizes = std::collections::HashMap::new();
+                    super::handle_event(s, captured_batch.unwrap(), tx, &mut sizes);
+                    super::handle_event(s, captured_done.unwrap(), tx, &mut sizes);
+                    super::handle_event(
+                        s,
+                        Event::PaletteSearch {
+                            generation: first_gen,
+                            event: SearchEvent::Failed("stale error".into()),
+                        },
+                        tx,
+                        &mut sizes,
+                    );
+                });
+                now += 0.05;
+                rt.frame(now);
+
+                let palette = rt.state.palette.as_ref().unwrap();
+                assert!(palette.files.is_empty());
+                assert!(palette.files_loading);
+                assert!(!palette.files_done);
+                let keys: Vec<String> = rt
+                    .elements()
+                    .into_iter()
+                    .filter_map(|e| e.key)
+                    .filter(|k| k.starts_with("palette-file-") || k == "palette-searching")
+                    .collect();
+                assert_eq!(keys, vec!["palette-searching"]);
+            },
+        );
+    }
+
+    #[test]
+    fn palette_and_pane_search_cancellation_are_isolated_per_window_including_detach() {
+        run_isolated(
+            "runtime::search_tests::palette_and_pane_search_cancellation_are_isolated_per_window_including_detach",
+            || {
+                let home = home_dir();
+                write_file(&home.join("alpha_one.txt"));
+                write_file(&home.join("bravo_two.txt"));
+
+                let mut rt_a = make_runtime(home.clone(), true);
+                let mut rt_b = make_runtime(home.clone(), true);
+                let mut now_a = 0.0;
+                let mut now_b = 0.0;
+                pump_until(&mut rt_a, &mut now_a, |s| !s.pane().loading);
+                pump_until(&mut rt_b, &mut now_b, |s| !s.pane().loading);
+                let win_a = rt_a.state.id;
+                let win_b = rt_b.state.id;
+                let pane_a = rt_a.state.pane().id;
+                let pane_b = rt_b.state.pane().id;
+
+                rt_a.update(|s, _| {
+                    crate::palette::open(s);
+                    s.palette.as_mut().unwrap().edit.replace_text("alpha");
+                    crate::palette::query_changed(s);
+                });
+                let pal_a1 = rt_a.state.services.palette_search_control(win_a).unwrap();
+
+                rt_b.update(|s, _| {
+                    crate::palette::open(s);
+                    s.palette.as_mut().unwrap().edit.replace_text("bravo");
+                    crate::palette::query_changed(s);
+                });
+                let pal_b = rt_b.state.services.palette_search_control(win_b).unwrap();
+
+                assert!(!pal_a1.cancelled());
+                assert!(!pal_b.cancelled());
+
+                rt_a.update(crate::palette::close);
+                assert!(pal_a1.cancelled());
+                assert!(!pal_b.cancelled());
+
+                rt_a.update(|s, _| {
+                    crate::palette::open(s);
+                    s.palette.as_mut().unwrap().edit.replace_text("alpha");
+                    crate::palette::query_changed(s);
+                    s.search_open = true;
+                    s.search_scope = TypingMode::Search;
+                    s.search_edit.replace_text("alpha");
+                    crate::actions::run_search(s);
+                });
+                rt_b.update(|s, _| {
+                    s.search_open = true;
+                    s.search_scope = TypingMode::Search;
+                    s.search_edit.replace_text("bravo");
+                    crate::actions::run_search(s);
+                });
+                let pal_a2 = rt_a.state.services.palette_search_control(win_a).unwrap();
+                let pane_ctrl_a = rt_a.state.services.search_control(pane_a).unwrap();
+                let pane_ctrl_b = rt_b.state.services.search_control(pane_b).unwrap();
+
+                rt_a.state.services.detach(win_a);
+                assert!(pal_a2.cancelled());
+                assert!(pane_ctrl_a.cancelled());
+                assert!(!pal_b.cancelled());
+                assert!(!pane_ctrl_b.cancelled());
+                assert!(rt_a.state.services.palette_search_control(win_a).is_none());
+                assert!(rt_a.state.services.search_control(pane_a).is_none());
+                assert!(rt_b.state.services.palette_search_control(win_b).is_some());
+                assert!(rt_b.state.services.search_control(pane_b).is_some());
+
+                rt_b.state.services.detach(win_b);
+                assert!(pal_b.cancelled());
+                assert!(pane_ctrl_b.cancelled());
             },
         );
     }
