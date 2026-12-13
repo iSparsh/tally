@@ -3013,3 +3013,6 @@ mod tab_tests {
         assert_eq!(closed.last(), Some(&Location::local("/folder-24")));
     }
 }
+
+#[cfg(test)]
+mod browser_pbt_tests;
