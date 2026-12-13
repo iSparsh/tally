@@ -360,6 +360,9 @@ impl Services {
 }
 
 #[cfg(test)]
+mod tear;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
