@@ -112,7 +112,7 @@ fn gen_single_pane_action() -> Gen<SinglePaneAction> {
     ])
 }
 
-fn assert_pane_invariants_with(pane: &Pane, step: usize, check_no_adj_dup: bool) {
+fn assert_pane_invariants(pane: &Pane, step: usize) {
     prop_assert!(
         !pane.history.is_empty(),
         "step {step}: history must never be empty"
@@ -128,13 +128,11 @@ fn assert_pane_invariants_with(pane: &Pane, step: usize, check_no_adj_dup: bool)
         &pane.location,
         "step {step}: history cursor must match pane location"
     );
-    if check_no_adj_dup {
-        prop_assert!(
-            pane.history.windows(2).all(|w| w[0] != w[1]),
-            "step {step}: adjacent duplicate in history {:?}",
-            pane.history
-        );
-    }
+    prop_assert!(
+        pane.history.windows(2).all(|w| w[0] != w[1]),
+        "step {step}: adjacent duplicate in history {:?}",
+        pane.history
+    );
 
     let entry_paths: BTreeSet<&PathBuf> = pane.entries.iter().map(|e| &e.path).collect();
     for selected in &pane.selection {
@@ -211,10 +209,6 @@ fn assert_pane_invariants_with(pane: &Pane, step: usize, check_no_adj_dup: bool)
         seen_order,
         "step {step}: displayed rows must contain each visible item once"
     );
-}
-
-fn assert_pane_invariants(pane: &Pane, step: usize) {
-    assert_pane_invariants_with(pane, step, true);
 }
 
 fn navigate_pane(pane: &mut Pane, location: Location, config: &Config) {
@@ -433,8 +427,8 @@ fn reload_miller_pane(pane: &mut Pane, config: &Config, stale_ids: &mut Vec<u64>
     stale_ids.retain(|id| !pane.miller.iter().any(|c| c.id == *id));
 }
 
-fn assert_miller_invariants(pane: &Pane, step: usize, check_no_adj_dup: bool) {
-    assert_pane_invariants_with(pane, step, check_no_adj_dup);
+fn assert_miller_invariants(pane: &Pane, step: usize) {
+    assert_pane_invariants(pane, step);
     prop_assert!(
         !pane.miller.is_empty(),
         "step {step}: miller columns must not be empty"
@@ -465,7 +459,7 @@ fn assert_miller_invariants(pane: &Pane, step: usize, check_no_adj_dup: bool) {
     }
 }
 
-fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>, check_no_adj_dup: bool) {
+fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>) {
     let mut config = Config::default();
     config.views.miller_show_parents = true;
     let start = folder_location(0);
@@ -473,7 +467,7 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>, check_no
     pane.view = ViewMode::Miller;
     let mut stale_ids = Vec::new();
     reload_miller_pane(&mut pane, &config, &mut stale_ids);
-    assert_miller_invariants(&pane, 0, check_no_adj_dup);
+    assert_miller_invariants(&pane, 0);
 
     for (step_idx, action) in actions.into_iter().enumerate() {
         let step = step_idx + 1;
@@ -580,7 +574,7 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>, check_no
                 }
             }
         }
-        assert_miller_invariants(&pane, step, check_no_adj_dup);
+        assert_miller_invariants(&pane, step);
     }
 }
 
@@ -588,21 +582,20 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>, check_no
 fn pbt_miller_column_chain_and_stale_column_rejection() {
     property(
         gens::vec(gen_miller_action(), 1..=MILLER_MAX_STEPS),
-        |cx, actions| run_miller_sequence(cx, actions, false),
+        run_miller_sequence,
     )
     .id("browser-miller-columns-and-stale-ids")
-    .seed(MILLER_SEED)
+    .seed(MILLER_SEED + 10)
     .runs(MILLER_RUNS)
     .failure_dir("none")
     .check();
 }
 
 #[test]
-#[ignore = "Known duplicate history entries, see #19"]
 fn pbt_miller_navigation_keeps_distinct_history_entries() {
     property(
         gens::vec(gen_miller_action(), 1..=MILLER_MAX_STEPS),
-        |cx, actions| run_miller_sequence(cx, actions, true),
+        run_miller_sequence,
     )
     .id("browser-miller-navigation-history")
     .seed(MILLER_SEED)
@@ -634,17 +627,16 @@ fn gen_unmount_action() -> Gen<UnmountAction> {
 }
 
 #[test]
-#[ignore = "Known duplicate history entries, see #19"]
 fn pbt_unmount_keeps_distinct_history_entries() {
-    unmount_property("browser-leave-unmounted-history", true);
+    unmount_property("browser-leave-unmounted-history", UNMOUNT_SEED);
 }
 
 #[test]
 fn pbt_unmount_only_resets_affected_panes() {
-    unmount_property("browser-unmount-split", false);
+    unmount_property("browser-unmount-split", UNMOUNT_SEED + 10);
 }
 
-fn unmount_property(id: &'static str, distinct: bool) {
+fn unmount_property(id: &'static str, seed: u64) {
     property(
         gens::vec(gen_unmount_action(), 1..=UNMOUNT_MAX_STEPS),
         |cx, actions| {
@@ -696,12 +688,12 @@ fn unmount_property(id: &'static str, distinct: bool) {
                         prop_assert_eq!(tab.panes[0].generation, initial);
                     }
                 }
-                assert_pane_invariants_with(tab.active_pane(), step, distinct);
+                assert_pane_invariants(tab.active_pane(), step);
             }
         },
     )
     .id(id)
-    .seed(UNMOUNT_SEED)
+    .seed(seed)
     .runs(UNMOUNT_RUNS)
     .failure_dir("none")
     .check();

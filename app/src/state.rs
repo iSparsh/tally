@@ -270,9 +270,8 @@ impl Pane {
             .filter(|location| !covered(location))
             .cloned()
             .collect();
-        if next.history.last() != Some(&home) {
-            next.history.push(home);
-        }
+        next.history.push(home);
+        next.history.dedup();
         next.history_index = next.history.len() - 1;
         *self = next;
         true
@@ -495,8 +494,10 @@ impl Pane {
         if index > 0 && self.history[index - 1] == self.location {
             self.history.remove(index);
             self.history_index = index - 1;
-        } else if self.history.get(index + 1) == Some(&self.location) {
-            self.history.remove(index + 1);
+        }
+        let forward = self.history_index + 1;
+        if self.history.get(forward) == Some(&self.location) {
+            self.history.remove(forward);
         }
     }
 
@@ -2380,6 +2381,25 @@ mod history_tests {
     }
 
     #[test]
+    fn leaving_a_column_between_equal_visits_keeps_distinct_stops_on_both_sides() {
+        let mut h = Harness::new();
+        for stop in ["f", "a", "a/b", "a", "h"] {
+            h.navigate(h.path(stop));
+        }
+        assert!(h.step(false));
+        assert!(h.step(false));
+        assert!(h.left());
+        assert_eq!(h.pane.location, h.path("a"));
+        assert_eq!(h.pane.history_index, 2);
+        assert_eq!(h.pane.history.len(), 4);
+        assert!(h.step(true));
+        assert_eq!(h.pane.location, h.path("h"));
+        assert!(h.step(false));
+        assert!(h.step(false));
+        assert_eq!(h.pane.location, h.path("f"));
+    }
+
+    #[test]
     fn deleted_folders_are_pruned_from_history() {
         let mut h = Harness::new();
         for stop in ["a", "a/b", "f", "h"] {
@@ -2499,6 +2519,24 @@ mod history_tests {
 #[cfg(test)]
 mod unmount_tests {
     use super::*;
+
+    #[test]
+    fn removal_preserves_return_visits_separated_by_a_surviving_folder() {
+        let config = Config::default();
+        let mut pane = Pane::new(1, Location::local("/v"), &config);
+        for stop in ["/media/disk/a", "/v", "/v/c", "/v", "/media/disk/b"] {
+            pane.location = Location::local(stop);
+            pane.history_push(pane.location.clone());
+        }
+        assert!(pane.leave_unmounted(&[PathBuf::from("/media/disk")], &[], &config));
+        for stop in ["/v", "/v/c", "/v"] {
+            assert!(pane.history_step(false, |_| true));
+            assert_eq!(pane.location, Location::local(stop));
+        }
+        assert_eq!(pane.history_index, 0);
+        assert!(pane.history_step(true, |_| true));
+        assert_eq!(pane.location, Location::local("/v/c"));
+    }
 
     #[test]
     fn only_panes_inside_removed_mounts_reset() {
