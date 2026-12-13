@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{self, BufRead, BufReader, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
@@ -13,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tally_core::{
-    operations::{self, ConflictChoice, OpContext, OpReport},
+    operations::{self, ConflictChoice, OpContext, OpReport, ProgressFn},
     trash,
 };
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Sent, Test, TestInfo, World, expect_eq};
@@ -24,15 +25,25 @@ const WORKER: &str = "--trial-worker";
 const SKIP_REPLACES: &str = "skip-replaces";
 const CANCEL_DROPPED: &str = "cancel-dropped";
 const RACE_DROPPED: &str = "race-dropped";
-const MAX_STEPS: u32 = 8;
+const LOCK_DROPPED: &str = "lock-dropped";
+const MAX_STEPS: u32 = 10;
+const ROOT_PREFIX: &str = "tally-tear-transfers-";
+const ROOT_PARENT: &str = "/tmp";
+const ELSEWHERE_PARENT: &str = "/dev/shm";
+const ELSEWHERE_VAR: &str = "TALLY_TEAR_ELSEWHERE";
 const SOURCE: &str = "source";
 const DESTINATION: &str = "destination";
+const ELSEWHERE: &str = "elsewhere";
 const TRASH: &str = "trash";
+const INCOMING: &str = ".incoming";
 const NAME: &str = "note";
 const NEIGHBOR: (&str, &str) = ("neighbor", "unrelated file");
 const OUTSIDE: (&str, &str) = ("outside", "outside file");
 const ORIGINAL: &str = "first source";
 const EXISTING: &str = "existing destination";
+const LOCKED: u32 = 0o555;
+const OPEN: u32 = 0o755;
+const OTHER_WEIGHT: u32 = 20;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 enum Decision {
@@ -60,32 +71,60 @@ enum During {
     CancelWhileCopying,
     ChangeDestination,
     ChangeSource,
+    LockDestination,
+    LockSource,
 }
 
 impl During {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Nothing,
         Self::CancelAtDecision,
         Self::CancelWhileCopying,
         Self::ChangeDestination,
         Self::ChangeSource,
+        Self::LockDestination,
+        Self::LockSource,
     ];
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+enum Target {
+    Destination,
+    Elsewhere,
+}
+
+impl Target {
+    const ALL: [Self; 2] = [Self::Destination, Self::Elsewhere];
+
+    fn folder(self) -> &'static str {
+        match self {
+            Self::Destination => DESTINATION,
+            Self::Elsewhere => ELSEWHERE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+struct Transfer {
+    decision: Decision,
+    during: During,
+    to: Target,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 enum Action {
-    Copy { decision: Decision, during: During },
-    Move { decision: Decision, during: During },
+    Copy(Transfer),
+    Move(Transfer),
     Refill,
     Disturb,
 }
 
 impl Action {
-    fn transfer(self) -> Option<(bool, Decision, During)> {
+    fn transfer(self) -> Option<(bool, Transfer)> {
         match self {
-            Self::Copy { decision, during } => Some((false, decision, during)),
-            Self::Move { decision, during } => Some((true, decision, during)),
+            Self::Copy(transfer) => Some((false, transfer)),
+            Self::Move(transfer) => Some((true, transfer)),
             Self::Refill | Self::Disturb => None,
         }
     }
@@ -124,8 +163,50 @@ struct Reply {
     outcome: Option<Outcome>,
 }
 
-struct Fixture {
+#[derive(Clone)]
+struct Places {
     root: PathBuf,
+    elsewhere: PathBuf,
+}
+
+impl Places {
+    fn dir(&self, folder: &str) -> PathBuf {
+        if folder == ELSEWHERE {
+            self.elsewhere.clone()
+        } else {
+            self.root.join(folder)
+        }
+    }
+
+    fn name(&self, path: &Path) -> String {
+        match path.strip_prefix(&self.elsewhere) {
+            Ok(inner) => Path::new(ELSEWHERE).join(inner),
+            Err(_) => path.strip_prefix(&self.root).unwrap_or(path).to_owned(),
+        }
+        .to_string_lossy()
+        .into_owned()
+    }
+
+    fn snapshot(&self) -> io::Result<Tree> {
+        let mut out = tree(&self.root)?;
+        out.insert(ELSEWHERE.into(), Node::Folder(tree(&self.elsewhere)?));
+        Ok(out)
+    }
+
+    fn write_over(&self, folder: &str, text: &str) -> io::Result<()> {
+        let dir = self.dir(folder);
+        let incoming = dir.join(INCOMING);
+        fs::write(&incoming, text)?;
+        fs::rename(incoming, dir.join(NAME))
+    }
+
+    fn set_mode(&self, folder: &str, mode: u32) -> io::Result<()> {
+        fs::set_permissions(self.dir(folder), fs::Permissions::from_mode(mode))
+    }
+}
+
+struct Fixture {
+    places: Places,
     plant: Option<String>,
     counter: usize,
 }
@@ -135,6 +216,13 @@ impl Fixture {
         let root = env::current_dir()?.canonicalize()?;
         let trash = root.join(TRASH);
         ensure!(
+            root.parent() == Some(Path::new(ROOT_PARENT))
+                && root
+                    .file_name()
+                    .is_some_and(|name| { name.to_string_lossy().starts_with(ROOT_PREFIX) }),
+            "fixture root must be a disposable folder"
+        );
+        ensure!(
             env::var_os("TALLY_TRASH_DIR").as_deref() == Some(trash.as_os_str()),
             "missing isolated Trash override"
         );
@@ -142,12 +230,28 @@ impl Fixture {
             env::var_os("HOME").as_deref() == Some(root.as_os_str()),
             "missing isolated home"
         );
+        ensure!(
+            root.metadata()?.uid() != 0,
+            "permission cases need an unprivileged user"
+        );
+        let elsewhere = PathBuf::from(env::var_os(ELSEWHERE_VAR).context("missing second root")?)
+            .canonicalize()?;
+        let meta = elsewhere.symlink_metadata()?;
+        ensure!(
+            elsewhere.parent() == Some(Path::new(ELSEWHERE_PARENT))
+                && elsewhere
+                    .file_name()
+                    .is_some_and(|name| { name.to_string_lossy().starts_with(ROOT_PREFIX) })
+                && meta.is_dir()
+                && meta.uid() == root.metadata()?.uid()
+                && fs::read_dir(&elsewhere)?.next().is_none(),
+            "second root must be an empty disposable folder"
+        );
         for name in [SOURCE, DESTINATION, TRASH] {
             fs::create_dir(root.join(name))?;
-            ensure!(
-                !operations::is_remote(&root.join(name)),
-                "fixture must be local"
-            );
+        }
+        for path in [root.join(SOURCE), root.join(DESTINATION), elsewhere.clone()] {
+            ensure!(!operations::is_remote(&path), "fixture must be local");
         }
         ensure!(
             trash::home_trash() == trash,
@@ -162,7 +266,7 @@ impl Fixture {
         fs::write(root.join(DESTINATION).join(NEIGHBOR.0), NEIGHBOR.1)?;
         fs::write(root.join(OUTSIDE.0), OUTSIDE.1)?;
         Ok(Self {
-            root,
+            places: Places { root, elsewhere },
             plant,
             counter: 0,
         })
@@ -173,11 +277,11 @@ impl Fixture {
     }
 
     fn act(&mut self, action: Action) -> Result<Reply> {
-        let before = tree(&self.root)?;
+        let before = self.places.snapshot()?;
         self.counter += 1;
         let (during, outcome) = match action.transfer() {
-            Some((moving, decision, during)) => {
-                let (snapshot, outcome) = self.transfer(moving, decision, during);
+            Some((moving, transfer)) => {
+                let (snapshot, outcome) = self.transfer(moving, transfer)?;
                 (snapshot, Some(outcome))
             }
             None => {
@@ -186,24 +290,24 @@ impl Fixture {
                 } else {
                     (DESTINATION, format!("external {}", self.counter))
                 };
-                write_over(&self.root, folder, &text)?;
+                self.places.write_over(folder, &text)?;
                 (None, None)
             }
         };
         Ok(Reply {
             before,
             during,
-            after: tree(&self.root)?,
+            after: self.places.snapshot()?,
             outcome,
         })
     }
 
-    fn transfer(
-        &self,
-        moving: bool,
-        decision: Decision,
-        during: During,
-    ) -> (Option<Tree>, Outcome) {
+    fn transfer(&self, moving: bool, transfer: Transfer) -> Result<(Option<Tree>, Outcome)> {
+        let Transfer {
+            decision,
+            during,
+            to,
+        } = transfer;
         let asked = Arc::new(Mutex::new(Vec::new()));
         let snapshot = Arc::new(Mutex::new(None));
         let skip_replaces = self.planted(SKIP_REPLACES);
@@ -217,26 +321,26 @@ impl Fixture {
                 let asked = asked.clone();
                 let snapshot = snapshot.clone();
                 let cancel = cancel.clone();
-                let root = self.root.clone();
+                let places = self.places.clone();
                 move |conflict| {
                     asked
                         .lock()
                         .unwrap()
-                        .push(relative(&root, &conflict.destination));
+                        .push(places.name(&conflict.destination));
                     let folder = match during {
                         During::CancelAtDecision => {
                             cancel.store(cancels, Ordering::Relaxed);
                             None
                         }
-                        During::ChangeDestination => Some(DESTINATION),
+                        During::ChangeDestination => Some(to.folder()),
                         During::ChangeSource => Some(SOURCE),
-                        During::Nothing | During::CancelWhileCopying => None,
+                        _ => None,
                     };
                     if let Some(folder) = folder {
                         if races {
-                            write_over(&root, folder, &text).unwrap();
+                            places.write_over(folder, &text).unwrap();
                         }
-                        *snapshot.lock().unwrap() = Some(tree(&root).unwrap());
+                        *snapshot.lock().unwrap() = Some(places.snapshot().unwrap());
                     }
                     if skip_replaces && decision == Decision::Skip {
                         ConflictChoice::Replace
@@ -247,30 +351,38 @@ impl Fixture {
             })),
             progress: (during == During::CancelWhileCopying).then(|| {
                 let cancel = cancel.clone();
-                Arc::new(move |_| cancel.store(cancels, Ordering::Relaxed))
-                    as operations::ProgressFn
+                Arc::new(move |_| cancel.store(cancels, Ordering::Relaxed)) as ProgressFn
             }),
             ..Default::default()
         };
-        let sources = [self.root.join(SOURCE).join(NAME)];
-        let destination = self.root.join(DESTINATION);
+        let locked = match during {
+            During::LockDestination => Some(to.folder()),
+            During::LockSource => Some(SOURCE),
+            _ => None,
+        }
+        .filter(|_| !self.planted(LOCK_DROPPED));
+        if let Some(folder) = locked {
+            self.places.set_mode(folder, LOCKED)?;
+        }
+        let sources = [self.places.dir(SOURCE).join(NAME)];
+        let destination = self.places.dir(to.folder());
         let report = if moving {
             operations::move_paths(&sources, &destination, &ctx)
         } else {
             operations::copy(&sources, &destination, &ctx)
         };
+        if let Some(folder) = locked {
+            self.places.set_mode(folder, OPEN)?;
+        }
         let asked = asked.lock().unwrap().clone();
         let snapshot = snapshot.lock().unwrap().take();
-        (snapshot, self.outcome(report, asked))
+        Ok((snapshot, self.outcome(report, asked)))
     }
 
     fn outcome(&self, report: OpReport, asked: Vec<String>) -> Outcome {
-        let pairs = |pairs: &[(PathBuf, PathBuf)]| {
-            pairs
-                .iter()
-                .map(|(a, b)| (relative(&self.root, a), relative(&self.root, b)))
-                .collect()
-        };
+        let name = |path: &Path| self.places.name(path);
+        let pairs =
+            |pairs: &[(PathBuf, PathBuf)]| pairs.iter().map(|(a, b)| (name(a), name(b))).collect();
         Outcome {
             ok: report.ok(),
             cancelled: report.cancelled,
@@ -279,32 +391,15 @@ impl Fixture {
             failed: report
                 .failed
                 .iter()
-                .map(|(path, why)| format!("{}: {why}", relative(&self.root, path)))
+                .map(|(path, why)| format!("{}: {why}", name(path)))
                 .collect(),
             asked,
             copied: pairs(&report.copied),
             moved: pairs(&report.moved),
             completed: pairs(&report.completed),
-            created: report
-                .created
-                .iter()
-                .map(|path| relative(&self.root, path))
-                .collect(),
+            created: report.created.iter().map(|path| name(path)).collect(),
         }
     }
-}
-
-fn write_over(root: &Path, folder: &str, text: &str) -> io::Result<()> {
-    let incoming = root.join("incoming");
-    fs::write(&incoming, text)?;
-    fs::rename(incoming, root.join(folder).join(NAME))
-}
-
-fn relative(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .into_owned()
 }
 
 fn tree(dir: &Path) -> io::Result<Tree> {
@@ -344,14 +439,18 @@ struct Trial {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
-    _root: TempDir,
+    _roots: [TempDir; 2],
 }
 
 impl Trial {
     fn open(plant: Option<&str>) -> Result<Self> {
-        let root = tempfile::Builder::new()
-            .prefix("tally-tear-transfers-")
-            .tempdir_in("/tmp")?;
+        let disposable = |parent: &str| {
+            tempfile::Builder::new()
+                .prefix(ROOT_PREFIX)
+                .tempdir_in(parent)
+        };
+        let root = disposable(ROOT_PARENT)?;
+        let elsewhere = disposable(ELSEWHERE_PARENT)?;
         let path = root.path().canonicalize()?;
         let xdg = path.join(".xdg");
         let mut command = Command::new(env::current_exe()?);
@@ -367,6 +466,7 @@ impl Trial {
             .env("XDG_CACHE_HOME", xdg.join("cache"))
             .env("XDG_STATE_HOME", xdg.join("state"))
             .env("TALLY_TRASH_DIR", path.join(TRASH))
+            .env(ELSEWHERE_VAR, elsewhere.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         let mut child = command.spawn()?;
@@ -376,7 +476,7 @@ impl Trial {
             child,
             input,
             output,
-            _root: root,
+            _roots: [root, elsewhere],
         })
     }
 
@@ -447,6 +547,17 @@ fn folder_mut<'a>(tree: &'a mut Tree, name: &str) -> &'a mut Tree {
     }
 }
 
+fn added_names(base: &Tree, after: &Tree, folder: &str) -> Vec<String> {
+    match get(after, &[folder]) {
+        Some(Node::Folder(inner)) => inner
+            .keys()
+            .filter(|name| get(base, &[folder, name]).is_none())
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn records_nothing(outcome: &Outcome) -> bool {
     outcome.copied.is_empty()
         && outcome.moved.is_empty()
@@ -461,16 +572,40 @@ fn refused(name: &str, after: &Tree, base: &Tree, outcome: &Outcome) -> Result<(
     Ok(())
 }
 
+fn published(
+    base: &Tree,
+    after: &Tree,
+    to: &str,
+    keep_both: bool,
+) -> Result<(Tree, String), Failure> {
+    let target = if keep_both {
+        let added = added_names(base, after, to);
+        expect_eq!("keep-both-adds-one-name", added.len(), 1);
+        added[0].clone()
+    } else {
+        NAME.to_owned()
+    };
+    let source = get(base, &[SOURCE, NAME]).cloned().unwrap();
+    let mut expected = base.clone();
+    folder_mut(&mut expected, to).insert(target.clone(), source);
+    Ok((expected, target))
+}
+
 fn check_transfer(
     reply: &Reply,
     outcome: &Outcome,
     moving: bool,
-    decision: Decision,
-    during: During,
+    transfer: Transfer,
 ) -> Result<(), Failure> {
+    let Transfer {
+        decision,
+        during,
+        to,
+    } = transfer;
+    let to = to.folder();
     let before = &reply.before;
     let after = &reply.after;
-    let conflict = get(before, &[DESTINATION, NAME]).is_some();
+    let conflict = get(before, &[to, NAME]).is_some();
     if get(before, &[SOURCE, NAME]).is_none() {
         return refused("missing-source-changes-nothing", after, before, outcome);
     }
@@ -478,12 +613,15 @@ fn check_transfer(
         "asks-only-on-conflict",
         outcome.asked.clone(),
         if conflict {
-            vec![path(&[DESTINATION, NAME])]
+            vec![path(&[to, NAME])]
         } else {
             Vec::new()
         }
     );
     let base = reply.during.as_ref().unwrap_or(before);
+    let skip = conflict && decision == Decision::Skip;
+    let keep_both = conflict && decision == Decision::KeepBoth;
+    let replaced = conflict && decision == Decision::Replace;
     match during {
         During::CancelAtDecision if conflict => {
             expect_eq!("cancel-at-decision-is-cancelled", outcome.cancelled, true);
@@ -497,11 +635,36 @@ fn check_transfer(
                 outcome,
             );
         }
-        During::ChangeSource if conflict && decision != Decision::Skip => {
+        During::ChangeSource if conflict && !skip => {
             return refused("changed-source-is-refused", after, base, outcome);
         }
-        During::ChangeDestination if conflict && decision == Decision::Replace => {
+        During::ChangeDestination if replaced => {
             return refused("changed-destination-is-not-replaced", after, base, outcome);
+        }
+        During::LockDestination if !skip => {
+            return refused("locked-destination-is-refused", after, before, outcome);
+        }
+        During::LockSource if moving && !skip => {
+            expect_eq!("locked-source-move-fails", outcome.ok, false);
+            expect_eq!(
+                "locked-source-records-nothing",
+                records_nothing(outcome),
+                true
+            );
+            expect_eq!(
+                "locked-source-keeps-source",
+                get(after, &[SOURCE]),
+                get(before, &[SOURCE])
+            );
+            if after != before {
+                let (expected, _) = published(before, after, to, keep_both)?;
+                expect_eq!(
+                    "locked-source-is-refused-or-fully-published",
+                    after,
+                    &expected
+                );
+            }
+            return Ok(());
         }
         _ => {}
     }
@@ -510,48 +673,29 @@ fn check_transfer(
         outcome.cancelled,
         false
     );
-    let source = get(base, &[SOURCE, NAME]).cloned().unwrap();
-    let mut expected = base.clone();
-    if conflict && decision == Decision::Skip {
+    if skip {
         expect_eq!("skip-changes-nothing", after, base);
         expect_eq!("skip-is-success", outcome.ok, true);
         expect_eq!("skip-is-counted", outcome.skipped, 1);
         expect_eq!("skip-records-nothing", records_nothing(outcome), true);
         return Ok(());
     }
-    let target = if conflict && decision == Decision::KeepBoth {
-        let added: Vec<&String> = get(after, &[DESTINATION])
-            .and_then(|node| match node {
-                Node::Folder(inner) => Some(inner),
-                _ => None,
-            })
-            .map(|inner| {
-                inner
-                    .keys()
-                    .filter(|name| get(base, &[DESTINATION, name]).is_none())
-                    .collect()
-            })
-            .unwrap_or_default();
-        expect_eq!("keep-both-adds-one-name", added.len(), 1);
-        added[0].clone()
-    } else {
-        NAME.to_owned()
-    };
-    folder_mut(&mut expected, DESTINATION).insert(target.clone(), source.clone());
+    let (mut expected, target) = published(base, after, to, keep_both)?;
     if moving {
         folder_mut(&mut expected, SOURCE).remove(NAME);
     }
-    let effect = match (conflict, decision) {
-        (false, _) => "fresh-transfer-publishes-source",
-        (true, Decision::KeepBoth) => "keep-both-adds-source-beside-existing",
-        _ => "replace-publishes-source",
+    let effect = if keep_both {
+        "keep-both-adds-source-beside-existing"
+    } else if replaced {
+        "replace-publishes-source"
+    } else {
+        "fresh-transfer-publishes-source"
     };
     expect_eq!(effect, after, &expected);
     expect_eq!("transfer-is-success", outcome.ok, true);
     expect_eq!("transfer-not-skipped", outcome.skipped, 0);
     let source_path = path(&[SOURCE, NAME]);
-    let target_path = path(&[DESTINATION, &target]);
-    let replaced = conflict && decision == Decision::Replace;
+    let target_path = path(&[to, &target]);
     if moving && replaced {
         expect_eq!("replace-move-offers-no-undo", outcome.moved.len(), 0);
     }
@@ -623,12 +767,19 @@ impl Test for TransferConflicts {
         let mut choices = Vec::new();
         for decision in Decision::ALL {
             for during in During::ALL {
-                choices.push(Choice::exact(Action::Copy { decision, during }));
-                choices.push(Choice::exact(Action::Move { decision, during }));
+                for to in Target::ALL {
+                    let transfer = Transfer {
+                        decision,
+                        during,
+                        to,
+                    };
+                    choices.push(Choice::exact(Action::Copy(transfer)));
+                    choices.push(Choice::exact(Action::Move(transfer)));
+                }
             }
         }
-        choices.push(Choice::exact(Action::Refill).weight(6));
-        choices.push(Choice::exact(Action::Disturb).weight(6));
+        choices.push(Choice::exact(Action::Refill).weight(OTHER_WEIGHT));
+        choices.push(Choice::exact(Action::Disturb).weight(OTHER_WEIGHT));
         choices
     }
 
@@ -663,12 +814,12 @@ impl Test for TransferConflicts {
             )
         );
         match action.transfer() {
-            Some((moving, decision, during)) => {
+            Some((moving, transfer)) => {
                 let outcome = reply
                     .outcome
                     .as_ref()
                     .ok_or_else(|| Failure::assert("reply", "transfer without a report"))?;
-                check_transfer(&reply, outcome, moving, decision, during)?;
+                check_transfer(&reply, outcome, moving, transfer)?;
             }
             None if matches!(action, Action::Refill) => check_external(&reply, SOURCE)?,
             None => check_external(&reply, DESTINATION)?,
