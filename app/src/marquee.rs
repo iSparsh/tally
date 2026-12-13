@@ -74,7 +74,7 @@ impl View {
         content: [f32; 2],
     ) -> Option<View> {
         let height = viewport[3];
-        if !(height > 0.0) {
+        if height.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return None;
         }
         let max = (content[1] - height).max(0.0);

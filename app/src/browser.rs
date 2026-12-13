@@ -1575,7 +1575,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                     scroll,
                     rows,
                     s,
-                    &k,
+                    k,
                     pane_id,
                     scroll_key,
                     marquee::Layout::Column {
