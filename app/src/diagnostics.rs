@@ -293,6 +293,7 @@ struct Patterns {
     ansi: Regex,
     pem: Regex,
     uri: Regex,
+    encoded_uri: Regex,
     uri_userinfo: Regex,
     bare_userinfo: Regex,
     query_secret: Regex,
@@ -318,6 +319,7 @@ fn patterns() -> &'static Patterns {
         )
         .unwrap(),
         uri: Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s"'<>]*"#).unwrap(),
+        encoded_uri: Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]{1,15}%3a%2f%2f[^\s"'<>]*"#).unwrap(),
         uri_userinfo: Regex::new(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^\s/]+)@").unwrap(),
         bare_userinfo: Regex::new(
             r#"(?i)\b[^\s:/@?#"'()\[\]]+:[^\s/@?#"'()\[\]]+@([A-Za-z0-9._-]+|\[[0-9a-f:]+\])"#,
@@ -367,6 +369,7 @@ pub(crate) fn sanitize_with_context(input: &str, home: Option<&str>, user: Optio
         .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
         .collect();
     let s = p.pem.replace_all(&cleaned, REDACTED_KEY);
+    let s = p.encoded_uri.replace_all(&s, REDACTED);
     let s = p.uri.replace_all(&s, |uri: &regex::Captures| {
         tally_core::remote::prompt_location(&uri[0])
     });
@@ -560,6 +563,7 @@ partial-key"#;
             "smb://DOM;me:CANARY2/word@host/share failed\n",
             "sftp://me:CANARY3?ss#word@host/x?y\n",
             "sftp://u:CANARY4%2Fw@host/x\n",
+            "nested sftp%3A%2F%2Fu%3ACANARY5%40host%2Fdocs\n",
             "kept sftp://host:22/a@b and sftp://[fe80::1]:22/x and gphoto2://[usb:001,002]/DCIM"
         );
         let out = sanitize_with_context(raw, None, None);
