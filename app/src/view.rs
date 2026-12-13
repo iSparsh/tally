@@ -13,6 +13,7 @@ use crate::state::Ui;
 pub const ANIMATION_SPEED: f32 = 4.0;
 const SPLIT_GUTTER: f32 = 8.0;
 const GUTTER_MIN: f32 = 4.0;
+const SPLIT_HANDLE: f32 = 16.0;
 pub const MAGNIFIED_SCALE: f32 = 1.15;
 const EDGE_GUTTER: f32 = 8.0;
 pub const NARROW_WIDTH: f32 = 760.0;
@@ -491,6 +492,7 @@ fn tab_panes(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .min_first(260.0)
         .min_second(260.0)
         .divider_width(split_gutter())
+        .handle_size(SPLIT_HANDLE)
         .divider_color(k.c.bg_deep)
         .active_color(k.c.border_focus)
         .on_change(|s: &mut Ui, ratio| s.tab_mut().split_ratio = ratio.clamp(0.2, 0.8))
@@ -920,5 +922,81 @@ mod ui_feedback_tests {
         assert!(has_text(&rt, "/tmp/fixture/beta.txt"));
         assert!(has_text(&rt, "Permission denied"));
         assert!(has_text(&rt, "Read-only file system"));
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use rune::{Env, Runtime};
+    use tally_core::config::ViewMode;
+    use tally_core::location::Location;
+
+    use crate::state::Ui;
+
+    const SIZE: (f32, f32) = (1280.0, 800.0);
+    const BESIDE: f32 = 2.0;
+    const PULL: f32 = 80.0;
+
+    fn rect(rt: &Runtime<Ui>, path: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.path.ends_with(path))
+            .map(|e| e.rect)
+            .expect(path)
+    }
+
+    fn split(dir: &tempfile::TempDir) -> Runtime<Ui> {
+        let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+        ui.window_size = [SIZE.0, SIZE.1];
+        ui.last_frame_size = [SIZE.0, SIZE.1];
+        ui.toggle_split();
+        for pane in &mut ui.tab_mut().panes {
+            pane.view = ViewMode::List;
+        }
+        let mut rt = Runtime::new(ui, super::view, SIZE, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.02);
+        rt
+    }
+
+    fn pull_header_beside_divider(right: bool) -> Runtime<Ui> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), b"").unwrap();
+        let mut rt = split(&dir);
+        let divider = rect(&rt, "pane-split/split-panes/split-divider");
+        let header = rect(&rt, "list-header");
+        let x = if right {
+            divider[0] + divider[2] + BESIDE
+        } else {
+            divider[0] - BESIDE
+        };
+        let y = header[1] + header[3] / 2.0;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.04);
+        for (i, step) in [PULL / 2.0, PULL].into_iter().enumerate() {
+            rt.pointer_move(x - step, y + 2.0);
+            rt.frame(0.06 + i as f64 * 0.02);
+        }
+        assert!(
+            rt.state.tab_drops.pane.is_none(),
+            "header started a tear-out"
+        );
+        rt.pointer_up(x - PULL, y + 2.0);
+        rt.frame(0.12);
+        rt
+    }
+
+    #[test]
+    fn dragging_a_header_beside_the_divider_resizes_instead_of_tearing() {
+        for right in [false, true] {
+            let rt = pull_header_beside_divider(right);
+            assert_eq!(rt.state.tab().panes.len(), 2);
+            assert!(
+                rt.state.tab().split_ratio < 0.5,
+                "right side {right}: split stayed at {}",
+                rt.state.tab().split_ratio
+            );
+        }
     }
 }
