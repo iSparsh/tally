@@ -4596,6 +4596,7 @@ dependencies = [
  "serde_json",
  "tally-core",
  "tar",
+ "tear-pbt",
  "tempfile",
  "tracing",
  "tracing-journald",
@@ -4675,6 +4676,35 @@ dependencies = [
  "serde",
  "serde_json",
  "tear-protocol",
+]
+
+[[package]]
+name = "tear-pbt"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=ddecb8dcef31f320f67fc771985454e550497307#ddecb8dcef31f320f67fc771985454e550497307"
+dependencies = [
+ "serde_json",
+ "tear-pbt-core",
+ "tear-pbt-macros",
+]
+
+[[package]]
+name = "tear-pbt-core"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=ddecb8dcef31f320f67fc771985454e550497307#ddecb8dcef31f320f67fc771985454e550497307"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "tear-pbt-macros"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=ddecb8dcef31f320f67fc771985454e550497307#ddecb8dcef31f320f67fc771985454e550497307"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
