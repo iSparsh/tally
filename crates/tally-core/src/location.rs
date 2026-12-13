@@ -111,9 +111,10 @@ impl Location {
         if let Some((scheme, _)) = input.split_once("://")
             && is_remote_scheme(scheme)
         {
+            let uri = crate::remote::prompt_location(input);
             return Location::Remote {
-                uri: crate::remote::prompt_location(input),
-                label: remote_label(input),
+                label: remote_label(&uri),
+                uri,
             };
         }
         if let Some(rest) = input.strip_prefix("archive://") {
@@ -136,9 +137,10 @@ impl Location {
         } else if let Some(path) = uri_to_path(input) {
             path
         } else if lower.starts_with("file://") {
+            let uri = crate::remote::prompt_location(input);
             return Location::Remote {
-                uri: crate::remote::prompt_location(input),
-                label: remote_label(input),
+                label: remote_label(&uri),
+                uri,
             };
         } else {
             let p = PathBuf::from(input);
@@ -586,6 +588,41 @@ mod tests {
                 label: "share".into()
             }
         );
+    }
+
+    #[test]
+    fn an_unencoded_slash_in_a_password_is_refused_everywhere() {
+        for raw in [
+            "sftp://u:CANARY/w@host/x",
+            "smb://DOM;me:CANARY/w@host/share",
+            "sftp://u:a@b:CANARY/w@host",
+        ] {
+            let mut shown = Vec::new();
+            for location in [
+                Location::from_input(raw, None),
+                Location::from_desktop_uri(raw).unwrap(),
+            ] {
+                assert!(location.parent().is_none());
+                assert!(
+                    location
+                        .transfer_destination()
+                        .is_some_and(|p| { p.to_str().is_some_and(|p| p.ends_with("://")) })
+                );
+                shown.extend([
+                    location.uri(),
+                    location.title(),
+                    location.display_path(),
+                    serde_json::to_string(&location).unwrap(),
+                ]);
+                for (label, crumb) in location.breadcrumbs() {
+                    shown.extend([label, crumb.uri()]);
+                }
+            }
+            for text in &shown {
+                assert!(!text.contains("CANARY"), "{text}");
+                assert!(!text.contains("host"), "{text}");
+            }
+        }
     }
 
     #[test]

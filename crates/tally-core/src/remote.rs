@@ -61,6 +61,7 @@ static NEXT_AUTH: AtomicU64 = AtomicU64::new(0);
 static AGENT_TURN: Mutex<()> = Mutex::new(());
 
 pub fn list(uri: &str) -> Result<Vec<Entry>> {
+    ensure_server(uri)?;
     let cancel = gio::Cancellable::new();
     std::thread::scope(|scope| {
         let (finish, done) = crossbeam_channel::bounded::<()>(1);
@@ -140,6 +141,7 @@ pub fn mount(uri: &str) -> Result<()> {
 }
 
 fn mount_with(uri: &str, cancel: &gio::Cancellable) -> Result<()> {
+    ensure_server(uri)?;
     if cancel.is_cancelled() {
         bail!("connection cancelled");
     }
@@ -506,12 +508,43 @@ pub fn prompt_location(uri: &str) -> String {
     let end = rest.find('/').unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
     let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return uri.to_owned();
+        return if valid_host(authority) {
+            uri.to_owned()
+        } else {
+            format!("{scheme}://")
+        };
     };
+    if !valid_host(host) {
+        return format!("{scheme}://");
+    }
     match userinfo.split(':').next().unwrap_or(userinfo) {
         "" => format!("{scheme}://{host}{tail}"),
         user => format!("{scheme}://{user}@{host}{tail}"),
     }
+}
+
+fn valid_host(host: &str) -> bool {
+    let port = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((_, "")) => return true,
+            Some((_, after)) => match after.strip_prefix(':') {
+                Some(port) => port,
+                None => return false,
+            },
+            None => return false,
+        },
+        None => host.split_once(':').map_or("", |(_, port)| port),
+    };
+    port.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn ensure_server(uri: &str) -> Result<()> {
+    anyhow::ensure!(
+        uri.split_once("://")
+            .is_none_or(|(_, rest)| !rest.is_empty()),
+        "This address has no server. Write / in a user name or password as %2F."
+    );
+    Ok(())
 }
 
 fn saving(request: &prompt::Request) -> bool {
@@ -770,6 +803,36 @@ mod tests {
             "smb://DOM;me@host:445/a@b"
         );
         assert_eq!(prompt_location("davs://host/a?b@c"), "davs://host/a?b@c");
+        assert_eq!(prompt_location("sftp://u:p/w@host/x"), "sftp://");
+        assert_eq!(
+            prompt_location("smb://DOM;me:pass/word@host/share"),
+            "smb://"
+        );
+        assert_eq!(prompt_location("sftp://u:a@b:c/d@host"), "sftp://");
+        assert_eq!(prompt_location("sftp://u:p%2Fw@host/x"), "sftp://u@host/x");
+        assert_eq!(prompt_location("sftp://host:22/a@b"), "sftp://host:22/a@b");
+        assert_eq!(prompt_location("sftp://host:/a"), "sftp://host:/a");
+        assert_eq!(
+            prompt_location("sftp://me:x@[fe80::1]:22/a@b"),
+            "sftp://me@[fe80::1]:22/a@b"
+        );
+        assert_eq!(prompt_location("sftp://[::1]/a"), "sftp://[::1]/a");
+        assert_eq!(prompt_location("sftp://[::1]x/a"), "sftp://");
+        assert_eq!(
+            prompt_location("gphoto2://[usb:001,002]/DCIM"),
+            "gphoto2://[usb:001,002]/DCIM"
+        );
+        assert_eq!(prompt_location("file:///tmp/a@b"), "file:///tmp/a@b");
+    }
+
+    #[test]
+    fn an_address_without_a_server_is_refused_before_gio() {
+        for uri in ["sftp://", &prompt_location("sftp://u:p/w@host/x")] {
+            let error = list(uri).unwrap_err().to_string();
+            assert!(error.contains("no server"), "{error}");
+            let error = mount(uri).unwrap_err().to_string();
+            assert!(error.contains("no server"), "{error}");
+        }
     }
 
     #[test]
