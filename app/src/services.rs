@@ -2051,6 +2051,9 @@ fn folder_size(path: &Path, limit: u64, cancel: &AtomicBool) -> (Option<u64>, Op
 }
 
 #[cfg(test)]
+mod operation_order;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
