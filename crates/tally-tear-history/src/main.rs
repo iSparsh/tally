@@ -18,7 +18,8 @@ use tempfile::TempDir;
 const TEST: &str = "copy-history";
 const WORKER: &str = "--trial-worker";
 const MERGED: &str = "merged-retry";
-const MAX_STEPS: u32 = 6;
+const STALE: &str = "stale-receipt";
+const MAX_STEPS: u32 = 14;
 const FILES: [&str; 2] = ["first", "second"];
 const ORIGINAL: [&str; 2] = ["first source", "second source"];
 const EXTERNAL: &str = "external replacement";
@@ -49,13 +50,13 @@ struct Fixture {
     sources: [PathBuf; 2],
     destination: PathBuf,
     trash: PathBuf,
-    merged: bool,
+    bug: Option<String>,
     undo: Vec<HistoryAction>,
     redo: Vec<HistoryAction>,
 }
 
 impl Fixture {
-    fn open(merged: bool) -> Result<Self> {
+    fn open(bug: Option<String>) -> Result<Self> {
         let root = env::current_dir()?.canonicalize()?;
         let source = root.join("source");
         let destination = root.join("destination");
@@ -86,7 +87,7 @@ impl Fixture {
             sources,
             destination,
             trash,
-            merged,
+            bug,
             undo: Vec::new(),
             redo: Vec::new(),
         })
@@ -122,13 +123,27 @@ impl Fixture {
                     } else {
                         entry.forward(&ctx)?
                     };
-                    if self.merged {
+                    if self.bug.as_deref() == Some(MERGED) {
                         to.push(entry);
-                    } else {
-                        let (done, retry) = entry.reconciled(undo, &report);
-                        to.extend(done);
-                        from.extend(retry);
+                        return self.snapshot();
                     }
+                    let stale = entry.clone();
+                    let (mut done, retry) = entry.reconciled(undo, &report);
+                    if let (Some(STALE), false, Some(HistoryAction::Copy { copies })) =
+                        (self.bug.as_deref(), undo, &mut done)
+                        && let HistoryAction::Copy { copies: old } = stale
+                    {
+                        for copy in copies {
+                            if let Some(record) = old
+                                .iter()
+                                .find(|record| record.destination == copy.destination)
+                            {
+                                copy.clone_from(record);
+                            }
+                        }
+                    }
+                    to.extend(done);
+                    from.extend(retry);
                 }
             }
         }
@@ -197,8 +212,8 @@ fn read(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn worker(merged: bool) -> Result<()> {
-    let mut fixture = Fixture::open(merged)?;
+fn worker(bug: Option<String>) -> Result<()> {
+    let mut fixture = Fixture::open(bug)?;
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let action = serde_json::from_str(&line?)?;
@@ -218,16 +233,13 @@ struct Trial {
 }
 
 impl Trial {
-    fn open(merged: bool) -> Result<Self> {
+    fn open(bug: Option<&str>) -> Result<Self> {
         let root = tempfile::Builder::new()
             .prefix("tally-tear-")
             .tempdir_in("/tmp")?;
         let path = root.path().canonicalize()?;
         let mut command = Command::new(env::current_exe()?);
-        command.arg(WORKER);
-        if merged {
-            command.arg(MERGED);
-        }
+        command.arg(WORKER).args(bug);
         let mut child = command
             .current_dir(&path)
             .env_clear()
@@ -275,7 +287,7 @@ impl Host for HistoryHost {
     type Snap = ();
 
     fn open(&self, ctx: &HostCtx) -> Result<Trial, Failure> {
-        Trial::open(ctx.bug.as_deref() == Some(MERGED))
+        Trial::open(ctx.bug.as_deref())
             .map_err(|error| Failure::assert("trial-start", error.to_string()))
     }
 
@@ -290,20 +302,20 @@ impl Host for HistoryHost {
 struct Model {
     seen: Option<Snapshot>,
     restored: [bool; 2],
+    blocked: [bool; 2],
 }
 
 fn replay(
-    w: &World<'_, Model>,
+    w: &mut World<'_, Model>,
     before: &Snapshot,
     after: &Snapshot,
     undo: bool,
-) -> Result<[bool; 2], Failure> {
+) -> Result<(), Failure> {
     let (from, to, from_after, to_after) = if undo {
         (&before.undo, &before.redo, &after.undo, &after.redo)
     } else {
         (&before.redo, &before.undo, &after.redo, &after.undo)
     };
-    let mut restored = w.state.restored;
     let mut trash = before.trash.clone();
     let mut done = Vec::new();
     let mut pending = Vec::new();
@@ -324,7 +336,7 @@ fn replay(
         let finished = match (undo, was) {
             (true, Some(text)) if text == ORIGINAL[slot] => {
                 w.emit(
-                    if restored[slot] {
+                    if w.state.restored[slot] {
                         "undo-restored"
                     } else {
                         "undo-intact"
@@ -333,7 +345,7 @@ fn replay(
                 );
                 expect_eq!("intact-copy-removed", now, None::<&str>);
                 trash.push(text.to_owned());
-                restored[slot] = false;
+                w.state.restored[slot] = false;
                 true
             }
             (true, Some(text)) => {
@@ -349,7 +361,7 @@ fn replay(
             (false, None) => {
                 w.emit("redo-recreated", slot);
                 expect_eq!("redo-restores-copy", now, Some(ORIGINAL[slot]));
-                restored[slot] = true;
+                w.state.restored[slot] = true;
                 true
             }
             (false, Some(text)) => {
@@ -359,8 +371,12 @@ fn replay(
             }
         };
         if finished {
+            if std::mem::take(&mut w.state.blocked[slot]) {
+                w.emit("cleared-retry", slot);
+            }
             done.push(name.clone());
         } else {
+            w.state.blocked[slot] = true;
             pending.push(name.clone());
         }
     }
@@ -376,6 +392,9 @@ fn replay(
     if !done.is_empty() && !pending.is_empty() {
         w.emit("partial", undo);
     }
+    if pending.len() == FILES.len() {
+        w.emit("all-blocked", undo);
+    }
     trash.sort();
     expect_eq!("trash-receives-intact-copies", after.trash, trash);
     let mut retry = rest.to_vec();
@@ -384,7 +403,7 @@ fn replay(
     moved.extend((!done.is_empty()).then_some(done));
     expect_eq!("retry-stays-pending", from_after, &retry);
     expect_eq!("success-moves-across", to_after, &moved);
-    Ok(restored)
+    Ok(())
 }
 
 struct CopyHistory;
@@ -420,8 +439,14 @@ impl Test for CopyHistory {
             return vec![Choice::exact(Action::Copy)];
         };
         let mut choices = Vec::new();
+        if seen.copies.iter().all(Option::is_none) {
+            choices.push(Choice::exact(Action::Copy));
+        }
         if !seen.undo.is_empty() {
             choices.push(Choice::exact(Action::Undo).weight(3));
+        }
+        if !seen.redo.is_empty() {
+            choices.push(Choice::exact(Action::Redo).weight(3));
         }
         for (slot, copy) in seen.copies.iter().enumerate() {
             if copy.as_deref() != Some(EXTERNAL) {
@@ -474,14 +499,18 @@ impl Test for CopyHistory {
                     after.copies,
                     ORIGINAL.map(|text| Some(text.to_owned()))
                 );
+                if let Some(before) = &before {
+                    expect_eq!("copy-leaves-trash", after.trash, before.trash);
+                }
                 w.state.restored = [false; 2];
+                w.state.blocked = [false; 2];
             }
             Action::Replace(slot) | Action::Remove(slot) => w.state.restored[slot] = false,
             Action::Undo | Action::Redo => {
                 let before = before.as_ref().ok_or_else(|| {
                     Failure::assert("history-entry", "history replayed before any copy")
                 })?;
-                w.state.restored = replay(w, before, &after, matches!(action, Action::Undo))?;
+                replay(w, before, &after, matches!(action, Action::Undo))?;
             }
         }
         w.state.seen = Some(after);
@@ -492,7 +521,7 @@ impl Test for CopyHistory {
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     if args.next().as_deref() == Some(WORKER.as_ref()) {
-        return worker(args.next().as_deref() == Some(MERGED.as_ref()));
+        return worker(args.next().map(|bug| bug.to_string_lossy().into_owned()));
     }
     tear_host::serve_tests(vec![Box::new(CopyHistory)]).map_err(|error| anyhow::anyhow!("{error}"))
 }
