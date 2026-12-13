@@ -27,6 +27,8 @@ const SIDEBAR_MAX: f32 = 400.0;
 const SETTINGS_PANEL: [f32; 2] = [1040.0, 800.0];
 const SETTINGS_MARGIN: f32 = 32.0;
 pub const CHOOSER_NAME_KEY: &str = "chooser-name";
+const PANE_RING_WIDTH: f32 = 2.0;
+const PANE_RING_OFFSET: f32 = -2.0;
 
 static UI_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
@@ -465,11 +467,25 @@ fn browser_pane(s: &Ui, cx: &mut Cx<Ui>, k: &Kit, index: usize) -> El {
     let tab = s.tab();
     let active = tab.active == index;
     let model = &tab.panes[index];
+    let pane_id = model.id;
+    let focus_key = crate::state::pane_focus_key(pane_id);
     let mut body = col().w_full().h_full().min_h(0.0).child(
-        el().w_full()
+        el().key(focus_key.clone())
+            .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(crate::browser::browser(s, cx, model.id, active)),
+            .role("group")
+            .label(model.location.title())
+            .focusable(true)
+            .no_focus_ring()
+            .on_key(crate::keys::on_key)
+            .on_focus_change(move |s: &mut Ui, focused, _| {
+                if focused {
+                    s.focus_pane_id(pane_id);
+                    s.focus = crate::state::FocusArea::View;
+                }
+            })
+            .child(crate::browser::browser(s, cx, pane_id, active)),
     );
     if crate::toolbar::status_wanted(s, model, active) {
         body = body.child(crate::toolbar::status_bar(s, k, model, active));
@@ -477,6 +493,17 @@ fn browser_pane(s: &Ui, cx: &mut Cx<Ui>, k: &Kit, index: usize) -> El {
     if tab.panes.len() > 1 {
         body = body.child(crate::tabs::pane_close(k, index));
     }
+    body = body.child(
+        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .a11y_hidden()
+            .focus_ring_for(
+                focus_key,
+                PANE_RING_WIDTH,
+                PANE_RING_OFFSET,
+                k.c.border_focus,
+            )
+            .focus_ring_radius(k.radius.xl),
+    );
     pane(k, body).hover_group()
 }
 

@@ -66,6 +66,10 @@ pub enum FocusArea {
     Search,
 }
 
+pub fn pane_focus_key(pane_id: u64) -> String {
+    format!("pane-focus-{pane_id}")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OperationsAnchor {
     #[default]
@@ -1279,6 +1283,7 @@ pub struct Ui {
     pub jobs: Vec<JobView>,
     pub conflicts: Vec<(u64, Conflict, Sender<ConflictChoice>, bool)>,
     pub conflict_default: Option<ConflictChoice>,
+    pub overlay_was_open: bool,
     pub toasts: rune_kit::ToastStack<ToastState>,
     pub toast_clock: Instant,
     pub toast_hovered: bool,
@@ -1455,6 +1460,7 @@ impl Ui {
             jobs: Vec::new(),
             conflicts: Vec::new(),
             conflict_default: None,
+            overlay_was_open: false,
             toasts: Default::default(),
             toast_clock: Instant::now(),
             toast_hovered: false,
@@ -1873,6 +1879,27 @@ impl Ui {
             tab.split_ratio = 1.0 - tab.split_ratio;
         }
         self.update_window_info();
+    }
+
+    pub fn overlay_open(&self) -> bool {
+        self.dialog.is_some()
+            || !self.conflicts.is_empty()
+            || self.glance.is_some()
+            || self.palette.is_some()
+            || self.settings.is_some()
+            || self.context_menu.is_some()
+            || self.operations_open
+    }
+
+    pub fn surface_conflict(&mut self) {
+        if self.dialog.is_none()
+            && let Some((_, conflict, _, _)) = self.conflicts.first()
+        {
+            self.dialog = Some(Dialog::Conflict {
+                conflict: conflict.clone(),
+                apply_to_all: false,
+            });
+        }
     }
 
     pub fn focus_pane_id(&mut self, pane_id: u64) {

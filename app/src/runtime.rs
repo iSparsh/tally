@@ -167,6 +167,7 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= crate::watch::poll(s, tx, changed);
+    changed |= crate::keys::settle_focus(s, tx);
     if changed {
         s.update_window_info();
         if s.chooser.is_some() {

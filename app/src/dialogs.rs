@@ -171,9 +171,6 @@ fn file_name(path: &Path) -> String {
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let Some(dialog) = &s.dialog else {
-        if let Some((_, conflict, _reply, apply)) = s.conflicts.first() {
-            conflict_dialog(s, cx, layer, conflict, *apply);
-        }
         return;
     };
     let k = crate::view::kit_for(s, cx);
