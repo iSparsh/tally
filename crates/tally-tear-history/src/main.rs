@@ -46,6 +46,8 @@ struct Snapshot {
     source: [Option<String>; 2],
     copies: [Option<String>; 2],
     neighbor: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unexpected: Vec<String>,
 }
 
 struct Fixture {
@@ -127,7 +129,19 @@ impl Fixture {
                 }
             }
         }
+        let mut unexpected = Vec::new();
+        for entry in fs::read_dir(&self.destination)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !entry.file_type()?.is_file()
+                || !(name == "neighbor" || FILES.iter().any(|file| name == *file))
+            {
+                unexpected.push(name.to_string_lossy().into_owned());
+            }
+        }
+        unexpected.sort();
         Ok(Snapshot {
+            unexpected,
             source: [read(&self.sources[0])?, read(&self.sources[1])?],
             copies: [
                 read(&self.destination.join(FILES[0]))?,
@@ -139,8 +153,9 @@ impl Fixture {
 }
 
 fn read(path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(contents) => Ok(Some(contents)),
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => fs::read_to_string(path).map(Some),
+        Ok(_) => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -317,6 +332,11 @@ impl Test for CopyHistory {
             "neighbor-preserved",
             snapshot.neighbor.as_deref(),
             Some(NEIGHBOR)
+        );
+        expect_eq!(
+            "no-unexpected-entries",
+            snapshot.unexpected,
+            Vec::<String>::new()
         );
         for (index, (actual, original)) in snapshot.copies.iter().zip(ORIGINAL).enumerate() {
             if w.state.replacement == Some(index) {
