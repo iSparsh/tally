@@ -54,7 +54,9 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.dialog.is_some() {
         if matches!(&ev.key, Key::Escape) {
-            if matches!(s.dialog, Some(crate::state::Dialog::RemoteAuth { .. })) {
+            if matches!(s.dialog, Some(crate::state::Dialog::ReplaceSave(_))) {
+                actions::cancel_replace_save(s, tx);
+            } else if matches!(s.dialog, Some(crate::state::Dialog::RemoteAuth { .. })) {
                 crate::auth::cancel(s);
             } else if matches!(s.dialog, Some(crate::state::Dialog::Conflict { .. })) {
                 actions::resolve_conflict(s, tally_core::operations::ConflictChoice::Skip);

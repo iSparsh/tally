@@ -179,6 +179,7 @@ async fn choose(
         accept_label: option_string(&options, "accept_label"),
         parent_window: (!parent_window.is_empty()).then_some(parent_window),
         modal: option_bool(&options, "modal").unwrap_or(true),
+        files: Vec::new(),
     };
     let mut results = HashMap::new();
     let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -457,6 +458,7 @@ mod tests {
             accept_label: None,
             parent_window: Some("wayland:handle".into()),
             modal: true,
+            files: Vec::new(),
         };
         let value = serde_json::to_value(&request).expect("chooser request json");
         assert_eq!(value["parent_window"], "wayland:handle");

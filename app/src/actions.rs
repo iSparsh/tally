@@ -166,6 +166,7 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
             && c.request.save
         {
             c.name.replace_text(&entry.name);
+            c.name_changed();
             return;
         }
         ui.pane_mut().select_only(entry.path.clone());
@@ -2480,7 +2481,30 @@ pub fn accept_chooser(ui: &mut Ui) {
     finish_chooser(ui, None)
 }
 
-pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&Path>) {
+pub fn accept_chooser_tx(ui: &mut Ui, tx: &mut Tx) {
+    accept_chooser(ui);
+    focus_chooser_name(ui, tx);
+}
+
+pub fn focus_chooser_name(ui: &mut Ui, tx: &mut Tx) {
+    if ui.dialog.is_none()
+        && let Some(chooser) = ui.chooser.as_mut()
+        && chooser.request.save
+        && chooser.name.focused
+    {
+        tx.focus(crate::view::CHOOSER_NAME_KEY, true);
+    }
+}
+
+pub fn cancel_replace_save(ui: &mut Ui, tx: &mut Tx) {
+    ui.dialog = None;
+    if let Some(chooser) = ui.chooser.as_mut() {
+        chooser.cancel_replace();
+    }
+    focus_chooser_name(ui, tx);
+}
+
+pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&[PathBuf]>) {
     let Some(chooser) = ui.chooser.take() else {
         return;
     };
@@ -2490,7 +2514,48 @@ pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&Path>) {
         toast(ui, "Choose a local folder", None);
         return;
     }
-    let mut uris: Vec<String> = if chooser.request.directory {
+    if chooser.request.save {
+        let selected: Vec<&PathBuf> = ui.pane().selection.iter().filter(|p| p.is_dir()).collect();
+        let dir = match selected.as_slice() {
+            [only] if !chooser.request.files.is_empty() => Some(only.to_path_buf()),
+            _ => current.native_path().map(Path::to_path_buf),
+        };
+        let Some(dir) = dir else {
+            ui.chooser = Some(chooser);
+            toast(ui, "Choose a local folder", None);
+            return;
+        };
+        let mut chooser = chooser;
+        match chooser.save_step(&dir, confirmed) {
+            crate::state::SaveStep::Stay => {
+                ui.chooser = Some(chooser);
+                return;
+            }
+            crate::state::SaveStep::Refuse(name, error) => {
+                ui.chooser = Some(chooser);
+                toast(
+                    ui,
+                    &format!("Can’t save “{name}” here"),
+                    Some(error.message().into()),
+                );
+                return;
+            }
+            crate::state::SaveStep::Confirm(paths) => {
+                ui.chooser = Some(chooser);
+                ui.dialog = Some(Dialog::ReplaceSave(paths));
+                return;
+            }
+            crate::state::SaveStep::Accept(paths) => {
+                let uris = paths
+                    .iter()
+                    .map(|p| tally_core::location::file_uri(p))
+                    .collect();
+                send_chooser(ui, chooser, uris);
+                return;
+            }
+        }
+    }
+    let uris: Vec<String> = if chooser.request.directory {
         let mut folders: Vec<_> = ui
             .pane()
             .selection
@@ -2525,38 +2590,16 @@ pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&Path>) {
             .map(|p| tally_core::location::file_uri(p))
             .collect()
     };
-    if chooser.request.save {
-        let Some(dir) = current.native_path() else {
-            ui.chooser = Some(chooser);
-            toast(ui, "Choose a local folder", None);
-            return;
-        };
-        let name = chooser.name.text.trim();
-        if name_problem(None, name).is_some() || dir.join(name).is_dir() {
-            ui.chooser = Some(chooser);
-            toast(ui, "Enter a valid file name", None);
-            return;
-        }
-        let path = dir.join(name);
-        if path.symlink_metadata().is_ok() && confirmed != Some(path.as_path()) {
-            ui.chooser = Some(chooser);
-            ui.dialog = Some(Dialog::ReplaceSave(path));
-            return;
-        }
-        uris = vec![tally_core::location::file_uri(&path)];
-    }
-    if !chooser.request.save
-        && uris.iter().any(|uri| {
-            tally_core::location::uri_to_path(uri).is_none_or(|path| {
-                !path.exists()
-                    || (!chooser.request.directory
-                        && ui
-                            .pane()
-                            .entry(&path)
-                            .is_none_or(|e| !chooser.filter.allows(e)))
-            })
+    if uris.iter().any(|uri| {
+        tally_core::location::uri_to_path(uri).is_none_or(|path| {
+            !path.exists()
+                || (!chooser.request.directory
+                    && ui
+                        .pane()
+                        .entry(&path)
+                        .is_none_or(|e| !chooser.filter.allows(e)))
         })
-    {
+    }) {
         ui.chooser = Some(chooser);
         toast(ui, "Choose an available file", None);
         return;
@@ -2566,6 +2609,10 @@ pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&Path>) {
         toast(ui, "Choose a file", None);
         return;
     }
+    send_chooser(ui, chooser, uris);
+}
+
+fn send_chooser(ui: &mut Ui, chooser: crate::state::ChooserState, uris: Vec<String>) {
     let _ = chooser.reply.send(crate::services::PortalResponse {
         cancelled: false,
         uris,

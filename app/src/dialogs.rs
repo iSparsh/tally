@@ -87,6 +87,48 @@ fn confirm_footer(
     ])
 }
 
+fn replace_save(k: &Kit, layer: &mut Vec<El>, paths: Vec<std::path::PathBuf>) {
+    let summary = match paths.as_slice() {
+        [only] => file_name(only),
+        many => format!("{} files", many.len()),
+    };
+    let detail = if paths.len() == 1 {
+        "Saving will replace the existing file."
+    } else {
+        "Saving will replace the existing files."
+    };
+    base("confirm-replace", "Replace File?", WIDTH_NARROW)
+        .on_close(|s: &mut Ui| {
+            s.dialog = None;
+            if let Some(c) = s.chooser.as_mut() {
+                c.cancel_replace();
+            }
+        })
+        .child(
+            body()
+                .child(body_text(k, summary))
+                .child(muted_text(k, detail)),
+        )
+        .footer(footer(vec![
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press_tx(actions::cancel_replace_save)
+                .build(k)
+                .autofocus(),
+            action_button(
+                k,
+                "Replace",
+                ButtonVariant::Danger,
+                true,
+                move |s: &mut Ui| {
+                    s.dialog = None;
+                    actions::finish_chooser(s, Some(&paths));
+                },
+            ),
+        ]))
+        .build(k, layer);
+}
+
 fn body() -> El {
     col().w_full().gap(GAP)
 }
@@ -157,26 +199,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 ))
                 .build(k, layer);
         }
-        DialogState::ReplaceSave(path) => {
-            let path = path.clone();
-            base("confirm-replace", "Replace File?", WIDTH_NARROW)
-                .child(
-                    body()
-                        .child(body_text(k, file_name(&path)))
-                        .child(muted_text(k, "Saving will replace the existing file.")),
-                )
-                .footer(confirm_footer(
-                    k,
-                    "Replace",
-                    ButtonVariant::Danger,
-                    true,
-                    move |s: &mut Ui| {
-                        s.dialog = None;
-                        actions::finish_chooser(s, Some(&path));
-                    },
-                ))
-                .build(k, layer);
-        }
+        DialogState::ReplaceSave(paths) => replace_save(k, layer, paths.clone()),
         DialogState::EmptyTrash { targets, size } => {
             let count = targets.len();
             let empty = targets.is_empty();

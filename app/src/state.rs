@@ -19,6 +19,8 @@ use tally_core::thumbnails::MediaInfo;
 
 use crate::services::{JobView, PortalRequest, PortalResponse, Services, WindowInfo};
 
+const FALLBACK_NAME_MAX: usize = 255;
+
 #[derive(Clone, Debug)]
 pub struct StatusNote {
     pub text: String,
@@ -892,7 +894,7 @@ impl Tab {
 }
 
 pub enum Dialog {
-    ReplaceSave(PathBuf),
+    ReplaceSave(Vec<PathBuf>),
     BatchRename {
         find: TextEdit,
         replace: TextEdit,
@@ -1062,6 +1064,152 @@ pub struct ChooserState {
     pub request: PortalRequest,
     pub reply: Sender<PortalResponse>,
     pub name: TextEdit,
+    pub name_error: Option<SaveNameError>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveNameError {
+    Empty,
+    Separator,
+    Control,
+    Reserved,
+    TooLong,
+    Folder,
+}
+
+impl SaveNameError {
+    pub fn message(self) -> &'static str {
+        match self {
+            SaveNameError::Empty => "Enter a file name",
+            SaveNameError::Separator => "File names can’t contain “/”",
+            SaveNameError::Control => "File names can’t contain hidden control characters",
+            SaveNameError::Reserved => "“.” and “..” can’t be used as file names",
+            SaveNameError::TooLong => "This name is too long for this folder",
+            SaveNameError::Folder => "A folder already has this name",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveTarget {
+    New(PathBuf),
+    Replace(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveStep {
+    Stay,
+    Refuse(String, SaveNameError),
+    Confirm(Vec<PathBuf>),
+    Accept(Vec<PathBuf>),
+}
+
+fn save_files_step(dir: &Path, names: &[String], confirmed: Option<&[PathBuf]>) -> SaveStep {
+    let mut paths = Vec::with_capacity(names.len());
+    let mut existing = Vec::new();
+    for name in names {
+        match save_path(dir, name) {
+            Ok(SaveTarget::New(path)) => paths.push(path),
+            Ok(SaveTarget::Replace(path)) => {
+                existing.push(path.clone());
+                paths.push(path);
+            }
+            Err(error) => return SaveStep::Refuse(name.clone(), error),
+        }
+    }
+    if existing.is_empty() || confirmed == Some(existing.as_slice()) {
+        SaveStep::Accept(paths)
+    } else {
+        SaveStep::Confirm(existing)
+    }
+}
+
+pub fn name_max(dir: &Path) -> usize {
+    rustix::fs::statvfs(dir)
+        .ok()
+        .and_then(|s| usize::try_from(s.f_namemax).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(FALLBACK_NAME_MAX)
+}
+
+pub fn save_name_error(dir: &Path, name: &str) -> Option<SaveNameError> {
+    if name.is_empty() {
+        Some(SaveNameError::Empty)
+    } else if name.contains('/') {
+        Some(SaveNameError::Separator)
+    } else if name.chars().any(char::is_control) {
+        Some(SaveNameError::Control)
+    } else if name == "." || name == ".." {
+        Some(SaveNameError::Reserved)
+    } else if name.len() > name_max(dir) {
+        Some(SaveNameError::TooLong)
+    } else {
+        None
+    }
+}
+
+pub fn save_target(dir: &Path, typed: &str) -> Result<SaveTarget, SaveNameError> {
+    save_path(dir, typed.trim())
+}
+
+fn save_path(dir: &Path, name: &str) -> Result<SaveTarget, SaveNameError> {
+    if let Some(error) = save_name_error(dir, name) {
+        return Err(error);
+    }
+    let path = dir.join(name);
+    if path.is_dir() {
+        return Err(SaveNameError::Folder);
+    }
+    Ok(if path.symlink_metadata().is_ok() {
+        SaveTarget::Replace(path)
+    } else {
+        SaveTarget::New(path)
+    })
+}
+
+pub fn mnemonic_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars();
+    while let Some(c) = chars.next() {
+        if c != '_' {
+            out.push(c);
+        } else if let Some(next) = chars.next() {
+            out.push(next);
+        }
+    }
+    out
+}
+
+impl ChooserState {
+    pub fn save_step(&mut self, dir: &Path, confirmed: Option<&[PathBuf]>) -> SaveStep {
+        if !self.request.files.is_empty() {
+            return save_files_step(dir, &self.request.files, confirmed);
+        }
+        match save_target(dir, &self.name.text) {
+            Err(error) => {
+                self.name_error = Some(error);
+                self.name.focused = true;
+                SaveStep::Stay
+            }
+            Ok(SaveTarget::New(path)) => SaveStep::Accept(vec![path]),
+            Ok(SaveTarget::Replace(path)) => {
+                let paths = vec![path];
+                if confirmed == Some(paths.as_slice()) {
+                    SaveStep::Accept(paths)
+                } else {
+                    SaveStep::Confirm(paths)
+                }
+            }
+        }
+    }
+
+    pub fn name_changed(&mut self) {
+        self.name_error = None;
+    }
+
+    pub fn cancel_replace(&mut self) {
+        self.name.focused = true;
+    }
 }
 
 fn chooser_start(request: &PortalRequest, config: &Config, last: Option<&str>) -> Location {
@@ -1369,6 +1517,7 @@ impl Ui {
                 request,
                 reply,
                 name,
+                name_error: None,
             }),
         )
     }
@@ -2488,6 +2637,178 @@ mod chooser_tests {
         );
         assert_eq!(explicit.filters[0].0, "Documents");
         assert_eq!(explicit.filters[1].0, "Images");
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    fn chooser(name: &str) -> (ChooserState, crossbeam_channel::Receiver<PortalResponse>) {
+        let request: PortalRequest = serde_json::from_value(serde_json::json!({
+            "id": 5,
+            "save": true,
+            "multiple": false,
+            "directory": false,
+            "title": "Save",
+            "filters": []
+        }))
+        .unwrap();
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        let mut edit = TextEdit::new(name.to_owned());
+        edit.focused = true;
+        let state = ChooserState {
+            filter: ChooserFilter::default(),
+            open_select: None,
+            request,
+            reply,
+            name: edit,
+            name_error: None,
+        };
+        (state, rx)
+    }
+
+    #[test]
+    fn save_names_reject_empty_separators_reserved_and_overlong() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("", SaveNameError::Empty),
+            ("   ", SaveNameError::Empty),
+            ("a/b", SaveNameError::Separator),
+            ("/", SaveNameError::Separator),
+            ("a\0b", SaveNameError::Control),
+            (".", SaveNameError::Reserved),
+            ("..", SaveNameError::Reserved),
+            (" .. ", SaveNameError::Reserved),
+        ];
+        for (name, error) in cases {
+            assert_eq!(save_target(dir.path(), name), Err(error), "{name:?}");
+        }
+        let longest = "a".repeat(name_max(dir.path()));
+        assert_eq!(
+            save_target(dir.path(), &longest),
+            Ok(SaveTarget::New(dir.path().join(&longest)))
+        );
+        let over = format!("{longest}b");
+        assert_eq!(save_target(dir.path(), &over), Err(SaveNameError::TooLong));
+        let wide = "é".repeat(name_max(dir.path()) / 2 + 1);
+        assert_eq!(save_target(dir.path(), &wide), Err(SaveNameError::TooLong));
+    }
+
+    #[test]
+    fn save_names_distinguish_new_existing_and_folder_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("taken.txt"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        std::os::unix::fs::symlink("missing", dir.path().join("dangling")).unwrap();
+        assert_eq!(
+            save_target(dir.path(), " new.txt "),
+            Ok(SaveTarget::New(dir.path().join("new.txt")))
+        );
+        assert_eq!(
+            save_target(dir.path(), "taken.txt"),
+            Ok(SaveTarget::Replace(dir.path().join("taken.txt")))
+        );
+        assert_eq!(
+            save_target(dir.path(), "dangling"),
+            Ok(SaveTarget::Replace(dir.path().join("dangling")))
+        );
+        assert_eq!(
+            save_target(dir.path(), "folder"),
+            Err(SaveNameError::Folder)
+        );
+    }
+
+    #[test]
+    fn invalid_save_marks_the_field_keeps_text_and_never_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, rx) = chooser("bad/name");
+        state.name.focused = false;
+        assert_eq!(state.save_step(dir.path(), None), SaveStep::Stay);
+        assert_eq!(state.name_error, Some(SaveNameError::Separator));
+        assert_eq!(state.name.text, "bad/name");
+        assert!(state.name.focused);
+        assert!(rx.try_recv().is_err());
+        state.name.replace_text("good");
+        state.name_changed();
+        assert_eq!(state.name_error, None);
+    }
+
+    #[test]
+    fn existing_file_needs_consent_for_that_exact_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = dir.path().join("taken.txt");
+        std::fs::write(&taken, "x").unwrap();
+        let (mut state, rx) = chooser("taken.txt");
+        assert_eq!(
+            state.save_step(dir.path(), None),
+            SaveStep::Confirm(vec![taken.clone()])
+        );
+        assert_eq!(
+            state.save_step(dir.path(), Some(&[dir.path().join("other")])),
+            SaveStep::Confirm(vec![taken.clone()])
+        );
+        assert_eq!(
+            state.save_step(dir.path(), Some(std::slice::from_ref(&taken))),
+            SaveStep::Accept(vec![taken.clone()])
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn save_files_validates_every_name_and_needs_consent_for_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.txt"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let (mut state, rx) = chooser("");
+        state.request.files = vec!["a.txt".into(), "b.txt".into(), " c".into()];
+        let paths: Vec<PathBuf> = ["a.txt", "b.txt", " c"]
+            .iter()
+            .map(|n| dir.path().join(n))
+            .collect();
+        let taken = vec![dir.path().join("b.txt")];
+        assert_eq!(
+            state.save_step(dir.path(), None),
+            SaveStep::Confirm(taken.clone())
+        );
+        assert_eq!(
+            state.save_step(dir.path(), Some(&paths[..1])),
+            SaveStep::Confirm(taken.clone())
+        );
+        assert_eq!(
+            state.save_step(dir.path(), Some(&taken)),
+            SaveStep::Accept(paths)
+        );
+        state.request.files = vec!["ok".into(), "sub".into()];
+        assert_eq!(
+            state.save_step(dir.path(), None),
+            SaveStep::Refuse("sub".into(), SaveNameError::Folder)
+        );
+        state.request.files = vec!["ok".into(), "x".repeat(name_max(dir.path()) + 1)];
+        assert!(matches!(
+            state.save_step(dir.path(), None),
+            SaveStep::Refuse(_, SaveNameError::TooLong)
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn mnemonic_labels_drop_markers_and_keep_doubled_underscores() {
+        assert_eq!(mnemonic_label("_Save"), "Save");
+        assert_eq!(mnemonic_label("Save _As"), "Save As");
+        assert_eq!(mnemonic_label("my__file"), "my_file");
+        assert_eq!(mnemonic_label("_Open __raw_"), "Open _raw");
+        assert_eq!(mnemonic_label("Plain"), "Plain");
+    }
+
+    #[test]
+    fn cancelling_replace_returns_to_the_field_with_text_intact() {
+        let (mut state, _rx) = chooser("taken.txt");
+        state.name.focused = false;
+        state.cancel_replace();
+        assert_eq!(state.name.text, "taken.txt");
+        assert!(state.name.focused);
+        assert_eq!(state.name_error, None);
     }
 }
 

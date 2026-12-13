@@ -539,6 +539,8 @@ pub struct PortalRequest {
     pub parent_window: Option<String>,
     #[serde(default)]
     pub modal: bool,
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

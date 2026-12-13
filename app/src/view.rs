@@ -26,6 +26,7 @@ const SIDEBAR_MIN: f32 = 160.0;
 const SIDEBAR_MAX: f32 = 400.0;
 const SETTINGS_PANEL: [f32; 2] = [1040.0, 800.0];
 const SETTINGS_MARGIN: f32 = 32.0;
+pub const CHOOSER_NAME_KEY: &str = "chooser-name";
 
 static UI_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
@@ -506,11 +507,45 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         return el();
     };
     let browser = tab_panes(s, cx);
-    let name_el = if chooser.request.save {
-        rune_kit::TextInput::new(&chooser.name)
+    let saving_files = !chooser.request.files.is_empty();
+    let name_el = if saving_files {
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                text(if chooser.request.files.len() == 1 {
+                    "1 file".to_string()
+                } else {
+                    format!("{} files", chooser.request.files.len())
+                })
+                .font(k.ty.text_small)
+                .color(k.c.text_muted),
+            )
+            .child(
+                text(chooser.request.files.join(", "))
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .max_lines(2),
+            )
+    } else if chooser.request.save {
+        let error = chooser.name_error.map(|e| e.message());
+        let input = rune_kit::TextInput::new(&chooser.name)
+            .width(None)
             .label("File name")
+            .invalid(error.is_some())
             .on_edit(|s: &mut Ui| &mut s.chooser.as_mut().unwrap().name)
-            .on_submit(|s: &mut Ui, _| actions::accept_chooser(s))
+            .on_change(|s: &mut Ui, _| {
+                if let Some(c) = s.chooser.as_mut() {
+                    c.name_changed();
+                }
+            })
+            .on_submit(actions::accept_chooser_tx)
+            .build(k)
+            .key(CHOOSER_NAME_KEY);
+        rune_kit::Field::new()
+            .label("File name")
+            .error_opt(error)
+            .control(input)
             .build(k)
     } else {
         el()
@@ -520,7 +555,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             .label(if index == 0 {
                 "File type".to_string()
             } else {
-                chooser.request.choices[index - 1].1.replace('_', "")
+                crate::state::mnemonic_label(&chooser.request.choices[index - 1].1)
             })
             .current(current)
             .open(chooser.open_select == Some(index))
@@ -580,7 +615,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 .px(12.0)
                 .items_center()
                 .child(
-                    text(label.replace('_', ""))
+                    text(crate::state::mnemonic_label(label))
                         .font(k.ty.text_xsmall)
                         .grow(1.0),
                 )
@@ -624,7 +659,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 request
                     .accept_label
                     .as_ref()
-                    .map(|s| s.replace('_', ""))
+                    .map(|s| crate::state::mnemonic_label(s))
                     .unwrap_or_else(|| {
                         if request.save {
                             "Save".into()
@@ -634,7 +669,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     }),
             )
             .variant(ButtonVariant::Submit)
-            .on_press(|s: &mut Ui| actions::accept_chooser(s))
+            .on_press_tx(actions::accept_chooser_tx)
             .build(k),
         );
     col()
