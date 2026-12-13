@@ -528,9 +528,9 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             item = item.child(controls);
         } else if let Some(diagnostic) = job.diagnostic.clone() {
             let mut callout = Callout::danger().hide_icon();
-            if let Some(detail) = diagnostic.toast_detail() {
+            if !diagnostic.summary.is_empty() && diagnostic.summary != diagnostic.title {
                 callout = callout.child(
-                    text(detail)
+                    text(diagnostic.summary.clone())
                         .font(k.ty.text_small)
                         .color(k.c.text_base)
                         .wrap_anywhere()

@@ -7,6 +7,7 @@ use tally_core::location::Location;
 use tally_core::operations::OpReport;
 
 pub const MAX_REPORT_ITEMS: usize = 20;
+const TOAST_TOKEN_MAX_CHARS: usize = 32;
 const REDACTED: &str = "[redacted]";
 const REDACTED_EMAIL: &str = "[redacted-email]";
 const REDACTED_KEY: &str = "[redacted private key]";
@@ -145,7 +146,7 @@ impl ErrorReport {
         if self.summary.is_empty() || self.summary == self.title {
             None
         } else {
-            Some(self.summary.clone())
+            Some(elide_long_tokens(&self.summary, TOAST_TOKEN_MAX_CHARS))
         }
     }
 
@@ -219,6 +220,32 @@ pub fn sanitize_path_str(input: &str) -> String {
 
 pub fn sanitize_inline(input: &str) -> String {
     collapse_whitespace(&sanitize_text(input))
+}
+
+pub fn sanitize_toast_text(input: &str) -> String {
+    elide_long_tokens(&sanitize_inline(input), TOAST_TOKEN_MAX_CHARS)
+}
+
+fn elide_long_tokens(input: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (idx, token) in input.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let count = token.chars().count();
+        if count <= max_chars || max_chars < 5 {
+            out.push_str(token);
+        } else {
+            let head = max_chars / 2;
+            let tail = max_chars - head - 1;
+            let prefix: String = token.chars().take(head).collect();
+            let suffix: String = token.chars().skip(count - tail).collect();
+            out.push_str(&prefix);
+            out.push('…');
+            out.push_str(&suffix);
+        }
+    }
+    out
 }
 
 pub fn sanitize_text(input: &str) -> String {
@@ -553,5 +580,13 @@ partial-key"#;
             !prompt.lines().any(|line| line == "Operation: Delete"),
             "{prompt}"
         );
+        let toast_detail = report.toast_detail().expect("toast detail");
+        assert!(
+            toast_detail
+                .split_whitespace()
+                .all(|token| token.chars().count() <= TOAST_TOKEN_MAX_CHARS),
+            "{toast_detail}"
+        );
+        assert!(prompt.contains(&long_segment), "{prompt}");
     }
 }

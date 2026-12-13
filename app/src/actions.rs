@@ -855,9 +855,9 @@ pub fn trim_jobs(jobs: &mut Vec<crate::services::JobView>) {
 }
 
 pub fn toast(ui: &mut Ui, title: &str, detail: Option<String>) {
-    let title = crate::diagnostics::sanitize_inline(title);
+    let title = crate::diagnostics::sanitize_toast_text(title);
     let detail = detail
-        .map(|value| crate::diagnostics::sanitize_inline(&value))
+        .map(|value| crate::diagnostics::sanitize_toast_text(&value))
         .filter(|value| !value.is_empty());
     push_toast(
         ui,
