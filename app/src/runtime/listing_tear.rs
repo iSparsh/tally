@@ -425,3 +425,59 @@ fn newest_listing_property() {
 fn only_the_newest_listing_reaches_each_pane_in_an_isolated_process() {
     crate::isolated_test::run(ID, newest_listing_property);
 }
+
+#[test]
+#[ignore = "History navigation retains the previous folder during loading, see #19"]
+fn history_navigation_hides_previous_rows_while_loading() {
+    crate::isolated_test::run(
+        "runtime::listing_tear::history_navigation_hides_previous_rows_while_loading",
+        || {
+            let root = tempfile::tempdir().unwrap();
+            for name in DIRS {
+                let path = root.path().join(name);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join(format!("{name}.txt")), "x").unwrap();
+            }
+            let a = Location::local(root.path().join("a"));
+            let b = Location::local(root.path().join("b"));
+            let mut ui = Ui::new(Some(a.clone()), None);
+            ui.window_size = [SIZE.0, SIZE.1];
+            ui.last_frame_size = ui.window_size;
+            let mut rt = Runtime::new(ui, crate::view::view, SIZE, Env::new(true, 1.0));
+            let visible = |rt: &Runtime<Ui>, name: &str| {
+                rt.elements()
+                    .into_iter()
+                    .any(|e| e.role == "option" && e.label.as_deref() == Some(name))
+            };
+            let mut leaked = Vec::new();
+            rt.update(|s, _| s.navigate(b.clone()));
+            for (i, (old, new, name)) in [(&b, &a, "b.txt"), (&a, &b, "a.txt")]
+                .into_iter()
+                .enumerate()
+            {
+                let listing = tally_core::listing::list(old, Default::default());
+                rt.update(|s, tx| {
+                    let event = Event::Listed {
+                        pane: s.pane().id,
+                        generation: s.pane().generation,
+                        listing,
+                    };
+                    super::handle_event(s, event, tx, &mut HashMap::new());
+                });
+                rt.frame((i * 2) as f64 * FRAME);
+                assert!(visible(&rt, name), "missing initial row {name}");
+                rt.update(|s, _| if i == 0 { s.go_back() } else { s.go_forward() });
+                rt.frame((i * 2 + 1) as f64 * FRAME);
+                assert_eq!(&rt.state.pane().location, new);
+                assert!(rt.state.pane().loading);
+                if visible(&rt, name) {
+                    leaked.push(name);
+                }
+            }
+            assert!(
+                leaked.is_empty(),
+                "visible rows from previous folders: {leaked:?}"
+            );
+        },
+    );
+}

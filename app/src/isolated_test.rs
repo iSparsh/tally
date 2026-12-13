@@ -27,7 +27,13 @@ pub fn run(name: &str, test: impl FnOnce()) {
     std::fs::create_dir_all(&trash).unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            name,
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env_clear()
         .env(ISOLATED, name)
         .env("HOME", &home)
