@@ -249,6 +249,8 @@ fn handle_event(
                 .map(|path| path.to_path_buf());
             if let Some(palette) = s.palette.as_mut()
                 && palette.generation == generation
+                && palette.mode == crate::palette::PaletteMode::Search
+                && !palette.searched.is_empty()
             {
                 match event {
                     tally_core::search::SearchEvent::Batch(mut entries) => {
@@ -1135,3 +1137,8 @@ fn action_paths(args: &Value) -> Vec<PathBuf> {
         .or_else(|| args.as_str().map(|p| vec![PathBuf::from(p)]))
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod listing_tear;
+#[cfg(test)]
+mod search_tests;

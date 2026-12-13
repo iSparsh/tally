@@ -9,6 +9,8 @@ mod dialogs;
 mod drag_card;
 mod glance;
 mod ipc;
+#[cfg(test)]
+mod isolated_test;
 mod keycaps;
 mod keys;
 mod lucide;

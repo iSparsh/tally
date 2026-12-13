@@ -224,7 +224,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
         .min_width(MENU_MIN_WIDTH)
         .on_close_tx(|s: &mut Ui, tx: &mut Tx| {
             close_display(s);
-            tx.blur();
+            crate::keys::back_to_pane(s, tx);
         })
         .group_label("View");
     for (view, label, id) in [
@@ -366,7 +366,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_width(MENU_MIN_WIDTH)
         .on_close_tx(|s: &mut Ui, tx: &mut Tx| {
             s.menus.main_open = false;
-            tx.blur();
+            crate::keys::back_to_pane(s, tx);
         });
     if s.chooser.is_none() {
         menu = menu
@@ -1400,34 +1400,39 @@ mod tests {
 
     #[test]
     fn display_checkables_stay_open_and_closing_resets_submenus() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut rt = test_runtime(&tmp);
-        rt.state.menus.display_open = true;
-        rt.state.menus.sort_sub_open = true;
-        rt.frame(0.0);
+        crate::isolated_test::run(
+            "menus::tests::display_checkables_stay_open_and_closing_resets_submenus",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let mut rt = test_runtime(&tmp);
+                rt.state.menus.display_open = true;
+                rt.state.menus.sort_sub_open = true;
+                rt.frame(0.0);
 
-        for label in ["List", "Folders first", "Show hidden files", "Show preview"] {
-            let item = rt
-                .elements()
-                .into_iter()
-                .find(|e| e.role == "menuitemcheckbox" && e.label.as_deref() == Some(label))
-                .unwrap_or_else(|| panic!("missing checkable display menu item {label}"));
-            rt.click(&item.path);
-            rt.frame(0.1);
-            assert!(
-                rt.state.menus.display_open,
-                "{label} closed the display menu"
-            );
-            assert!(!rt.state.menus.sort_sub_open);
-            assert!(!rt.state.menus.group_sub_open);
-        }
+                for label in ["List", "Folders first", "Show hidden files", "Show preview"] {
+                    let item = rt
+                        .elements()
+                        .into_iter()
+                        .find(|e| e.role == "menuitemcheckbox" && e.label.as_deref() == Some(label))
+                        .unwrap_or_else(|| panic!("missing checkable display menu item {label}"));
+                    rt.click(&item.path);
+                    rt.frame(0.1);
+                    assert!(
+                        rt.state.menus.display_open,
+                        "{label} closed the display menu"
+                    );
+                    assert!(!rt.state.menus.sort_sub_open);
+                    assert!(!rt.state.menus.group_sub_open);
+                }
 
-        rt.state.menus.sort_sub_open = true;
-        rt.state.menus.group_sub_open = true;
-        close_display(&mut rt.state);
-        assert!(!rt.state.menus.display_open);
-        assert!(!rt.state.menus.sort_sub_open);
-        assert!(!rt.state.menus.group_sub_open);
-        assert_eq!(shortcut_label("Return").as_deref(), Some("Return"));
+                rt.state.menus.sort_sub_open = true;
+                rt.state.menus.group_sub_open = true;
+                close_display(&mut rt.state);
+                assert!(!rt.state.menus.display_open);
+                assert!(!rt.state.menus.sort_sub_open);
+                assert!(!rt.state.menus.group_sub_open);
+                assert_eq!(shortcut_label("Return").as_deref(), Some("Return"));
+            },
+        );
     }
 }

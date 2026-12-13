@@ -1,0 +1,14 @@
+[package]
+name = "tally-tear-history"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tally-core.workspace = true
+tempfile = "3"
+tear-host = { git = "https://github.com/anomalyco/tear", rev = "ddecb8dcef31f320f67fc771985454e550497307" }

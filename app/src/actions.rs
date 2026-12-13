@@ -1080,92 +1080,69 @@ fn push_toast(ui: &mut Ui, options: crate::state::ToastState, secs: f64) {
 
 pub fn set_search_scope(ui: &mut Ui, scope: TypingMode) {
     ui.search_scope = scope;
-    if ui.search_edit.text.trim().is_empty() {
-        ui.pane_mut().filter = None;
-        return;
-    }
     run_search(ui);
 }
 
 pub fn run_search(ui: &mut Ui) {
     let query = ui.search_edit.text.trim().to_string();
-    let scope = ui.search_scope;
-    if query.is_empty() {
-        ui.pane_mut().filter = None;
-        ui.pane_mut().search = None;
-        ui.pane_mut().rebuild_rows();
+    let pane_id = ui.pane().id;
+    if query.is_empty() || ui.search_scope != TypingMode::Search {
+        ui.services.cancel_search(pane_id);
+        let pane = ui.pane_mut();
+        pane.filter = (!query.is_empty()).then_some(query);
+        pane.clear_search_state();
         return;
     }
-    match scope {
-        TypingMode::Filter => {
-            let pane = ui.pane_mut();
-            pane.clear_search_state();
-            pane.filter = Some(query);
-            pane.rebuild_rows();
-        }
-        TypingMode::TypeAhead => {
-            let pane = ui.pane_mut();
-            pane.clear_search_state();
-            pane.filter = Some(query);
-            pane.rebuild_rows();
-        }
-        TypingMode::Search => {
-            let config = ui.services.config();
-            let (root_path, pane_id, generation, show_hidden, root) = {
-                let pane = ui.pane_mut();
-                let root = pane.location.clone();
-                let Some(root_path) = root.native_path().map(Path::to_path_buf) else {
-                    return;
-                };
-                if pane.search_backup.is_none() {
-                    pane.search_backup = Some(std::mem::take(&mut pane.entries));
-                } else {
-                    pane.entries.clear();
-                }
-                pane.rows.clear();
-                pane.order.clear();
-                pane.generation += 1;
-                let generation = pane.generation;
-                pane.search = Some(crate::state::SearchView {
-                    results: Vec::new(),
-                    scanned: 0,
-                    done: false,
-                    generation,
-                    loading: true,
-                });
-                (root_path, pane.id, generation, pane.show_hidden, root)
-            };
-            let _ = root;
-            ui.services.start_search(
-                ui.id,
-                pane_id,
-                generation,
-                root_path,
-                query,
-                SearchOptions {
-                    list: tally_core::listing::ListOptions {
-                        show_hidden,
-                        show_backups: config.views.show_backups,
-                        follow_links: true,
-                        archive_password: None,
-                    },
-                    max_results: 20_000,
-                    max_depth: 0,
-                    skip: Vec::new(),
-                    priority: Vec::new(),
-                    respect_ignore: true,
-                },
-            );
-        }
+    let Some(root_path) = ui.pane().location.native_path().map(Path::to_path_buf) else {
+        ui.services.cancel_search(pane_id);
+        return;
+    };
+    let config = ui.services.config();
+    let pane = ui.pane_mut();
+    if pane.search_backup.is_none() {
+        pane.search_backup = Some(std::mem::take(&mut pane.entries));
+    } else {
+        pane.entries.clear();
     }
+    pane.filter = None;
+    pane.rows.clear();
+    pane.order.clear();
+    pane.generation += 1;
+    let generation = pane.generation;
+    let show_hidden = pane.show_hidden;
+    pane.search = Some(crate::state::SearchView {
+        results: Vec::new(),
+        scanned: 0,
+        done: false,
+        generation,
+        loading: true,
+    });
+    ui.services.start_search(
+        ui.id,
+        pane_id,
+        generation,
+        root_path,
+        query,
+        SearchOptions {
+            list: tally_core::listing::ListOptions {
+                show_hidden,
+                show_backups: config.views.show_backups,
+                follow_links: true,
+                archive_password: None,
+            },
+            max_results: 20_000,
+            max_depth: 0,
+            skip: Vec::new(),
+            priority: Vec::new(),
+            respect_ignore: true,
+        },
+    );
 }
 
 pub fn clear_search(ui: &mut Ui) {
     ui.search_edit = TextEdit::new("");
     ui.search_open = false;
-    let pane = ui.pane_mut();
-    pane.filter = None;
-    pane.clear_search_state();
+    run_search(ui);
 }
 
 pub fn show_settings(ui: &mut Ui, tab: Option<usize>) {

@@ -270,9 +270,8 @@ impl Pane {
             .filter(|location| !covered(location))
             .cloned()
             .collect();
-        if next.history.last() != Some(&home) {
-            next.history.push(home);
-        }
+        next.history.push(home);
+        next.history.dedup();
         next.history_index = next.history.len() - 1;
         *self = next;
         true
@@ -495,9 +494,33 @@ impl Pane {
         if index > 0 && self.history[index - 1] == self.location {
             self.history.remove(index);
             self.history_index = index - 1;
-        } else if self.history.get(index + 1) == Some(&self.location) {
-            self.history.remove(index + 1);
         }
+        let forward = self.history_index + 1;
+        if self.history.get(forward) == Some(&self.location) {
+            self.history.remove(forward);
+        }
+    }
+
+    fn enter_location(&mut self, location: Location) {
+        let keep_password = matches!(
+            (&self.location, &location),
+            (Location::Archive(a), Location::Archive(b)) if a.source == b.source
+        );
+        if !keep_password {
+            self.archive_password = None;
+        }
+        self.location = location;
+        self.search = None;
+        self.search_backup = None;
+        self.thumbnails.clear();
+        self.entries.clear();
+        self.rows.clear();
+        self.order.clear();
+        self.clear_selection();
+        self.pending_selection.clear();
+        self.folder_sizes.clear();
+        self.filter = None;
+        self.loading = true;
     }
 
     pub fn history_step(&mut self, forward: bool, exists: impl Fn(&Location) -> bool) -> bool {
@@ -521,20 +544,7 @@ impl Pane {
                 continue;
             }
             self.history_index = candidate;
-            let same_archive = matches!(
-                (&self.location, &target),
-                (Location::Archive(a), Location::Archive(b)) if a.source == b.source
-            );
-            if !same_archive {
-                self.archive_password = None;
-            }
-            self.location = target;
-            self.selection.clear();
-            self.cursor = None;
-            self.anchor = None;
-            self.pending_selection.clear();
-            self.clear_search_state();
-            self.filter = None;
+            self.enter_location(target);
             return true;
         }
     }
@@ -583,13 +593,7 @@ impl Pane {
             }
         }
         self.entries = entries;
-        if let Some(cursor) = self.cursor.clone()
-            && !self.entries.iter().any(|e| e.path == cursor)
-        {
-            self.cursor = None;
-        }
-        self.selection
-            .retain(|p| self.entries.iter().any(|e| &e.path == p));
+        self.retain_listing_selection();
         if !self.pending_selection.is_empty() {
             self.selection = self
                 .pending_selection
@@ -802,10 +806,31 @@ impl Pane {
         }
     }
 
+    fn retain_listing_selection(&mut self) {
+        let paths = (self.selection.len() > 1).then(|| {
+            self.entries
+                .iter()
+                .map(|entry| &entry.path)
+                .collect::<HashSet<_>>()
+        });
+        let present = |path: &PathBuf| match &paths {
+            Some(paths) => paths.contains(path),
+            None => self.entries.iter().any(|entry| &entry.path == path),
+        };
+        self.selection.retain(present);
+        if self.cursor.as_ref().is_some_and(|p| !present(p)) {
+            self.cursor = None;
+        }
+        if self.anchor.as_ref().is_some_and(|p| !present(p)) {
+            self.anchor = self.cursor.clone();
+        }
+    }
+
     pub fn clear_search_state(&mut self) {
         self.search = None;
         if let Some(entries) = self.search_backup.take() {
             self.entries = entries;
+            self.retain_listing_selection();
         }
         self.rebuild_rows();
     }
@@ -1568,6 +1593,7 @@ impl Ui {
             for tab in &mut self.tabs {
                 for pane in &mut tab.panes {
                     if pane.search.is_some() {
+                        self.services.cancel_search(pane.id);
                         pane.clear_search_state();
                     }
                 }
@@ -1714,25 +1740,7 @@ impl Ui {
         self.focus = FocusArea::View;
         let pane = self.pane_mut();
         pane.history_push(location.clone());
-        let keep_password = matches!(
-            (&pane.location, &location),
-            (Location::Archive(a), Location::Archive(b)) if a.source == b.source
-        );
-        if !keep_password {
-            pane.archive_password = None;
-        }
-        pane.location = location.clone();
-        pane.search = None;
-        pane.search_backup = None;
-        pane.thumbnails.clear();
-        pane.entries.clear();
-        pane.rows.clear();
-        pane.order.clear();
-        pane.selection.clear();
-        pane.cursor = None;
-        pane.anchor = None;
-        pane.filter = None;
-        pane.loading = true;
+        pane.enter_location(location.clone());
         let config_limit = config.advanced.recent_locations;
         if self.chooser_request.is_none() {
             self.services
@@ -1822,7 +1830,10 @@ impl Ui {
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        for pane in &removed.panes {
+            self.services.cancel_search(pane.id);
+        }
         if index < self.active_tab {
             self.active_tab -= 1;
         }
@@ -1850,9 +1861,14 @@ impl Ui {
             tab.active = 1;
             self.request_listing(new_id, &config);
         } else {
-            let kept = tab.panes.remove(tab.active.min(tab.panes.len() - 1));
+            let active = tab.active.min(tab.panes.len() - 1);
+            let kept = tab.panes.remove(active);
+            let dropped: Vec<u64> = tab.panes.iter().map(|pane| pane.id).collect();
             tab.panes = vec![kept];
             tab.active = 0;
+            for id in dropped {
+                self.services.cancel_search(id);
+            }
         }
         self.update_window_info();
     }
@@ -1864,8 +1880,9 @@ impl Ui {
         if tab.panes.len() < 2 || pane >= tab.panes.len() {
             return;
         }
-        tab.panes.remove(pane);
+        let removed = tab.panes.remove(pane);
         tab.active = 0;
+        self.services.cancel_search(removed.id);
         self.update_window_info();
     }
 
@@ -2380,6 +2397,25 @@ mod history_tests {
     }
 
     #[test]
+    fn leaving_a_column_between_equal_visits_keeps_distinct_stops_on_both_sides() {
+        let mut h = Harness::new();
+        for stop in ["f", "a", "a/b", "a", "h"] {
+            h.navigate(h.path(stop));
+        }
+        assert!(h.step(false));
+        assert!(h.step(false));
+        assert!(h.left());
+        assert_eq!(h.pane.location, h.path("a"));
+        assert_eq!(h.pane.history_index, 2);
+        assert_eq!(h.pane.history.len(), 4);
+        assert!(h.step(true));
+        assert_eq!(h.pane.location, h.path("h"));
+        assert!(h.step(false));
+        assert!(h.step(false));
+        assert_eq!(h.pane.location, h.path("f"));
+    }
+
+    #[test]
     fn deleted_folders_are_pruned_from_history() {
         let mut h = Harness::new();
         for stop in ["a", "a/b", "f", "h"] {
@@ -2499,6 +2535,24 @@ mod history_tests {
 #[cfg(test)]
 mod unmount_tests {
     use super::*;
+
+    #[test]
+    fn removal_preserves_return_visits_separated_by_a_surviving_folder() {
+        let config = Config::default();
+        let mut pane = Pane::new(1, Location::local("/v"), &config);
+        for stop in ["/media/disk/a", "/v", "/v/c", "/v", "/media/disk/b"] {
+            pane.location = Location::local(stop);
+            pane.history_push(pane.location.clone());
+        }
+        assert!(pane.leave_unmounted(&[PathBuf::from("/media/disk")], &[], &config));
+        for stop in ["/v", "/v/c", "/v"] {
+            assert!(pane.history_step(false, |_| true));
+            assert_eq!(pane.location, Location::local(stop));
+        }
+        assert_eq!(pane.history_index, 0);
+        assert!(pane.history_step(true, |_| true));
+        assert_eq!(pane.location, Location::local("/v/c"));
+    }
 
     #[test]
     fn only_panes_inside_removed_mounts_reset() {
@@ -3013,3 +3067,6 @@ mod tab_tests {
         assert_eq!(closed.last(), Some(&Location::local("/folder-24")));
     }
 }
+
+#[cfg(test)]
+mod browser_pbt_tests;
