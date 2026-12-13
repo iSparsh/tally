@@ -4,7 +4,10 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
@@ -18,7 +21,9 @@ use tempfile::TempDir;
 
 const TEST: &str = "transfer-conflicts";
 const WORKER: &str = "--trial-worker";
-const PLANT: &str = "skip-replaces";
+const SKIP_REPLACES: &str = "skip-replaces";
+const CANCEL_DROPPED: &str = "cancel-dropped";
+const RACE_DROPPED: &str = "race-dropped";
 const MAX_STEPS: u32 = 8;
 const SOURCE: &str = "source";
 const DESTINATION: &str = "destination";
@@ -48,13 +53,42 @@ impl Decision {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+enum During {
+    Nothing,
+    CancelAtDecision,
+    CancelWhileCopying,
+    ChangeDestination,
+    ChangeSource,
+}
+
+impl During {
+    const ALL: [Self; 5] = [
+        Self::Nothing,
+        Self::CancelAtDecision,
+        Self::CancelWhileCopying,
+        Self::ChangeDestination,
+        Self::ChangeSource,
+    ];
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 enum Action {
-    Copy { decision: Decision },
-    Move { decision: Decision },
+    Copy { decision: Decision, during: During },
+    Move { decision: Decision, during: During },
     Refill,
     Disturb,
+}
+
+impl Action {
+    fn transfer(self) -> Option<(bool, Decision, During)> {
+        match self {
+            Self::Copy { decision, during } => Some((false, decision, during)),
+            Self::Move { decision, during } => Some((true, decision, during)),
+            Self::Refill | Self::Disturb => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -85,6 +119,7 @@ struct Outcome {
 #[derive(Deserialize, Serialize)]
 struct Reply {
     before: Tree,
+    during: Option<Tree>,
     after: Tree,
     outcome: Option<Outcome>,
 }
@@ -133,51 +168,88 @@ impl Fixture {
         })
     }
 
+    fn planted(&self, name: &str) -> bool {
+        self.plant.as_deref() == Some(name)
+    }
+
     fn act(&mut self, action: Action) -> Result<Reply> {
         let before = tree(&self.root)?;
-        let outcome = match action {
-            Action::Copy { decision } | Action::Move { decision } => {
-                Some(self.transfer(matches!(action, Action::Move { .. }), decision))
+        self.counter += 1;
+        let (during, outcome) = match action.transfer() {
+            Some((moving, decision, during)) => {
+                let (snapshot, outcome) = self.transfer(moving, decision, during);
+                (snapshot, Some(outcome))
             }
-            Action::Refill | Action::Disturb => {
-                self.counter += 1;
+            None => {
                 let (folder, text) = if matches!(action, Action::Refill) {
                     (SOURCE, format!("source {}", self.counter))
                 } else {
                     (DESTINATION, format!("external {}", self.counter))
                 };
-                let incoming = self.root.join("incoming");
-                fs::write(&incoming, text)?;
-                fs::rename(incoming, self.root.join(folder).join(NAME))?;
-                None
+                write_over(&self.root, folder, &text)?;
+                (None, None)
             }
         };
         Ok(Reply {
             before,
+            during,
             after: tree(&self.root)?,
             outcome,
         })
     }
 
-    fn transfer(&self, moving: bool, decision: Decision) -> Outcome {
+    fn transfer(
+        &self,
+        moving: bool,
+        decision: Decision,
+        during: During,
+    ) -> (Option<Tree>, Outcome) {
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let planted = self.plant.as_deref() == Some(PLANT);
+        let snapshot = Arc::new(Mutex::new(None));
+        let skip_replaces = self.planted(SKIP_REPLACES);
+        let cancels = !self.planted(CANCEL_DROPPED);
+        let races = !self.planted(RACE_DROPPED);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let text = format!("racing {}", self.counter);
         let ctx = OpContext {
+            cancel: cancel.clone(),
             conflict: Some(Arc::new({
                 let asked = asked.clone();
+                let snapshot = snapshot.clone();
+                let cancel = cancel.clone();
                 let root = self.root.clone();
                 move |conflict| {
                     asked
                         .lock()
                         .unwrap()
                         .push(relative(&root, &conflict.destination));
-                    if planted && decision == Decision::Skip {
+                    let folder = match during {
+                        During::CancelAtDecision => {
+                            cancel.store(cancels, Ordering::Relaxed);
+                            None
+                        }
+                        During::ChangeDestination => Some(DESTINATION),
+                        During::ChangeSource => Some(SOURCE),
+                        During::Nothing | During::CancelWhileCopying => None,
+                    };
+                    if let Some(folder) = folder {
+                        if races {
+                            write_over(&root, folder, &text).unwrap();
+                        }
+                        *snapshot.lock().unwrap() = Some(tree(&root).unwrap());
+                    }
+                    if skip_replaces && decision == Decision::Skip {
                         ConflictChoice::Replace
                     } else {
                         decision.choice()
                     }
                 }
             })),
+            progress: (during == During::CancelWhileCopying).then(|| {
+                let cancel = cancel.clone();
+                Arc::new(move |_| cancel.store(cancels, Ordering::Relaxed))
+                    as operations::ProgressFn
+            }),
             ..Default::default()
         };
         let sources = [self.root.join(SOURCE).join(NAME)];
@@ -188,7 +260,8 @@ impl Fixture {
             operations::copy(&sources, &destination, &ctx)
         };
         let asked = asked.lock().unwrap().clone();
-        self.outcome(report, asked)
+        let snapshot = snapshot.lock().unwrap().take();
+        (snapshot, self.outcome(report, asked))
     }
 
     fn outcome(&self, report: OpReport, asked: Vec<String>) -> Outcome {
@@ -219,6 +292,12 @@ impl Fixture {
                 .collect(),
         }
     }
+}
+
+fn write_over(root: &Path, folder: &str, text: &str) -> io::Result<()> {
+    let incoming = root.join("incoming");
+    fs::write(&incoming, text)?;
+    fs::rename(incoming, root.join(folder).join(NAME))
 }
 
 fn relative(root: &Path, path: &Path) -> String {
@@ -368,30 +447,76 @@ fn folder_mut<'a>(tree: &'a mut Tree, name: &str) -> &'a mut Tree {
     }
 }
 
+fn records_nothing(outcome: &Outcome) -> bool {
+    outcome.copied.is_empty()
+        && outcome.moved.is_empty()
+        && outcome.completed.is_empty()
+        && outcome.created.is_empty()
+}
+
+fn refused(name: &str, after: &Tree, base: &Tree, outcome: &Outcome) -> Result<(), Failure> {
+    expect_eq!(name, after, base);
+    expect_eq!("refusal-is-not-success", outcome.ok, false);
+    expect_eq!("refusal-records-nothing", records_nothing(outcome), true);
+    Ok(())
+}
+
 fn check_transfer(
     reply: &Reply,
     outcome: &Outcome,
     moving: bool,
     decision: Decision,
+    during: During,
 ) -> Result<(), Failure> {
     let before = &reply.before;
     let after = &reply.after;
-    let Some(source) = get(before, &[SOURCE, NAME]).cloned() else {
-        expect_eq!("missing-source-changes-nothing", after, before);
-        expect_eq!("missing-source-is-not-success", outcome.ok, false);
-        return Ok(());
-    };
     let conflict = get(before, &[DESTINATION, NAME]).is_some();
-    let mut expected = before.clone();
+    if get(before, &[SOURCE, NAME]).is_none() {
+        return refused("missing-source-changes-nothing", after, before, outcome);
+    }
+    expect_eq!(
+        "asks-only-on-conflict",
+        outcome.asked.clone(),
+        if conflict {
+            vec![path(&[DESTINATION, NAME])]
+        } else {
+            Vec::new()
+        }
+    );
+    let base = reply.during.as_ref().unwrap_or(before);
+    match during {
+        During::CancelAtDecision if conflict => {
+            expect_eq!("cancel-at-decision-is-cancelled", outcome.cancelled, true);
+            return refused("cancel-at-decision-changes-nothing", after, before, outcome);
+        }
+        During::CancelWhileCopying if outcome.cancelled => {
+            return refused(
+                "cancel-while-copying-publishes-nothing",
+                after,
+                before,
+                outcome,
+            );
+        }
+        During::ChangeSource if conflict && decision != Decision::Skip => {
+            return refused("changed-source-is-refused", after, base, outcome);
+        }
+        During::ChangeDestination if conflict && decision == Decision::Replace => {
+            return refused("changed-destination-is-not-replaced", after, base, outcome);
+        }
+        _ => {}
+    }
+    expect_eq!(
+        "uncancelled-is-not-reported-cancelled",
+        outcome.cancelled,
+        false
+    );
+    let source = get(base, &[SOURCE, NAME]).cloned().unwrap();
+    let mut expected = base.clone();
     if conflict && decision == Decision::Skip {
-        expect_eq!("skip-changes-nothing", after, before);
+        expect_eq!("skip-changes-nothing", after, base);
         expect_eq!("skip-is-success", outcome.ok, true);
         expect_eq!("skip-is-counted", outcome.skipped, 1);
-        expect_eq!(
-            "skip-records-nothing",
-            [&outcome.copied, &outcome.moved, &outcome.completed],
-            [&Vec::<(String, String)>::new(); 3]
-        );
+        expect_eq!("skip-records-nothing", records_nothing(outcome), true);
         return Ok(());
     }
     let target = if conflict && decision == Decision::KeepBoth {
@@ -403,7 +528,7 @@ fn check_transfer(
             .map(|inner| {
                 inner
                     .keys()
-                    .filter(|name| get(before, &[DESTINATION, name]).is_none())
+                    .filter(|name| get(base, &[DESTINATION, name]).is_none())
                     .collect()
             })
             .unwrap_or_default();
@@ -477,7 +602,7 @@ impl Test for TransferConflicts {
             id: TEST.into(),
             description: None,
             max_steps: Some(MAX_STEPS),
-            bug: Some(PLANT.into()),
+            bug: Some(SKIP_REPLACES.into()),
             services: None,
             hosts: vec![TEST.into()],
             concurrency: None,
@@ -497,11 +622,13 @@ impl Test for TransferConflicts {
     fn choices(&self, _: &World<'_, Model>) -> Vec<Choice<Action>> {
         let mut choices = Vec::new();
         for decision in Decision::ALL {
-            choices.push(Choice::exact(Action::Copy { decision }));
-            choices.push(Choice::exact(Action::Move { decision }));
+            for during in During::ALL {
+                choices.push(Choice::exact(Action::Copy { decision, during }));
+                choices.push(Choice::exact(Action::Move { decision, during }));
+            }
         }
-        choices.push(Choice::exact(Action::Refill).weight(2));
-        choices.push(Choice::exact(Action::Disturb).weight(2));
+        choices.push(Choice::exact(Action::Refill).weight(6));
+        choices.push(Choice::exact(Action::Disturb).weight(6));
         choices
     }
 
@@ -535,21 +662,16 @@ impl Test for TransferConflicts {
                 Some(&Node::Folder(Tree::new())),
             )
         );
-        match action {
-            Action::Copy { decision } | Action::Move { decision } => {
+        match action.transfer() {
+            Some((moving, decision, during)) => {
                 let outcome = reply
                     .outcome
                     .as_ref()
                     .ok_or_else(|| Failure::assert("reply", "transfer without a report"))?;
-                check_transfer(
-                    &reply,
-                    outcome,
-                    matches!(action, Action::Move { .. }),
-                    decision,
-                )?;
+                check_transfer(&reply, outcome, moving, decision, during)?;
             }
-            Action::Refill => check_external(&reply, SOURCE)?,
-            Action::Disturb => check_external(&reply, DESTINATION)?,
+            None if matches!(action, Action::Refill) => check_external(&reply, SOURCE)?,
+            None => check_external(&reply, DESTINATION)?,
         }
         w.state.last = Some(reply.after);
         Ok(())
