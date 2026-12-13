@@ -26,7 +26,18 @@ pub enum Location {
     Local(PathBuf),
     Trash,
     Recent,
-    Remote { uri: String, label: String },
+    Remote {
+        #[serde(
+            serialize_with = "serialize_redacted",
+            deserialize_with = "deserialize_redacted"
+        )]
+        uri: String,
+        #[serde(
+            serialize_with = "serialize_redacted",
+            deserialize_with = "deserialize_redacted"
+        )]
+        label: String,
+    },
     Archive(ArchiveLocation),
 }
 
@@ -126,7 +137,7 @@ impl Location {
             path
         } else if lower.starts_with("file://") {
             return Location::Remote {
-                uri: input.into(),
+                uri: crate::remote::prompt_location(input),
                 label: remote_label(input),
             };
         } else {
@@ -157,7 +168,7 @@ impl Location {
                 if label.is_empty() {
                     remote_label(uri)
                 } else {
-                    label.clone()
+                    crate::remote::prompt_location(label)
                 }
             }
             Location::Archive(a) => a.inner.last().cloned().unwrap_or_else(|| {
@@ -173,7 +184,7 @@ impl Location {
             Location::Local(path) => file_uri(path),
             Location::Trash => "trash:///".into(),
             Location::Recent => "recent:///".into(),
-            Location::Remote { uri, .. } => uri.clone(),
+            Location::Remote { uri, .. } => crate::remote::prompt_location(uri),
             Location::Archive(a) => {
                 let mut s = format!(
                     "archive://{}",
@@ -306,15 +317,17 @@ impl Location {
                 out
             }
             Location::Remote { uri, label } => {
+                let uri = crate::remote::prompt_location(uri);
+                let label = crate::remote::prompt_location(label);
                 let Some((scheme, rest)) = uri.trim_end_matches('/').split_once("://") else {
-                    return vec![(label.clone(), self.clone())];
+                    return vec![(label, self.clone())];
                 };
                 let rest = rest.trim_end_matches('/');
                 let (authority, tail) = rest.split_once('/').unwrap_or((rest, ""));
                 if authority.is_empty() {
-                    return vec![(label.clone(), self.clone())];
+                    return vec![(label, self.clone())];
                 }
-                let root_label = remote_label(uri);
+                let root_label = remote_label(&uri);
                 let mut out = vec![(
                     root_label.clone(),
                     Location::Remote {
@@ -503,6 +516,16 @@ fn remote_segment_label(segment: &str) -> String {
     percent_decode_str(segment).decode_utf8_lossy().into_owned()
 }
 
+fn serialize_redacted<S: serde::Serializer>(uri: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&crate::remote::prompt_location(uri))
+}
+
+fn deserialize_redacted<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    String::deserialize(deserializer).map(|uri| crate::remote::prompt_location(&uri))
+}
+
 pub fn remote_label(uri: &str) -> String {
     let rest = uri.split_once("://").map_or(uri, |(_, r)| r);
     let host = rest.split('/').next().unwrap_or(rest);
@@ -528,6 +551,41 @@ mod tests {
             assert_eq!(location.uri(), "sftp://me@host/projects/a@b");
             assert!(!location.display_path().contains("private"));
         }
+    }
+
+    #[test]
+    fn remote_text_never_shows_a_password_from_any_source() {
+        let raw = Location::Remote {
+            uri: "sftp://me:s3cret@host/a%20b/c".into(),
+            label: "sftp://me:s3cret@host/".into(),
+        };
+        let mut shown = vec![raw.uri(), raw.display_path(), raw.title()];
+        for (label, crumb) in raw.breadcrumbs() {
+            shown.push(label);
+            shown.push(crumb.uri());
+        }
+        shown.push(raw.parent().unwrap().uri());
+        shown.push(serde_json::to_string(&raw).unwrap());
+        let restored: Location = serde_json::from_str(
+            r#"{"Remote":{"uri":"smb://me:s3cret@host/share","label":"share"}}"#,
+        )
+        .unwrap();
+        shown.push(format!("{restored:?}"));
+        let foreign = Location::from_input("file://me:s3cret@far/tmp", None);
+        shown.push(format!("{foreign:?}"));
+        shown.push(foreign.title());
+        for text in &shown {
+            assert!(!text.contains("s3cret"), "{text}");
+        }
+        assert_eq!(raw.uri(), "sftp://me@host/a%20b/c");
+        assert_eq!(raw.title(), "sftp://me@host/");
+        assert_eq!(
+            restored,
+            Location::Remote {
+                uri: "smb://me@host/share".into(),
+                label: "share".into()
+            }
+        );
     }
 
     #[test]

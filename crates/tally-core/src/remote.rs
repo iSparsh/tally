@@ -503,13 +503,15 @@ pub fn prompt_location(uri: &str) -> String {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return uri.to_owned();
     };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let end = rest.find('/').unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
     let Some((userinfo, host)) = authority.rsplit_once('@') else {
         return uri.to_owned();
     };
-    let user = userinfo.split(':').next().unwrap_or(userinfo);
-    format!("{scheme}://{user}@{host}{tail}")
+    match userinfo.split(':').next().unwrap_or(userinfo) {
+        "" => format!("{scheme}://{host}{tail}"),
+        user => format!("{scheme}://{user}@{host}{tail}"),
+    }
 }
 
 fn saving(request: &prompt::Request) -> bool {
@@ -758,6 +760,16 @@ mod tests {
             prompt_location("ftp://anonymous@host/x"),
             "ftp://anonymous@host/x"
         );
+        assert_eq!(
+            prompt_location("sftp://me:pa?ss#word@host/x?y"),
+            "sftp://me@host/x?y"
+        );
+        assert_eq!(prompt_location("sftp://:s3cret@host"), "sftp://host");
+        assert_eq!(
+            prompt_location("smb://DOM;me:s3cret@host:445/a@b"),
+            "smb://DOM;me@host:445/a@b"
+        );
+        assert_eq!(prompt_location("davs://host/a?b@c"), "davs://host/a?b@c");
     }
 
     #[test]

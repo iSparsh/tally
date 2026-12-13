@@ -133,7 +133,7 @@ pub fn read_bookmarks_from(path: &Path) -> Vec<Bookmark> {
         if label.is_empty() {
             let label = uri_to_path(&uri)
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| uri.clone());
+                .unwrap_or_else(|| crate::remote::prompt_location(&uri));
             out.push(Bookmark { uri, label });
         } else {
             out.push(Bookmark { uri, label });
@@ -485,5 +485,15 @@ mod tests {
         }];
         write_bookmarks_to(&path, &items).unwrap();
         assert_eq!(read_bookmarks_from(&path), items);
+    }
+
+    #[test]
+    fn unlabelled_remote_bookmarks_never_show_a_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        std::fs::write(&path, "sftp://me:s3cret@host/srv\n").unwrap();
+        let bookmarks = read_bookmarks_from(&path);
+        assert_eq!(bookmarks[0].label, "sftp://me@host/srv");
+        assert_eq!(bookmarks[0].uri, "sftp://me:s3cret@host/srv");
     }
 }
