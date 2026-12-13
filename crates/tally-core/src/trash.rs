@@ -11,7 +11,7 @@ use chrono::{Local, TimeZone};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode, percent_decode_str, percent_encode};
 
 use crate::entry::Entry;
-use crate::operations::{DeleteTarget, OpContext, OpReport, Progress};
+use crate::operations::{CopyRecord, DeleteTarget, OpContext, OpReport, Progress};
 use crate::safe_fs::{create_new_private, rename_new};
 
 const FILES_DIR: &str = "files";
@@ -49,6 +49,7 @@ pub struct TrashItem {
     pub is_dir: bool,
     pub size: u64,
     pub volume_device: Option<u64>,
+    pub receipt: Option<CopyRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +167,7 @@ fn collect_items(roots: &[PathBuf]) -> Result<Vec<TrashItem>> {
                 is_dir,
                 size,
                 volume_device,
+                receipt: None,
             });
         }
     }
@@ -429,6 +431,7 @@ pub fn trash_one_at(path: &Path, root: &Path) -> Result<TrashItem> {
             is_dir: meta.is_dir(),
             size: meta.len(),
             volume_device: volume_root(root).and_then(|_| root.metadata().ok().map(|m| m.dev())),
+            receipt: None,
         });
     }
     bail!("no free Trash name")
@@ -479,10 +482,14 @@ pub fn restore_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
             break;
         }
         report_progress(ctx, "Restore", &item.trashed_path, report.items, total);
-        match plan_restore(item).and_then(|plan| commit_restore(&plan).map(|target| (plan, target)))
-        {
-            Ok((plan, target)) => {
+        let restored = plan_restore(item).and_then(|plan| {
+            CopyRecord::track(&item.trashed_path, || commit_restore(&plan)).map(|r| (plan, r))
+        });
+        match restored {
+            Ok((plan, receipt)) => {
                 let _ = fs::remove_file(&plan.info_path);
+                let target = receipt.destination.clone();
+                report.receipts.push(receipt);
                 report.succeeded += 1;
                 report.items += 1;
                 report
@@ -535,7 +542,7 @@ fn commit_restore(plan: &RestorePlan) -> Result<PathBuf> {
     move_restored(&plan.item.trashed_path, &plan.target, Some(plan.device))
 }
 
-pub fn restore_entry(entry: &Entry) -> Result<Restored> {
+pub fn restore_entry(entry: &Entry) -> Result<(Restored, TrashItem)> {
     let info_path = find_info_for(&entry.path)?;
     let meta = parse_info(&info_path)?;
     let root = info_path
@@ -549,12 +556,27 @@ pub fn restore_entry(entry: &Entry) -> Result<Restored> {
         .metadata()
         .context("the Trash on this volume is no longer available")?
         .dev();
-    let target = move_restored(&entry.path, &meta.path, Some(device))?;
+    let receipt = CopyRecord::track(&entry.path, || {
+        move_restored(&entry.path, &meta.path, Some(device))
+    })?;
     let _ = fs::remove_file(&info_path);
-    Ok(Restored {
-        original: meta.path,
-        target,
-    })
+    let target = receipt.destination.clone();
+    Ok((
+        Restored {
+            original: meta.path,
+            target: target.clone(),
+        },
+        TrashItem {
+            trashed_path: entry.path.clone(),
+            info_path,
+            original_path: target,
+            deleted_at: None,
+            is_dir: entry.is_dir(),
+            size: entry.size,
+            volume_device: (entry.dev != 0).then_some(entry.dev),
+            receipt: Some(receipt),
+        },
+    ))
 }
 
 fn move_restored(trashed: &Path, original: &Path, device: Option<u64>) -> Result<PathBuf> {
@@ -1371,6 +1393,7 @@ mod tests {
             is_dir: false,
             size: 4,
             volume_device: None,
+            receipt: None,
         };
         let error = restore(std::slice::from_ref(&item)).unwrap_err();
         assert!(error.to_string().contains("different volume"), "{error}");

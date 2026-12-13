@@ -168,6 +168,20 @@ impl CopyRecord {
         }
     }
 
+    pub(crate) fn track(source: &Path, relocate: impl FnOnce() -> Result<PathBuf>) -> Result<Self> {
+        let before = read_identity(source).ok().flatten();
+        let destination = relocate()?;
+        let identity = match (before, read_identity(&destination).ok().flatten()) {
+            (Some(before), Some(after)) if before == after => after,
+            _ => DestinationIdentity::Unknown,
+        };
+        Ok(Self {
+            source: source.to_path_buf(),
+            destination,
+            identity,
+        })
+    }
+
     fn check(&self) -> Result<Check> {
         Ok(match read_identity(&self.destination)? {
             None => Check::Missing,
@@ -1404,6 +1418,60 @@ fn trash_intact(record: &CopyRecord, noun: &str) -> Result<TrashItem> {
     Ok(item)
 }
 
+fn trash_restored(item: &TrashItem) -> Result<Option<TrashItem>> {
+    let record = item
+        .receipt
+        .as_ref()
+        .filter(|record| record.destination == item.original_path)
+        .context("the restored item cannot be verified")?;
+    match record.check()? {
+        Check::Missing => Ok(None),
+        Check::Intact => trash_intact(record, "item").map(Some),
+        Check::Unverifiable => bail!("the restored item cannot be verified"),
+        Check::Changed => bail!("the item changed after it was restored"),
+    }
+}
+
+fn trash_restored_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
+    let mut report = OpReport {
+        operation: "Move to Trash".into(),
+        ..OpReport::default()
+    };
+    for (done, item) in items.iter().enumerate() {
+        if !ctx.wait_here() {
+            report.cancelled = true;
+            break;
+        }
+        ctx.report(Progress {
+            operation: report.operation.clone(),
+            current: item.original_path.clone(),
+            done_items: done as u64,
+            total_items: items.len() as u64,
+            ..Progress::default()
+        });
+        match trash_restored(item) {
+            Ok(Some(trashed)) => {
+                report.succeeded += 1;
+                report.items += 1;
+                report
+                    .completed
+                    .push((item.original_path.clone(), trashed.trashed_path.clone()));
+                report.trashed.push(trashed);
+            }
+            Ok(None) => {
+                report.skipped += 1;
+                report
+                    .completed
+                    .push((item.original_path.clone(), item.original_path.clone()));
+            }
+            Err(e) => report
+                .failed
+                .push((item.original_path.clone(), format!("{e:#}"))),
+        }
+    }
+    report
+}
+
 fn refreshed_copy(record: CopyRecord, report: &OpReport) -> CopyRecord {
     report
         .receipts
@@ -1439,41 +1507,38 @@ impl HistoryAction {
         }
         let mut action = self;
         if let Self::Trash { items } = &mut action {
-            if undo {
-                let restored: HashMap<_, _> = report
-                    .moved
-                    .iter()
-                    .map(|(trashed, target)| (trashed.clone(), target.clone()))
-                    .collect();
-                let mut done = Vec::new();
-                let mut pending = Vec::new();
-                for item in items.drain(..) {
-                    match restored.get(&item.trashed_path) {
-                        Some(target) => {
-                            let mut item = item;
-                            item.original_path.clone_from(target);
-                            done.push(item);
-                        }
-                        None => pending.push(item),
-                    }
-                }
-                let wrap =
-                    |items: Vec<TrashItem>| (!items.is_empty()).then_some(Self::Trash { items });
-                return (wrap(done), wrap(pending));
-            } else if !report.trashed.is_empty() {
-                let completed: HashSet<_> = report
-                    .trashed
-                    .iter()
-                    .map(|item| &item.original_path)
-                    .collect();
+            let wrap = |items: Vec<TrashItem>| (!items.is_empty()).then_some(Self::Trash { items });
+            if !undo {
+                let completed: HashSet<_> = report.completed.iter().map(|(from, _)| from).collect();
                 items.retain(|item| !completed.contains(&item.original_path));
-                return (
-                    Some(Self::Trash {
-                        items: report.trashed.clone(),
-                    }),
-                    (!items.is_empty()).then_some(action),
-                );
+                return (wrap(report.trashed.clone()), wrap(std::mem::take(items)));
             }
+            let restored: HashMap<_, _> = report
+                .moved
+                .iter()
+                .map(|(trashed, target)| (trashed, target))
+                .collect();
+            let receipts: HashMap<_, _> = report
+                .receipts
+                .iter()
+                .map(|record| (&record.source, record))
+                .collect();
+            let mut done = Vec::new();
+            let mut pending = Vec::new();
+            for mut item in items.drain(..) {
+                match restored.get(&item.trashed_path) {
+                    Some(&target) => {
+                        item.receipt = receipts
+                            .get(&item.trashed_path)
+                            .filter(|record| &record.destination == target)
+                            .map(|&record| record.clone());
+                        item.original_path.clone_from(target);
+                        done.push(item);
+                    }
+                    None => pending.push(item),
+                }
+            }
+            return (wrap(done), wrap(pending));
         }
         let action = match action {
             Self::Copy { copies } => {
@@ -1539,10 +1604,7 @@ impl HistoryAction {
                 ctx,
             ),
             HistoryAction::Move { pairs } => replay(pairs.iter().map(|(a, b)| (a, b)), true, ctx),
-            HistoryAction::Trash { items } => {
-                let paths: Vec<PathBuf> = items.iter().map(|i| i.original_path.clone()).collect();
-                Ok(trash::trash_paths(&paths, ctx))
-            }
+            HistoryAction::Trash { items } => Ok(trash_restored_items(items, ctx)),
             HistoryAction::Restore { items } => Ok(OpReport {
                 operation: "Restore".into(),
                 ..trash::restore_items(items, ctx)

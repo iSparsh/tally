@@ -1952,23 +1952,15 @@ fn restore_entries(
             .verify()
             .and_then(|_| trash::restore_entry(entry));
         match result {
-            Ok(restored) => {
+            Ok((restored, item)) => {
                 report.succeeded += 1;
                 report.items += 1;
                 report
                     .moved
                     .push((entry.path.clone(), restored.target.clone()));
                 report.created.push(restored.target.clone());
-                items.push(trash::TrashItem {
-                    trashed_path: entry.path.clone(),
-                    info_path: PathBuf::new(),
-                    original_path: restored.target.clone(),
-                    deleted_at: None,
-                    is_dir: entry.is_dir(),
-                    size: entry.size,
-                    volume_device: (entry.dev != 0).then_some(entry.dev),
-                });
                 report.restored.push(restored);
+                items.push(item);
             }
             Err(error) => report
                 .failed
