@@ -163,11 +163,14 @@ impl Fixture {
         }
         unexpected.sort();
         let mut trash = Vec::new();
-        if let Ok(entries) = fs::read_dir(self.trash.join("files")) {
-            for entry in entries {
-                let path = entry?.path();
-                trash.push(read(&path)?.unwrap_or_else(|| path.display().to_string()));
-            }
+        let entries = match fs::read_dir(self.trash.join("files")) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries.into_iter().flatten() {
+            let path = entry?.path();
+            trash.push(read(&path)?.context("missing or non-file Trash entry")?);
         }
         trash.sort();
         Ok(Snapshot {
@@ -499,9 +502,15 @@ impl Test for CopyHistory {
                     after.copies,
                     ORIGINAL.map(|text| Some(text.to_owned()))
                 );
-                if let Some(before) = &before {
-                    expect_eq!("copy-leaves-trash", after.trash, before.trash);
-                }
+                let mut recorded = after.undo.last().cloned().unwrap_or_default();
+                recorded.sort();
+                expect_eq!(
+                    "undo-covers-both-copies",
+                    recorded,
+                    FILES.map(str::to_owned).to_vec()
+                );
+                let prior_trash = before.as_ref().map_or(&[][..], |s| s.trash.as_slice());
+                expect_eq!("copy-leaves-trash", after.trash.as_slice(), prior_trash);
                 w.state.restored = [false; 2];
                 w.state.blocked = [false; 2];
             }
