@@ -743,6 +743,12 @@ pub(crate) mod tests {
             self.frame();
         }
 
+        pub fn type_text(&mut self, text: &str) {
+            for c in text.chars() {
+                self.press(Key::Text(c.to_string()));
+            }
+        }
+
         pub fn focused(&self) -> Option<(String, bool)> {
             self.rt
                 .elements()
@@ -1010,5 +1016,98 @@ pub(crate) mod tests {
         f.press(Key::Escape);
         assert!(matches!(answers.try_recv(), Ok(ConflictChoice::Skip)));
         assert!(f.rt.state.dialog.is_none());
+    }
+
+    fn apps(count: usize) -> Vec<tally_core::xdg::AppEntry> {
+        (0..count)
+            .map(|i| tally_core::xdg::AppEntry {
+                id: format!("app{i:02}.desktop"),
+                name: format!("Editor {i:02}"),
+                icon: None,
+                comment: None,
+            })
+            .collect()
+    }
+
+    fn open_with(f: &mut Fixture, count: usize) {
+        let paths = vec![f.path("a.txt")];
+        f.set(|s| {
+            s.open_with_apps = apps(count);
+            s.open_with_default = None;
+            s.open_with_selected = 0;
+            s.dialog = Some(Dialog::OpenWith { paths });
+        });
+    }
+
+    fn row_visible(f: &Fixture, key: &str) -> bool {
+        let list =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("open-with-list"))
+                .expect("application list");
+        let Some(row) =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+        else {
+            return false;
+        };
+        let [_, top, _, height] = row.visible;
+        let [_, list_top, _, list_height] = list.visible;
+        height > 0.0 && top >= list_top - 0.5 && top + height <= list_top + list_height + 0.5
+    }
+
+    #[test]
+    fn open_with_arrows_follow_the_active_row_and_tab_skips_the_list() {
+        let mut f = Fixture::new(&["a.txt"]);
+        open_with(&mut f, 40);
+        for _ in 0..30 {
+            f.press(Key::Down);
+        }
+        assert_eq!(f.rt.state.open_with_selected, 30);
+        assert!(
+            row_visible(&f, "app-app30.desktop"),
+            "active row scrolled offscreen"
+        );
+        f.press(Key::PageUp);
+        assert_eq!(f.rt.state.open_with_selected, 22);
+        assert!(row_visible(&f, "app-app22.desktop"));
+
+        let start = f.focused_key();
+        let mut stops = Vec::new();
+        for _ in 0..TAB_LIMIT {
+            f.press(Key::Tab);
+            let at = f.focused_key().unwrap_or_default();
+            if Some(&at) == start.as_ref() {
+                break;
+            }
+            stops.push(at);
+        }
+        let rows = stops.iter().filter(|k| k.starts_with("app-")).count();
+        assert!(
+            rows <= 1,
+            "Tab walked through {rows} application rows: {stops:?}"
+        );
+        assert!(stops.len() < 8, "too many Tab stops: {stops:?}");
+    }
+
+    #[test]
+    fn open_with_zero_matches_shows_an_empty_state_and_return_does_nothing() {
+        let mut f = Fixture::new(&["a.txt"]);
+        open_with(&mut f, 12);
+        f.type_text("zzqq");
+        assert_eq!(f.rt.state.open_with_filter.text, "zzqq");
+        let texts: Vec<String> = f.rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("No applications match") && t.contains("zzqq")),
+            "{texts:?}"
+        );
+        f.press(Key::Enter);
+        assert!(matches!(f.rt.state.dialog, Some(Dialog::OpenWith { .. })));
+        f.press(Key::Escape);
+        assert!(f.rt.state.dialog.is_none());
+        assert!(f.rt.state.open_with_filter.text.is_empty());
     }
 }

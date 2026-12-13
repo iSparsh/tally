@@ -31,6 +31,8 @@ const ERROR_ITEMS_MAX_HEIGHT: f32 = 148.0;
 const COPIED_DURATION_SECS: f64 = 2.5;
 const LABEL_WIDTH: f32 = 96.0;
 const SUMMARY_NAMES: usize = 3;
+const OPEN_WITH_LIST: &str = "open-with-list";
+const OPEN_WITH_PAGE: usize = 8;
 
 fn close(s: &mut Ui) {
     s.dialog = None;
@@ -61,9 +63,9 @@ fn action_button(
 ) -> El {
     Button::new(label.to_owned())
         .variant(variant)
+        .disabled(!enabled)
         .on_press(on_press)
         .build(k)
-        .disabled(!enabled)
 }
 
 fn footer(buttons: Vec<El>) -> El {
@@ -1227,19 +1229,26 @@ fn open_selected(s: &mut Ui) {
     }
 }
 
-fn open_with_key(s: &mut Ui, ev: &KeyEvent) -> bool {
-    let count = filtered_apps(s).len();
-    match &ev.key {
-        Key::Down => {
-            s.open_with_selected = (s.open_with_selected + 1).min(count.saturating_sub(1));
-            true
-        }
-        Key::Up => {
-            s.open_with_selected = s.open_with_selected.saturating_sub(1);
-            true
-        }
-        _ => false,
+fn app_row_key(app: &AppEntry) -> String {
+    format!("app-{}", app.id)
+}
+
+fn open_with_key(s: &mut Ui, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    let apps = filtered_apps(s);
+    let last = apps.len().saturating_sub(1);
+    let current = s.open_with_selected.min(last);
+    let next = match &ev.key {
+        Key::Down => (current + 1).min(last),
+        Key::Up => current.saturating_sub(1),
+        Key::PageDown => (current + OPEN_WITH_PAGE).min(last),
+        Key::PageUp => current.saturating_sub(OPEN_WITH_PAGE),
+        _ => return false,
+    };
+    s.open_with_selected = next;
+    if let Some(app) = apps.get(next) {
+        tx.scroll_into_view_in(OPEN_WITH_LIST, app_row_key(app));
     }
+    true
 }
 
 fn app_icon_el(s: &Ui, name: Option<&str>) -> El {
@@ -1266,22 +1275,31 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let apps = filtered_apps(s);
     let selected = s.open_with_selected.min(apps.len().saturating_sub(1));
 
+    let active = apps.get(selected).map(app_row_key);
     let search = TextInput::new(&s.open_with_filter)
         .label("Search applications")
         .placeholder("Search applications")
         .leading_icon(&lucide::SEARCH)
         .autofocus()
+        .auto_complete(rune::AutoComplete::List)
+        .active_descendant(active)
         .on_edit(|s: &mut Ui| &mut s.open_with_filter)
         .on_change(|s: &mut Ui, _| s.open_with_selected = 0)
-        .on_key(|s: &mut Ui, ev, _| open_with_key(s, ev))
+        .on_key(open_with_key)
         .on_submit(|s: &mut Ui, _| open_selected(s))
         .build(k);
 
-    let mut rows = col().w_full().gap(2.0);
+    let mut rows = col()
+        .key(OPEN_WITH_LIST)
+        .role("listbox")
+        .label("Applications")
+        .focus_group()
+        .w_full()
+        .gap(2.0);
     for (index, app) in apps.iter().enumerate() {
         let is_default = s.open_with_default.as_deref() == Some(app.id.as_str());
         let mut item = ListRow::new(app.name.clone())
-            .key(format!("app-{}", app.id))
+            .key(app_row_key(app))
             .leading(app_icon_el(s, app.icon.as_deref()))
             .selected(index == selected)
             .on_press({
@@ -1298,12 +1316,19 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         rows = rows.child(item.build(k));
     }
     let list = if apps.is_empty() {
+        let query = s.open_with_filter.text.trim();
+        let title = if s.open_with_apps.is_empty() {
+            "No applications for this file type".to_owned()
+        } else {
+            format!("No applications match \u{201c}{query}\u{201d}")
+        };
         col()
+            .key("open-with-empty")
             .w_full()
             .h(LIST_MAX_HEIGHT / 2.0)
             .items_center()
             .justify_center()
-            .child(muted_text(k, "No matching applications"))
+            .child(body_text(k, title).live_region(rune::LiveRegion::Polite))
     } else {
         rows.scroll(ScrollSpec {
             stick_bottom: false,
