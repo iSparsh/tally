@@ -21,6 +21,7 @@ use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Sent, Test, TestInfo, Wor
 use tempfile::TempDir;
 
 const TEST: &str = "transfer-conflicts";
+const MERGE_TEST: &str = "transfer-merges";
 const WORKER: &str = "--trial-worker";
 const SKIP_REPLACES: &str = "skip-replaces";
 const CANCEL_DROPPED: &str = "cancel-dropped";
@@ -37,29 +38,49 @@ const ELSEWHERE: &str = "elsewhere";
 const TRASH: &str = "trash";
 const INCOMING: &str = ".incoming";
 const NAME: &str = "note";
+const FOLDER: &str = "folder";
+const SOURCE_CHILDREN: [(&str, &str); 2] = [("a", "source a"), ("b", "source b")];
+const EXISTING_CHILDREN: [(&str, &str); 2] = [("a", "existing a"), ("c", "existing c")];
 const NEIGHBOR: (&str, &str) = ("neighbor", "unrelated file");
 const OUTSIDE: (&str, &str) = ("outside", "outside file");
 const ORIGINAL: &str = "first source";
 const EXISTING: &str = "existing destination";
 const LOCKED: u32 = 0o555;
 const OPEN: u32 = 0o755;
-const OTHER_WEIGHT: u32 = 20;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 enum Decision {
     Skip,
     KeepBoth,
     Replace,
+    Merge,
 }
 
 impl Decision {
-    const ALL: [Self; 3] = [Self::Skip, Self::KeepBoth, Self::Replace];
+    const FILE: [Self; 3] = [Self::Skip, Self::KeepBoth, Self::Replace];
+    const FOLDER: [Self; 4] = [Self::Skip, Self::KeepBoth, Self::Replace, Self::Merge];
 
     fn choice(self) -> ConflictChoice {
         match self {
             Self::Skip => ConflictChoice::Skip,
             Self::KeepBoth => ConflictChoice::KeepBoth,
             Self::Replace => ConflictChoice::Replace,
+            Self::Merge => ConflictChoice::Merge,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+enum Item {
+    File,
+    Folder,
+}
+
+impl Item {
+    fn name(self) -> &'static str {
+        match self {
+            Self::File => NAME,
+            Self::Folder => FOLDER,
         }
     }
 }
@@ -76,6 +97,13 @@ enum During {
 }
 
 impl During {
+    const MERGE: [Self; 5] = [
+        Self::Nothing,
+        Self::CancelAtDecision,
+        Self::CancelWhileCopying,
+        Self::ChangeDestination,
+        Self::ChangeSource,
+    ];
     const ALL: [Self; 7] = [
         Self::Nothing,
         Self::CancelAtDecision,
@@ -106,7 +134,9 @@ impl Target {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 struct Transfer {
+    item: Item,
     decision: Decision,
+    inner: Decision,
     during: During,
     to: Target,
 }
@@ -116,8 +146,8 @@ struct Transfer {
 enum Action {
     Copy(Transfer),
     Move(Transfer),
-    Refill,
-    Disturb,
+    Refill { item: Item },
+    Disturb { item: Item },
 }
 
 impl Action {
@@ -125,7 +155,7 @@ impl Action {
         match self {
             Self::Copy(transfer) => Some((false, transfer)),
             Self::Move(transfer) => Some((true, transfer)),
-            Self::Refill | Self::Disturb => None,
+            Self::Refill { .. } | Self::Disturb { .. } => None,
         }
     }
 }
@@ -140,6 +170,7 @@ enum Node {
 }
 
 type Tree = BTreeMap<String, Node>;
+type Raced = Option<(Tree, Vec<String>)>;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct Outcome {
@@ -159,6 +190,7 @@ struct Outcome {
 struct Reply {
     before: Tree,
     during: Option<Tree>,
+    raced: Vec<String>,
     after: Tree,
     outcome: Option<Outcome>,
 }
@@ -193,11 +225,26 @@ impl Places {
         Ok(out)
     }
 
-    fn write_over(&self, folder: &str, text: &str) -> io::Result<()> {
+    fn refill(&self, folder: &str, item: Item, text: &str) -> io::Result<()> {
         let dir = self.dir(folder);
-        let incoming = dir.join(INCOMING);
-        fs::write(&incoming, text)?;
-        fs::rename(incoming, dir.join(NAME))
+        match item {
+            Item::File => write_over(&dir.join(NAME), text),
+            Item::Folder => {
+                let folder = dir.join(FOLDER);
+                if !folder.exists() {
+                    fs::create_dir(&folder)?;
+                }
+                let children: &[(&str, &str)] = if dir == self.dir(SOURCE) {
+                    &SOURCE_CHILDREN
+                } else {
+                    &EXISTING_CHILDREN[..1]
+                };
+                for (child, _) in children {
+                    write_over(&folder.join(child), &format!("{text} {child}"))?;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn set_mode(&self, folder: &str, mode: u32) -> io::Result<()> {
@@ -263,6 +310,13 @@ impl Fixture {
         );
         fs::write(root.join(SOURCE).join(NAME), ORIGINAL)?;
         fs::write(root.join(DESTINATION).join(NAME), EXISTING)?;
+        for (side, children) in [(SOURCE, SOURCE_CHILDREN), (DESTINATION, EXISTING_CHILDREN)] {
+            let folder = root.join(side).join(FOLDER);
+            fs::create_dir(&folder)?;
+            for (child, text) in children {
+                fs::write(folder.join(child), text)?;
+            }
+        }
         fs::write(root.join(DESTINATION).join(NEIGHBOR.0), NEIGHBOR.1)?;
         fs::write(root.join(OUTSIDE.0), OUTSIDE.1)?;
         Ok(Self {
@@ -282,29 +336,36 @@ impl Fixture {
         let (during, outcome) = match action.transfer() {
             Some((moving, transfer)) => {
                 let (snapshot, outcome) = self.transfer(moving, transfer)?;
-                (snapshot, Some(outcome))
+                (Some(snapshot), Some(outcome))
             }
             None => {
-                let (folder, text) = if matches!(action, Action::Refill) {
-                    (SOURCE, format!("source {}", self.counter))
-                } else {
-                    (DESTINATION, format!("external {}", self.counter))
+                let (folder, item, text) = match action {
+                    Action::Refill { item } => (SOURCE, item, format!("source {}", self.counter)),
+                    Action::Disturb { item } => {
+                        (DESTINATION, item, format!("external {}", self.counter))
+                    }
+                    Action::Copy(_) | Action::Move(_) => unreachable!(),
                 };
-                self.places.write_over(folder, &text)?;
+                self.places.refill(folder, item, &text)?;
                 (None, None)
             }
         };
+        let (during, raced) = during.flatten().unzip();
+        let raced = raced.unwrap_or_default();
         Ok(Reply {
             before,
             during,
+            raced,
             after: self.places.snapshot()?,
             outcome,
         })
     }
 
-    fn transfer(&self, moving: bool, transfer: Transfer) -> Result<(Option<Tree>, Outcome)> {
+    fn transfer(&self, moving: bool, transfer: Transfer) -> Result<(Raced, Outcome)> {
         let Transfer {
+            item,
             decision,
+            inner,
             during,
             to,
         } = transfer;
@@ -327,20 +388,29 @@ impl Fixture {
                         .lock()
                         .unwrap()
                         .push(places.name(&conflict.destination));
-                    let folder = match during {
-                        During::CancelAtDecision => {
+                    let child = item == Item::Folder && !conflict.is_dir;
+                    let decision = if child { inner } else { decision };
+                    let raced = match during {
+                        During::CancelAtDecision if !conflict.is_dir => {
                             cancel.store(cancels, Ordering::Relaxed);
                             None
                         }
-                        During::ChangeDestination => Some(to.folder()),
-                        During::ChangeSource => Some(SOURCE),
+                        During::ChangeDestination if !conflict.is_dir => {
+                            Some(&conflict.destination)
+                        }
+                        During::ChangeSource if !conflict.is_dir => Some(&conflict.source),
                         _ => None,
                     };
-                    if let Some(folder) = folder {
+                    if let Some(raced) = raced {
                         if races {
-                            places.write_over(folder, &text).unwrap();
+                            let name = raced.file_name().unwrap().to_string_lossy();
+                            write_over(raced, &format!("{text} {name}")).unwrap();
                         }
-                        *snapshot.lock().unwrap() = Some(places.snapshot().unwrap());
+                        let mut snapshot = snapshot.lock().unwrap();
+                        let mut paths: Vec<String> =
+                            snapshot.take().map(|(_, paths)| paths).unwrap_or_default();
+                        paths.push(places.name(raced));
+                        *snapshot = Some((places.snapshot().unwrap(), paths));
                     }
                     if skip_replaces && decision == Decision::Skip {
                         ConflictChoice::Replace
@@ -364,7 +434,7 @@ impl Fixture {
         if let Some(folder) = locked {
             self.places.set_mode(folder, LOCKED)?;
         }
-        let sources = [self.places.dir(SOURCE).join(NAME)];
+        let sources = [self.places.dir(SOURCE).join(item.name())];
         let destination = self.places.dir(to.folder());
         let report = if moving {
             operations::move_paths(&sources, &destination, &ctx)
@@ -400,6 +470,12 @@ impl Fixture {
             created: report.created.iter().map(|path| name(path)).collect(),
         }
     }
+}
+
+fn write_over(path: &Path, text: &str) -> io::Result<()> {
+    let incoming = path.with_file_name(INCOMING);
+    fs::write(&incoming, text)?;
+    fs::rename(incoming, path)
 }
 
 fn tree(dir: &Path) -> io::Result<Tree> {
@@ -558,6 +634,26 @@ fn added_names(base: &Tree, after: &Tree, folder: &str) -> Vec<String> {
     }
 }
 
+fn base(reply: &Reply) -> Tree {
+    let mut out = reply.before.clone();
+    let Some(during) = &reply.during else {
+        return out;
+    };
+    for raced in &reply.raced {
+        let parts: Vec<&str> = raced.split('/').collect();
+        let (last, folders) = parts.split_last().unwrap();
+        let mut current = &mut out;
+        for folder in folders {
+            current = folder_mut(current, folder);
+        }
+        match get(during, &parts) {
+            Some(node) => current.insert((*last).to_owned(), node.clone()),
+            None => current.remove(*last),
+        };
+    }
+    out
+}
+
 fn records_nothing(outcome: &Outcome) -> bool {
     outcome.copied.is_empty()
         && outcome.moved.is_empty()
@@ -601,6 +697,7 @@ fn check_transfer(
         decision,
         during,
         to,
+        ..
     } = transfer;
     let to = to.folder();
     let before = &reply.before;
@@ -618,7 +715,7 @@ fn check_transfer(
             Vec::new()
         }
     );
-    let base = reply.during.as_ref().unwrap_or(before);
+    let base = &base(reply);
     let skip = conflict && decision == Decision::Skip;
     let keep_both = conflict && decision == Decision::KeepBoth;
     let replaced = conflict && decision == Decision::Replace;
@@ -724,31 +821,295 @@ fn check_transfer(
     Ok(())
 }
 
-fn check_external(reply: &Reply, folder: &str) -> Result<(), Failure> {
+fn check_external(reply: &Reply, folder: &str, item: Item) -> Result<(), Failure> {
     let mut expected = reply.before.clone();
-    let written = get(&reply.after, &[folder, NAME]).cloned();
-    let name = format!("{folder}-write-touches-only-its-file");
+    let written = get(&reply.after, &[folder, item.name()]).cloned();
+    let name = format!("{folder}-write-touches-only-its-item");
     if let Some(node) = written {
-        folder_mut(&mut expected, folder).insert(NAME.to_owned(), node);
+        folder_mut(&mut expected, folder).insert(item.name().to_owned(), node);
     }
     expect_eq!(name.as_str(), &reply.after, &expected);
     Ok(())
 }
 
-struct TransferConflicts;
+fn folder_at(tree: &Tree, parts: &[&str]) -> Option<Tree> {
+    match get(tree, parts) {
+        Some(Node::Folder(inner)) => Some(inner.clone()),
+        _ => None,
+    }
+}
 
-impl Test for TransferConflicts {
+fn without(tree: &Tree, folders: [&str; 2]) -> Tree {
+    let mut out = tree.clone();
+    for folder in folders {
+        folder_mut(&mut out, folder).remove(FOLDER);
+    }
+    out
+}
+
+fn check_whole(
+    reply: &Reply,
+    outcome: &Outcome,
+    moving: bool,
+    to: &str,
+    keep_both: bool,
+) -> Result<(), Failure> {
+    let before = &reply.before;
+    let after = &reply.after;
+    if outcome.cancelled {
+        return refused("cancelled-folder-publishes-nothing", after, before, outcome);
+    }
+    let target = if keep_both {
+        let added = added_names(before, after, to);
+        expect_eq!("keep-both-adds-one-folder", added.len(), 1);
+        added[0].clone()
+    } else {
+        FOLDER.to_owned()
+    };
+    let mut expected = before.clone();
+    let source = get(before, &[SOURCE, FOLDER]).cloned().unwrap();
+    folder_mut(&mut expected, to).insert(target.clone(), source);
+    if moving {
+        folder_mut(&mut expected, SOURCE).remove(FOLDER);
+    }
+    expect_eq!("whole-folder-published", after, &expected);
+    expect_eq!("whole-folder-is-success", outcome.ok, true);
+    let record = vec![(path(&[SOURCE, FOLDER]), path(&[to, &target]))];
+    if moving {
+        expect_eq!(
+            "whole-folder-move-recorded",
+            (&outcome.completed, &outcome.moved),
+            (&record, &record)
+        );
+    } else {
+        expect_eq!("whole-folder-copy-recorded", &outcome.copied, &record);
+    }
+    Ok(())
+}
+
+fn check_merge(
+    reply: &Reply,
+    outcome: &Outcome,
+    moving: bool,
+    transfer: Transfer,
+) -> Result<(), Failure> {
+    let to = transfer.to.folder();
+    let before = &reply.before;
+    let after = &reply.after;
+    if folder_at(before, &[SOURCE, FOLDER]).is_none() {
+        return refused("missing-source-changes-nothing", after, before, outcome);
+    }
+    let existing = folder_at(before, &[to, FOLDER]).is_some();
+    expect_eq!(
+        "asks-about-folder-only-on-conflict",
+        outcome.asked.first().cloned(),
+        existing.then(|| path(&[to, FOLDER]))
+    );
+    if !existing {
+        return check_whole(reply, outcome, moving, to, false);
+    }
+    match transfer.decision {
+        Decision::Skip => {
+            expect_eq!("folder-skip-changes-nothing", after, before);
+            expect_eq!("folder-skip-is-success", outcome.ok, true);
+            expect_eq!("folder-skip-is-counted", outcome.skipped, 1);
+            expect_eq!(
+                "folder-skip-records-nothing",
+                records_nothing(outcome),
+                true
+            );
+            Ok(())
+        }
+        Decision::Replace => refused("folder-replace-is-refused", after, before, outcome),
+        Decision::KeepBoth => check_whole(reply, outcome, moving, to, true),
+        Decision::Merge => check_merged(reply, outcome, moving, transfer),
+    }
+}
+
+fn check_merged(
+    reply: &Reply,
+    outcome: &Outcome,
+    moving: bool,
+    transfer: Transfer,
+) -> Result<(), Failure> {
+    let to = transfer.to.folder();
+    let inner = transfer.inner;
+    let after = &reply.after;
+    let base = &base(reply);
+    let s0 = folder_at(base, &[SOURCE, FOLDER]).unwrap();
+    let d0 = folder_at(base, &[to, FOLDER]).unwrap();
+    let s1 = folder_at(after, &[SOURCE, FOLDER]);
+    let Some(d1) = folder_at(after, &[to, FOLDER]) else {
+        return Err(Failure::assert(
+            "merge-keeps-destination-folder",
+            "the destination folder disappeared",
+        ));
+    };
+    expect_eq!(
+        "merge-touches-only-the-two-folders",
+        without(after, [SOURCE, to]),
+        without(base, [SOURCE, to])
+    );
+    for (name, old) in &d0 {
+        let new = d1.get(name);
+        let kept = new == Some(old) || (inner == Decision::Replace && new == s0.get(name));
+        expect_eq!(
+            "merge-keeps-or-replaces-existing",
+            (name, kept),
+            (name, true)
+        );
+    }
+    for (name, node) in d1.iter().filter(|(name, _)| !d0.contains_key(*name)) {
+        let fresh = s0.get(name) == Some(node);
+        let beside = inner == Decision::KeepBoth
+            && s0
+                .iter()
+                .any(|(other, value)| d0.contains_key(other) && value == node);
+        expect_eq!(
+            "merge-adds-only-source-content",
+            (name, fresh || beside),
+            (name, true)
+        );
+    }
+    let landed = |name: &String, node: &Node, fresh_only: bool| {
+        let at_name = d1.get(name) == Some(node) && (!fresh_only || d0.get(name) != Some(node));
+        at_name
+            || d1
+                .iter()
+                .any(|(other, value)| !d0.contains_key(other) && value == node)
+    };
+    if moving {
+        let remaining = s1.clone().unwrap_or_default();
+        for (name, node) in &s0 {
+            let stays = remaining.get(name) == Some(node);
+            expect_eq!(
+                "merge-move-loses-nothing",
+                (name, stays || landed(name, node, false)),
+                (name, true)
+            );
+            expect_eq!(
+                "merge-move-leaves-no-duplicate",
+                (name, stays && landed(name, node, true)),
+                (name, false)
+            );
+            if !stays {
+                expect_eq!(
+                    "merge-move-leaves-no-partial-source",
+                    (name, remaining.contains_key(name)),
+                    (name, false)
+                );
+            }
+        }
+        expect_eq!(
+            "merge-move-adds-nothing-to-source",
+            remaining.keys().all(|name| s0.contains_key(name)),
+            true
+        );
+    } else {
+        expect_eq!("merge-copy-keeps-source", s1.as_ref(), Some(&s0));
+    }
+    for (source, destination) in outcome.copied.iter().chain(&outcome.moved) {
+        let source_parts: Vec<&str> = source.split('/').collect();
+        let destination_parts: Vec<&str> = destination.split('/').collect();
+        expect_eq!(
+            "records-name-published-content",
+            (destination, get(after, &destination_parts)),
+            (destination, get(base, &source_parts))
+        );
+    }
+    let child_asked = outcome.asked.len() > 1;
+    let raced_child = child_asked && reply.during.is_some();
+    match transfer.during {
+        During::CancelAtDecision if child_asked => {
+            expect_eq!("cancel-at-child-is-cancelled", outcome.cancelled, true);
+            expect_eq!("cancelled-merge-is-not-success", outcome.ok, false);
+            for asked in &outcome.asked[1..] {
+                let child = asked.rsplit('/').next().unwrap();
+                expect_eq!(
+                    "cancel-at-child-leaves-it",
+                    (d1.get(child), s1.as_ref().and_then(|s| s.get(child))),
+                    (d0.get(child), s0.get(child))
+                );
+            }
+            return Ok(());
+        }
+        During::CancelWhileCopying if outcome.cancelled => {
+            expect_eq!("cancelled-merge-is-not-success", outcome.ok, false);
+            return Ok(());
+        }
+        During::ChangeSource if raced_child && inner != Decision::Skip => {
+            expect_eq!("changed-child-source-is-refused", outcome.ok, false);
+            return Ok(());
+        }
+        During::ChangeDestination if raced_child && inner == Decision::Replace => {
+            expect_eq!("changed-child-is-not-replaced", outcome.ok, false);
+            return Ok(());
+        }
+        _ => {}
+    }
+    expect_eq!(
+        "uncancelled-merge-is-not-reported-cancelled",
+        outcome.cancelled,
+        false
+    );
+    let mut expected = base.clone();
+    let mut skipped = 0;
+    for (name, node) in &s0 {
+        let target = if d0.contains_key(name) {
+            match inner {
+                Decision::Skip => {
+                    skipped += 1;
+                    continue;
+                }
+                Decision::KeepBoth => {
+                    let added: Vec<&String> = d1
+                        .iter()
+                        .filter(|(other, value)| !d0.contains_key(*other) && *value == node)
+                        .map(|(other, _)| other)
+                        .collect();
+                    expect_eq!("keep-both-child-adds-one-name", added.len(), 1);
+                    added[0].clone()
+                }
+                _ => name.clone(),
+            }
+        } else {
+            name.clone()
+        };
+        if let Some(Node::Folder(folder)) = folder_mut(&mut expected, to).get_mut(FOLDER) {
+            folder.insert(target, node.clone());
+        }
+        if moving
+            && let Some(Node::Folder(folder)) = folder_mut(&mut expected, SOURCE).get_mut(FOLDER)
+        {
+            folder.remove(name);
+        }
+    }
+    if moving && skipped == 0 {
+        folder_mut(&mut expected, SOURCE).remove(FOLDER);
+    }
+    expect_eq!("merge-result", after, &expected);
+    expect_eq!("merge-is-success", outcome.ok, true);
+    expect_eq!("merge-counts-skips", outcome.skipped, skipped);
+    Ok(())
+}
+
+struct Suite {
+    id: &'static str,
+    merges: bool,
+}
+
+impl Test for Suite {
     type State = Model;
     type Action = Action;
 
     fn info(&self) -> TestInfo {
         TestInfo {
-            id: TEST.into(),
+            id: self.id.into(),
             description: None,
             max_steps: Some(MAX_STEPS),
             bug: Some(SKIP_REPLACES.into()),
             services: None,
-            hosts: vec![TEST.into()],
+            hosts: vec![self.id.into()],
             concurrency: None,
             allow_pending: None,
             processes: None,
@@ -756,7 +1117,7 @@ impl Test for TransferConflicts {
     }
 
     fn hosts(&self) -> Hosts {
-        Hosts::new().host(TEST, TransferHost)
+        Hosts::new().host(self.id, TransferHost)
     }
 
     fn state(&self) -> Model {
@@ -764,27 +1125,43 @@ impl Test for TransferConflicts {
     }
 
     fn choices(&self, _: &World<'_, Model>) -> Vec<Choice<Action>> {
+        let (item, decisions, inners, durings): (_, &[Decision], &[Decision], &[During]) =
+            if self.merges {
+                (
+                    Item::Folder,
+                    &Decision::FOLDER,
+                    &Decision::FILE,
+                    &During::MERGE,
+                )
+            } else {
+                (Item::File, &Decision::FILE, &[Decision::Skip], &During::ALL)
+            };
         let mut choices = Vec::new();
-        for decision in Decision::ALL {
-            for during in During::ALL {
-                for to in Target::ALL {
-                    let transfer = Transfer {
-                        decision,
-                        during,
-                        to,
-                    };
-                    choices.push(Choice::exact(Action::Copy(transfer)));
-                    choices.push(Choice::exact(Action::Move(transfer)));
+        for &decision in decisions {
+            for &inner in inners {
+                for &during in durings {
+                    for to in Target::ALL {
+                        let transfer = Transfer {
+                            item,
+                            decision,
+                            inner,
+                            during,
+                            to,
+                        };
+                        choices.push(Choice::exact(Action::Copy(transfer)));
+                        choices.push(Choice::exact(Action::Move(transfer)));
+                    }
                 }
             }
         }
-        choices.push(Choice::exact(Action::Refill).weight(OTHER_WEIGHT));
-        choices.push(Choice::exact(Action::Disturb).weight(OTHER_WEIGHT));
+        let weight = choices.len() as u32 / 4;
+        choices.push(Choice::exact(Action::Refill { item }).weight(weight));
+        choices.push(Choice::exact(Action::Disturb { item }).weight(weight));
         choices
     }
 
     fn act(&self, w: &mut World<'_, Model>, action: Action) -> Result<(), Failure> {
-        w.send(TEST, action);
+        w.send(self.id, action);
         Ok(())
     }
 
@@ -813,16 +1190,21 @@ impl Test for TransferConflicts {
                 Some(&Node::Folder(Tree::new())),
             )
         );
-        match action.transfer() {
-            Some((moving, transfer)) => {
+        match action {
+            Action::Copy(transfer) | Action::Move(transfer) => {
+                let moving = matches!(action, Action::Move(_));
                 let outcome = reply
                     .outcome
                     .as_ref()
                     .ok_or_else(|| Failure::assert("reply", "transfer without a report"))?;
-                check_transfer(&reply, outcome, moving, transfer)?;
+                if self.merges {
+                    check_merge(&reply, outcome, moving, transfer)?;
+                } else {
+                    check_transfer(&reply, outcome, moving, transfer)?;
+                }
             }
-            None if matches!(action, Action::Refill) => check_external(&reply, SOURCE)?,
-            None => check_external(&reply, DESTINATION)?,
+            Action::Refill { item } => check_external(&reply, SOURCE, item)?,
+            Action::Disturb { item } => check_external(&reply, DESTINATION, item)?,
         }
         w.state.last = Some(reply.after);
         Ok(())
@@ -834,6 +1216,15 @@ fn main() -> Result<()> {
     if args.next().as_deref() == Some(WORKER) {
         return worker(args.next());
     }
-    tear_host::serve_tests(vec![Box::new(TransferConflicts)])
-        .map_err(|error| anyhow::anyhow!("{error}"))
+    tear_host::serve_tests(vec![
+        Box::new(Suite {
+            id: TEST,
+            merges: false,
+        }),
+        Box::new(Suite {
+            id: MERGE_TEST,
+            merges: true,
+        }),
+    ])
+    .map_err(|error| anyhow::anyhow!("{error}"))
 }
