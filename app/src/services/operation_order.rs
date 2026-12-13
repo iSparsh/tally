@@ -67,6 +67,7 @@ struct Trial {
     question: Option<Question>,
     stale: Vec<Sender<ConflictChoice>>,
     seen: Vec<&'static str>,
+    backlog: VecDeque<(usize, Event)>,
     dir: tempfile::TempDir,
 }
 
@@ -94,6 +95,7 @@ impl Trial {
             question: None,
             stale: Vec::new(),
             seen: Vec::new(),
+            backlog: VecDeque::new(),
             dir,
         };
         let order = if swap {
@@ -151,7 +153,8 @@ impl Trial {
                 Event::Op { id, .. } => *id,
                 _ => 0,
             });
-            for (window, event) in batch {
+            self.backlog.extend(batch);
+            while let Some((window, event)) = self.backlog.pop_front() {
                 self.record(window, event);
             }
             if self.settled() {
@@ -177,19 +180,27 @@ impl Trial {
         let found = self.jobs.iter().position(|job| job.id == id);
         prop_assert!(found.is_some(), "event-from-another-trial: {id}");
         let index = found.unwrap();
+        let finished = self.jobs[index].report.is_some();
+        let earlier = self.jobs[..index].iter().all(|job| job.report.is_some());
+        let event = match event {
+            OpEvent::Done { report } if !finished => {
+                self.jobs[index].report = Some(report);
+                None
+            }
+            event => Some(event),
+        };
+        prop_assert!(!finished, "silent-after-done: {event:?}");
         prop_assert!(
-            self.jobs[index].report.is_none(),
-            "silent-after-done: {event:?}"
-        );
-        prop_assert!(
-            self.jobs[..index].iter().all(|job| job.report.is_some()),
+            earlier,
             "queue-order: job {id} spoke before earlier jobs finished"
         );
         let own = self.jobs[index].window;
-        if !matches!(event, OpEvent::Done { .. }) {
-            prop_assert_eq!(window, own, "events-reach-own-window");
-            prop_assert!(self.open[window], "closed-window-silent: {event:?}");
-        }
+        let Some(event) = event else {
+            self.finished(window, index);
+            return;
+        };
+        prop_assert_eq!(window, own, "events-reach-own-window");
+        prop_assert!(self.open[window], "closed-window-silent: {event:?}");
         match event {
             OpEvent::Started | OpEvent::Progress(_) => {}
             OpEvent::Conflict { conflict, reply } => {
@@ -212,31 +223,34 @@ impl Trial {
                     reply,
                 });
             }
-            OpEvent::Done { report } => {
-                let other = 1 - own;
-                let expected = if self.open[own] || !self.open[other] {
-                    own
-                } else {
-                    other
-                };
-                prop_assert_eq!(window, expected, "done-reaches-open-window");
-                if window != own {
-                    self.seen.push("done-rerouted");
-                }
-                if let Some(question) = self.question.take_if(|q| q.job == index) {
-                    self.seen.push("cancelled-while-asking");
-                    prop_assert!(
-                        self.jobs[index].cancelled,
-                        "premature-done: {} unanswered",
-                        question.source.display()
-                    );
-                    self.stale.push(question.reply);
-                }
-                self.jobs[index].report = Some(report);
-                self.check_report(index);
-            }
+            OpEvent::Done { .. } => {}
             OpEvent::Password { .. } => prop_assert!(false, "unexpected-password"),
         }
+    }
+
+    fn finished(&mut self, window: usize, index: usize) {
+        let own = self.jobs[index].window;
+        let question = self.question.take_if(|q| q.job == index);
+        let other = 1 - own;
+        let expected = if self.open[own] || !self.open[other] {
+            own
+        } else {
+            other
+        };
+        prop_assert_eq!(window, expected, "done-reaches-open-window");
+        if window != own {
+            self.seen.push("done-rerouted");
+        }
+        if let Some(question) = question {
+            self.seen.push("cancelled-while-asking");
+            prop_assert!(
+                self.jobs[index].cancelled,
+                "premature-done: {} unanswered",
+                question.source.display()
+            );
+            self.stale.push(question.reply);
+        }
+        self.check_report(index);
     }
 
     fn check_report(&self, index: usize) {
@@ -452,9 +466,11 @@ impl Drop for Trial {
             }
         }
         let deadline = Instant::now() + QUIET;
+        let mut events: Vec<Event> = self.backlog.drain(..).map(|(_, event)| event).collect();
         while Instant::now() < deadline && self.jobs.iter().any(|job| job.report.is_none()) {
             for window in self.windows {
-                for event in self.services.drain(window) {
+                events.extend(self.services.drain(window));
+                for event in events.drain(..) {
                     if let Event::Op {
                         id,
                         event: OpEvent::Done { report },
