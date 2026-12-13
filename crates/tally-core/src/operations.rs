@@ -168,22 +168,30 @@ impl CopyRecord {
         }
     }
 
+    fn check(&self) -> Result<Check> {
+        Ok(match read_identity(&self.destination)? {
+            None => Check::Missing,
+            Some(_) if matches!(self.identity, DestinationIdentity::Unknown) => Check::Unverifiable,
+            Some(identity) if identity == self.identity => Check::Intact,
+            Some(_) => Check::Changed,
+        })
+    }
+
     fn verify(&self) -> Result<bool> {
-        match read_identity(&self.destination) {
-            Ok(None) => Ok(false),
-            Ok(Some(identity))
-                if !matches!(self.identity, DestinationIdentity::Unknown)
-                    && identity == self.identity =>
-            {
-                Ok(true)
-            }
-            Ok(Some(_)) if matches!(self.identity, DestinationIdentity::Unknown) => {
-                bail!("the copy cannot be verified")
-            }
-            Ok(Some(_)) => bail!("the copy changed since it was made"),
-            Err(e) => Err(e),
+        match self.check()? {
+            Check::Missing => Ok(false),
+            Check::Intact => Ok(true),
+            Check::Unverifiable => bail!("the copy cannot be verified"),
+            Check::Changed => bail!("the copy changed since it was made"),
         }
     }
+}
+
+enum Check {
+    Missing,
+    Intact,
+    Unverifiable,
+    Changed,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1376,6 +1384,10 @@ fn undo_copy(record: &CopyRecord) -> Result<bool> {
         gio_file(&record.destination).trash(gio::Cancellable::NONE)?;
         return Ok(true);
     }
+    trash_intact(record, "copy").map(|_| true)
+}
+
+fn trash_intact(record: &CopyRecord, noun: &str) -> Result<TrashItem> {
     let item = trash::trash_one(&record.destination)?;
     let intact = read_identity(&item.trashed_path)
         .ok()
@@ -1383,13 +1395,13 @@ fn undo_copy(record: &CopyRecord) -> Result<bool> {
         .is_some_and(|identity| identity == record.identity);
     if !intact {
         match trash::restore_paths(std::slice::from_ref(&item)) {
-            Ok(_) => bail!("the copy changed while it was being removed"),
+            Ok(_) => bail!("the {noun} changed while it was being removed"),
             Err(e) => {
-                bail!("the copy changed while it was being removed and is in the Trash: {e:#}")
+                bail!("the {noun} changed while it was being removed and is in the Trash: {e:#}")
             }
         }
     }
-    Ok(true)
+    Ok(item)
 }
 
 fn refreshed_copy(record: CopyRecord, report: &OpReport) -> CopyRecord {
