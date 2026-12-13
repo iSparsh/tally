@@ -143,17 +143,16 @@ impl Trial {
     fn settle(&mut self) {
         let deadline = Instant::now() + QUIET;
         loop {
-            let mut batch: Vec<(usize, Event)> = (0..2)
-                .flat_map(|window| {
-                    let events = self.services.drain(self.windows[window]);
-                    events.into_iter().map(move |event| (window, event))
-                })
-                .collect();
-            batch.sort_by_key(|(_, event)| match event {
-                Event::Op { id, .. } => *id,
-                _ => 0,
-            });
-            self.backlog.extend(batch);
+            let first = self.jobs[0].window;
+            {
+                let mut inboxes = self.services.inboxes.lock();
+                for window in [first, 1 - first] {
+                    if let Some(queue) = inboxes.get_mut(&self.windows[window]) {
+                        self.backlog
+                            .extend(queue.drain(..).map(|event| (window, event)));
+                    }
+                }
+            }
             while let Some((window, event)) = self.backlog.pop_front() {
                 self.record(window, event);
             }
@@ -258,6 +257,13 @@ impl Trial {
         let report = job.report.as_ref().unwrap();
         prop_assert_eq!(report.cancelled, job.cancelled, "cancel-reported");
         prop_assert!(report.failed.is_empty(), "no-failures: {:?}", report.failed);
+        if !job.cancelled {
+            prop_assert_eq!(
+                job.answers.len(),
+                FILES.len(),
+                "every-conflict-answered-before-done"
+            );
+        }
         let answered = |wanted: ConflictChoice| {
             let mut sources: Vec<PathBuf> = job
                 .answers
