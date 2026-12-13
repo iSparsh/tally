@@ -16,7 +16,7 @@ const TOAST_SECONDS: f64 = 5.0;
 const ERROR_TOAST_SECONDS: f64 = 10.0;
 const TOAST_LIMIT: usize = 4;
 const NAME_MAX_BYTES: usize = 255;
-const RENAMED_PATHS_SHOWN: usize = 3;
+const NOTICE_PATHS_SHOWN: usize = 3;
 const WRITABLE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
 use crate::state::{
@@ -865,10 +865,46 @@ pub fn toast(ui: &mut Ui, title: &str, detail: Option<String>) {
     );
 }
 
-pub fn restore_toast(ui: &mut Ui, report: &tally_core::operations::OpReport) {
+pub fn report_notices(ui: &mut Ui, id: u64, report: &tally_core::operations::OpReport) {
     if let Some((title, detail)) = restore_notice(report) {
         toast(ui, &title, Some(detail));
     }
+    if report.cancelled && report.failed.is_empty() && !ui.jobs.iter().any(|job| job.id == id) {
+        let (title, detail) = closed_window_notice(report);
+        toast(ui, &title, Some(detail));
+    }
+}
+
+fn closed_window_notice(report: &tally_core::operations::OpReport) -> (String, String) {
+    let operation = if report.operation.is_empty() {
+        "File operation"
+    } else {
+        &report.operation
+    };
+    let mut finished: Vec<&PathBuf> = report
+        .completed
+        .iter()
+        .chain(&report.moved)
+        .chain(&report.copied)
+        .map(|(_, to)| to)
+        .chain(&report.created)
+        .collect();
+    finished.sort();
+    finished.dedup();
+    let mut lines = vec![report.summary()];
+    lines.extend(
+        finished
+            .iter()
+            .take(NOTICE_PATHS_SHOWN)
+            .map(|path| path.display().to_string()),
+    );
+    if finished.len() > NOTICE_PATHS_SHOWN {
+        lines.push(format!("and {} more", finished.len() - NOTICE_PATHS_SHOWN));
+    }
+    (
+        format!("{operation} stopped when its window closed"),
+        lines.join("\n"),
+    )
 }
 
 fn restore_notice(report: &tally_core::operations::OpReport) -> Option<(String, String)> {
@@ -886,11 +922,11 @@ fn restore_notice(report: &tally_core::operations::OpReport) -> Option<(String, 
     };
     let mut lines: Vec<String> = renamed
         .iter()
-        .take(RENAMED_PATHS_SHOWN)
+        .take(NOTICE_PATHS_SHOWN)
         .map(|r| r.target.display().to_string())
         .collect();
-    if renamed.len() > RENAMED_PATHS_SHOWN {
-        lines.push(format!("and {} more", renamed.len() - RENAMED_PATHS_SHOWN));
+    if renamed.len() > NOTICE_PATHS_SHOWN {
+        lines.push(format!("and {} more", renamed.len() - NOTICE_PATHS_SHOWN));
     }
     Some((title, lines.join("\n")))
 }
@@ -2732,6 +2768,26 @@ mod tests {
             }
         }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_job_stopped_by_a_closed_window_lists_what_finished() {
+        let report = OpReport {
+            operation: "Move".into(),
+            items: 1,
+            skipped: 1,
+            cancelled: true,
+            completed: vec![("/a/x".into(), "/b/x".into())],
+            moved: vec![("/a/x".into(), "/b/x".into())],
+            ..OpReport::default()
+        };
+        assert_eq!(
+            closed_window_notice(&report),
+            (
+                "Move stopped when its window closed".into(),
+                "Cancelled · 1 done · 1 skipped\n/b/x".into()
+            )
+        );
     }
 
     #[test]

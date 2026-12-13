@@ -834,12 +834,32 @@ impl Services {
     }
 
     pub fn push(&self, window: u64, event: Event) {
+        let window = self.event_window(window, &event);
         self.inboxes
             .lock()
             .entry(window)
             .or_default()
             .push_back(event);
         self.wake();
+    }
+
+    fn event_window(&self, window: u64, event: &Event) -> u64 {
+        let done = matches!(
+            event,
+            Event::Op {
+                event: OpEvent::Done { .. },
+                ..
+            }
+        );
+        if !done || self.registry.get(window).is_some() || self.wakers.lock().contains_key(&window)
+        {
+            return window;
+        }
+        self.registry
+            .focused()
+            .filter(|id| self.registry.get(*id).is_some())
+            .or_else(|| self.registry.list().first().map(|info| info.id))
+            .unwrap_or(window)
     }
 
     pub fn drain(&self, window: u64) -> Vec<Event> {
@@ -2055,6 +2075,77 @@ mod tests {
         ctx.cancel.store(true, Ordering::Release);
         let (report, _) = restore_entries(&[entry], &ctx);
         assert!(report.cancelled && report.failed.is_empty());
+    }
+
+    #[test]
+    fn closing_a_window_during_a_conflict_cancels_and_reports_to_an_open_window() {
+        let services = Services::global();
+        let closed = services.registry.next_id() + 1_000_000;
+        let open = closed + 1;
+        services.registry.upsert(WindowInfo {
+            id: open,
+            title: String::new(),
+            definition: WindowDef::default(),
+            active_location: String::new(),
+            active_pane: String::new(),
+            focused: false,
+        });
+        services.registry.upsert(WindowInfo {
+            id: closed,
+            title: String::new(),
+            definition: WindowDef::default(),
+            active_location: String::new(),
+            active_pane: String::new(),
+            focused: false,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(src.join("note"), "new").unwrap();
+        std::fs::write(dst.join("note"), "kept").unwrap();
+        let id = services.submit_operation(
+            closed,
+            Operation::Copy {
+                paths: vec![src.join("note")],
+                dest: dst.clone(),
+            },
+        );
+        let wait = |window: u64, done: bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let found = services.drain(window).into_iter().find(|e| match e {
+                    Event::Op { id: job, event } if *job == id => {
+                        matches!(event, OpEvent::Done { .. }) == done
+                            && (done || matches!(event, OpEvent::Conflict { .. }))
+                    }
+                    _ => false,
+                });
+                if let Some(event) = found {
+                    return event;
+                }
+                assert!(Instant::now() < deadline, "timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let conflict = wait(closed, false);
+
+        services.registry.focus(open);
+        services.registry.remove(closed);
+        services.detach(closed);
+
+        let Event::Op {
+            event: OpEvent::Done { report },
+            ..
+        } = wait(open, true)
+        else {
+            unreachable!()
+        };
+        drop(conflict);
+        services.registry.remove(open);
+        assert!(report.cancelled, "{report:?}");
+        assert!(report.copied.is_empty());
+        assert_eq!(std::fs::read(dst.join("note")).unwrap(), b"kept");
     }
 
     #[test]

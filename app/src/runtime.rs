@@ -663,7 +663,7 @@ fn handle_event(
                 if failed {
                     actions::error_for_op(s, id, &label, &report);
                 }
-                actions::restore_toast(s, &report);
+                actions::report_notices(s, id, &report);
                 if let Some(first) = report.trashed.first() {
                     let text = match report.trashed.len() {
                         1 => format!(
