@@ -356,9 +356,7 @@ impl Trial {
                 view.selection.is_subset(&view.entries),
                 "selection-within-listing"
             );
-            if !view.loading
-                && let Location::Local(dir) = &view.location
-            {
+            if let Location::Local(dir) = &view.location {
                 prop_assert!(
                     view.entries
                         .iter()
@@ -427,7 +425,6 @@ fn only_the_newest_listing_reaches_each_pane_in_an_isolated_process() {
 }
 
 #[test]
-#[ignore = "History navigation retains the previous folder during loading, see #19"]
 fn history_navigation_hides_previous_rows_while_loading() {
     crate::isolated_test::run(
         "runtime::listing_tear::history_navigation_hides_previous_rows_while_loading",
@@ -464,12 +461,21 @@ fn history_navigation_hides_previous_rows_while_loading() {
                     };
                     super::handle_event(s, event, tx, &mut HashMap::new());
                 });
-                rt.frame((i * 2) as f64 * FRAME);
+                rt.frame(i as f64);
                 assert!(visible(&rt, name), "missing initial row {name}");
                 rt.update(|s, _| if i == 0 { s.go_back() } else { s.go_forward() });
-                rt.frame((i * 2 + 1) as f64 * FRAME);
+                rt.frame(i as f64 + FRAME);
                 assert_eq!(&rt.state.pane().location, new);
                 assert!(rt.state.pane().loading);
+                assert!(rt.state.pane().entries.is_empty());
+                assert!(rt.state.pane().rows.is_empty());
+                assert!(
+                    !rt.elements().iter().any(|e| e.role == "option"
+                        && e.label.as_deref() == Some(name)
+                        && !e.inert)
+                );
+                rt.frame(i as f64 + 0.5);
+                rt.frame(i as f64 + 0.5 + FRAME);
                 if visible(&rt, name) {
                     leaked.push(name);
                 }

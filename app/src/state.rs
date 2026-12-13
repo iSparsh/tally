@@ -501,6 +501,28 @@ impl Pane {
         }
     }
 
+    fn enter_location(&mut self, location: Location) {
+        let keep_password = matches!(
+            (&self.location, &location),
+            (Location::Archive(a), Location::Archive(b)) if a.source == b.source
+        );
+        if !keep_password {
+            self.archive_password = None;
+        }
+        self.location = location;
+        self.search = None;
+        self.search_backup = None;
+        self.thumbnails.clear();
+        self.entries.clear();
+        self.rows.clear();
+        self.order.clear();
+        self.clear_selection();
+        self.pending_selection.clear();
+        self.folder_sizes.clear();
+        self.filter = None;
+        self.loading = true;
+    }
+
     pub fn history_step(&mut self, forward: bool, exists: impl Fn(&Location) -> bool) -> bool {
         loop {
             let candidate = if forward {
@@ -522,20 +544,7 @@ impl Pane {
                 continue;
             }
             self.history_index = candidate;
-            let same_archive = matches!(
-                (&self.location, &target),
-                (Location::Archive(a), Location::Archive(b)) if a.source == b.source
-            );
-            if !same_archive {
-                self.archive_password = None;
-            }
-            self.location = target;
-            self.selection.clear();
-            self.cursor = None;
-            self.anchor = None;
-            self.pending_selection.clear();
-            self.clear_search_state();
-            self.filter = None;
+            self.enter_location(target);
             return true;
         }
     }
@@ -1731,25 +1740,7 @@ impl Ui {
         self.focus = FocusArea::View;
         let pane = self.pane_mut();
         pane.history_push(location.clone());
-        let keep_password = matches!(
-            (&pane.location, &location),
-            (Location::Archive(a), Location::Archive(b)) if a.source == b.source
-        );
-        if !keep_password {
-            pane.archive_password = None;
-        }
-        pane.location = location.clone();
-        pane.search = None;
-        pane.search_backup = None;
-        pane.thumbnails.clear();
-        pane.entries.clear();
-        pane.rows.clear();
-        pane.order.clear();
-        pane.selection.clear();
-        pane.cursor = None;
-        pane.anchor = None;
-        pane.filter = None;
-        pane.loading = true;
+        pane.enter_location(location.clone());
         let config_limit = config.advanced.recent_locations;
         if self.chooser_request.is_none() {
             self.services
