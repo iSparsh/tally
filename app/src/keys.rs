@@ -953,7 +953,7 @@ pub(crate) mod tests {
     fn return_never_replaces_a_saved_file() {
         let mut f = Fixture::new(&["a.txt"]);
         let file = f.path("a.txt");
-        f.set(|s| s.dialog = Some(Dialog::ReplaceSave(file)));
+        f.set(|s| s.dialog = Some(Dialog::ReplaceSave(vec![file])));
         f.assert_return_never_confirms("confirm-replace", |s| {
             matches!(s.dialog, Some(Dialog::ReplaceSave(_)))
         });
