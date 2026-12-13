@@ -106,10 +106,10 @@ impl State {
             .map(|uri| clean(uri))
             .filter(|uri| seen.insert(uri.clone()))
             .collect();
-        self.recent_visits = std::mem::take(&mut self.recent_visits)
-            .into_iter()
-            .map(|(uri, at)| (clean(&uri), at))
-            .collect();
+        for (uri, at) in std::mem::take(&mut self.recent_visits) {
+            let latest = self.recent_visits.entry(clean(&uri)).or_default();
+            *latest = at.max(*latest);
+        }
         self.folder_views = std::mem::take(&mut self.folder_views)
             .into_iter()
             .map(|(uri, view)| (clean(&uri), view))
@@ -133,10 +133,16 @@ impl State {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let text = toml::to_string_pretty(self).context("serializing state")?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)?;
+        use gio::prelude::FileExt;
+        let text = toml::to_string_pretty(&self.clone().without_passwords())
+            .context("serializing state")?;
+        gio::File::for_path(path).replace_contents(
+            text.as_bytes(),
+            None,
+            false,
+            gio::FileCreateFlags::PRIVATE | gio::FileCreateFlags::REPLACE_DESTINATION,
+            gio::Cancellable::NONE,
+        )?;
         Ok(())
     }
 
@@ -248,8 +254,12 @@ mod tests {
         state
             .folder_views
             .insert("sftp://u:CANARY/w@host".into(), FolderView::default());
+        state.recent_visits.insert("sftp://me@host/a@b".into(), 0);
         state.save_to(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("CANARY"));
+        std::fs::write(&path, toml::to_string(&state).unwrap()).unwrap();
         let loaded = State::load_from(&path);
+        assert_eq!(loaded.recent_visits["sftp://me@host/a@b"], 1);
         loaded.save_to(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("CANARY"), "{text}");
