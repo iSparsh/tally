@@ -1871,12 +1871,7 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
                 }
                 _ => shortcut_rejection_message(rejection, recorder.refused()),
             };
-            control = control.child(
-                text(copy)
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.danger.fg)
-                    .wrap(),
-            );
+            control = control.child(crate::keycaps::rejection_alert(k, copy));
         }
 
         p.custom(
