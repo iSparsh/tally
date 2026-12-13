@@ -25,6 +25,7 @@ const MERGE_TEST: &str = "transfer-merges";
 const WORKER: &str = "--trial-worker";
 const SKIP_REPLACES: &str = "skip-replaces";
 const CANCEL_DROPPED: &str = "cancel-dropped";
+const PROGRESS_CANCEL_DROPPED: &str = "progress-cancel-dropped";
 const RACE_DROPPED: &str = "race-dropped";
 const LOCK_DROPPED: &str = "lock-dropped";
 const MAX_STEPS: u32 = 10;
@@ -421,7 +422,8 @@ impl Fixture {
             })),
             progress: (during == During::CancelWhileCopying).then(|| {
                 let cancel = cancel.clone();
-                Arc::new(move |_| cancel.store(cancels, Ordering::Relaxed)) as ProgressFn
+                let enabled = cancels && !self.planted(PROGRESS_CANCEL_DROPPED);
+                Arc::new(move |_| cancel.store(enabled, Ordering::Relaxed)) as ProgressFn
             }),
             ..Default::default()
         };
@@ -724,7 +726,8 @@ fn check_transfer(
             expect_eq!("cancel-at-decision-is-cancelled", outcome.cancelled, true);
             return refused("cancel-at-decision-changes-nothing", after, before, outcome);
         }
-        During::CancelWhileCopying if outcome.cancelled => {
+        During::CancelWhileCopying if (!moving && !skip) || outcome.cancelled => {
+            expect_eq!("copy-honors-progress-cancellation", outcome.cancelled, true);
             return refused(
                 "cancel-while-copying-publishes-nothing",
                 after,
@@ -795,6 +798,8 @@ fn check_transfer(
     let target_path = path(&[to, &target]);
     if moving && replaced {
         expect_eq!("replace-move-offers-no-undo", outcome.moved.len(), 0);
+    } else if replaced {
+        expect_eq!("replace-copy-offers-no-undo", outcome.copied.len(), 0);
     }
     let records = if moving && replaced {
         vec![outcome.completed.clone()]
@@ -900,6 +905,16 @@ fn check_merge(
         return refused("missing-source-changes-nothing", after, before, outcome);
     }
     let existing = folder_at(before, &[to, FOLDER]).is_some();
+    if !moving
+        && transfer.during == During::CancelWhileCopying
+        && (!existing || transfer.decision == Decision::KeepBoth)
+    {
+        expect_eq!(
+            "folder-copy-honors-progress-cancellation",
+            outcome.cancelled,
+            true
+        );
+    }
     expect_eq!(
         "asks-about-folder-only-on-conflict",
         outcome.asked.first().cloned(),
