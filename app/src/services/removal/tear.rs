@@ -375,7 +375,7 @@ fn isolated_services() -> Isolated {
         size_pending: Mutex::default(),
         member_pending: Mutex::default(),
         searches: Mutex::default(),
-        palette_search: Mutex::new(None),
+        palette_searches: Mutex::default(),
         palette_indexes: Mutex::default(),
         op_controls: Mutex::default(),
         history: Mutex::default(),

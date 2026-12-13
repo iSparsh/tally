@@ -584,13 +584,7 @@ impl Pane {
             }
         }
         self.entries = entries;
-        if let Some(cursor) = self.cursor.clone()
-            && !self.entries.iter().any(|e| e.path == cursor)
-        {
-            self.cursor = None;
-        }
-        self.selection
-            .retain(|p| self.entries.iter().any(|e| &e.path == p));
+        self.retain_listing_selection();
         if !self.pending_selection.is_empty() {
             self.selection = self
                 .pending_selection
@@ -803,10 +797,31 @@ impl Pane {
         }
     }
 
+    fn retain_listing_selection(&mut self) {
+        let paths = (self.selection.len() > 1).then(|| {
+            self.entries
+                .iter()
+                .map(|entry| &entry.path)
+                .collect::<HashSet<_>>()
+        });
+        let present = |path: &PathBuf| match &paths {
+            Some(paths) => paths.contains(path),
+            None => self.entries.iter().any(|entry| &entry.path == path),
+        };
+        self.selection.retain(present);
+        if self.cursor.as_ref().is_some_and(|p| !present(p)) {
+            self.cursor = None;
+        }
+        if self.anchor.as_ref().is_some_and(|p| !present(p)) {
+            self.anchor = self.cursor.clone();
+        }
+    }
+
     pub fn clear_search_state(&mut self) {
         self.search = None;
         if let Some(entries) = self.search_backup.take() {
             self.entries = entries;
+            self.retain_listing_selection();
         }
         self.rebuild_rows();
     }
@@ -1569,6 +1584,7 @@ impl Ui {
             for tab in &mut self.tabs {
                 for pane in &mut tab.panes {
                     if pane.search.is_some() {
+                        self.services.cancel_search(pane.id);
                         pane.clear_search_state();
                     }
                 }
@@ -1823,7 +1839,10 @@ impl Ui {
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        for pane in &removed.panes {
+            self.services.cancel_search(pane.id);
+        }
         if index < self.active_tab {
             self.active_tab -= 1;
         }
@@ -1851,9 +1870,14 @@ impl Ui {
             tab.active = 1;
             self.request_listing(new_id, &config);
         } else {
-            let kept = tab.panes.remove(tab.active.min(tab.panes.len() - 1));
+            let active = tab.active.min(tab.panes.len() - 1);
+            let kept = tab.panes.remove(active);
+            let dropped: Vec<u64> = tab.panes.iter().map(|pane| pane.id).collect();
             tab.panes = vec![kept];
             tab.active = 0;
+            for id in dropped {
+                self.services.cancel_search(id);
+            }
         }
         self.update_window_info();
     }
@@ -1865,8 +1889,9 @@ impl Ui {
         if tab.panes.len() < 2 || pane >= tab.panes.len() {
             return;
         }
-        tab.panes.remove(pane);
+        let removed = tab.panes.remove(pane);
         tab.active = 0;
+        self.services.cancel_search(removed.id);
         self.update_window_info();
     }
 

@@ -311,6 +311,32 @@ struct OperationRequest {
     operation: Operation,
 }
 
+fn stream_search(
+    root: PathBuf,
+    query: String,
+    opts: SearchOptions,
+    control: SearchControl,
+    deliver: impl Fn(SearchEvent),
+) {
+    if control.cancelled() {
+        return;
+    }
+    let (tx, rx) = unbounded();
+    let worker_control = control.clone();
+    let worker = std::thread::spawn(move || search::run(root, query, opts, worker_control, tx));
+    for event in rx {
+        if control.cancelled() {
+            break;
+        }
+        let done = matches!(event, SearchEvent::Done { .. } | SearchEvent::Failed(_));
+        deliver(event);
+        if done {
+            break;
+        }
+    }
+    let _ = worker.join();
+}
+
 pub struct Services {
     pub config: RwLock<Arc<Config>>,
     pub state: Mutex<State>,
@@ -336,8 +362,8 @@ pub struct Services {
 
     size_pending: Mutex<HashSet<(u64, PathBuf)>>,
     member_pending: Mutex<HashSet<(PathBuf, Vec<String>, String)>>,
-    searches: Mutex<HashMap<u64, SearchControl>>,
-    palette_search: Mutex<Option<SearchControl>>,
+    searches: Mutex<HashMap<u64, (u64, SearchControl)>>,
+    palette_searches: Mutex<HashMap<u64, SearchControl>>,
     palette_indexes: Mutex<Vec<(PathBuf, SharedFilePicker)>>,
     op_controls: Mutex<HashMap<u64, OpControl>>,
     pub history: Mutex<History>,
@@ -603,7 +629,7 @@ impl Services {
             size_pending: Mutex::new(HashSet::new()),
             member_pending: Mutex::new(HashSet::new()),
             searches: Mutex::new(HashMap::new()),
-            palette_search: Mutex::new(None),
+            palette_searches: Mutex::new(HashMap::new()),
             palette_indexes: Mutex::new(Vec::new()),
             op_controls: Mutex::new(HashMap::new()),
             history: Mutex::new(History::default()),
@@ -749,6 +775,23 @@ impl Services {
     pub fn detach(&self, window: u64) {
         crate::auth::release_window(window);
         self.removals.lock().detach(window);
+        self.cancel_palette_search(window);
+        let cancelled_searches: Vec<SearchControl> = {
+            let mut searches = self.searches.lock();
+            let mut out = Vec::new();
+            searches.retain(|_, (owner, control)| {
+                if *owner == window {
+                    out.push(control.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            out
+        };
+        for control in cancelled_searches {
+            control.cancel();
+        }
         for control in self
             .op_controls
             .lock()
@@ -1041,7 +1084,7 @@ impl Services {
     ) -> SearchControl {
         let control = SearchControl::default();
         self.cancel_search(pane);
-        self.searches.lock().insert(pane, control.clone());
+        self.searches.lock().insert(pane, (window, control.clone()));
         let services = SERVICES.get().cloned().unwrap_or_else(Services::global);
         let cancel = control.cancel.clone();
         std::thread::Builder::new()
@@ -1050,23 +1093,20 @@ impl Services {
                 let _lease = match services.readers.enter(&root, Some(cancel.clone())) {
                     Ok(lease) => lease,
                     Err(error) => {
-                        services.push(
-                            window,
-                            Event::Search {
-                                pane,
-                                generation,
-                                event: SearchEvent::Failed(error),
-                            },
-                        );
+                        if !cancel.load(Ordering::Relaxed) {
+                            services.push(
+                                window,
+                                Event::Search {
+                                    pane,
+                                    generation,
+                                    event: SearchEvent::Failed(error),
+                                },
+                            );
+                        }
                         return;
                     }
                 };
-                let (tx, rx) = unbounded();
-                let worker = std::thread::spawn(move || {
-                    search::run(root, query, opts, SearchControl { cancel }, tx)
-                });
-                while let Ok(event) = rx.recv() {
-                    let done = matches!(event, SearchEvent::Done { .. } | SearchEvent::Failed(_));
+                stream_search(root, query, opts, SearchControl { cancel }, |event| {
                     services.push(
                         window,
                         Event::Search {
@@ -1075,11 +1115,7 @@ impl Services {
                             event,
                         },
                     );
-                    if done {
-                        break;
-                    }
-                }
-                let _ = worker.join();
+                });
             })
             .ok();
         control
@@ -1224,6 +1260,9 @@ impl Services {
             entry.folder_items = Some((total - rank) as u64 * 1000);
             entries.push(entry);
         }
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
         if !entries.is_empty() {
             self.push(
                 window,
@@ -1232,6 +1271,9 @@ impl Services {
                     event: SearchEvent::Batch(entries),
                 },
             );
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return true;
         }
         self.push(
             window,
@@ -1255,7 +1297,7 @@ impl Services {
         opts: SearchOptions,
     ) {
         let control = SearchControl::default();
-        if let Some(previous) = self.palette_search.lock().replace(control.clone()) {
+        if let Some(previous) = self.palette_searches.lock().insert(window, control.clone()) {
             previous.cancel();
         }
         let services = SERVICES.get().cloned().unwrap_or_else(Services::global);
@@ -1266,13 +1308,15 @@ impl Services {
                 let _lease = match services.readers.enter(&root, Some(cancel.clone())) {
                     Ok(lease) => lease,
                     Err(error) => {
-                        services.push(
-                            window,
-                            Event::PaletteSearch {
-                                generation,
-                                event: SearchEvent::Failed(error),
-                            },
-                        );
+                        if !cancel.load(Ordering::Relaxed) {
+                            services.push(
+                                window,
+                                Event::PaletteSearch {
+                                    generation,
+                                    event: SearchEvent::Failed(error),
+                                },
+                            );
+                        }
                         return;
                     }
                 };
@@ -1282,35 +1326,36 @@ impl Services {
                 {
                     return;
                 }
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let (tx, rx) = unbounded();
-                let worker = std::thread::spawn(move || {
-                    search::run(root, query, opts, SearchControl { cancel }, tx)
-                });
-                while let Ok(event) = rx.recv() {
-                    let done = matches!(event, SearchEvent::Done { .. } | SearchEvent::Failed(_));
+                stream_search(root, query, opts, SearchControl { cancel }, |event| {
                     services.push(window, Event::PaletteSearch { generation, event });
-                    if done {
-                        break;
-                    }
-                }
-                let _ = worker.join();
+                });
             })
             .ok();
     }
 
-    pub fn cancel_palette_search(&self) {
-        if let Some(control) = self.palette_search.lock().take() {
+    pub fn cancel_palette_search(&self, window: u64) {
+        if let Some(control) = self.palette_searches.lock().remove(&window) {
             control.cancel();
         }
     }
 
     pub fn cancel_search(&self, pane: u64) {
-        if let Some(control) = self.searches.lock().remove(&pane) {
+        if let Some((_, control)) = self.searches.lock().remove(&pane) {
             control.cancel();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_control(&self, pane: u64) -> Option<SearchControl> {
+        self.searches
+            .lock()
+            .get(&pane)
+            .map(|(_, control)| control.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn palette_search_control(&self, window: u64) -> Option<SearchControl> {
+        self.palette_searches.lock().get(&window).cloned()
     }
 
     pub fn submit_operation(&self, window: u64, operation: Operation) -> u64 {
