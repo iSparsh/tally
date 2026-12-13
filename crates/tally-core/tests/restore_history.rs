@@ -26,6 +26,7 @@ fn restore_history_only_moves_the_restored_items() {
     undo_restore_keeps_an_edited_folder();
     renamed_restore_round_trip();
     redo_trash_keeps_a_same_name_replacement();
+    cancelled_undo_rechecks_the_remaining_item();
     partial_undo_retries_only_the_refused_item();
     a_vanished_restore_leaves_nothing_to_retry();
 }
@@ -159,6 +160,34 @@ fn redo_trash_keeps_a_same_name_replacement() {
     let (None, Some(_)) = redo.reconciled(false, &refused) else {
         panic!("a refused redo should stay on the redo stack");
     };
+}
+
+fn cancelled_undo_rechecks_the_remaining_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = write(dir.path(), "first", "one");
+    let second = write(dir.path(), "second", "two");
+    let action = restored(&[&first, &second]);
+    let mut ctx = OpContext::default();
+    let cancel = ctx.cancel.clone();
+    ctx.progress = Some(std::sync::Arc::new(move |progress| {
+        if progress.done_items == 1 {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }));
+    let report = action.reverse_with(&ctx).unwrap();
+    assert!(report.cancelled);
+    assert!(!first.exists());
+    assert_eq!(fs::read(&second).unwrap(), b"two");
+    let (Some(redo), Some(retry)) = action.reconciled(true, &report) else {
+        panic!("cancelled undo should keep the unfinished item");
+    };
+    fs::rename(&second, dir.path().join("saved")).unwrap();
+    write(dir.path(), "second", "replacement");
+    let ctx = OpContext::default();
+    assert_eq!(retry.reverse_with(&ctx).unwrap().failed.len(), 1);
+    assert!(redo.forward(&ctx).unwrap().ok());
+    assert_eq!(fs::read(first).unwrap(), b"one");
+    assert_eq!(fs::read(second).unwrap(), b"replacement");
 }
 
 fn partial_undo_retries_only_the_refused_item() {

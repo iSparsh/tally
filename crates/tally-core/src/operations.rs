@@ -1418,7 +1418,7 @@ fn trash_intact(record: &CopyRecord, noun: &str) -> Result<TrashItem> {
     Ok(item)
 }
 
-fn trash_restored(item: &TrashItem) -> Result<Option<TrashItem>> {
+fn verified_restore(item: &TrashItem) -> Result<Option<&CopyRecord>> {
     let record = item
         .receipt
         .as_ref()
@@ -1426,7 +1426,7 @@ fn trash_restored(item: &TrashItem) -> Result<Option<TrashItem>> {
         .context("the restored item cannot be verified")?;
     match record.check()? {
         Check::Missing => Ok(None),
-        Check::Intact => trash_intact(record, "item").map(Some),
+        Check::Intact => Ok(Some(record)),
         Check::Unverifiable => bail!("the restored item cannot be verified"),
         Check::Changed => bail!("the item changed after it was restored"),
     }
@@ -1449,7 +1449,12 @@ fn trash_restored_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
             total_items: items.len() as u64,
             ..Progress::default()
         });
-        match trash_restored(item) {
+        let verified = verified_restore(item);
+        if ctx.cancelled() {
+            report.cancelled = true;
+            break;
+        }
+        match verified.and_then(|record| record.map(|r| trash_intact(r, "item")).transpose()) {
             Ok(Some(trashed)) => {
                 report.succeeded += 1;
                 report.items += 1;
