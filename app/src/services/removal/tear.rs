@@ -321,16 +321,6 @@ fn failed_work_blocks_only_later_removals_it_could_have_touched() {
 }
 
 const SHARES: [usize; 2] = [2, 3];
-const ISOLATED: &str = "TALLY_TEAR_REMOVAL_CHILD";
-const FORWARDED: [&str; 6] = [
-    "PBT_REPLAY",
-    "PBT_SEED",
-    "PBT_MAX_RUNS",
-    "PBT_STATS",
-    "PBT_FAILURE_DIR",
-    "PBT_PROFILE",
-];
-
 #[derive(Clone, Copy, Debug, Arbitrary)]
 enum Outcome {
     Done,
@@ -604,50 +594,10 @@ fn queue_property() {
 
 #[test]
 fn queued_removal_waits_for_relevant_work_in_an_isolated_process() {
-    if std::env::var_os(ISOLATED).is_some() {
-        return queue_property();
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let trash = home.join("trash");
-    for sub in ["config", "data", "cache", "state", "runtime"] {
-        std::fs::create_dir_all(home.join(sub)).unwrap();
-    }
-    std::fs::create_dir_all(&trash).unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-    child
-        .args([
-            "--exact",
-            "services::removal::tear::queued_removal_waits_for_relevant_work_in_an_isolated_process",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env_clear()
-        .env(ISOLATED, "1")
-        .env("HOME", &home)
-        .env("TMPDIR", dir.path())
-        .env("XDG_CONFIG_HOME", home.join("config"))
-        .env("XDG_DATA_HOME", home.join("data"))
-        .env("XDG_CACHE_HOME", home.join("cache"))
-        .env("XDG_STATE_HOME", home.join("state"))
-        .env("XDG_RUNTIME_DIR", home.join("runtime"))
-        .env("TALLY_TRASH_DIR", &trash)
-        .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", home.join("no-bus").display()))
-        .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={}", home.join("no-bus").display()))
-        .env("GIO_USE_VFS", "local");
-    for name in FORWARDED {
-        if let Some(value) = std::env::var_os(name) {
-            child.env(name, value);
-        }
-    }
-    let output = child.output().unwrap();
-    print!("{}", String::from_utf8_lossy(&output.stdout));
-    eprint!("{}", String::from_utf8_lossy(&output.stderr));
-    assert!(
-        output.status.success(),
-        "isolated removal queue property failed"
+    crate::isolated_test::run(
+        "services::removal::tear::queued_removal_waits_for_relevant_work_in_an_isolated_process",
+        queue_property,
     );
-    assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
 }
 
 #[tear_pbt::test]
