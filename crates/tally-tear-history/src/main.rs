@@ -17,6 +17,8 @@ use tempfile::TempDir;
 
 const TEST: &str = "copy-history";
 const WORKER: &str = "--trial-worker";
+const MERGED: &str = "merged-retry";
+const MAX_STEPS: u32 = 6;
 const FILES: [&str; 2] = ["first", "second"];
 const ORIGINAL: [&str; 2] = ["first source", "second source"];
 const EXTERNAL: &str = "external replacement";
@@ -25,40 +27,35 @@ const NEIGHBOR: &str = "unrelated file";
 #[derive(Clone, Copy, Deserialize, Serialize)]
 enum Action {
     Copy,
-    ReplaceFirst,
-    ReplaceSecond,
+    Replace(usize),
+    Remove(usize),
     Undo,
     Redo,
 }
 
-impl Action {
-    fn replacement(self) -> Option<usize> {
-        match self {
-            Self::ReplaceFirst => Some(0),
-            Self::ReplaceSecond => Some(1),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Snapshot {
     source: [Option<String>; 2],
     copies: [Option<String>; 2],
     neighbor: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unexpected: Vec<String>,
+    trash: Vec<String>,
+    undo: Vec<Vec<String>>,
+    redo: Vec<Vec<String>>,
 }
 
 struct Fixture {
     sources: [PathBuf; 2],
     destination: PathBuf,
+    trash: PathBuf,
+    merged: bool,
     undo: Vec<HistoryAction>,
     redo: Vec<HistoryAction>,
 }
 
 impl Fixture {
-    fn open() -> Result<Self> {
+    fn open(merged: bool) -> Result<Self> {
         let root = env::current_dir()?.canonicalize()?;
         let source = root.join("source");
         let destination = root.join("destination");
@@ -88,6 +85,8 @@ impl Fixture {
         Ok(Self {
             sources,
             destination,
+            trash,
+            merged,
             undo: Vec::new(),
             redo: Vec::new(),
         })
@@ -104,12 +103,12 @@ impl Fixture {
                 });
                 self.redo.clear();
             }
-            Action::ReplaceFirst | Action::ReplaceSecond => {
-                let name = FILES[action.replacement().unwrap()];
+            Action::Replace(slot) => {
                 let incoming = self.destination.join("incoming");
                 fs::write(&incoming, EXTERNAL)?;
-                fs::rename(incoming, self.destination.join(name))?;
+                fs::rename(incoming, self.destination.join(FILES[slot]))?;
             }
+            Action::Remove(slot) => fs::remove_file(self.destination.join(FILES[slot]))?,
             Action::Undo | Action::Redo => {
                 let undo = matches!(action, Action::Undo);
                 let (from, to) = if undo {
@@ -123,12 +122,20 @@ impl Fixture {
                     } else {
                         entry.forward(&ctx)?
                     };
-                    let (done, retry) = entry.reconciled(undo, &report);
-                    to.extend(done);
-                    from.extend(retry);
+                    if self.merged {
+                        to.push(entry);
+                    } else {
+                        let (done, retry) = entry.reconciled(undo, &report);
+                        to.extend(done);
+                        from.extend(retry);
+                    }
                 }
             }
         }
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> Result<Snapshot> {
         let mut unexpected = Vec::new();
         for entry in fs::read_dir(&self.destination)? {
             let entry = entry?;
@@ -140,15 +147,44 @@ impl Fixture {
             }
         }
         unexpected.sort();
+        let mut trash = Vec::new();
+        if let Ok(entries) = fs::read_dir(self.trash.join("files")) {
+            for entry in entries {
+                let path = entry?.path();
+                trash.push(read(&path)?.unwrap_or_else(|| path.display().to_string()));
+            }
+        }
+        trash.sort();
         Ok(Snapshot {
             unexpected,
+            trash,
             source: [read(&self.sources[0])?, read(&self.sources[1])?],
             copies: [
                 read(&self.destination.join(FILES[0]))?,
                 read(&self.destination.join(FILES[1]))?,
             ],
             neighbor: read(&self.destination.join("neighbor"))?,
+            undo: self.entries(&self.undo),
+            redo: self.entries(&self.redo),
         })
+    }
+
+    fn entries(&self, stack: &[HistoryAction]) -> Vec<Vec<String>> {
+        stack
+            .iter()
+            .map(|entry| match entry {
+                HistoryAction::Copy { copies } => copies
+                    .iter()
+                    .map(
+                        |copy| match copy.destination.strip_prefix(&self.destination) {
+                            Ok(name) => name.display().to_string(),
+                            Err(_) => copy.destination.display().to_string(),
+                        },
+                    )
+                    .collect(),
+                other => vec![other.label().to_owned()],
+            })
+            .collect()
     }
 }
 
@@ -161,8 +197,8 @@ fn read(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn worker() -> Result<()> {
-    let mut fixture = Fixture::open()?;
+fn worker(merged: bool) -> Result<()> {
+    let mut fixture = Fixture::open(merged)?;
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let action = serde_json::from_str(&line?)?;
@@ -182,13 +218,17 @@ struct Trial {
 }
 
 impl Trial {
-    fn open() -> Result<Self> {
+    fn open(merged: bool) -> Result<Self> {
         let root = tempfile::Builder::new()
             .prefix("tally-tear-")
             .tempdir_in("/tmp")?;
         let path = root.path().canonicalize()?;
-        let mut child = Command::new(env::current_exe()?)
-            .arg(WORKER)
+        let mut command = Command::new(env::current_exe()?);
+        command.arg(WORKER);
+        if merged {
+            command.arg(MERGED);
+        }
+        let mut child = command
             .current_dir(&path)
             .env_clear()
             .env("HOME", &path)
@@ -234,8 +274,9 @@ impl Host for HistoryHost {
     type Reply = Snapshot;
     type Snap = ();
 
-    fn open(&self, _: &HostCtx) -> Result<Trial, Failure> {
-        Trial::open().map_err(|error| Failure::assert("trial-start", error.to_string()))
+    fn open(&self, ctx: &HostCtx) -> Result<Trial, Failure> {
+        Trial::open(ctx.bug.as_deref() == Some(MERGED))
+            .map_err(|error| Failure::assert("trial-start", error.to_string()))
     }
 
     fn act(&self, trial: &mut Trial, action: Action, _: &HostCtx) -> Result<Snapshot, Failure> {
@@ -246,17 +287,104 @@ impl Host for HistoryHost {
 }
 
 #[derive(Default, Serialize)]
-enum Phase {
-    #[default]
-    Empty,
-    Copied,
-    Undone,
+struct Model {
+    seen: Option<Snapshot>,
+    restored: [bool; 2],
 }
 
-#[derive(Default, Serialize)]
-struct Model {
-    phase: Phase,
-    replacement: Option<usize>,
+fn replay(
+    w: &World<'_, Model>,
+    before: &Snapshot,
+    after: &Snapshot,
+    undo: bool,
+) -> Result<[bool; 2], Failure> {
+    let (from, to, from_after, to_after) = if undo {
+        (&before.undo, &before.redo, &after.undo, &after.redo)
+    } else {
+        (&before.redo, &before.undo, &after.redo, &after.undo)
+    };
+    let mut restored = w.state.restored;
+    let mut trash = before.trash.clone();
+    let mut done = Vec::new();
+    let mut pending = Vec::new();
+    let (entry, rest) = from
+        .split_last()
+        .map_or((&[][..], &[][..]), |(e, r)| (&e[..], r));
+    let mut touched = [false; 2];
+    for name in entry {
+        let Some(slot) = FILES.iter().position(|file| file == name) else {
+            return Err(Failure::assert(
+                "history-entry",
+                format!("unknown entry {name}"),
+            ));
+        };
+        touched[slot] = true;
+        let was = before.copies[slot].as_deref();
+        let now = after.copies[slot].as_deref();
+        let finished = match (undo, was) {
+            (true, Some(text)) if text == ORIGINAL[slot] => {
+                w.emit(
+                    if restored[slot] {
+                        "undo-restored"
+                    } else {
+                        "undo-intact"
+                    },
+                    slot,
+                );
+                expect_eq!("intact-copy-removed", now, None::<&str>);
+                trash.push(text.to_owned());
+                restored[slot] = false;
+                true
+            }
+            (true, Some(text)) => {
+                w.emit("undo-changed", slot);
+                expect_eq!("replacement-preserved", now, Some(text));
+                false
+            }
+            (true, None) => {
+                w.emit("undo-missing", slot);
+                expect_eq!("missing-stays-missing", now, None::<&str>);
+                true
+            }
+            (false, None) => {
+                w.emit("redo-recreated", slot);
+                expect_eq!("redo-restores-copy", now, Some(ORIGINAL[slot]));
+                restored[slot] = true;
+                true
+            }
+            (false, Some(text)) => {
+                w.emit("redo-blocked", slot);
+                expect_eq!("blocked-redo-preserves", now, Some(text));
+                false
+            }
+        };
+        if finished {
+            done.push(name.clone());
+        } else {
+            pending.push(name.clone());
+        }
+    }
+    for slot in 0..2 {
+        if !touched[slot] {
+            expect_eq!(
+                "unrelated-preserved",
+                after.copies[slot].as_deref(),
+                before.copies[slot].as_deref()
+            );
+        }
+    }
+    if !done.is_empty() && !pending.is_empty() {
+        w.emit("partial", undo);
+    }
+    trash.sort();
+    expect_eq!("trash-receives-intact-copies", after.trash, trash);
+    let mut retry = rest.to_vec();
+    retry.extend((!pending.is_empty()).then_some(pending));
+    let mut moved = to.clone();
+    moved.extend((!done.is_empty()).then_some(done));
+    expect_eq!("retry-stays-pending", from_after, &retry);
+    expect_eq!("success-moves-across", to_after, &moved);
+    Ok(restored)
 }
 
 struct CopyHistory;
@@ -269,8 +397,8 @@ impl Test for CopyHistory {
         TestInfo {
             id: TEST.into(),
             description: None,
-            max_steps: Some(10),
-            bug: None,
+            max_steps: Some(MAX_STEPS),
+            bug: Some(MERGED.into()),
             services: None,
             hosts: vec![TEST.into()],
             concurrency: None,
@@ -288,29 +416,25 @@ impl Test for CopyHistory {
     }
 
     fn choices(&self, w: &World<'_, Model>) -> Vec<Choice<Action>> {
-        let action = match w.state.phase {
-            Phase::Empty => return vec![Choice::exact(Action::Copy)],
-            Phase::Copied => Action::Undo,
-            Phase::Undone => Action::Redo,
+        let Some(seen) = &w.state.seen else {
+            return vec![Choice::exact(Action::Copy)];
         };
-        let mut choices = vec![Choice::exact(action)];
-        if w.state.replacement.is_none() {
-            choices.extend([
-                Choice::exact(Action::ReplaceFirst),
-                Choice::exact(Action::ReplaceSecond),
-            ]);
+        let mut choices = Vec::new();
+        if !seen.undo.is_empty() {
+            choices.push(Choice::exact(Action::Undo).weight(3));
+        }
+        for (slot, copy) in seen.copies.iter().enumerate() {
+            if copy.as_deref() != Some(EXTERNAL) {
+                choices.push(Choice::exact(Action::Replace(slot)));
+            }
+            if copy.is_some() {
+                choices.push(Choice::exact(Action::Remove(slot)));
+            }
         }
         choices
     }
 
     fn act(&self, w: &mut World<'_, Model>, action: Action) -> Result<(), Failure> {
-        match action {
-            Action::Copy | Action::Redo => w.state.phase = Phase::Copied,
-            Action::Undo => w.state.phase = Phase::Undone,
-            Action::ReplaceFirst | Action::ReplaceSecond => {
-                w.state.replacement = action.replacement();
-            }
-        }
         w.send(TEST, action);
         Ok(())
     }
@@ -318,41 +442,57 @@ impl Test for CopyHistory {
     fn reply(
         &self,
         w: &mut World<'_, Model>,
-        _: &Sent,
+        sent: &Sent,
         reply: serde_json::Value,
     ) -> Result<(), Failure> {
-        let snapshot: Snapshot = serde_json::from_value(reply)
+        let action: Action = sent.decode()?;
+        let after: Snapshot = serde_json::from_value(reply)
             .map_err(|error| Failure::assert("snapshot", error.to_string()))?;
         expect_eq!(
             "sources-preserved",
-            snapshot.source,
+            after.source,
             ORIGINAL.map(|text| Some(text.to_owned()))
         );
         expect_eq!(
             "neighbor-preserved",
-            snapshot.neighbor.as_deref(),
+            after.neighbor.as_deref(),
             Some(NEIGHBOR)
         );
         expect_eq!(
             "no-unexpected-entries",
-            snapshot.unexpected,
+            after.unexpected,
             Vec::<String>::new()
         );
-        for (index, (actual, original)) in snapshot.copies.iter().zip(ORIGINAL).enumerate() {
-            if w.state.replacement == Some(index) {
-                expect_eq!("replacement-preserved", actual.as_deref(), Some(EXTERNAL));
-            } else {
-                let expected = matches!(w.state.phase, Phase::Copied).then_some(original);
-                expect_eq!("copy-round-trip", actual.as_deref(), expected);
+        let before = w.state.seen.take();
+        match action {
+            Action::Copy => {
+                if before.as_ref().is_some_and(|seen| !seen.redo.is_empty()) {
+                    w.emit("copy-after-undo", ());
+                }
+                expect_eq!(
+                    "copy-round-trip",
+                    after.copies,
+                    ORIGINAL.map(|text| Some(text.to_owned()))
+                );
+                w.state.restored = [false; 2];
+            }
+            Action::Replace(slot) | Action::Remove(slot) => w.state.restored[slot] = false,
+            Action::Undo | Action::Redo => {
+                let before = before.as_ref().ok_or_else(|| {
+                    Failure::assert("history-entry", "history replayed before any copy")
+                })?;
+                w.state.restored = replay(w, before, &after, matches!(action, Action::Undo))?;
             }
         }
+        w.state.seen = Some(after);
         Ok(())
     }
 }
 
 fn main() -> Result<()> {
-    if env::args_os().nth(1).as_deref() == Some(WORKER.as_ref()) {
-        return worker();
+    let mut args = env::args_os().skip(1);
+    if args.next().as_deref() == Some(WORKER.as_ref()) {
+        return worker(args.next().as_deref() == Some(MERGED.as_ref()));
     }
     tear_host::serve_tests(vec![Box::new(CopyHistory)]).map_err(|error| anyhow::anyhow!("{error}"))
 }
