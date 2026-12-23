@@ -25,7 +25,7 @@ use tally_core::thumbnails::MediaInfo;
 
 use crate::actions;
 use crate::services::newest::Lane;
-use crate::state::{Glance, GlanceContent, Ui};
+use crate::state::{Glance, GlanceContent, Playhead, Ui};
 
 const PREVIEW_MIN_PX: f32 = 960.0;
 const PREVIEW_MAX_PX: f32 = 3200.0;
@@ -847,6 +847,7 @@ pub fn step(ui: &mut Ui, delta: isize) {
         zoom: ImageZoom::new(),
         content: GlanceContent::Loading,
         player: None,
+        playhead: Default::default(),
     });
     request_preview(ui);
 }
@@ -1041,6 +1042,7 @@ fn player_controls(k: &Kit, player: &Player) -> El {
     let duration = player.duration().filter(|d| *d > 0.0);
     let time = player.time();
     let label = match duration {
+        None if player.is_playing() && player.state() == PlayerState::Loading => "Loading…".into(),
         Some(duration) => format!("{} / {}", format_duration(time), format_duration(duration)),
         None => format_duration(time),
     };
@@ -1062,7 +1064,8 @@ fn player_controls(k: &Kit, player: &Player) -> El {
                 .hide_label()
                 .range(0.0..=duration as f32)
                 .on_change(|s: &mut Ui, seconds, _| seek(s, seconds))
-                .build(k),
+                .build(k)
+                .w_full(),
         );
     }
     controls.child(button)
@@ -1074,16 +1077,23 @@ fn seek(ui: &mut Ui, seconds: f32) {
     }
 }
 
-pub fn poll(ui: &Ui, tx: &mut Tx) -> bool {
-    let playing = ui
-        .glance
-        .as_ref()
-        .and_then(|glance| glance.player.as_ref())
-        .is_some_and(Player::is_playing);
-    if playing {
+pub fn poll(ui: &mut Ui, tx: &mut Tx) -> bool {
+    let Some(glance) = &mut ui.glance else {
+        return false;
+    };
+    let Some(player) = &glance.player else {
+        return false;
+    };
+    if player.is_playing() {
         tx.wake_after(PLAYHEAD_EVERY);
     }
-    playing
+    let playhead = Playhead {
+        at: (player.time() / PLAYHEAD_EVERY.as_secs_f64()) as u64,
+        playing: player.is_playing(),
+        loading: player.state() == PlayerState::Loading,
+        failed: matches!(player.state(), PlayerState::Failed(_)),
+    };
+    std::mem::replace(&mut glance.playhead, playhead) != playhead
 }
 
 fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -> El {

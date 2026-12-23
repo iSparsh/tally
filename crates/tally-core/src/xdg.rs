@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::location::{Location, uri_to_path};
 
+const OGG_MIME: &str = "application/ogg";
 const MIME_SNIFF_BYTES: usize = 4096;
 const NEUTRAL_DIR: &str = "/";
 
@@ -238,7 +239,7 @@ pub fn default_app(mime: &str) -> Option<String> {
 
 pub fn filename_mime(path: &Path) -> Option<String> {
     let (mime, uncertain) = gio::content_type_guess(Some(path), None);
-    (!uncertain).then(|| mime.to_string())
+    (!uncertain || gio::content_type_is_a(&mime, OGG_MIME)).then(|| mime.to_string())
 }
 
 pub fn detect_mime(path: &Path) -> String {

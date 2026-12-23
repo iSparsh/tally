@@ -1201,12 +1201,21 @@ pub enum PendingArchive {
     },
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Playhead {
+    pub at: u64,
+    pub playing: bool,
+    pub loading: bool,
+    pub failed: bool,
+}
+
 pub struct Glance {
     pub entry: Entry,
     pub index: usize,
     pub zoom: ImageZoom,
     pub content: GlanceContent,
     pub player: Option<Player>,
+    pub playhead: Playhead,
 }
 
 pub enum GlanceContent {

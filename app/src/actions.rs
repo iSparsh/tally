@@ -631,6 +631,7 @@ fn show_glance(ui: &mut Ui) {
         zoom: rune_kit::ImageZoom::new(),
         content,
         player: None,
+        playhead: Default::default(),
     });
     crate::glance::request_preview(ui);
 }
