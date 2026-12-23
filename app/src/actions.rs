@@ -843,7 +843,9 @@ pub fn track_job(ui: &mut Ui, id: u64, label: &str) {
         paused: false,
         started: Some(std::time::Instant::now()),
         ended: None,
+        heard: None,
         pace: None,
+        destination: None,
         report: None,
         origin: Some(ui.pane().location.clone()),
         diagnostic: None,
@@ -908,6 +910,7 @@ pub fn toast(ui: &mut Ui, title: &str, detail: Option<String>) {
             title,
             detail,
             error: None,
+            again: None,
         },
         TOAST_SECONDS,
     );
@@ -980,6 +983,14 @@ fn restore_notice(report: &tally_core::operations::OpReport) -> Option<(String, 
 }
 
 pub fn error_toast(ui: &mut Ui, report: crate::diagnostics::ErrorReport) {
+    error_toast_again(ui, report, None);
+}
+
+fn error_toast_again(
+    ui: &mut Ui,
+    report: crate::diagnostics::ErrorReport,
+    again: Option<(u64, tally_core::journal::Plan)>,
+) {
     let title = report.title.clone();
     let detail = report.toast_detail();
     push_toast(
@@ -988,6 +999,7 @@ pub fn error_toast(ui: &mut Ui, report: crate::diagnostics::ErrorReport) {
             title,
             detail,
             error: Some(report),
+            again,
         },
         ERROR_TOAST_SECONDS,
     );
@@ -1069,7 +1081,13 @@ pub fn error_for_op(ui: &mut Ui, id: u64, label: &str, report: &tally_core::oper
     if let Some(job) = job {
         job.diagnostic = Some(diagnostic.clone());
     }
-    error_toast(ui, diagnostic);
+    let again = report.again.as_deref().map(|plan| (id, plan.clone()));
+    error_toast_again(ui, diagnostic, again);
+}
+
+pub fn try_again(ui: &mut Ui, id: u64, plan: tally_core::journal::Plan) {
+    ui.jobs.retain(|job| job.id != id);
+    run_plan(ui, plan);
 }
 
 pub fn open_error_details(ui: &mut Ui, toast_id: u64) {

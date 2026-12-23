@@ -14,10 +14,20 @@ pub use target::DeleteTarget;
 use anyhow::{Context, Result, bail};
 use gio::prelude::*;
 
+use crate::entry::format_size;
 use crate::journal::{Journal, REPLACED_NAME, STAGE_PREFIX, STAGED_ITEM};
 use crate::trash::{self, TrashItem};
 use flush::{SteadyWriter, Unflushed};
 
+const STAT_BLOCK: u64 = 512;
+const BTRFS: u64 = 0x9123_683E;
+const XFS: u64 = 0x5846_5342;
+const F2FS: u64 = 0xF2F5_2010;
+const BCACHEFS: u64 = 0xCA45_1A4E;
+const ZFS: u64 = 0x2FC1_2FC1;
+const SHARES_OR_SHRINKS: [u64; 5] = [BTRFS, XFS, F2FS, BCACHEFS, ZFS];
+const FAT: u64 = 0x4D44;
+const FAT_FILE_LIMIT: u64 = u32::MAX as u64;
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
 const CONTROL_RECHECK: Duration = Duration::from_secs(1);
 const GIO_CAN_WRITE: &str = "access::can-write";
@@ -352,10 +362,24 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
         return job.report;
     }
     if !moving {
+        let mut stored = 0u64;
         for path in paths {
-            let (bytes, items) = estimate_work(path, ctx);
-            job.total = job.total.saturating_add(bytes);
-            job.total_items = job.total_items.saturating_add(items);
+            let work = estimate_work(path, ctx);
+            job.total = job.total.saturating_add(work.bytes);
+            job.total_items = job.total_items.saturating_add(work.items);
+            if path
+                .file_name()
+                .is_some_and(|name| destination.join(name).symlink_metadata().is_err())
+            {
+                stored = stored.saturating_add(work.stored);
+            }
+        }
+        if let Err(e) = ensure_room(destination, stored) {
+            job.report
+                .failed
+                .extend(paths.first().map(|path| (path.clone(), format!("{e:#}"))));
+            job.report.untried = paths.iter().skip(1).cloned().collect();
+            return job.report;
         }
     }
     for (index, source) in paths.iter().enumerate() {
@@ -527,9 +551,10 @@ impl<'a> Transfer<'a> {
             match publish(source, &target, replace) {
                 Ok(()) => true,
                 Err(e) if crosses_devices(&e) => {
-                    let (bytes, items) = estimate_work(source, self.ctx);
-                    self.total = self.total.saturating_add(bytes);
-                    self.total_items = self.report.items.saturating_add(items);
+                    let work = estimate_work(source, self.ctx);
+                    ensure_room(parent, work.stored)?;
+                    self.total = self.total.saturating_add(work.bytes);
+                    self.total_items = self.report.items.saturating_add(work.items);
                     false
                 }
                 Err(e) => return Err(e.into()),
@@ -744,6 +769,7 @@ impl<'a> Transfer<'a> {
                     bail!("source changed during copy");
                 }
                 let mut output = fs::File::create_new(target)?;
+                ensure_fits(&output, meta.len())?;
                 let sparse = meta.blocks().saturating_mul(512) < meta.len();
                 let mut steady = SteadyWriter::default();
                 let mut offset = 0;
@@ -1393,37 +1419,69 @@ fn unique_target(wanted: &Path, directory: bool) -> PathBuf {
     wanted.to_path_buf()
 }
 
-pub(crate) fn estimate_work(path: &Path, ctx: &OpContext) -> (u64, u64) {
-    if !ctx.wait_here() {
-        return (0, 0);
-    }
-    let Ok(meta) = path.symlink_metadata() else {
-        return (0, 0);
-    };
-    if meta.is_file() {
-        return (meta.len(), 1);
-    }
-    if meta.is_dir() {
-        let mut bytes = 0u64;
-        let mut items = 0u64;
-        for entry in walkdir::WalkDir::new(path)
-            .follow_links(false)
-            .into_iter()
-            .flatten()
-        {
-            if !ctx.wait_here() {
-                break;
-            }
-            items = items.saturating_add(1);
-            if let Ok(meta) = entry.metadata()
-                && meta.is_file()
-            {
-                bytes = bytes.saturating_add(meta.len());
-            }
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Work {
+    pub bytes: u64,
+    pub items: u64,
+    stored: u64,
+}
+
+impl Work {
+    fn add(&mut self, meta: &fs::Metadata) {
+        self.items = self.items.saturating_add(1);
+        if meta.is_file() {
+            let blocks = meta.blocks().saturating_mul(STAT_BLOCK);
+            self.bytes = self.bytes.saturating_add(meta.len());
+            self.stored = self.stored.saturating_add(meta.len().min(blocks));
         }
-        return (bytes, items);
     }
-    (0, 1)
+}
+
+pub(crate) fn estimate_work(path: &Path, ctx: &OpContext) -> Work {
+    let mut work = Work::default();
+    for entry in walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if !ctx.wait_here() {
+            break;
+        }
+        if let Ok(meta) = entry.metadata() {
+            work.add(&meta);
+        }
+    }
+    work
+}
+
+fn ensure_room(folder: &Path, needed: u64) -> Result<()> {
+    let shares =
+        rustix::fs::statfs(folder).is_ok_and(|fs| SHARES_OR_SHRINKS.contains(&(fs.f_type as u64)));
+    if shares {
+        return Ok(());
+    }
+    if let Some(free) = crate::safe_fs::available_space(folder)
+        && free < needed
+    {
+        bail!(
+            "Not enough room: {} needed, {} free",
+            format_size(needed),
+            format_size(free)
+        );
+    }
+    Ok(())
+}
+
+fn ensure_fits(file: &fs::File, size: u64) -> Result<()> {
+    let too_large =
+        size > FAT_FILE_LIMIT && rustix::fs::fstatfs(file).is_ok_and(|fs| fs.f_type as u64 == FAT);
+    anyhow::ensure!(
+        !too_large,
+        "The drive is formatted as FAT32, which can’t hold files over {}",
+        format_size(FAT_FILE_LIMIT + 1)
+    );
+    Ok(())
 }
 
 #[derive(Clone, Debug)]

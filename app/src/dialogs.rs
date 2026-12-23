@@ -301,7 +301,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     cancel_button(k),
                     action_button(k, "Stop and Quit", ButtonVariant::Neutral, true, |s| {
                         s.dialog = None;
-                        s.leaving = Some(crate::state::Leaving::Stopping);
+                        s.leaving = Some(crate::state::Leaving::Stopping {
+                            since: std::time::Instant::now(),
+                        });
+                        s.cancelling_jobs.extend(s.jobs.iter().map(|job| job.id));
                         s.services.cancel_all();
                     }),
                     action_button(

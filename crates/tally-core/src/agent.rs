@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::entry::{GroupKey, SortKey};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct WindowDef {
     pub title: Option<String>,
@@ -15,7 +15,7 @@ pub struct WindowDef {
     pub preview_width: Option<f32>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TabDef {
     pub panes: Vec<PaneDef>,
@@ -23,7 +23,7 @@ pub struct TabDef {
     pub split: Option<f32>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PaneDef {
     pub location: String,

@@ -1,19 +1,22 @@
 use super::*;
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, RecvTimeoutError};
 
 const SETTLE: Duration = Duration::from_millis(80);
 const CHECK_EVERY: Duration = Duration::from_millis(500);
+const SESSION_SETTLE: Duration = Duration::from_secs(2);
+const SESSION_STEADY: Duration = Duration::from_secs(10);
 const FLUSH_LIMIT: Duration = Duration::from_secs(3);
 
 pub(super) enum Save {
     State,
     Config,
     Reload,
+    Session,
     Flush(Sender<()>),
 }
 
 pub(super) struct Saver {
-    queue: Sender<Save>,
+    pub(super) queue: Sender<Save>,
     seen: Mutex<Option<SystemTime>>,
     checked: Mutex<Instant>,
     unsaved: AtomicU64,
@@ -76,6 +79,24 @@ impl Services {
         }
     }
 
+    pub fn config_error(&self) -> Option<String> {
+        self.config_error.lock().clone()
+    }
+
+    pub fn replace_config(&self) {
+        let services = self.shared();
+        self.background(move || {
+            let path = Config::path();
+            if let Err(error) = std::fs::copy(&path, tally_core::config::set_aside(&path)) {
+                tracing::error!("keeping the old settings: {error}");
+                return;
+            }
+            *services.config_error.lock() = None;
+            services.save_config();
+            services.wake();
+        });
+    }
+
     fn check_config(&self) {
         let mut checked = self.saver.checked.lock();
         if checked.elapsed() >= CHECK_EVERY {
@@ -85,16 +106,35 @@ impl Services {
     }
 
     pub(super) fn run_saver(&self, requests: Receiver<Save>) {
-        while let Ok(first) = requests.recv() {
+        let steady = Instant::now() + SESSION_STEADY;
+        let mut session: Option<Instant> = None;
+        loop {
+            let first = match session {
+                Some(due) => match requests.recv_deadline(due) {
+                    Ok(first) => first,
+                    Err(RecvTimeoutError::Timeout) => {
+                        session = None;
+                        self.write_session();
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+                None => match requests.recv() {
+                    Ok(first) => first,
+                    Err(_) => return,
+                },
+            };
+            let mut changed = false;
             let mut waiting = Vec::new();
             let (mut state, mut config, mut reload) = (false, false, false);
             let mut note = |save| match save {
                 Save::State => state = true,
                 Save::Config => config = true,
                 Save::Reload => reload = true,
+                Save::Session => changed = true,
                 Save::Flush(done) => waiting.push(done),
             };
-            let hurried = matches!(first, Save::Flush(_) | Save::Reload);
+            let hurried = matches!(first, Save::Flush(_) | Save::Reload | Save::Session);
             note(first);
             if !hurried {
                 let deadline = Instant::now() + SETTLE;
@@ -107,6 +147,9 @@ impl Services {
                 }
             }
             requests.try_iter().for_each(&mut note);
+            if changed {
+                session.get_or_insert((Instant::now() + SESSION_SETTLE).max(steady));
+            }
             if state {
                 let snapshot = self.state.lock().clone();
                 snapshot.save();
@@ -124,6 +167,9 @@ impl Services {
     }
 
     fn write_config(&self) {
+        if self.config_error.lock().is_some() {
+            return;
+        }
         let pending = self.saver.unsaved.load(Ordering::Acquire);
         let config = self.config.read().clone();
         if let Err(error) = config.save() {
@@ -139,7 +185,13 @@ impl Services {
             return;
         }
         let loaded = Config::load();
-        if loaded.error.is_some() {
+        let error = loaded.error;
+        let broken = error.is_some();
+        if std::mem::replace(&mut *self.config_error.lock(), error).is_some() != broken {
+            self.wake();
+        }
+        if broken {
+            *self.saver.seen.lock() = current;
             return;
         }
         let mut config = self.config.write();

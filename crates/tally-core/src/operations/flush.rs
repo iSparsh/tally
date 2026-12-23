@@ -6,13 +6,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use super::{BCACHEFS, BTRFS, F2FS, XFS};
+
 const ONE_BY_ONE: usize = 16;
 const WRITE_WINDOW: u64 = 64 << 20;
-const BTRFS: u64 = 0x9123_683E;
 const EXT4: u64 = 0xEF53;
-const XFS: u64 = 0x5846_5342;
-const F2FS: u64 = 0xF2F5_2010;
-const BCACHEFS: u64 = 0xCA45_1A4E;
 const TMPFS: u64 = 0x0102_1994;
 const FLUSHED_WHOLE: [u64; 6] = [BTRFS, EXT4, XFS, F2FS, BCACHEFS, TMPFS];
 

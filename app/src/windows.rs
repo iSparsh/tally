@@ -1,9 +1,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rune::{AppSpec, TransientParent, WindowSpec};
 
 use crate::services::Services;
 use crate::state::{Leaving, Ui};
+
+const STOP_LIMIT: Duration = Duration::from_secs(5);
 
 pub fn spec() -> AppSpec<Ui> {
     let config = Services::global().config();
@@ -88,6 +91,7 @@ pub fn close_window(s: &mut Ui, tx: &mut rune::Tx) {
         }
     }
     s.services.registry.remove(s.id);
+    s.services.windows_changed();
     s.services.detach(s.id);
     if let Some(request) = chooser {
         s.services.release_chooser(request);
@@ -118,11 +122,20 @@ pub fn come_back(s: &mut Ui) {
     s.away = false;
     s.services.away.store(false, Ordering::Release);
     s.services.show_window(s.id);
+    s.services.take_back_notice();
 }
 
 pub fn poll(s: &mut Ui, tx: &mut rune::Tx) {
     match s.leaving {
-        Some(Leaving::Stopping) if !s.services.working() => return tx.quit(),
+        Some(Leaving::Stopping { since }) => {
+            let Some(left) = STOP_LIMIT.checked_sub(since.elapsed()) else {
+                return tx.quit();
+            };
+            if !s.services.working() {
+                return tx.quit();
+            }
+            tx.wake_after(left);
+        }
         Some(Leaving::Background) if s.services.other_window(s.id).is_none() => {
             s.leaving = None;
             return tx.close_window();

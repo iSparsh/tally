@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use tally_core::archive::{self, ArchiveFormat, Compression};
 use tally_core::journal::{self, Journal, Kind, Plan};
@@ -12,6 +13,7 @@ pub const SOURCES: &str = "from";
 pub const RESULTS: &str = "to";
 const STATE: &str = "state";
 const TRASH: &str = "trash";
+const MADE: SystemTime = SystemTime::UNIX_EPOCH;
 const ARCHIVE: &str = "bundle.tar";
 const FOLDER: &str = "trip";
 const REPLACED: &str = "note";
@@ -101,6 +103,10 @@ impl World {
             let path = self.sources().join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, contents).unwrap();
+        }
+        for entry in walkdir::WalkDir::new(self.sources()).contents_first(true) {
+            let made = fs::File::open(entry.unwrap().path()).unwrap();
+            made.set_modified(MADE).unwrap();
         }
         fs::create_dir_all(self.results()).unwrap();
         fs::create_dir_all(self.trash()).unwrap();

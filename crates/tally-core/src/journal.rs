@@ -81,7 +81,7 @@ fn decode(text: &str) -> PathBuf {
     uri_to_path(text).unwrap_or_else(|| PathBuf::from(text))
 }
 
-fn boot() -> String {
+pub(crate) fn boot_id() -> String {
     fs::read_to_string(BOOT_ID).unwrap_or_default()
 }
 
@@ -128,7 +128,7 @@ impl Journal {
             kind: plan.kind,
             items: plan.items.iter().map(|path| encode(path)).collect(),
             destination: plan.destination.as_deref().map(encode),
-            boot: boot(),
+            boot: boot_id(),
             started: now(),
         })?;
         Ok(journal)
@@ -253,7 +253,7 @@ impl Unfinished {
         };
         let mut done = std::collections::HashSet::new();
         let mut unsettled = Vec::new();
-        let mut trusted = header.boot == boot();
+        let mut trusted = header.boot == boot_id();
         for step in steps {
             match step {
                 Step::Stage(stage) => {

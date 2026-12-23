@@ -21,7 +21,6 @@ pub struct State {
     pub last_chooser_folder: Option<String>,
     pub folder_views: BTreeMap<String, FolderView>,
     pub column_widths: BTreeMap<String, f32>,
-    pub last_window: Option<SavedWindow>,
 }
 
 impl Default for State {
@@ -37,7 +36,6 @@ impl Default for State {
             last_chooser_folder: None,
             folder_views: BTreeMap::new(),
             column_widths: BTreeMap::new(),
-            last_window: None,
         }
     }
 }
@@ -66,19 +64,6 @@ impl Default for FolderView {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SavedWindow {
-    pub tabs: Vec<SavedTab>,
-    pub active_tab: usize,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SavedTab {
-    pub panes: Vec<String>,
-    pub active_pane: usize,
-    pub split: Option<f32>,
-}
-
 impl State {
     pub fn path() -> PathBuf {
         config::state_dir().join("state.toml")
@@ -92,9 +77,13 @@ impl State {
         let Ok(text) = std::fs::read_to_string(path) else {
             return State::default();
         };
-        toml::from_str::<State>(&text)
-            .unwrap_or_default()
-            .without_passwords()
+        match toml::from_str::<State>(&text) {
+            Ok(state) => state.without_passwords(),
+            Err(_) => {
+                let _ = std::fs::rename(path, config::set_aside(path));
+                State::default()
+            }
+        }
     }
 
     fn without_passwords(mut self) -> Self {
@@ -115,13 +104,6 @@ impl State {
             .map(|(uri, view)| (clean(&uri), view))
             .collect();
         self.last_chooser_folder = self.last_chooser_folder.as_deref().map(clean);
-        if let Some(window) = &mut self.last_window {
-            for tab in &mut window.tabs {
-                for pane in &mut tab.panes {
-                    *pane = clean(pane);
-                }
-            }
-        }
         self
     }
 
@@ -130,20 +112,9 @@ impl State {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        use gio::prelude::FileExt;
         let text = toml::to_string_pretty(&self.clone().without_passwords())
             .context("serializing state")?;
-        gio::File::for_path(path).replace_contents(
-            text.as_bytes(),
-            None,
-            false,
-            gio::FileCreateFlags::PRIVATE | gio::FileCreateFlags::REPLACE_DESTINATION,
-            gio::Cancellable::NONE,
-        )?;
-        Ok(())
+        crate::safe_fs::save(path, text.as_bytes())
     }
 
     pub fn remember_location(&mut self, location: &Location, limit: usize) {
@@ -245,14 +216,6 @@ mod tests {
                 "file:///tmp/a@b".into(),
             ],
             last_chooser_folder: Some("smb://me:CANARY@nas/share".into()),
-            last_window: Some(SavedWindow {
-                tabs: vec![SavedTab {
-                    panes: vec!["sftp://u:CANARY/w@host/x".into()],
-                    active_pane: 0,
-                    split: None,
-                }],
-                active_tab: 0,
-            }),
             ..State::default()
         };
         state

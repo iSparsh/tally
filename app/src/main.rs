@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use rune::Tx;
 use tally_core::location::Location;
 
-use crate::services::Services;
+use crate::services::{AppCommand, Services};
 use crate::state::Ui;
 
 const SELF_EXE: &str = "/proc/self/exe";
@@ -176,10 +176,11 @@ fn main() {
         .as_deref()
         .map(|s| Location::from_input(s, None));
 
-    if initial.is_none() && !new_window && ipc::focus().is_ok() {
+    let running = ipc::answers();
+    if running && initial.is_none() && !new_window && ipc::focus().is_ok() {
         return;
     }
-    if initial.is_some() || new_window {
+    if running && (initial.is_some() || new_window) {
         let request = if new_window {
             let mut def = tally_core::agent::WindowDef::single(
                 initial
@@ -216,6 +217,16 @@ fn main() {
             let slot = primary.clone();
             move || {
                 let mut ui = Ui::new(initial.clone(), None);
+                if initial.is_none() && !new_window {
+                    let mut windows = ui.services.last_session().into_iter();
+                    if let Some(first) = windows.next() {
+                        ui.apply_def(first);
+                    }
+                    for def in windows {
+                        ui.services
+                            .push_command(AppCommand::OpenWindow { def, reply: None });
+                    }
+                }
                 slot.store(ui.id, std::sync::atomic::Ordering::Release);
                 for uri in inputs.iter().skip(1) {
                     ui.add_tab(Location::from_input(uri, None));
@@ -238,7 +249,9 @@ fn main() {
     #[cfg(target_os = "linux")]
     let _ = &services;
     app.run();
+    ipc::stop();
     Services::global().flush_saves();
+    Services::global().finish_session();
     tally_core::archive::cleanup_temp();
 }
 

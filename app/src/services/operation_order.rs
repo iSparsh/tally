@@ -207,7 +207,7 @@ impl Trial {
         prop_assert_eq!(window, own, "events-reach-own-window");
         prop_assert!(self.open[window], "closed-window-silent: {event:?}");
         match event {
-            OpEvent::Started | OpEvent::Progress(_) => {}
+            OpEvent::Started { .. } | OpEvent::Progress(_) => {}
             OpEvent::Conflict { conflict, reply } => {
                 let job = &self.jobs[index];
                 prop_assert!(self.question.is_none(), "one-question-at-a-time");

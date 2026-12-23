@@ -626,18 +626,24 @@ fn handle_event(
                 s.jobs.push(*job);
                 actions::trim_jobs(&mut s.jobs);
             }
-            OpEvent::Started => {
+            OpEvent::Started { destination } => {
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
                     job.queued = false;
+                    job.destination = destination;
+                    job.heard = Some(std::time::Instant::now());
                 }
             }
             OpEvent::Progress(progress) => {
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
                     crate::operations_ui::Pace::follow(&mut job.pace, &progress);
                     job.progress = progress;
+                    job.heard = Some(std::time::Instant::now());
                 }
             }
             OpEvent::Conflict { conflict, reply } => {
+                if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
+                    job.heard = None;
+                }
                 if let Some(choice) = s.conflict_default.filter(|choice| match choice {
                     tally_core::operations::ConflictChoice::Merge => conflict.is_dir,
                     tally_core::operations::ConflictChoice::Replace => !conflict.is_dir,

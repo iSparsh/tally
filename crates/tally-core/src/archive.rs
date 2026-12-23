@@ -1734,7 +1734,8 @@ impl<'a> Meter<'a> {
     fn new(sources: &[PathBuf], ctx: &'a OpContext) -> Self {
         let (mut total_bytes, mut total_items) = (0u64, 0u64);
         for source in sources {
-            let (bytes, items) = crate::operations::estimate_work(source, ctx);
+            let crate::operations::Work { bytes, items, .. } =
+                crate::operations::estimate_work(source, ctx);
             total_bytes = total_bytes.saturating_add(bytes);
             total_items = total_items.saturating_add(items);
         }

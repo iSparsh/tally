@@ -1,4 +1,4 @@
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -11,7 +11,23 @@ use tally_core::ipc::{Request, Response, read_line, socket_path, write_line};
 
 use crate::services::{AppCommand, Services};
 
+const PING_LIMIT: Duration = Duration::from_secs(1);
+const REPLY_LIMIT: Duration = Duration::from_secs(15);
+
 static STARTED: OnceLock<()> = OnceLock::new();
+static SOCKET: OnceLock<(u64, u64)> = OnceLock::new();
+
+fn identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+pub fn stop() {
+    let path = socket_path();
+    if SOCKET.get().copied() == identity(&path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 pub fn start(services: std::sync::Arc<Services>) {
     if STARTED.set(()).is_err() {
@@ -34,6 +50,9 @@ pub fn start(services: std::sync::Arc<Services>) {
                 }
             };
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            if let Some(identity) = identity(&path) {
+                let _ = SOCKET.set(identity);
+            }
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let services = services.clone();
@@ -41,7 +60,6 @@ pub fn start(services: std::sync::Arc<Services>) {
                     let _ = serve(stream, services);
                 });
             }
-            let _ = std::fs::remove_file(path);
         })
         .ok();
 }
@@ -203,12 +221,19 @@ fn describe_value(services: &Services) -> Value {
 }
 
 fn request(method: &str, params: Value) -> Result<Value> {
+    request_within(method, params, REPLY_LIMIT)
+}
+
+pub fn answers() -> bool {
+    request_within("ping", Value::Null, PING_LIMIT).is_ok()
+}
+
+fn request_within(method: &str, params: Value, limit: Duration) -> Result<Value> {
     let id = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(1);
-    let response =
-        tally_core::ipc::send_request(&Request::new(id, method, params), Duration::from_secs(15))?;
+    let response = tally_core::ipc::send_request(&Request::new(id, method, params), limit)?;
     if response.ok {
         Ok(response.result.unwrap_or(Value::Null))
     } else {

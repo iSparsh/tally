@@ -1,3 +1,4 @@
+mod awake;
 mod jobs;
 pub mod listings;
 pub mod newest;
@@ -6,6 +7,7 @@ mod readers;
 mod remembered;
 mod removal;
 mod saver;
+mod session;
 pub use jobs::{OpControl, Question};
 pub use listings::{ListRequest, Reply, resolve};
 pub use remembered::{DEVICE, FREE_SPACE, IS_FOLDER, WRITABLE};
@@ -14,7 +16,7 @@ use removal::{Removals, Work};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -183,7 +185,9 @@ pub enum OpEvent {
         job: Box<JobView>,
         answer: Option<ConflictChoice>,
     },
-    Started,
+    Started {
+        destination: Option<PathBuf>,
+    },
     Progress(Progress),
     Conflict {
         conflict: Conflict,
@@ -297,7 +301,9 @@ pub struct JobView {
     pub paused: bool,
     pub started: Option<Instant>,
     pub ended: Option<Instant>,
+    pub heard: Option<Instant>,
     pub pace: Option<crate::operations_ui::Pace>,
+    pub destination: Option<PathBuf>,
     pub report: Option<Arc<OpReport>>,
     pub origin: Option<Location>,
     pub diagnostic: Option<crate::diagnostics::ErrorReport>,
@@ -432,6 +438,10 @@ pub struct Services {
     palette_indexes: Mutex<Vec<(PathBuf, SharedFilePicker)>>,
     op_controls: Mutex<HashMap<u64, OpControl>>,
     pub away: AtomicBool,
+    notice: AtomicU32,
+    awake: Mutex<awake::Awake>,
+    session: Mutex<Vec<WindowDef>>,
+    config_error: Mutex<Option<String>>,
     pub history: Mutex<History>,
     commands: Mutex<VecDeque<AppCommand>>,
 }
@@ -485,12 +495,13 @@ impl Registry {
 
     #[cfg(test)]
     pub fn upsert(&self, info: WindowInfo) {
-        self.show(info, Vec::new());
+        let _ = self.show(info, Vec::new());
     }
 
-    pub fn show(&self, info: WindowInfo, picked: Picked) {
+    pub fn show(&self, info: WindowInfo, picked: Picked) -> bool {
+        let definition = info.definition.clone();
         let previous = self.windows.lock().insert(info.id, (info, picked));
-        drop(previous);
+        previous.is_none_or(|(info, _)| info.definition != definition)
     }
 
     pub fn remove(&self, id: u64) {
@@ -737,6 +748,10 @@ impl Services {
             palette_indexes: Mutex::new(Vec::new()),
             op_controls: Mutex::new(HashMap::new()),
             away: AtomicBool::new(false),
+            notice: AtomicU32::new(0),
+            awake: Mutex::default(),
+            session: Mutex::default(),
+            config_error: Mutex::new(loaded.error),
             history: Mutex::new(History::default()),
             commands: Mutex::new(VecDeque::new()),
         });
@@ -895,6 +910,7 @@ impl Services {
     }
 
     pub fn detach(&self, window: u64) {
+        self.stay_awake(window, false);
         crate::auth::release_window(window);
         self.removals.lock().detach(window);
         self.cancel_palette_search(window);
@@ -1866,7 +1882,13 @@ impl Services {
             );
             return;
         }
-        self.tell(window, id, OpEvent::Started);
+        self.tell(
+            window,
+            id,
+            OpEvent::Started {
+                destination: plan.as_ref().and_then(|plan| plan.destination.clone()),
+            },
+        );
         let mut history: Option<HistoryAction> = None;
         let mut replayed = None;
         let mut password_prompt: Option<(PathBuf, Option<Vec<String>>, PathBuf)> = None;

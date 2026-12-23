@@ -1104,7 +1104,7 @@ impl Tab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leaving {
-    Stopping,
+    Stopping { since: std::time::Instant },
     Background,
 }
 
@@ -1226,6 +1226,7 @@ pub struct ToastState {
     pub title: String,
     pub detail: Option<String>,
     pub error: Option<crate::diagnostics::ErrorReport>,
+    pub again: Option<(u64, tally_core::journal::Plan)>,
 }
 
 #[derive(Default)]
@@ -1524,7 +1525,7 @@ pub struct Ui {
     pub operations_anchor: OperationsAnchor,
     pub cancelling_jobs: HashSet<u64>,
     pub jobs: Vec<JobView>,
-    pub jobs_shown: usize,
+    pub jobs_shown: Vec<(bool, bool)>,
     pub conflicts: Vec<crate::services::Question>,
     pub unfinished: Vec<tally_core::journal::Unfinished>,
     pub away: bool,
@@ -1667,7 +1668,7 @@ impl Ui {
             operations_anchor: OperationsAnchor::Toolbar,
             cancelling_jobs: HashSet::new(),
             jobs: Vec::new(),
-            jobs_shown: 0,
+            jobs_shown: Vec::new(),
             conflicts: Vec::new(),
             unfinished: Vec::new(),
             away: false,
@@ -2343,7 +2344,9 @@ impl Ui {
             active_pane: self.pane().location.title(),
             focused: self.services.registry.focused() == Some(self.id),
         };
-        self.services.registry.show(info, picked);
+        if self.services.registry.show(info, picked) {
+            self.services.windows_changed();
+        }
     }
 
     pub fn apply_def(&mut self, def: WindowDef) {

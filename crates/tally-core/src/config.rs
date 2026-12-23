@@ -683,7 +683,7 @@ impl Config {
                 loaded.config = config;
                 loaded.warnings = warnings;
             }
-            Err(e) => loaded.error = Some(format!("{}: {e}", path.display())),
+            Err(e) => loaded.error = Some(format!("{e:#}")),
         }
         loaded
     }
@@ -693,7 +693,13 @@ impl Config {
         let config: Config = serde_ignored::deserialize(toml::Deserializer::new(text), |path| {
             unknown.push(path.to_string())
         })
-        .context("invalid TOML configuration")?;
+        .map_err(|error| {
+            let line = error
+                .span()
+                .and_then(|span| text.get(..span.start))
+                .map_or(1, |before| before.matches('\n').count() + 1);
+            anyhow::anyhow!("line {line}: {}", error.message())
+        })?;
         let mut warnings: Vec<String> = unknown
             .into_iter()
             .map(|p| format!("unknown setting `{p}`"))
@@ -749,15 +755,9 @@ impl Config {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
         let text = toml::to_string_pretty(self).context("serializing configuration")?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-        Ok(())
+        crate::safe_fs::save(path, text.as_bytes())
+            .with_context(|| format!("saving {}", path.display()))
     }
 
     pub fn sort(&self) -> crate::entry::Sort {
@@ -788,6 +788,12 @@ impl Config {
             MILLER_ICON_COMFORTABLE
         }
     }
+}
+
+pub fn set_aside(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".old");
+    name.into()
 }
 
 pub fn config_dir() -> PathBuf {

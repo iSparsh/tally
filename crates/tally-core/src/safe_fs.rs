@@ -1,5 +1,5 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -125,6 +125,21 @@ pub fn write_atomic(
         let _ = fs::remove_file(&temp);
     }
     outcome
+}
+
+pub fn save(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let permissions = fs::metadata(&target).map(|m| m.permissions()).ok();
+    write_atomic(&target, |file| {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.write_all(contents)?;
+        Ok(file.sync_data()?)
+    })
 }
 
 pub fn publish_temp(temp: &Path, target: &Path, max_bytes: u64) -> bool {

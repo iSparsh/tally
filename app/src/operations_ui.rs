@@ -34,6 +34,7 @@ const LINGER: Duration = Duration::from_secs(4);
 const PACE_EVERY: Duration = Duration::from_millis(500);
 const PACE_WEIGHT: f64 = 0.3;
 const PACE_SAMPLES: u32 = 4;
+const STALLED_AFTER: Duration = Duration::from_secs(8);
 const UNFINISHED_SHOWN: usize = 2;
 const MAX_RUNNING_PERCENT: u8 = 99;
 const MAX_RUNNING_FRACTION: f32 = 0.99;
@@ -96,9 +97,24 @@ impl JobView {
         long && (self.running || self.ended.is_some_and(|ended| ended.elapsed() < LINGER))
     }
 
+    fn stalled(&self) -> bool {
+        self.running && !self.paused && self.heard.is_some_and(|at| at.elapsed() >= STALLED_AFTER)
+    }
+
+    fn moving(&self) -> bool {
+        self.running && !self.paused && !self.queued && self.shown() && !self.stalled()
+    }
+
     fn changes_in(&self) -> Option<Duration> {
         if self.running {
-            return SHOWN_AFTER.checked_sub(self.started?.elapsed());
+            let shown = self
+                .started
+                .and_then(|at| SHOWN_AFTER.checked_sub(at.elapsed()));
+            let stalled = self
+                .heard
+                .filter(|_| !self.paused)
+                .and_then(|at| STALLED_AFTER.checked_sub(at.elapsed()));
+            return shown.into_iter().chain(stalled).min();
         }
         LINGER
             .checked_sub(self.ended?.elapsed())
@@ -111,8 +127,16 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx) -> bool {
     if let Some(next) = next {
         tx.wake_after(next);
     }
-    let shown = s.jobs.iter().filter(|job| job.shown()).count();
-    std::mem::replace(&mut s.jobs_shown, shown) != shown
+    let shown: Vec<_> = s
+        .jobs
+        .iter()
+        .map(|job| (job.shown(), job.stalled()))
+        .collect();
+    s.services
+        .stay_awake(s.id, s.jobs.iter().any(JobView::moving));
+    let changed = shown != s.jobs_shown;
+    s.jobs_shown = shown;
+    changed
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -249,7 +273,7 @@ pub fn compact_status(phase: JobPhase) -> String {
         JobPhase::Running { percent, .. } => format!("{percent}%"),
         JobPhase::Queued => "Queued".into(),
         JobPhase::Preparing => "Preparing…".into(),
-        JobPhase::Failed { count } => format!("{count} failed"),
+        JobPhase::Failed { .. } => "Failed".into(),
         JobPhase::Cancelled => "Cancelled".into(),
         JobPhase::Completed => "Done".into(),
     }
@@ -288,9 +312,20 @@ fn current_item_name(job: &JobView) -> Option<String> {
     Some(crate::diagnostics::sanitize_path_str(&name))
 }
 
+fn waiting_for(job: &JobView) -> String {
+    match &job.destination {
+        Some(folder) => format!("Waiting for “{}”…", name_of(folder)),
+        None => "Waiting for the drive…".into(),
+    }
+}
+
 fn sidebar_detail(job: &JobView, phase: JobPhase) -> Option<String> {
     let current = current_item_name(job);
     let p = &job.progress;
+    let moving = matches!(phase, JobPhase::Running { .. } | JobPhase::Preparing);
+    if moving && job.stalled() {
+        return Some(waiting_for(job));
+    }
     match phase {
         JobPhase::Cancelling => Some("Stopping operation…".into()),
         JobPhase::Finishing => Some("Finishing writes…".into()),
@@ -517,6 +552,23 @@ pub fn tracker(s: &Ui, k: &Kit) -> Option<El> {
     Some(toast.build(k))
 }
 
+pub fn broken_settings(s: &Ui, k: &Kit) -> Option<El> {
+    let error = s.services.config_error()?;
+    Some(
+        Toast::new("broken-settings", "Settings file has a mistake")
+            .description(error)
+            .lead(rune::icon(&lucide::CIRCLE_X, SIDEBAR_ICON_SIZE).color(k.c.danger.icon))
+            .action(k, "Open File", true, |s: &mut Ui, _| {
+                let path = tally_core::config::Config::path();
+                actions::open_entry(s, path, Default::default());
+            })
+            .action(k, "Use Defaults", true, |s: &mut Ui, _| {
+                s.services.replace_config();
+            })
+            .build(k),
+    )
+}
+
 pub fn unfinished(s: &Ui, k: &Kit) -> Vec<El> {
     s.unfinished
         .iter()
@@ -557,7 +609,10 @@ fn name_of(path: &Path) -> String {
 }
 
 fn unfinished_detail(record: &Unfinished) -> String {
-    let left = format!("{} of {} items left", record.plan.items.len(), record.total);
+    let left = match record.plan.items.as_slice() {
+        [only] if record.total == 1 => format!("“{}”", name_of(only)),
+        items => format!("{} of {} items left", items.len(), record.total),
+    };
     let folder = record.plan.destination.as_deref().map(name_of);
     match (record.plan.kind, folder) {
         (Kind::Copy | Kind::Move, Some(folder)) => format!("{left} for “{folder}”"),
@@ -724,6 +779,7 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         .on_press(move |s: &mut Ui| {
                             if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
                                 job.paused = !job.paused;
+                                job.heard = Some(Instant::now());
                                 s.services.pause_operation(id, job.paused);
                             }
                         })
@@ -763,8 +819,7 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut Ui| {
-                            s.jobs.retain(|job| job.id != id);
-                            actions::run_plan(s, (*plan).clone());
+                            actions::try_again(s, id, (*plan).clone());
                         })
                         .build(k),
                 );

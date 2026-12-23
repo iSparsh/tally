@@ -34,6 +34,20 @@ impl Services {
         });
     }
 
+    pub fn take_back_notice(&self) {
+        let id = self.notice.swap(0, Ordering::AcqRel);
+        if id != 0 {
+            self.background(move || {
+                let closed = Connection::session().and_then(|bus| {
+                    Proxy::new(&bus, NAME, PATH, NAME)?.call::<_, _, ()>("CloseNotification", &id)
+                });
+                if let Err(error) = closed {
+                    tracing::debug!("closing a notification: {error}");
+                }
+            });
+        }
+    }
+
     fn announce(&self, notice: Notice) {
         let services = self.shared();
         let sent = std::thread::Builder::new()
@@ -77,6 +91,9 @@ fn send(services: &Services, notice: &Notice) -> zbus::Result<()> {
             DEFAULT_EXPIRY,
         ),
     )?;
+    if notice.window.is_some() {
+        services.notice.store(sent, Ordering::Release);
+    }
     for signal in answers.into_iter().flatten() {
         let header = signal.header();
         let member = header.member().map(|member| member.as_str().to_owned());
