@@ -332,8 +332,22 @@ fn parse(text: &str) -> Option<(Header, Vec<Step>)> {
     Some((header, steps))
 }
 
+fn ours(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    let named = path
+        .file_name()
+        .is_some_and(|name| name.as_bytes().starts_with(STAGE_PREFIX.as_bytes()));
+    if !named {
+        return Ok(None);
+    }
+    match path.symlink_metadata() {
+        Ok(meta) => Ok((meta.uid() == rustix::process::geteuid().as_raw()).then_some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn unpark(original: &Path, parked: &Path) -> Result<()> {
-    if parked.symlink_metadata().is_err() {
+    if ours(parked)?.is_none() {
         return Ok(());
     }
     let result = match rename_new(parked, original) {
@@ -346,17 +360,9 @@ fn unpark(original: &Path, parked: &Path) -> Result<()> {
 }
 
 fn clear_stage(stage: &Path) -> Result<()> {
-    let ours = stage
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().starts_with(STAGE_PREFIX));
-    let meta = match stage.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    if !ours || meta.uid() != rustix::process::geteuid().as_raw() {
+    let Some(meta) = ours(stage)? else {
         return Ok(());
-    }
+    };
     if meta.is_file() {
         return Ok(fs::remove_file(stage)?);
     }

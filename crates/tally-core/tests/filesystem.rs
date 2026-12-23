@@ -66,10 +66,13 @@ fn move_merge_keeps_skipped_files_and_undo_preserves_existing_children() {
         assert_eq!(fs::read_to_string(src.join("keep")).unwrap(), "mine");
         assert_eq!(fs::read_to_string(target.join("move")).unwrap(), "moved");
         assert!(
-            HistoryAction::Move { pairs: r.moved }
-                .reverse()
-                .unwrap()
-                .ok()
+            HistoryAction::Move {
+                pairs: r.moved,
+                emptied: r.emptied
+            }
+            .reverse()
+            .unwrap()
+            .ok()
         );
         assert_eq!(fs::read_to_string(target.join("keep")).unwrap(), "theirs");
         assert_eq!(fs::read_to_string(src.join("move")).unwrap(), "moved");
@@ -244,7 +247,10 @@ fn undo_move_never_replaces_a_new_file_at_the_source() {
     fs::create_dir(&dst).unwrap();
     symlink("missing", &src).unwrap();
     let moved = operations::move_paths(std::slice::from_ref(&src), &dst, &OpContext::default());
-    let action = HistoryAction::Move { pairs: moved.moved };
+    let action = HistoryAction::Move {
+        pairs: moved.moved,
+        emptied: moved.emptied,
+    };
     fs::write(&src, "new").unwrap();
     assert!(!action.reverse().unwrap().ok());
     assert_eq!(fs::read_to_string(&src).unwrap(), "new");
@@ -499,7 +505,10 @@ fn partial_undo_splits_redo_from_retry_without_moving_the_wrong_files() {
     fs::write(&b, "two").unwrap();
     let ctx = OpContext::default();
     let moved = operations::move_paths(&[a.clone(), b.clone()], &dest, &ctx);
-    let action = HistoryAction::Move { pairs: moved.moved };
+    let action = HistoryAction::Move {
+        pairs: moved.moved,
+        emptied: moved.emptied,
+    };
     fs::write(&a, "occupied").unwrap();
     let result = action.reverse().unwrap();
     assert!(!result.ok());
@@ -531,7 +540,10 @@ fn ftp_move_redoes_immediately_without_a_view_refresh() {
     let ctx = OpContext::default();
     let moved = operations::move_paths(std::slice::from_ref(&source), Path::new(&url), &ctx);
     assert!(moved.ok() && moved.moved.len() == 1, "{moved:?}");
-    let action = HistoryAction::Move { pairs: moved.moved };
+    let action = HistoryAction::Move {
+        pairs: moved.moved,
+        emptied: moved.emptied,
+    };
     fs::write(&source, b"occupied").unwrap();
     assert!(!action.reverse().unwrap().ok());
     assert_eq!(fs::read(&source).unwrap(), b"occupied");

@@ -1904,9 +1904,10 @@ impl Services {
             }
             Operation::Move { paths, dest } => {
                 let report = operations::move_paths(&paths, &dest, &ctx);
-                if !report.moved.is_empty() {
+                if !report.moved.is_empty() || !report.emptied.is_empty() {
                     history = Some(HistoryAction::Move {
                         pairs: report.moved.clone(),
+                        emptied: report.emptied.clone(),
                     });
                 }
                 report
@@ -1959,10 +1960,7 @@ impl Services {
                 contents,
             } => match operations::create_file(&parent, &name, &contents) {
                 Ok(path) => {
-                    history = Some(HistoryAction::CreateFile {
-                        contents: contents.into(),
-                        paths: vec![path.clone()],
-                    });
+                    history = Some(operations::created_file(path.clone(), contents.into()));
                     OpReport {
                         operation: "New File".into(),
                         succeeded: 1,
@@ -2001,8 +1999,10 @@ impl Services {
             }
             Operation::Rename { path, name } => match operations::rename_one(&path, &name) {
                 Ok(new) => {
-                    history = (!operations::is_remote(&path)).then_some(HistoryAction::Move {
+                    let undoable = path != new && !operations::is_remote(&path);
+                    history = undoable.then_some(HistoryAction::Move {
                         pairs: vec![(path.clone(), new.clone())],
+                        emptied: Vec::new(),
                     });
                     OpReport {
                         operation: "Rename".into(),

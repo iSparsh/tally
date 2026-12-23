@@ -171,8 +171,6 @@ struct TreeStamp {
 enum DestinationIdentity {
     Local {
         device: u64,
-        inode: u64,
-        birth: Option<std::time::SystemTime>,
         kind: NodeKind,
         size: u64,
         modified: Option<std::time::SystemTime>,
@@ -260,6 +258,12 @@ enum Check {
     Changed,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Emptied {
+    path: PathBuf,
+    mode: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct OpReport {
     pub operation: String,
@@ -271,6 +275,7 @@ pub struct OpReport {
     pub created: Vec<PathBuf>,
     pub completed: Vec<(PathBuf, PathBuf)>,
     pub moved: Vec<(PathBuf, PathBuf)>,
+    pub emptied: Vec<Emptied>,
     pub copied: Vec<(PathBuf, PathBuf)>,
     pub receipts: Vec<CopyRecord>,
     pub trashed: Vec<TrashItem>,
@@ -510,6 +515,10 @@ impl<'a> Transfer<'a> {
                                 "the source changed during the merge"
                             );
                             fs::remove_dir(source)?;
+                            self.report.emptied.push(Emptied {
+                                path: source.into(),
+                                mode: meta.mode() & 0o7777,
+                            });
                             if top {
                                 self.report.completed.push((source.into(), wanted.into()));
                             }
@@ -1022,9 +1031,11 @@ fn tree_stamp(root: &Path) -> io::Result<TreeStamp> {
             let mut data = relative.as_os_str().as_bytes().to_vec();
             data.push(node_kind(&meta) as u8);
             data.extend_from_slice(&meta.dev().to_le_bytes());
-            data.extend_from_slice(&meta.ino().to_le_bytes());
-            data.extend_from_slice(&meta.size().to_le_bytes());
-            if let Ok(modified) = meta.modified()
+            if !meta.is_dir() {
+                data.extend_from_slice(&meta.size().to_le_bytes());
+            }
+            if meta.is_file()
+                && let Ok(modified) = meta.modified()
                 && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
             {
                 data.extend_from_slice(&duration.as_secs().to_le_bytes());
@@ -1073,8 +1084,6 @@ fn local_identity(path: &Path, meta: &fs::Metadata) -> io::Result<DestinationIde
         .transpose()?;
     Ok(DestinationIdentity::Local {
         device: meta.dev(),
-        inode: meta.ino(),
-        birth: meta.created().ok(),
         kind,
         size,
         modified,
@@ -1184,6 +1193,18 @@ pub fn create_dir(parent: &Path, name: &str) -> Result<PathBuf> {
     let path = parent.join(name);
     fs::create_dir(&path).map_err(|e| write_denied(e, parent))?;
     Ok(path)
+}
+
+pub fn created_file(path: PathBuf, contents: Arc<[u8]>) -> HistoryAction {
+    let made = path
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .unwrap_or_else(|_| std::time::SystemTime::now());
+    HistoryAction::CreateFile {
+        paths: vec![path],
+        contents,
+        made,
+    }
 }
 
 pub fn create_file(parent: &Path, name: &str, contents: &[u8]) -> Result<PathBuf> {
@@ -1494,6 +1515,7 @@ pub enum HistoryAction {
     },
     Move {
         pairs: Vec<(PathBuf, PathBuf)>,
+        emptied: Vec<Emptied>,
     },
     Trash {
         items: Vec<TrashItem>,
@@ -1507,12 +1529,24 @@ pub enum HistoryAction {
     CreateFile {
         paths: Vec<PathBuf>,
         contents: Arc<[u8]>,
+        made: std::time::SystemTime,
     },
     Link {
         links: Vec<(PathBuf, PathBuf)>,
         hard: bool,
     },
     Batch(Vec<HistoryAction>),
+}
+
+impl Emptied {
+    fn restore(&self) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::create_dir(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            made => made?,
+        }
+        fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode))
+    }
 }
 
 fn replay<'a>(
@@ -1749,7 +1783,7 @@ impl HistoryAction {
         if report.ok() {
             return (Some(action), None);
         }
-        let Self::Move { pairs } = action else {
+        let Self::Move { pairs, emptied } = action else {
             return (None, Some(action));
         };
         let completed: HashSet<_> = report
@@ -1760,8 +1794,10 @@ impl HistoryAction {
         let (done, pending): (Vec<_>, Vec<_>) = pairs
             .into_iter()
             .partition(|(a, b)| completed.contains(&(a, b)));
-        let wrap = |pairs: Vec<_>| (!pairs.is_empty()).then_some(Self::Move { pairs });
-        (wrap(done), wrap(pending))
+        let wrap = |pairs: Vec<_>, emptied: Vec<_>| {
+            (!pairs.is_empty()).then_some(Self::Move { pairs, emptied })
+        };
+        (wrap(done, Vec::new()), wrap(pending, emptied))
     }
 
     pub fn forward(&self, ctx: &OpContext) -> Result<OpReport> {
@@ -1772,7 +1808,15 @@ impl HistoryAction {
                 false,
                 ctx,
             ),
-            HistoryAction::Move { pairs } => replay(pairs.iter().map(|(a, b)| (a, b)), true, ctx),
+            HistoryAction::Move { pairs, emptied } => {
+                let report = replay(pairs.iter().map(|(a, b)| (a, b)), true, ctx)?;
+                if report.ok() {
+                    for folder in emptied {
+                        let _ = fs::remove_dir(&folder.path);
+                    }
+                }
+                Ok(report)
+            }
             HistoryAction::Trash { items } => Ok(trash_restored_items(items, ctx)),
             HistoryAction::Restore { items } => Ok(OpReport {
                 operation: "Restore".into(),
@@ -1790,13 +1834,19 @@ impl HistoryAction {
                     ..OpReport::default()
                 })
             }
-            HistoryAction::CreateFile { paths, contents } => {
+            HistoryAction::CreateFile {
+                paths,
+                contents,
+                made,
+            } => {
                 use std::io::Write;
                 for path in paths {
                     if let Some(parent) = path.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    fs::File::create_new(path)?.write_all(contents)?;
+                    let mut file = fs::File::create_new(path)?;
+                    file.write_all(contents)?;
+                    file.set_modified(*made)?;
                 }
                 Ok(OpReport {
                     operation: "Create File".into(),
@@ -1878,7 +1928,10 @@ impl HistoryAction {
                 }
                 Ok(report)
             }
-            HistoryAction::Move { pairs } => {
+            HistoryAction::Move { pairs, emptied } => {
+                for folder in emptied.iter().rev() {
+                    folder.restore()?;
+                }
                 replay(pairs.iter().rev().map(|(a, b)| (b, a)), true, ctx)
             }
             HistoryAction::Trash { items } => Ok(trash::restore_items(items, ctx)),
