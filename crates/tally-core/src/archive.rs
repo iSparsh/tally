@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -27,9 +29,13 @@ pub const NESTED_ARCHIVE_DEPTH: u32 = 3;
 pub const SEVEN_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SEVEN_LIST_BYTES: usize = 64 << 20;
 pub const SEVEN_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const SEVEN_POLL: Duration = Duration::from_millis(50);
-const SEVEN_SIZE_CHECK: Duration = Duration::from_secs(1);
+const SEVEN_POLL: Duration = Duration::from_millis(250);
+const REPORT_BYTES: u64 = 4 << 20;
+const SEVEN_SIZE_CHECK: Duration = Duration::from_millis(500);
+const SEVEN_CHECK_REST: u32 = 20;
 const STAGING_PREFIX: &str = ".tally-extract";
+const COMPRESS_PREFIX: &str = ".tally-compress";
+const CATALOGS_KEPT: usize = 16;
 const TEMP_PREFIX: &str = "tally-extract";
 const TEMP_MEMBER_PREFIX: &str = "member";
 const COPY_CHUNK: usize = 64 * 1024;
@@ -110,12 +116,20 @@ pub struct Catalog {
     pub source: PathBuf,
     pub format: ArchiveFormat,
     pub members: Vec<Member>,
+    pub files: usize,
     pub modified: Option<SystemTime>,
     pub compressed_size: u64,
     pub encrypted: bool,
 }
 
-type CatalogCache = HashMap<PathBuf, (Option<SystemTime>, u64, Arc<Catalog>)>;
+struct Kept {
+    modified: Option<SystemTime>,
+    len: u64,
+    catalog: Arc<Catalog>,
+    used: Instant,
+}
+
+type CatalogCache = HashMap<PathBuf, Kept>;
 
 static CACHE: OnceLock<Mutex<CatalogCache>> = OnceLock::new();
 
@@ -155,8 +169,10 @@ pub fn catalog(path: &Path) -> Result<Arc<Catalog>> {
 }
 
 pub fn cached_catalog(path: &Path) -> Option<Arc<Catalog>> {
-    let cache = CACHE.get()?.lock().ok()?;
-    cache.get(path).map(|(_, _, catalog)| catalog.clone())
+    let mut cache = CACHE.get()?.lock().ok()?;
+    let kept = cache.get_mut(path)?;
+    kept.used = Instant::now();
+    Some(kept.catalog.clone())
 }
 
 pub fn catalog_with_password(path: &Path, password: Option<&str>) -> Result<Arc<Catalog>> {
@@ -166,17 +182,30 @@ pub fn catalog_with_password(path: &Path, password: Option<&str>) -> Result<Arc<
         return read_catalog(path, modified, password).map(Arc::new);
     }
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some((m, l, catalog)) = cache.lock().unwrap().get(path)
-        && *m == modified
-        && *l == len
+    if let Some(kept) = cache.lock().unwrap().get_mut(path)
+        && kept.modified == modified
+        && kept.len == len
     {
-        return Ok(catalog.clone());
+        kept.used = Instant::now();
+        return Ok(kept.catalog.clone());
     }
     let catalog = Arc::new(read_catalog(path, modified, password)?);
-    cache
-        .lock()
-        .unwrap()
-        .insert(path.to_path_buf(), (modified, len, catalog.clone()));
+    let kept = Kept {
+        modified,
+        len,
+        catalog: catalog.clone(),
+        used: Instant::now(),
+    };
+    let mut cache = cache.lock().unwrap();
+    cache.insert(path.to_path_buf(), kept);
+    if cache.len() > CATALOGS_KEPT
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, kept)| kept.used)
+            .map(|(path, _)| path.clone())
+    {
+        cache.remove(&oldest);
+    }
     Ok(catalog)
 }
 
@@ -207,6 +236,7 @@ fn read_catalog(
     Ok(Catalog {
         source: path.to_path_buf(),
         format,
+        files: members.iter().filter(|m| !m.is_dir).count(),
         members,
         modified,
         compressed_size,
@@ -700,6 +730,7 @@ fn stream_from(
     }))
 }
 
+#[derive(Default)]
 struct Budget {
     cap: u64,
     bytes_left: u64,
@@ -739,9 +770,11 @@ fn copy_capped(
     budget: &mut Budget,
     entry_cap: u64,
     ctx: &OpContext,
+    tell: &dyn Fn(u64),
 ) -> Result<Fill> {
     let mut buf = vec![0u8; COPY_CHUNK];
     let mut total = 0u64;
+    let mut told = 0u64;
     loop {
         if !ctx.wait_here() {
             return Ok(Fill::Cancelled);
@@ -758,6 +791,10 @@ fn copy_capped(
         if let Err(e) = writer.write_all(&buf[..n]) {
             return Ok(Fill::WriteFailed(e));
         }
+        if total - told >= REPORT_BYTES {
+            told = total;
+            tell(total);
+        }
     }
 }
 
@@ -771,6 +808,84 @@ struct FileMeta {
     modified: Option<SystemTime>,
 }
 
+struct Landing(Option<std::ffi::OsString>);
+
+impl Landing {
+    fn open(
+        parent: &std::os::fd::OwnedFd,
+        folder: &Path,
+        mode: u32,
+        ctx: &OpContext,
+    ) -> Result<(File, Self)> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let mode = Mode::from_raw_mode(mode);
+        let nameless = openat(
+            parent,
+            ".",
+            OFlags::WRONLY | OFlags::TMPFILE | OFlags::CLOEXEC,
+            mode,
+        );
+        if let Ok(fd) = nameless {
+            return Ok((File::from(fd), Self(None)));
+        }
+        let hidden = hidden_name();
+        ctx.staged(&folder.join(&hidden))?;
+        let fd = openat(
+            parent,
+            &hidden,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        )?;
+        Ok((File::from(fd), Self(Some(hidden))))
+    }
+
+    fn settle(
+        self,
+        file: &File,
+        parent: &std::os::fd::OwnedFd,
+        name: &std::ffi::OsStr,
+        place: (&Path, &OpContext),
+    ) -> Result<()> {
+        use rustix::fs::{AtFlags, CWD, linkat, renameat};
+        let (folder, ctx) = place;
+        use rustix::io::Errno;
+        use std::os::fd::AsRawFd;
+        let hidden = match self.0 {
+            Some(hidden) => hidden,
+            None => {
+                let open = format!("/proc/self/fd/{}", file.as_raw_fd());
+                match linkat(CWD, &open, parent, name, AtFlags::SYMLINK_FOLLOW) {
+                    Ok(()) => return Ok(()),
+                    Err(Errno::EXIST) => (),
+                    Err(e) => return Err(e.into()),
+                }
+                let hidden = hidden_name();
+                ctx.staged(&folder.join(&hidden))?;
+                linkat(CWD, &open, parent, &hidden, AtFlags::SYMLINK_FOLLOW)?;
+                hidden
+            }
+        };
+        if let Err(e) = renameat(parent, &hidden, parent, name) {
+            remove_at(parent, &hidden);
+            if e == Errno::ISDIR {
+                bail!("a folder is in the way");
+            }
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    fn abandon(self, parent: &std::os::fd::OwnedFd) {
+        if let Some(hidden) = self.0 {
+            remove_at(parent, &hidden);
+        }
+    }
+}
+
+fn hidden_name() -> std::ffi::OsString {
+    format!("{STAGING_PREFIX}-{}", crate::safe_fs::random_token()).into()
+}
+
 struct Extractor<'a> {
     dest: PathBuf,
     dest_fd: std::os::fd::OwnedFd,
@@ -779,6 +894,8 @@ struct Extractor<'a> {
     report: OpReport,
     written: std::collections::HashSet<PathBuf>,
     links: Vec<(PathBuf, PathBuf)>,
+    total_items: u64,
+    total_bytes: u64,
 }
 
 impl<'a> Extractor<'a> {
@@ -811,7 +928,21 @@ impl<'a> Extractor<'a> {
             },
             written: Default::default(),
             links: Vec::new(),
+            total_items: 0,
+            total_bytes: 0,
         })
+    }
+
+    fn tell(&self, current: PathBuf, more: u64) {
+        self.ctx.report(crate::operations::Progress {
+            operation: "Extract".into(),
+            current,
+            done_items: self.report.items,
+            total_items: self.total_items,
+            done_bytes: self.report.bytes + more,
+            total_bytes: self.total_bytes,
+            paused: false,
+        });
     }
 
     fn fail(&mut self, relative: &Path, reason: impl ToString) {
@@ -849,48 +980,50 @@ impl<'a> Extractor<'a> {
                 return Ok(EntryOutcome::Done);
             }
         };
-        if let Err(e) = clear_at(&parent, &name) {
-            self.fail(relative, e);
-            return Ok(EntryOutcome::Done);
-        }
         let mode = (meta.mode & FILE_MODE_KEEP) | FILE_MODE_FLOOR;
-        let opened = rustix::fs::openat(
-            &parent,
-            &name,
-            rustix::fs::OFlags::WRONLY
-                | rustix::fs::OFlags::CREATE
-                | rustix::fs::OFlags::EXCL
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::from_raw_mode(mode),
-        );
-        let fd = match opened {
-            Ok(fd) => fd,
+        let folder = self.dest.join(relative.parent().unwrap_or(Path::new("")));
+        let opened = Landing::open(&parent, &folder, mode, self.ctx);
+        let (mut file, landing) = match opened {
+            Ok(opened) => opened,
             Err(e) => {
                 self.fail(relative, e);
                 return Ok(EntryOutcome::Done);
             }
         };
-        let mut file = File::from(fd);
-        let size = match copy_capped(reader, &mut file, &mut self.budget, entry_cap, self.ctx) {
+        let mut budget = std::mem::take(&mut self.budget);
+        let current = self.dest.join(relative);
+        let filled = copy_capped(
+            reader,
+            &mut file,
+            &mut budget,
+            entry_cap,
+            self.ctx,
+            &|more| self.tell(current.clone(), more),
+        );
+        self.budget = budget;
+        let size = match filled {
             Ok(Fill::Done(size)) => size,
             Ok(Fill::Cancelled) => {
-                remove_at(&parent, &name);
+                landing.abandon(&parent);
                 self.report.cancelled = true;
                 return Ok(EntryOutcome::Cancelled);
             }
             Ok(Fill::WriteFailed(e)) => {
-                remove_at(&parent, &name);
+                landing.abandon(&parent);
                 self.fail(relative, e);
                 return Ok(EntryOutcome::Done);
             }
             Err(e) => {
-                remove_at(&parent, &name);
+                landing.abandon(&parent);
                 return Err(e);
             }
         };
         if let Some(modified) = meta.modified {
             let _ = file.set_modified(modified);
+        }
+        if let Err(e) = landing.settle(&file, &parent, &name, (&folder, self.ctx)) {
+            self.fail(relative, e);
+            return Ok(EntryOutcome::Done);
         }
         self.report.items += 1;
         self.report.bytes += size;
@@ -993,12 +1126,6 @@ fn extract_zip(
     if archive.len() as u64 > limits.entries {
         bail!("the archive has too many files");
     }
-    let total_bytes: u64 = catalog
-        .members
-        .iter()
-        .filter(|m| !m.is_dir)
-        .map(|m| m.size)
-        .sum();
     for i in 0..archive.len() {
         if !x.ctx.wait_here() {
             x.report.cancelled = true;
@@ -1046,16 +1173,7 @@ fn extract_zip(
         if let EntryOutcome::Cancelled = x.file(&relative, &mut entry, meta, cap)? {
             break;
         }
-        let current = x.dest.join(&relative);
-        x.ctx.report(crate::operations::Progress {
-            operation: "Extract".into(),
-            current,
-            done_items: x.report.items,
-            total_items: selected.len() as u64,
-            done_bytes: x.report.bytes,
-            total_bytes,
-            paused: false,
-        });
+        x.tell(x.dest.join(&relative), 0);
     }
     Ok(())
 }
@@ -1072,12 +1190,6 @@ fn extract_tar(
         limits.scan_bytes,
         limits.time,
     )?;
-    let total_bytes: u64 = catalog
-        .members
-        .iter()
-        .filter(|m| !m.is_dir)
-        .map(|m| m.size)
-        .sum();
     let mut archive = tar::Archive::new(stream);
     for entry in archive.entries()? {
         if !x.ctx.wait_here() {
@@ -1128,15 +1240,7 @@ fn extract_tar(
         } else {
             x.report.skipped += 1;
         }
-        x.ctx.report(crate::operations::Progress {
-            operation: "Extract".into(),
-            current: x.dest.join(&relative),
-            done_items: x.report.items,
-            total_items: selected.len() as u64,
-            done_bytes: x.report.bytes,
-            total_bytes,
-            paused: false,
-        });
+        x.tell(x.dest.join(&relative), 0);
     }
     Ok(())
 }
@@ -1190,14 +1294,13 @@ fn measure_tree(root: &Path, max_bytes: u64, max_entries: u64) -> Result<(u64, u
     Ok((bytes, count))
 }
 
-fn clean_staging(root: &Path, x: &mut Extractor) {
+fn clean_staging(root: &Path, x: &mut Extractor) -> Result<()> {
     let found: Vec<PathBuf> = walkdir::WalkDir::new(root)
         .min_depth(1)
         .follow_links(false)
         .into_iter()
-        .flatten()
-        .map(|e| e.into_path())
-        .collect();
+        .map(|entry| entry.map(walkdir::DirEntry::into_path))
+        .collect::<Result<_, _>>()?;
     for path in found {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -1222,6 +1325,7 @@ fn clean_staging(root: &Path, x: &mut Extractor) {
         let _ = fs::remove_file(&path);
         x.fail(&relative, "the link points outside the folder");
     }
+    Ok(())
 }
 
 fn merge_into(
@@ -1289,6 +1393,16 @@ fn seven_tool() -> Option<PathBuf> {
     crate::process::first_tool(&["7z", "7zz", "7za"])
 }
 
+fn hold_while_paused(seven: &crate::process::Watched, ctx: &OpContext) -> bool {
+    if !ctx.paused() {
+        return !ctx.cancelled();
+    }
+    seven.hold(true);
+    let going = ctx.wait_here();
+    seven.hold(false);
+    going
+}
+
 fn extract_seven(
     catalog: &Catalog,
     members: Option<&[String]>,
@@ -1310,7 +1424,7 @@ fn extract_seven(
             crate::entry::format_size(x.budget.cap)
         );
     }
-    let staging = Staging(crate::safe_fs::create_private_dir(&x.dest, STAGING_PREFIX)?);
+    let staging = Staging(x.ctx.stage(&x.dest, STAGING_PREFIX)?);
     let mut command = std::process::Command::new(seven);
     command
         .arg("x")
@@ -1335,33 +1449,30 @@ fn extract_seven(
         .stdin(seven_input(password)?)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let mut child = command.spawn().context("7-Zip could not start")?;
+    let mut seven =
+        crate::process::Watched::new(command.spawn().context("7-Zip could not start")?)?;
+    let mut printed = Vec::new();
     let started = Instant::now();
     let mut last_check = Instant::now();
+    let mut checking = Duration::ZERO;
     let status = loop {
-        if !x.ctx.wait_here() {
-            crate::process::kill_group(&mut child);
-            let _ = child.wait();
+        if !hold_while_paused(&seven, x.ctx) {
             x.report.cancelled = true;
             return Ok(());
         }
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = seven.step(SEVEN_POLL, &mut printed)? {
             break status;
         }
         if started.elapsed() > SEVEN_EXTRACT_TIMEOUT {
-            crate::process::kill_group(&mut child);
-            let _ = child.wait();
             bail!("7-Zip took too long");
         }
-        if last_check.elapsed() > SEVEN_SIZE_CHECK {
+        if last_check.elapsed() > SEVEN_SIZE_CHECK.max(checking * SEVEN_CHECK_REST) {
+            let began = Instant::now();
+            let (bytes, _) = measure_tree(&staging.0, x.budget.cap, limits.entries)?;
+            checking = began.elapsed();
             last_check = Instant::now();
-            if let Err(e) = measure_tree(&staging.0, x.budget.cap, limits.entries) {
-                crate::process::kill_group(&mut child);
-                let _ = child.wait();
-                return Err(e);
-            }
+            x.tell(catalog.source.clone(), bytes);
         }
-        std::thread::sleep(SEVEN_POLL);
     };
     let (_, extracted) = measure_tree(&staging.0, x.budget.cap, limits.entries)?;
     if !status.success() {
@@ -1370,7 +1481,7 @@ fn extract_seven(
         }
         x.fail(Path::new(""), "7-Zip skipped some items");
     }
-    clean_staging(&staging.0, x);
+    clean_staging(&staging.0, x)?;
     let mut created = Vec::new();
     merge_into(&staging.0, &x.dest_fd, &x.dest, true, &mut created)?;
     x.report.created.extend(created);
@@ -1406,6 +1517,13 @@ fn extract_into(
     let start = Instant::now();
     let mut x = Extractor::new(dest, limits, ctx)?;
     let selected = selected_set(catalog, members);
+    x.total_items = selected.len() as u64;
+    x.total_bytes = catalog
+        .members
+        .iter()
+        .filter(|m| !m.is_dir && selected.contains(&m.path))
+        .map(|m| m.size)
+        .sum();
     let outcome = match catalog.format {
         ArchiveFormat::Zip => extract_zip(catalog, &selected, limits, &mut x),
         f if f.is_tar() => extract_tar(catalog, &selected, limits, &mut x),
@@ -1571,56 +1689,31 @@ pub fn create(
     if destination.symlink_metadata().is_ok() {
         bail!("An item with that name already exists");
     }
-    let staging = Staging(crate::safe_fs::create_private_dir(
-        &parent,
-        ".tally-compress",
-    )?);
+    let staging = Staging(ctx.stage(&parent, COMPRESS_PREFIX)?);
     let output = staging
         .0
         .join(destination.file_name().context("missing archive name")?);
-    match format {
-        ArchiveFormat::Zip => create_zip(sources, &output, compression, &mut report, ctx)?,
-        f if f.is_tar() => create_tar(sources, &output, f, compression, &mut report, ctx)?,
+    let mut meter = Meter::new(sources, ctx);
+    let made = match format {
+        ArchiveFormat::Zip => create_zip(sources, &output, compression, &mut meter),
+        f if f.is_tar() => create_tar(sources, &output, f, compression, &mut meter),
         ArchiveFormat::SevenZip => {
-            let seven = seven_tool().context("7-Zip is needed to create 7z archives")?;
-            let mut command = std::process::Command::new(seven);
-            command.arg("a").arg("-y");
-            match compression {
-                Compression::Fast => {
-                    command.arg("-mx=1");
-                }
-                Compression::Balanced => {
-                    command.arg("-mx=5");
-                }
-                Compression::Maximum => {
-                    command.arg("-mx=9");
-                }
-                Compression::None => {
-                    command.arg("-mx=0");
-                }
-            }
-            if password.is_some() {
-                command.args(["-p", "-mhe=on"]);
-            }
-            command
-                .args(["-t7z", "--"])
-                .arg(crate::process::path_arg(&output))
-                .current_dir("/");
-            for source in sources {
-                command.arg(crate::process::path_arg(source));
-            }
-            let status = command
-                .stdin(seven_input(password)?)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()?;
-            if !status.success() {
-                bail!("7-Zip could not create the archive");
-            }
-            report.items = sources.len() as u64;
+            create_seven(sources, &output, compression, password, &mut meter)
         }
         _ => bail!("this archive format cannot be created"),
+    };
+    if ctx.cancelled() {
+        report.cancelled = true;
+        report.elapsed = start.elapsed();
+        return Ok(report);
     }
+    made?;
+    report.items = if format == ArchiveFormat::SevenZip {
+        sources.len() as u64
+    } else {
+        meter.items
+    };
+    report.bytes = meter.bytes;
     crate::safe_fs::rename_new(&output, destination)?;
     report.succeeded = report.items as usize;
     report.created.push(destination.to_path_buf());
@@ -1628,12 +1721,162 @@ pub fn create(
     Ok(report)
 }
 
+struct Meter<'a> {
+    ctx: &'a OpContext,
+    items: u64,
+    bytes: u64,
+    told: u64,
+    total_items: u64,
+    total_bytes: u64,
+}
+
+impl<'a> Meter<'a> {
+    fn new(sources: &[PathBuf], ctx: &'a OpContext) -> Self {
+        let (mut total_bytes, mut total_items) = (0u64, 0u64);
+        for source in sources {
+            let (bytes, items) = crate::operations::estimate_work(source, ctx);
+            total_bytes = total_bytes.saturating_add(bytes);
+            total_items = total_items.saturating_add(items);
+        }
+        Self {
+            ctx,
+            items: 0,
+            bytes: 0,
+            told: 0,
+            total_items,
+            total_bytes,
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(self.ctx.wait_here(), "cancelled");
+        Ok(())
+    }
+
+    fn tell(&mut self, current: &Path) {
+        self.told = self.bytes;
+        self.ctx.report(crate::operations::Progress {
+            operation: "Compress".into(),
+            current: current.to_owned(),
+            done_items: self.items,
+            total_items: self.total_items,
+            done_bytes: self.bytes,
+            total_bytes: self.total_bytes,
+            paused: false,
+        });
+    }
+
+    fn finished(&mut self, current: &Path) {
+        self.items += 1;
+        self.tell(current);
+    }
+}
+
+struct Metered<'m, 'a> {
+    file: io::Take<File>,
+    path: &'m Path,
+    meter: &'m mut Meter<'a>,
+}
+
+impl<'m, 'a> Metered<'m, 'a> {
+    fn new(file: File, length: u64, path: &'m Path, meter: &'m mut Meter<'a>) -> Self {
+        Self {
+            file: file.take(length),
+            path,
+            meter,
+        }
+    }
+}
+
+impl Read for Metered<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.meter.ctx.wait_here() {
+            return Err(io::Error::other("cancelled"));
+        }
+        let read = self.file.read(buf)?;
+        if read == 0 && self.file.limit() > 0 && !buf.is_empty() {
+            return Err(io::Error::other(format!(
+                "{} changed while it was being compressed",
+                self.path.display()
+            )));
+        }
+        self.meter.bytes += read as u64;
+        if self.meter.bytes - self.meter.told >= REPORT_BYTES {
+            self.meter.tell(self.path);
+        }
+        Ok(read)
+    }
+}
+
+fn percent_printed(output: &[u8]) -> Option<u64> {
+    let end = output.iter().rposition(|byte| *byte == b'%')?;
+    let start = output[..end]
+        .iter()
+        .rposition(|byte| !byte.is_ascii_digit())
+        .map_or(0, |at| at + 1);
+    std::str::from_utf8(&output[start..end])
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|percent| *percent <= 100)
+}
+
+fn create_seven(
+    sources: &[PathBuf],
+    output: &Path,
+    compression: Compression,
+    password: Option<&str>,
+    meter: &mut Meter,
+) -> Result<()> {
+    let seven = seven_tool().context("7-Zip is needed to create 7z archives")?;
+    let mut command = std::process::Command::new(seven);
+    command
+        .args(["a", "-y", "-bso0", "-bsp1"])
+        .arg(match compression {
+            Compression::Fast => "-mx=1",
+            Compression::Balanced => "-mx=5",
+            Compression::Maximum => "-mx=9",
+            Compression::None => "-mx=0",
+        });
+    if password.is_some() {
+        command.args(["-p", "-mhe=on"]);
+    }
+    command
+        .args(["-t7z", "--"])
+        .arg(crate::process::path_arg(output))
+        .current_dir("/");
+    for source in sources {
+        command.arg(crate::process::path_arg(source));
+    }
+    command
+        .process_group(0)
+        .stdin(seven_input(password)?)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut seven =
+        crate::process::Watched::new(command.spawn().context("7-Zip could not start")?)?;
+    let mut printed = Vec::new();
+    meter.tell(output);
+    loop {
+        anyhow::ensure!(hold_while_paused(&seven, meter.ctx), "cancelled");
+        let status = seven.step(SEVEN_POLL, &mut printed)?;
+        if let Some(percent) = percent_printed(&printed) {
+            meter.bytes = (u128::from(meter.total_bytes) * u128::from(percent) / 100) as u64;
+            meter.tell(output);
+        }
+        if let Some(status) = status {
+            anyhow::ensure!(status.success(), "7-Zip could not create the archive");
+            meter.bytes = meter.total_bytes;
+            return Ok(());
+        }
+    }
+}
+
 fn create_zip(
     sources: &[PathBuf],
     destination: &Path,
     compression: Compression,
-    report: &mut OpReport,
-    ctx: &OpContext,
+    meter: &mut Meter,
 ) -> Result<()> {
     let file = File::create(destination)?;
     let mut zip = zip::ZipWriter::new(file);
@@ -1652,8 +1895,7 @@ fn create_zip(
             source,
             source.file_name().context("source has no name")?,
             &options,
-            report,
-            ctx,
+            meter,
         )?;
     }
     zip.finish()?;
@@ -1665,12 +1907,9 @@ fn add_zip_path(
     path: &Path,
     name: &std::ffi::OsStr,
     options: &zip::write::SimpleFileOptions,
-    report: &mut OpReport,
-    ctx: &OpContext,
+    meter: &mut Meter,
 ) -> Result<()> {
-    if !ctx.wait_here() {
-        bail!("cancelled");
-    }
+    meter.check()?;
     let name = name.to_string_lossy().replace('\\', "/");
     let meta = path.symlink_metadata()?;
     if meta.file_type().is_symlink() {
@@ -1681,12 +1920,13 @@ fn add_zip_path(
             zip.start_file(&name, opts)?;
             zip.write_all(target.to_string_lossy().as_bytes())?;
         }
-        report.items += 1;
+        meter.finished(path);
         return Ok(());
     }
     if meta.is_dir() {
         zip.add_directory(format!("{name}/"), *options)?;
-        for child in fs::read_dir(path)?.flatten() {
+        for child in fs::read_dir(path)? {
+            let child = child?;
             let child_name = child.file_name();
             let full = format!("{name}/{}", child_name.to_string_lossy());
             add_zip_path(
@@ -1694,17 +1934,16 @@ fn add_zip_path(
                 &child.path(),
                 std::ffi::OsStr::new(&full),
                 options,
-                report,
-                ctx,
+                meter,
             )?;
         }
+        meter.finished(path);
         return Ok(());
     }
     zip.start_file(&name, *options)?;
-    let mut file = File::open(path)?;
-    io::copy(&mut file, zip)?;
-    report.items += 1;
-    report.bytes += meta.len();
+    let file = File::open(path)?;
+    io::copy(&mut Metered::new(file, meta.len(), path, meter), zip)?;
+    meter.finished(path);
     Ok(())
 }
 
@@ -1713,8 +1952,7 @@ fn create_tar(
     destination: &Path,
     format: ArchiveFormat,
     compression: Compression,
-    report: &mut OpReport,
-    ctx: &OpContext,
+    meter: &mut Meter,
 ) -> Result<()> {
     let file = File::create(destination)?;
     let writer: Box<dyn Write> = match format {
@@ -1762,11 +2000,9 @@ fn create_tar(
     };
     let mut tar = tar::Builder::new(writer);
     for source in sources {
-        if !ctx.wait_here() {
-            bail!("cancelled");
-        }
+        meter.check()?;
         let name = source.file_name().context("source has no name")?;
-        append_tar_path(&mut tar, source, Path::new(name), &mut report.items, ctx)?;
+        append_tar_path(&mut tar, source, Path::new(name), meter)?;
     }
     tar.finish()?;
     Ok(())
@@ -1776,12 +2012,9 @@ fn append_tar_path<W: Write>(
     tar: &mut tar::Builder<W>,
     source: &Path,
     name: &Path,
-    items: &mut u64,
-    ctx: &OpContext,
+    meter: &mut Meter,
 ) -> Result<()> {
-    if !ctx.wait_here() {
-        bail!("cancelled");
-    }
+    meter.check()?;
     let meta = source.symlink_metadata()?;
     if meta.file_type().is_symlink() {
         let target = fs::read_link(source)?;
@@ -1790,20 +2023,30 @@ fn append_tar_path<W: Write>(
         header.set_size(0);
         header.set_cksum();
         tar.append_link(&mut header, name, target)?;
-        *items += 1;
+        meter.finished(source);
         return Ok(());
     }
     if meta.is_dir() {
         tar.append_dir(name, source)?;
-        for child in fs::read_dir(source)?.flatten() {
+        for child in fs::read_dir(source)? {
+            let child = child?;
             let child_name = name.join(child.file_name());
-            append_tar_path(tar, &child.path(), &child_name, items, ctx)?;
+            append_tar_path(tar, &child.path(), &child_name, meter)?;
         }
+        meter.finished(source);
         return Ok(());
     }
     let mut file = File::open(source)?;
-    tar.append_file(name, &mut file)?;
-    *items += 1;
+    if meta.blocks() * 512 < meta.len() {
+        tar.append_file(name, &mut file)?;
+        meter.bytes += meta.len();
+    } else {
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&meta);
+        let reader = Metered::new(file, meta.len(), source, meter);
+        tar.append_data(&mut header, name, reader)?;
+    }
+    meter.finished(source);
     Ok(())
 }
 
@@ -2191,6 +2434,7 @@ mod hostile_tests {
             &mut budget,
             1024,
             &OpContext::default(),
+            &|_| {},
         )
         .unwrap()
         {

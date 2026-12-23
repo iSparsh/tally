@@ -9,6 +9,7 @@ use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 use tally_core::location::Location;
 
 use crate::lucide;
+use crate::selection::Selection;
 use crate::state::Ui;
 
 pub const TAB_BAR_HEIGHT: f32 = 36.0;
@@ -172,15 +173,19 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         )
 }
 
-pub fn dragged_folders(pane: &crate::state::Pane, paths: &HashSet<PathBuf>) -> HashSet<PathBuf> {
+pub fn dragged_folders(pane: &crate::state::Pane, paths: &Selection) -> HashSet<PathBuf> {
     if pane.location.is_trash() || pane.location.is_archive() {
         return HashSet::new();
     }
-    pane.entries
+    paths
         .iter()
-        .chain(pane.miller.iter().flat_map(|column| &column.entries))
-        .filter(|entry| entry.is_dir_like() && paths.contains(&entry.path))
-        .map(|entry| entry.path.clone())
+        .filter(|path| {
+            std::iter::once(&pane.entries)
+                .chain(pane.miller.iter().map(|column| &column.entries))
+                .find_map(|entries| entries.find(path))
+                .is_some_and(|entry| entry.is_dir_like())
+        })
+        .cloned()
         .collect()
 }
 

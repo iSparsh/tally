@@ -11,6 +11,7 @@ use tally_core::Entry;
 use tally_core::entry::{format_size, format_time};
 use tally_core::thumbnails::MediaInfo;
 
+use crate::services::newest::Lane;
 use crate::state::Ui;
 
 const THUMB_MIN: f32 = 120.0;
@@ -20,6 +21,8 @@ const HERO_ICON: f32 = 96.0;
 const HERO_HEIGHT: f32 = 112.0;
 const STACK_ICON: f32 = 72.0;
 const STACK_STEP: f32 = 14.0;
+const STACK_SHOWN: usize = 3;
+const PROBES_KEPT: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
@@ -50,16 +53,21 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = crate::view::kit_for(s, cx);
     let config = s.services.config();
     let pane = s.pane();
-    let selected: Vec<&Entry> = pane.selected_entries();
-    let entry = if selected.len() == 1 {
-        Some(selected[0].clone())
+    let totals = pane.selected_totals();
+    let mut selected = pane
+        .selection
+        .iter()
+        .filter_map(|path| pane.entry(path))
+        .take(STACK_SHOWN);
+    let entry = if totals.count == 1 {
+        selected.next().cloned()
     } else {
         pane.cursor_entry().cloned()
     };
     let mut body = col().w_full().h_full().min_h(0.0).fill(k.c.bg_base);
-    if selected.len() > 1 {
-        let folders = selected.iter().filter(|e| e.is_dir_like()).count();
-        let files = selected.len() - folders;
+    if totals.count > 1 {
+        let folders = totals.folders;
+        let files = totals.count - folders;
         let plural =
             |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         let breakdown = match (folders, files) {
@@ -72,7 +80,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             ),
         };
         let mut stack = el().size(STACK_ICON + STACK_STEP * 2.0, STACK_ICON + STACK_STEP * 2.0);
-        for (depth, entry) in selected.iter().take(3).rev().enumerate() {
+        let front: Vec<&Entry> = selected.collect();
+        for (depth, entry) in front.into_iter().rev().enumerate() {
             let offset = STACK_STEP * (2 - depth.min(2)) as f32;
             stack = stack.child(
                 crate::browser::entry_icon(s, entry, STACK_ICON, true)
@@ -80,16 +89,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             );
         }
         let mut summary = vec![breakdown];
-        let total: u64 = selected
-            .iter()
-            .map(|e| {
-                if e.is_dir_like() {
-                    e.folder_size.unwrap_or(0)
-                } else {
-                    e.size
-                }
-            })
-            .sum();
+        let total = totals.size;
         if total > 0 {
             summary.push(format_size(total));
         }
@@ -97,11 +97,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             hero(
                 k,
                 icon_card(stack),
-                &format!("{} items selected", selected.len()),
+                &format!("{} items selected", totals.count),
                 summary.join(" · "),
             ),
             Vec::new(),
         ));
+        return body;
+    }
+    if entry.as_ref().is_some_and(|entry| !entry.has_details()) {
         return body;
     }
     let Some(entry) = entry else {
@@ -154,11 +157,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     };
     if entry.is_dir_like() {
         let known = pane.folder_sizes.get(&entry.path).copied();
-        let size = entry.folder_size.or(known.and_then(|(size, _)| size));
-        let items = entry.folder_items.or(known.and_then(|(_, items)| items));
+        let size = entry.folder_size().or(known.and_then(|(size, _)| size));
+        let items = entry.folder_items().or(known.and_then(|(_, items)| items));
         if local && known.is_none() && (size.is_none() || items.is_none()) {
             s.services.request_folder_size(
                 s.id,
+                pane.id,
                 entry.path.clone(),
                 config.views.folder_size_limit,
             );
@@ -234,11 +238,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         icon_card(crate::browser::entry_icon(s, &entry, HERO_ICON, true))
     };
 
-    let summary = [entry.type_label(), format_size(entry.size)]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let summary = [
+        entry.known_type_label().unwrap_or_default(),
+        format_size(entry.size),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
     let mut rows = Vec::new();
     if let Some(info) = info {
         let audio = info.mime.starts_with("audio/");
@@ -328,6 +335,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     body
 }
 
+struct Asked(PathBuf);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        pending().lock().remove(&self.0);
+    }
+}
+
 fn probe_for(s: &Ui, entry: &Entry) -> Option<Probe> {
     let stamp = Stamp {
         size: entry.size,
@@ -351,36 +366,39 @@ fn probe_for(s: &Ui, entry: &Entry) -> Option<Probe> {
     if s.pane().location.is_trash() {
         entry.real_path = None;
     }
-    std::thread::Builder::new()
-        .name("tally-preview".into())
-        .spawn(move || {
-            let probed = crate::services::guarded(|| {
-                let path = entry
-                    .real_path
-                    .clone()
-                    .filter(|p| p.symlink_metadata().is_ok())
-                    .unwrap_or_else(|| entry.path.clone());
-                let resolved = std::fs::canonicalize(&path).ok();
-                let error = std::fs::metadata(&path).err().map(|e| e.to_string());
-                let info = tally_core::thumbnails::media_info(&path);
-                Probe {
-                    stamp,
-                    info,
-                    resolved,
-                    error,
-                }
-            });
-            let probe = probed.unwrap_or_else(|message| Probe {
+    let asked = Asked(entry.path.clone());
+    s.services.newest(s.id, Lane::Details, move || {
+        let _asked = asked;
+        let probed = crate::services::guarded(|| {
+            let path = entry
+                .real_path
+                .clone()
+                .filter(|p| p.symlink_metadata().is_ok())
+                .unwrap_or_else(|| entry.path.clone());
+            let resolved = std::fs::canonicalize(&path).ok();
+            let error = std::fs::metadata(&path).err().map(|e| e.to_string());
+            let info = tally_core::thumbnails::media_info(&path);
+            Probe {
                 stamp,
-                info: MediaInfo::default(),
-                resolved: None,
-                error: Some(message),
-            });
-            cache().lock().insert(entry.path.clone(), probe);
-            pending().lock().remove(&entry.path);
-            services.wake();
-        })
-        .ok();
+                info,
+                resolved,
+                error,
+            }
+        });
+        let probe = probed.unwrap_or_else(|message| Probe {
+            stamp,
+            info: MediaInfo::default(),
+            resolved: None,
+            error: Some(message),
+        });
+        let mut kept = cache().lock();
+        if kept.len() >= PROBES_KEPT {
+            kept.clear();
+        }
+        kept.insert(entry.path.clone(), probe);
+        drop(kept);
+        services.wake();
+    });
     None
 }
 

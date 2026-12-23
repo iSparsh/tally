@@ -25,6 +25,15 @@ pub enum Shown {
     Animated(Vec<u8>),
 }
 
+impl Shown {
+    pub fn image(self, images: &rune::ImageCache) -> rune::Image {
+        match self {
+            Self::Still(rgba) => images.rgba(rgba.width, rgba.height, rgba.pixels),
+            Self::Animated(apng) => images.load_with_limits(apng, motion_limits()),
+        }
+    }
+}
+
 fn still_limits() -> rune::ImageLimits {
     rune::ImageLimits::new()
         .with_max_source_side(IMAGE_MAX_SIDE)
@@ -33,7 +42,7 @@ fn still_limits() -> rune::ImageLimits {
         .with_first_frame_only(true)
 }
 
-pub fn motion_limits() -> rune::ImageLimits {
+fn motion_limits() -> rune::ImageLimits {
     rune::ImageLimits::new()
         .with_max_alloc(IMAGE_MAX_ALLOC)
         .with_stream_animations_over(STREAM_OVER)
@@ -109,9 +118,8 @@ fn decode_motion(bytes: &[u8], max_px: u32) -> Result<Option<Rgba>> {
         let rgba = if (frame.width, frame.height) == (w, h) {
             frame.rgba
         } else {
-            rune::image::downsample_rgba(frame.width, frame.height, frame.rgba, w, h)
+            rune::image::downsample_rgba(frame.width, frame.height, &frame.rgba, w, h)
                 .map_err(|e| anyhow!("{e}"))?
-                .2
         };
         pixels.extend_from_slice(&rgba);
     }

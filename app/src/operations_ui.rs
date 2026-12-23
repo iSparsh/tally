@@ -1,9 +1,14 @@
+use std::path::Path;
+use std::time::{Duration, Instant};
+
 use rune::{Cursor, El, Icon, ScrollSpec, col, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, Kit, Placement,
-    Popover, Progress,
+    Popover, Progress, Toast,
 };
 use tally_core::entry::format_size;
+use tally_core::journal::{Kind, Unfinished};
+use tally_core::operations::{Conflict, OpReport};
 
 use crate::actions;
 use crate::depth;
@@ -24,8 +29,91 @@ const SIDEBAR_CARD_PAD: f32 = 8.0;
 const SIDEBAR_CARD_GAP: f32 = 4.0;
 const SIDEBAR_HEADER_GAP: f32 = 8.0;
 const SIDEBAR_ICON_SIZE: f32 = 14.0;
+const SHOWN_AFTER: Duration = Duration::from_millis(400);
+const LINGER: Duration = Duration::from_secs(4);
+const PACE_EVERY: Duration = Duration::from_millis(500);
+const PACE_WEIGHT: f64 = 0.3;
+const PACE_SAMPLES: u32 = 4;
+const UNFINISHED_SHOWN: usize = 2;
 const MAX_RUNNING_PERCENT: u8 = 99;
 const MAX_RUNNING_FRACTION: f32 = 0.99;
+
+#[derive(Clone, Debug)]
+pub struct Pace {
+    at: Instant,
+    bytes: u64,
+    rate: f64,
+    samples: u32,
+}
+
+impl Pace {
+    pub fn follow(pace: &mut Option<Self>, progress: &tally_core::operations::Progress) {
+        let now = Instant::now();
+        let bytes = progress.done_bytes;
+        let Some(last) = pace.as_mut().filter(|last| bytes >= last.bytes) else {
+            *pace = Some(Self {
+                at: now,
+                bytes,
+                rate: 0.0,
+                samples: 0,
+            });
+            return;
+        };
+        let passed = now - last.at;
+        if passed < PACE_EVERY {
+            return;
+        }
+        let rate = (bytes - last.bytes) as f64 / passed.as_secs_f64();
+        last.rate = if last.samples == 0 {
+            rate
+        } else {
+            last.rate + PACE_WEIGHT * (rate - last.rate)
+        };
+        last.at = now;
+        last.bytes = bytes;
+        last.samples = last.samples.saturating_add(1);
+    }
+
+    fn left(&self, progress: &tally_core::operations::Progress) -> Option<String> {
+        if self.samples < PACE_SAMPLES || self.rate < 1.0 {
+            return None;
+        }
+        let bytes = progress.total_bytes.checked_sub(progress.done_bytes)?;
+        let seconds = (bytes as f64 / self.rate).ceil() as u64;
+        Some(match seconds {
+            0..60 => format!("{} s left", seconds.max(1)),
+            60..3600 => format!("{} min left", seconds.div_ceil(60)),
+            _ => format!("{} h left", seconds.div_ceil(3600)),
+        })
+    }
+}
+
+impl JobView {
+    pub fn shown(&self) -> bool {
+        let long = self
+            .started
+            .is_none_or(|started| self.ended.unwrap_or_else(Instant::now) - started >= SHOWN_AFTER);
+        long && (self.running || self.ended.is_some_and(|ended| ended.elapsed() < LINGER))
+    }
+
+    fn changes_in(&self) -> Option<Duration> {
+        if self.running {
+            return SHOWN_AFTER.checked_sub(self.started?.elapsed());
+        }
+        LINGER
+            .checked_sub(self.ended?.elapsed())
+            .filter(|_| self.shown())
+    }
+}
+
+pub fn poll(s: &mut Ui, tx: &mut rune::Tx) -> bool {
+    let next = s.jobs.iter().filter_map(JobView::changes_in).min();
+    if let Some(next) = next {
+        tx.wake_after(next);
+    }
+    let shown = s.jobs.iter().filter(|job| job.shown()).count();
+    std::mem::replace(&mut s.jobs_shown, shown) != shown
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum JobPhase {
@@ -208,11 +296,20 @@ fn sidebar_detail(job: &JobView, phase: JobPhase) -> Option<String> {
         JobPhase::Finishing => Some("Finishing writes…".into()),
         JobPhase::Running { .. } | JobPhase::Paused { .. } => {
             if p.total_bytes > 0 {
-                Some(format!(
+                let sizes = format!(
                     "{} / {}",
                     format_size(p.done_bytes),
                     format_size(p.total_bytes)
-                ))
+                );
+                let left = job
+                    .pace
+                    .as_ref()
+                    .filter(|_| !job.paused)
+                    .and_then(|pace| pace.left(p));
+                Some(match left {
+                    Some(left) => format!("{sizes} · {left}"),
+                    None => sizes,
+                })
             } else if p.total_items > 0 {
                 Some(format!("{} / {} items", p.done_items, p.total_items))
             } else {
@@ -237,18 +334,28 @@ struct IndicatorModel {
 }
 
 fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
-    let active: Vec<&JobView> = s.jobs.iter().filter(|j| j.running).collect();
+    let active: Vec<&JobView> = s
+        .jobs
+        .iter()
+        .filter(|job| job.running && job.shown())
+        .collect();
     if active.is_empty() {
-        if !(s.operations_open && s.operations_anchor == OperationsAnchor::Sidebar) {
-            return None;
-        }
-        let latest = s.jobs.last()?;
+        let inspected = s.operations_open && s.operations_anchor == OperationsAnchor::Sidebar;
+        let latest = s
+            .jobs
+            .iter()
+            .rfind(|job| job.shown())
+            .or_else(|| s.jobs.last().filter(|_| inspected))?;
         let phase = job_phase(latest, false);
         let status = compact_status(phase);
         let title = latest.label.clone();
         let a11y_label = format!("{title}, {status}");
         return Some(IndicatorModel {
-            icon: job_icon(&latest.label),
+            icon: if phase == JobPhase::Completed {
+                &lucide::CHECK
+            } else {
+                job_icon(&latest.label)
+            },
             title,
             status,
             detail: sidebar_detail(latest, phase),
@@ -386,6 +493,118 @@ pub fn sidebar_indicator(s: &Ui, k: &Kit) -> Option<El> {
     )
 }
 
+pub fn tracker(s: &Ui, k: &Kit) -> Option<El> {
+    let model = build_indicator_model(s)?;
+    let color = if model.failed {
+        k.c.danger.icon
+    } else {
+        k.c.icon_base
+    };
+    let status = match model.detail {
+        Some(detail) => format!("{} · {detail}", model.status),
+        None => model.status,
+    };
+    let mut toast = Toast::new("operation-tracker", model.title)
+        .description(status)
+        .lead(rune::icon(model.icon, SIDEBAR_ICON_SIZE).color(color))
+        .action(k, "Show", false, |s: &mut Ui, _| {
+            s.operations_anchor = OperationsAnchor::Toolbar;
+            s.operations_open = true;
+        });
+    if let Some(fraction) = model.bar_value {
+        toast = toast.progress(fraction);
+    }
+    Some(toast.build(k))
+}
+
+pub fn unfinished(s: &Ui, k: &Kit) -> Vec<El> {
+    s.unfinished
+        .iter()
+        .take(UNFINISHED_SHOWN)
+        .enumerate()
+        .map(|(index, record)| {
+            let label = actions::kind_label(record.plan.kind);
+            let mut toast = Toast::new(
+                format!("unfinished-{index}"),
+                format!("{label} didn’t finish"),
+            )
+            .description(unfinished_detail(record))
+            .lead(rune::icon(&lucide::HISTORY, SIDEBAR_ICON_SIZE).color(k.c.warning.icon))
+            .on_close(move |s: &mut Ui| {
+                if index < s.unfinished.len() {
+                    s.unfinished.remove(index).forget();
+                }
+            });
+            if record.plan.kind.repeatable() {
+                toast = toast.action(k, "Continue", true, move |s: &mut Ui, _| {
+                    if index < s.unfinished.len() {
+                        let record = s.unfinished.remove(index);
+                        actions::run_plan(s, record.plan.clone());
+                        record.forget();
+                    }
+                });
+            }
+            toast.build(k)
+        })
+        .collect()
+}
+
+fn name_of(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
+    crate::diagnostics::sanitize_path_str(&name)
+}
+
+fn unfinished_detail(record: &Unfinished) -> String {
+    let left = format!("{} of {} items left", record.plan.items.len(), record.total);
+    let folder = record.plan.destination.as_deref().map(name_of);
+    match (record.plan.kind, folder) {
+        (Kind::Copy | Kind::Move, Some(folder)) => format!("{left} for “{folder}”"),
+        (Kind::Extract, Some(folder)) => format!("Some files are already in “{folder}”"),
+        (Kind::Compress, _) => "No archive was made".into(),
+        (Kind::Delete, _) => "Some items may still be there".into(),
+        (Kind::Rename, _) => "Some items kept their old names".into(),
+        _ => left,
+    }
+}
+
+pub fn background_notice(s: &Ui) -> Option<(String, String)> {
+    let mut running = s.jobs.iter().filter(|job| job.running);
+    let first = running.next()?;
+    let title = match running.count() {
+        0 => format!("{} in the background", active_verb(&first.label)),
+        more => format!("{} operations in the background", more + 1),
+    };
+    Some((title, "Open Tally to see progress".into()))
+}
+
+pub fn question_notice(conflict: &Conflict) -> (String, String) {
+    (
+        "Tally needs an answer".into(),
+        format!(
+            "“{}” already exists in “{}”",
+            name_of(&conflict.destination),
+            conflict
+                .destination
+                .parent()
+                .map(name_of)
+                .unwrap_or_default()
+        ),
+    )
+}
+
+pub fn finished_notice(label: &str, report: &OpReport) -> (String, String) {
+    let title = if !report.failed.is_empty() {
+        format!("{label} didn’t finish")
+    } else if report.cancelled {
+        format!("{label} cancelled")
+    } else {
+        format!("{label} finished")
+    };
+    (title, report.summary())
+}
+
 fn phase_status(k: &Kit, phase: JobPhase, summary: String) -> El {
     match phase {
         JobPhase::Queued => Badge::new(summary).variant(BadgeVariant::Subtle).build(k),
@@ -520,8 +739,7 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     .control_size(ControlSize::Small)
                     .disabled(cancelling)
                     .on_press(move |s: &mut Ui| {
-                        s.cancelling_jobs.insert(id);
-                        s.services.cancel_operation(id);
+                        actions::cancel_job(s, id);
                     })
                     .build(k),
                 );
@@ -538,6 +756,18 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 );
             } else {
                 callout = callout.description(diagnostic.title.clone());
+            }
+            if let Some(plan) = job.report.as_ref().and_then(|report| report.again.clone()) {
+                callout = callout.action(
+                    Button::new("Try Again")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut Ui| {
+                            s.jobs.retain(|job| job.id != id);
+                            actions::run_plan(s, (*plan).clone());
+                        })
+                        .build(k),
+                );
             }
             callout = callout.action(
                 Button::new("More Info")
@@ -628,11 +858,11 @@ mod tests {
         assert_eq!(compact_status(JobPhase::Cancelling), "Cancelling…");
 
         job.running = false;
-        job.report = Some(OpReport {
+        job.report = Some(std::sync::Arc::new(OpReport {
             operation: "Copy".into(),
             cancelled: true,
             ..Default::default()
-        });
+        }));
         assert_eq!(job_phase(&job, true), JobPhase::Cancelled);
         assert_eq!(job_summary(&job, JobPhase::Cancelled), "Cancelled");
     }
@@ -642,12 +872,12 @@ mod tests {
         let mut job = running_job(512, 512, 1, 1);
         assert_eq!(job_phase(&job, false), JobPhase::Finishing);
         job.running = false;
-        job.report = Some(OpReport {
+        job.report = Some(std::sync::Arc::new(OpReport {
             operation: "Copy".into(),
             items: 1,
             bytes: 512,
             ..Default::default()
-        });
+        }));
         let phase = job_phase(&job, false);
         assert_eq!(phase, JobPhase::Completed);
         assert_eq!(progress_bar_value(phase), Some(1.0));
@@ -776,7 +1006,7 @@ mod tests {
                 ..Default::default()
             },
             running: false,
-            report: Some(op),
+            report: Some(op.into()),
             diagnostic: Some(diagnostic),
             ..Default::default()
         });

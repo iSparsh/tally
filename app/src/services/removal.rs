@@ -307,7 +307,9 @@ impl Services {
                 id,
                 operation,
             }) => {
-                if guarded(|| self.execute_operation(window, id, operation)).is_err() {
+                if guarded(|| self.execute_operation(window, id, Arc::unwrap_or_clone(operation)))
+                    .is_err()
+                {
                     self.finish_operation(
                         window,
                         id,
@@ -462,13 +464,8 @@ mod tests {
 
     #[test]
     fn removal_waits_only_behind_work_on_its_volume_or_of_unknown_scope() {
-        let control = |scope: Option<Operation>| OpControl {
-            roots: Arc::default(),
-            scope: scope.map(Arc::new),
-            window: 1,
-            cancel: Arc::default(),
-            paused: Arc::default(),
-        };
+        let control =
+            |scope: Option<Operation>| OpControl::new(1, scope.map(Arc::new), Arc::default());
         let root = Path::new("/media/backup");
         let unrelated = [control(Some(copy("/media/photos/a", "/home/test")))];
         assert!(idle(unrelated.iter(), root));

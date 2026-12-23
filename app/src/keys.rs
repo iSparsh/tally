@@ -128,7 +128,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('q') {
-        tx.quit();
+        actions::request_quit(s, tx);
         return true;
     }
     if ev.is_command('z') {
@@ -591,27 +591,24 @@ fn chooser_reserved(ev: &KeyEvent) -> bool {
 fn typeahead(s: &mut Ui, text: &str) {
     let needle = text.to_lowercase();
     let pane = s.pane();
-    let entries: Vec<_> = pane.visible_entries().cloned().collect();
-    if entries.is_empty() {
+    let matches = |place: usize| {
+        let index = pane.nth_visible(place)?;
+        let name = &pane.entries[index].name;
+        let mut typed = name.chars().flat_map(char::to_lowercase);
+        needle
+            .chars()
+            .all(|c| typed.next() == Some(c))
+            .then_some(index)
+    };
+    let count = pane.shown.order.len();
+    let current = pane.cursor.as_ref().and_then(|c| pane.visible_place(c));
+    if current.is_some_and(|place| matches(place).is_some()) {
         return;
     }
-    let current = pane
-        .cursor
-        .as_ref()
-        .and_then(|c| entries.iter().position(|e| &e.path == c));
-    if let Some(index) = current
-        && entries[index].name.to_lowercase().starts_with(&needle)
-    {
-        return;
-    }
-    let start = current.map(|i| i + 1).unwrap_or(0);
-    for offset in 0..entries.len() {
-        let entry = &entries[(start + offset) % entries.len()];
-        if entry.name.to_lowercase().starts_with(&needle) {
-            let path = entry.path.clone();
-            s.pane_mut().select_only(path);
-            break;
-        }
+    let start = current.map_or(0, |place| place + 1);
+    let found = (0..count).find_map(|offset| matches((start + offset) % count));
+    if let Some(path) = found.map(|index| pane.entries[index].path.clone()) {
+        s.pane_mut().select_only(path);
     }
 }
 
@@ -711,7 +708,8 @@ pub(crate) mod tests {
             ui.last_frame_size = [SIZE.0, SIZE.1];
             let config = ui.services.config();
             let listing = tally_core::listing::list(&ui.pane().location, Default::default());
-            ui.pane_mut().apply_listing(listing, &config);
+            ui.pane_mut()
+                .apply_listing(listing, Default::default(), &config);
             let first = ui.pane().visible_entries().next().map(|e| e.path.clone());
             if let Some(first) = first {
                 ui.pane_mut().select_only(first);

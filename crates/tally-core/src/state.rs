@@ -159,6 +159,13 @@ impl State {
         self.recent_visits.retain(|uri, _| kept.contains(uri));
     }
 
+    pub fn forget_location(&mut self, uri: &str) -> bool {
+        let before = self.recent_locations.len();
+        self.recent_locations.retain(|known| known != uri);
+        self.recent_visits.remove(uri);
+        self.recent_locations.len() != before
+    }
+
     pub fn recent_folders(&self) -> Vec<(PathBuf, std::time::SystemTime)> {
         self.recent_locations
             .iter()

@@ -114,7 +114,7 @@ fn replace_save(k: &Kit, layer: &mut Vec<El>, paths: Vec<std::path::PathBuf>) {
         .footer(footer(vec![
             Button::new("Cancel")
                 .variant(ButtonVariant::Neutral)
-                .on_press_tx(actions::cancel_replace_save)
+                .on_press(actions::cancel_replace_save)
                 .build(k)
                 .autofocus(),
             action_button(
@@ -294,6 +294,30 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 ))
                 .build(k, layer);
         }
+        DialogState::Quit => {
+            base("quit", "Quit Tally?", WIDTH_WIDE)
+                .child(body().child(body_text(k, "File operations are still running.")))
+                .footer(footer(vec![
+                    cancel_button(k),
+                    action_button(k, "Stop and Quit", ButtonVariant::Neutral, true, |s| {
+                        s.dialog = None;
+                        s.leaving = Some(crate::state::Leaving::Stopping);
+                        s.services.cancel_all();
+                    }),
+                    action_button(
+                        k,
+                        "Finish in Background",
+                        ButtonVariant::Submit,
+                        true,
+                        |s| {
+                            s.dialog = None;
+                            s.leaving = Some(crate::state::Leaving::Background);
+                            s.services.close_others(s.id);
+                        },
+                    ),
+                ]))
+                .build(k, layer);
+        }
         DialogState::EjectTrash { drive, count, size } => {
             let busy = crate::sidebar::drive_has_active_job(s, drive);
             let drive = drive.clone();
@@ -388,7 +412,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .build(k, layer);
         }
         DialogState::OpenWith { .. } => open_with(s, cx, layer),
-        DialogState::Scripts { paths } => scripts(s, cx, layer, paths),
+        DialogState::Scripts {
+            paths,
+            scripts: found,
+        } => scripts(s, cx, layer, paths, found),
         DialogState::Drop { paths, dest } => {
             let content = body().child(body_text(k, summarize(paths))).child(
                 text(format!("to {}", dest.display()))
@@ -555,7 +582,7 @@ fn error_details(
         let mut btn = Button::new(if copied { "Copied" } else { "Copy Prompt" })
             .variant(ButtonVariant::Submit)
             .help("Copy the sanitized diagnostic prompt to the clipboard")
-            .on_press_tx(move |_: &mut Ui, tx| {
+            .on_press(move |_: &mut Ui, tx: &mut rune::Tx| {
                 tx.copy_then(prompt.clone(), |s: &mut Ui, result, tx| {
                     if let Some(DialogState::ErrorDetails {
                         copy_state,
@@ -788,7 +815,7 @@ fn properties(
                         .truncate_middle(),
                 )
                 .child(
-                    text(entry.type_label())
+                    text(entry.known_type_label().unwrap_or_default())
                         .font(k.ty.text_small)
                         .color(k.c.text_muted)
                         .truncate(),
@@ -798,7 +825,7 @@ fn properties(
     let mut general = list().item(
         "Size",
         if entry.is_dir_like() {
-            entry.folder_size.map(format_size).unwrap_or_else(pending)
+            entry.folder_size().map(format_size).unwrap_or_else(pending)
         } else {
             format_size(entry.size)
         },
@@ -807,7 +834,7 @@ fn properties(
         general = general.item(
             "Items",
             entry
-                .folder_items
+                .folder_items()
                 .map(|n| n.to_string())
                 .unwrap_or_else(pending),
         );
@@ -1244,15 +1271,21 @@ fn launch_app(s: &mut Ui, app: &AppEntry) {
         Some(DialogState::OpenWith { paths }) => paths.clone(),
         _ => return,
     };
-    if let Err(e) = tally_core::xdg::launch_app(app, &paths) {
-        let mut report = crate::diagnostics::ErrorReport::new("Could not open", e.to_string())
-            .operation(format!("Open with {}", app.name))
-            .location(&s.pane().location);
-        for path in &paths {
-            report.push_item(Some(path), e.to_string());
-        }
-        actions::error_toast(s, report);
-    }
+    let app = app.clone();
+    s.services.offload(
+        s.id,
+        move || (tally_core::xdg::launch_app(&app, &paths), app, paths),
+        |s, _, (launched, app, paths)| {
+            let Err(e) = launched else { return };
+            let mut report = crate::diagnostics::ErrorReport::new("Could not open", e.to_string())
+                .operation(format!("Open with {}", app.name))
+                .location(&s.pane().location);
+            for path in &paths {
+                report.push_item(Some(path), e.to_string());
+            }
+            actions::error_toast(s, report);
+        },
+    );
     dismiss_open_with(s);
 }
 
@@ -1391,9 +1424,14 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-fn scripts(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, paths: &[PathBuf]) {
+fn scripts(
+    s: &Ui,
+    cx: &mut Cx<Ui>,
+    layer: &mut Vec<El>,
+    paths: &[PathBuf],
+    scripts: &[tally_core::xdg::Script],
+) {
     let k = crate::view::kit_for(s, cx);
-    let scripts = tally_core::xdg::scripts();
     let content = if scripts.is_empty() {
         col()
             .w_full()
@@ -1407,6 +1445,7 @@ fn scripts(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, paths: &[PathBuf]) {
         let mut rows = col().w_full().gap(2.0);
         for script in scripts {
             let paths = paths.to_vec();
+            let script = script.clone();
             let label = script.name.clone();
             rows = rows.child(
                 ListRow::new(label.clone())

@@ -15,6 +15,7 @@ pub use safety::{
     Busy, BusyRoot, Holder, HolderReport, Reason, Removal, RemovalPlan, RootKind, holders, plan,
 };
 
+const MOUNT_TABLE: &str = "/proc/self/mountinfo";
 const UDISKS: &str = "org.freedesktop.UDisks2";
 const FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
 const ENCRYPTED: &str = "org.freedesktop.UDisks2.Encrypted";
@@ -137,7 +138,7 @@ pub struct MountSnapshot {
 
 impl MountSnapshot {
     pub fn read() -> std::io::Result<Self> {
-        let mounts = std::fs::read("/proc/self/mountinfo")?;
+        let mounts = std::fs::read(MOUNT_TABLE)?;
         Ok(Self {
             partitions: std::fs::read("/proc/partitions").unwrap_or_default(),
             table: mountinfo::MountTable::parse(&mounts),
@@ -150,6 +151,20 @@ impl MountSnapshot {
 
     pub fn removed(&self, current: &Self) -> Vec<PathBuf> {
         self.table.removed(&current.table)
+    }
+}
+
+pub fn follow(changed: impl Fn()) -> std::io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+
+    let table = std::fs::File::open(MOUNT_TABLE)?;
+    loop {
+        let mut watched = [PollFd::new(&table, PollFlags::PRI)];
+        match poll(&mut watched, None) {
+            Ok(_) => changed(),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
@@ -438,10 +453,6 @@ fn portable_drive(portable: &Portable) -> Drive {
 }
 
 impl Volumes {
-    pub fn pending() -> bool {
-        gio::glib::MainContext::default().pending()
-    }
-
     pub fn watch() -> Self {
         let dirty = std::rc::Rc::new(std::cell::Cell::new(true));
         let monitor = gio::VolumeMonitor::get();
@@ -498,10 +509,16 @@ impl Volumes {
         }
     }
 
-    pub fn dispatch(&self) -> Option<DesktopVolumes> {
+    pub fn follow(changed: impl Fn(DesktopVolumes)) -> ! {
+        let volumes = Self::watch();
         let ctx = gio::glib::MainContext::default();
-        while ctx.iteration(false) {}
-        self.1.replace(false).then(|| self.snapshot())
+        loop {
+            while ctx.iteration(false) {}
+            if volumes.1.replace(false) {
+                changed(volumes.snapshot());
+            }
+            ctx.iteration(true);
+        }
     }
 }
 

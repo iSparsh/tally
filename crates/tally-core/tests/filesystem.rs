@@ -133,7 +133,13 @@ fn rename_cycles_and_dangling_link_collisions_are_lossless() {
     fs::write(&a, "a").unwrap();
     fs::write(&b, "b").unwrap();
     symlink("missing", &c).unwrap();
-    assert!(operations::batch_rename(&[(a.clone(), b.clone()), (b.clone(), c.clone())]).is_err());
+    assert!(
+        operations::batch_rename(
+            &[(a.clone(), b.clone()), (b.clone(), c.clone())],
+            &OpContext::default()
+        )
+        .is_err()
+    );
     assert_eq!(fs::read_link(&c).unwrap(), Path::new("missing"));
     let action = HistoryAction::Rename {
         pairs: vec![(a.clone(), b.clone()), (b.clone(), a.clone())],

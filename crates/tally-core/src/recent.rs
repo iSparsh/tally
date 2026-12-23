@@ -79,7 +79,9 @@ pub fn list_entries() -> Result<Vec<Entry>> {
             entry.name = title.clone();
         }
         entry.modified = item.visited.or(item.modified);
-        entry.mime = item.mime.clone().or(entry.mime);
+        if item.mime.is_some() {
+            entry.set_mime(item.mime.clone());
+        }
         entry.real_path = Some(path);
         out.push(entry);
     }

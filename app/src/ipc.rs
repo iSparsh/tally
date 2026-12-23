@@ -133,7 +133,7 @@ fn dispatch(request: Request, services: &Services) -> Response {
                     Ok(request) => request,
                     Err(e) => return Response::err(id, format!("invalid chooser request: {e}")),
                 };
-            if services.registry.list().is_empty() {
+            if services.registry.ids().is_empty() {
                 return Response::err(id, "Tally has no window".to_string());
             }
             let (tx, rx) = crossbeam_channel::bounded(1);

@@ -55,9 +55,18 @@ pub fn read_prefix(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 pub fn create_private_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
+    create_private_dir_noted(parent, prefix, |_| Ok(()))
+}
+
+pub fn create_private_dir_noted(
+    parent: &Path,
+    prefix: &str,
+    note: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let mut last = io::Error::other("no directory name was free");
     for _ in 0..DIR_ATTEMPTS {
         let dir = parent.join(format!("{prefix}-{}", random_token()));
+        note(&dir)?;
         match DirBuilder::new().mode(PRIVATE_DIR_MODE).create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,

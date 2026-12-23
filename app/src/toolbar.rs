@@ -23,7 +23,6 @@ const PROGRESS_PERIOD: f64 = 1.6;
 const SCOPE_ICON_SIZE: f32 = 14.0;
 const VIEW_SWITCH_MIN_WIDTH: f32 = 520.0;
 const VIEW_SEGMENT: [f32; 2] = [28.0, 24.0];
-const FREE_SPACE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 use crate::state::{FocusArea, OperationsAnchor, Ui};
 
 fn view_switch(s: &Ui, k: &Kit) -> El {
@@ -200,7 +199,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 let visible = match config.appearance.operations_button {
                     tally_core::config::OperationsButton::Always => true,
                     tally_core::config::OperationsButton::Busy => {
-                        s.operations_open || s.jobs.iter().any(|j| j.running)
+                        s.operations_open || s.jobs.iter().any(crate::services::JobView::shown)
                     }
                     tally_core::config::OperationsButton::Never => false,
                 };
@@ -519,13 +518,6 @@ fn commit_location(s: &mut Ui) {
         return;
     }
     let location = Location::from_input(&input, s.pane().location.native_path());
-    if let Location::Local(path) = &location
-        && path.is_file()
-    {
-        actions::go_to_entry(s, path);
-        s.focus = FocusArea::View;
-        return;
-    }
     s.navigate(location);
     s.focus = FocusArea::View;
 }
@@ -564,19 +556,12 @@ fn search_progress(k: &Kit) -> El {
 }
 
 pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> El {
-    let selected = pane.selected_entries().len();
-    let total = pane.visible_entries().count();
-    let selected_size: u64 = pane
-        .selected_entries()
-        .iter()
-        .map(|e| {
-            if e.is_dir_like() {
-                e.folder_size.unwrap_or(0)
-            } else {
-                e.size
-            }
-        })
-        .sum();
+    let crate::state::Totals {
+        count: selected,
+        size: selected_size,
+        ..
+    } = pane.selected_totals();
+    let total = pane.shown.order.len();
     let matching = pane.search.is_some() || pane.filter.as_ref().is_some_and(|f| !f.is_empty());
     let noun = match (matching, total == 1) {
         (true, true) => "match",
@@ -613,7 +598,11 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
     if let Some(error) = &pane.error {
         status.push_str(&format!(" · {error}"));
     }
-    let free = pane.location.native_path().and_then(free_space);
+    let free = pane
+        .location
+        .native_path()
+        .and_then(|path| crate::services::FREE_SPACE.get(path))
+        .flatten();
     let trailing = free
         .map(|f| format!("{} free", tally_core::entry::format_size(f)))
         .unwrap_or_default();
@@ -636,27 +625,6 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
             None => text(status).font(k.ty.text_xsmall).color(k.c.text_muted),
         })
         .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted))
-}
-
-fn free_space(path: &std::path::Path) -> Option<u64> {
-    use std::cell::RefCell;
-    use std::time::Instant;
-    thread_local! {
-        static CACHE: RefCell<Option<(std::path::PathBuf, Instant, Option<u64>)>> =
-            const { RefCell::new(None) };
-    }
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some((cached, at, free)) = cache.as_ref()
-            && cached == path
-            && at.elapsed() < FREE_SPACE_TTL
-        {
-            return *free;
-        }
-        let free = tally_core::mounts::capacity(path).1;
-        *cache = Some((path.to_path_buf(), Instant::now(), free));
-        free
-    })
 }
 
 fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::lucide;
 use crate::tabs::TAB_BAR_HEIGHT;
 use rune::{Cx, El, col, el, row, text};
@@ -74,7 +76,7 @@ pub fn window_close(k: &Kit) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .help("Close window")
-        .on_press_tx(|_: &mut Ui, tx| tx.close_window())
+        .on_press(|_: &mut Ui, tx: &mut rune::Tx| tx.close_window())
         .build(k)
 }
 
@@ -282,7 +284,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 if preview_fitted && !preview_fits(s) {
                     s.preview_open = false;
                 }
-                s.services.wake();
+                s.services.wake_window(s.id);
             }
         });
 
@@ -612,8 +614,11 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                         return;
                     };
                     c.request.current_filter = Some(f.clone());
-                    c.filter = crate::state::ChooserFilter::new(Some(f), c.request.directory);
-                    s.pane_mut().selection.clear();
+                    c.filter = Arc::new(crate::state::ChooserFilter::new(
+                        Some(f),
+                        c.request.directory,
+                    ));
+                    s.pane_mut().clear_selection();
                     s.pane_mut().cursor = None;
                     s.start_listing();
                 } else if let Some(choice) = c.request.choices.get_mut(index - 1) {
@@ -696,7 +701,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     }),
             )
             .variant(ButtonVariant::Submit)
-            .on_press_tx(actions::accept_chooser_tx)
+            .on_press(actions::accept_chooser_tx)
             .build(k),
         );
     col()
@@ -725,10 +730,19 @@ fn sync_toast_pause(s: &mut Ui) {
 }
 
 fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
-    if s.toasts.entries().is_empty() {
+    let tracker = (!s.sidebar_open)
+        .then(|| crate::operations_ui::tracker(s, k))
+        .flatten();
+    if s.toasts.entries().is_empty() && s.unfinished.is_empty() && tracker.is_none() {
         return;
     }
     let mut region = rune_kit::ToastRegion::new();
+    for card in crate::operations_ui::unfinished(s, k) {
+        region = region.toast(card);
+    }
+    if let Some(tracker) = tracker {
+        region = region.toast(tracker);
+    }
     for entry in s.toasts.entries() {
         let id = entry.id;
         let mut toast = rune_kit::Toast::new(format!("toast-{id}"), entry.options.title.clone())

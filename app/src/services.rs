@@ -1,8 +1,17 @@
+mod jobs;
+pub mod listings;
+pub mod newest;
+mod notify;
 mod readers;
+mod remembered;
 mod removal;
+mod saver;
+pub use jobs::{OpControl, Question};
+pub use listings::{ListRequest, Reply, resolve};
+pub use remembered::{DEVICE, FREE_SPACE, IS_FOLDER, WRITABLE};
 pub use removal::Removal;
 use removal::{Removals, Work};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,8 +28,9 @@ use fff_search::{
 
 use tally_core::agent::WindowDef;
 use tally_core::archive::{self, ArchiveFormat, Compression};
+use tally_core::arrange::{Arrange, Arrangement};
 use tally_core::config::{Config, ThumbnailPolicy, Thumbnails};
-use tally_core::listing::{self, ListOptions};
+use tally_core::listing::{Entries, ListOptions};
 use tally_core::location::{ArchiveLocation, Location};
 use tally_core::operations::{
     self, Conflict, ConflictChoice, DeleteTarget, HistoryAction, OpContext, OpReport, Progress,
@@ -33,7 +43,11 @@ use tally_core::trash;
 pub static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const PANIC_MESSAGE: &str = "Tally could not read this file safely";
-const MOUNT_POLL: Duration = Duration::from_secs(2);
+const FOUND_EVERY: Duration = Duration::from_millis(50);
+const FOUND_REST: u32 = 4;
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+const PALETTE_INDEX_REST: Duration = Duration::from_secs(60);
+const SIZE_WORKERS: usize = 2;
 const PALETTE_INDEX_CACHE: usize = 4;
 const PALETTE_INDEX_WAIT: Duration = Duration::from_secs(8);
 const PALETTE_INDEX_POLL: Duration = Duration::from_millis(150);
@@ -45,11 +59,29 @@ pub enum Event {
         pane: u64,
         generation: u64,
         listing: tally_core::listing::Listing,
+        reply: Reply,
     },
+    Filled {
+        pane: u64,
+        generation: u64,
+    },
+    Redirected {
+        pane: u64,
+        generation: u64,
+        location: Location,
+        select: Option<PathBuf>,
+    },
+    Then(Followup),
     Search {
         pane: u64,
         generation: u64,
         event: SearchEvent,
+    },
+    Found {
+        pane: u64,
+        generation: u64,
+        entries: Arc<Entries>,
+        shown: Arrangement,
     },
     PaletteSearch {
         generation: u64,
@@ -73,7 +105,7 @@ pub enum Event {
     },
     Picture {
         path: PathBuf,
-        result: Result<crate::decoder::Shown, String>,
+        result: Result<rune::Image, String>,
     },
     Media {
         path: PathBuf,
@@ -86,6 +118,7 @@ pub enum Event {
         id: u64,
         event: OpEvent,
     },
+    Unfinished(tally_core::journal::Unfinished),
     Mounted {
         pane: u64,
         location: Location,
@@ -119,6 +152,7 @@ pub enum Event {
     Places {
         drives: Vec<tally_core::mounts::Drive>,
         remote: Vec<(String, String)>,
+        places: Arc<Vec<(String, PathBuf)>>,
         bookmarks: Vec<tally_core::xdg::Bookmark>,
     },
     FoldersProbed {
@@ -127,8 +161,28 @@ pub enum Event {
     },
 }
 
+type Follow = dyn FnOnce(&mut crate::state::Ui, &mut rune::Tx) + Send;
+
+pub struct Followup(Box<Follow>);
+
+impl Followup {
+    pub fn run(self, ui: &mut crate::state::Ui, tx: &mut rune::Tx) {
+        (self.0)(ui, tx)
+    }
+}
+
+impl std::fmt::Debug for Followup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Followup")
+    }
+}
+
 #[derive(Debug)]
 pub enum OpEvent {
+    Adopted {
+        job: Box<JobView>,
+        answer: Option<ConflictChoice>,
+    },
     Started,
     Progress(Progress),
     Conflict {
@@ -136,7 +190,7 @@ pub enum OpEvent {
         reply: Sender<ConflictChoice>,
     },
     Done {
-        report: OpReport,
+        report: Box<OpReport>,
     },
     Password {
         archive: PathBuf,
@@ -241,7 +295,10 @@ pub struct JobView {
     pub progress: Progress,
     pub running: bool,
     pub paused: bool,
-    pub report: Option<OpReport>,
+    pub started: Option<Instant>,
+    pub ended: Option<Instant>,
+    pub pace: Option<crate::operations_ui::Pace>,
+    pub report: Option<Arc<OpReport>>,
     pub origin: Option<Location>,
     pub diagnostic: Option<crate::diagnostics::ErrorReport>,
 }
@@ -269,26 +326,15 @@ struct MemberJob {
 
 struct SizeJob {
     window: u64,
+    pane: u64,
+    left: Arc<AtomicBool>,
     path: PathBuf,
     limit: u64,
 }
 
 enum Job {
-    List {
-        window: u64,
-        pane: u64,
-        generation: u64,
-        location: Location,
-        opts: ListOptions,
-    },
     Thumb(ThumbJob),
-    Size(SizeJob),
     Text(TextJob),
-    Picture {
-        window: u64,
-        path: PathBuf,
-        px: u32,
-    },
     Media {
         window: u64,
         path: PathBuf,
@@ -301,14 +347,29 @@ enum Job {
     },
 }
 
+pub fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub fn discard<T: Send + 'static>(value: T) {
+    blocking::unblock(move || drop(value)).detach();
+}
+
 pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(work)).map_err(|_| PANIC_MESSAGE.to_string())
+}
+
+pub struct SearchRequest {
+    pub root: PathBuf,
+    pub query: String,
+    pub opts: SearchOptions,
+    pub filter: Option<Arc<crate::state::ChooserFilter>>,
 }
 
 struct OperationRequest {
     window: u64,
     id: u64,
-    operation: Operation,
+    operation: Arc<Operation>,
 }
 
 fn stream_search(
@@ -316,7 +377,7 @@ fn stream_search(
     query: String,
     opts: SearchOptions,
     control: SearchControl,
-    deliver: impl Fn(SearchEvent),
+    mut deliver: impl FnMut(SearchEvent),
 ) {
     if control.cancelled() {
         return;
@@ -340,8 +401,8 @@ fn stream_search(
 pub struct Services {
     pub config: RwLock<Arc<Config>>,
     pub state: Mutex<State>,
-    pub config_mtime: Mutex<Option<SystemTime>>,
-    pub last_config_check: Mutex<Instant>,
+    saver: saver::Saver,
+    listings: listings::Listings,
     pub registry: Arc<Registry>,
     inboxes: Mutex<HashMap<u64, VecDeque<Event>>>,
     windows: Mutex<HashMap<u64, rune::WindowHandle>>,
@@ -360,12 +421,17 @@ pub struct Services {
     readers: readers::Readers,
     thumb_pending: Mutex<HashSet<(u64, PathBuf, bool)>>,
 
+    sizes: Sender<SizeJob>,
     size_pending: Mutex<HashSet<(u64, PathBuf)>>,
+    visits: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    newest: newest::Newest,
+    palettes_opened: AtomicU64,
     member_pending: Mutex<HashSet<(PathBuf, Vec<String>, String)>>,
     searches: Mutex<HashMap<u64, (u64, SearchControl)>>,
     palette_searches: Mutex<HashMap<u64, SearchControl>>,
     palette_indexes: Mutex<Vec<(PathBuf, SharedFilePicker)>>,
     op_controls: Mutex<HashMap<u64, OpControl>>,
+    pub away: AtomicBool,
     pub history: Mutex<History>,
     commands: Mutex<VecDeque<AppCommand>>,
 }
@@ -376,19 +442,22 @@ pub struct History {
     pub redo: Vec<HistoryAction>,
 }
 
-#[derive(Clone)]
-pub struct OpControl {
-    roots: Arc<[PathBuf]>,
-    scope: Option<Arc<Operation>>,
-    window: u64,
-    pub cancel: Arc<AtomicBool>,
-    pub paused: Arc<AtomicBool>,
-}
+type Picked = Vec<Vec<crate::selection::Selection>>;
 
 pub struct Registry {
-    windows: Mutex<HashMap<u64, WindowInfo>>,
+    windows: Mutex<BTreeMap<u64, (WindowInfo, Picked)>>,
     focused: Mutex<Option<u64>>,
     next_window: AtomicU64,
+}
+
+fn described((info, picked): &(WindowInfo, Picked)) -> WindowInfo {
+    let mut info = info.clone();
+    for (tab, picked) in info.definition.tabs.iter_mut().zip(picked) {
+        for (pane, picked) in tab.panes.iter_mut().zip(picked) {
+            pane.selection = picked.iter().map(|p| p.display().to_string()).collect();
+        }
+    }
+    info
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -404,7 +473,7 @@ pub struct WindowInfo {
 impl Registry {
     fn new() -> Registry {
         Registry {
-            windows: Mutex::new(HashMap::new()),
+            windows: Mutex::default(),
             focused: Mutex::new(None),
             next_window: AtomicU64::new(1),
         }
@@ -414,8 +483,14 @@ impl Registry {
         self.next_window.fetch_add(1, Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub fn upsert(&self, info: WindowInfo) {
-        self.windows.lock().insert(info.id, info);
+        self.show(info, Vec::new());
+    }
+
+    pub fn show(&self, info: WindowInfo, picked: Picked) {
+        let previous = self.windows.lock().insert(info.id, (info, picked));
+        drop(previous);
     }
 
     pub fn remove(&self, id: u64) {
@@ -427,7 +502,7 @@ impl Registry {
 
     pub fn focus(&self, id: u64) {
         *self.focused.lock() = Some(id);
-        for info in self.windows.lock().values_mut() {
+        for (info, _) in self.windows.lock().values_mut() {
             info.focused = info.id == id;
         }
     }
@@ -436,14 +511,26 @@ impl Registry {
         *self.focused.lock()
     }
 
+    pub fn contains(&self, id: u64) -> bool {
+        self.windows.lock().contains_key(&id)
+    }
+
+    pub fn first(&self) -> Option<u64> {
+        self.windows.lock().keys().next().copied()
+    }
+
+    pub fn ids(&self) -> Vec<u64> {
+        self.windows.lock().keys().copied().collect()
+    }
+
     pub fn get(&self, id: u64) -> Option<WindowInfo> {
-        self.windows.lock().get(&id).cloned()
+        let window = self.windows.lock().get(&id).cloned();
+        window.as_ref().map(described)
     }
 
     pub fn list(&self) -> Vec<WindowInfo> {
-        let mut out: Vec<_> = self.windows.lock().values().cloned().collect();
-        out.sort_by_key(|w| w.id);
-        out
+        let windows: Vec<_> = self.windows.lock().values().cloned().collect();
+        windows.iter().map(described).collect()
     }
 }
 
@@ -466,6 +553,14 @@ impl ChooserLinks {
         }
         inner.open.insert(request, window);
         true
+    }
+
+    fn shown_in(&self, window: u64) -> bool {
+        self.inner
+            .lock()
+            .open
+            .values()
+            .any(|shown| *shown == window)
     }
 
     fn release(&self, request: u64) {
@@ -523,15 +618,18 @@ pub enum AppCommand {
     Focus {
         window: Option<u64>,
     },
+    Close {
+        window: u64,
+    },
     Quit,
 }
 
 impl AppCommand {
     pub fn target(&self) -> Option<u64> {
         match self {
-            AppCommand::SetWindow { window, .. } | AppCommand::CloseChooser { window, .. } => {
-                Some(*window)
-            }
+            AppCommand::SetWindow { window, .. }
+            | AppCommand::CloseChooser { window, .. }
+            | AppCommand::Close { window } => Some(*window),
             AppCommand::Action { window, .. } => *window,
             AppCommand::Chooser { .. } | AppCommand::Reveal { .. } | AppCommand::Properties(_) => {
                 None
@@ -595,8 +693,10 @@ impl Services {
         }
         let config = Arc::new(loaded.config);
         let state = State::load();
+        let (saver, saves) = saver::Saver::new();
         let (refresh, requests) = crossbeam_channel::bounded(1);
         let (jobs, receive) = unbounded::<Job>();
+        let (sizes, size_jobs) = unbounded::<SizeJob>();
         let (operations, operation_rx) = unbounded::<Work>();
         let count = if config.advanced.listing_workers > 0 {
             config.advanced.listing_workers.clamp(1, 16)
@@ -606,8 +706,8 @@ impl Services {
         let services = Arc::new(Services {
             config: RwLock::new(config),
             state: Mutex::new(state),
-            config_mtime: Mutex::new(config_mtime()),
-            last_config_check: Mutex::new(Instant::now()),
+            saver,
+            listings: Mutex::default(),
             registry: Arc::new(Registry::new()),
             inboxes: Mutex::new(HashMap::new()),
             windows: Mutex::new(HashMap::new()),
@@ -626,12 +726,17 @@ impl Services {
             readers: Default::default(),
             thumb_pending: Mutex::new(HashSet::new()),
 
+            sizes,
             size_pending: Mutex::new(HashSet::new()),
+            visits: Mutex::default(),
+            newest: Default::default(),
+            palettes_opened: AtomicU64::new(0),
             member_pending: Mutex::new(HashSet::new()),
             searches: Mutex::new(HashMap::new()),
             palette_searches: Mutex::new(HashMap::new()),
             palette_indexes: Mutex::new(Vec::new()),
             op_controls: Mutex::new(HashMap::new()),
+            away: AtomicBool::new(false),
             history: Mutex::new(History::default()),
             commands: Mutex::new(VecDeque::new()),
         });
@@ -647,6 +752,23 @@ impl Services {
                 })
                 .expect("file worker");
         }
+        for _ in 0..SIZE_WORKERS {
+            let rx = size_jobs.clone();
+            let services = services.clone();
+            std::thread::Builder::new()
+                .name("tally-sizes".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let _ = guarded(|| services.measure_folder(job));
+                    }
+                })
+                .expect("folder size worker");
+        }
+        let worker = services.clone();
+        std::thread::Builder::new()
+            .name("tally-saver".into())
+            .spawn(move || worker.run_saver(saves))
+            .expect("settings worker");
         let worker = services.clone();
         std::thread::Builder::new()
             .name("tally-ops".into())
@@ -667,23 +789,11 @@ impl Services {
                 let mut drives = Vec::new();
 
                 let mut failed = false;
-                loop {
-                    let requested = requests.recv_timeout(MOUNT_POLL).is_ok();
-                    if tally_core::mounts::Volumes::pending() {
-                        let wake = worker.wakers.lock().values().next().cloned();
-                        if let Some(wake) = wake {
-                            wake();
-                        }
-                    }
+                while requests.recv().is_ok() {
                     let mut removed = Vec::new();
                     if let Ok(current) = MountSnapshot::read() {
-                        if !requested && !failed && previous == current {
-                            continue;
-                        }
                         removed = previous.removed(&current);
                         previous = current;
-                    } else if !requested {
-                        continue;
                     }
                     let windows: Vec<_> = worker.wakers.lock().keys().copied().collect();
                     if windows.is_empty() {
@@ -743,6 +853,7 @@ impl Services {
                         .chain(remote.iter().map(|(_, uri)| PathBuf::from(uri)))
                         .collect();
                     let bookmarks = tally_core::xdg::read_bookmarks();
+                    let places = Arc::new(tally_core::xdg::UserDirs::load().places());
                     for window in windows {
                         worker.push(
                             window,
@@ -750,12 +861,23 @@ impl Services {
                                 drives: drives.clone(),
                                 remote: remote.clone(),
                                 bookmarks: bookmarks.clone(),
+                                places: places.clone(),
                             },
                         );
                     }
                 }
             })
             .expect("places worker");
+        let worker = services.clone();
+        std::thread::Builder::new()
+            .name("tally-mounts".into())
+            .spawn(move || {
+                let followed = tally_core::mounts::follow(|| worker.refresh_places());
+                if let Err(error) = followed {
+                    tracing::warn!("following mounted drives: {error}");
+                }
+            })
+            .expect("mount worker");
         services
     }
 
@@ -776,6 +898,7 @@ impl Services {
         crate::auth::release_window(window);
         self.removals.lock().detach(window);
         self.cancel_palette_search(window);
+        self.cancel_listings(window);
         let cancelled_searches: Vec<SearchControl> = {
             let mut searches = self.searches.lock();
             let mut out = Vec::new();
@@ -798,7 +921,7 @@ impl Services {
             .values()
             .filter(|op| op.window == window)
         {
-            control.cancel.store(true, Ordering::Release);
+            control.cancel();
         }
         self.wakers.lock().remove(&window);
         self.windows.lock().remove(&window);
@@ -817,10 +940,7 @@ impl Services {
     }
 
     pub fn activate(&self, token: &str) -> bool {
-        let target = self
-            .registry
-            .focused()
-            .or_else(|| self.registry.list().first().map(|w| w.id));
+        let target = self.registry.focused().or_else(|| self.registry.first());
         let handle = {
             let windows = self.windows.lock();
             match target {
@@ -885,7 +1005,14 @@ impl Services {
             .entry(window)
             .or_default()
             .push_back(event);
-        self.wake();
+        self.wake_window(window);
+    }
+
+    pub fn wake_window(&self, window: u64) {
+        let waker = self.wakers.lock().get(&window).cloned();
+        if let Some(waker) = waker {
+            waker();
+        }
     }
 
     fn event_window(&self, window: u64, event: &Event) -> u64 {
@@ -896,14 +1023,13 @@ impl Services {
                 ..
             }
         );
-        if !done || self.registry.get(window).is_some() || self.wakers.lock().contains_key(&window)
-        {
+        if !done || self.registry.contains(window) || self.wakers.lock().contains_key(&window) {
             return window;
         }
         self.registry
             .focused()
-            .filter(|id| self.registry.get(*id).is_some())
-            .or_else(|| self.registry.list().first().map(|info| info.id))
+            .filter(|id| self.registry.contains(*id))
+            .or_else(|| self.registry.first())
             .unwrap_or(window)
     }
 
@@ -915,79 +1041,38 @@ impl Services {
             .unwrap_or_default()
     }
 
-    pub fn config(&self) -> Arc<Config> {
-        self.reload_config_if_changed();
-        self.config.read().clone()
-    }
-
-    pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
-        let mut guard = self.config.write();
-        let mut next = (**guard).clone();
-        f(&mut next);
-        let _ = next.save();
-        let changed = guard.thumbnails != next.thumbnails;
-        *guard = Arc::new(next);
-        drop(guard);
-        *self.config_mtime.lock() = config_mtime();
-        if changed {
-            self.wake();
-        }
-    }
-
     pub fn config_path(&self) -> PathBuf {
         Config::path()
     }
 
-    fn reload_config_if_changed(&self) {
-        let mut last = self.last_config_check.lock();
-        if last.elapsed() < Duration::from_millis(500) {
-            return;
-        }
-        *last = Instant::now();
-        drop(last);
-        let current = config_mtime();
-        if current == *self.config_mtime.lock() {
-            return;
-        }
-        let loaded = Config::load();
-        if loaded.error.is_none() {
-            *self.config.write() = Arc::new(loaded.config);
-            *self.config_mtime.lock() = current;
-        }
+    fn shared(&self) -> Arc<Services> {
+        SERVICES.get().cloned().unwrap_or_else(Services::global)
     }
 
-    pub fn save_state(&self) {
-        self.state.lock().save();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_listing(
+    pub fn offload<T: Send + 'static>(
         &self,
         window: u64,
-        pane: u64,
-        generation: u64,
-        location: Location,
-        show_hidden: bool,
-        show_backups: bool,
-        follow_links: bool,
-        archive_password: Option<String>,
+        work: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut crate::state::Ui, &mut rune::Tx, T) + Send + 'static,
     ) {
-        if location.is_remote() {
-            crate::auth::note_origin(&location.uri(), window);
-        }
-        let opts = ListOptions {
-            show_hidden,
-            show_backups,
-            follow_links,
-            archive_password,
-        };
-        let _ = self.jobs.send(Job::List {
-            window,
-            pane,
-            generation,
-            location,
-            opts,
-        });
+        let services = self.shared();
+        blocking::unblock(move || {
+            let follow: Box<Follow> = match guarded(work) {
+                Ok(done) => Box::new(move |ui, tx| then(ui, tx, done)),
+                Err(error) => Box::new(move |ui, _| {
+                    crate::actions::error_with_location(ui, "Something went wrong", error, None)
+                }),
+            };
+            services.push(window, Event::Then(Followup(follow)));
+        })
+        .detach();
+    }
+
+    pub fn background(&self, work: impl FnOnce() + Send + 'static) {
+        blocking::unblock(move || {
+            let _ = guarded(work);
+        })
+        .detach();
     }
 
     pub fn request_thumbnail(
@@ -1024,7 +1109,18 @@ impl Services {
     }
 
     pub fn request_picture(&self, window: u64, path: PathBuf, px: u32) {
-        let _ = self.jobs.send(Job::Picture { window, path, px });
+        let services = self.shared();
+        self.newest(window, newest::Lane::Picture, move || {
+            let result = guarded(|| {
+                let _lease = services.readers.enter(&path, None)?;
+                tally_core::worker::decode_animation(&path, px)
+                    .and_then(crate::decoder::shown)
+                    .map(|shown| shown.image(services.images()))
+                    .map_err(|e| e.to_string())
+            })
+            .and_then(|result| result);
+            services.push(window, Event::Picture { path, result });
+        });
     }
 
     pub fn request_media_info(&self, window: u64, path: PathBuf) {
@@ -1054,15 +1150,57 @@ impl Services {
         }));
     }
 
-    pub fn request_folder_size(&self, window: u64, path: PathBuf, limit: u64) {
-        if !path.is_absolute() || !self.size_pending.lock().insert((window, path.clone())) {
+    pub fn request_folder_size(&self, window: u64, pane: u64, path: PathBuf, limit: u64) {
+        if !path.is_absolute() || !self.size_pending.lock().insert((pane, path.clone())) {
             return;
         }
-        let _ = self.jobs.send(Job::Size(SizeJob {
+        let left = self.visit(pane);
+        let _ = self.sizes.send(SizeJob {
             window,
+            pane,
+            left,
             path,
             limit,
-        }));
+        });
+    }
+
+    fn visit(&self, pane: u64) -> Arc<AtomicBool> {
+        let mut visits = self.visits.lock();
+        let visit = visits.entry(pane).or_default();
+        if visit.load(Ordering::Relaxed) {
+            *visit = Arc::default();
+        }
+        visit.clone()
+    }
+
+    pub fn leave(&self, pane: u64) {
+        if let Some(visit) = self.visits.lock().remove(&pane) {
+            visit.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn measure_folder(&self, job: SizeJob) {
+        let measured = (!job.left.load(Ordering::Relaxed)).then(|| {
+            self.readers
+                .enter(&job.path, Some(job.left.clone()))
+                .and_then(|_lease| guarded(|| folder_size(&job.path, job.limit, &job.left)))
+                .unwrap_or((None, None))
+        });
+        self.size_pending
+            .lock()
+            .remove(&(job.pane, job.path.clone()));
+        if let Some((size, items)) = measured
+            && !job.left.load(Ordering::Relaxed)
+        {
+            self.push(
+                job.window,
+                Event::FolderSize {
+                    path: job.path,
+                    size,
+                    items,
+                },
+            );
+        }
     }
 
     pub fn probe_folders(&self, window: u64, paths: Vec<PathBuf>, remote: HashSet<PathBuf>) {
@@ -1078,14 +1216,18 @@ impl Services {
         window: u64,
         pane: u64,
         generation: u64,
-        root: PathBuf,
-        query: String,
-        opts: SearchOptions,
+        wanted: SearchRequest,
     ) -> SearchControl {
+        let SearchRequest {
+            root,
+            query,
+            opts,
+            filter,
+        } = wanted;
         let control = SearchControl::default();
         self.cancel_search(pane);
         self.searches.lock().insert(pane, (window, control.clone()));
-        let services = SERVICES.get().cloned().unwrap_or_else(Services::global);
+        let services = self.shared();
         let cancel = control.cancel.clone();
         std::thread::Builder::new()
             .name("tally-search".into())
@@ -1106,15 +1248,62 @@ impl Services {
                         return;
                     }
                 };
+                let mut found = Vec::new();
+                let mut fresh = false;
+                let mut due = Instant::now();
+                let mut told = Instant::now();
                 stream_search(root, query, opts, SearchControl { cancel }, |event| {
-                    services.push(
-                        window,
-                        Event::Search {
-                            pane,
-                            generation,
-                            event,
-                        },
-                    );
+                    let done = matches!(event, SearchEvent::Done { .. } | SearchEvent::Failed(_));
+                    let news = match event {
+                        SearchEvent::Batch(mut entries) => {
+                            for entry in &entries {
+                                entry.read_details();
+                                entry.mime();
+                            }
+                            entries.retain(|e| filter.as_ref().is_none_or(|f| f.allows(e)));
+                            fresh |= !entries.is_empty();
+                            found.append(&mut entries);
+                            None
+                        }
+                        SearchEvent::Progress { .. } if told.elapsed() < PROGRESS_EVERY => None,
+                        other => {
+                            told = Instant::now();
+                            Some(other)
+                        }
+                    };
+                    let started = Instant::now();
+                    if fresh && (done || started >= due) {
+                        fresh = false;
+                        search::sort_hits(&mut found);
+                        let entries = Arc::new(tally_core::listing::Entries::from(found.clone()));
+                        let shown = Arrange {
+                            filter: None,
+                            sort: Default::default(),
+                            group: tally_core::entry::GroupKey::None,
+                            ranked: true,
+                        }
+                        .apply(&entries);
+                        services.push(
+                            window,
+                            Event::Found {
+                                pane,
+                                generation,
+                                entries,
+                                shown,
+                            },
+                        );
+                        due = Instant::now() + FOUND_EVERY.max(started.elapsed() * FOUND_REST);
+                    }
+                    if let Some(event) = news {
+                        services.push(
+                            window,
+                            Event::Search {
+                                pane,
+                                generation,
+                                event,
+                            },
+                        );
+                    }
                 });
             })
             .ok();
@@ -1141,13 +1330,26 @@ impl Services {
     }
 
     pub fn track_open(&self, path: &Path) {
-        let frecency = self.frecency();
+        let services = self.shared();
         let path = path.to_path_buf();
-        std::thread::spawn(move || {
-            if let Ok(guard) = frecency.read()
+        blocking::unblock(move || {
+            if let Ok(guard) = services.frecency().read()
                 && let Some(tracker) = guard.as_ref()
             {
                 let _ = tracker.track_access(&path);
+            }
+        })
+        .detach();
+    }
+
+    pub fn rest_palette_indexes(&self) {
+        let services = self.shared();
+        let opened = self.palettes_opened.load(Ordering::Relaxed);
+        self.background(move || {
+            std::thread::sleep(PALETTE_INDEX_REST);
+            if services.palettes_opened.load(Ordering::Relaxed) == opened {
+                let indexes = std::mem::take(&mut *services.palette_indexes.lock());
+                drop(indexes);
             }
         });
     }
@@ -1181,10 +1383,11 @@ impl Services {
     }
 
     pub fn prewarm_palette_index(&self, root: PathBuf) {
+        self.palettes_opened.fetch_add(1, Ordering::Relaxed);
         if root == Path::new("/") {
             return;
         }
-        let services = SERVICES.get().cloned().unwrap_or_else(Services::global);
+        let services = self.shared();
         std::thread::spawn(move || {
             if let Ok(_lease) = services.readers.enter(&root, None) {
                 services.palette_index(&root);
@@ -1257,7 +1460,7 @@ impl Services {
             }
             let mut entry = tally_core::entry::Entry::from_path(&path, opts.list.follow_links);
             entry.path = path;
-            entry.folder_items = Some((total - rank) as u64 * 1000);
+            entry.set_score((total - rank) as u64 * 1000);
             entries.push(entry);
         }
         if cancel.load(Ordering::Relaxed) {
@@ -1300,7 +1503,7 @@ impl Services {
         if let Some(previous) = self.palette_searches.lock().insert(window, control.clone()) {
             previous.cancel();
         }
-        let services = SERVICES.get().cloned().unwrap_or_else(Services::global);
+        let services = self.shared();
         let cancel = control.cancel.clone();
         std::thread::Builder::new()
             .name("tally-palette-search".into())
@@ -1327,7 +1530,9 @@ impl Services {
                     return;
                 }
                 stream_search(root, query, opts, SearchControl { cancel }, |event| {
-                    services.push(window, Event::PaletteSearch { generation, event });
+                    if !matches!(event, SearchEvent::Progress { .. }) {
+                        services.push(window, Event::PaletteSearch { generation, event });
+                    }
                 });
             })
             .ok();
@@ -1336,6 +1541,14 @@ impl Services {
     pub fn cancel_palette_search(&self, window: u64) {
         if let Some(control) = self.palette_searches.lock().remove(&window) {
             control.cancel();
+        }
+    }
+
+    pub fn leave_pane(&self, pane: &crate::state::Pane) {
+        self.cancel_search(pane.id);
+        self.cancel_listing(pane.id);
+        for column in &pane.miller {
+            self.cancel_listing(column.id);
         }
     }
 
@@ -1360,7 +1573,7 @@ impl Services {
 
     pub fn submit_operation(&self, window: u64, operation: Operation) -> u64 {
         let pending = self.removals.lock();
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let id = next_id();
         if pending.conflicts(&operation) {
             drop(pending);
             self.reject_operation(
@@ -1371,15 +1584,14 @@ impl Services {
             );
             return id;
         }
+        let operation = Arc::new(operation);
         self.op_controls.lock().insert(
             id,
-            OpControl {
-                roots: operation.affected_roots(&self.volume_roots.read()),
-                scope: Some(Arc::new(operation.clone())),
+            OpControl::new(
                 window,
-                cancel: Arc::new(AtomicBool::new(false)),
-                paused: Arc::new(AtomicBool::new(false)),
-            },
+                Some(operation.clone()),
+                operation.affected_roots(&self.volume_roots.read()),
+            ),
         );
         let result = self.operations.send(Work::Files(OperationRequest {
             window,
@@ -1392,7 +1604,7 @@ impl Services {
             self.reject_operation(
                 window,
                 id,
-                request.operation,
+                Arc::unwrap_or_clone(request.operation),
                 "The file operation worker is unavailable",
             );
         }
@@ -1409,7 +1621,9 @@ impl Services {
             window,
             Event::Op {
                 id,
-                event: OpEvent::Done { report },
+                event: OpEvent::Done {
+                    report: Box::new(report),
+                },
             },
         );
     }
@@ -1426,13 +1640,14 @@ impl Services {
 
     pub fn cancel_operation(&self, id: u64) {
         if let Some(control) = self.op_controls.lock().get(&id) {
-            control.cancel.store(true, Ordering::Relaxed);
+            control.cancel();
         }
     }
 
     pub fn pause_operation(&self, id: u64, paused: bool) {
         if let Some(control) = self.op_controls.lock().get(&id) {
             control.paused.store(paused, Ordering::Relaxed);
+            operations::control_changed();
         }
     }
 
@@ -1443,7 +1658,7 @@ impl Services {
 
     pub fn take_commands_for(&self, window: u64) -> Vec<AppCommand> {
         let focused = self.registry.focused();
-        let primary = self.registry.list().first().map(|w| w.id);
+        let primary = self.registry.first();
         let mut queue = self.commands.lock();
         let mut out = Vec::new();
         let mut keep = VecDeque::new();
@@ -1463,27 +1678,25 @@ impl Services {
         out
     }
 
-    pub fn update_config_silent(&self, f: impl FnOnce(&mut Config)) {
-        let mut guard = self.config.write();
-        let mut next = (**guard).clone();
-        f(&mut next);
-        *guard = Arc::new(next);
-    }
-
-    pub fn save_config(&self) {
-        let config = self.config.read().clone();
-        let _ = config.save();
-        *self.config_mtime.lock() = config_mtime();
-    }
-
-    pub fn dispatch_volumes(&self) {
-        thread_local! {
-            static VOLUMES:tally_core::mounts::Volumes=tally_core::mounts::Volumes::watch();
-        }
-        if let Some(snapshot) = VOLUMES.with(|v| v.dispatch()) {
-            *self.desktop.write() = snapshot;
-            self.refresh_places();
-        }
+    pub fn follow_volumes(&self) {
+        static FOLLOWING: std::sync::Once = std::sync::Once::new();
+        FOLLOWING.call_once(|| {
+            let services = self.shared();
+            std::thread::Builder::new()
+                .name("tally-volumes".into())
+                .spawn(move || {
+                    tally_core::mounts::Volumes::follow(|snapshot| {
+                        *services.desktop.write() = snapshot;
+                        WRITABLE.expire();
+                        FREE_SPACE.expire();
+                        DEVICE.expire();
+                        IS_FOLDER.expire();
+                        services.refresh_places();
+                        services.find_unfinished();
+                    })
+                })
+                .ok();
+        });
     }
 
     pub fn refresh_places(&self) {
@@ -1503,43 +1716,6 @@ impl Services {
 
     fn run_job(&self, job: Job) {
         match job {
-            Job::List {
-                window,
-                pane,
-                generation,
-                location,
-                opts,
-            } => {
-                let path = match &location {
-                    Location::Local(path) => Some(path.as_path()),
-                    Location::Remote { uri, .. } => Some(Path::new(uri)),
-                    Location::Archive(archive) => Some(archive.source.as_path()),
-                    Location::Recent | Location::Trash => None,
-                };
-                let lease = path.map(|p| self.readers.enter(p, None)).transpose();
-                let mut listing = lease
-                    .and_then(|_lease| guarded(|| listing::list(&location, opts)))
-                    .unwrap_or_else(|e| {
-                        let mut failed = tally_core::listing::Listing::empty(location.clone());
-                        failed.error = Some(e);
-                        failed
-                    });
-                if location.is_remote() {
-                    crate::auth::clear_origin(&location.uri(), window);
-                }
-                if location.is_recent() {
-                    let folders = self.state.lock().recent_folders();
-                    tally_core::recent::merge_folders(&mut listing.entries, folders);
-                }
-                self.push(
-                    window,
-                    Event::Listed {
-                        pane,
-                        generation,
-                        listing,
-                    },
-                );
-            }
             Job::Thumb(job) => {
                 let result = guarded(|| {
                     let _lease = self.readers.enter(&job.path, None)?;
@@ -1568,25 +1744,6 @@ impl Services {
                     },
                 );
             }
-            Job::Size(job) => {
-                let cancel = Arc::new(AtomicBool::new(false));
-                let (size, items) = self
-                    .readers
-                    .enter(&job.path, Some(cancel.clone()))
-                    .and_then(|_lease| guarded(|| folder_size(&job.path, job.limit, &cancel)))
-                    .unwrap_or((None, None));
-                self.size_pending
-                    .lock()
-                    .remove(&(job.window, job.path.clone()));
-                self.push(
-                    job.window,
-                    Event::FolderSize {
-                        path: job.path,
-                        size,
-                        items,
-                    },
-                );
-            }
             Job::Text(job) => {
                 let result = guarded(|| {
                     let _lease = self.readers.enter(&job.path, None)?;
@@ -1601,16 +1758,6 @@ impl Services {
                         result,
                     },
                 );
-            }
-            Job::Picture { window, path, px } => {
-                let result = guarded(|| {
-                    let _lease = self.readers.enter(&path, None)?;
-                    tally_core::worker::decode_animation(&path, px)
-                        .and_then(crate::decoder::shown)
-                        .map_err(|e| e.to_string())
-                })
-                .and_then(|result| result);
-                self.push(window, Event::Picture { path, result });
             }
             Job::Media { window, path } => {
                 let info = self
@@ -1656,49 +1803,58 @@ impl Services {
             .lock()
             .get(&id)
             .cloned()
-            .unwrap_or(OpControl {
-                roots: Arc::default(),
-                scope: None,
-                window,
-                cancel: Arc::new(AtomicBool::new(false)),
-                paused: Arc::new(AtomicBool::new(false)),
-            });
-        let services = SERVICES.get().cloned().unwrap_or_else(Services::global);
+            .unwrap_or_else(|| OpControl::new(window, None, Arc::default()));
+        let services = self.shared();
         let tx_progress = {
             let services = services.clone();
+            let told = Mutex::new(None::<Instant>);
             Arc::new(move |progress: Progress| {
-                let mut inboxes = services.inboxes.lock();
-                if enqueue_progress(inboxes.entry(window).or_default(), id, progress) {
-                    drop(inboxes);
-                    services.wake();
+                let window = {
+                    let controls = services.op_controls.lock();
+                    let window = controls.get(&id).map_or(window, |control| control.window);
+                    enqueue_progress(
+                        services.inboxes.lock().entry(window).or_default(),
+                        id,
+                        progress,
+                    );
+                    window
+                };
+                let mut told = told.lock();
+                if told.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
+                    *told = Some(Instant::now());
+                    drop(told);
+                    services.wake_window(window);
                 }
             })
         };
         let tx_conflict = {
             let services = services.clone();
-            let cancel = control.cancel.clone();
+            let control = control.clone();
             Arc::new(move |conflict: &Conflict| {
                 let (tx, rx) = unbounded();
-                services.push(
+                services.tell(
                     window,
-                    Event::Op {
-                        id,
-                        event: OpEvent::Conflict {
-                            conflict: conflict.clone(),
-                            reply: tx,
-                        },
+                    id,
+                    OpEvent::Conflict {
+                        conflict: conflict.clone(),
+                        reply: tx,
                     },
                 );
-                conflict_reply(&rx, &cancel)
+                control.answer(&rx)
             })
         };
-        let ctx = OpContext {
+        let plan = operation.plan();
+        let mut ctx = OpContext {
+            journal: jobs::open_journal(plan.as_ref()),
             cancel: control.cancel.clone(),
             paused: control.paused.clone(),
             progress: Some(tx_progress),
             conflict: Some(tx_conflict),
         };
         if !ctx.wait_here() {
+            if let Some(journal) = ctx.journal {
+                journal.finish();
+            }
             self.restore_history(operation);
             self.finish_operation(
                 window,
@@ -1710,17 +1866,11 @@ impl Services {
             );
             return;
         }
-        self.push(
-            window,
-            Event::Op {
-                id,
-                event: OpEvent::Started,
-            },
-        );
+        self.tell(window, id, OpEvent::Started);
         let mut history: Option<HistoryAction> = None;
         let mut replayed = None;
         let mut password_prompt: Option<(PathBuf, Option<Vec<String>>, PathBuf)> = None;
-        let report = match operation {
+        let mut report = match operation {
             Operation::Copy { paths, dest } => {
                 let report = operations::copy(&paths, &dest, &ctx);
                 if !report.copied.is_empty() {
@@ -1846,7 +1996,7 @@ impl Services {
                     ..OpReport::default()
                 },
             },
-            Operation::BatchRename { pairs } => match operations::batch_rename(&pairs) {
+            Operation::BatchRename { pairs } => match operations::batch_rename(&pairs, &ctx) {
                 Ok(report) => {
                     history = Some(HistoryAction::Rename { pairs });
                     report
@@ -1945,24 +2095,37 @@ impl Services {
             }
         }
         if let Some((archive, members, dest)) = password_prompt {
-            self.push(
+            self.tell(
                 window,
-                Event::Op {
-                    id,
-                    event: OpEvent::Password {
-                        archive,
-                        members,
-                        dest,
-                    },
+                id,
+                OpEvent::Password {
+                    archive,
+                    members,
+                    dest,
                 },
             );
+        }
+        report.again = jobs::left_over(plan.as_ref(), &report).map(Box::new);
+        if let Some(journal) = ctx.journal.take() {
+            let gone = plan
+                .and_then(|plan| plan.destination)
+                .is_some_and(|folder| !operations::is_remote(&folder) && !folder.is_dir());
+            if report.again.is_some() && gone {
+                journal.lost();
+            } else if report.again.is_some() && self.away.load(Ordering::Acquire) {
+                journal.leave();
+            } else {
+                journal.finish();
+            }
         }
         self.finish_operation(window, id, report);
     }
 
     fn finish_operation(&self, window: u64, id: u64, report: OpReport) {
         let mut removals = self.removals.lock();
-        let control = self.op_controls.lock().remove(&id);
+        let mut controls = self.op_controls.lock();
+        let control = controls.remove(&id);
+        let window = control.as_ref().map_or(window, |control| control.window);
         if !report.ok() {
             let scope = control.and_then(|control| control.scope);
             removals.block(id, scope.as_deref(), &report.operation);
@@ -1972,7 +2135,9 @@ impl Services {
             window,
             Event::Op {
                 id,
-                event: OpEvent::Done { report },
+                event: OpEvent::Done {
+                    report: Box::new(report),
+                },
             },
         );
     }
@@ -2023,7 +2188,7 @@ fn restore_entries(
     (report, items)
 }
 
-fn enqueue_progress(inbox: &mut VecDeque<Event>, id: u64, progress: Progress) -> bool {
+fn enqueue_progress(inbox: &mut VecDeque<Event>, id: u64, progress: Progress) {
     if let Some(Event::Op {
         id: job,
         event: OpEvent::Progress(previous),
@@ -2031,41 +2196,18 @@ fn enqueue_progress(inbox: &mut VecDeque<Event>, id: u64, progress: Progress) ->
         && *job == id
     {
         *previous = progress;
-        return false;
+        return;
     }
     inbox.push_back(Event::Op {
         id,
         event: OpEvent::Progress(progress),
     });
-    true
-}
-
-fn conflict_reply(
-    rx: &crossbeam_channel::Receiver<ConflictChoice>,
-    cancel: &AtomicBool,
-) -> ConflictChoice {
-    let deadline = Instant::now() + Duration::from_secs(600);
-    while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(choice) => return choice,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => (),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    cancel.store(true, Ordering::Release);
-    ConflictChoice::Skip
 }
 
 fn available_parallelism() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
-}
-
-fn config_mtime() -> Option<SystemTime> {
-    std::fs::metadata(Config::path())
-        .and_then(|m| m.modified())
-        .ok()
 }
 
 fn folder_size(path: &Path, limit: u64, cancel: &AtomicBool) -> (Option<u64>, Option<u64>) {
@@ -2251,10 +2393,9 @@ mod tests {
     #[test]
     fn cancelling_a_conflict_does_not_wait_for_a_dialog() {
         let (_sender, receiver) = unbounded();
-        assert!(matches!(
-            conflict_reply(&receiver, &AtomicBool::new(true)),
-            ConflictChoice::Skip
-        ));
+        let control = OpControl::new(1, None, Arc::default());
+        control.cancel();
+        assert_eq!(control.answer(&receiver), ConflictChoice::Skip);
     }
 
     #[test]

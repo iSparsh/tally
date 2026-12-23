@@ -14,7 +14,7 @@ pub fn tray_radius(k: &Kit) -> f32 {
     k.radius.md
 }
 
-fn recorder_shell(k: &Kit, key: impl Into<String>, recording: bool) -> El {
+fn recorder_shell(k: &Kit, key: impl rune::IntoMemoKey, recording: bool) -> El {
     let radius = tray_radius(k);
     let base = row()
         .key(key)
@@ -30,7 +30,7 @@ fn recorder_shell(k: &Kit, key: impl Into<String>, recording: bool) -> El {
     }
 }
 
-pub fn listening(k: &Kit, key: impl Into<String>, label: &str, held: &[String]) -> El {
+pub fn listening(k: &Kit, key: impl rune::IntoMemoKey, label: &str, held: &[String]) -> El {
     let content = if held.is_empty() {
         text(label.to_owned())
             .key("prompt")
@@ -42,7 +42,7 @@ pub fn listening(k: &Kit, key: impl Into<String>, label: &str, held: &[String]) 
     recorder_shell(k, key, true).child(content)
 }
 
-pub fn tray(k: &Kit, key: impl Into<String>, _size: KeySize, parts: &[String]) -> El {
+pub fn tray(k: &Kit, key: impl rune::IntoMemoKey, _size: KeySize, parts: &[String]) -> El {
     recorder_shell(k, key, false).child(Keybind::new(parts).build(k).a11y_hidden())
 }
 

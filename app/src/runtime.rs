@@ -15,12 +15,19 @@ const CHOOSER_START_POLLS: usize = 100;
 
 pub fn setup(s: &mut Ui, waker: Waker) {
     s.services.attach(s.id, waker.clone());
-    match crate::watch::Changes::new(waker) {
-        Ok(watcher) => s.changes = Some(watcher),
-        Err(e) => {
-            actions::error_with_location(s, "Could not watch folders", e.to_string(), Some("Watch"))
-        }
-    }
+    s.services.offload(
+        s.id,
+        move || crate::watch::Watched::new(waker),
+        |s, _, watched| match watched {
+            Ok(watched) => s.changes = Some(crate::watch::Changes::follow(watched)),
+            Err(e) => actions::error_with_location(
+                s,
+                "Could not watch folders",
+                e.to_string(),
+                Some("Watch"),
+            ),
+        },
+    );
     s.update_window_info();
     if s.chooser_request.is_none() {
         s.services.registry.focus(s.id);
@@ -29,13 +36,14 @@ pub fn setup(s: &mut Ui, waker: Waker) {
         crate::ipc::start(s.services.clone());
     }
     crate::portal::start(s.services.clone());
-    s.services.dispatch_volumes();
+    if s.services.away.load(std::sync::atomic::Ordering::Acquire) {
+        s.services.wake();
+    }
+    s.services.follow_volumes();
     s.services.refresh_places();
+    s.services.background(crate::browser::learn_user_dirs);
     if s.chooser_request.is_none() {
         actions::ensure_folder_tree(s);
-        if let Some(home) = dirs::home_dir() {
-            s.services.prewarm_palette_index(home);
-        }
     }
 }
 
@@ -45,7 +53,6 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         _ => None,
     };
     crate::auth::reconcile(s.id, shown);
-    s.services.dispatch_volumes();
     let mut changed = s.services.take_dirty(s.id);
     if s.window_size != s.last_frame_size {
         s.last_frame_size = s.window_size;
@@ -76,10 +83,10 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     if !sizes.is_empty() {
         for pane in s.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
             let mut updated = false;
-            for entry in &mut pane.entries {
-                if let Some(&counts) = sizes.get(&entry.path) {
-                    pane.folder_sizes.insert(entry.path.clone(), counts);
-                    (entry.folder_size, entry.folder_items) = counts;
+            for (path, &(size, items)) in &sizes {
+                if let Some(entry) = pane.entries.find(path) {
+                    entry.set_folder(size, items);
+                    pane.folder_sizes.insert(path.clone(), (size, items));
                     updated = true;
                 }
             }
@@ -89,7 +96,7 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
                     tally_core::entry::SortKey::Size | tally_core::entry::SortKey::Items
                 )
             {
-                pane.rebuild_rows();
+                pane.reorder();
             }
         }
     }
@@ -128,13 +135,20 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     if let Some(edit) = &s.location_edit {
         if s.location_suggest_query.as_deref() != Some(edit.text.as_str()) {
             let text = edit.text.clone();
-            let (suggestions, first) = path_suggestions(&text);
-            s.location_suggest_query = Some(text);
-            if suggestions != s.location_suggestions {
-                s.location_suggestions = suggestions;
-                s.location_suggestion = first;
-                changed = true;
-            }
+            s.location_suggest_query = Some(text.clone());
+            let asked = text.clone();
+            s.services.offload(
+                s.id,
+                move || path_suggestions(&text),
+                move |s, _, (suggestions, first)| {
+                    if s.location_suggest_query.as_ref() == Some(&asked)
+                        && suggestions != s.location_suggestions
+                    {
+                        s.location_suggestions = suggestions;
+                        s.location_suggestion = first;
+                    }
+                },
+            );
         }
     } else {
         s.location_suggest_query = None;
@@ -143,6 +157,7 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
             s.location_suggestion = None;
         }
     }
+    changed |= crate::glance::poll(s, tx);
     changed |= actions::spring_poll(s, tx);
     changed |= actions::miller_poll(s, tx);
     changed |= crate::settings::poll(s, tx);
@@ -160,13 +175,16 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         }
     }
     if let Some(selected) = s.pending_select.clone()
-        && s.pane().entries.iter().any(|e| e.path == selected)
+        && s.pane().entries.position(&selected).is_some()
     {
         s.pane_mut().select_only(selected);
         s.pending_select = None;
         changed = true;
     }
     changed |= crate::watch::poll(s, tx, changed);
+    s.arrange_panes();
+    changed |= crate::operations_ui::poll(s, tx);
+    crate::windows::poll(s, tx);
     changed |= crate::keys::settle_focus(s, tx);
     if changed {
         s.update_window_info();
@@ -196,18 +214,19 @@ fn handle_event(
         crate::services::Event::Listed {
             pane,
             generation,
-            mut listing,
+            listing,
+            reply,
         } => {
-            if let Some(c) = &s.chooser {
-                listing.entries.retain(|e| c.filter.allows(e));
-            }
             let config = s.services.config();
             let found = s
                 .find_pane(pane)
                 .is_some_and(|p| p.generation == generation);
             if found {
+                if reply.missing && s.skip_missing_stop(pane) {
+                    return;
+                }
                 if let Some(p) = s.find_pane_mut(pane) {
-                    p.apply_listing(listing, &config);
+                    p.apply_listing(listing, reply, &config);
                 }
                 if let Some(p) = s.find_pane(pane)
                     && let (Location::Archive(a), Some(error)) = (&p.location, &p.error)
@@ -234,11 +253,45 @@ fn handle_event(
                 for tab in &mut s.tabs {
                     for owner in &mut tab.panes {
                         if owner.miller.iter().any(|c| c.id == pane) {
-                            owner.miller_listed(pane, listing.entries);
+                            owner.miller_listed(pane, listing, reply);
                             return;
                         }
                     }
                 }
+            }
+        }
+        crate::services::Event::Filled { pane, generation } => {
+            if let Some(p) = s.find_pane_mut(pane)
+                && p.generation == generation
+            {
+                p.reorder_when_needed();
+            }
+        }
+        crate::services::Event::Redirected {
+            pane,
+            generation,
+            location,
+            select,
+        } => {
+            if s.find_pane(pane)
+                .is_some_and(|p| p.generation == generation)
+            {
+                s.redirect(pane, location, select);
+            }
+        }
+        crate::services::Event::Then(followup) => followup.run(s, tx),
+        crate::services::Event::Found {
+            pane,
+            generation,
+            entries,
+            shown,
+        } => {
+            if let Some(p) = s.find_pane_mut(pane)
+                && p.search
+                    .as_ref()
+                    .is_some_and(|search| search.generation == generation)
+            {
+                p.show_found(entries, shown);
             }
         }
         crate::services::Event::PaletteSearch { generation, event } => {
@@ -275,55 +328,25 @@ fn handle_event(
             generation,
             event,
         } => {
-            let mut event = event;
-            if let Some(c) = &s.chooser
-                && let tally_core::search::SearchEvent::Batch(entries) = &mut event
-            {
-                entries.retain(|e| c.filter.allows(e));
-            }
             let mut failed = None;
             if let Some(p) = s.find_pane_mut(pane)
-                && p.search
-                    .as_ref()
-                    .is_some_and(|search| search.generation == generation)
+                && let Some(search) = &mut p.search
+                && search.generation == generation
             {
-                let mut sync = false;
-                if let Some(search) = &mut p.search {
-                    match event {
-                        tally_core::search::SearchEvent::Batch(mut entries) => {
-                            search.results.append(&mut entries);
-                            tally_core::search::sort_hits(&mut search.results);
-                            sync = true;
-                        }
-                        tally_core::search::SearchEvent::Progress { scanned } => {
-                            search.scanned = scanned
-                        }
-                        tally_core::search::SearchEvent::Done { scanned, .. } => {
-                            search.scanned = scanned;
-                            search.done = true;
-                            search.loading = false;
-                        }
-                        tally_core::search::SearchEvent::Failed(e) => {
-                            search.done = true;
-                            search.loading = false;
-                            failed = Some(e);
-                        }
+                match event {
+                    tally_core::search::SearchEvent::Batch(_) => {}
+                    tally_core::search::SearchEvent::Progress { scanned } => {
+                        search.scanned = scanned
                     }
-                }
-                if sync {
-                    if let Some(search) = p.search.as_ref() {
-                        p.entries = search.results.clone();
+                    tally_core::search::SearchEvent::Done { scanned, .. } => {
+                        search.scanned = scanned;
+                        search.done = true;
+                        search.loading = false;
                     }
-                    p.rebuild_rows();
-                    let missing = p
-                        .cursor
-                        .as_ref()
-                        .is_none_or(|cursor| !p.entries.iter().any(|entry| &entry.path == cursor));
-                    if missing {
-                        let first = p.visible_entries().next().map(|entry| entry.path.clone());
-                        p.cursor = first.clone();
-                        p.anchor = first.clone();
-                        p.selection = first.into_iter().collect();
+                    tally_core::search::SearchEvent::Failed(e) => {
+                        search.done = true;
+                        search.loading = false;
+                        failed = Some(e);
                     }
                 }
             }
@@ -352,8 +375,8 @@ fn handle_event(
                         for pane in &mut tab.panes {
                             if pane
                                 .entries
-                                .iter()
-                                .any(|e| e.path == path && (e.size, e.modified) == stamp)
+                                .find(&path)
+                                .is_some_and(|e| (e.size, e.modified) == stamp)
                             {
                                 pane.thumbnails.insert(path.clone(), Some(image.clone()));
                             }
@@ -365,8 +388,8 @@ fn handle_event(
                         for pane in &mut tab.panes {
                             if pane
                                 .entries
-                                .iter()
-                                .any(|e| e.path == path && (e.size, e.modified) == stamp)
+                                .find(&path)
+                                .is_some_and(|e| (e.size, e.modified) == stamp)
                             {
                                 pane.thumbnails.insert(path.clone(), None);
                             }
@@ -563,6 +586,7 @@ fn handle_event(
             drives,
             remote,
             bookmarks,
+            places,
         } => {
             let added = drives
                 .iter()
@@ -587,7 +611,7 @@ fn handle_event(
             }
             s.remote_mounts = remote;
             s.bookmarks = bookmarks;
-            s.user_dirs = tally_core::xdg::UserDirs::load();
+            s.places = places;
         }
         crate::services::Event::FolderSize { path, size, items } => {
             sizes.insert(path, (size, items));
@@ -595,7 +619,13 @@ fn handle_event(
         crate::services::Event::FoldersProbed { folders, skipped } => {
             crate::tabs::open_folders(s, folders, skipped)
         }
+        crate::services::Event::Unfinished(record) => s.unfinished.push(record),
         crate::services::Event::Op { id, event } => match event {
+            OpEvent::Adopted { job, answer } => {
+                s.conflict_default = s.conflict_default.or(answer);
+                s.jobs.push(*job);
+                actions::trim_jobs(&mut s.jobs);
+            }
             OpEvent::Started => {
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
                     job.queued = false;
@@ -603,6 +633,7 @@ fn handle_event(
             }
             OpEvent::Progress(progress) => {
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
+                    crate::operations_ui::Pace::follow(&mut job.pace, &progress);
                     job.progress = progress;
                 }
             }
@@ -614,6 +645,10 @@ fn handle_event(
                 }) {
                     let _ = reply.send(choice);
                 } else {
+                    if s.away {
+                        let (title, detail) = crate::operations_ui::question_notice(&conflict);
+                        s.services.call_back(s.id, title, detail);
+                    }
                     let apply = false;
                     s.conflicts
                         .push((id, conflict.clone(), reply.clone(), apply));
@@ -641,7 +676,8 @@ fn handle_event(
                     });
                 }
             }
-            OpEvent::Done { report, .. } => {
+            OpEvent::Done { report } => {
+                let report = std::sync::Arc::new(*report);
                 crate::clipboard::finished(id, &report, tx);
                 s.cancelling_jobs.remove(&id);
                 let failed = !report.failed.is_empty();
@@ -661,6 +697,11 @@ fn handle_event(
                     job.running = false;
                     job.queued = false;
                     job.paused = false;
+                    job.ended = Some(std::time::Instant::now());
+                }
+                if s.away {
+                    let (title, detail) = crate::operations_ui::finished_notice(&label, &report);
+                    s.services.notify(title, detail);
                 }
                 actions::trim_jobs(&mut s.jobs);
                 if failed {
@@ -694,6 +735,16 @@ fn handle_event(
 }
 
 fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
+    let quiet = matches!(
+        command,
+        AppCommand::OpenWindow { .. }
+            | AppCommand::Chooser { .. }
+            | AppCommand::CloseChooser { .. }
+            | AppCommand::Close { .. }
+    );
+    if s.away && !quiet {
+        crate::windows::come_back(s);
+    }
     match command {
         AppCommand::Reveal { folder, selection } => {
             if let Some(index) = s.tabs.iter().position(|tab| {
@@ -738,7 +789,14 @@ fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
             let target = window
                 .or_else(|| s.services.registry.focused())
                 .unwrap_or(s.id);
-            if target == s.id {
+            if target != s.id {
+                return;
+            }
+            if matches!(action.as_str(), "navigate" | "open-location") {
+                remote_navigate(s, &args, reply);
+            } else if action == "describe" {
+                describe(s, reply);
+            } else {
                 let result = run_remote_action(s, &action, &args, tx);
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
@@ -759,32 +817,61 @@ fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
                 s.update_window_info();
             }
         }
-        AppCommand::Quit => {
-            tally_core::archive::cleanup_temp();
-            tx.quit()
-        }
+        AppCommand::Close { .. } => tx.close_window(),
+        AppCommand::Quit => actions::request_quit(s, tx),
     }
+}
+
+type RemoteReply = Option<crossbeam_channel::Sender<Result<Value, String>>>;
+
+fn remote_navigate(s: &mut Ui, args: &Value, reply: RemoteReply) {
+    let path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .or_else(|| args.as_str());
+    let Some(path) = path else {
+        if let Some(reply) = reply {
+            let _ = reply.send(Err("missing path".into()));
+        }
+        return;
+    };
+    let location = Location::from_input(path, s.pane().location.native_path());
+    let extra: Vec<Location> = args
+        .get("additional")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|uri| Location::from_input(uri, None))
+        .collect();
+    let browse = s.services.config().general.browse_archives;
+    s.services.offload(
+        s.id,
+        move || crate::services::resolve(location, browse),
+        move |s, _, (location, select)| {
+            s.navigate(location);
+            s.pane_mut().pending_selection.extend(select);
+            s.add_tabs(extra, false);
+            if let Some(reply) = reply {
+                let shown = s.pane().location.display_path();
+                let _ = reply.send(Ok(serde_json::json!({ "location": shown })));
+            }
+        },
+    );
+}
+
+fn describe(s: &mut Ui, reply: RemoteReply) {
+    let Some(reply) = reply else { return };
+    let (registry, id) = (s.services.registry.clone(), s.id);
+    s.services.background(move || {
+        let window = registry.get(id).map(|window| window.definition);
+        let described = serde_json::to_value(window).map_err(|e| e.to_string());
+        let _ = reply.send(described);
+    });
 }
 
 fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Result<Value, String> {
     match action {
-        "navigate" | "open-location" => {
-            let path = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .or_else(|| args.as_str())
-                .ok_or("missing path")?;
-            let location = Location::from_input(path, s.pane().location.native_path());
-            s.navigate(location);
-            let active = s.active_tab;
-            if let Some(extra) = args.get("additional").and_then(|v| v.as_array()) {
-                for uri in extra.iter().filter_map(Value::as_str) {
-                    s.add_tab(Location::from_input(uri, None));
-                }
-            }
-            s.active_tab = active;
-            Ok(serde_json::json!({ "location": s.pane().location.display_path() }))
-        }
         "select" => {
             let paths: Vec<String> = args
                 .get("paths")
@@ -797,7 +884,7 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .or_else(|| args.as_str().map(|s| vec![s.to_owned()]))
                 .unwrap_or_default();
             let pane = s.pane_mut();
-            pane.selection = paths.iter().map(PathBuf::from).collect();
+            pane.select_paths(paths.iter().map(PathBuf::from));
             pane.cursor = paths.first().map(PathBuf::from);
             pane.anchor = pane.cursor.clone();
             s.update_window_info();
@@ -1020,7 +1107,6 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
             tx.copy(text.clone());
             Ok(serde_json::json!({ "copied": text }))
         }
-        "describe" => Ok(serde_json::to_value(&s.window_def).map_err(|e| e.to_string())?),
         _ => {
             actions::run_command(s, action);
             Ok(Value::Null)

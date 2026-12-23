@@ -1,12 +1,15 @@
 pub mod agent;
 pub mod archive;
+pub mod arrange;
 pub mod config;
 pub mod entry;
 pub mod ipc;
+pub mod journal;
 pub mod listing;
 pub mod location;
 pub mod mounts;
 pub mod operations;
+pub mod order;
 pub mod process;
 pub mod recent;
 pub mod remote;

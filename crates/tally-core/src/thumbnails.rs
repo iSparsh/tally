@@ -1,8 +1,10 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -636,14 +638,48 @@ fn installed_thumbnailer(
         return Ok(None);
     };
     let mime = crate::xdg::detect_mime(path);
-    let mut dirs = vec![crate::xdg::data_home().join("thumbnailers")];
-    dirs.extend(
-        crate::xdg::data_dirs()
-            .iter()
-            .map(|d| d.join("thumbnailers")),
-    );
-    let mut seen: Vec<String> = Vec::new();
-    for dir in dirs {
+    for config in thumbnailer_configs().iter() {
+        let Some(exec) = thumbnailer_exec(config, &mime) else {
+            continue;
+        };
+        let work = sandbox_work(out)?;
+        let produced = run_thumbnailer_in(sandbox, &exec, path, size, &work);
+        let published = matches!(&produced, Ok(Some(file)) if source.settle(file, out, size, path));
+        let _ = fs::remove_dir_all(&work);
+        if published {
+            return Ok(Some(out.to_path_buf()));
+        }
+    }
+    Ok(None)
+}
+
+type Stamps = Vec<(PathBuf, Option<SystemTime>)>;
+
+fn thumbnailer_configs() -> Arc<[String]> {
+    static READ: Mutex<Option<(Stamps, Arc<[String]>)>> = Mutex::new(None);
+    let stamps: Stamps = std::iter::once(crate::xdg::data_home())
+        .chain(crate::xdg::data_dirs().iter().cloned())
+        .map(|dir| dir.join("thumbnailers"))
+        .map(|dir| {
+            let modified = fs::metadata(&dir).and_then(|m| m.modified()).ok();
+            (dir, modified)
+        })
+        .collect();
+    let mut read = READ.lock().unwrap_or_else(|held| held.into_inner());
+    if let Some((seen, configs)) = &*read
+        && *seen == stamps
+    {
+        return configs.clone();
+    }
+    let configs: Arc<[String]> = read_thumbnailers(&stamps).into();
+    *read = Some((stamps, configs.clone()));
+    configs
+}
+
+fn read_thumbnailers(dirs: &Stamps) -> Vec<String> {
+    let mut seen: Vec<OsString> = Vec::new();
+    let mut texts = Vec::new();
+    for (dir, _) in dirs {
         let Ok(read) = fs::read_dir(dir) else {
             continue;
         };
@@ -654,32 +690,17 @@ fn installed_thumbnailer(
             .collect();
         configs.sort();
         for config in configs {
-            let name = config
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = config.file_name().unwrap_or_default().to_owned();
             if seen.contains(&name) {
                 continue;
             }
             seen.push(name);
-            let Ok(bytes) = safe_fs::read_prefix(&config, THUMBNAILER_CONFIG_BYTES) else {
-                continue;
-            };
-            let text = String::from_utf8_lossy(&bytes);
-            let Some(exec) = thumbnailer_exec(&text, &mime) else {
-                continue;
-            };
-            let work = sandbox_work(out)?;
-            let produced = run_thumbnailer_in(sandbox, &exec, path, size, &work);
-            let published =
-                matches!(&produced, Ok(Some(file)) if source.settle(file, out, size, path));
-            let _ = fs::remove_dir_all(&work);
-            if published {
-                return Ok(Some(out.to_path_buf()));
+            if let Ok(bytes) = safe_fs::read_prefix(&config, THUMBNAILER_CONFIG_BYTES) {
+                texts.push(String::from_utf8_lossy(&bytes).into_owned());
             }
         }
     }
-    Ok(None)
+    texts
 }
 
 pub fn decode_text_prefix(bytes: Vec<u8>) -> String {

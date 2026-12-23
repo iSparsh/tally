@@ -84,7 +84,7 @@ impl Scan<'_> {
         let mut entry = Entry::from_path(path, self.opts.list.follow_links);
         entry.hidden = name.starts_with('.');
         entry.path = path.to_path_buf();
-        entry.folder_items = Some(score as u64);
+        entry.set_score(score as u64);
         self.batch.push(entry);
         self.found += 1;
         if self.batch.len() >= 128 {
@@ -121,11 +121,16 @@ impl Scan<'_> {
             .skip_hidden(!self.opts.list.show_hidden)
             .follow_links(self.opts.list.follow_links)
             .process_read_dir(move |_, _, _, children| {
-                children.retain(|child| match child {
-                    Ok(entry) => !skip.iter().any(|skipped| entry.path() == *skipped),
-                    Err(_) => true,
-                });
-                children.sort_by_key(|child| match child {
+                if !skip.is_empty() {
+                    children.retain(|child| match child {
+                        Ok(entry) => !skip.contains(&entry.path()),
+                        Err(_) => true,
+                    });
+                }
+                if priority.is_empty() {
+                    return;
+                }
+                children.sort_by_cached_key(|child| match child {
                     Ok(entry) => {
                         let path = entry.path();
                         if priority
@@ -293,9 +298,9 @@ pub fn fuzzy_score(name: &str, query: &str) -> Option<u32> {
 pub fn sort_hits(entries: &mut [Entry]) {
     entries.sort_by(|a, b| {
         let score = b
-            .folder_items
+            .folder_items()
             .unwrap_or(0)
-            .cmp(&a.folder_items.unwrap_or(0));
+            .cmp(&a.folder_items().unwrap_or(0));
         if score == std::cmp::Ordering::Equal {
             crate::entry::natural_cmp(&a.name, &b.name)
         } else {

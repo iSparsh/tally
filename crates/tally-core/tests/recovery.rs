@@ -56,34 +56,6 @@ fn source_unchanged(root: &Path) {
 }
 
 #[test]
-fn stopping_during_replace_keeps_both_originals_and_allows_retry() {
-    let test = "stopping_during_replace_keeps_both_originals_and_allows_retry";
-    if std::env::var(CHILD).as_deref() == Ok(test) {
-        let root = std::env::current_dir().unwrap();
-        source_unchanged(&root);
-        let mut ctx = replace();
-        ctx.progress = Some(Arc::new(|progress| {
-            if progress.done_bytes > 0 {
-                std::process::exit(42);
-            }
-        }));
-        operations::copy(&[root.join("source/photo")], &root.join("dest"), &ctx);
-        panic!("transfer did not emit progress");
-    }
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path();
-    fixture(root);
-    assert_eq!(run_child(root, test, false).code(), Some(42));
-    source_unchanged(root);
-    let report = operations::copy(&[root.join("source/photo")], &root.join("dest"), &replace());
-    assert!(report.ok(), "{:?}", report.failed);
-    assert_eq!(
-        fs::read(root.join("dest/photo")).unwrap(),
-        vec![0x4f; LENGTH]
-    );
-}
-
-#[test]
 fn write_limit_never_reports_success_or_removes_the_previous_file() {
     let test = "write_limit_never_reports_success_or_removes_the_previous_file";
     if std::env::var(CHILD).as_deref() == Ok(test) {

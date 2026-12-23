@@ -9,6 +9,7 @@ use tally_core::location::Location;
 use tally_core::mounts::Drive;
 
 use crate::actions;
+use crate::services::{IS_FOLDER, WRITABLE};
 use crate::state::{Dialog, DropSite, SpringTarget, Ui};
 
 const ROW_HEIGHT: f32 = 32.0;
@@ -121,13 +122,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     places = places.row(nav_row_selected(
         k, s, "Home", HOME, &home, current, ROW_HEIGHT,
     ));
-    for (label, path) in s.user_dirs.places().into_iter().skip(1) {
+    for (label, path) in s.places.iter().skip(1) {
         places = places.row(nav_row_selected(
             k,
             s,
-            &label,
-            place_icon(&label),
-            &Location::local(path),
+            label.as_str(),
+            place_icon(label),
+            &Location::local(path.clone()),
             current,
             ROW_HEIGHT,
         ));
@@ -525,7 +526,7 @@ fn nav_row_selected(
     } else {
         location
             .native_path()
-            .filter(|p| tally_core::mounts::writable(p) && p.is_dir())
+            .filter(|p| IS_FOLDER.get(p) == Some(true) && WRITABLE.get(p) == Some(true))
             .map_or(DropTarget::None, |p| DropTarget::Folder(p.to_path_buf()))
     };
     let label: String = label.into();

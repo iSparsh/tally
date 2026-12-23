@@ -14,6 +14,9 @@ const KDE: &str = "application/x-kde-cutselection";
 const URI_LIST: &str = "text/uri-list";
 const KDE_URIS: &str = "application/x-kde4-urilist";
 
+const PASTED_IMAGE: &str = "Pasted image.png";
+const COPY_IN_PLACE: usize = 1000;
+
 struct Selection {
     paths: HashSet<PathBuf>,
     cut: bool,
@@ -62,11 +65,32 @@ pub fn drag_item(paths: &[PathBuf]) -> rune::DragItem {
     item
 }
 
+pub fn copy(s: &mut Ui, cut: bool, tx: &mut Tx) {
+    let selected = s.pane().selection.clone();
+    if selected.is_empty() {
+        return;
+    }
+    if selected.len() <= COPY_IN_PLACE {
+        return set(selected.iter().cloned().collect(), cut, tx);
+    }
+    s.services.offload(
+        s.id,
+        move || {
+            let paths: Vec<_> = selected.iter().cloned().collect();
+            (offer(&paths, cut), paths.into_iter().collect())
+        },
+        move |_, tx, (content, paths)| hold(content, paths, cut, tx),
+    );
+}
+
 pub fn set(paths: Vec<PathBuf>, cut: bool, tx: &mut Tx) {
+    hold(offer(&paths, cut), paths.into_iter().collect(), cut, tx);
+}
+
+fn hold(content: ClipboardOffer, paths: HashSet<PathBuf>, cut: bool, tx: &mut Tx) {
     let owner = Arc::new(());
-    let content = offer(&paths, cut);
     *CLIP.lock() = Some(Selection {
-        paths: paths.into_iter().collect(),
+        paths,
         cut,
         paste: None,
         owner: owner.clone(),
@@ -220,21 +244,27 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                     actions::toast(s, "Paste needs a local folder", None);
                     return;
                 };
-                let path = tally_core::operations::unique_path(&parent.join("Pasted image.png"));
-                let name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                let id = s.services.submit_operation(
+                let png = image.png().to_vec();
+                s.services.offload(
                     s.id,
-                    crate::services::Operation::CreateFile {
-                        parent,
-                        name,
-                        contents: image.png().to_vec(),
+                    move || {
+                        let wanted = parent.join(PASTED_IMAGE);
+                        let path = tally_core::operations::unique_path(&wanted);
+                        let name = path.file_name().unwrap_or_default();
+                        (parent, name.to_string_lossy().into_owned())
+                    },
+                    move |s, _, (parent, name)| {
+                        let id = s.services.submit_operation(
+                            s.id,
+                            crate::services::Operation::CreateFile {
+                                parent,
+                                name,
+                                contents: png,
+                            },
+                        );
+                        actions::track_job(s, id, "Paste Image");
                     },
                 );
-                actions::track_job(s, id, "Paste Image");
             }
         });
     });

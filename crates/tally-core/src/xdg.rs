@@ -1,6 +1,8 @@
 use gio::prelude::*;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use anyhow::{Context, Result, bail};
 
@@ -188,8 +190,26 @@ pub fn matches_mime(mime: &str, pattern: &str) -> bool {
     gio::content_type_is_a(mime, pattern)
 }
 
-pub fn mime_icons(mime: &str) -> Vec<String> {
-    themed_names(gio::content_type_get_icon(mime))
+static MIME_ICONS: LazyLock<RwLock<HashMap<String, Arc<[String]>>>> =
+    LazyLock::new(RwLock::default);
+
+pub fn known_mime_icons(mime: &str) -> Option<Arc<[String]>> {
+    MIME_ICONS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(mime)
+        .cloned()
+}
+
+pub fn mime_icons(mime: &str) -> Arc<[String]> {
+    known_mime_icons(mime).unwrap_or_else(|| {
+        let icons: Arc<[String]> = themed_names(gio::content_type_get_icon(mime)).into();
+        MIME_ICONS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(mime.to_owned(), icons.clone());
+        icons
+    })
 }
 
 pub fn apps_for(mime: &str) -> Vec<AppEntry> {

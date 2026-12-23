@@ -1,3 +1,4 @@
+mod flush;
 mod target;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -5,17 +6,20 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 pub use target::DeleteTarget;
 
 use anyhow::{Context, Result, bail};
 use gio::prelude::*;
 
+use crate::journal::{Journal, REPLACED_NAME, STAGE_PREFIX, STAGED_ITEM};
 use crate::trash::{self, TrashItem};
+use flush::{SteadyWriter, Unflushed};
 
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
+const CONTROL_RECHECK: Duration = Duration::from_secs(1);
 const GIO_CAN_WRITE: &str = "access::can-write";
 const GIO_CONFLICT_ATTRIBUTES: &str = "standard::type,etag::value,id::file";
 const GIO_DIRECTORY_ATTRIBUTES: &str = "unix::mode,time::modified,time::modified-usec";
@@ -57,6 +61,7 @@ pub struct OpContext {
     pub paused: Arc<AtomicBool>,
     pub progress: Option<ProgressFn>,
     pub conflict: Option<ConflictFn>,
+    pub journal: Option<Journal>,
 }
 
 impl Default for OpContext {
@@ -66,8 +71,17 @@ impl Default for OpContext {
             paused: Arc::new(AtomicBool::new(false)),
             progress: None,
             conflict: None,
+            journal: None,
         }
     }
+}
+
+static CONTROL: Mutex<()> = Mutex::new(());
+static CONTROLLED: Condvar = Condvar::new();
+
+pub fn control_changed() {
+    drop(CONTROL.lock().unwrap_or_else(PoisonError::into_inner));
+    CONTROLLED.notify_all();
 }
 
 impl OpContext {
@@ -75,14 +89,39 @@ impl OpContext {
         self.cancel.load(Ordering::Relaxed)
     }
 
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
     pub fn wait_here(&self) -> bool {
-        while self.paused.load(Ordering::Relaxed) {
-            if self.cancelled() {
-                return false;
+        if self.paused() {
+            let mut held = CONTROL.lock().unwrap_or_else(PoisonError::into_inner);
+            while self.paused() && !self.cancelled() {
+                held = CONTROLLED
+                    .wait_timeout(held, CONTROL_RECHECK)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
-            std::thread::sleep(Duration::from_millis(40));
         }
         !self.cancelled()
+    }
+
+    pub(crate) fn stage(&self, parent: &Path, prefix: &str) -> io::Result<PathBuf> {
+        crate::safe_fs::create_private_dir_noted(parent, prefix, |stage| {
+            self.note(|journal| journal.stage(stage))
+        })
+    }
+
+    pub(crate) fn staged(&self, path: &Path) -> io::Result<()> {
+        self.note(|journal| journal.stage(path))
+    }
+
+    pub(crate) fn done(&self, item: &Path) {
+        let _ = self.note(|journal| journal.done(item));
+    }
+
+    fn note(&self, write: impl FnOnce(&Journal) -> io::Result<()>) -> io::Result<()> {
+        self.journal.as_ref().map_or(Ok(()), write)
     }
 
     pub fn report(&self, progress: Progress) {
@@ -169,12 +208,15 @@ impl CopyRecord {
     }
 
     pub(crate) fn track(source: &Path, relocate: impl FnOnce() -> Result<PathBuf>) -> Result<Self> {
-        let before = read_identity(source).ok().flatten();
+        let before = source.symlink_metadata().ok();
+        let identity = read_identity(source).ok().flatten();
         let destination = relocate()?;
-        let identity = match (before, read_identity(&destination).ok().flatten()) {
-            (Some(before), Some(after)) if before == after => after,
-            _ => DestinationIdentity::Unknown,
-        };
+        let same = before
+            .zip(destination.symlink_metadata().ok())
+            .is_some_and(|(before, after)| unchanged(&before, &after));
+        let identity = identity
+            .filter(|_| same)
+            .unwrap_or(DestinationIdentity::Unknown);
         Ok(Self {
             source: source.to_path_buf(),
             destination,
@@ -213,6 +255,8 @@ pub struct OpReport {
     pub operation: String,
     pub succeeded: usize,
     pub skipped: usize,
+    pub untried: Vec<PathBuf>,
+    pub again: Option<Box<crate::journal::Plan>>,
     pub failed: Vec<(PathBuf, String)>,
     pub created: Vec<PathBuf>,
     pub completed: Vec<(PathBuf, PathBuf)>,
@@ -263,6 +307,9 @@ impl OpReport {
         if self.skipped > 0 {
             parts.push(format!("{} skipped", self.skipped));
         }
+        if !self.untried.is_empty() {
+            parts.push(format!("{} not started", self.untried.len()));
+        }
         parts.join(" · ")
     }
 }
@@ -289,6 +336,7 @@ struct Transfer<'a> {
     total: u64,
     total_items: u64,
     report: OpReport,
+    unflushed: Unflushed,
 }
 
 fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext) -> OpReport {
@@ -310,7 +358,7 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
             job.total_items = job.total_items.saturating_add(items);
         }
     }
-    for source in paths {
+    for (index, source) in paths.iter().enumerate() {
         let Some(name) = source.file_name() else {
             job.report
                 .failed
@@ -322,11 +370,20 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
                 job.report.cancelled = true;
                 break;
             }
+            let repeats = stops_everything(&e) || !destination.is_dir();
             job.report.failed.push((source.clone(), format!("{e:#}")));
+            if repeats {
+                job.report.untried = paths[index + 1..].to_vec();
+                break;
+            }
+        } else {
+            ctx.done(source);
+            if job.unflushed.settled() {
+                let _ = ctx.note(Journal::flushed);
+            }
         }
     }
-    job.report.elapsed = start.elapsed();
-    job.report
+    job.finish(start, destination)
 }
 
 impl<'a> Transfer<'a> {
@@ -341,12 +398,25 @@ impl<'a> Transfer<'a> {
                 operation: if moving { "Move" } else { "Copy" }.into(),
                 ..Default::default()
             },
+            unflushed: Unflushed::default(),
         }
     }
 
     fn check(&self) -> Result<()> {
         anyhow::ensure!(self.ctx.wait_here(), "cancelled");
         Ok(())
+    }
+
+    fn finish(mut self, start: Instant, destination: &Path) -> OpReport {
+        if let Err(e) = self.unflushed.settle() {
+            self.report
+                .failed
+                .push((destination.into(), format!("{e:#}")));
+        } else {
+            let _ = self.ctx.note(Journal::flushed);
+        }
+        self.report.elapsed = start.elapsed();
+        self.report
     }
 
     fn item(&mut self, source: &Path, wanted: &Path, top: bool, exact: bool) -> Result<()> {
@@ -479,14 +549,18 @@ impl<'a> Transfer<'a> {
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY)
                 .open(parent)?;
-            let stage = crate::safe_fs::create_private_dir(parent, ".tally")?;
-            let temp = stage.join("item");
+            self.unflushed.begin(&destination)?;
+            let careful = self.moving || replace || !self.unflushed.together();
+            let stage = self.ctx.stage(parent, STAGE_PREFIX)?;
+            let temp = stage.join(STAGED_ITEM);
+            let marker = stage.join(REPLACED_NAME);
             let mut tree = StagedTree::default();
             let stage_meta = stage.metadata()?;
             tree.ancestors.insert((stage_meta.dev(), stage_meta.ino()));
             let base_items = self.report.items;
             let base_bytes = self.report.bytes;
             let mut preserve_stage = false;
+            let mut durable = None;
             let result = self.copy_new(source, &temp, &mut tree).and_then(|()| {
                 self.check()?;
                 preserve_stage = true;
@@ -499,7 +573,16 @@ impl<'a> Transfer<'a> {
                     self.check()?;
                 }
                 validate()?;
-                sync_dir(&stage)?;
+                if replace {
+                    fs::write(&marker, target.file_name().unwrap_or_default().as_bytes())?;
+                }
+                let settled = if careful {
+                    let settled = self.unflushed.settle()?;
+                    sync_dir(&stage)?;
+                    Some(settled)
+                } else {
+                    None
+                };
                 self.check()?;
                 anyhow::ensure!(
                     same_identity(&destination.metadata()?, &parent.metadata()?)
@@ -512,7 +595,10 @@ impl<'a> Transfer<'a> {
                 );
                 let staged = temp.symlink_metadata()?;
                 if let Some(expected) = &replaced {
-                    exchange(&temp, &target)?;
+                    settled
+                        .as_ref()
+                        .context("the new copy is not on the disk yet")?
+                        .replace(&self.unflushed, &temp, &target)?;
                     preserve_stage = true;
                     if !unchanged(expected, &temp.symlink_metadata()?) {
                         if same_identity(&staged, &target.symlink_metadata()?) {
@@ -524,9 +610,11 @@ impl<'a> Transfer<'a> {
                 } else {
                     publish(&temp, &target, false)?;
                 }
-                destination
-                    .sync_all()
-                    .context("could not flush the destination folder")?;
+                if let Some(settled) = settled {
+                    durable = Some(settled.folder(&self.unflushed, &destination)?);
+                } else {
+                    self.unflushed.add_folder(parent, &destination)?;
+                }
                 anyhow::ensure!(
                     same_identity(&staged, &target.symlink_metadata()?),
                     "the destination changed during the transfer"
@@ -540,6 +628,7 @@ impl<'a> Transfer<'a> {
                 self.report.items = base_items;
                 self.report.bytes = base_bytes;
                 if preserve_stage || !stage_intact {
+                    let _ = self.ctx.note(|journal| journal.kept(&stage));
                     return Err(
                         e.context(format!("check the transfer folder at {}", stage.display()))
                     );
@@ -561,9 +650,16 @@ impl<'a> Transfer<'a> {
                     "the previous destination changed at {}",
                     temp.display()
                 );
-                fs::remove_file(&temp)?;
+                durable
+                    .as_ref()
+                    .context("the new copy is not on the disk yet")?
+                    .remove(&self.unflushed, &temp, false)?;
+                fs::remove_file(&marker)?;
             }
             fs::remove_dir(&stage)?;
+            if let Some(journal) = &self.ctx.journal {
+                journal.cleared(&stage);
+            }
             self.verify_move(&tree, source, &target)?;
             for (path, original, copied) in tree.originals {
                 verify_published(&path, source, &target, &copied)?;
@@ -576,11 +672,10 @@ impl<'a> Transfer<'a> {
                 if !same {
                     bail!("{} changed during the move", path.display());
                 }
-                if original.is_dir() {
-                    fs::remove_dir(path)?;
-                } else {
-                    fs::remove_file(path)?;
-                }
+                durable
+                    .as_ref()
+                    .context("the copy is not on the disk yet")?
+                    .remove(&self.unflushed, &path, original.is_dir())?;
             }
         }
         self.report.succeeded += 1;
@@ -650,6 +745,7 @@ impl<'a> Transfer<'a> {
                 }
                 let mut output = fs::File::create_new(target)?;
                 let sparse = meta.blocks().saturating_mul(512) < meta.len();
+                let mut steady = SteadyWriter::default();
                 let mut offset = 0;
                 let mut data_end = 0;
                 loop {
@@ -687,6 +783,7 @@ impl<'a> Transfer<'a> {
                     if copied < limit {
                         break;
                     }
+                    steady.wrote(&output, offset)?;
                     self.progress(source);
                 }
                 if (self.moving || sparse) && offset != meta.len() {
@@ -709,9 +806,9 @@ impl<'a> Transfer<'a> {
                 meta.permissions().mode() & if meta.is_dir() { 0o1777 } else { 0o777 },
             ))?;
             copy_attributes(&original, &file, self.moving)?;
-            file.sync_all()
-                .with_context(|| format!("flushing the copy of {}", source.display()))?;
-            file.metadata()?
+            let copied = file.metadata()?;
+            self.unflushed.add(source, file)?;
+            copied
         };
         if self.moving {
             tree.originals.push((source.into(), meta, copied));
@@ -814,6 +911,20 @@ fn same_identity(before: &fs::Metadata, after: &fs::Metadata) -> bool {
     before.dev() == after.dev()
         && before.ino() == after.ino()
         && before.file_type() == after.file_type()
+}
+
+fn stops_everything(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|cause| {
+            matches!(
+                cause.kind(),
+                io::ErrorKind::StorageFull
+                    | io::ErrorKind::QuotaExceeded
+                    | io::ErrorKind::ReadOnlyFilesystem
+            )
+        })
 }
 
 fn crosses_devices(error: &io::Error) -> bool {
@@ -1095,7 +1206,7 @@ pub fn rename_one(path: &Path, new_name: &str) -> Result<PathBuf> {
     }
     if dest.symlink_metadata().is_ok() {
         if case_alias(path, &dest)? {
-            batch_rename(&[(path.to_owned(), dest.clone())])?;
+            batch_rename(&[(path.to_owned(), dest.clone())], &OpContext::default())?;
             return Ok(dest);
         }
         bail!("a file of that name already exists");
@@ -1117,7 +1228,7 @@ fn case_alias(from: &Path, to: &Path) -> Result<bool> {
     Ok(true)
 }
 
-pub fn batch_rename(pairs: &[(PathBuf, PathBuf)]) -> Result<OpReport> {
+pub fn batch_rename(pairs: &[(PathBuf, PathBuf)], ctx: &OpContext) -> Result<OpReport> {
     use crate::safe_fs::{random_token, rename_new};
     let sources: HashSet<_> = pairs.iter().map(|(from, _)| from).collect();
     let mut targets = HashSet::new();
@@ -1141,6 +1252,7 @@ pub fn batch_rename(pairs: &[(PathBuf, PathBuf)]) -> Result<OpReport> {
     let result = (|| -> io::Result<()> {
         for (from, to) in pairs {
             let temp = from.with_file_name(format!(".tally-{}", random_token()));
+            ctx.note(|journal| journal.parked(from, &temp))?;
             rename_new(from, &temp)?;
             staged.push((from, temp, to));
         }
@@ -1200,19 +1312,15 @@ fn delete_each<'a>(
         operation: "Delete".into(),
         ..Default::default()
     };
-    let total_items = items.len() as u64;
+    let items: Vec<_> = items.collect();
+    let local = items.iter().map(|(path, _)| *path);
+    let mut sweep = trash::Sweep::new(ctx, "Delete", local.filter(|path| !needs_gio(path)));
     for (path, target) in items {
         if !ctx.wait_here() {
             report.cancelled = true;
             break;
         }
-        ctx.report(Progress {
-            operation: report.operation.clone(),
-            current: path.to_owned(),
-            done_items: report.items,
-            total_items,
-            ..Default::default()
-        });
+        sweep.starting(path);
         if let Some(target) = target
             && let Err(error) = target.verify()
         {
@@ -1222,29 +1330,24 @@ fn delete_each<'a>(
         let removed = if needs_gio(path) {
             gio_file(path)
                 .delete(gio::Cancellable::NONE)
+                .map(|()| sweep.removed(path))
                 .map_err(io::Error::other)
         } else {
-            remove_tree(path)
+            trash::sweep_tree(path, &mut sweep)
         };
         match removed {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
             }
+            Err(_) if ctx.cancelled() => {
+                report.cancelled = true;
+                break;
+            }
             Err(e) => report.failed.push((path.to_owned(), e.to_string())),
         }
     }
     report
-}
-
-pub fn remove_tree(path: &Path) -> io::Result<()> {
-    let meta = path.symlink_metadata()?;
-    if meta.is_dir() {
-        crate::mounts::check_unmounted(path)?;
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    }
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -1290,7 +1393,7 @@ fn unique_target(wanted: &Path, directory: bool) -> PathBuf {
     wanted.to_path_buf()
 }
 
-fn estimate_work(path: &Path, ctx: &OpContext) -> (u64, u64) {
+pub(crate) fn estimate_work(path: &Path, ctx: &OpContext) -> (u64, u64) {
     if !ctx.wait_here() {
         return (0, 0);
     }
@@ -1359,8 +1462,11 @@ fn replay<'a>(
     moving: bool,
     ctx: &OpContext,
 ) -> Result<OpReport> {
+    let start = Instant::now();
     let mut job = Transfer::new(ctx, moving);
+    let mut last = PathBuf::new();
     for (from, to) in pairs {
+        last.clone_from(to);
         match job.replay_pair(from, to) {
             Ok(()) => job.report.completed.push((from.clone(), to.clone())),
             Err(e) => {
@@ -1372,7 +1478,7 @@ fn replay<'a>(
             }
         }
     }
-    Ok(job.report)
+    Ok(job.finish(start, &last))
 }
 
 impl Transfer<'_> {
@@ -1602,7 +1708,7 @@ impl HistoryAction {
 
     pub fn forward(&self, ctx: &OpContext) -> Result<OpReport> {
         match self {
-            Self::Rename { pairs } => batch_rename(pairs),
+            Self::Rename { pairs } => batch_rename(pairs, ctx),
             HistoryAction::Copy { copies } => replay(
                 copies.iter().map(|copy| (&copy.source, &copy.destination)),
                 false,
@@ -1677,6 +1783,7 @@ impl HistoryAction {
                     .iter()
                     .map(|(from, to)| (to.clone(), from.clone()))
                     .collect::<Vec<_>>(),
+                ctx,
             ),
             HistoryAction::Copy { copies } => {
                 let mut report = OpReport {
@@ -1956,8 +2063,12 @@ fn gio_transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpCon
             .context("missing file name")
             .and_then(|name| job.gio_item(&file, &folder.child(name), 0, false, true));
         match result {
-            Ok(()) if job.report.skipped == skipped => job.report.succeeded += 1,
-            Ok(()) => (),
+            Ok(()) => {
+                if job.report.skipped == skipped {
+                    job.report.succeeded += 1;
+                }
+                ctx.done(source);
+            }
             Err(_) if ctx.cancelled() => {
                 job.report.cancelled = true;
                 break;

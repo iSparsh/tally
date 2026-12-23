@@ -12,7 +12,7 @@ use crate::services::{Event, Services};
 use crate::state::{Dialog, Ui};
 
 const TIMEOUT: Duration = Duration::from_secs(100);
-const POLL: Duration = Duration::from_millis(100);
+const POLL: Duration = Duration::from_millis(500);
 const ORIGIN_LIFETIME: Duration = Duration::from_secs(300);
 const ORIGIN_LIMIT: usize = 64;
 
@@ -265,7 +265,7 @@ fn wait(receive: &Receiver<Reply>, cancel: &Cancel, timeout: Duration) -> Reply 
 
 fn route(request: &Request) -> Option<u64> {
     let services = Services::global();
-    let windows: Vec<u64> = services.registry.list().iter().map(|w| w.id).collect();
+    let windows: Vec<u64> = services.registry.ids();
     let key = authority_key(match request {
         Request::Password(request) => &request.location,
         Request::Question(request) => &request.location,
@@ -705,12 +705,13 @@ mod tests {
                 form: Box::new(form),
             })
         });
-        let field =
-            f.rt.elements()
-                .into_iter()
-                .find(|e| e.label.as_deref() == Some("Password") && e.focusable)
-                .expect("password field");
-        assert!(f.rt.element_is_secure(&field.path));
+        let elements = f.rt.elements();
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.focusable && f.rt.element_is_secure(&e.path)),
+            "password field"
+        );
         let leaked = f.rt.elements().into_iter().any(|e| {
             [e.text, e.label, e.description, e.help]
                 .into_iter()
@@ -718,7 +719,9 @@ mod tests {
                 .any(|t| t.contains("hunter2"))
         });
         assert!(!leaked, "an element exposes the password");
-        assert!(!format!("{:?}", f.rt.accessibility_tree()).contains("hunter2"));
+        let spoken = format!("{:?}", f.rt.accessibility_tree());
+        assert!(spoken.contains("label: \"Password\"") || spoken.contains("Some(\"Password\")"));
+        assert!(!spoken.contains("hunter2"));
         f.set(|s| s.dialog = None);
     }
 

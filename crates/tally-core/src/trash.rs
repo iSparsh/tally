@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
@@ -21,6 +22,7 @@ const INFO_TEMP_SUFFIX: &str = ".trashinfo.tmp";
 const DIRECTORY_SIZES: &str = "directorysizes";
 const STICKY_BIT: u32 = 0o1000;
 const REMOVABLE_DIR_MODE: u32 = 0o700;
+const REMOVALS_PER_REPORT: u64 = 64;
 const ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 const PATH_ENCODE: &AsciiSet = &CONTROLS
@@ -84,8 +86,8 @@ pub fn list_entries() -> Result<Vec<Entry>> {
         entry.raw_name = item
             .original_path
             .file_name()
-            .unwrap_or_default()
-            .to_owned();
+            .filter(|name| name.to_str().is_none())
+            .map(Into::into);
         entry.hidden = entry.name.starts_with('.');
         entry.real_path = Some(item.original_path.clone());
         entry.modified = item.deleted_at.or(entry.modified);
@@ -140,8 +142,11 @@ fn collect_items(roots: &[PathBuf]) -> Result<Vec<TrashItem>> {
         let Ok(read) = fs::read_dir(&files) else {
             continue;
         };
+        let mut sizes = DirectorySizes::open(root);
+        let mut present = HashSet::new();
         for item in read.flatten() {
             let name = item.file_name();
+            present.insert(name.clone());
             let trashed_path = files.join(&name);
             let info_path = info.join(info_file_name(&name));
             let meta = parse_info(&info_path).ok();
@@ -150,7 +155,7 @@ fn collect_items(roots: &[PathBuf]) -> Result<Vec<TrashItem>> {
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
             let size = if is_dir {
-                directory_size(&trashed_path).unwrap_or(0)
+                sizes.size_of(&trashed_path, &info_path)
             } else {
                 trashed_path
                     .symlink_metadata()
@@ -170,6 +175,7 @@ fn collect_items(roots: &[PathBuf]) -> Result<Vec<TrashItem>> {
                 receipt: None,
             });
         }
+        sizes.save(&present);
     }
     Ok(out)
 }
@@ -333,6 +339,7 @@ pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
                 Ok(()) => {
                     report.succeeded += 1;
                     report.items += 1;
+                    ctx.done(path);
                 }
                 Err(e) => report.failed.push((path.clone(), e.to_string())),
             }
@@ -343,6 +350,7 @@ pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
                 report.succeeded += 1;
                 report.items += 1;
                 report.trashed.push(item);
+                ctx.done(path);
             }
             Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
@@ -708,19 +716,24 @@ fn delete_checked<T>(
         operation: "Delete".into(),
         ..OpReport::default()
     };
-    let total = targets.len() as u64;
     let mounts = removal_mounts();
+    let mut sweep =
+        Sweep::new(ctx, "Delete", targets.iter().map(|t| path_of(t).as_path())).forced();
     for target in targets {
         let path = path_of(target);
         if !ctx.wait_here() {
             report.cancelled = true;
             break;
         }
-        report_progress(ctx, "Delete", path, report.items, total);
-        match verify(target).and_then(|_| remove_trashed(roots, path, &mounts)) {
+        sweep.starting(path);
+        match verify(target).and_then(|_| remove_trashed(roots, path, &mounts, &mut sweep)) {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
+            }
+            Err(_) if ctx.cancelled() => {
+                report.cancelled = true;
+                break;
             }
             Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
@@ -745,17 +758,21 @@ fn empty_in(roots: &[PathBuf], ctx: &OpContext) -> OpReport {
         work.extend(read.flatten().map(|e| e.path()));
     }
     let mounts = removal_mounts();
-    let total = work.len() as u64;
+    let mut sweep = Sweep::new(ctx, "Empty Trash", work.iter().map(PathBuf::as_path)).forced();
     for path in &work {
         if !ctx.wait_here() {
             report.cancelled = true;
             return report;
         }
-        report_progress(ctx, "Empty Trash", path, report.items, total);
-        match remove_trashed(roots, path, &mounts) {
+        sweep.starting(path);
+        match remove_trashed(roots, path, &mounts, &mut sweep) {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
+            }
+            Err(_) if ctx.cancelled() => {
+                report.cancelled = true;
+                return report;
             }
             Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
@@ -777,6 +794,90 @@ fn report_progress(ctx: &OpContext, operation: &str, current: &Path, done: u64, 
         total_items: total,
         ..Progress::default()
     });
+}
+
+pub(crate) struct Sweep<'a> {
+    ctx: &'a OpContext,
+    operation: &'static str,
+    forced: bool,
+    done: u64,
+    total: u64,
+}
+
+impl<'a> Sweep<'a> {
+    pub(crate) fn new<'p>(
+        ctx: &'a OpContext,
+        operation: &'static str,
+        paths: impl Iterator<Item = &'p Path>,
+    ) -> Self {
+        let mut total = 0;
+        for path in paths {
+            for _ in walkdir::WalkDir::new(path).follow_links(false) {
+                if ctx.cancelled() {
+                    break;
+                }
+                total += 1;
+            }
+        }
+        Self {
+            ctx,
+            operation,
+            forced: false,
+            done: 0,
+            total,
+        }
+    }
+
+    fn forced(self) -> Self {
+        Self {
+            forced: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn starting(&self, path: &Path) {
+        report_progress(self.ctx, self.operation, path, self.done, self.total);
+    }
+
+    pub(crate) fn removed(&mut self, path: &Path) {
+        self.done += 1;
+        self.total = self.total.max(self.done);
+        if self.done.is_multiple_of(REMOVALS_PER_REPORT) {
+            self.starting(path);
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.ctx.wait_here() {
+            Ok(())
+        } else {
+            Err(io::Error::other("cancelled"))
+        }
+    }
+}
+
+pub(crate) fn sweep_tree(path: &Path, sweep: &mut Sweep) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() {
+        fs::remove_file(path)?;
+        sweep.removed(path);
+        return Ok(());
+    }
+    crate::mounts::check_unmounted(path)?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other("this folder cannot be deleted"));
+    };
+    let parent = parent.canonicalize()?;
+    let path = parent.join(name);
+    let parent = openat(
+        rustix::fs::CWD,
+        &parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    remove_in(&parent, name, &path, &removal_mounts(), sweep)
 }
 
 struct TrashedPath {
@@ -822,10 +923,24 @@ fn locate_trashed(roots: &[PathBuf], path: &Path) -> Result<TrashedPath> {
     })
 }
 
-fn remove_trashed(roots: &[PathBuf], path: &Path, mounts: &[PathBuf]) -> Result<()> {
+fn remove_trashed(
+    roots: &[PathBuf],
+    path: &Path,
+    mounts: &[PathBuf],
+    sweep: &mut Sweep,
+) -> Result<()> {
     let located = locate_trashed(roots, path)?;
-    remove_in(&located.files, &located.name, &located.target, mounts)
-        .with_context(|| format!("could not remove {}", located.name.to_string_lossy()))?;
+    if let Err(error) = remove_in(
+        &located.files,
+        &located.name,
+        &located.target,
+        mounts,
+        sweep,
+    ) {
+        forget_directory_size(&located.root, &located.name);
+        return Err(error)
+            .with_context(|| format!("could not remove {}", located.name.to_string_lossy()));
+    }
     match fs::remove_file(
         located
             .root
@@ -875,7 +990,9 @@ fn remove_ignoring_missing(path: &Path, mounts: &[PathBuf]) -> io::Result<()> {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    remove_in(&parent_fd, name, path, mounts)
+    let ctx = OpContext::default();
+    let mut sweep = Sweep::new(&ctx, "Delete", std::iter::once(path)).forced();
+    remove_in(&parent_fd, name, path, mounts, &mut sweep)
 }
 
 fn remove_in(
@@ -883,6 +1000,7 @@ fn remove_in(
     name: &OsStr,
     path: &Path,
     mounts: &[PathBuf],
+    sweep: &mut Sweep,
 ) -> io::Result<()> {
     use rustix::fs::{AtFlags, FileType, statat};
     use rustix::io::Errno;
@@ -893,7 +1011,9 @@ fn remove_in(
         Err(e) => return Err(e.into()),
     };
     if FileType::from_raw_mode(meta.st_mode) != FileType::Directory {
-        return unlink_at(dir, name, AtFlags::empty());
+        unlink_at(dir, name, AtFlags::empty(), sweep.forced)?;
+        sweep.removed(path);
+        return Ok(());
     }
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(mount) = mounted_subtree(&resolved, mounts) {
@@ -902,23 +1022,31 @@ fn remove_in(
             mount.display()
         )));
     }
-    let fd = open_dir_at(dir, name)?;
+    let fd = open_dir_at(dir, name, sweep.forced)?;
     let device = rustix::fs::fstat(&fd)?.st_dev;
     let mount = mount_id(&fd);
-    remove_children(&fd, device, mount, path, mounts)?;
-    unlink_at(dir, name, AtFlags::REMOVEDIR)
+    let within: Vec<PathBuf> = mounts
+        .iter()
+        .filter(|mount| mount.starts_with(path))
+        .cloned()
+        .collect();
+    remove_children(&fd, device, mount, path, &within, sweep)?;
+    unlink_at(dir, name, AtFlags::REMOVEDIR, sweep.forced)?;
+    sweep.removed(path);
+    Ok(())
 }
 
 fn unlink_at(
     dir: &rustix::fd::OwnedFd,
     name: &OsStr,
     flags: rustix::fs::AtFlags,
+    forced: bool,
 ) -> io::Result<()> {
     use rustix::fs::{Mode, fchmod, unlinkat};
     use rustix::io::Errno;
 
     match unlinkat(dir, name, flags) {
-        Err(e) if e == Errno::ACCESS || e == Errno::PERM => {
+        Err(e) if forced && (e == Errno::ACCESS || e == Errno::PERM) => {
             fchmod(dir, Mode::RWXU)?;
             Ok(unlinkat(dir, name, flags)?)
         }
@@ -926,13 +1054,17 @@ fn unlink_at(
     }
 }
 
-fn open_dir_at(parent: &rustix::fd::OwnedFd, name: &OsStr) -> io::Result<rustix::fd::OwnedFd> {
+fn open_dir_at(
+    parent: &rustix::fd::OwnedFd,
+    name: &OsStr,
+    forced: bool,
+) -> io::Result<rustix::fd::OwnedFd> {
     use rustix::fs::{AtFlags, Mode, OFlags, chmodat, openat};
     use rustix::io::Errno;
 
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match openat(parent, name, flags, Mode::empty()) {
-        Err(e) if e == Errno::ACCESS || e == Errno::PERM => {
+        Err(e) if forced && (e == Errno::ACCESS || e == Errno::PERM) => {
             chmodat(parent, name, Mode::RWXU, AtFlags::empty())?;
             Ok(openat(parent, name, flags, Mode::empty())?)
         }
@@ -955,6 +1087,7 @@ fn remove_children(
     mount: Option<u64>,
     path: &Path,
     mounts: &[PathBuf],
+    sweep: &mut Sweep,
 ) -> io::Result<()> {
     use rustix::fs::{AtFlags, Dir, FileType, statat};
     use rustix::io::Errno;
@@ -964,6 +1097,7 @@ fn remove_children(
         let Some(entry) = entries.next() else {
             return Ok(());
         };
+        sweep.check()?;
         let entry = entry?;
         let name = entry.file_name();
         let bytes = name.to_bytes();
@@ -984,7 +1118,7 @@ fn remove_children(
             Err(e) => return Err(e.into()),
         };
         if FileType::from_raw_mode(meta.st_mode) == FileType::Directory {
-            let fd = match open_dir_at(dir, name) {
+            let fd = match open_dir_at(dir, name, sweep.forced) {
                 Ok(fd) => fd,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -999,17 +1133,17 @@ fn remove_children(
                     child.display()
                 )));
             }
-            remove_children(&fd, device, mount, &child, mounts)?;
-            match unlink_at(dir, name, AtFlags::REMOVEDIR) {
+            remove_children(&fd, device, mount, &child, mounts, sweep)?;
+            match unlink_at(dir, name, AtFlags::REMOVEDIR, sweep.forced) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
-                Ok(()) => {}
+                Ok(()) => sweep.removed(&child),
             }
         } else {
-            match unlink_at(dir, name, AtFlags::empty()) {
+            match unlink_at(dir, name, AtFlags::empty(), sweep.forced) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
-                Ok(()) => {}
+                Ok(()) => sweep.removed(&child),
             }
         }
     }
@@ -1046,6 +1180,73 @@ fn purge_orphan_infos(root: &Path) -> usize {
         }
     }
     removed
+}
+
+struct DirectorySizes {
+    cache: PathBuf,
+    known: HashMap<Vec<u8>, (u64, u64)>,
+    learned: bool,
+}
+
+impl DirectorySizes {
+    fn open(root: &Path) -> Self {
+        let cache = root.join(DIRECTORY_SIZES);
+        let text = fs::read_to_string(&cache).unwrap_or_default();
+        let known = text
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(3, ' ');
+                let size = parts.next()?.parse().ok()?;
+                let stamp = parts.next()?.parse().ok()?;
+                Some((percent_decode_str(parts.next()?).collect(), (size, stamp)))
+            })
+            .collect();
+        Self {
+            cache,
+            known,
+            learned: false,
+        }
+    }
+
+    fn size_of(&mut self, folder: &Path, info: &Path) -> u64 {
+        let stamp = info
+            .symlink_metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok());
+        let (Some(stamp), Some(name)) = (stamp, folder.file_name()) else {
+            return directory_size(folder).unwrap_or(0);
+        };
+        let millis = stamp.as_millis() as u64;
+        if let Some((size, known)) = self.known.get(name.as_bytes())
+            && (*known == millis || *known == stamp.as_secs())
+        {
+            return *size;
+        }
+        let size = directory_size(folder).unwrap_or(0);
+        self.known.insert(name.as_bytes().to_vec(), (size, millis));
+        self.learned = true;
+        size
+    }
+
+    fn save(mut self, present: &HashSet<OsString>) {
+        if !self.learned {
+            return;
+        }
+        self.known
+            .retain(|name, _| present.contains(OsStr::from_bytes(name)));
+        let mut lines: Vec<String> = self
+            .known
+            .iter()
+            .map(|(name, (size, stamp))| {
+                format!("{size} {stamp} {}\n", percent_encode(name, PATH_ENCODE))
+            })
+            .collect();
+        lines.sort();
+        let _ = crate::safe_fs::write_atomic(&self.cache, |file| {
+            Ok(file.write_all(lines.concat().as_bytes())?)
+        });
+    }
 }
 
 fn forget_directory_size(root: &Path, name: &OsStr) {
@@ -1811,7 +2012,9 @@ mod tests {
         fs::rename(root.join("files"), root.join("files-real")).unwrap();
         std::os::unix::fs::symlink(&victim, root.join("files")).unwrap();
         let target = root.join("files/item");
-        remove_in(&files, OsStr::new("item"), &target, &[]).unwrap();
+        let ctx = OpContext::default();
+        let mut sweep = Sweep::new(&ctx, "Delete", std::iter::once(target.as_path())).forced();
+        remove_in(&files, OsStr::new("item"), &target, &[], &mut sweep).unwrap();
         assert!(!root.join("files-real/item").exists());
         assert_eq!(fs::read_to_string(victim.join("keep")).unwrap(), "keep");
         assert!(!victim.join("item").exists());

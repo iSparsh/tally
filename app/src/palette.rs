@@ -80,6 +80,14 @@ pub struct PaletteState {
     pub files_loading: bool,
     pub generation: u64,
     pub searched: String,
+    pub paths: KnownPaths,
+}
+
+#[derive(Default)]
+pub struct KnownPaths {
+    query: String,
+    suggestions: Vec<String>,
+    exists: bool,
 }
 
 impl PaletteState {
@@ -96,6 +104,7 @@ impl PaletteState {
             files_loading: false,
             generation: 0,
             searched: String::new(),
+            paths: Default::default(),
         }
     }
 }
@@ -184,18 +193,53 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
     }
 }
 
+fn known_paths<'a>(s: &'a Ui, query: &str) -> Option<&'a KnownPaths> {
+    let known = &s.palette.as_ref()?.paths;
+    (known.query == query.trim()).then_some(known)
+}
+
+fn look_up_paths(s: &mut Ui) {
+    let Some(palette) = &s.palette else { return };
+    let query = palette.edit.text.trim().to_owned();
+    if query.is_empty() || palette.paths.query == query {
+        return;
+    }
+    let cwd = s.pane().location.native_path().map(Path::to_path_buf);
+    s.services.offload(
+        s.id,
+        move || {
+            let typed = Location::from_input(&query.to_lowercase(), cwd.as_deref());
+            let (suggestions, _) = crate::runtime::path_suggestions(&query);
+            KnownPaths {
+                exists: typed.native_path().is_some_and(Path::exists),
+                suggestions,
+                query,
+            }
+        },
+        |s, _, known| {
+            if let Some(palette) = s.palette.as_mut()
+                && palette.edit.text.trim() == known.query
+            {
+                palette.paths = known;
+            }
+        },
+    );
+}
+
 fn push_paths(s: &Ui, query: &str, out: &mut Vec<Match>) {
     if !(query.starts_with('/') || query.starts_with('~')) {
         return;
     }
-    let (suggestions, _) = crate::runtime::path_suggestions(query);
-    for (rank, path) in suggestions.into_iter().take(PATH_SUGGESTIONS).enumerate() {
+    let Some(known) = known_paths(s, query) else {
+        return;
+    };
+    for (rank, path) in known.suggestions.iter().take(PATH_SUGGESTIONS).enumerate() {
         out.push(Match {
             label: path.clone(),
             detail: String::new(),
             category: "Path".into(),
             shortcut: Vec::new(),
-            entry: Entry::Navigate(Location::from_input(&path, s.pane().location.native_path())),
+            entry: Entry::Navigate(Location::from_input(path, s.pane().location.native_path())),
             score: 1100 - rank as u32,
         });
     }
@@ -209,8 +253,13 @@ fn folder_matches(s: &Ui, query: &str) -> Vec<Match> {
     for location in recent {
         candidates.push((location.title(), located_at(&location), "Recent", location));
     }
-    for (label, path) in s.user_dirs.places() {
-        candidates.push((label, String::new(), "Places", Location::local(path)));
+    for (label, path) in s.places.iter() {
+        candidates.push((
+            label.clone(),
+            String::new(),
+            "Places",
+            Location::local(path.clone()),
+        ));
     }
     for (label, path) in [
         ("Config", tally_core::config::config_dir()),
@@ -398,7 +447,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
     if !query.is_empty()
         && (query.contains('/')
             || query.starts_with('~')
-            || path.native_path().is_some_and(|p| p.exists()))
+            || known_paths(s, &raw).is_some_and(|known| known.exists))
     {
         out.push(Match {
             label: format!("Go to {}", query),
@@ -441,9 +490,8 @@ pub fn sort_files(files: &mut [FileEntry], near: Option<&Path>) {
     let home = Location::home();
     let home = home.native_path();
     files.sort_by(|a, b| {
-        b.folder_items
-            .unwrap_or(0)
-            .cmp(&a.folder_items.unwrap_or(0))
+        b.folder_items()
+            .cmp(&a.folder_items())
             .then_with(|| proximity(&a.path, near, home).cmp(&proximity(&b.path, near, home)))
             .then_with(|| {
                 a.path
@@ -481,6 +529,7 @@ fn search_root(s: &Ui, scope: PaletteSearch) -> Option<PathBuf> {
 }
 
 fn restart_files(s: &mut Ui) {
+    look_up_paths(s);
     let window = s.id;
     let near = s.pane().location.native_path().map(Path::to_path_buf);
     let Some(palette) = s.palette.as_mut() else {
@@ -570,6 +619,7 @@ pub fn set_mode(s: &mut Ui, mode: PaletteMode) {
 
 pub fn close(s: &mut Ui, _tx: &mut Tx) {
     s.services.cancel_palette_search(s.id);
+    s.services.rest_palette_indexes();
     s.palette = None;
 }
 
@@ -624,6 +674,7 @@ fn drag_source(backing: Color, path: PathBuf) -> impl Fn(&Ui) -> Option<rune::Dr
 
 fn close_on_drag(s: &mut Ui, _: &mut Tx) {
     s.services.cancel_palette_search(s.id);
+    s.services.rest_palette_indexes();
     s.palette = None;
 }
 
@@ -656,7 +707,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .items_center()
         .radius(k.radius.md)
         .fill(k.c.layer_01)
-        .on_press_tx(|s: &mut Ui, tx: &mut Tx| {
+        .on_press(|s: &mut Ui, tx: &mut Tx| {
             cycle_scope(s);
             tx.focus("palette-input", false);
         })
@@ -748,7 +799,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             } else {
                 Color::TRANSPARENT
             })
-            .on_press_tx({
+            .on_press({
                 let query = palette.edit.text.clone();
                 move |s: &mut Ui, tx: &mut Tx| run_match(s, tx, &query, mode, index)
             })
@@ -810,7 +861,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             })
             .drag_out(drag_source(k.c.bg_base, path.clone()))
             .on_drag_start(close_on_drag)
-            .on_press_tx(move |s: &mut Ui, tx: &mut Tx| run_file(s, tx, path.clone()))
+            .on_press(move |s: &mut Ui, tx: &mut Tx| run_file(s, tx, path.clone()))
             .child(
                 text(entry.name.clone())
                     .font(k.ty.ui_compact)
@@ -933,7 +984,7 @@ fn total(s: &Ui) -> usize {
 }
 
 fn palette_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let count = total(s);
+    let count = if ev.key == Key::Down { total(s) } else { 0 };
     let Some(palette) = s.palette.as_mut() else {
         return false;
     };
@@ -1003,13 +1054,7 @@ fn run_match(s: &mut Ui, tx: &mut Tx, query: &str, mode: PaletteMode, index: usi
     if let Some(id) = action {
         actions::run_command(s, id);
     } else if let Some(location) = location {
-        match location.native_path() {
-            Some(path) if path.is_file() => {
-                let path = path.to_path_buf();
-                actions::go_to_entry(s, &path);
-            }
-            _ => s.navigate(location),
-        }
+        s.navigate(location);
     } else if let Some(tab) = settings {
         actions::show_settings(s, Some(tab));
     } else if let Some(item) = setting {

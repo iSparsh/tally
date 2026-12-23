@@ -9,15 +9,61 @@ use crate::state::Ui;
 const INTERVAL: Duration = Duration::from_millis(250);
 const LIMIT: usize = 512;
 
-pub struct Changes {
+type Events = crossbeam_channel::Receiver<notify::Result<notify::Event>>;
+
+pub struct Watched {
     watcher: notify::RecommendedWatcher,
     paths: HashSet<PathBuf>,
-    events: crossbeam_channel::Receiver<notify::Result<notify::Event>>,
+}
+
+struct Arm {
+    paths: HashSet<PathBuf>,
+    replaced: HashSet<PathBuf>,
+    rescan: bool,
+}
+
+pub struct Changes {
+    arm: crossbeam_channel::Sender<Arm>,
+    asked: HashSet<PathBuf>,
+    events: Events,
     last: Instant,
+    late: HashSet<u64>,
 }
 
 impl Changes {
-    pub fn new(wake: rune::Waker) -> notify::Result<Self> {
+    pub fn follow((mut watched, events): (Watched, Events)) -> Self {
+        let (arm, requests) = crossbeam_channel::unbounded::<Arm>();
+        std::thread::Builder::new()
+            .name("tally-watch".into())
+            .spawn(move || {
+                for request in requests {
+                    watched.update(request.paths, &request.replaced, request.rescan);
+                }
+            })
+            .ok();
+        Self {
+            arm,
+            asked: HashSet::new(),
+            events,
+            last: Instant::now() - INTERVAL,
+            late: HashSet::new(),
+        }
+    }
+
+    fn update(&mut self, paths: HashSet<PathBuf>, replaced: HashSet<PathBuf>, rescan: bool) {
+        if rescan || !replaced.is_empty() || paths != self.asked {
+            self.asked = paths.clone();
+            let _ = self.arm.send(Arm {
+                paths,
+                replaced,
+                rescan,
+            });
+        }
+    }
+}
+
+impl Watched {
+    pub fn new(wake: rune::Waker) -> notify::Result<(Self, Events)> {
         let (tx, events) = crossbeam_channel::bounded(LIMIT);
         let watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
             if !matches!(&e, Ok(event) if matches!(event.kind, EventKind::Access(_)))
@@ -26,12 +72,11 @@ impl Changes {
                 wake();
             }
         })?;
-        Ok(Self {
+        let watched = Self {
             watcher,
             paths: HashSet::new(),
-            events,
-            last: Instant::now() - INTERVAL,
-        })
+        };
+        Ok((watched, events))
     }
 
     fn update(&mut self, paths: HashSet<PathBuf>, replaced: &HashSet<PathBuf>, rescan: bool) {
@@ -85,10 +130,13 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             paths.insert(parent.to_owned());
         }
         paths.insert(path.clone());
-        folders.push((pane.id, path, pane.location.is_recent()));
+        folders.push((pane.id, path, pane.location.is_recent(), pane.loading));
     }
-    if changes.events.is_empty() {
-        changes.update(paths, &HashSet::new(), false);
+    let caught_up = folders
+        .iter()
+        .any(|(id, .., loading)| !loading && changes.late.contains(id));
+    if changes.events.is_empty() && !caught_up {
+        changes.update(paths, HashSet::new(), false);
         return false;
     }
     if let Some(delay) = INTERVAL.checked_sub(changes.last.elapsed()) {
@@ -125,28 +173,32 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             dirty.insert(path);
         }
     }
-    changes.update(paths, &replaced, all);
+    changes.update(paths, replaced, all);
     if pins || all {
         s.services.refresh_places();
     }
-    if !all && dirty.is_empty() {
-        return false;
-    }
-    let config = s.services.config();
-    let mut refreshed = false;
-    for (id, path, is_recent) in folders {
-        if all
-            || if is_recent {
-                recents
-            } else {
-                dirty.contains(&path)
-            }
-        {
-            s.start_pane_listing(id, &config);
-            refreshed = true;
+    let mut late = std::mem::take(&mut changes.late);
+    let mut stale = Vec::new();
+    for (id, path, is_recent, loading) in folders {
+        let touched = if is_recent {
+            recents
+        } else {
+            dirty.contains(&path)
+        };
+        if !(all || touched || late.remove(&id)) {
+            continue;
+        }
+        if loading {
+            changes.late.insert(id);
+        } else {
+            stale.push(id);
         }
     }
-    refreshed
+    let config = s.services.config();
+    for id in &stale {
+        s.start_pane_listing(*id, &config);
+    }
+    !stale.is_empty()
 }
 
 #[cfg(test)]
@@ -158,27 +210,25 @@ mod tests {
         let before = dir.path().join("before");
         let after = dir.path().join("after");
         std::fs::write(&before, b"a").unwrap();
-        let mut changes = Changes::new(std::sync::Arc::new(|| {})).unwrap();
-        changes.update(
+        let (mut watched, events) = Watched::new(std::sync::Arc::new(|| {})).unwrap();
+        watched.update(
             HashSet::from([dir.path().to_owned()]),
             &HashSet::new(),
             false,
         );
         std::fs::rename(before, &after).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !changes
-            .events
+        while !events
             .recv_deadline(deadline)
             .unwrap()
             .unwrap()
             .paths
             .contains(&after)
         {}
-        changes.update(HashSet::new(), &HashSet::new(), false);
+        watched.update(HashSet::new(), &HashSet::new(), false);
         std::fs::write(dir.path().join("late"), b"new").unwrap();
         assert!(
-            !changes
-                .events
+            !events
                 .recv_timeout(Duration::from_millis(100))
                 .is_ok_and(|r| r.unwrap().paths.contains(&dir.path().join("late")))
         );
@@ -189,25 +239,24 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
-        let mut changes = Changes::new(std::sync::Arc::new(|| {})).unwrap();
-        let watched = HashSet::from([root.path().to_owned(), folder.clone()]);
-        changes.update(watched.clone(), &HashSet::new(), false);
+        let (mut watched, events) = Watched::new(std::sync::Arc::new(|| {})).unwrap();
+        let folders = HashSet::from([root.path().to_owned(), folder.clone()]);
+        watched.update(folders.clone(), &HashSet::new(), false);
         std::fs::rename(&folder, root.path().join("old")).unwrap();
         std::fs::create_dir(&folder).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let event = loop {
-            let e = changes.events.recv_deadline(deadline).unwrap().unwrap();
+            let e = events.recv_deadline(deadline).unwrap().unwrap();
             if e.paths.contains(&folder) {
                 break e;
             }
         };
-        changes.update(watched, &event.paths.into_iter().collect(), false);
+        watched.update(folders, &event.paths.into_iter().collect(), false);
         let late = folder.join("late");
         std::fs::write(&late, b"new").unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let event = changes
-                .events
+            let event = events
                 .recv_deadline(deadline)
                 .expect("the replaced folder stopped being watched");
             if event.unwrap().paths.contains(&late) {

@@ -20,13 +20,16 @@ mod operations_ui;
 mod palette;
 mod portal;
 mod preview;
+mod row_key;
 mod runtime;
+mod selection;
 mod services;
 mod settings;
 mod shade;
 mod sidebar;
 mod state;
 mod tabs;
+mod thumbs;
 mod toolbar;
 mod view;
 mod watch;
@@ -41,6 +44,7 @@ use crate::services::Services;
 use crate::state::Ui;
 
 const SELF_EXE: &str = "/proc/self/exe";
+const APP_ID: &str = "dev.tally.Tally";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -204,7 +208,7 @@ fn main() {
     let _ = std::env::set_current_dir("/");
     let services = Services::global();
     auth::install();
-    drag_card::warm();
+    rune::set_app_id(APP_ID);
     let spec = windows::spec();
     let primary = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let app = rune::App::new(spec)
@@ -234,6 +238,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     let _ = &services;
     app.run();
+    Services::global().flush_saves();
     tally_core::archive::cleanup_temp();
 }
 
@@ -241,14 +246,8 @@ fn open_files(s: &mut Ui, paths: &[PathBuf], tx: &mut Tx) {
     for (index, path) in paths.iter().enumerate() {
         if index == 0 {
             actions::go_to_entry(s, path);
-        } else if path.is_dir() {
-            s.add_tab(tally_core::location::Location::local(path.clone()));
         } else {
-            s.add_tab(tally_core::location::Location::local(
-                path.parent()
-                    .unwrap_or(std::path::Path::new("/"))
-                    .to_path_buf(),
-            ));
+            s.add_tab(tally_core::location::Location::local(path.clone()));
         }
     }
     let _ = tx;

@@ -1,10 +1,10 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,17 +16,15 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, ImageZoom, Kit, Preview, PreviewFrame,
-    Progress, Spinner,
+    Slider, Spinner,
 };
 
 use tally_core::Entry;
 use tally_core::entry::format_size;
 use tally_core::thumbnails::MediaInfo;
 
-use crate::decoder::Shown;
-
 use crate::actions;
-use crate::services::NEXT_ID;
+use crate::services::newest::Lane;
 use crate::state::{Glance, GlanceContent, Ui};
 
 const PREVIEW_MIN_PX: f32 = 960.0;
@@ -53,7 +51,10 @@ const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_STDOUT_BYTES: usize = 64 * 1024;
 const PDF_ERROR: &str = "Could not render this page";
+const BINARY_ERROR: &str = "This file looks binary and can't be shown as text";
+const PDF_PAGES_KEPT: usize = 4;
 const TEXT_MAX_LINES: usize = 512;
+const PLAYHEAD_EVERY: Duration = Duration::from_millis(250);
 const VIDEO_MAX_W: f32 = 960.0;
 const AUDIO_ART_PX: f32 = 180.0;
 const PANEL_MAX_W: f32 = 440.0;
@@ -180,26 +181,51 @@ fn update_facts(path: &Path, stamp: Stamp, f: impl FnOnce(&mut Facts)) {
     }
 }
 
-pub fn request_preview(ui: &mut Ui, _request: u64) {
+pub fn request_preview(ui: &mut Ui) {
     let Some(glance) = &ui.glance else { return };
     let entry = glance.entry.clone();
+    ui.services.offload(
+        ui.id,
+        move || {
+            entry.read_details();
+            let mime = tally_core::xdg::detect_mime(&entry.path);
+            (entry, mime)
+        },
+        |ui, _, (entry, mime)| {
+            if let Some(glance) = &mut ui.glance
+                && glance.entry.path == entry.path
+            {
+                glance.entry = entry.clone();
+                show_preview(ui, entry, &mime);
+            }
+        },
+    );
+}
+
+fn show_preview(ui: &mut Ui, entry: Entry, mime: &str) {
     let config = ui.services.config();
     let path = entry.path.clone();
-    let mime = tally_core::xdg::detect_mime(&path);
-    let kind = kind_of(&entry, Some(&mime));
+    let kind = kind_of(&entry, Some(mime));
     let stamp = stamp_of(&entry);
     update_facts(&path, stamp, |facts| facts.kind = Some(kind));
 
     match kind {
         Kind::Folder => {
-            ui.services
-                .request_folder_size(ui.id, path, config.views.folder_size_limit);
+            ui.services.request_folder_size(
+                ui.id,
+                ui.pane().id,
+                path,
+                config.views.folder_size_limit,
+            );
         }
         Kind::Pdf => {
             ensure_media(ui, &entry);
             ensure_pdf_page(ui, &entry, stamp);
         }
         Kind::Video => {
+            if let Some(glance) = &mut ui.glance {
+                glance.content = GlanceContent::Video;
+            }
             ensure_player(ui, &entry, false);
             ensure_media(ui, &entry);
             ui.services.request_thumbnail(
@@ -244,10 +270,13 @@ pub fn on_text(ui: &mut Ui, path: &Path, result: Result<String, String>) {
         return;
     }
     glance.content = match result {
-        Ok(text) => GlanceContent::Text(text),
+        Ok(text) if text_is_binary(&text) => GlanceContent::Error(BINARY_ERROR.into()),
+        Ok(text) => GlanceContent::Text {
+            lines: text.lines().count(),
+            content: text.into(),
+        },
         Err(e) => GlanceContent::Error(e),
     };
-    ui.services.wake();
 }
 
 pub fn on_thumbnail(
@@ -293,7 +322,6 @@ pub fn on_thumbnail(
             }
         }
     }
-    ui.services.wake();
 }
 
 fn pixel_ratio() -> f32 {
@@ -326,27 +354,15 @@ fn prepare_image(ui: &mut Ui, entry: &Entry) {
     }
 }
 
-pub fn on_picture(ui: &mut Ui, path: &Path, result: Result<Shown, String>) {
+pub fn on_picture(ui: &mut Ui, path: &Path, result: Result<rune::Image, String>) {
     let Some(glance) = &mut ui.glance else { return };
     if glance.entry.path != path {
         return;
     }
     glance.content = match result {
-        Ok(Shown::Still(rgba)) => GlanceContent::Image {
-            image: ui
-                .services
-                .images()
-                .rgba(rgba.width, rgba.height, rgba.pixels),
-        },
-        Ok(Shown::Animated(apng)) => GlanceContent::Image {
-            image: ui
-                .services
-                .images()
-                .load_with_limits(apng, crate::decoder::motion_limits()),
-        },
+        Ok(image) => GlanceContent::Image { image },
         Err(e) => GlanceContent::Error(e),
     };
-    ui.services.wake();
 }
 
 fn natural_size(info: Option<&MediaInfo>, shown: &rune::Image) -> [f32; 2] {
@@ -377,10 +393,38 @@ fn ensure_player(ui: &mut Ui, entry: &Entry, audio: bool) {
         Player::file(entry.path.clone())
     };
     player.set_looping(false);
+    let (services, window) = (ui.services.clone(), ui.id);
+    player.set_waker(Arc::new(move || services.wake_window(window)));
     if !audio {
         player.set_muted(true);
     }
     glance.player = Some(player);
+}
+
+struct Settle<F: Fn(&mut Facts)> {
+    path: PathBuf,
+    stamp: Stamp,
+    clear: F,
+}
+
+impl<F: Fn(&mut Facts)> Drop for Settle<F> {
+    fn drop(&mut self) {
+        update_facts(&self.path, self.stamp, &self.clear);
+    }
+}
+
+fn keep_page(path: &Path) {
+    static KEPT: Mutex<VecDeque<PathBuf>> = Mutex::new(VecDeque::new());
+    let mut kept = KEPT.lock();
+    kept.retain(|other| other != path);
+    kept.push_back(path.to_path_buf());
+    while kept.len() > PDF_PAGES_KEPT {
+        if let Some(oldest) = kept.pop_front()
+            && let Some(facts) = facts_map().lock().get_mut(&oldest)
+        {
+            facts.page_handle = None;
+        }
+    }
 }
 
 fn ensure_media(ui: &mut Ui, entry: &Entry) {
@@ -392,31 +436,34 @@ fn ensure_media(ui: &mut Ui, entry: &Entry) {
     update_facts(&entry.path, stamp, |facts| facts.info_pending = true);
     let services = ui.services.clone();
     let path = entry.path.clone();
-    std::thread::Builder::new()
-        .name("tally-media".into())
-        .spawn(move || {
-            let probed = crate::services::guarded(|| {
-                let info = tally_core::thumbnails::media_info(&path);
-                let audio = is_audio(&info, &path);
-                update_facts(&path, stamp, |facts| {
-                    facts.info = Some(info);
-                    facts.info_pending = false;
-                });
-                services.wake();
-                if audio && let Some(artwork) = extract_artwork(&path, stamp) {
-                    update_facts(&path, stamp, |facts| facts.artwork = Some(artwork));
-                    services.wake();
-                }
+    let settled = Settle {
+        path: path.clone(),
+        stamp,
+        clear: |facts: &mut Facts| facts.info_pending = false,
+    };
+    ui.services.newest(ui.id, Lane::Media, move || {
+        let _settled = settled;
+        let probed = crate::services::guarded(|| {
+            let info = tally_core::thumbnails::media_info(&path);
+            let audio = is_audio(&info, &path);
+            update_facts(&path, stamp, |facts| {
+                facts.info = Some(info);
+                facts.info_pending = false;
             });
-            if probed.is_err() {
-                update_facts(&path, stamp, |facts| {
-                    facts.info = Some(MediaInfo::default());
-                    facts.info_pending = false;
-                });
+            services.wake();
+            if audio && let Some(artwork) = extract_artwork(&path, stamp) {
+                update_facts(&path, stamp, |facts| facts.artwork = Some(artwork));
                 services.wake();
             }
-        })
-        .ok();
+        });
+        if probed.is_err() {
+            update_facts(&path, stamp, |facts| {
+                facts.info = Some(MediaInfo::default());
+                facts.info_pending = false;
+            });
+            services.wake();
+        }
+    });
 }
 
 fn ensure_pdf_page(ui: &mut Ui, entry: &Entry, stamp: Stamp) {
@@ -432,45 +479,54 @@ fn ensure_pdf_page(ui: &mut Ui, entry: &Entry, stamp: Stamp) {
     let services = ui.services.clone();
     let path = entry.path.clone();
     let px = pdf_px(ui.window_size);
-    std::thread::Builder::new()
-        .name("tally-pdf".into())
-        .spawn(move || {
-            let rendered = crate::services::guarded(|| {
-                let result = render_pdf_page(&path, stamp, page, px);
-                let handle = result
-                    .as_ref()
-                    .ok()
-                    .map(|page_path| services.images().file_scaled(page_path, px as f32, 1.0));
-                update_facts(&path, stamp, |facts| {
-                    if facts.pdf_page != page {
-                        return;
+    let settled = Settle {
+        path: path.clone(),
+        stamp,
+        clear: move |facts: &mut Facts| facts.page_pending &= facts.pdf_page != page,
+    };
+    ui.services.newest(ui.id, Lane::Page, move || {
+        let settled = settled;
+        let rendered = crate::services::guarded(|| {
+            let result = render_pdf_page(&path, stamp, page, px);
+            let handle = result
+                .as_ref()
+                .ok()
+                .map(|page_path| services.images().file_scaled(page_path, px as f32, 1.0));
+            let mut shown = false;
+            update_facts(&path, stamp, |facts| {
+                if facts.pdf_page != page {
+                    return;
+                }
+                facts.page_pending = false;
+                match result {
+                    Ok(_) => {
+                        facts.page_handle = handle;
+                        shown = true;
+                        facts.page_error = None;
                     }
-                    facts.page_pending = false;
-                    match result {
-                        Ok(_) => {
-                            facts.page_handle = handle;
-                            facts.page_error = None;
-                        }
-                        Err(e) => {
-                            facts.page_handle = None;
-                            facts.page_error = Some(e);
-                        }
+                    Err(e) => {
+                        facts.page_handle = None;
+                        facts.page_error = Some(e);
                     }
-                });
-                services.wake();
-                let _ = render_pdf_page(&path, stamp, page + 1, px);
+                }
             });
-            if rendered.is_err() {
-                update_facts(&path, stamp, |facts| {
-                    if facts.pdf_page == page {
-                        facts.page_pending = false;
-                        facts.page_error = Some(PDF_ERROR.into());
-                    }
-                });
-                services.wake();
+            if shown {
+                keep_page(&path);
             }
-        })
-        .ok();
+            services.wake();
+        });
+        if rendered.is_err() {
+            update_facts(&path, stamp, |facts| {
+                if facts.pdf_page == page {
+                    facts.page_pending = false;
+                    facts.page_error = Some(PDF_ERROR.into());
+                }
+            });
+            services.wake();
+        }
+        drop(settled);
+        let _ = render_pdf_page(&path, stamp, page + 1, px);
+    });
 }
 
 fn pdf_page_step(ui: &mut Ui, delta: i32) -> bool {
@@ -502,7 +558,7 @@ fn pdf_page_step(ui: &mut Ui, delta: i32) -> bool {
     true
 }
 
-fn toggle_video(ui: &mut Ui) {
+fn toggle_player(ui: &mut Ui) {
     let Some(player) = ui.glance.as_mut().and_then(|glance| glance.player.as_mut()) else {
         return;
     };
@@ -512,10 +568,6 @@ fn toggle_video(ui: &mut Ui) {
         player.set_muted(false);
         player.play();
     }
-}
-
-fn toggle_audio(ui: &mut Ui) {
-    toggle_video(ui);
 }
 
 pub fn scrim_transition(k: &Kit) -> Transition {
@@ -558,30 +610,19 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
                 .flatten();
             framed(pdf_card(k, &facts, window, thumb), pdf_key)
         }
-        Kind::Video => framed(video_card(s, k, entry, &facts, window), video_key),
-        Kind::Audio => framed(audio_card(s, k, entry, &facts), audio_key),
+        Kind::Video => framed(video_card(s, k, entry, &facts, window), player_key),
+        Kind::Audio => framed(audio_card(s, k, entry, &facts), player_key),
         Kind::Image => image_view(s, k, chrome, glance, &facts, window),
         Kind::Text => match &glance.content {
-            GlanceContent::Text(content) if text_is_binary(content) => framed(
-                error_card(
-                    k,
-                    "This file looks binary and can't be shown as text".into(),
-                ),
-                gallery_key,
-            ),
-            GlanceContent::Text(content) => framed(text_card(k, content, window), gallery_key),
+            GlanceContent::Text { content, lines } => {
+                framed(text_card(k, content, *lines, window), gallery_key)
+            }
             GlanceContent::Error(message) => framed(error_card(k, message.clone()), gallery_key),
             _ => framed(spinner_card(k, "Loading file", 360.0, 200.0), gallery_key),
         },
         Kind::Other => {
             let body = match &glance.content {
-                GlanceContent::Text(content) if !text_is_binary(content) => {
-                    text_card(k, content, window)
-                }
-                GlanceContent::Text(_) => error_card(
-                    k,
-                    "This file looks binary and can't be shown as text".into(),
-                ),
+                GlanceContent::Text { content, lines } => text_card(k, content, *lines, window),
                 GlanceContent::Error(message) => error_card(k, message.clone()),
                 GlanceContent::Loading => spinner_card(k, "Loading preview", 360.0, 220.0),
                 _ => {
@@ -727,7 +768,7 @@ fn open_pill(k: &Kit, media: bool) -> El {
     };
     pill(k, "glance-open").child(
         button
-            .on_press_tx(|s: &mut Ui, _tx: &mut Tx| open_glanced(s))
+            .on_press(|s: &mut Ui, _tx: &mut Tx| open_glanced(s))
             .build(k)
             .focusable(false),
     )
@@ -741,7 +782,7 @@ fn open_glanced(s: &mut Ui) {
 }
 
 fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
-    let total = s.pane().visible_entries().count();
+    let total = s.pane().shown.order.len();
     if total < 2 {
         return row();
     }
@@ -785,21 +826,21 @@ fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
 
 pub fn step(ui: &mut Ui, delta: isize) {
     let Some(glance) = &ui.glance else { return };
-    let entries: Vec<Entry> = ui.pane().visible_entries().cloned().collect();
-    if entries.is_empty() {
+    let pane = ui.pane();
+    let Some(last) = pane.shown.order.len().checked_sub(1) else {
         return;
-    }
-    let current = entries
-        .iter()
-        .position(|entry| entry.path == glance.entry.path)
-        .unwrap_or_else(|| glance.index.min(entries.len() - 1));
-    let next = (current as isize + delta).clamp(0, entries.len() as isize - 1) as usize;
+    };
+    let current = pane
+        .visible_place(&glance.entry.path)
+        .unwrap_or(glance.index.min(last));
+    let next = current.saturating_add_signed(delta).min(last);
     if next == current {
         return;
     }
-    let entry = entries[next].clone();
+    let Some(entry) = pane.nth_visible(next).map(|i| pane.entries[i].clone()) else {
+        return;
+    };
     ui.pane_mut().select_only(entry.path.clone());
-    let request = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     ui.glance = Some(Glance {
         entry,
         index: next,
@@ -807,7 +848,7 @@ pub fn step(ui: &mut Ui, delta: isize) {
         content: GlanceContent::Loading,
         player: None,
     });
-    request_preview(ui, request);
+    request_preview(ui);
 }
 
 fn close(s: &mut Ui, tx: &mut Tx) {
@@ -857,20 +898,10 @@ fn pdf_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-fn video_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+fn player_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Enter => {
-            toggle_video(s);
-            true
-        }
-        _ => gallery_key(s, ev, tx),
-    }
-}
-
-fn audio_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    match &ev.key {
-        Key::Enter => {
-            toggle_audio(s);
+            toggle_player(s);
             true
         }
         _ => gallery_key(s, ev, tx),
@@ -879,8 +910,8 @@ fn audio_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn folder_facts(s: &Ui, entry: &Entry) -> (Option<u64>, Option<u64>) {
     let known = s.pane().folder_sizes.get(&entry.path).copied();
-    let size = entry.folder_size.or(known.and_then(|(size, _)| size));
-    let items = entry.folder_items.or(known.and_then(|(_, items)| items));
+    let size = entry.folder_size().or(known.and_then(|(size, _)| size));
+    let items = entry.folder_items().or(known.and_then(|(_, items)| items));
     (size, items)
 }
 
@@ -1006,6 +1037,55 @@ fn pdf_card(k: &Kit, facts: &Facts, window: [f32; 2], thumb: Option<&rune::Image
     body
 }
 
+fn player_controls(k: &Kit, player: &Player) -> El {
+    let duration = player.duration().filter(|d| *d > 0.0);
+    let time = player.time();
+    let label = match duration {
+        Some(duration) => format!("{} / {}", format_duration(time), format_duration(duration)),
+        None => format_duration(time),
+    };
+    let button = row()
+        .gap(10.0)
+        .items_center()
+        .child(
+            Button::new(if player.is_playing() { "Pause" } else { "Play" })
+                .variant(ButtonVariant::Ghost)
+                .on_press(toggle_player)
+                .build(k),
+        )
+        .child(text(label).font(k.ty.text_small).color(k.c.text_muted));
+    let mut controls = col().w_full().gap(8.0);
+    if let Some(duration) = duration {
+        controls = controls.child(
+            Slider::new("glance-seek", time.min(duration) as f32)
+                .label("Position")
+                .hide_label()
+                .range(0.0..=duration as f32)
+                .on_change(|s: &mut Ui, seconds, _| seek(s, seconds))
+                .build(k),
+        );
+    }
+    controls.child(button)
+}
+
+fn seek(ui: &mut Ui, seconds: f32) {
+    if let Some(player) = ui.glance.as_ref().and_then(|glance| glance.player.as_ref()) {
+        player.seek(f64::from(seconds));
+    }
+}
+
+pub fn poll(ui: &Ui, tx: &mut Tx) -> bool {
+    let playing = ui
+        .glance
+        .as_ref()
+        .and_then(|glance| glance.player.as_ref())
+        .is_some_and(Player::is_playing);
+    if playing {
+        tx.wake_after(PLAYHEAD_EVERY);
+    }
+    playing
+}
+
 fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -> El {
     let Some(player) = s.glance.as_ref().and_then(|glance| glance.player.as_ref()) else {
         return spinner_card(k, "Loading video", 420.0, 260.0);
@@ -1057,39 +1137,11 @@ fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -
             );
         }
     } else {
-        body = body.child(
-            frame
-                .on_press(|s: &mut Ui| toggle_video(s))
-                .video(player, SurfaceFit::Fit),
-        );
-        let duration = player.duration().filter(|d| *d > 0.0).unwrap_or(0.0);
-        let progress = if duration > 0.0 {
-            (player.time() / duration).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        body = body.child(Progress::new(Some(progress)).build(k));
-        let label = if duration > 0.0 {
-            format!(
-                "{} / {}",
-                format_duration(player.time()),
-                format_duration(duration)
-            )
-        } else {
-            format_duration(player.time())
-        };
-        let mut controls = row().w_full().gap(10.0).items_center();
-        controls = controls.child(
-            Button::new(if player.is_playing() { "Pause" } else { "Play" })
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut Ui| toggle_video(s))
-                .build(k),
-        );
-        controls = controls.child(text(label).font(k.ty.text_small).color(k.c.text_muted));
-        body = body.child(controls);
+        body = body.child(frame.on_press(toggle_player).video(player, SurfaceFit::Fit));
+        body = body.child(player_controls(k, player));
     }
     if let Some(info) = &facts.info {
-        let mut details = vec![entry.type_label()];
+        let mut details = vec![entry.known_type_label().unwrap_or_default()];
         if let Some(codec) = &info.codec {
             details.push(codec.to_ascii_uppercase());
         }
@@ -1159,7 +1211,7 @@ fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
         .unwrap_or_else(|| entry.name.clone());
     let artist = info
         .and_then(|info| info.artist.clone())
-        .unwrap_or_else(|| entry.type_label());
+        .unwrap_or_else(|| entry.known_type_label().unwrap_or_default());
     let art = facts
         .artwork
         .as_deref()
@@ -1215,31 +1267,7 @@ fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
                 );
             }
         } else {
-            let duration = player.duration().filter(|d| *d > 0.0).unwrap_or(0.0);
-            let progress = if duration > 0.0 {
-                (player.time() / duration).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            body = body.child(Progress::new(Some(progress)).build(k));
-            let label = if duration > 0.0 {
-                format!(
-                    "{} / {}",
-                    format_duration(player.time()),
-                    format_duration(duration)
-                )
-            } else {
-                format_duration(player.time())
-            };
-            let mut controls = row().gap(10.0).items_center();
-            controls = controls.child(
-                Button::new(if player.is_playing() { "Pause" } else { "Play" })
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Ui| toggle_audio(s))
-                    .build(k),
-            );
-            controls = controls.child(text(label).font(k.ty.text_small).color(k.c.text_muted));
-            body = body.child(controls);
+            body = body.child(player_controls(k, player));
         }
     }
     if let Some(info) = info {
@@ -1263,10 +1291,10 @@ fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
     body
 }
 
-fn text_card(k: &Kit, content: &str, window: [f32; 2]) -> El {
+fn text_card(k: &Kit, content: &rune::TextStr, lines: usize, window: [f32; 2]) -> El {
     let width = (window[0] * 0.72).clamp(360.0, 900.0);
     let max_height = (window[1] * 0.74).clamp(240.0, 700.0);
-    let lines = content.lines().count().clamp(1, TEXT_MAX_LINES);
+    let lines = lines.clamp(1, TEXT_MAX_LINES);
     let height = ((lines as f32) * 18.0 + 32.0).min(max_height).max(160.0);
     col()
         .key("glance-text-body")
@@ -1280,7 +1308,7 @@ fn text_card(k: &Kit, content: &str, window: [f32; 2]) -> El {
             stick_bottom: false,
         })
         .child(
-            text(content.to_owned())
+            text(content.clone())
                 .font(k.ty.mono)
                 .color(k.c.text_base)
                 .selectable(true)
@@ -1357,7 +1385,7 @@ fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
     if entry.is_dir_like() {
         return Kind::Folder;
     }
-    let mime = mime.or(entry.mime.as_deref()).unwrap_or_default();
+    let mime = mime.or(entry.known_mime()).unwrap_or_default();
     if mime == "application/pdf" {
         return Kind::Pdf;
     }

@@ -1,13 +1,12 @@
-use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use rune::{El, Tx, el};
 use rune_kit::Kit;
 use rune_kit::sortable::{AutoScrollConfig, compute_auto_scroll_axis};
 
-use crate::browser::{
-    GRID_PAD, GRID_ROW_GAP, GROUP_HEADER_HEIGHT, GridLayout, GridRow, LIST_INSET, build_grid_rows,
-};
+use crate::browser::{GRID_PAD, GRID_ROW_GAP, GridLayout, GridRows, LIST_INSET};
+use crate::selection::Selection;
 use crate::state::{FocusArea, Pane, Row, Ui};
 
 const THRESHOLD: f32 = 4.0;
@@ -26,7 +25,7 @@ pub struct Marquee {
     pane: u64,
     from: [f32; 2],
     to: [f32; 2],
-    base: BTreeSet<PathBuf>,
+    base: Selection,
     base_cursor: Option<PathBuf>,
     base_anchor: Option<PathBuf>,
     mode: Mode,
@@ -257,7 +256,7 @@ fn overlay(s: &Ui, pane_id: u64, k: &Kit) -> El {
 fn select(pane: &mut Pane, marquee: &Marquee, layout: Layout) {
     let rect = marquee.rect();
     let mut hits = Vec::new();
-    each_item(pane, layout, |index, item| {
+    items_within(pane, layout, rect, |index, item| {
         if overlaps(rect, item) {
             hits.push((index, item));
         }
@@ -270,18 +269,17 @@ fn select(pane: &mut Pane, marquee: &Marquee, layout: Layout) {
     };
     let anchor = nearest(marquee.from);
     let cursor = nearest(marquee.to);
+    let mut base = marquee.base.clone();
+    base.rebase(&pane.entries);
     let mut selection = match marquee.mode {
-        Mode::Replace => BTreeSet::new(),
-        Mode::Extend | Mode::Toggle => marquee.base.clone(),
+        Mode::Replace => Selection::on(&pane.entries),
+        Mode::Extend | Mode::Toggle => base.clone(),
     };
-    for path in hits
-        .iter()
-        .filter_map(|(index, _)| pane.entries.get(*index).map(|e| &e.path))
-    {
-        if marquee.mode == Mode::Toggle && marquee.base.contains(path) {
-            selection.remove(path);
+    for (index, _) in &hits {
+        if marquee.mode == Mode::Toggle && base.has(*index) {
+            selection.unmark(*index);
         } else {
-            selection.insert(path.clone());
+            selection.mark(*index);
         }
     }
     if anchor.is_some() {
@@ -293,56 +291,55 @@ fn select(pane: &mut Pane, marquee: &Marquee, layout: Layout) {
     pane.selection = selection;
 }
 
-fn each_item(pane: &Pane, layout: Layout, mut f: impl FnMut(usize, [f32; 4])) {
+fn items_within(pane: &Pane, layout: Layout, rect: [f32; 4], mut f: impl FnMut(usize, [f32; 4])) {
+    let (top, bottom) = (rect[1], rect[1] + rect[3]);
+    let mut rows = |range: Range<usize>, tile: &dyn Fn(usize) -> [f32; 4]| {
+        for (column, row) in pane.shown.rows[range].iter().enumerate() {
+            if let Row::Entry(index) = row {
+                f(*index, tile(column));
+            }
+        }
+    };
     match layout {
         Layout::List { width, row_height } => {
-            let mut y = LIST_INSET;
-            let x = LIST_INSET;
             let width = (width - LIST_INSET * 2.0).max(0.0);
-            for row in &pane.rows {
-                match row {
-                    Row::Group(_) => y += GROUP_HEADER_HEIGHT,
-                    Row::Entry(index) => {
-                        f(*index, [x, y, width, row_height]);
-                        y += row_height;
-                    }
-                }
-            }
+            GridRows::new(pane, 1).between(top, bottom, LIST_INSET, row_height, |range, y| {
+                rows(range, &|_| [LIST_INSET, y, width, row_height]);
+            });
         }
         Layout::Column { width, row_height } => {
             let width = (width - LIST_INSET * 2.0).max(0.0);
-            for (i, index) in pane.order.iter().enumerate() {
+            let first = (top / row_height).floor().max(0.0) as usize;
+            let last = (bottom / row_height).ceil().max(0.0) as usize;
+            let order = &pane.shown.order;
+            for (place, index) in order.iter().enumerate().take(last).skip(first) {
                 f(
                     *index,
-                    [LIST_INSET, i as f32 * row_height, width, row_height],
+                    [LIST_INSET, place as f32 * row_height, width, row_height],
                 );
             }
         }
         Layout::Grid(grid) => {
-            let row_height = grid.tile_h + GRID_ROW_GAP;
-            let tile = |column: usize, y: f32| {
-                let x = GRID_PAD + column as f32 * grid.cell_w + (grid.cell_w - grid.tile_w) / 2.0;
-                [x, y, grid.tile_w, grid.tile_h]
+            let start = if pane.shown.headers() > 0 {
+                0.0
+            } else {
+                GRID_PAD
             };
-            if pane.group == tally_core::entry::GroupKey::None {
-                for (i, index) in pane.order.iter().enumerate() {
-                    let y = GRID_PAD + (i / grid.columns) as f32 * row_height;
-                    f(*index, tile(i % grid.columns, y));
-                }
-                return;
-            }
-            let mut y = 0.0;
-            for row in build_grid_rows(pane, grid.columns) {
-                match row {
-                    GridRow::Group(_) => y += GROUP_HEADER_HEIGHT,
-                    GridRow::Tiles(items) => {
-                        for (column, index) in items.into_iter().enumerate() {
-                            f(index, tile(column, y));
-                        }
-                        y += row_height;
-                    }
-                }
-            }
+            let row_height = grid.tile_h + GRID_ROW_GAP;
+            GridRows::new(pane, grid.columns).between(
+                top,
+                bottom,
+                start,
+                row_height,
+                |range, y| {
+                    rows(range, &|column| {
+                        let x = GRID_PAD
+                            + column as f32 * grid.cell_w
+                            + (grid.cell_w - grid.tile_w) / 2.0;
+                        [x, y, grid.tile_w, grid.tile_h]
+                    });
+                },
+            );
         }
     }
 }
@@ -364,6 +361,9 @@ fn distance(rect: [f32; 4], point: [f32; 2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::GROUP_HEADER_HEIGHT;
+    use std::sync::Arc;
+    use tally_core::arrange::Arrangement;
     use tally_core::config::Config;
     use tally_core::entry::{Entry, GroupKey};
     use tally_core::location::Location;
@@ -374,15 +374,26 @@ mod tests {
 
     fn pane(count: usize) -> Pane {
         let mut pane = Pane::new(1, Location::local("/nowhere"), &Config::default());
-        pane.entries = (0..count)
+        let entries: Vec<_> = (0..count)
             .map(|i| Entry::from_path(format!("/nowhere/marquee-{i:04}"), false))
             .collect();
-        pane.order = (0..count).collect();
-        pane.rows = pane.order.iter().copied().map(Row::Entry).collect();
+        pane.entries = Arc::new(entries.into());
+        arrange(&mut pane, (0..count).map(Row::Entry).collect());
         pane
     }
 
-    fn marquee(from: [f32; 2], to: [f32; 2], mode: Mode, base: &BTreeSet<PathBuf>) -> Marquee {
+    fn arrange(pane: &mut Pane, rows: Vec<Row>) {
+        let order = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Entry(i) => Some(*i),
+                Row::Group(_) => None,
+            })
+            .collect();
+        pane.shown = Arc::new(Arrangement::of(&pane.entries, order, rows));
+    }
+
+    fn marquee(from: [f32; 2], to: [f32; 2], mode: Mode, base: &Selection) -> Marquee {
         Marquee {
             pane: 1,
             from,
@@ -497,7 +508,7 @@ mod tests {
         let to = view(3000.0, 14_000.0).clamp([20.0, 3000.0 + VIEWPORT[3] + 300.0]);
         select(
             &mut p,
-            &marquee(from, to, Mode::Replace, &BTreeSet::new()),
+            &marquee(from, to, Mode::Replace, &Selection::default()),
             layout,
         );
         let last = ((to[1] - LIST_INSET) / ROW) as usize;
@@ -518,7 +529,7 @@ mod tests {
         let to = [20.0, LIST_INSET + ROW * 40.0 + 4.0];
         select(
             &mut p,
-            &marquee(from, to, Mode::Replace, &BTreeSet::new()),
+            &marquee(from, to, Mode::Replace, &Selection::default()),
             layout,
         );
         assert_eq!(names(&p), (40..=300).collect::<Vec<_>>());
@@ -529,7 +540,7 @@ mod tests {
     #[test]
     fn grouped_list_headers_shift_rows_and_are_never_selected() {
         let mut p = pane(6);
-        p.rows = vec![
+        let rows = vec![
             Row::Group("A".into()),
             Row::Entry(0),
             Row::Entry(1),
@@ -540,6 +551,7 @@ mod tests {
             Row::Entry(4),
             Row::Entry(5),
         ];
+        arrange(&mut p, rows);
         let layout = Layout::List {
             width: WIDTH,
             row_height: ROW,
@@ -549,7 +561,7 @@ mod tests {
         let to = [20.0, header_b + GROUP_HEADER_HEIGHT + ROW * 2.0 + 2.0];
         select(
             &mut p,
-            &marquee(from, to, Mode::Replace, &BTreeSet::new()),
+            &marquee(from, to, Mode::Replace, &Selection::default()),
             layout,
         );
         assert_eq!(names(&p), vec![2, 3]);
@@ -577,10 +589,11 @@ mod tests {
     fn grouped_grid_selects_tiles_below_the_first_screen() {
         let mut p = pane(40);
         p.group = GroupKey::Type;
-        p.rows = vec![Row::Group("A".into())];
-        p.rows.extend((0..10).map(Row::Entry));
-        p.rows.push(Row::Group("B".into()));
-        p.rows.extend((10..40).map(Row::Entry));
+        let mut rows = vec![Row::Group("A".into())];
+        rows.extend((0..10).map(Row::Entry));
+        rows.push(Row::Group("B".into()));
+        rows.extend((10..40).map(Row::Entry));
+        arrange(&mut p, rows);
         let grid = GridLayout {
             columns: 4,
             tile_w: 96.0,
@@ -594,7 +607,7 @@ mod tests {
         let to = [WIDTH, group_b + 4.0];
         select(
             &mut p,
-            &marquee(from, to, Mode::Replace, &BTreeSet::new()),
+            &marquee(from, to, Mode::Replace, &Selection::default()),
             Layout::Grid(grid),
         );
         assert_eq!(names(&p), (10..30).collect::<Vec<_>>());
@@ -605,7 +618,7 @@ mod tests {
     #[test]
     fn column_selection_follows_sorted_order_without_inset_top() {
         let mut p = pane(300);
-        p.order.reverse();
+        arrange(&mut p, (0..300).rev().map(Row::Entry).collect());
         let layout = Layout::Column {
             width: 240.0,
             row_height: ROW,
@@ -614,7 +627,7 @@ mod tests {
         let to = [10.0, ROW * 200.0 + 2.0];
         select(
             &mut p,
-            &marquee(from, to, Mode::Replace, &BTreeSet::new()),
+            &marquee(from, to, Mode::Replace, &Selection::default()),
             layout,
         );
         assert_eq!(names(&p), (99..=298).collect::<Vec<_>>());
@@ -632,6 +645,7 @@ mod runtime_tests {
     use crate::state::Ui;
 
     const SIZE: (f32, f32) = (1280.0, 800.0);
+    const LISTING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     const FRAME: f64 = 1.0 / 60.0;
 
     fn runtime(dir: &tempfile::TempDir, view: ViewMode) -> Runtime<Ui> {
@@ -645,7 +659,7 @@ mod runtime_tests {
         let listing = tally_core::listing::list(&ui.pane().location, Default::default());
         let pane = ui.pane_mut();
         pane.view = view;
-        pane.apply_listing(listing, &config);
+        pane.apply_listing(listing, Default::default(), &config);
         pane.clear_selection();
         let mut rt = Runtime::new(ui, crate::view::view, SIZE, Env::new(true, 1.0));
         rt.frame(0.0);
@@ -664,7 +678,8 @@ mod runtime_tests {
 
     fn position(rt: &Runtime<Ui>, path: &Option<std::path::PathBuf>) -> usize {
         let pane = rt.state.pane();
-        pane.order
+        pane.shown
+            .order
             .iter()
             .position(|i| Some(&pane.entries[*i].path) == path.as_ref())
             .expect("cursor in listing")
@@ -700,6 +715,45 @@ mod runtime_tests {
     }
 
     #[test]
+    fn a_refresh_keeps_the_scroll_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir, ViewMode::List);
+        rt.poll = Some(crate::runtime::poll);
+        rt.update(|s, _| s.reload_current());
+        let mut now = settle(&mut rt, FRAME);
+        let [x, y, w, h] = viewport(&rt);
+        rt.wheel(x + w / 2.0, y + h / 2.0, -400.0);
+        now = hold(&mut rt, now, 0.5);
+        let names = |rt: &Runtime<Ui>| -> Vec<_> {
+            rt.elements()
+                .into_iter()
+                .filter(|e| e.role == "option" && e.rect[1] >= y && e.rect[1] < y + h)
+                .filter_map(|e| Some((e.label?, e.rect[1].to_bits())))
+                .collect()
+        };
+        let before = names(&rt);
+        assert!(!before.is_empty());
+        rt.update(|s, _| s.reload_current());
+        now = settle(&mut rt, now);
+        hold(&mut rt, now, 0.5);
+        assert_eq!(names(&rt), before);
+    }
+
+    fn settle(rt: &mut Runtime<Ui>, mut now: f64) -> f64 {
+        let deadline = std::time::Instant::now() + LISTING_WAIT;
+        while rt.state.pane().loading {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listing never arrived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            now += FRAME;
+            rt.frame(now);
+        }
+        now
+    }
+
+    #[test]
     fn grid_marquee_scrolls_and_selects_past_the_first_screen() {
         let dir = tempfile::tempdir().unwrap();
         let mut rt = runtime(&dir, ViewMode::Grid);
@@ -729,7 +783,7 @@ mod runtime_tests {
     fn escape_restores_the_selection_from_before_the_drag() {
         let dir = tempfile::tempdir().unwrap();
         let mut rt = runtime(&dir, ViewMode::Grid);
-        let first = rt.state.pane().entries[rt.state.pane().order[3]]
+        let first = rt.state.pane().entries[rt.state.pane().shown.order[3]]
             .path
             .clone();
         rt.state.pane_mut().select_only(first.clone());

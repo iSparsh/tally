@@ -107,8 +107,9 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
         let child = children.child(&info);
         let mut entry = Entry::unlisted(PathBuf::from(child.uri().as_str()));
         entry.remote_version = Some(Box::new(Version::from_info(&info)));
-        entry.raw_name = info.name().into_os_string();
-        entry.name = entry.raw_name.to_string_lossy().into_owned();
+        let name = info.name().into_os_string();
+        entry.name = name.to_string_lossy().into_owned();
+        entry.raw_name = name.to_str().is_none().then(|| name.into());
         entry.kind = match info.file_type() {
             gio::FileType::Directory => EntryKind::Dir,
             gio::FileType::SymbolicLink => EntryKind::Symlink,
@@ -116,9 +117,10 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
             _ => EntryKind::Other,
         };
         entry.size = info.attribute_uint64("standard::size");
-        entry.mime = info
-            .attribute_string("standard::content-type")
-            .map(|mime| mime.to_string());
+        entry.set_mime(
+            info.attribute_string("standard::content-type")
+                .map(|mime| mime.to_string()),
+        );
         if info.has_attribute("standard::symlink-target") {
             entry.link_target = info.symlink_target();
         }

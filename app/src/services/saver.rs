@@ -1,0 +1,153 @@
+use super::*;
+use crossbeam_channel::Receiver;
+
+const SETTLE: Duration = Duration::from_millis(80);
+const CHECK_EVERY: Duration = Duration::from_millis(500);
+const FLUSH_LIMIT: Duration = Duration::from_secs(3);
+
+pub(super) enum Save {
+    State,
+    Config,
+    Reload,
+    Flush(Sender<()>),
+}
+
+pub(super) struct Saver {
+    queue: Sender<Save>,
+    seen: Mutex<Option<SystemTime>>,
+    checked: Mutex<Instant>,
+    unsaved: AtomicU64,
+}
+
+impl Saver {
+    pub(super) fn new() -> (Self, Receiver<Save>) {
+        let (queue, requests) = unbounded();
+        let saver = Self {
+            queue,
+            seen: Mutex::new(config_mtime()),
+            checked: Mutex::new(Instant::now()),
+            unsaved: AtomicU64::new(0),
+        };
+        (saver, requests)
+    }
+}
+
+fn config_mtime() -> Option<SystemTime> {
+    std::fs::metadata(Config::path())
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+impl Services {
+    pub fn config(&self) -> Arc<Config> {
+        self.check_config();
+        self.config.read().clone()
+    }
+
+    pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
+        let before = self.config.read().thumbnails.clone();
+        self.update_config_silent(f);
+        self.save_config();
+        if before != self.config.read().thumbnails {
+            self.wake();
+        }
+    }
+
+    pub fn update_config_silent(&self, f: impl FnOnce(&mut Config)) {
+        self.saver.unsaved.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self.config.write();
+        let mut next = (**guard).clone();
+        f(&mut next);
+        *guard = Arc::new(next);
+    }
+
+    pub fn save_config(&self) {
+        let _ = self.saver.queue.send(Save::Config);
+    }
+
+    pub fn save_state(&self) {
+        let _ = self.saver.queue.send(Save::State);
+    }
+
+    pub fn flush_saves(&self) {
+        let (done, saved) = crossbeam_channel::bounded(1);
+        if self.saver.queue.send(Save::Flush(done)).is_ok() {
+            let _ = saved.recv_timeout(FLUSH_LIMIT);
+        }
+    }
+
+    fn check_config(&self) {
+        let mut checked = self.saver.checked.lock();
+        if checked.elapsed() >= CHECK_EVERY {
+            *checked = Instant::now();
+            let _ = self.saver.queue.send(Save::Reload);
+        }
+    }
+
+    pub(super) fn run_saver(&self, requests: Receiver<Save>) {
+        while let Ok(first) = requests.recv() {
+            let mut waiting = Vec::new();
+            let (mut state, mut config, mut reload) = (false, false, false);
+            let mut note = |save| match save {
+                Save::State => state = true,
+                Save::Config => config = true,
+                Save::Reload => reload = true,
+                Save::Flush(done) => waiting.push(done),
+            };
+            let hurried = matches!(first, Save::Flush(_) | Save::Reload);
+            note(first);
+            if !hurried {
+                let deadline = Instant::now() + SETTLE;
+                while let Ok(next) = requests.recv_deadline(deadline) {
+                    let flush = matches!(next, Save::Flush(_));
+                    note(next);
+                    if flush {
+                        break;
+                    }
+                }
+            }
+            requests.try_iter().for_each(&mut note);
+            if state {
+                let snapshot = self.state.lock().clone();
+                snapshot.save();
+            }
+            if config {
+                self.write_config();
+            }
+            if reload {
+                self.reload_config();
+            }
+            for done in waiting {
+                let _ = done.send(());
+            }
+        }
+    }
+
+    fn write_config(&self) {
+        let pending = self.saver.unsaved.load(Ordering::Acquire);
+        let config = self.config.read().clone();
+        if let Err(error) = config.save() {
+            tracing::error!("saving settings: {error:#}");
+        }
+        *self.saver.seen.lock() = config_mtime();
+        self.saver.unsaved.fetch_sub(pending, Ordering::AcqRel);
+    }
+
+    fn reload_config(&self) {
+        let current = config_mtime();
+        if current == *self.saver.seen.lock() {
+            return;
+        }
+        let loaded = Config::load();
+        if loaded.error.is_some() {
+            return;
+        }
+        let mut config = self.config.write();
+        if self.saver.unsaved.load(Ordering::Acquire) == 0 {
+            *config = Arc::new(loaded.config);
+            *self.saver.seen.lock() = current;
+            drop(config);
+            self.wake();
+        }
+    }
+}

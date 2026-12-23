@@ -66,7 +66,7 @@ impl FocusHarness {
                 pane.view = ViewMode::List;
                 pane.generation += 1;
                 let listing = tally_core::listing::list(&pane.location, Default::default());
-                pane.apply_listing(listing, &config);
+                pane.apply_listing(listing, Default::default(), &config);
                 let first = pane.visible_entries().next().map(|e| e.path.clone());
                 if let Some(first) = first {
                     pane.select_only(first);
@@ -152,7 +152,7 @@ impl FocusHarness {
             id: pane.id,
             cursor: pane.cursor.clone(),
             anchor: pane.anchor.clone(),
-            selection: pane.selection.clone(),
+            selection: pane.selection.iter().cloned().collect(),
         };
         [
             snap(&self.rt.state.tabs[0].panes[0]),
@@ -177,9 +177,11 @@ impl FocusHarness {
             .panes
             .iter()
             .flat_map(|pane| {
-                pane.selection
-                    .iter()
-                    .map(|path| format!("e{}", path.to_string_lossy()))
+                pane.selection.iter().map(|path| {
+                    crate::row_key::RowKey::entry(tally_core::listing::path_key(path))
+                        .as_str()
+                        .to_owned()
+                })
             })
             .collect()
     }

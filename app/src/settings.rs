@@ -2001,12 +2001,7 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             .child(
                 Button::new("Open config.toml")
                     .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Ui| {
-                        let path = s.services.config_path();
-                        let _ = tally_core::xdg::open_default(
-                            path.parent().unwrap_or(std::path::Path::new("/")),
-                        );
-                    })
+                    .on_press(crate::actions::open_config_folder)
                     .build(k),
             )
             .child(

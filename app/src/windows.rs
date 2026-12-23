@@ -3,12 +3,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rune::{AppSpec, TransientParent, WindowSpec};
 
 use crate::services::Services;
-use crate::state::Ui;
+use crate::state::{Leaving, Ui};
 
 pub fn spec() -> AppSpec<Ui> {
-    let appearance = tally_core::config::Config::load().config.appearance;
+    let config = Services::global().config();
+    let appearance = &config.appearance;
     AppSpec {
-        title: "Tally",
+        title: "Tally".into(),
         size: (appearance.window_width, appearance.window_height),
         min_size: Some((560.0, 380.0)),
         init: || Ui::new(None, None),
@@ -79,13 +80,68 @@ pub fn close_window(s: &mut Ui, tx: &mut rune::Tx) {
     let chooser = s.chooser_request.take();
     if chooser.is_none() {
         crate::actions::save_layout(s);
+        if s.services.window_working(s.id) {
+            match s.services.other_window(s.id) {
+                Some(other) => hand_over(s, other),
+                None => return step_away(s),
+            }
+        }
     }
     s.services.registry.remove(s.id);
     s.services.detach(s.id);
     if let Some(request) = chooser {
         s.services.release_chooser(request);
     }
-    if s.services.registry.list().is_empty() && !s.services.chooser_open() {
+    if s.services.registry.ids().is_empty() && !s.services.chooser_open() {
+        tx.quit();
+    }
+    s.services.wake();
+}
+
+fn hand_over(s: &mut Ui, other: u64) {
+    let jobs = s.jobs.extract_if(.., |job| job.running).collect();
+    let questions = std::mem::take(&mut s.conflicts);
+    s.services
+        .hand_over(s.id, other, jobs, questions, s.conflict_default.take());
+}
+
+fn step_away(s: &mut Ui) {
+    s.away = true;
+    s.leaving = None;
+    s.services.away.store(true, Ordering::Release);
+    if let Some((title, detail)) = crate::operations_ui::background_notice(s) {
+        s.services.call_back(s.id, title, detail);
+    }
+}
+
+pub fn come_back(s: &mut Ui) {
+    s.away = false;
+    s.services.away.store(false, Ordering::Release);
+    s.services.show_window(s.id);
+}
+
+pub fn poll(s: &mut Ui, tx: &mut rune::Tx) {
+    match s.leaving {
+        Some(Leaving::Stopping) if !s.services.working() => return tx.quit(),
+        Some(Leaving::Background) if s.services.other_window(s.id).is_none() => {
+            s.leaving = None;
+            return tx.close_window();
+        }
+        _ => (),
+    }
+    if !s.away {
+        return;
+    }
+    if let Some(other) = s.services.other_window(s.id) {
+        hand_over(s, other);
+    } else if s.services.working() {
+        return;
+    }
+    s.away = false;
+    s.services.away.store(false, Ordering::Release);
+    s.services.registry.remove(s.id);
+    s.services.detach(s.id);
+    if s.services.registry.ids().is_empty() && !s.services.chooser_open() {
         tx.quit();
     }
 }
