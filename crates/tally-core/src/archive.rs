@@ -44,6 +44,7 @@ const PASSWORD_NEEDED: &str = "This archive needs a password";
 const CATALOGS_KEPT: usize = 16;
 const TEMP_PREFIX: &str = "tally-extract";
 const TEMP_MEMBER_PREFIX: &str = "member";
+const NAMED_DIR: &str = ".tally-named";
 const NOTED_ENTRIES: usize = 64;
 const NOTED_BYTES: u64 = 16 << 20;
 const COPY_CHUNK: usize = 64 * 1024;
@@ -879,6 +880,7 @@ struct Extractor<'a> {
     written: HashSet<PathBuf>,
     links: Vec<(PathBuf, PathBuf)>,
     folders: Vec<(PathBuf, u32, Option<SystemTime>)>,
+    named: HashMap<PathBuf, PathBuf>,
     at: usize,
     reached: usize,
     noted: (usize, u64),
@@ -917,12 +919,42 @@ impl<'a> Extractor<'a> {
             written: Default::default(),
             links: Vec::new(),
             folders: Vec::new(),
+            named: HashMap::new(),
             at: 0,
             reached: ctx.earlier().reached,
             noted: (0, 0),
             total_items: 0,
             total_bytes: 0,
         })
+    }
+
+    fn name_as(&mut self, named: &[(String, String)]) -> Result<()> {
+        for (member, name) in named {
+            let name = safe_relative(name)?;
+            if name.components().count() != 1 {
+                bail!("the archive contains an unsafe path");
+            }
+            self.named.insert(safe_relative(member)?, name);
+        }
+        Ok(())
+    }
+
+    fn placed(&self, relative: PathBuf) -> PathBuf {
+        if self.named.is_empty() {
+            return relative;
+        }
+        relative
+            .ancestors()
+            .find_map(|folder| {
+                let name = self.named.get(folder)?;
+                let rest = relative.strip_prefix(folder).ok()?;
+                Some(if rest.as_os_str().is_empty() {
+                    name.clone()
+                } else {
+                    name.join(rest)
+                })
+            })
+            .unwrap_or(relative)
     }
 
     fn tell(&self, current: PathBuf, more: u64) {
@@ -1137,7 +1169,7 @@ impl<'a> Extractor<'a> {
     }
 
     fn hardlink(&mut self, relative: &Path, target: &Path) -> Result<()> {
-        let source_relative = safe_relative_path(target)?;
+        let source_relative = self.placed(safe_relative_path(target)?);
         if !self.written.contains(&source_relative) {
             bail!("the archive links to a file it does not contain");
         }
@@ -1295,7 +1327,7 @@ fn extract_zip(
         let enclosed = entry
             .enclosed_name()
             .context("the archive contains an unsafe path")?;
-        let relative = safe_relative(&enclosed.to_string_lossy())?;
+        let relative = x.placed(safe_relative(&enclosed.to_string_lossy())?);
         if relative.as_os_str().is_empty() {
             continue;
         }
@@ -1363,7 +1395,7 @@ fn extract_tar(
         if !selected.contains(&normalize_member(&raw)) {
             continue;
         }
-        let relative = safe_relative_path(&raw_path)?;
+        let relative = x.placed(safe_relative_path(&raw_path)?);
         if relative.as_os_str().is_empty() {
             continue;
         }
@@ -1424,7 +1456,7 @@ fn extract_stream(catalog: &Catalog, limits: &ExtractLimits, x: &mut Extractor) 
         limits.time,
     )?;
     let name = name_without_suffix(&catalog.source);
-    let relative = safe_relative(&name)?;
+    let relative = x.placed(safe_relative(&name)?);
     x.budget.take_entry()?;
     let meta = FileMeta {
         mode: DEFAULT_FILE_MODE,
@@ -1695,9 +1727,25 @@ fn extract_seven(
 }
 
 fn settle_seven(staging: &Staging, x: &mut Extractor) -> Result<()> {
+    let before = (x.report.items, x.report.bytes);
     clean_staging(&staging.path, x)?;
     let mut created = Vec::new();
-    merge_into(&staging.path, &x.dest_fd, &x.dest, true, &mut created)?;
+    let mut from = staging.path.clone();
+    if !x.named.is_empty() {
+        from.push(NAMED_DIR);
+        fs::create_dir_all(&from)?;
+        for (member, name) in &x.named {
+            match fs::rename(staging.path.join(member), from.join(name)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+    }
+    if !x.named.is_empty() {
+        (x.report.items, x.report.bytes) = before;
+        clean_staging(&from, x)?;
+    }
+    merge_into(&from, &x.dest_fd, &x.dest, true, &mut created)?;
     x.report.created.extend(created);
     Ok(())
 }
@@ -1710,14 +1758,25 @@ pub fn extract(
     ctx: &OpContext,
 ) -> Result<OpReport> {
     let catalog = catalog_with_password(path, password)?;
-    extract_into(
-        &catalog,
-        members,
-        dest,
-        password,
-        ctx,
-        &ExtractLimits::default(),
-    )
+    let limits = ExtractLimits::default();
+    extract_into(&catalog, members, dest, password, ctx, &limits)
+}
+
+pub fn extract_named(
+    path: &Path,
+    named: &[(String, String)],
+    dest: &Path,
+    password: Option<&str>,
+    ctx: &OpContext,
+) -> Result<OpReport> {
+    let catalog = catalog_with_password(path, password)?;
+    let limits = ExtractLimits::default();
+    unpack(&catalog, Wanted::Named(named), dest, password, ctx, &limits)
+}
+
+enum Wanted<'a> {
+    Members(Option<&'a [String]>),
+    Named(&'a [(String, String)]),
 }
 
 fn extract_into(
@@ -1728,6 +1787,26 @@ fn extract_into(
     ctx: &OpContext,
     limits: &ExtractLimits,
 ) -> Result<OpReport> {
+    let wanted = Wanted::Members(members);
+    unpack(catalog, wanted, dest, password, ctx, limits)
+}
+
+fn unpack(
+    catalog: &Catalog,
+    wanted: Wanted,
+    dest: &Path,
+    password: Option<&str>,
+    ctx: &OpContext,
+    limits: &ExtractLimits,
+) -> Result<OpReport> {
+    let chosen: Vec<String>;
+    let (members, named) = match wanted {
+        Wanted::Members(members) => (members, &[][..]),
+        Wanted::Named(named) => {
+            chosen = named.iter().map(|(member, _)| member.clone()).collect();
+            (Some(&chosen[..]), named)
+        }
+    };
     let start = Instant::now();
     let selected = selected_set(catalog, members);
     let sealed = catalog
@@ -1739,6 +1818,7 @@ fn extract_into(
     }
     let existed = dest.exists();
     let mut x = Extractor::new(dest, limits, ctx)?;
+    x.name_as(named)?;
     x.total_items = selected.len() as u64;
     x.total_bytes = catalog
         .members
@@ -2262,6 +2342,68 @@ mod seven_tests {
         assert!(status.success());
         let catalog = catalog(&archive).unwrap();
         assert!(catalog.members.iter().any(|m| m.path == "src" && m.is_dir));
+    }
+
+    #[test]
+    fn chosen_items_land_under_the_names_they_were_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        fs::create_dir_all(pack.join("deep/box")).unwrap();
+        fs::write(pack.join("deep/box/one.txt"), "one").unwrap();
+        fs::write(pack.join("deep/two.txt"), "two").unwrap();
+        fs::write(pack.join("left.txt"), "left").unwrap();
+        std::os::unix::fs::symlink("two.txt", pack.join("deep/near")).unwrap();
+        std::os::unix::fs::symlink("../left.txt", pack.join("deep/far")).unwrap();
+        let named = [
+            ("pack/deep/box", "box (2)"),
+            ("pack/deep/two.txt", "two.txt"),
+            ("pack/deep/near", "near"),
+            ("pack/deep/far", "far"),
+        ]
+        .map(|(member, name)| (member.to_owned(), name.to_owned()));
+        for format in [
+            ArchiveFormat::Zip,
+            ArchiveFormat::Tar,
+            ArchiveFormat::SevenZip,
+        ] {
+            if format == ArchiveFormat::SevenZip && seven_tool().is_none() {
+                continue;
+            }
+            let archive = dir.path().join(format!("out.{}", format.label()));
+            let ctx = OpContext::default();
+            create(
+                std::slice::from_ref(&pack),
+                &archive,
+                format,
+                Compression::Fast,
+                None,
+                &ctx,
+            )
+            .unwrap();
+            let dest = dir.path().join(format!("to-{}", format.label()));
+            fs::create_dir_all(dest.join("box")).unwrap();
+            fs::write(dest.join("box/mine.txt"), "mine").unwrap();
+            let report = extract_named(&archive, &named, &dest, None, &ctx).unwrap();
+            let mut found: Vec<_> = fs::read_dir(&dest)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            found.retain(|name| name != "far");
+            found.sort();
+            assert!(!dest.join("far").is_symlink(), "{format:?}");
+            assert_eq!(
+                found,
+                ["box", "box (2)", "near", "two.txt"],
+                "{format:?}: {:?}",
+                report.failed
+            );
+            assert_eq!(
+                fs::read_to_string(dest.join("box (2)/one.txt")).unwrap(),
+                "one"
+            );
+            assert_eq!(fs::read_to_string(dest.join("near")).unwrap(), "two");
+            assert_eq!(fs::read_dir(dest.join("box")).unwrap().count(), 1);
+        }
     }
 
     #[test]

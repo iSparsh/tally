@@ -2566,16 +2566,21 @@ pub fn unique_path(wanted: &Path) -> PathBuf {
 }
 
 fn unique_target(wanted: &Path, directory: bool) -> PathBuf {
-    if wanted.symlink_metadata().is_err() {
+    unused(wanted, directory, |path| path.symlink_metadata().is_ok())
+}
+
+pub fn unused_path(wanted: &Path, used: impl Fn(&Path) -> bool) -> PathBuf {
+    unused(wanted, false, used)
+}
+
+fn unused(wanted: &Path, directory: bool, used: impl Fn(&Path) -> bool) -> PathBuf {
+    if !used(wanted) {
         return wanted.to_path_buf();
     }
-    for i in 2.. {
-        let candidate = wanted.with_file_name(duplicate_name(wanted, directory, i));
-        if candidate.symlink_metadata().is_err() {
-            return candidate;
-        }
-    }
-    wanted.to_path_buf()
+    (2..)
+        .map(|i| wanted.with_file_name(duplicate_name(wanted, directory, i)))
+        .find(|candidate| !used(candidate))
+        .unwrap_or_else(|| wanted.to_path_buf())
 }
 
 #[derive(Clone, Copy, Default)]

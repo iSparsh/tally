@@ -145,6 +145,7 @@ fn packing(work: &str, here: &Path, there: &Path) -> Task {
         Task::Extract {
             archive,
             members: None,
+            named: Vec::new(),
             dest: there.join("out"),
             password: None,
         }

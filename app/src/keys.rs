@@ -1543,6 +1543,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn files_dropped_from_an_archive_are_unpacked_beside_what_is_there() {
+        let mut f = Fixture::new(&[]);
+        let Location::Archive(archive) = archived(&f) else {
+            unreachable!()
+        };
+        let source = archive.source;
+        let dest = f.path("Out");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("one.txt"), "mine").unwrap();
+        let picked = ["one.txt", "two.txt"].map(|name| source.join("Notes").join(name));
+        let to = dest.clone();
+        f.rt.update(|s, tx| crate::actions::drop_into(s, to, &picked, tx));
+        until(&mut f, |s| {
+            s.jobs.len() == 1 && s.jobs.iter().all(|job| !job.running)
+        });
+        let read = |name: &str| std::fs::read_to_string(dest.join(name)).unwrap();
+        assert_eq!(read("one.txt"), "mine");
+        assert_eq!(read("one (2).txt"), "first");
+        assert_eq!(read("two.txt"), "second");
+        assert!(source.is_file());
+    }
+
+    #[test]
     fn extract_all_ignores_the_selection() {
         let mut f = Fixture::new(&[]);
         std::fs::write(f.path("loose.txt"), "loose").unwrap();

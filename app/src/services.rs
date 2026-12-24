@@ -208,6 +208,7 @@ pub enum OpEvent {
     Password {
         archive: PathBuf,
         members: Option<Vec<String>>,
+        named: Vec<(String, String)>,
         dest: PathBuf,
         wrong: bool,
     },
@@ -2158,6 +2159,7 @@ impl Services {
             && let Operation::Extract {
                 archive,
                 members,
+                named,
                 dest,
                 password,
             } = &operation
@@ -2168,6 +2170,7 @@ impl Services {
                 OpEvent::Password {
                     archive: archive.clone(),
                     members: members.clone(),
+                    named: named.clone(),
                     dest: dest.clone(),
                     wrong: password.is_some(),
                 },

@@ -726,6 +726,7 @@ fn handle_event(
             OpEvent::Password {
                 archive,
                 members,
+                named,
                 dest,
                 wrong,
             } => {
@@ -734,6 +735,7 @@ fn handle_event(
                         action: crate::state::PendingArchive::Extract {
                             archive,
                             members,
+                            named,
                             dest,
                         },
                         edit: rune::TextEdit::new(""),
@@ -803,7 +805,7 @@ fn handle_event(
                     });
                     tx.wake_after(STATUS_NOTE_TTL);
                 }
-                actions::refresh(s);
+                actions::refresh_after_job(s);
                 actions::refresh_around(s, &report);
             }
         },

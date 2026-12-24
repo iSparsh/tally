@@ -115,6 +115,8 @@ pub enum Task {
         #[serde(with = "written")]
         archive: PathBuf,
         members: Option<Vec<String>>,
+        #[serde(default)]
+        named: Vec<(String, String)>,
         #[serde(with = "written")]
         dest: PathBuf,
         #[serde(skip)]
@@ -333,15 +335,17 @@ impl Task {
             Self::Extract {
                 archive,
                 members,
+                named,
                 dest,
                 password,
-            } => archive::extract(
-                &archive,
-                members.as_deref(),
-                &dest,
-                password.as_deref(),
-                ctx,
-            )
+            } => {
+                let password = password.as_deref();
+                if named.is_empty() {
+                    archive::extract(&archive, members.as_deref(), &dest, password, ctx)
+                } else {
+                    archive::extract_named(&archive, &named, &dest, password, ctx)
+                }
+            }
             .unwrap_or_else(|error| archive::stopped_report(&error, archive, &dest)),
             Self::History { action, direction } => match direction {
                 HistoryDirection::Undo => action.reverse_with(ctx),

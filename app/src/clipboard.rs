@@ -275,6 +275,19 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
 }
 
 fn paste_files(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) {
+    let Some(dest) = ui.pane().location.transfer_destination() else {
+        actions::toast(ui, "Paste needs a folder", None);
+        return;
+    };
+    if paths.iter().any(|path| actions::maybe_archived(path)) {
+        return actions::unpack_archived(ui, paths, dest, move |ui, paths, dest| {
+            paste_plain(ui, paths, dest, cut);
+        });
+    }
+    paste_plain(ui, paths, dest, cut);
+}
+
+fn paste_plain(ui: &mut Ui, paths: Vec<PathBuf>, dest: PathBuf, cut: bool) {
     let mut state = CLIP.lock();
     let owned = state.as_mut().filter(|c| {
         cut && c.cut && c.paths.len() == paths.len() && paths.iter().all(|p| c.paths.contains(p))
@@ -282,9 +295,9 @@ fn paste_files(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) {
     if owned.as_ref().is_some_and(|c| c.paste.is_some()) {
         return;
     }
-    let job = actions::paste_paths(ui, paths, cut);
+    let job = actions::paste_paths(ui, paths, dest, cut);
     if let Some(clip) = owned {
-        clip.paste = job;
+        clip.paste = Some(job);
     }
 }
 

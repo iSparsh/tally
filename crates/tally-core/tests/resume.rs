@@ -372,6 +372,7 @@ impl Album {
         Task::Extract {
             archive: self.here.path().join(name),
             members: None,
+            named: Vec::new(),
             dest: self.here.path().join("out"),
             password: password.map(Into::into),
         }

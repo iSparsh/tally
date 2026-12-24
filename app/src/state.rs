@@ -1388,6 +1388,7 @@ pub enum PendingArchive {
     Extract {
         archive: PathBuf,
         members: Option<Vec<String>>,
+        named: Vec<(String, String)>,
         dest: PathBuf,
     },
     Browse {

@@ -315,7 +315,7 @@ fn open_file(ui: &mut Ui, path: &Path) {
         move || {
             tally_core::xdg::open_default(&target).map_err(|e| ("Could not open", "Open", e))?;
             services.track_open(&target);
-            if remember {
+            if remember && archive::opened_from(&target).is_none() {
                 tally_core::recent::add(&target)
                     .map_err(|e| ("Could not update recent files", "Recent", e))?;
             }
@@ -574,11 +574,7 @@ pub fn copy_selection_tx(ui: &mut Ui, cut: bool, tx: &mut Tx) {
     crate::clipboard::copy(ui, cut, tx);
 }
 
-pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) -> Option<u64> {
-    let Some(dest) = ui.pane().location.transfer_destination() else {
-        toast(ui, "Paste needs a folder", None);
-        return None;
-    };
+pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, dest: PathBuf, cut: bool) -> u64 {
     let op = if cut {
         Operation::Move { paths, dest }
     } else {
@@ -587,12 +583,22 @@ pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, cut: bool) -> Option<u64> {
     let label = if cut { "Move" } else { "Copy" };
     let id = ui.services.submit_operation(ui.id, op);
     track_job(ui, id, label);
-    Some(id)
+    id
 }
 
 pub fn refresh(ui: &mut Ui) {
     ui.pane_mut().folder_sizes.clear();
     ui.reload_current();
+    ui.services.refresh_places();
+}
+
+pub fn refresh_after_job(ui: &mut Ui) {
+    let Some(search) = &mut ui.pane_mut().search else {
+        return refresh(ui);
+    };
+    search.interrupted = true;
+    ui.pane_mut().folder_sizes.clear();
+    run_search(ui);
     ui.services.refresh_places();
 }
 
@@ -890,11 +896,94 @@ fn extract_beside(
                 Operation::Extract {
                     archive,
                     members,
+                    named: Vec::new(),
                     dest,
                     password,
                 },
             );
             track_job(ui, id, "Extract");
+        },
+    );
+}
+
+struct Unpack {
+    archive: PathBuf,
+    named: Vec<(String, String)>,
+}
+
+pub fn maybe_archived(path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|folder| archive::format_for(folder).is_some())
+}
+
+fn sort_archived(paths: Vec<PathBuf>, dest: &Path) -> (Vec<Unpack>, Vec<PathBuf>) {
+    let mut unpacks: Vec<Unpack> = Vec::new();
+    let mut plain = Vec::new();
+    let mut taken = std::collections::HashSet::new();
+    for path in paths {
+        let archive = path
+            .ancestors()
+            .skip(1)
+            .find(|folder| archive::format_for(folder).is_some() && folder.is_file());
+        let (Some(archive), Some(name)) = (archive, path.file_name()) else {
+            plain.push(path);
+            continue;
+        };
+        let member = path.strip_prefix(archive).unwrap_or(&path);
+        let member = member.to_string_lossy().into_owned();
+        let target = tally_core::operations::unused_path(&dest.join(name), |path| {
+            taken.contains(path) || path.symlink_metadata().is_ok()
+        });
+        let name = target.file_name().unwrap_or(name).to_string_lossy();
+        let named = (member, name.into_owned());
+        match unpacks.iter_mut().find(|unpack| unpack.archive == archive) {
+            Some(unpack) => unpack.named.push(named),
+            None => unpacks.push(Unpack {
+                archive: archive.to_path_buf(),
+                named: vec![named],
+            }),
+        }
+        taken.insert(target);
+    }
+    (unpacks, plain)
+}
+
+pub fn unpack_archived(
+    ui: &mut Ui,
+    paths: Vec<PathBuf>,
+    dest: PathBuf,
+    rest: impl FnOnce(&mut Ui, Vec<PathBuf>, PathBuf) + Send + 'static,
+) {
+    ui.services.offload(
+        ui.id,
+        move || {
+            let (unpacks, plain) = sort_archived(paths, &dest);
+            (unpacks, plain, dest)
+        },
+        move |ui, _, (unpacks, plain, dest)| {
+            for Unpack { archive, named } in unpacks {
+                let password = ui
+                    .tabs
+                    .iter()
+                    .flat_map(|tab| &tab.panes)
+                    .find(|pane| matches!(&pane.location, Location::Archive(a) if a.source == archive))
+                    .and_then(|pane| pane.archive_password.clone());
+                let id = ui.services.submit_operation(
+                    ui.id,
+                    Operation::Extract {
+                        archive,
+                        members: None,
+                        named,
+                        dest: dest.clone(),
+                        password,
+                    },
+                );
+                track_job(ui, id, "Extract");
+            }
+            if !plain.is_empty() {
+                rest(ui, plain, dest);
+            }
         },
     );
 }
@@ -2098,11 +2187,13 @@ pub fn confirm_archive_password(ui: &mut Ui) {
         PendingArchive::Extract {
             archive,
             members,
+            named,
             dest,
         } => {
             let pending = Operation::Extract {
                 archive: archive.clone(),
                 members: members.clone(),
+                named: named.clone(),
                 dest: dest.clone(),
                 password: Some(password),
             };
@@ -2282,6 +2373,15 @@ fn place_files(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], asked: Option<rune
 }
 
 fn transfer(ui: &mut Ui, kind: rune::DragOperation, dest: PathBuf, files: Vec<PathBuf>) {
+    if files.iter().any(|path| maybe_archived(path)) {
+        return unpack_archived(ui, files, dest, move |ui, files, dest| {
+            transfer_plain(ui, kind, dest, files);
+        });
+    }
+    transfer_plain(ui, kind, dest, files);
+}
+
+fn transfer_plain(ui: &mut Ui, kind: rune::DragOperation, dest: PathBuf, files: Vec<PathBuf>) {
     use rune::DragOperation;
     let (operation, label) = match kind {
         DragOperation::Move => (Operation::Move { paths: files, dest }, "Move"),
@@ -2334,13 +2434,12 @@ pub fn confirm_drop(ui: &mut Ui, copy: bool) {
     let paths = paths.clone();
     let dest = dest.clone();
     ui.dialog = None;
-    let op = if copy {
-        Operation::Copy { paths, dest }
+    let kind = if copy {
+        rune::DragOperation::Copy
     } else {
-        Operation::Move { paths, dest }
+        rune::DragOperation::Move
     };
-    let id = ui.services.submit_operation(ui.id, op);
-    track_job(ui, id, if copy { "Copy" } else { "Move" });
+    transfer(ui, kind, dest, paths);
 }
 
 pub fn run_program(ui: &mut Ui, path: PathBuf, terminal: bool) {

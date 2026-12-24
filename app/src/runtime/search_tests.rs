@@ -234,6 +234,31 @@ fn empty_search_and_clear_button_restore_folder_and_cancel_search() {
 }
 
 #[test]
+fn renaming_a_result_keeps_the_search_and_gives_the_folder_back() {
+    isolated(|home| {
+        let mut b = Browser::open(home, true);
+        b.type_text("gamma");
+        b.wait_search();
+        let gamma = b.rt.state.pane().entries.iter().next().unwrap().path();
+        b.rt.update(|s, _| {
+            let rename = crate::services::Operation::Rename {
+                path: gamma,
+                name: "gamma two.txt".into(),
+            };
+            let id = s.services.submit_operation(s.id, rename);
+            crate::actions::track_job(s, id, "Rename");
+        });
+        b.wait(|s| s.jobs.iter().all(|job| !job.running));
+        b.wait_search();
+        assert!(b.rt.state.search_open);
+        assert_eq!(b.rows(), ["gamma two.txt"]);
+        b.click("Clear");
+        b.wait(|s| !s.pane().loading);
+        assert_eq!(b.rows(), FOLDER);
+    });
+}
+
+#[test]
 fn switching_to_filter_and_escape_cancel_only_the_active_pane_and_restore_folder() {
     isolated(|home| {
         let mut b = Browser::open(home, true);

@@ -484,6 +484,7 @@ fn open_kind(app: &mut App, kind: OpenKind) {
                     action: PendingArchive::Extract {
                         archive: archive.clone(),
                         members: None,
+                        named: Vec::new(),
                         dest: dest.clone(),
                     },
                     edit: rune::TextEdit::new(""),

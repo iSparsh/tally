@@ -293,6 +293,7 @@ impl Scenario {
         let extract = |name: &str| Task::Extract {
             archive: world.here.join(name),
             members: None,
+            named: Vec::new(),
             dest: world.results(),
             password: None,
         };

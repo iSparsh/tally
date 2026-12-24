@@ -870,6 +870,7 @@ fn a_resumed_extraction_does_not_ignore_a_changed_destination_file() {
     let task = Task::Extract {
         archive,
         members: None,
+        named: Vec::new(),
         dest: dest.clone(),
         password: None,
     };
