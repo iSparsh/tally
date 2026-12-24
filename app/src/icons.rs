@@ -72,6 +72,10 @@ pub fn action(label: &str) -> Option<&'static Icon> {
         "Settings" => &lucide::SETTINGS,
         "Keyboard Shortcuts" => &lucide::KEYBOARD,
         "Command Palette" => &lucide::COMMAND,
+        "Send To…" => &lucide::SEND,
+        "Network" => &lucide::GLOBE,
+        "Connect to Server…" => &lucide::PLUG,
+        "Receive Files" => &lucide::INBOX,
         "Quit Tally" => &lucide::LOG_OUT,
         _ => return None,
     })

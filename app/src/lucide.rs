@@ -297,3 +297,11 @@ pub static TABLE_2: Icon = Icon::svg(
     include_str!("../assets/lucide/table-2.svg"),
 );
 pub static ROUTE: Icon = Icon::svg("lucide-route", include_str!("../assets/lucide/route.svg"));
+pub static SEND: Icon = Icon::svg("lucide-send", include_str!("../assets/lucide/send.svg"));
+pub static SMARTPHONE: Icon = Icon::svg(
+    "lucide-smartphone",
+    include_str!("../assets/lucide/smartphone.svg"),
+);
+pub static CLOUD: Icon = Icon::svg("lucide-cloud", include_str!("../assets/lucide/cloud.svg"));
+pub static WIFI: Icon = Icon::svg("lucide-wifi", include_str!("../assets/lucide/wifi.svg"));
+pub static INBOX: Icon = Icon::svg("lucide-inbox", include_str!("../assets/lucide/inbox.svg"));

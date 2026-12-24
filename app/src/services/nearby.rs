@@ -1,0 +1,699 @@
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use tally_core::nearby::connect::{
+    ConnectSpec, ManagedMounts, fusermount_available, sshfs_available,
+};
+use tally_core::nearby::localsend::{
+    DEFAULT_PORT, DEFAULT_RECEIVE_DURATION, IncomingOffer, LocalSendError, LocalSendPeer,
+    LocalSendReceiver, Protocol, ReceiverConfig, ReceiverEvent, discover_on_lan, send_files,
+};
+use tally_core::nearby::rclone::{CloudRemote, RcloneClient};
+use tally_core::nearby::tailscale::{
+    TailscaleClient, TailscaleError, TailscalePeer, TailscaleState, WaitingFile,
+};
+use tally_core::nearby::{TransferProgress, default_device_name, find_program};
+use tally_core::operations::{OpReport, Progress};
+
+use super::{Event, JobView, OpControl, OpEvent, Services, next_id};
+
+const LOCALSEND_CACHE_TTL: Duration = Duration::from_secs(15);
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+pub enum NearbyEvent {
+    TailscaleLoaded {
+        state: TailscaleState,
+        waiting: Vec<WaitingFile>,
+    },
+    LocalSendPeers(Vec<LocalSendPeer>),
+    ReceiveStarted {
+        alias: String,
+        port: u16,
+        pin: Option<String>,
+        expires_at: Instant,
+        dest_dir: PathBuf,
+    },
+    ReceiveStopped {
+        reason: Option<String>,
+    },
+    ReceiveOffer(IncomingOffer),
+    ReceiveProgress(TransferProgress),
+    ReceiveCompleted {
+        sender_alias: String,
+        saved_files: Vec<PathBuf>,
+    },
+    ReceiveFailed {
+        reason: String,
+    },
+    LocalSendPinRequired {
+        peer: LocalSendPeer,
+        paths: Vec<PathBuf>,
+        wrong: bool,
+    },
+    MountDone {
+        key: String,
+        label: String,
+        result: Result<PathBuf, String>,
+        open: bool,
+    },
+    UnmountDone {
+        path: PathBuf,
+        label: String,
+        result: Result<(), String>,
+    },
+}
+
+#[derive(Default)]
+pub struct NearbyServices {
+    managed_mounts: Mutex<ManagedMounts>,
+    receiver: Mutex<Option<LocalSendReceiver>>,
+    localsend_cache: Mutex<Option<(Instant, Vec<LocalSendPeer>)>>,
+    localsend_scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl NearbyServices {
+    pub fn cleanup(&self) {
+        if let Some(cancel) = self.localsend_scan_cancel.lock().take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(mut rx) = self.receiver.lock().take() {
+            rx.stop();
+        }
+        self.managed_mounts.lock().unmount_all();
+    }
+}
+
+fn to_op_progress(operation: &str, p: &TransferProgress) -> Progress {
+    Progress {
+        operation: if p.phase.is_empty() {
+            operation.to_string()
+        } else {
+            p.phase.clone()
+        },
+        current: PathBuf::from(&p.current),
+        done_items: p.done_items,
+        total_items: p.total_items,
+        done_bytes: p.done_bytes,
+        total_bytes: p.total_bytes,
+        paused: false,
+    }
+}
+
+fn generate_pin() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1357, |d| d.subsec_nanos());
+    let mixed = nanos.wrapping_mul(2_654_435_761) ^ std::process::id().wrapping_mul(40_503);
+    format!("{:04}", mixed % 10_000)
+}
+
+impl Services {
+    pub fn cleanup_nearby(&self) {
+        self.nearby.cleanup();
+    }
+
+    pub fn managed_mount_path(&self, remote: &str) -> Option<PathBuf> {
+        self.nearby
+            .managed_mounts
+            .lock()
+            .mountpoint_for_rclone(remote)
+    }
+
+    pub fn is_managed_mount(&self, path: &Path) -> bool {
+        self.nearby.managed_mounts.lock().is_managed(path)
+    }
+
+    fn begin_nearby_job(
+        &self,
+        window: u64,
+        label: String,
+        destination: Option<PathBuf>,
+    ) -> (u64, Arc<AtomicBool>) {
+        let id = next_id();
+        let control = OpControl::new(window, None, Arc::from([]));
+        let cancel = control.cancel.clone();
+        self.op_controls.lock().insert(id, control);
+        let now = Instant::now();
+        let job = JobView {
+            queued: false,
+            id,
+            label,
+            progress: Progress::default(),
+            running: true,
+            paused: false,
+            started: Some(now),
+            ended: None,
+            heard: Some(now),
+            pace: None,
+            destination: destination.clone(),
+            report: None,
+            origin: None,
+            diagnostic: None,
+            seen: false,
+        };
+        self.push(
+            window,
+            Event::Op {
+                id,
+                event: OpEvent::Adopted {
+                    job: Box::new(job),
+                    answer: None,
+                },
+            },
+        );
+        self.push(
+            window,
+            Event::Op {
+                id,
+                event: OpEvent::Started { destination },
+            },
+        );
+        (id, cancel)
+    }
+
+    fn finish_nearby_job(
+        &self,
+        window: u64,
+        id: u64,
+        operation: String,
+        succeeded: usize,
+        failed: Vec<(PathBuf, String)>,
+        cancelled: bool,
+    ) {
+        self.op_controls.lock().remove(&id);
+        let report = OpReport {
+            operation,
+            succeeded,
+            failed,
+            cancelled,
+            ..OpReport::default()
+        };
+        self.push(
+            window,
+            Event::Op {
+                id,
+                event: OpEvent::Done {
+                    report: Box::new(report),
+                },
+            },
+        );
+    }
+
+    pub fn refresh_nearby(self: &Arc<Self>, window: u64, force_localsend: bool) {
+        let svc = self.clone();
+        self.background(move || {
+            let client = TailscaleClient::default();
+            let state = client.status();
+            let waiting = if matches!(state, TailscaleState::Ready { .. }) {
+                client.waiting_files().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            svc.push(
+                window,
+                Event::Nearby(NearbyEvent::TailscaleLoaded { state, waiting }),
+            );
+        });
+
+        if !force_localsend
+            && let Some((at, peers)) = self.nearby.localsend_cache.lock().clone()
+            && at.elapsed() < LOCALSEND_CACHE_TTL
+        {
+            self.push(window, Event::Nearby(NearbyEvent::LocalSendPeers(peers)));
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = self
+            .nearby
+            .localsend_scan_cancel
+            .lock()
+            .replace(cancel.clone())
+        {
+            prev.store(true, Ordering::Release);
+        }
+
+        let svc = self.clone();
+        self.background(move || {
+            let alias = default_device_name();
+            let peers = discover_on_lan(&alias, &cancel).unwrap_or_default();
+            if !cancel.load(Ordering::Acquire) {
+                *svc.nearby.localsend_cache.lock() = Some((Instant::now(), peers.clone()));
+                svc.push(window, Event::Nearby(NearbyEvent::LocalSendPeers(peers)));
+            }
+        });
+    }
+
+    pub fn send_taildrop(self: &Arc<Self>, window: u64, peer: TailscalePeer, paths: Vec<PathBuf>) {
+        let label = format!("Send to {}", peer.label);
+        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None);
+        let svc = self.clone();
+        self.background(move || {
+            let client = TailscaleClient::default();
+            let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
+            let result = client.send_files(&peer.id, &paths, &cancel, |p| {
+                if last_tick.elapsed() >= PROGRESS_THROTTLE || p.done_bytes == p.total_bytes {
+                    last_tick = Instant::now();
+                    svc.push(
+                        window,
+                        Event::Op {
+                            id,
+                            event: OpEvent::Progress(to_op_progress(&label, p)),
+                        },
+                    );
+                }
+            });
+            match result {
+                Ok(_) => svc.finish_nearby_job(window, id, label, paths.len(), Vec::new(), false),
+                Err(TailscaleError::Cancelled) => {
+                    svc.finish_nearby_job(window, id, label, 0, Vec::new(), true)
+                }
+                Err(TailscaleError::NeedsPermission { command }) => {
+                    let first = paths
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from(&peer.label));
+                    let msg = format!(
+                        "Tailscale needs permission for your account. Run in terminal: {command}"
+                    );
+                    svc.finish_nearby_job(window, id, label, 0, vec![(first, msg)], false);
+                }
+                Err(err) => {
+                    let first = paths
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from(&peer.label));
+                    svc.finish_nearby_job(
+                        window,
+                        id,
+                        label,
+                        0,
+                        vec![(first, err.to_string())],
+                        false,
+                    );
+                }
+            }
+        });
+    }
+
+    pub fn send_localsend(
+        self: &Arc<Self>,
+        window: u64,
+        peer: LocalSendPeer,
+        paths: Vec<PathBuf>,
+        pin: Option<String>,
+    ) {
+        let had_pin = pin.as_deref().is_some_and(|p| !p.is_empty());
+        let label = format!("Send to {}", peer.alias);
+        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None);
+        let svc = self.clone();
+        self.background(move || {
+            let alias = default_device_name();
+            let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
+            let result = send_files(&peer, &alias, &paths, pin.as_deref(), &cancel, |p| {
+                if last_tick.elapsed() >= PROGRESS_THROTTLE || p.done_bytes == p.total_bytes {
+                    last_tick = Instant::now();
+                    svc.push(
+                        window,
+                        Event::Op {
+                            id,
+                            event: OpEvent::Progress(to_op_progress(&label, p)),
+                        },
+                    );
+                }
+            });
+            match result {
+                Ok(_) => svc.finish_nearby_job(window, id, label, paths.len(), Vec::new(), false),
+                Err(LocalSendError::Cancelled) => {
+                    svc.finish_nearby_job(window, id, label, 0, Vec::new(), true)
+                }
+                Err(LocalSendError::PinRequired) => {
+                    svc.op_controls.lock().remove(&id);
+                    svc.push(
+                        window,
+                        Event::Op {
+                            id,
+                            event: OpEvent::Gone,
+                        },
+                    );
+                    svc.push(
+                        window,
+                        Event::Nearby(NearbyEvent::LocalSendPinRequired {
+                            peer,
+                            paths,
+                            wrong: had_pin,
+                        }),
+                    );
+                }
+                Err(err) => {
+                    let first = paths
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from(&peer.alias));
+                    svc.finish_nearby_job(
+                        window,
+                        id,
+                        label,
+                        0,
+                        vec![(first, err.to_string())],
+                        false,
+                    );
+                }
+            }
+        });
+    }
+
+    pub fn send_rclone(self: &Arc<Self>, window: u64, remote: CloudRemote, paths: Vec<PathBuf>) {
+        let label = format!("Upload to {}", remote.name);
+        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None);
+        let svc = self.clone();
+        self.background(move || {
+            let client = RcloneClient::default();
+            let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
+            let result = client.send_files(&remote.name, &paths, &cancel, |p| {
+                if last_tick.elapsed() >= PROGRESS_THROTTLE || p.done_items == p.total_items {
+                    last_tick = Instant::now();
+                    svc.push(
+                        window,
+                        Event::Op {
+                            id,
+                            event: OpEvent::Progress(to_op_progress(&label, p)),
+                        },
+                    );
+                }
+            });
+            match result {
+                Ok(done) => {
+                    svc.finish_nearby_job(window, id, label, done as usize, Vec::new(), false)
+                }
+                Err(err) if cancel.load(Ordering::Acquire) => {
+                    let _ = err;
+                    svc.finish_nearby_job(window, id, label, 0, Vec::new(), true)
+                }
+                Err(err) => {
+                    let first = paths
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from(&remote.name));
+                    svc.finish_nearby_job(window, id, label, 0, vec![(first, err)], false);
+                }
+            }
+        });
+    }
+
+    pub fn save_taildrop_file(self: &Arc<Self>, window: u64, file: WaitingFile, dest_dir: PathBuf) {
+        let label = format!("Save {}", file.name);
+        let (id, cancel) = self.begin_nearby_job(window, label.clone(), Some(dest_dir.clone()));
+        let svc = self.clone();
+        self.background(move || {
+            let client = TailscaleClient::default();
+            let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
+            let result =
+                client.save_waiting_file(&file.name, Some(file.size), &dest_dir, &cancel, |p| {
+                    if last_tick.elapsed() >= PROGRESS_THROTTLE || p.done_bytes == p.total_bytes {
+                        last_tick = Instant::now();
+                        svc.push(
+                            window,
+                            Event::Op {
+                                id,
+                                event: OpEvent::Progress(to_op_progress(&label, p)),
+                            },
+                        );
+                    }
+                });
+            match result {
+                Ok(_) => {
+                    svc.finish_nearby_job(window, id, label, 1, Vec::new(), false);
+                    let state = client.status();
+                    let waiting = client.waiting_files().unwrap_or_default();
+                    svc.push(
+                        window,
+                        Event::Nearby(NearbyEvent::TailscaleLoaded { state, waiting }),
+                    );
+                }
+                Err(TailscaleError::Cancelled) => {
+                    svc.finish_nearby_job(window, id, label, 0, Vec::new(), true)
+                }
+                Err(err) => {
+                    svc.finish_nearby_job(
+                        window,
+                        id,
+                        label,
+                        0,
+                        vec![(PathBuf::from(&file.name), err.to_string())],
+                        false,
+                    );
+                }
+            }
+        });
+    }
+
+    pub fn discard_taildrop_file(self: &Arc<Self>, window: u64, name: String) {
+        let svc = self.clone();
+        self.background(move || {
+            let client = TailscaleClient::default();
+            let _ = client.discard_waiting_file(&name);
+            let state = client.status();
+            let waiting = client.waiting_files().unwrap_or_default();
+            svc.push(
+                window,
+                Event::Nearby(NearbyEvent::TailscaleLoaded { state, waiting }),
+            );
+        });
+    }
+
+    pub fn start_localsend_receive(
+        self: &Arc<Self>,
+        window: u64,
+        dest_dir: PathBuf,
+        require_pin: bool,
+    ) {
+        let svc = self.clone();
+        self.background(move || {
+            if let Some(mut existing) = svc.nearby.receiver.lock().take() {
+                existing.stop();
+            }
+            let alias = default_device_name();
+            let pin = require_pin.then(generate_pin);
+            let config = ReceiverConfig {
+                alias: alias.clone(),
+                dest_dir: dest_dir.clone(),
+                pin: pin.clone(),
+                bind_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                port: DEFAULT_PORT,
+                protocol: Protocol::Https,
+                multicast: true,
+                duration: DEFAULT_RECEIVE_DURATION,
+            };
+            let started = LocalSendReceiver::start(config.clone())
+                .or_else(|_| LocalSendReceiver::start(ReceiverConfig { port: 0, ..config }));
+            match started {
+                Ok(rx) => {
+                    let port = rx.port;
+                    let expires_at = rx.expires_at;
+                    let events = rx.events().clone();
+                    *svc.nearby.receiver.lock() = Some(rx);
+                    svc.push(
+                        window,
+                        Event::Nearby(NearbyEvent::ReceiveStarted {
+                            alias,
+                            port,
+                            pin,
+                            expires_at,
+                            dest_dir,
+                        }),
+                    );
+                    let forward_svc = svc.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("tally-localsend-events".into())
+                        .spawn(move || {
+                            for event in events {
+                                match event {
+                                    ReceiverEvent::Offer(offer) => {
+                                        forward_svc.push(
+                                            window,
+                                            Event::Nearby(NearbyEvent::ReceiveOffer(offer)),
+                                        );
+                                    }
+                                    ReceiverEvent::Progress { progress, .. } => {
+                                        forward_svc.push(
+                                            window,
+                                            Event::Nearby(NearbyEvent::ReceiveProgress(progress)),
+                                        );
+                                    }
+                                    ReceiverEvent::Completed {
+                                        sender_alias,
+                                        saved_files,
+                                        ..
+                                    } => {
+                                        forward_svc.push(
+                                            window,
+                                            Event::Nearby(NearbyEvent::ReceiveCompleted {
+                                                sender_alias,
+                                                saved_files,
+                                            }),
+                                        );
+                                    }
+                                    ReceiverEvent::Failed { reason, .. } => {
+                                        forward_svc.push(
+                                            window,
+                                            Event::Nearby(NearbyEvent::ReceiveFailed { reason }),
+                                        );
+                                    }
+                                    ReceiverEvent::Stopped { reason } => {
+                                        let msg = match reason {
+                                            tally_core::nearby::localsend::StopReason::Manual => {
+                                                None
+                                            }
+                                            tally_core::nearby::localsend::StopReason::Expired => {
+                                                Some(
+                                                    "Receive window ended after 10 minutes.".into(),
+                                                )
+                                            }
+                                            tally_core::nearby::localsend::StopReason::Error(e) => {
+                                                Some(e)
+                                            }
+                                        };
+                                        forward_svc.push(
+                                            window,
+                                            Event::Nearby(NearbyEvent::ReceiveStopped {
+                                                reason: msg,
+                                            }),
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                }
+                Err(err) => {
+                    svc.push(
+                        window,
+                        Event::Nearby(NearbyEvent::ReceiveStopped {
+                            reason: Some(err.to_string()),
+                        }),
+                    );
+                }
+            }
+        });
+    }
+
+    pub fn stop_localsend_receive(self: &Arc<Self>, window: u64) {
+        let svc = self.clone();
+        self.background(move || {
+            if let Some(mut rx) = svc.nearby.receiver.lock().take() {
+                rx.stop();
+            }
+            svc.push(
+                window,
+                Event::Nearby(NearbyEvent::ReceiveStopped { reason: None }),
+            );
+        });
+    }
+
+    pub fn mount_cloud_remote(self: &Arc<Self>, window: u64, remote: CloudRemote, open: bool) {
+        let key = format!("cloud:{}", remote.name);
+        let label = remote.name.clone();
+        let svc = self.clone();
+        self.background(move || {
+            let client = RcloneClient::default();
+            let result = match client.binary {
+                None => {
+                    Err("rclone is not installed. Install rclone to open online drives.".into())
+                }
+                Some(_) if !fusermount_available() => Err(
+                    "fusermount3 is not installed. Install fuse3 to mount online drives.".into(),
+                ),
+                Some(bin) => {
+                    let cancel = AtomicBool::new(false);
+                    svc.nearby.managed_mounts.lock().mount_rclone(
+                        &remote.name,
+                        &remote.name,
+                        &bin,
+                        client.config_path.as_deref(),
+                        &cancel,
+                    )
+                }
+            };
+            if result.is_ok() {
+                svc.refresh_places();
+            }
+            svc.push(
+                window,
+                Event::Nearby(NearbyEvent::MountDone {
+                    key,
+                    label,
+                    result,
+                    open,
+                }),
+            );
+        });
+    }
+
+    pub fn mount_sshfs_server(self: &Arc<Self>, window: u64, spec: ConnectSpec) {
+        let label = spec.effective_label();
+        let key = format!("sshfs:{label}");
+        let svc = self.clone();
+        self.background(move || {
+            let result = match find_program("sshfs") {
+                None if !sshfs_available() => {
+                    Err("sshfs is not installed. Use SFTP directly or install sshfs.".into())
+                }
+                None => Err("sshfs is not installed.".into()),
+                Some(_) if !fusermount_available() => {
+                    Err("fusermount3 is not installed. Install fuse3 to mount with sshfs.".into())
+                }
+                Some(bin) => {
+                    let cancel = AtomicBool::new(false);
+                    svc.nearby
+                        .managed_mounts
+                        .lock()
+                        .mount_sshfs(&spec, &bin, &cancel)
+                }
+            };
+            if result.is_ok() {
+                svc.refresh_places();
+            }
+            svc.push(
+                window,
+                Event::Nearby(NearbyEvent::MountDone {
+                    key,
+                    label,
+                    result,
+                    open: true,
+                }),
+            );
+        });
+    }
+
+    pub fn unmount_network_mount(self: &Arc<Self>, window: u64, path: PathBuf, label: String) {
+        let svc = self.clone();
+        self.background(move || {
+            let result = {
+                let mut managed = svc.nearby.managed_mounts.lock();
+                if managed.is_managed(&path) {
+                    managed.unmount(&path)
+                } else {
+                    drop(managed);
+                    tally_core::mounts::unmount_fuse(&path).map_err(|e| e.to_string())
+                }
+            };
+            if result.is_ok() {
+                svc.refresh_places();
+            }
+            svc.push(
+                window,
+                Event::Nearby(NearbyEvent::UnmountDone {
+                    path,
+                    label,
+                    result,
+                }),
+            );
+        });
+    }
+}

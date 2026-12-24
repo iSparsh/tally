@@ -1,8 +1,10 @@
 pub mod awake;
 mod jobs;
 pub mod listings;
+pub mod nearby;
 pub mod newest;
 pub mod notify;
+pub use nearby::NearbyEvent;
 mod readers;
 mod remembered;
 mod removal;
@@ -154,9 +156,13 @@ pub enum Event {
     Places {
         drives: Vec<tally_core::mounts::Drive>,
         remote: Vec<(String, String)>,
+        network_mounts: Vec<tally_core::mounts::NetworkMount>,
+        cloud_remotes: Vec<tally_core::nearby::rclone::CloudRemote>,
+        dropbox_folders: Vec<tally_core::nearby::rclone::DropboxFolder>,
         places: Arc<Vec<(String, PathBuf)>>,
         bookmarks: Vec<tally_core::xdg::Bookmark>,
     },
+    Nearby(NearbyEvent),
     FoldersProbed {
         folders: Vec<Location>,
         skipped: usize,
@@ -400,6 +406,7 @@ pub struct Services {
     config_error: Mutex<Option<String>>,
     pub history: Mutex<History>,
     commands: Mutex<VecDeque<AppCommand>>,
+    pub nearby: nearby::NearbyServices,
 }
 
 #[derive(Default)]
@@ -773,6 +780,7 @@ impl Services {
             config_error: Mutex::new(loaded.error),
             history: Mutex::new(History::default()),
             commands: Mutex::new(VecDeque::new()),
+            nearby: nearby::NearbyServices::default(),
         });
         for _ in 0..count {
             let rx = receive.clone();
@@ -890,6 +898,9 @@ impl Services {
                         .filter(|root| root != Path::new("/"))
                         .chain(remote.iter().map(|(_, uri)| PathBuf::from(uri)))
                         .collect();
+                    let network_mounts = previous.network_mounts();
+                    let cloud_remotes = tally_core::nearby::rclone::discover_remotes();
+                    let dropbox_folders = tally_core::nearby::rclone::discover_dropbox_folders();
                     let bookmarks = tally_core::xdg::read_bookmarks();
                     let places = Arc::new(tally_core::xdg::UserDirs::load().places());
                     for window in windows {
@@ -898,6 +909,9 @@ impl Services {
                             Event::Places {
                                 drives: drives.clone(),
                                 remote: remote.clone(),
+                                network_mounts: network_mounts.clone(),
+                                cloud_remotes: cloud_remotes.clone(),
+                                dropbox_folders: dropbox_folders.clone(),
                                 bookmarks: bookmarks.clone(),
                                 places: places.clone(),
                             },

@@ -478,6 +478,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     if let Some(palette) = &s.palette {
         crate::palette::view(s, cx, &mut layer, palette);
     }
+    if let Some(picker) = &s.send_picker {
+        crate::nearby::send_picker_view(s, cx, &mut layer, picker);
+    }
     if s.glance.is_some() {
         layer.push(
             el().key("glance-scrim")

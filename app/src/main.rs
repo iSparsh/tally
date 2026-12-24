@@ -33,6 +33,7 @@ mod keys;
 mod lucide;
 mod marquee;
 mod menus;
+mod nearby;
 mod operations_ui;
 #[cfg(test)]
 #[path = "../../crates/tally-core/tests/own_home/mod.rs"]
@@ -285,6 +286,7 @@ fn main() {
 
 fn put_away() {
     ipc::stop();
+    Services::global().cleanup_nearby();
     Services::global().flush_saves();
     Services::global().finish_session();
     tally_core::archive::cleanup_temp();

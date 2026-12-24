@@ -396,6 +396,7 @@ fn isolated_services() -> Isolated {
         config_error: Default::default(),
         history: Mutex::default(),
         commands: Mutex::default(),
+        nearby: nearby::NearbyServices::default(),
     });
     Isolated {
         services,

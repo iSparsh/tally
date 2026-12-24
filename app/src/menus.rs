@@ -1094,6 +1094,16 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         }),
                 );
             }
+            if s.chooser.is_none() && !inside_archive && s.pane().location.native_path().is_some() {
+                menu = menu.item(
+                    menu_item(k, icons_on, "Send To…")
+                        .command_shortcut(s, "send-to")
+                        .on_select(|s: &mut Ui| {
+                            crate::nearby::open_send_picker_for_selection(s);
+                            s.context_menu = None;
+                        }),
+                );
+            }
             if is_dir && !inside_archive {
                 let label = if actions::is_pinned(s, &path) {
                     "Unpin from Sidebar"
