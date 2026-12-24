@@ -19,7 +19,7 @@ use crate::services::{OpEvent, Services};
 use crate::state::{Dialog, Ui};
 
 pub const INLINE_MENU_LIMIT: usize = 3;
-const MAX_SELECTION: usize = 512;
+const NON_UTF8_ERROR: &str = "This plugin cannot open files whose names are not valid UTF-8.";
 
 #[derive(Clone, Debug, Default)]
 pub struct PluginCatalog {
@@ -282,7 +282,6 @@ fn selection_paths_for_menu(s: &Ui) -> Vec<PathBuf> {
         .selection
         .iter()
         .filter(|path| path.is_absolute())
-        .take(MAX_SELECTION)
         .collect();
     if paths.is_empty()
         && let Some(cursor) = pane.cursor.as_ref().filter(|p| p.is_absolute())
@@ -290,6 +289,16 @@ fn selection_paths_for_menu(s: &Ui) -> Vec<PathBuf> {
         paths.push(cursor.clone());
     }
     paths
+}
+
+fn utf8_path(path: &Path) -> Result<String, PluginError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| PluginError::plain(NON_UTF8_ERROR))
+}
+
+fn utf8_paths(paths: &[PathBuf]) -> Result<Vec<String>, PluginError> {
+    paths.iter().map(|p| utf8_path(p)).collect()
 }
 
 pub fn invoke_by_full_id(ui: &mut Ui, full_id: &str) -> bool {
@@ -514,6 +523,40 @@ fn start_action_job(
     settings: Map<String, Value>,
     input: Option<String>,
 ) {
+    let json_request = if !record.source.is_script() {
+        let utf8_selected = match utf8_paths(&paths) {
+            Ok(list) => list,
+            Err(error) => {
+                deliver_error_now(ui, &action.label, &record, error);
+                return;
+            }
+        };
+        let utf8_folder = match folder.as_deref().map(utf8_path).transpose() {
+            Ok(dir) => dir,
+            Err(error) => {
+                deliver_error_now(ui, &action.label, &record, error);
+                return;
+            }
+        };
+        let input_map = match (&action.input, input.clone()) {
+            (Some(def), Some(val)) => {
+                let mut map = Map::new();
+                map.insert(def.key.clone(), Value::String(val));
+                Some(map)
+            }
+            _ => None,
+        };
+        Some(Request::Run {
+            action: action.id.clone(),
+            paths: utf8_selected,
+            folder: utf8_folder,
+            settings,
+            input: input_map,
+        })
+    } else {
+        None
+    };
+
     let job_id = crate::services::next_id();
     let cancel = CancelHandle::new();
     ui.services.register_plugin_cancel(job_id, cancel.clone());
@@ -540,44 +583,7 @@ fn start_action_job(
             let plugin_id = record.id.clone();
             let label = action.label.clone();
 
-            if record.source.is_script() {
-                match tally_core::plugins::run_script(
-                    &record,
-                    &paths,
-                    &cwd,
-                    input.as_deref(),
-                    &cancel,
-                ) {
-                    Ok(result) => {
-                        services.clear_plugin_error(&plugin_id);
-                        finish_job(&services, window, job_id, &label, false);
-                        deliver_success(&services, window, &label, result.message, result.copy);
-                    }
-                    Err(error) => {
-                        let cancelled = error.cancelled;
-                        finish_job(&services, window, job_id, &label, cancelled);
-                        if !cancelled {
-                            services.record_plugin_error(&plugin_id, error.message.clone());
-                            deliver_error(&services, window, &label, &location, &record, error);
-                        }
-                    }
-                }
-            } else {
-                let input_map = match (&action.input, input) {
-                    (Some(def), Some(val)) => {
-                        let mut map = Map::new();
-                        map.insert(def.key.clone(), Value::String(val));
-                        Some(map)
-                    }
-                    _ => None,
-                };
-                let request = Request::Run {
-                    action: action.id.clone(),
-                    paths: paths.iter().map(|p| p.display().to_string()).collect(),
-                    folder: folder.map(|p| p.display().to_string()),
-                    settings,
-                    input: input_map,
-                };
+            if let Some(request) = json_request {
                 let mut report_progress = |update: tally_core::plugins::ProgressUpdate| {
                     let progress = Progress {
                         operation: label.clone(),
@@ -617,6 +623,28 @@ fn start_action_job(
                     }
                     Ok(_) => {
                         finish_job(&services, window, job_id, &label, false);
+                    }
+                    Err(error) => {
+                        let cancelled = error.cancelled;
+                        finish_job(&services, window, job_id, &label, cancelled);
+                        if !cancelled {
+                            services.record_plugin_error(&plugin_id, error.message.clone());
+                            deliver_error(&services, window, &label, &location, &record, error);
+                        }
+                    }
+                }
+            } else {
+                match tally_core::plugins::run_script(
+                    &record,
+                    &paths,
+                    &cwd,
+                    input.as_deref(),
+                    &cancel,
+                ) {
+                    Ok(result) => {
+                        services.clear_plugin_error(&plugin_id);
+                        finish_job(&services, window, job_id, &label, false);
+                        deliver_success(&services, window, &label, result.message, result.copy);
                     }
                     Err(error) => {
                         let cancelled = error.cancelled;
@@ -739,9 +767,17 @@ pub fn send_to_target(
     let settings = manifest.settings_json(catalog.store.settings.get(&record.id));
     drop(catalog);
 
+    let label = format!("Send to {target_label}");
+    let utf8_selected = match utf8_paths(&paths) {
+        Ok(list) => list,
+        Err(error) => {
+            deliver_error_now(ui, &label, &record, error);
+            return;
+        }
+    };
+
     let job_id = crate::services::next_id();
     let cancel = CancelHandle::new();
-    let label = format!("Send to {target_label}");
     ui.services.register_plugin_cancel(job_id, cancel.clone());
     actions::track_job(ui, job_id, &label);
 
@@ -761,7 +797,7 @@ pub fn send_to_target(
             );
             let request = Request::Send {
                 target: target_id,
-                paths: paths.iter().map(|p| p.display().to_string()).collect(),
+                paths: utf8_selected,
                 settings,
             };
             let mut report_progress = |update: tally_core::plugins::ProgressUpdate| {
@@ -874,14 +910,12 @@ fn deliver_success(
     });
 }
 
-fn deliver_error(
-    services: &Arc<Services>,
-    window: u64,
+fn build_error_report(
     label: &str,
     location: &Location,
     record: &PluginRecord,
     error: PluginError,
-) {
+) -> ErrorReport {
     let title = format!("{label} failed");
     let mut report = ErrorReport::new(title, error.message)
         .operation(label)
@@ -894,6 +928,23 @@ fn deliver_error(
             }
         }
     }
+    report
+}
+
+fn deliver_error_now(ui: &mut Ui, label: &str, record: &PluginRecord, error: PluginError) {
+    let location = ui.pane().location.clone();
+    actions::error_toast(ui, build_error_report(label, &location, record, error));
+}
+
+fn deliver_error(
+    services: &Arc<Services>,
+    window: u64,
+    label: &str,
+    location: &Location,
+    record: &PluginRecord,
+    error: PluginError,
+) {
+    let report = build_error_report(label, location, record, error);
     services.push_followup(window, move |ui, _| {
         actions::error_toast(ui, report);
     });
@@ -1673,6 +1724,123 @@ menus = ["file"]
                     assert_eq!(sigs.len(), 2, "missing dark/light render for {name}");
                     assert_ne!(sigs[0], sigs[1], "dark and light frames matched for {name}");
                 }
+            },
+        );
+    }
+
+    #[test]
+    fn full_selection_passes_beyond_512_and_non_utf8_refuses_json_only() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        crate::isolated_test::run(
+            "plugins::tests::full_selection_passes_beyond_512_and_non_utf8_refuses_json_only",
+            || {
+                let plugins_root = tally_core::plugins::plugins_dir();
+                fs::create_dir_all(&plugins_root).unwrap();
+
+                write_exec(
+                    &plugins_root.join("count-script.py"),
+                    r#"#!/usr/bin/python3
+# tally.name = Count Script
+# tally.output = toast
+import os, sys
+first_ok = os.path.exists(os.fsencode(sys.argv[1]))
+print(f"count={len(sys.argv) - 1} exists={first_ok}")
+"#,
+                );
+
+                let json_dir = plugins_root.join("count-json");
+                fs::create_dir_all(&json_dir).unwrap();
+                fs::write(
+                    json_dir.join("plugin.toml"),
+                    r#"schema = 1
+name = "Count JSON"
+run = "run.py"
+
+[[actions]]
+id = "count"
+label = "Count JSON"
+menus = ["file"]
+"#,
+                )
+                .unwrap();
+                write_exec(
+                    &json_dir.join("run.py"),
+                    r#"#!/usr/bin/python3
+import json, sys
+req = json.loads(sys.stdin.readline())
+print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), flush=True)
+"#,
+                );
+
+                let mut app = TestApp::new(true);
+                let mut many = Vec::with_capacity(600);
+                for i in 0..600 {
+                    let file = app.dir.path().join(format!("item-{i:04}.txt"));
+                    fs::write(&file, b"x").unwrap();
+                    many.push(file);
+                }
+                let config = app.rt.state.services.config();
+                let listing =
+                    tally_core::listing::list(&app.rt.state.pane().location, Default::default());
+                let many_select = many.clone();
+                app.rt.update(move |s, _| {
+                    s.pane_mut()
+                        .apply_listing(listing, Default::default(), &config);
+                    s.pane_mut().selection.clear();
+                    for path in many_select {
+                        s.pane_mut().selection.insert(path);
+                    }
+                });
+
+                assert_eq!(selection_paths_for_menu(&app.rt.state).len(), 600);
+                assert!(
+                    matching_menu_actions(&app.rt.state, MenuSurface::File)
+                        .iter()
+                        .any(|a| a.full_id == "count-json:count")
+                );
+
+                app.rt.update(|s, _| {
+                    assert!(invoke_by_full_id(s, "count-json:count"));
+                });
+                assert!(app.poll_until(|s| {
+                    s.toasts
+                        .entries()
+                        .iter()
+                        .any(|e| e.options.title == "json_count=600")
+                }));
+
+                let bad_file = app
+                    .dir
+                    .path()
+                    .join(OsString::from_vec(b"bad-\xff-name.txt".to_vec()));
+                fs::write(&bad_file, b"ok").unwrap();
+                let bad_for_select = bad_file.clone();
+                app.rt.update(move |s, _| {
+                    s.pane_mut().select_only(bad_for_select);
+                });
+
+                app.rt.update(|s, _| {
+                    assert!(invoke_by_full_id(s, "script.count-script:run"));
+                });
+                assert!(app.poll_until(|s| {
+                    s.toasts
+                        .entries()
+                        .iter()
+                        .any(|e| e.options.title == "count=1 exists=True")
+                }));
+
+                app.rt.update(|s, _| {
+                    assert!(invoke_by_full_id(s, "count-json:count"));
+                });
+                app.frame();
+                assert!(app.rt.state.toasts.entries().iter().any(|e| {
+                    e.options
+                        .error
+                        .as_ref()
+                        .is_some_and(|r| r.summary.contains("UTF-8"))
+                }));
             },
         );
     }

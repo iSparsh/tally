@@ -27,7 +27,6 @@ pub const MAX_MIMES: usize = 64;
 pub const MAX_MIME_BYTES: usize = 256;
 pub const MAX_SETTINGS: usize = 64;
 pub const MAX_CHOICES: usize = 16;
-pub const MAX_SELECTION: usize = 512;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_TIMEOUT_SECS: u64 = 300;
@@ -886,8 +885,8 @@ fn validate_action(raw: RawAction, settings: &[SettingDef]) -> Result<ActionDef>
         } else {
             0
         });
-    let max_items = raw.max_items.unwrap_or(MAX_SELECTION);
-    if min_items > MAX_SELECTION || max_items > MAX_SELECTION || max_items < min_items {
+    let max_items = raw.max_items.unwrap_or(usize::MAX);
+    if max_items < min_items {
         bail!("action `{id}` has invalid min_items/max_items bounds");
     }
     let mime = validate_mimes(raw.mime)?;
@@ -1099,7 +1098,7 @@ pub fn load_script(path: &Path) -> Result<Manifest> {
     let mut icon = Some("file-code".to_owned());
     let mut menus = vec![MenuSurface::File, MenuSurface::Background];
     let mut min_items = 0usize;
-    let mut max_items = MAX_SELECTION;
+    let mut max_items = usize::MAX;
     let mut folders = true;
     let mut mime = Vec::new();
     let mut under = Vec::new();
@@ -1145,12 +1144,12 @@ pub fn load_script(path: &Path) -> Result<Manifest> {
             }
             "min" | "min_items" => {
                 if let Ok(n) = value.trim().parse::<usize>() {
-                    min_items = n.min(MAX_SELECTION);
+                    min_items = n;
                 }
             }
             "max" | "max_items" => {
                 if let Ok(n) = value.trim().parse::<usize>() {
-                    max_items = n.min(MAX_SELECTION);
+                    max_items = n;
                 }
             }
             "folders" => {

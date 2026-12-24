@@ -324,9 +324,21 @@ pub fn run_preview(
     let plugin_root = record.source.root().to_path_buf();
     let canonical_input = std::fs::canonicalize(input_file)
         .map_err(|e| PluginError::plain(format!("Could not read {}: {e}", input_file.display())))?;
+    let Some(path_str) = canonical_input.to_str().map(str::to_owned) else {
+        let _ = crate::safe_fs::remove_whole(&out_dir);
+        return Err(PluginError::plain(
+            "This previewer cannot open files whose names are not valid UTF-8.",
+        ));
+    };
+    let Some(out_dir_str) = out_dir.to_str().map(str::to_owned) else {
+        let _ = crate::safe_fs::remove_whole(&out_dir);
+        return Err(PluginError::plain(
+            "Preview folder path is not valid UTF-8.",
+        ));
+    };
     let request = Request::Preview {
-        path: canonical_input.display().to_string(),
-        out_dir: out_dir.display().to_string(),
+        path: path_str,
+        out_dir: out_dir_str,
         width,
         height,
         settings,
@@ -1018,5 +1030,62 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
         )
         .unwrap();
         assert_eq!(res, PreviewContent::Text("blocked".into()));
+    }
+
+    #[test]
+    fn non_utf8_paths_work_in_scripts_and_fail_cleanly_in_previewer() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+
+        let bad_name = OsString::from_vec(b"photo-\xff.bin".to_vec());
+        let bad_file = dir.path().join(&bad_name);
+        std::fs::write(&bad_file, b"exact-bytes").unwrap();
+
+        write_exec(
+            &plugins.join("read-bytes.py"),
+            "#!/usr/bin/env python3\n# tally.output = toast\nimport os, sys\nwith open(os.fsencode(sys.argv[1]), 'rb') as fh:\n    print(fh.read().decode('ascii'))\n",
+        );
+
+        let preview = plugins.join("example.utf8prev");
+        std::fs::create_dir_all(&preview).unwrap();
+        std::fs::write(
+            preview.join("plugin.toml"),
+            "name = \"Prev\"\nrun = \"p.py\"\n[preview]\nextensions = [\"bin\"]\noutput = \"text\"\n",
+        )
+        .unwrap();
+        write_exec(
+            &preview.join("p.py"),
+            "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.readline()\nprint(json.dumps({'op': 'preview', 'text': 'should-not-run'}))\n",
+        );
+
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let script = found.iter().find(|r| r.id == "script.read-bytes").unwrap();
+        let ok = run_script(
+            script,
+            std::slice::from_ref(&bad_file),
+            dir.path(),
+            None,
+            &CancelHandle::new(),
+        )
+        .unwrap();
+        assert_eq!(ok.message.as_deref(), Some("exact-bytes"));
+
+        let prev = found.iter().find(|r| r.id == "example.utf8prev").unwrap();
+        let err = run_preview(
+            prev,
+            &bad_file,
+            300,
+            300,
+            Default::default(),
+            &CancelHandle::new(),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("UTF-8"));
     }
 }
