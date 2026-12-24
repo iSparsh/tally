@@ -1527,22 +1527,22 @@ pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {
     ui.services.offload(
         ui.id,
         move || {
-            let mut bookmarks = tally_core::xdg::read_bookmarks();
             let uri = tally_core::location::file_uri(&target);
-            let title = if let Some(index) = bookmarks.iter().position(|b| b.uri == uri) {
-                bookmarks.remove(index);
-                "Unpinned"
-            } else {
-                bookmarks.push(tally_core::xdg::Bookmark {
-                    uri,
-                    label: target
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| target.display().to_string()),
-                });
-                "Pinned to sidebar"
-            };
-            tally_core::xdg::write_bookmarks(&bookmarks).map(|()| (bookmarks, title))
+            tally_core::xdg::edit_bookmarks(|bookmarks| {
+                if let Some(index) = bookmarks.iter().position(|b| b.uri == uri) {
+                    bookmarks.remove(index);
+                    "Unpinned"
+                } else {
+                    bookmarks.push(tally_core::xdg::Bookmark {
+                        uri,
+                        label: target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| target.display().to_string()),
+                    });
+                    "Pinned to sidebar"
+                }
+            })
         },
         move |ui, _, written| match written {
             Ok((bookmarks, title)) => {

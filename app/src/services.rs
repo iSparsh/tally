@@ -2069,6 +2069,14 @@ impl Services {
         if let Some(journal) = ctx.journal.take() {
             journal.conclude(&operation, &report, self.away.load(Ordering::Acquire));
         }
+        let relocated = operation.relocated(&report);
+        if !relocated.is_empty()
+            && let Err(error) = tally_core::xdg::edit_bookmarks(|bookmarks| {
+                tally_core::xdg::follow_moves(bookmarks, relocated)
+            })
+        {
+            tracing::warn!("{error:#}");
+        }
         if let Operation::History { action, direction } = operation {
             let undo = direction == HistoryDirection::Undo;
             let (done, retry) = action.reconciled(undo, &report);

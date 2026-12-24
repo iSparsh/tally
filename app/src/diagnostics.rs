@@ -237,6 +237,18 @@ pub fn sanitize_path(path: &Path) -> String {
     sanitize_path_str(&path.display().to_string())
 }
 
+pub fn shown_path(path: &Path) -> String {
+    escape_control_whitespace(&path.to_string_lossy())
+}
+
+pub fn shown_name(path: &Path) -> String {
+    escape_control_whitespace(
+        &path
+            .file_name()
+            .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy()),
+    )
+}
+
 pub fn sanitize_path_str(input: &str) -> String {
     escape_control_whitespace(&sanitize_text(input))
 }

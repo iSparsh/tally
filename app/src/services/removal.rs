@@ -76,6 +76,11 @@ impl Removal {
 
 fn removal_error(root: Option<&Path>, error: &anyhow::Error) -> String {
     let mut message = format!("{error:#}");
+    for cause in error.chain() {
+        if let Some(zbus::Error::MethodError(name, Some(_), _)) = cause.downcast_ref() {
+            message = message.replace(&format!("{name}: "), "");
+        }
+    }
     let Some(root) = root else { return message };
     let busy = error.chain().any(|cause| {
         matches!(cause.downcast_ref::<zbus::Error>(), Some(zbus::Error::MethodError(name, ..))

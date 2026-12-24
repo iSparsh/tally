@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rune::{Cursor, El, Icon, ScrollSpec, col, row, text};
@@ -12,6 +11,7 @@ use tally_core::operations::{Conflict, OpReport};
 
 use crate::actions;
 use crate::depth;
+use crate::diagnostics::shown_name;
 use crate::lucide;
 use crate::services::JobView;
 use crate::state::{OperationsAnchor, Ui};
@@ -304,18 +304,13 @@ fn job_icon(label: &str) -> &'static Icon {
 }
 
 fn current_item_name(job: &JobView) -> Option<String> {
-    let name = job
-        .progress
-        .current
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|n| !n.is_empty())?;
-    Some(crate::diagnostics::sanitize_path_str(&name))
+    let current = &job.progress.current;
+    current.file_name().map(|_| shown_name(current))
 }
 
 fn waiting_for(job: &JobView) -> String {
     match &job.destination {
-        Some(folder) => format!("Waiting for “{}”…", name_of(folder)),
+        Some(folder) => format!("Waiting for “{}”…", shown_name(folder)),
         None => "Waiting for the drive…".into(),
     }
 }
@@ -599,19 +594,12 @@ pub fn unfinished(s: &Ui, k: &Kit) -> Vec<El> {
         .collect()
 }
 
-fn name_of(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
-    crate::diagnostics::sanitize_path_str(&name)
-}
-
 fn unfinished_detail(record: &Unfinished) -> String {
     let left = match record.task.items().as_slice() {
-        [only] => format!("“{}”", name_of(only)),
+        [only] => format!("“{}”", shown_name(only)),
         _ => format!("{} of {} items left", record.left, record.total),
     };
-    let folder = record.task.destination().map(name_of);
+    let folder = record.task.destination().map(shown_name);
     match (record.task.kind(), folder) {
         (Kind::Copy | Kind::Move, Some(folder)) => format!("{left} for “{folder}”"),
         (Kind::Extract, Some(folder)) => format!("Some files are already in “{folder}”"),
@@ -641,11 +629,11 @@ pub fn question_notice(conflict: &Conflict) -> (String, String) {
         "Tally needs an answer".into(),
         format!(
             "“{}” already exists in “{}”",
-            name_of(&conflict.destination),
+            shown_name(&conflict.destination),
             conflict
                 .destination
                 .parent()
-                .map(name_of)
+                .map(shown_name)
                 .unwrap_or_default()
         ),
     )

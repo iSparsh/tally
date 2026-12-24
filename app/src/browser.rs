@@ -1291,16 +1291,13 @@ fn entry_visual(
         return visual;
     }
     let (names, icon): (&[&str], &'static rune::Icon) = if entry.is_symlink() {
-        (&["emblem-symbolic-link"], &crate::lucide::LINK)
+        (&[], &crate::lucide::LINK)
     } else if entry.is_dir()
         && s.drives
             .iter()
             .any(|d| d.mountpoint.as_ref() == Some(&entry.path()))
     {
-        (
-            &["drive-harddisk-symbolic", "drive-harddisk"],
-            &crate::lucide::HARD_DRIVE,
-        )
+        (&["drive-harddisk-symbolic"], &crate::lucide::HARD_DRIVE)
     } else {
         return visual;
     };
@@ -1356,19 +1353,13 @@ pub(crate) fn theme_glyph(
     size: f32,
     color: Color,
 ) -> El {
-    if s.services.config().appearance.icon_theme == IconTheme::System {
-        let image = s
-            .services
-            .images()
-            .themed_icon(names, None, size, display_scale());
-        if !image.is_not_found() {
-            return el()
-                .size(size, size)
-                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
-                .pixels_tint(color);
-        }
+    match theme_image(s, names, size) {
+        Some(image) => el()
+            .size(size, size)
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+            .pixels_tint(color),
+        None => rune::icon(fallback, size).color(color),
     }
-    rune::icon(fallback, size).color(color)
 }
 
 fn builtin_icon(entry: &Entry) -> &'static rune::Icon {

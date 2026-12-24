@@ -404,7 +404,7 @@ fn drive_tooltip(drive: &Drive, condition: DriveCondition) -> String {
     if let Some(mountpoint) = &drive.mountpoint {
         lines.push(format!(
             "Mounted at {}",
-            crate::diagnostics::sanitize_path(mountpoint)
+            crate::diagnostics::shown_path(mountpoint)
         ));
     }
     if let (Some(used), Some(free)) = (drive.used, drive.free) {

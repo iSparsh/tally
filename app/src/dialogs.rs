@@ -284,8 +284,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             let drive = drive.clone();
             let mut content = body().child(body_text(k, drive.name.clone()));
             if let Some(mountpoint) = &drive.mountpoint {
-                content =
-                    content.child(muted_text(k, crate::diagnostics::sanitize_path(mountpoint)));
+                content = content.child(muted_text(k, crate::diagnostics::shown_path(mountpoint)));
             }
             if waiting || busy {
                 content = content.child(

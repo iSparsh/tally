@@ -351,6 +351,16 @@ impl Task {
         }
     }
 
+    pub fn relocated<'a>(&self, report: &'a OpReport) -> &'a [(PathBuf, PathBuf)] {
+        match self {
+            Self::History {
+                action: HistoryAction::Move { .. } | HistoryAction::Rename { .. },
+                ..
+            } => &report.completed,
+            _ => &report.moved,
+        }
+    }
+
     pub fn undoable(&self, report: &OpReport) -> Option<HistoryAction> {
         let made = || report.created.first().filter(|path| !is_remote(path));
         match self {

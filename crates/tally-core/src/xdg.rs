@@ -150,8 +150,41 @@ pub fn read_bookmarks_from(path: &Path) -> Vec<Bookmark> {
     out
 }
 
-pub fn write_bookmarks(bookmarks: &[Bookmark]) -> Result<()> {
-    write_bookmarks_to(&bookmarks_path(), bookmarks)
+pub fn edit_bookmarks<T>(edit: impl FnOnce(&mut Vec<Bookmark>) -> T) -> Result<(Vec<Bookmark>, T)> {
+    static EDITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _editing = EDITING.lock().unwrap_or_else(|held| held.into_inner());
+    let before = read_bookmarks();
+    let mut bookmarks = before.clone();
+    let out = edit(&mut bookmarks);
+    if bookmarks != before {
+        write_bookmarks_to(&bookmarks_path(), &bookmarks)?;
+    }
+    Ok((bookmarks, out))
+}
+
+pub fn follow_moves(bookmarks: &mut [Bookmark], pairs: &[(PathBuf, PathBuf)]) {
+    for bookmark in bookmarks {
+        let Some(pinned) = uri_to_path(&bookmark.uri) else {
+            continue;
+        };
+        let mut path = pinned.clone();
+        for (from, to) in pairs {
+            if path == *from {
+                let named = from.file_name().map(|name| name.to_string_lossy());
+                if named.as_deref() == Some(&bookmark.label)
+                    && let Some(name) = to.file_name()
+                {
+                    bookmark.label = name.to_string_lossy().into_owned();
+                }
+                path.clone_from(to);
+            } else if let Ok(rest) = path.strip_prefix(from) {
+                path = to.join(rest);
+            }
+        }
+        if path != pinned {
+            bookmark.uri = crate::location::file_uri(&path);
+        }
+    }
 }
 
 pub fn write_bookmarks_to(path: &Path, bookmarks: &[Bookmark]) -> Result<()> {
@@ -519,6 +552,52 @@ mod tests {
                 .iter()
                 .any(|name| name == "application-pdf")
         );
+    }
+
+    #[test]
+    fn pins_stay_on_their_folders_through_moves_and_undo() {
+        use crate::operations::OpContext;
+        use crate::task::{HistoryDirection, Task};
+        let dir = tempfile::tempdir().unwrap();
+        let (work, other) = (dir.path().join("work"), dir.path().join("other"));
+        let inner = work.join("photos/2026");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let pin = |path: &Path| Bookmark {
+            uri: crate::location::file_uri(path),
+            label: path.file_name().unwrap().to_string_lossy().into_owned(),
+        };
+        let first = vec![pin(&work.join("photos")), pin(&inner), pin(&other)];
+        let mut pins = first.clone();
+        let moves = [
+            Task::Rename {
+                path: work.join("photos"),
+                name: "pictures".into(),
+            },
+            Task::Move {
+                paths: vec![work.join("pictures")],
+                dest: other.clone(),
+            },
+        ];
+        let mut undo = Vec::new();
+        for operation in moves {
+            let report = operation.perform(&OpContext::default());
+            assert!(report.ok(), "{:?}", report.failed);
+            follow_moves(&mut pins, operation.relocated(&report));
+            undo.push(operation.undoable(&report).unwrap());
+        }
+        assert_eq!(pins[0], pin(&other.join("pictures")));
+        assert_eq!(pins[1], pin(&other.join("pictures/2026")));
+        while let Some(action) = undo.pop() {
+            let operation = Task::History {
+                action,
+                direction: HistoryDirection::Undo,
+            };
+            let report = operation.perform(&OpContext::default());
+            assert!(report.ok(), "{:?}", report.failed);
+            follow_moves(&mut pins, operation.relocated(&report));
+        }
+        assert_eq!(pins, first);
     }
 
     #[test]
