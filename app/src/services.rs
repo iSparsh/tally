@@ -246,6 +246,7 @@ pub struct JobView {
     pub progress: Progress,
     pub running: bool,
     pub paused: bool,
+    pub unpausable: bool,
     pub started: Option<Instant>,
     pub ended: Option<Instant>,
     pub heard: Option<Instant>,

@@ -988,10 +988,9 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             item = item.child(trail_row(k, job, current, true));
         }
         if running {
-            let controls = row()
-                .gap(JOB_ROW_GAP)
-                .justify_end()
-                .child(
+            let mut controls = row().gap(JOB_ROW_GAP).justify_end();
+            if !job.unpausable {
+                controls = controls.child(
                     Button::new(if paused { "Resume" } else { "Pause" })
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
@@ -1005,22 +1004,23 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         })
                         .build(k)
                         .press_scale(crate::view::PRESS_SCALE),
-                )
-                .child(
-                    Button::new(if cancelling {
-                        "Cancelling…"
-                    } else {
-                        "Cancel"
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .disabled(cancelling)
-                    .on_press(move |s: &mut Ui| {
-                        actions::cancel_job(s, id);
-                    })
-                    .build(k)
-                    .press_scale(crate::view::PRESS_SCALE),
                 );
+            }
+            controls = controls.child(
+                Button::new(if cancelling {
+                    "Cancelling…"
+                } else {
+                    "Cancel"
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(cancelling)
+                .on_press(move |s: &mut Ui| {
+                    actions::cancel_job(s, id);
+                })
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
+            );
             item = item.child(controls);
         } else if let Some(diagnostic) = job.diagnostic.clone() {
             let mut callout = Callout::danger().hide_icon();

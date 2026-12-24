@@ -2690,4 +2690,38 @@ mod tests {
             },
         );
     }
+
+    #[test]
+    fn unpausable_job_hides_pause_button_and_keeps_cancel() {
+        crate::isolated_test::run(
+            "nearby::tests::unpausable_job_hides_pause_button_and_keeps_cancel",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                ui.window_size = [SHOT_SIZE.0, SHOT_SIZE.1];
+                ui.last_frame_size = [SHOT_SIZE.0, SHOT_SIZE.1];
+                ui.jobs.push(crate::services::JobView {
+                    id: 99,
+                    label: "Send to Pixel 9".into(),
+                    running: true,
+                    unpausable: true,
+                    started: Some(Instant::now() - Duration::from_secs(2)),
+                    heard: Some(Instant::now()),
+                    ..Default::default()
+                });
+                ui.operations_open = true;
+                let mut rt = Runtime::new(ui, crate::view::view, SHOT_SIZE, Env::new(true, 1.0));
+                settle(&mut rt);
+
+                let labels: Vec<String> = rt
+                    .elements()
+                    .into_iter()
+                    .filter_map(|e| e.label.or(e.text))
+                    .collect();
+                assert!(labels.iter().any(|l| l == "Send to Pixel 9"));
+                assert!(labels.iter().any(|l| l == "Cancel"));
+                assert!(!labels.iter().any(|l| l == "Pause" || l == "Resume"));
+            },
+        );
+    }
 }

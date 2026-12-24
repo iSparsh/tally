@@ -1,8 +1,9 @@
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -273,6 +274,7 @@ impl RcloneClient {
             let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("Could not start rclone: {e}"))?;
+            let stderr_slot = child.stderr.take().map(drain_rclone_stderr);
             loop {
                 if cancel.load(Ordering::Acquire) {
                     let _ = child.kill();
@@ -282,16 +284,20 @@ impl RcloneClient {
                 match child.try_wait() {
                     Ok(Some(status)) => {
                         if !status.success() {
-                            let mut err_text = String::new();
-                            if let Some(mut stderr) = child.stderr.take() {
-                                let _ = stderr.read_to_string(&mut err_text);
-                            }
-                            let detail = clean_display_text(err_text.lines().last().unwrap_or(""));
+                            let detail = stderr_slot
+                                .and_then(|(handle, last)| {
+                                    let _ = handle.join();
+                                    last.lock().ok().map(|g| g.clone())
+                                })
+                                .unwrap_or_default();
                             return Err(if detail.is_empty() {
                                 format!("Could not upload {name} to {remote}.")
                             } else {
                                 detail
                             });
+                        }
+                        if let Some((handle, _)) = stderr_slot {
+                            let _ = handle.join();
                         }
                         break;
                     }
@@ -301,6 +307,14 @@ impl RcloneClient {
             }
             done_items = done_items.saturating_add(1);
             done_bytes = done_bytes.saturating_add(file_size);
+            on_progress(&TransferProgress {
+                done_bytes,
+                total_bytes,
+                done_items,
+                total_items,
+                current: name,
+                phase: "Uploading".into(),
+            });
         }
 
         on_progress(&TransferProgress {
@@ -313,6 +327,30 @@ impl RcloneClient {
         });
         Ok(done_items)
     }
+}
+
+fn drain_rclone_stderr(stderr: ChildStderr) -> (std::thread::JoinHandle<()>, Arc<Mutex<String>>) {
+    let last_line = Arc::new(Mutex::new(String::new()));
+    let slot = last_line.clone();
+    let handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let cleaned = clean_display_text(&line);
+                    if !cleaned.is_empty()
+                        && let Ok(mut guard) = slot.lock()
+                    {
+                        *guard = cleaned;
+                    }
+                }
+            }
+        }
+    });
+    (handle, last_line)
 }
 
 #[cfg(test)]
@@ -399,5 +437,47 @@ mod tests {
         let logged = fs::read_to_string(&log).unwrap();
         assert!(logged.contains("copyto"), "{logged}");
         assert!(logged.contains("gdrive:report.pdf"), "{logged}");
+    }
+
+    #[test]
+    fn rclone_send_drains_large_stderr_and_reports_partial_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("ok.txt");
+        let f2 = dir.path().join("fail.txt");
+        fs::write(&f1, b"one").unwrap();
+        fs::write(&f2, b"two").unwrap();
+        let fake_bin = dir.path().join("fake-rclone-partial");
+        fs::write(
+            &fake_bin,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *fail.txt*)\n\
+                 echo 'remote quota exceeded' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               *)\n\
+                 i=0\n\
+                 while [ \"$i\" -lt 2048 ]; do\n\
+                   printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\\n' >&2\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = RcloneClient {
+            binary: Some(fake_bin),
+            config_path: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut last_done = 0u64;
+        let err = client
+            .send_files("gdrive", &[f1, f2], &cancel, |p| last_done = p.done_items)
+            .unwrap_err();
+        assert!(err.contains("remote quota exceeded"), "{err}");
+        assert_eq!(last_done, 1);
     }
 }

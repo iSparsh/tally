@@ -140,6 +140,7 @@ impl Services {
         window: u64,
         label: String,
         destination: Option<PathBuf>,
+        items: Vec<PathBuf>,
     ) -> (u64, Arc<AtomicBool>) {
         let id = next_id();
         let control = OpControl::new(window, None, Arc::from([]));
@@ -150,6 +151,7 @@ impl Services {
             id,
             label,
             running: true,
+            unpausable: true,
             started: Some(now),
             heard: Some(now),
             destination: destination.clone(),
@@ -169,10 +171,7 @@ impl Services {
             window,
             Event::Op {
                 id,
-                event: OpEvent::Started {
-                    destination,
-                    items: Vec::new(),
-                },
+                event: OpEvent::Started { destination, items },
             },
         );
         (id, cancel)
@@ -282,12 +281,14 @@ impl Services {
 
     pub fn send_taildrop(self: &Arc<Self>, window: u64, peer: TailscalePeer, paths: Vec<PathBuf>) {
         let label = format!("Send to {}", peer.label);
-        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None);
+        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None, paths.clone());
         let svc = self.clone();
         self.background(move || {
             let client = TailscaleClient::default();
             let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
+            let mut sent_items = 0usize;
             let result = client.send_files(&peer.id, &paths, &cancel, |p| {
+                sent_items = p.done_items as usize;
                 if last_tick.elapsed() >= PROGRESS_THROTTLE || p.done_bytes == p.total_bytes {
                     last_tick = Instant::now();
                     svc.push(
@@ -302,29 +303,38 @@ impl Services {
             match result {
                 Ok(_) => svc.finish_nearby_job(window, id, label, paths.len(), Vec::new(), false),
                 Err(TailscaleError::Cancelled) => {
-                    svc.finish_nearby_job(window, id, label, 0, Vec::new(), true)
+                    svc.finish_nearby_job(window, id, label, sent_items, Vec::new(), true)
                 }
                 Err(TailscaleError::NeedsPermission { command }) => {
-                    let first = paths
-                        .first()
+                    let failed_item = paths
+                        .get(sent_items)
+                        .or_else(|| paths.first())
                         .cloned()
                         .unwrap_or_else(|| PathBuf::from(&peer.label));
                     let msg = format!(
                         "Tailscale needs permission for your account. Run in terminal: {command}"
                     );
-                    svc.finish_nearby_job(window, id, label, 0, vec![(first, msg)], false);
+                    svc.finish_nearby_job(
+                        window,
+                        id,
+                        label,
+                        sent_items,
+                        vec![(failed_item, msg)],
+                        false,
+                    );
                 }
                 Err(err) => {
-                    let first = paths
-                        .first()
+                    let failed_item = paths
+                        .get(sent_items)
+                        .or_else(|| paths.first())
                         .cloned()
                         .unwrap_or_else(|| PathBuf::from(&peer.label));
                     svc.finish_nearby_job(
                         window,
                         id,
                         label,
-                        0,
-                        vec![(first, err.to_string())],
+                        sent_items,
+                        vec![(failed_item, err.to_string())],
                         false,
                     );
                 }
@@ -341,12 +351,18 @@ impl Services {
     ) {
         let had_pin = pin.as_deref().is_some_and(|p| !p.is_empty());
         let label = format!("Send to {}", peer.alias);
-        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None);
+        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None, paths.clone());
         let svc = self.clone();
         self.background(move || {
             let alias = default_device_name();
             let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
+            let mut sent_items = 0usize;
+            let mut total_items = paths.len();
             let result = send_files(&peer, &alias, &paths, pin.as_deref(), &cancel, |p| {
+                sent_items = p.done_items as usize;
+                if p.total_items > 0 {
+                    total_items = p.total_items as usize;
+                }
                 if last_tick.elapsed() >= PROGRESS_THROTTLE || p.done_bytes == p.total_bytes {
                     last_tick = Instant::now();
                     svc.push(
@@ -359,9 +375,9 @@ impl Services {
                 }
             });
             match result {
-                Ok(_) => svc.finish_nearby_job(window, id, label, paths.len(), Vec::new(), false),
+                Ok(_) => svc.finish_nearby_job(window, id, label, total_items, Vec::new(), false),
                 Err(LocalSendError::Cancelled) => {
-                    svc.finish_nearby_job(window, id, label, 0, Vec::new(), true)
+                    svc.finish_nearby_job(window, id, label, sent_items, Vec::new(), true)
                 }
                 Err(LocalSendError::PinRequired) => {
                     svc.op_controls.lock().remove(&id);
@@ -382,16 +398,17 @@ impl Services {
                     );
                 }
                 Err(err) => {
-                    let first = paths
-                        .first()
+                    let failed_item = paths
+                        .get(sent_items)
+                        .or_else(|| paths.first())
                         .cloned()
                         .unwrap_or_else(|| PathBuf::from(&peer.alias));
                     svc.finish_nearby_job(
                         window,
                         id,
                         label,
-                        0,
-                        vec![(first, err.to_string())],
+                        sent_items,
+                        vec![(failed_item, err.to_string())],
                         false,
                     );
                 }
@@ -401,12 +418,14 @@ impl Services {
 
     pub fn send_rclone(self: &Arc<Self>, window: u64, remote: CloudRemote, paths: Vec<PathBuf>) {
         let label = format!("Upload to {}", remote.name);
-        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None);
+        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None, paths.clone());
         let svc = self.clone();
         self.background(move || {
             let client = RcloneClient::default();
             let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
+            let mut sent_items = 0usize;
             let result = client.send_files(&remote.name, &paths, &cancel, |p| {
+                sent_items = p.done_items as usize;
                 if last_tick.elapsed() >= PROGRESS_THROTTLE || p.done_items == p.total_items {
                     last_tick = Instant::now();
                     svc.push(
@@ -424,14 +443,22 @@ impl Services {
                 }
                 Err(err) if cancel.load(Ordering::Acquire) => {
                     let _ = err;
-                    svc.finish_nearby_job(window, id, label, 0, Vec::new(), true)
+                    svc.finish_nearby_job(window, id, label, sent_items, Vec::new(), true)
                 }
                 Err(err) => {
-                    let first = paths
-                        .first()
+                    let failed_item = paths
+                        .get(sent_items)
+                        .or_else(|| paths.first())
                         .cloned()
                         .unwrap_or_else(|| PathBuf::from(&remote.name));
-                    svc.finish_nearby_job(window, id, label, 0, vec![(first, err)], false);
+                    svc.finish_nearby_job(
+                        window,
+                        id,
+                        label,
+                        sent_items,
+                        vec![(failed_item, err)],
+                        false,
+                    );
                 }
             }
         });
@@ -439,7 +466,12 @@ impl Services {
 
     pub fn save_taildrop_file(self: &Arc<Self>, window: u64, file: WaitingFile, dest_dir: PathBuf) {
         let label = format!("Save {}", file.name);
-        let (id, cancel) = self.begin_nearby_job(window, label.clone(), Some(dest_dir.clone()));
+        let (id, cancel) = self.begin_nearby_job(
+            window,
+            label.clone(),
+            Some(dest_dir.clone()),
+            vec![PathBuf::from(&file.name)],
+        );
         let svc = self.clone();
         self.background(move || {
             let client = TailscaleClient::default();
