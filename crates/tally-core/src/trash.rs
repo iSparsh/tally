@@ -508,15 +508,22 @@ pub(crate) fn restore_paths(items: &[TrashItem]) -> Result<Vec<PathBuf>> {
     for item in items {
         plans.push(plan_restore(&item.trashed_path, item.volume_device)?);
     }
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut moved: Vec<(PathBuf, PathBuf, Vec<PathBuf>)> = Vec::new();
     for plan in &plans {
         match commit_restore(plan) {
-            Ok(target) => moved.push((target, plan.trashed.clone())),
+            Ok((target, created)) => moved.push((target, plan.trashed.clone(), created)),
             Err(e) => {
                 let mut stuck = Vec::new();
-                for (target, trashed) in moved.iter().rev() {
-                    if let Err(error) = crate::safe_fs::rename_new(target, trashed) {
-                        stuck.push(format!("{}: {error}", target.display()));
+                for (target, trashed, created) in moved.iter().rev() {
+                    match crate::safe_fs::rename_new(target, trashed) {
+                        Ok(()) => {
+                            for folder in created.iter().rev() {
+                                let _ = fs::remove_dir(folder);
+                            }
+                        }
+                        Err(error) => {
+                            stuck.push(format!("{}: {error}", target.display()));
+                        }
                     }
                 }
                 if stuck.is_empty() {
@@ -529,7 +536,7 @@ pub(crate) fn restore_paths(items: &[TrashItem]) -> Result<Vec<PathBuf>> {
     for plan in &plans {
         let _ = fs::remove_file(&plan.info_path);
     }
-    Ok(moved.into_iter().map(|(target, _)| target).collect())
+    Ok(moved.into_iter().map(|(target, _, _)| target).collect())
 }
 
 pub fn restore_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
@@ -660,12 +667,36 @@ fn restore_one(plan: &RestorePlan, ctx: &OpContext) -> Result<OpReport> {
         receipts: vec![receipt.clone()],
         ..OpReport::one()
     };
-    let receipt = CopyRecord::track(&plan.trashed, |before| {
-        move_restored(&plan.trashed, &plan.target, Some(plan.device), &|target| {
-            let change = (Some(plan.trashed.as_path()), target);
-            ctx.expect(&plan.trashed, change, part(&before.at(target)))
-        })
-    })?;
+    let mut created = Vec::new();
+    if let Err(error) = create_parent_chain(&plan.target, &mut created) {
+        for folder in created.iter().rev() {
+            let _ = fs::remove_dir(folder);
+        }
+        return Err(error);
+    }
+    let mut receipt = match CopyRecord::track(&plan.trashed, |before| {
+        move_restored(
+            &plan.trashed,
+            &plan.target,
+            Some(plan.device),
+            &|target| {
+                let mut record = before.at(target);
+                record.made_dirs.clone_from(&created);
+                let change = (Some(plan.trashed.as_path()), target);
+                ctx.expect(&plan.trashed, change, part(&record))
+            },
+            &mut Vec::new(),
+        )
+    }) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            for folder in created.iter().rev() {
+                let _ = fs::remove_dir(folder);
+            }
+            return Err(error);
+        }
+    };
+    receipt.made_dirs = created;
     let _ = fs::remove_file(&plan.info_path);
     Ok(part(&receipt))
 }
@@ -716,8 +747,23 @@ fn plan_restore(trashed: &Path, volume_device: Option<u64>) -> Result<RestorePla
     })
 }
 
-fn commit_restore(plan: &RestorePlan) -> Result<PathBuf> {
-    move_restored(&plan.trashed, &plan.target, Some(plan.device), &|_| Ok(()))
+fn commit_restore(plan: &RestorePlan) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let mut created = Vec::new();
+    match move_restored(
+        &plan.trashed,
+        &plan.target,
+        Some(plan.device),
+        &|_| Ok(()),
+        &mut created,
+    ) {
+        Ok(target) => Ok((target, created)),
+        Err(error) => {
+            for folder in created.iter().rev() {
+                let _ = fs::remove_dir(folder);
+            }
+            Err(error)
+        }
+    }
 }
 
 fn move_restored(
@@ -725,11 +771,12 @@ fn move_restored(
     original: &Path,
     device: Option<u64>,
     about: &dyn Fn(&Path) -> io::Result<()>,
+    created: &mut Vec<PathBuf>,
 ) -> Result<PathBuf> {
     use rustix::fs::{Mode, OFlags, RenameFlags, fstat, openat, renameat_with};
     use rustix::io::Errno;
 
-    create_parent_chain(original)?;
+    create_parent_chain(original, created)?;
     let source_parent = trashed.parent().context("not inside a Trash folder")?;
     let target_parent = original.parent().context("original path has no parent")?;
     let source_fd = openat(
@@ -783,7 +830,7 @@ fn open_dir_chain(path: &Path) -> io::Result<rustix::fd::OwnedFd> {
     Ok(fd)
 }
 
-fn create_parent_chain(path: &Path) -> Result<()> {
+fn create_parent_chain(path: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
     let parent = path.parent().context("original path has no parent")?;
     let mut current = PathBuf::new();
     for component in parent.components() {
@@ -800,6 +847,7 @@ fn create_parent_chain(path: &Path) -> Result<()> {
                         if !current.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                             bail!("{} is not a real folder", current.display());
                         }
+                        created.push(current.clone());
                     }
                     Err(e) => {
                         return Err(e).with_context(|| format!("checking {}", current.display()));
