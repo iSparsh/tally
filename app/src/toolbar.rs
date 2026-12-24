@@ -6,6 +6,7 @@ use tally_core::config::{ToolbarItem, TypingMode};
 use tally_core::location::Location;
 
 use crate::actions;
+use crate::keys::vim::Hint;
 
 pub const TOOLBAR_HEIGHT: f32 = 40.0;
 const DIVIDER_HEIGHT: f32 = 16.0;
@@ -13,6 +14,7 @@ const BREADCRUMBS_MIN: f32 = 160.0;
 const CRUMB_CHEVRON: f32 = 12.0;
 const STATUS_HEIGHT: f32 = 24.0;
 const STATUS_PAD_X: f32 = 12.0;
+const HINT_GAP: f32 = 4.0;
 const PROGRESS_LINE: f32 = 2.0;
 const PROGRESS_GLOW: f32 = 8.0;
 const PROGRESS_GLOW_ALPHA: f32 = 0.9;
@@ -123,6 +125,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     row()
                         .key("location-slot")
                         .grow(1.0)
+                        .shrink()
                         .min_w(0.0)
                         .items_center()
                         .child(location_bar(s, k))
@@ -318,7 +321,12 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
             .build(k)
             .key("location-field")
             .focus_return(crate::state::pane_focus_key(s.pane().id));
-        return el().key("location-edit").grow(1.0).min_w(0.0).child(field);
+        return el()
+            .key("location-edit")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(field.w_full().min_w(0.0));
     }
     if config.general.always_show_full_path {
         let path = s.pane().location.display_path();
@@ -601,7 +609,7 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
             status.push_str(&format!(" · {}", totals.size_label()));
         }
     }
-    if let Some((count, cut)) = crate::clipboard::summary() {
+    if let Some((count, cut)) = crate::clipboard::summary().filter(|_| s.chooser.is_none()) {
         status.push_str(&format!(
             " · {count} {}",
             if cut { "cut" } else { "copied" }
@@ -626,6 +634,7 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
     let free = pane
         .location
         .native_path()
+        .filter(|_| s.chooser.as_ref().is_none_or(|c| c.request.save))
         .and_then(|path| crate::services::FREE_SPACE.get(path))
         .flatten();
     let trailing = free
@@ -654,7 +663,49 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
                 .truncate()
                 .shrink(),
         })
-        .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted))
+        .child(
+            row()
+                .gap(STATUS_PAD_X)
+                .min_w(0.0)
+                .shrink()
+                .children(crate::keys::vim::status(s, pane, active).map(|keys| vim_status(k, keys)))
+                .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted)),
+        )
+}
+
+pub fn vim_status_chip(k: &Kit, keys: Vec<Hint>) -> El {
+    row()
+        .pin(None, None, Some(STATUS_PAD_X), Some(STATUS_PAD_X))
+        .h(STATUS_HEIGHT)
+        .px(STATUS_PAD_X)
+        .items_center()
+        .radius(k.radius.sm)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_muted)
+        .child(vim_status(k, keys))
+}
+
+fn vim_status(k: &Kit, keys: Vec<Hint>) -> El {
+    let label: Vec<String> = keys
+        .iter()
+        .map(|hint| format!("{} {}", hint.key, hint.does).trim_end().to_owned())
+        .collect();
+    let part = |words: String, color| text(words).font(k.ty.text_xsmall).color(color).truncate();
+    row()
+        .key("vim-status")
+        .role("status")
+        .label(label.join(", "))
+        .gap(STATUS_PAD_X)
+        .min_w(0.0)
+        .shrink()
+        .children(keys.into_iter().map(|hint| {
+            let shown = row().gap(HINT_GAP).child(part(hint.key, k.c.text_base));
+            if hint.does.is_empty() {
+                shown
+            } else {
+                shown.child(part(hint.does.to_owned(), k.c.text_muted))
+            }
+        }))
 }
 
 fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {

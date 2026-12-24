@@ -4,7 +4,11 @@ use tally_core::config::ViewMode;
 use crate::actions;
 use crate::state::{CursorMove, FocusArea, Ui, pane_focus_key};
 
+pub mod vim;
+
 const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(16);
+
+const CHORD_COMMANDS: [&str; 2] = ["send-to", "connect-server"];
 
 pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.surface_conflict();
@@ -53,6 +57,10 @@ fn on_a_control(s: &Ui, tx: &Tx) -> bool {
     tx.focus_visible() && tx.focused().is_some_and(|key| key != pane) && tx.focus_within(&pane)
 }
 
+fn on_any_control(s: &Ui, tx: &Tx) -> bool {
+    on_a_control(s, tx) || outside_pane(s, tx)
+}
+
 fn outside_pane(s: &Ui, tx: &Tx) -> bool {
     let pane = pane_focus_key(s.pane().id);
     tx.focus_visible() && tx.focused().is_some_and(|key| key != pane) && !tx.focus_within(&pane)
@@ -60,6 +68,11 @@ fn outside_pane(s: &Ui, tx: &Tx) -> bool {
 
 fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let mods = ev.mods;
+    let waiting = if matches!(ev.key, Key::Modifier { .. }) {
+        Default::default()
+    } else {
+        std::mem::take(&mut s.vim.waiting)
+    };
     if s.field_menu.is_some() {
         let leaving = matches!(&ev.key, Key::Escape);
         if leaving {
@@ -161,6 +174,9 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if matches!(&ev.key, Key::Escape) && vim::escape(s, tx, waiting) {
+        return true;
+    }
     if matches!(&ev.key, Key::Escape)
         && s.sidebar_open
         && s.window_size[0] < crate::view::NARROW_WIDTH
@@ -194,8 +210,15 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if context_key(s, ev) {
         return true;
     }
+    if let Some(handled) = vim::key(s, ev, tx, waiting) {
+        return handled;
+    }
     if ev.is_command('q') {
-        actions::request_quit(s, tx);
+        if s.chooser.is_some() {
+            actions::cancel_chooser(s);
+        } else {
+            actions::request_quit(s, tx);
+        }
         return true;
     }
     if ev.is_command('z') {
@@ -255,14 +278,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('l') && !mods.shift {
-        s.location_edit = Some({
-            let mut edit = TextEdit::new(s.pane().location.display_path());
-            edit.anchor = 0;
-            edit.focus = edit.text.len();
-            edit.focused = true;
-            edit
-        });
-        s.focus = FocusArea::Location;
+        edit_location(s);
         return true;
     }
     if ev.is_command('t') {
@@ -377,35 +393,15 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.update_window_info();
         return true;
     }
+    if let Some(id) = CHORD_COMMANDS.iter().find(|id| default_matches(id, ev, tx)) {
+        actions::run_command(s, id);
+        return true;
+    }
     match &ev.key {
-        Key::Enter if on_a_control(s, tx) => false,
-        Key::Text(t) if t == " " && on_a_control(s, tx) => false,
+        Key::Enter if on_any_control(s, tx) => false,
+        Key::Text(t) if t == " " && on_any_control(s, tx) => false,
         Key::Enter => {
-            if let Some(path) = s.pane().cursor.clone() {
-                if mods.alt && !mods.ctrl {
-                    actions::open_properties(s, path);
-                } else if mods.ctrl || mods.shift {
-                    if let Some(folder) = s
-                        .pane()
-                        .entry(&path)
-                        .and_then(|entry| actions::folder_location(&s.pane().location, entry))
-                    {
-                        if mods.alt {
-                            actions::open_in_other_pane(s, folder);
-                        } else if mods.ctrl {
-                            actions::open_in_new_tab(s, folder, mods.shift);
-                        } else {
-                            actions::new_window(s, folder);
-                        }
-                    }
-                } else if matches!(s.pane().layout(), ViewMode::Miller)
-                    && s.pane().entry(&path).is_some_and(|e| e.is_dir_like())
-                {
-                    actions::miller_right(s);
-                } else {
-                    actions::open_entry(s, path, mods);
-                }
-            }
+            open_cursor(s, mods);
             true
         }
         Key::Text(t) if t == " " => {
@@ -455,7 +451,8 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 actions::miller_left(s);
                 true
             } else if s.focus == FocusArea::View && matches!(s.pane().layout(), ViewMode::Grid) {
-                s.pane_mut().move_cursor(-1, CursorMove::from_mods(mods));
+                let how = vim::how(s, CursorMove::from_mods(mods));
+                s.pane_mut().move_cursor(-1, how);
                 true
             } else {
                 false
@@ -465,7 +462,8 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if matches!(s.pane().layout(), ViewMode::Miller) {
                 actions::miller_right(s)
             } else if s.focus == FocusArea::View && matches!(s.pane().layout(), ViewMode::Grid) {
-                s.pane_mut().move_cursor(1, CursorMove::from_mods(mods));
+                let how = vim::how(s, CursorMove::from_mods(mods));
+                s.pane_mut().move_cursor(1, how);
                 true
             } else {
                 false
@@ -474,7 +472,8 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Up => {
             if s.focus == FocusArea::View {
                 let step = line_step(s, -1);
-                s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
+                let how = vim::how(s, CursorMove::from_mods(mods));
+                s.pane_mut().move_cursor(step, how);
                 true
             } else {
                 false
@@ -483,35 +482,38 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Down => {
             if s.focus == FocusArea::View {
                 let step = line_step(s, 1);
-                s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
+                let how = vim::how(s, CursorMove::from_mods(mods));
+                s.pane_mut().move_cursor(step, how);
                 true
             } else {
                 false
             }
         }
         Key::Home => {
-            s.pane_mut()
-                .move_cursor(isize::MIN / 2, CursorMove::from_mods(mods));
+            let how = vim::how(s, CursorMove::from_mods(mods));
+            s.pane_mut().move_cursor(isize::MIN / 2, how);
             true
         }
         Key::End => {
-            s.pane_mut()
-                .move_cursor(isize::MAX / 2, CursorMove::from_mods(mods));
+            let how = vim::how(s, CursorMove::from_mods(mods));
+            s.pane_mut().move_cursor(isize::MAX / 2, how);
             true
         }
         Key::PageDown => {
             let step = page_step(s, 1);
-            s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
+            let how = vim::how(s, CursorMove::from_mods(mods));
+            s.pane_mut().move_cursor(step, how);
             true
         }
         Key::PageUp => {
             let step = page_step(s, -1);
-            s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
+            let how = vim::how(s, CursorMove::from_mods(mods));
+            s.pane_mut().move_cursor(step, how);
             true
         }
         Key::Tab => false,
         Key::Function(1) => {
-            actions::show_settings(s, Some(7));
+            actions::show_settings(s, Some(crate::settings::SHORTCUTS_TAB));
             true
         }
         Key::Function(2) => {
@@ -577,6 +579,44 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+fn edit_location(s: &mut Ui) {
+    let mut edit = TextEdit::new(s.pane().location.display_path());
+    edit.anchor = 0;
+    edit.focus = edit.text.len();
+    edit.focused = true;
+    s.location_edit = Some(edit);
+    s.focus = FocusArea::Location;
+}
+
+fn open_cursor(s: &mut Ui, mods: rune::Mods) {
+    let Some(path) = s.pane().cursor.clone() else {
+        return;
+    };
+    if mods.alt && !mods.ctrl {
+        actions::open_properties(s, path);
+    } else if mods.ctrl || mods.shift {
+        if let Some(folder) = s
+            .pane()
+            .entry(&path)
+            .and_then(|entry| actions::folder_location(&s.pane().location, entry))
+        {
+            if mods.alt {
+                actions::open_in_other_pane(s, folder);
+            } else if mods.ctrl {
+                actions::open_in_new_tab(s, folder, mods.shift);
+            } else {
+                actions::new_window(s, folder);
+            }
+        }
+    } else if matches!(s.pane().layout(), ViewMode::Miller)
+        && s.pane().entry(&path).is_some_and(|e| e.is_dir_like())
+    {
+        actions::miller_right(s);
+    } else {
+        actions::open_entry(s, path, mods);
     }
 }
 
@@ -1198,6 +1238,275 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn narrow_windows_show_the_folder_and_the_whole_path_box() {
+        crate::isolated_test::run(
+            "keys::tests::narrow_windows_show_the_folder_and_the_whole_path_box",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                std::fs::create_dir(f.path("inside")).unwrap();
+                f.rt.set_viewport((400.0, 600.0), 1.0);
+                f.set(|s| {
+                    s.window_size = [400.0, 600.0];
+                    s.sidebar_open = false;
+                    s.preview_open = false;
+                    s.services
+                        .update_config(|c| c.views.miller_column_width = 640.0);
+                    crate::actions::refresh(s);
+                });
+                until(&mut f, |s| s.pane().entries.len() == 2);
+                let inside = f.path("inside");
+                f.set(move |s| {
+                    s.pane_mut().select_only(inside);
+                    crate::actions::set_view(s, tally_core::config::ViewMode::Miller);
+                });
+                until(&mut f, |s| {
+                    s.pane().miller.len() == s.pane().miller_active + 2
+                });
+                for _ in 0..20 {
+                    f.rt.update(|s, tx| {
+                        crate::runtime::poll(s, 0.0, tx);
+                    });
+                    f.frame();
+                }
+                let find = |f: &Fixture, key: &str| {
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("no {key}"))
+                        .rect
+                };
+                let pane = f.rt.state.pane();
+                let key = format!("miller-{}-{}", pane.id, pane.miller_active);
+                let column = find(&f, &key);
+                assert!(
+                    (0.0..20.0).contains(&column[0]) && column[2] <= 400.0,
+                    "{column:?}"
+                );
+                f.set(|s| {
+                    s.location_edit = Some(rune::TextEdit::new("/holiday/".repeat(20)));
+                    let id = crate::services::next_id();
+                    crate::actions::track_job(s, id, "Copy");
+                });
+                f.frame();
+                let field = find(&f, "location-field");
+                let preview =
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.label.as_deref() == Some("Show Preview"))
+                        .expect("the preview button")
+                        .rect;
+                assert!(
+                    field[0] + field[2] <= preview[0] - 24.0,
+                    "{field:?} {preview:?}"
+                );
+                assert!(preview[0] + preview[2] <= 400.0, "{preview:?}");
+            },
+        );
+    }
+
+    #[test]
+    fn a_name_without_spaces_fits_its_tooltip() {
+        crate::isolated_test::run(
+            "keys::tests::a_name_without_spaces_fits_its_tooltip",
+            || {
+                let name = format!("{}.txt", "q".repeat(245));
+                let mut f = Fixture::new(&[&name]);
+                until(&mut f, |s| s.pane().entries.len() == 1);
+                f.frame();
+                let at =
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.role == "text" && e.text.as_deref() == Some(&name))
+                        .expect("the row")
+                        .rect;
+                f.rt.pointer_move(at[0] + 20.0, at[1] + at[3] / 2.0);
+                for _ in 0..40 {
+                    f.frame();
+                }
+                let tip = f.rt.help_tooltip().expect("a tooltip");
+                let (left, width) = (tip.1[0], tip.1[2]);
+                assert!(left >= 0.0 && left + width <= SIZE.0, "{tip:?}");
+                assert!(width > 300.0 && tip.1[3] > 80.0, "{tip:?}");
+            },
+        );
+    }
+
+    #[test]
+    fn return_in_a_picker_for_several_files_sends_them_all() {
+        crate::isolated_test::run(
+            "keys::tests::return_in_a_picker_for_several_files_sends_them_all",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+                let answer = picker(&mut f, serde_json::json!({ "multiple": true }));
+                until(&mut f, |s| s.pane().entries.len() == 3);
+                f.set(|s| s.pane_mut().select_all());
+                f.press(Key::Enter);
+                until(&mut f, |s| s.chooser.is_none());
+                assert_eq!(answer.recv().unwrap().uris.len(), 3);
+            },
+        );
+    }
+
+    #[test]
+    fn leaving_a_picker_from_the_keyboard_sends_nothing() {
+        crate::isolated_test::run(
+            "keys::tests::leaving_a_picker_from_the_keyboard_sends_nothing",
+            || {
+                let ctrl = Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                };
+                for leave in [
+                    "ctrl q",
+                    "return on cancel",
+                    "return on cancel while saving",
+                ] {
+                    let mut f = Fixture::new(&["a.txt"]);
+                    let save = leave.ends_with("saving");
+                    let answer = picker(&mut f, serde_json::json!({ "save": save }));
+                    let file = f.path("a.txt");
+                    f.set(move |s| s.pane_mut().select_only(file));
+                    if leave == "ctrl q" {
+                        f.press_with(Key::Command('q'), ctrl);
+                    } else {
+                        f.focus_button("Cancel");
+                        f.press(Key::Enter);
+                    }
+                    for _ in 0..10 {
+                        f.rt.update(|s, tx| {
+                            crate::runtime::poll(s, 0.0, tx);
+                        });
+                        f.frame();
+                    }
+                    assert!(
+                        answer.try_recv().is_ok_and(|sent| sent.cancelled),
+                        "{leave}"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn sending_and_connecting_open_from_their_shortcuts() {
+        crate::isolated_test::run(
+            "keys::tests::sending_and_connecting_open_from_their_shortcuts",
+            || {
+                let ctrl = Mods {
+                    ctrl: true,
+                    cmd: true,
+                    ..Mods::default()
+                };
+                let mut f = Fixture::new(&["a.txt"]);
+                f.press_with(Key::Command('k'), ctrl);
+                assert!(matches!(
+                    f.rt.state.dialog,
+                    Some(Dialog::ConnectServer { .. })
+                ));
+                f.press(Key::Escape);
+                f.press_with(
+                    Key::Command('s'),
+                    Mods {
+                        shift: true,
+                        ..ctrl
+                    },
+                );
+                assert!(f.rt.state.send_picker.is_some());
+            },
+        );
+    }
+
+    #[test]
+    fn a_picker_for_one_file_never_holds_two() {
+        crate::isolated_test::run("keys::tests::a_picker_for_one_file_never_holds_two", || {
+            let ctrl = Mods {
+                ctrl: true,
+                ..Mods::default()
+            };
+            let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+            let _answer = picker(&mut f, serde_json::json!({}));
+            until(&mut f, |s| s.pane().entries.len() == 3);
+            let (a, b, c) = (f.path("a.txt"), f.path("b.txt"), f.path("c.txt"));
+            f.set(move |s| {
+                let pane = s.pane().id;
+                let shift = Mods {
+                    shift: true,
+                    ..Mods::default()
+                };
+                crate::actions::click_entry(s, pane, a, Mods::default());
+                crate::actions::click_entry(s, pane, b, ctrl);
+                crate::actions::click_entry(s, pane, c, shift);
+            });
+            assert_eq!(f.rt.state.pane().selection.len(), 1);
+            f.set(|s| crate::actions::run_command(s, "select-all"));
+            assert_eq!(f.rt.state.pane().selection.len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_save_picker_refuses_a_folder_that_cannot_be_written() {
+        crate::isolated_test::run(
+            "keys::tests::a_save_picker_refuses_a_folder_that_cannot_be_written",
+            || {
+                use std::os::unix::fs::PermissionsExt;
+                let mut f = Fixture::new(&["old.txt"]);
+                let answer = picker(
+                    &mut f,
+                    serde_json::json!({"save": true, "current_name": "new.txt"}),
+                );
+                let locked = |mode| {
+                    let mode = std::fs::Permissions::from_mode(mode);
+                    std::fs::set_permissions(f.dir.path(), mode).unwrap();
+                };
+                locked(0o555);
+                f.rt.click(crate::view::CHOOSER_ACCEPT_KEY);
+                until(&mut f, |s| {
+                    s.chooser.as_ref().is_none_or(|c| c.name_error.is_some())
+                });
+                std::fs::set_permissions(f.dir.path(), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                assert_eq!(
+                    f.rt.state.chooser.as_ref().and_then(|c| c.name_error),
+                    Some(crate::state::SaveNameError::ReadOnlyFolder)
+                );
+                assert!(answer.try_recv().is_err());
+            },
+        );
+    }
+
+    #[test]
+    fn a_picker_for_several_files_waits_for_its_button_after_one_click() {
+        crate::isolated_test::run(
+            "keys::tests::a_picker_for_several_files_waits_for_its_button_after_one_click",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                f.set(|s| {
+                    s.services.update_config(|c| {
+                        c.general.activation = tally_core::config::ActivationMode::SingleClick
+                    })
+                });
+                let answer = picker(&mut f, serde_json::json!({ "multiple": true }));
+                until(&mut f, |s| s.pane().entries.len() == 2);
+                let file = f.path("a.txt");
+                f.set(move |s| {
+                    let pane = s.pane().id;
+                    crate::actions::click_entry(s, pane, file, Mods::default());
+                });
+                for _ in 0..10 {
+                    f.rt.update(|s, tx| {
+                        crate::runtime::poll(s, 0.0, tx);
+                    });
+                    f.frame();
+                }
+                assert!(f.rt.state.chooser.is_some());
+                f.rt.click(crate::view::CHOOSER_ACCEPT_KEY);
+                until(&mut f, |s| s.chooser.is_none());
+                assert_eq!(answer.recv().unwrap().uris.len(), 1);
+            },
+        );
+    }
+
+    #[test]
     fn a_custom_accent_is_picked_beside_its_button_and_reset() {
         crate::isolated_test::run(
             "keys::tests::a_custom_accent_is_picked_beside_its_button_and_reset",
@@ -1242,6 +1551,21 @@ pub(crate) mod tests {
                         .is_some_and(|s| s.accent.is_none())
                 );
                 press(&mut f, "Custom");
+                let hex = accent(&f).unwrap();
+                let field =
+                    f.rt.elements()
+                        .into_iter()
+                        .filter(|e| e.path.contains("accent"))
+                        .find(|e| e.text.as_deref() == Some(hex.as_str()))
+                        .expect("a box with the colour's code")
+                        .rect;
+                let (x, y) = (field[0] + field[2] / 2.0, field[1] + field[3] / 2.0);
+                f.rt.pointer_move(x, y);
+                f.rt.pointer_down(x, y);
+                f.rt.pointer_up(x, y);
+                f.frame();
+                f.type_text("1");
+                assert!(f.rt.state.settings.as_ref().unwrap().search.text.is_empty());
                 press(&mut f, "Use Default");
                 assert_eq!(accent(&f), None);
             },

@@ -28,7 +28,7 @@ const ROW_HEIGHT_COMFORTABLE: f32 = 36.0;
 const ROW_ICON_PADDING: f32 = 8.0;
 pub(crate) const GROUP_HEADER_HEIGHT: f32 = 32.0;
 const COLUMN_HEADER_HEIGHT: f32 = 28.0;
-const MILLER_MIN_WIDTH: f32 = 180.0;
+pub const MILLER_MIN_WIDTH: f32 = 180.0;
 const MILLER_MAX_WIDTH: f32 = 640.0;
 const NAME_MIN_WIDTH: f32 = 180.0;
 const COLUMN_MIN_WIDTH: f32 = 48.0;
@@ -1009,7 +1009,7 @@ fn name_text(entry: &Entry, k: &Kit, config: &Config) -> El {
     let mut t = text(entry.name.clone())
         .font(k.ty.ui_compact)
         .color(k.c.text_base)
-        .help_when_truncated(entry.name.clone());
+        .help_when_truncated(crate::view::wrappable(&entry.name));
     t = match config.views.filename_truncation {
         tally_core::config::FilenameTruncation::Middle => t.truncate_middle(),
         tally_core::config::FilenameTruncation::End => t.truncate(),
@@ -1256,7 +1256,7 @@ fn grid_tile(
         .w_full()
         .max_lines(2)
         .wrap_anywhere()
-        .help_when_truncated(entry.name.clone());
+        .help_when_truncated(crate::view::wrappable(&entry.name));
     label = match config.views.filename_truncation {
         tally_core::config::FilenameTruncation::Middle => label.elide_middle(),
         tally_core::config::FilenameTruncation::End => label,
@@ -1675,14 +1675,15 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
     let count = pane.miller.len().max(1);
     let active_index = pane.miller_active.min(count - 1);
     let marqueeing = s.marquee.as_ref().is_some_and(|m| m.active_in(pane.id));
+    if let Some([room, _]) = cx.layout_size(&format!("miller-{}-scroll", pane.id)) {
+        pane.miller_room.store(room as usize, Ordering::Relaxed);
+    }
     let mut columns = row().w_full().h_full().min_h(0.0);
     let mut before = None;
     for index in 0..count {
         let column = pane.miller.get(index);
         let active = index == active_index;
-        let width = column
-            .map_or(config.views.miller_column_width, |c| c.width)
-            .max(MILLER_MIN_WIDTH);
+        let width = pane.miller_width(column.map_or(config.views.miller_column_width, |c| c.width));
         let location = column.map_or_else(|| pane.location.clone(), |c| c.location.clone());
         let row_count = miller_len(pane, index, active);
         let loading = if active {
@@ -1820,8 +1821,8 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                 .children(before.map(|before| {
                     miller_grip(index - 1, before)
                         .key("column-edge")
-                        .absolute(0.0, 0.0)
-                        .w(LIST_INSET)
+                        .absolute(-LIST_INSET, 0.0)
+                        .w(2.0 * LIST_INSET)
                 })),
         );
         before = Some(width);
@@ -1965,11 +1966,12 @@ fn miller_row(
     if entry.is_dir_like() {
         r = folder_drop(r, pane_id, path.clone());
     }
-    let item = row().gap(6.0).items_center().shrink().child(if active {
-        entry_visual(s, pane, entry, k, &s.services.config(), icon_size, false)
-    } else {
-        entry_icon(s, entry, icon_size, false)
-    });
+    let config = s.services.config();
+    let item = row()
+        .gap(6.0)
+        .items_center()
+        .shrink()
+        .child(entry_visual(s, pane, entry, k, &config, icon_size, false));
     let item = match renaming(s, pane_id, &path) {
         Some(inline) => item
             .grow(1.0)
@@ -1980,7 +1982,7 @@ fn miller_row(
                 .color(k.c.text_base)
                 .truncate()
                 .shrink()
-                .help_when_truncated(entry.name.clone()),
+                .help_when_truncated(crate::view::wrappable(&entry.name)),
         ),
     };
     let r = r.child(row().grow(1.0).min_w(0.0).child(no_autoscroll(item)));

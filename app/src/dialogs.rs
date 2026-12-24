@@ -238,15 +238,12 @@ fn interrupts(dialog: &DialogState) -> bool {
 }
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
-    let Some(dialog) = &s.dialog else {
-        if s.settings.is_some() {
-            cx.press_on_return();
-        }
-        return;
-    };
-    if !interrupts(dialog) {
+    if !s.dialog.as_ref().is_some_and(interrupts) {
         cx.press_on_return();
     }
+    let Some(dialog) = &s.dialog else {
+        return;
+    };
     let k = crate::view::kit_for(s, cx);
     match dialog {
         DialogState::BatchRename { .. } => batch_rename(s, cx, layer),

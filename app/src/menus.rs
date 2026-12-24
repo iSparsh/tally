@@ -351,6 +351,10 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                     }),
             )
             .separator();
+    } else {
+        menu = menu
+            .item(picker_command(s, k, "New Folder", "new-folder"))
+            .separator();
     }
     menu = menu
         .item(
@@ -378,7 +382,11 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                     crate::palette::open(s);
                     s.menus.main_open = false;
                 }),
-        )
+        );
+    if s.chooser.is_some() {
+        return menu.build(k, layer);
+    }
+    menu = menu
         .separator()
         .item(
             menu_item(k, icons_on, "Undo")
@@ -415,12 +423,12 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             menu_item(k, icons_on, "Keyboard Shortcuts")
                 .command_shortcut(s, "shortcuts")
                 .on_select(|s: &mut Ui| {
-                    actions::show_settings(s, Some(7));
+                    actions::show_settings(s, Some(crate::settings::SHORTCUTS_TAB));
                     s.menus.main_open = false;
                 }),
-        );
-    if s.chooser.is_none() {
-        menu = menu.separator().item(
+        )
+        .separator()
+        .item(
             menu_item(k, icons_on, "Quit Tally")
                 .command_shortcut(s, "quit")
                 .on_select(|s: &mut Ui| {
@@ -428,7 +436,6 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                     s.services.push_command(crate::services::AppCommand::Quit);
                 }),
         );
-    }
     menu.build(k, layer)
 }
 
@@ -808,6 +815,58 @@ fn copy_as_items(k: &Kit, icons_on: bool) -> Vec<MenuItem> {
     ]
 }
 
+fn picker_command(s: &Ui, k: &Kit, label: &str, id: &'static str) -> MenuItem {
+    let icons_on = s.services.config().appearance.context_menu_icons;
+    menu_item(k, icons_on, label)
+        .command_shortcut(s, id)
+        .disabled(!actions::command_allowed(s, id))
+        .on_select(move |s: &mut Ui| {
+            s.menus.main_open = false;
+            s.context_menu = None;
+            actions::run_command(s, id);
+        })
+}
+
+fn picker_items(s: &Ui, k: &Kit, menu: Menu, target: Option<std::path::PathBuf>) -> Menu {
+    let icons_on = s.services.config().appearance.context_menu_icons;
+    let command = |label: &str, id: &'static str| picker_command(s, k, label, id);
+    let Some(path) = target else {
+        let menu = menu.item(command("New Folder", "new-folder"));
+        let menu = if s.pane().single {
+            menu
+        } else {
+            menu.item(command("Select All", "select-all"))
+        };
+        return menu.item(command("Refresh", "refresh"));
+    };
+    let mut menu = menu
+        .item(
+            menu_item(k, icons_on, "Open")
+                .command_shortcut(s, "open")
+                .on_select({
+                    let path = path.clone();
+                    move |s: &mut Ui| {
+                        s.context_menu = None;
+                        actions::open_entry(s, path.clone(), Default::default());
+                    }
+                }),
+        )
+        .item(command("Quick Look", "glance"));
+    if path.parent() != s.pane().location.native_path() {
+        menu = menu.item(
+            menu_item(k, icons_on, "Show in Containing Folder").on_select(move |s: &mut Ui| {
+                s.context_menu = None;
+                actions::go_to_entry(s, &path);
+            }),
+        );
+    }
+    menu.separator()
+        .item(command("Rename", "rename"))
+        .item(command("Properties", "properties"))
+        .separator()
+        .item(command("Move to Trash", "trash"))
+}
+
 pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     let icons_on = s.services.config().appearance.context_menu_icons;
     let Some(context) = &s.context_menu else {
@@ -843,6 +902,10 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             s.focus = FocusArea::View;
             tx.blur();
         });
+    if s.chooser.is_some() {
+        open_at_point(picker_items(s, k, menu, target), k, layer);
+        return;
+    }
     if let Some(path) = target.clone() {
         let entry = s.pane().entry(&path).cloned();
         let is_dir = entry.as_ref().is_some_and(|e| e.is_dir_like());
@@ -950,20 +1013,17 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             s.context_menu = None;
                         }),
                 );
-            if s.chooser.is_none() {
-                menu = menu.item(
-                    menu_item(k, icons_on, "Open With…")
-                        .command_shortcut(s, "open-with")
-                        .on_select(|s: &mut Ui| {
-                            actions::open_with_dialog(s);
-                            s.context_menu = None;
-                        }),
-                );
-            }
-            if s.chooser.is_none()
-                && let Some(folder) = entry
-                    .as_ref()
-                    .and_then(|e| actions::folder_location(&s.pane().location, e))
+            menu = menu.item(
+                menu_item(k, icons_on, "Open With…")
+                    .command_shortcut(s, "open-with")
+                    .on_select(|s: &mut Ui| {
+                        actions::open_with_dialog(s);
+                        s.context_menu = None;
+                    }),
+            );
+            if let Some(folder) = entry
+                .as_ref()
+                .and_then(|e| actions::folder_location(&s.pane().location, e))
             {
                 menu = menu
                     .item(
@@ -1054,7 +1114,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             if let Some(entry) = entry.as_ref() {
                 let executable =
                     !is_dir && entry.link_problem().is_none() && entry.mode & 0o111 != 0;
-                if executable && s.chooser.is_none() {
+                if executable {
                     menu = menu
                         .separator()
                         .item(menu_item(k, icons_on, "Run as Program").on_select({
@@ -1101,7 +1161,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         }),
                 );
             }
-            if s.chooser.is_none() && !inside_archive && s.pane().location.native_path().is_some() {
+            if !inside_archive && s.pane().location.native_path().is_some() {
                 menu = menu.item(
                     menu_item(k, icons_on, "Send To…")
                         .command_shortcut(s, "send-to")
@@ -1125,7 +1185,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }
                 }));
             }
-            if is_dir && !inside_archive && s.chooser.is_none() {
+            if is_dir && !inside_archive {
                 menu = menu.separator().item(
                     menu_item(k, icons_on, "Open Terminal Here")
                         .command_shortcut(s, "open-terminal")
@@ -1138,7 +1198,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         }),
                 );
             }
-            if s.pane().location.native_path().is_some() && s.chooser.is_none() {
+            if s.pane().location.native_path().is_some() {
                 let matched = crate::plugins::matching_menu_actions(
                     s,
                     tally_core::plugins::MenuSurface::File,
@@ -1323,7 +1383,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .separator();
-        if native && s.chooser.is_none() {
+        if native {
             menu = menu.item(
                 menu_item(k, icons_on, "Open Terminal Here")
                     .command_shortcut(s, "open-terminal")
@@ -1336,7 +1396,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             );
         }
-        if native && s.chooser.is_none() {
+        if native {
             let matched = crate::plugins::matching_menu_actions(
                 s,
                 tally_core::plugins::MenuSurface::Background,

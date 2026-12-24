@@ -7,8 +7,8 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonVariant, Callout, ColorPicker, ControlSize, Hsv, IconButton, IconButtonVariant,
-    Kit, Placement, Popover, ScrollBar, SegmentedControl, ShortcutRecorderState, Slider, Switch,
-    TextInput, headless, shortcut_rejection_message,
+    Keybind, Kit, Placement, Popover, ScrollBar, SegmentedControl, ShortcutRecorderState, Slider,
+    Switch, TextInput, headless, shortcut_rejection_message,
 };
 
 use tally_core::config::{
@@ -34,6 +34,7 @@ const ROW_PY: f32 = 8.0;
 const ROW_MIN_H: f32 = 48.0;
 const ROW_GAP: f32 = 16.0;
 const ROW_LABEL_MIN: f32 = 200.0;
+const VIM_CHOICE_GAP: f32 = 8.0;
 const NAV_W: f32 = 240.0;
 const NARROW_NAV_W: f32 = 180.0;
 const COMPACT_NAV_W: f32 = 48.0;
@@ -68,6 +69,7 @@ fn description_style(k: &Kit) -> TextStyle {
     k.ty.ui.lh(18.0)
 }
 
+pub const SHORTCUTS_TAB: usize = 7;
 pub const PLUGINS_TAB: usize = 8;
 #[cfg(test)]
 pub const ADVANCED_TAB: usize = 9;
@@ -575,7 +577,7 @@ fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("settings-search", true);
         return true;
     }
-    if ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd {
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd || tx.text_focused() {
         return false;
     }
     let Key::Text(t) = &ev.key else { return false };
@@ -604,7 +606,7 @@ fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState
         4 => columns(s, k, query),
         5 => thumbnails(s, k, query),
         6 => chooser(s, k, query),
-        7 => keybinds(s, k, query, settings),
+        SHORTCUTS_TAB => keybinds(s, k, query, settings),
         PLUGINS_TAB => plugins_tab(s, k, query, settings),
         _ => advanced(s, k, query),
     }
@@ -660,6 +662,15 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
             })
         })
         .build(segment_kit(k)),
+    );
+    p.toggle(
+        "Vim keys",
+        "Move and act with letter keys instead of typing to search.",
+        c.vim_keys,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.general.vim_keys = !c.general.vim_keys)
+        },
     );
     p.choice(
         "When dropping files",
@@ -1731,6 +1742,17 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
     let mut p = Panel::new(k, query);
     let mut category = "";
 
+    if config.general.vim_keys {
+        p.section("Vim keys");
+        for binding in crate::keys::vim::BINDINGS {
+            p.custom(
+                &format!("Vim keys: {}", binding.does),
+                &binding.keys.join(" "),
+                vim_row(k, binding),
+            );
+        }
+    }
+
     for command in actions::COMMANDS {
         if command.category != category {
             category = command.category;
@@ -2317,12 +2339,12 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
                 }
                 tally_core::plugins::SettingKind::String { placeholder, .. } => {
                     let edit_key = (record.id.clone(), def.key.clone());
-                    let fallback = TextEdit::new(
-                        values
-                            .get(&def.key)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default(),
-                    );
+                    let saved = values
+                        .get(&def.key)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let fallback = TextEdit::new(&*saved);
                     let edit_ref = settings.plugin_fields.get(&edit_key).unwrap_or(&fallback);
                     let edit_id = edit_key.clone();
                     let submit_pid = pid.clone();
@@ -2337,15 +2359,12 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
                             .label(def.label.clone())
                             .placeholder(placeholder.clone())
                             .disabled(!enabled)
-                            .on_edit(move |s: &mut Ui| {
-                                match s
-                                    .settings
-                                    .as_mut()
-                                    .and_then(|st| st.plugin_fields.get_mut(&edit_id))
-                                {
-                                    Some(field) => field,
-                                    None => stray(&mut s.stray),
-                                }
+                            .on_edit(move |s: &mut Ui| match s.settings.as_mut() {
+                                Some(st) => st
+                                    .plugin_fields
+                                    .entry(edit_id.clone())
+                                    .or_insert_with(|| TextEdit::new(&*saved)),
+                                None => stray(&mut s.stray),
                             })
                             .on_submit(move |s: &mut Ui, _| {
                                 commit_plugin_string(s, &submit_pid, &submit_key)
@@ -2478,15 +2497,11 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
 }
 
 fn commit_plugin_string(s: &mut Ui, plugin_id: &str, key: &str) {
-    let value = s
-        .settings
-        .as_ref()
-        .and_then(|st| {
-            st.plugin_fields
-                .get(&(plugin_id.to_owned(), key.to_owned()))
-        })
-        .map(|edit| edit.text.clone())
-        .unwrap_or_default();
+    let id = (plugin_id.to_owned(), key.to_owned());
+    let edited = s.settings.as_ref().and_then(|st| st.plugin_fields.get(&id));
+    let Some(value) = edited.map(|edit| edit.text.clone()) else {
+        return;
+    };
     s.services.set_plugin_setting(
         plugin_id,
         key,
@@ -2518,6 +2533,33 @@ fn remove_plugin_button(s: &mut Ui, id: &str, armed: bool) {
     } else if let Some(state) = s.settings.as_mut() {
         state.remove_armed = Some((id.to_owned(), std::time::Instant::now()));
     }
+}
+
+fn vim_row(k: &Kit, binding: &crate::keys::vim::Binding) -> El {
+    let mut caps = row().items_center().gap(VIM_CHOICE_GAP);
+    for (index, keys) in binding.keys.iter().enumerate() {
+        if index > 0 {
+            caps = caps.child(text("or").font(k.ty.text_xsmall).color(k.c.text_muted));
+        }
+        let parts: Vec<&str> = keys.split([' ', '+']).collect();
+        caps = caps.child(Keybind::new(&parts).keep_case().build(k));
+    }
+    row()
+        .w_full()
+        .min_h(ROW_MIN_H)
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(ROW_GAP)
+        .items_center()
+        .child(
+            text(binding.does)
+                .font(title_style(k))
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(caps)
 }
 
 fn advanced(s: &Ui, k: &Kit, query: &str) -> Option<El> {
@@ -3142,7 +3184,7 @@ fn accent_control(s: &Ui, k: &Kit, settings: &SettingsState) -> El {
     let shown = settings
         .accent
         .as_ref()
-        .map_or_else(|| crate::view::accent_fill(s, k.dark), |a| a.hsv.to_color());
+        .map_or_else(|| saved_accent(s, k.dark), |a| a.hsv.to_color());
     let button = Button::new("Custom")
         .variant(ButtonVariant::Neutral)
         .icon(&lucide::PALETTE)
@@ -3160,7 +3202,7 @@ fn accent_control(s: &Ui, k: &Kit, settings: &SettingsState) -> El {
                 .size(ACCENT_SWATCH, ACCENT_SWATCH)
                 .radius(ACCENT_SWATCH / 2.0)
                 .fill(shown)
-                .border(1.0, k.c.border_muted)
+                .border(1.0, k.c.border_base)
                 .a11y_hidden(),
         )
         .child(
@@ -3178,8 +3220,18 @@ pub fn close(s: &mut Ui) {
     }
 }
 
+fn saved_accent(s: &Ui, dark: bool) -> rune::Color {
+    let config = s.services.config();
+    let picked = config
+        .appearance
+        .accent
+        .as_deref()
+        .and_then(rune::color::hex);
+    picked.unwrap_or_else(|| crate::view::accent_fill(s, dark))
+}
+
 fn toggle_accent(s: &mut Ui, dark: bool) {
-    let current = crate::view::accent_fill(s, dark);
+    let current = saved_accent(s, dark);
     let Some(state) = s.settings.as_mut() else {
         return;
     };

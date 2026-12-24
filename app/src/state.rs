@@ -161,6 +161,7 @@ type TotalsKey = (u64, usize, bool, usize);
 
 pub struct Pane {
     pub id: u64,
+    pub single: bool,
     pub location: Location,
     pub history: Vec<Location>,
     pub history_index: usize,
@@ -201,13 +202,20 @@ pub struct Pane {
     pub miller_active: usize,
     pub miller_pending: Option<(PathBuf, Instant)>,
     pub grid_columns: AtomicUsize,
+    pub miller_room: AtomicUsize,
     pub page_lines: AtomicUsize,
 }
 
 impl Pane {
+    pub fn miller_width(&self, wanted: f32) -> f32 {
+        let room = self.miller_room.load(std::sync::atomic::Ordering::Relaxed) as f32;
+        wanted.min(room).max(crate::browser::MILLER_MIN_WIDTH)
+    }
+
     pub fn new(id: u64, location: Location, config: &Config) -> Pane {
         let mut pane = Pane {
             id,
+            single: false,
             location: location.clone(),
             history: vec![location],
             history_index: 0,
@@ -248,6 +256,7 @@ impl Pane {
             miller_active: 0,
             miller_pending: None,
             grid_columns: AtomicUsize::new(0),
+            miller_room: AtomicUsize::new(usize::MAX),
             page_lines: AtomicUsize::new(0),
         };
         pane.rebuild_rows();
@@ -257,6 +266,7 @@ impl Pane {
     pub fn detached(&self, id: u64) -> Pane {
         Pane {
             id,
+            single: self.single,
             location: self.location.clone(),
             history: self.history.clone(),
             history_index: self.history_index,
@@ -301,6 +311,7 @@ impl Pane {
             miller_active: self.miller_active,
             miller_pending: None,
             grid_columns: AtomicUsize::new(0),
+            miller_room: AtomicUsize::new(usize::MAX),
             page_lines: AtomicUsize::new(0),
         }
     }
@@ -751,6 +762,14 @@ impl Pane {
         self.replace_entries(Default::default(), Default::default());
     }
 
+    pub fn shows_file(&self, path: &Path, stamp: (u64, Option<std::time::SystemTime>)) -> bool {
+        let columns = self.miller.iter().map(|column| &column.entries);
+        std::iter::once(&self.entries)
+            .chain(columns)
+            .filter_map(|entries| entries.find(path))
+            .any(|entry| (entry.size, entry.modified) == stamp)
+    }
+
     fn carry_known(&mut self, entries: &Entries) {
         let stamp = |e: &Entry| (e.dev, e.inode, e.size, e.modified);
         let previous = self.entries.clone();
@@ -758,7 +777,13 @@ impl Pane {
             (Some(old), Some(new)) => stamp(old) == stamp(new),
             _ => false,
         };
-        self.thumbnails.retain(|path, shown| shown && same(path));
+        let (active, columns) = (self.miller_active, &self.miller);
+        let beside = |path: &Path| {
+            let mut others = columns.iter().enumerate().filter(|(at, _)| *at != active);
+            others.any(|(_, column)| column.entries.find(path).is_some())
+        };
+        self.thumbnails
+            .retain(|path, shown| shown && (same(path) || beside(path)));
         self.folder_sizes.retain(|path, _| same(path));
         for (path, found) in &self.folder_sizes {
             if let Some(entry) = entries.find(path) {
@@ -1177,7 +1202,7 @@ impl Pane {
         self.cursor.as_ref().and_then(|p| self.entry(p))
     }
 
-    fn drop_selection(&mut self) {
+    pub(crate) fn drop_selection(&mut self) {
         let previous = std::mem::replace(&mut self.selection, Selection::on(&self.entries));
         if previous.len() > IN_PLACE {
             discard(previous);
@@ -1192,6 +1217,9 @@ impl Pane {
     }
 
     pub fn toggle_select(&mut self, path: PathBuf) {
+        if self.single && !self.selection.contains(&path) {
+            return self.select_only(path);
+        }
         self.selection.rebase(&self.entries);
         if self.selection.contains(&path) {
             self.selection.remove(&path);
@@ -1203,6 +1231,9 @@ impl Pane {
     }
 
     pub fn select_range_to(&mut self, path: PathBuf) {
+        if self.single {
+            return self.select_only(path);
+        }
         let Some(anchor) = self.anchor.as_ref().or(self.cursor.as_ref()) else {
             self.select_only(path);
             return;
@@ -1235,7 +1266,15 @@ impl Pane {
             None if delta >= isize::MAX / 4 => last,
             None => 0,
         };
-        let Some(path) = self.nth_visible(next).map(|i| self.entries[i].path()) else {
+        self.move_cursor_to(next, how);
+    }
+
+    pub fn move_cursor_to(&mut self, place: usize, how: CursorMove) {
+        let last = self.shown.order.len().saturating_sub(1);
+        let Some(path) = self
+            .nth_visible(place.min(last))
+            .map(|i| self.entries[i].path())
+        else {
             return;
         };
         match how {
@@ -1258,6 +1297,9 @@ impl Pane {
     }
 
     pub fn select_all(&mut self) {
+        if self.single {
+            return;
+        }
         let mut every = Selection::on(&self.entries);
         for &i in &self.shown.order {
             every.mark(i);
@@ -1274,6 +1316,9 @@ impl Pane {
     }
 
     pub fn invert_selection(&mut self) {
+        if self.single {
+            return;
+        }
         self.selection.rebase(&self.entries);
         let mut inverted = Selection::on(&self.entries);
         let mut first = None;
@@ -1753,6 +1798,8 @@ pub enum SaveNameError {
     Reserved,
     TooLong,
     Folder,
+    ReadOnlyFolder,
+    ReadOnlyFile,
 }
 
 impl SaveNameError {
@@ -1764,6 +1811,8 @@ impl SaveNameError {
             SaveNameError::Reserved => "“.” and “..” can’t be used as file names",
             SaveNameError::TooLong => "This name is too long for this folder",
             SaveNameError::Folder => "A folder already has this name",
+            SaveNameError::ReadOnlyFolder => "You can’t save in this folder",
+            SaveNameError::ReadOnlyFile => "You can’t replace this file",
         }
     }
 }
@@ -1867,11 +1916,20 @@ fn save_path(dir: &Path, name: &str) -> Result<SaveTarget, SaveNameError> {
     if path.is_dir() {
         return Err(SaveNameError::Folder);
     }
-    Ok(if path.symlink_metadata().is_ok() {
-        SaveTarget::Replace(path)
+    let access = rustix::fs::Access::WRITE_OK;
+    let writable = |path: &Path| rustix::fs::access(path, access).is_ok();
+    if path.symlink_metadata().is_err() {
+        return if writable(dir) {
+            Ok(SaveTarget::New(path))
+        } else {
+            Err(SaveNameError::ReadOnlyFolder)
+        };
+    }
+    if writable(dir) || writable(&path) {
+        Ok(SaveTarget::Replace(path))
     } else {
-        SaveTarget::New(path)
-    })
+        Err(SaveNameError::ReadOnlyFile)
+    }
 }
 
 pub fn mnemonic_label(label: &str) -> String {
@@ -2056,6 +2114,7 @@ pub struct Ui {
     pub last_frame_size: [f32; 2],
     pub typeahead: String,
     pub typeahead_at: Option<Instant>,
+    pub vim: crate::keys::vim::State,
     pub closed_tabs: Vec<Location>,
 }
 
@@ -2100,6 +2159,9 @@ impl Ui {
             pane.sort.descending = config.chooser.sort_descending;
             pane.show_hidden = config.chooser.show_hidden;
             pane.auto_select = false;
+            pane.single = chooser
+                .as_ref()
+                .is_some_and(|chooser| !chooser.request.multiple);
         }
         let mut ui = Ui::with_tabs(id, services, &config, chooser, vec![Tab::new(pane)]);
         ui.start_listing();
@@ -2249,6 +2311,7 @@ impl Ui {
             last_frame_size: [0.0, 0.0],
             typeahead: String::new(),
             typeahead_at: None,
+            vim: Default::default(),
             closed_tabs: Vec::new(),
         };
         ui.tuck_panels();
@@ -2291,6 +2354,14 @@ impl Ui {
             .iter()
             .any(|(_, pattern)| matches!(pattern.as_str(), "*" | "*/*"));
         (!anything).then_some("No files of this type here")
+    }
+
+    pub fn offers(&self, location: &Location) -> bool {
+        let Some(chooser) = &self.chooser else {
+            return true;
+        };
+        let request = &chooser.request;
+        location.is_native() || (location.is_recent() && !request.save && !request.directory)
     }
 
     pub fn chooser_ready(&self) -> bool {
@@ -2501,6 +2572,13 @@ impl Ui {
     }
 
     pub fn navigate(&mut self, location: Location) {
+        if !self.offers(&location) {
+            crate::actions::toast(self, crate::actions::NOT_OFFERED, None);
+            return;
+        }
+        if let Some(chooser) = &mut self.chooser {
+            chooser.name_changed();
+        }
         let config = self.services.config();
         self.inline_edit = None;
         self.search_open = false;

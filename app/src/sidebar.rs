@@ -160,7 +160,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let mut places = Section::new("Places", "places");
     let current = &s.pane().location;
     let home = Location::home();
-    if config.appearance.show_recent {
+    if config.appearance.show_recent && s.offers(&Location::Recent) {
         places = places.row(nav_row_selected(
             k,
             s,
@@ -194,15 +194,17 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         current,
         ROW_HEIGHT,
     ));
-    places = places.row(nav_row_selected(
-        k,
-        s,
-        "Trash",
-        TRASH,
-        &Location::Trash,
-        current,
-        ROW_HEIGHT,
-    ));
+    if s.offers(&Location::Trash) {
+        places = places.row(nav_row_selected(
+            k,
+            s,
+            "Trash",
+            TRASH,
+            &Location::Trash,
+            current,
+            ROW_HEIGHT,
+        ));
+    }
     sidebar = sidebar.child(places.build(s, k));
 
     if config.appearance.sidebar_tree && s.folder_tree_ready {
@@ -240,6 +242,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         let mut pins = Section::new("Pinned", "pins");
         for bookmark in &s.bookmarks {
             let location = tally_core::xdg::location_for_bookmark(bookmark);
+            if !s.offers(&location) {
+                continue;
+            }
             pins = pins.row(nav_row_selected(
                 k,
                 s,
@@ -266,7 +271,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         sidebar = sidebar.child(drives.build(s, k));
     }
 
-    if config.appearance.show_network {
+    if config.appearance.show_network && s.offers(&Location::Network) {
         let mut remote = Section::new("Remote", "remote");
         remote = remote.row(nav_row_selected(
             k,
