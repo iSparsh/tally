@@ -1,7 +1,7 @@
 mod pack;
 pub(crate) use pack::Saved;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::os::fd::AsFd;
@@ -39,6 +39,8 @@ const SEVEN_POLL: Duration = Duration::from_millis(250);
 const REPORT_BYTES: u64 = 4 << 20;
 const SEVEN_SIZE_CHECK: Duration = Duration::from_millis(500);
 const SEVEN_CHECK_REST: u32 = 20;
+const SEVEN_COMPLAINTS: usize = 64 << 10;
+const PASSWORD_NEEDED: &str = "This archive needs a password";
 const CATALOGS_KEPT: usize = 16;
 const TEMP_PREFIX: &str = "tally-extract";
 const TEMP_MEMBER_PREFIX: &str = "member";
@@ -272,6 +274,26 @@ fn name_without_suffix(path: &Path) -> String {
     name
 }
 
+pub fn folder_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (stem, _) = name.rsplit_once('.').unwrap_or((&name, ""));
+    let bare = if format_for(path).is_some_and(ArchiveFormat::is_tar)
+        && stem.to_ascii_lowercase().ends_with(".tar")
+    {
+        &stem[..stem.len() - ".tar".len()]
+    } else {
+        stem
+    };
+    if bare.is_empty() {
+        "Extracted".into()
+    } else {
+        bare.into()
+    }
+}
+
 pub fn read_members(file: File, format: ArchiveFormat) -> Result<Vec<Member>> {
     match format {
         ArchiveFormat::Zip => read_zip(file),
@@ -450,6 +472,7 @@ pub fn list_folder(location: &ArchiveLocation, opts: ListOptions) -> Result<Vec<
     let catalog = catalog_with_password(&location.source, opts.archive_password.as_deref())?;
     let prefix = location.inner.join("/");
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
+    let mut inside: HashMap<&str, (u64, HashSet<&str>)> = HashMap::new();
     for member in &catalog.members {
         let rest = if prefix.is_empty() {
             member.path.as_str()
@@ -466,7 +489,8 @@ pub fn list_folder(location: &ArchiveLocation, opts: ListOptions) -> Result<Vec<
         if name.is_empty() {
             continue;
         }
-        let child_is_dir = parts.next().is_some() || member.is_dir;
+        let below = parts.next();
+        let child_is_dir = below.is_some() || member.is_dir;
         if !opts.show_hidden && name.starts_with('.') {
             continue;
         }
@@ -474,6 +498,12 @@ pub fn list_folder(location: &ArchiveLocation, opts: ListOptions) -> Result<Vec<
             continue;
         }
         if child_is_dir {
+            let (size, held) = inside.entry(name).or_default();
+            *size = size.saturating_add(member.size);
+            if let Some(below) = below.filter(|below| !below.is_empty()) {
+                held.extend(below.match_indices('/').map(|(end, _)| &below[..end]));
+                held.insert(below);
+            }
             entries.entry(name.to_string()).or_insert_with(|| {
                 Entry::from_archive(
                     &location.source,
@@ -498,6 +528,11 @@ pub fn list_folder(location: &ArchiveLocation, opts: ListOptions) -> Result<Vec<
                     member.index,
                 ),
             );
+        }
+    }
+    for (name, (size, held)) in inside {
+        if let Some(entry) = entries.get(name) {
+            entry.set_folder(Some(size), Some(held.len() as u64));
         }
     }
     let mut out: Vec<Entry> = entries.into_values().collect();
@@ -841,7 +876,7 @@ struct Extractor<'a> {
     ctx: &'a OpContext,
     budget: Budget,
     report: OpReport,
-    written: std::collections::HashSet<PathBuf>,
+    written: HashSet<PathBuf>,
     links: Vec<(PathBuf, PathBuf)>,
     folders: Vec<(PathBuf, u32, Option<SystemTime>)>,
     at: usize,
@@ -1189,12 +1224,21 @@ impl<'a> Extractor<'a> {
     }
 }
 
-fn selected_set(
-    catalog: &Catalog,
-    members: Option<&[String]>,
-) -> std::collections::HashSet<String> {
+fn selected_set(catalog: &Catalog, members: Option<&[String]>) -> HashSet<String> {
     match members {
-        Some(members) => members.iter().cloned().collect(),
+        Some(chosen) => {
+            let chosen: HashSet<&Path> = chosen.iter().map(Path::new).collect();
+            catalog
+                .members
+                .iter()
+                .filter(|member| {
+                    Path::new(&member.path)
+                        .ancestors()
+                        .any(|folder| chosen.contains(folder))
+                })
+                .map(|member| member.path.clone())
+                .collect()
+        }
         None => catalog.members.iter().map(|m| m.path.clone()).collect(),
     }
 }
@@ -1219,7 +1263,7 @@ fn zip_system_time(time: zip::DateTime) -> Option<SystemTime> {
 
 fn extract_zip(
     catalog: &Catalog,
-    selected: &std::collections::HashSet<String>,
+    selected: &HashSet<String>,
     limits: &ExtractLimits,
     x: &mut Extractor,
 ) -> Result<()> {
@@ -1237,7 +1281,7 @@ fn extract_zip(
         let mut entry = match archive.by_index(i) {
             Ok(entry) => entry,
             Err(zip::result::ZipError::UnsupportedArchive(_)) => {
-                bail!("this archive is encrypted; 7-Zip is needed")
+                bail!(PASSWORD_NEEDED)
             }
             Err(e) => return Err(e.into()),
         };
@@ -1292,7 +1336,7 @@ fn extract_zip(
 
 fn extract_tar(
     catalog: &Catalog,
-    selected: &std::collections::HashSet<String>,
+    selected: &HashSet<String>,
     limits: &ExtractLimits,
     x: &mut Extractor,
 ) -> Result<()> {
@@ -1579,6 +1623,9 @@ fn extract_seven(
         .arg("x")
         .arg("-y")
         .arg("-bd")
+        .arg("-spd")
+        .arg("-bso0")
+        .arg("-bse1")
         .arg(format!("-o{}", staging.path.display()));
     if password.is_none() {
         command.arg("-p");
@@ -1596,11 +1643,12 @@ fn extract_seven(
     crate::process::harden(&mut command, &process_limits);
     command
         .stdin(seven_input(password)?)
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     let mut seven =
         crate::process::Watched::new(command.spawn().context("7-Zip could not start")?)?;
     let mut printed = Vec::new();
+    let mut complaints = Vec::new();
     let started = Instant::now();
     let mut last_check = Instant::now();
     let mut checking = Duration::ZERO;
@@ -1609,7 +1657,11 @@ fn extract_seven(
             x.ctx.halt(&mut x.report);
             return Ok(());
         }
-        if let Some(status) = seven.step(SEVEN_POLL, &mut printed)? {
+        let ended = seven.step(SEVEN_POLL, &mut printed)?;
+        if complaints.len() < SEVEN_COMPLAINTS {
+            complaints.extend_from_slice(&printed);
+        }
+        if let Some(status) = ended {
             break status;
         }
         if started.elapsed() > SEVEN_EXTRACT_TIMEOUT {
@@ -1625,6 +1677,9 @@ fn extract_seven(
     };
     let (_, extracted) = measure_tree(&staging.path, x.budget.cap, limits.entries)?;
     if !status.success() {
+        if String::from_utf8_lossy(&complaints).contains("Wrong password") {
+            bail!("The password is wrong");
+        }
         if extracted == 0 {
             bail!("7-Zip could not extract the archive");
         }
@@ -1670,8 +1725,16 @@ fn extract_into(
     limits: &ExtractLimits,
 ) -> Result<OpReport> {
     let start = Instant::now();
-    let mut x = Extractor::new(dest, limits, ctx)?;
     let selected = selected_set(catalog, members);
+    let sealed = catalog
+        .members
+        .iter()
+        .any(|member| member.encrypted && selected.contains(&member.path));
+    if sealed && password.is_none() {
+        bail!(PASSWORD_NEEDED);
+    }
+    let existed = dest.exists();
+    let mut x = Extractor::new(dest, limits, ctx)?;
     x.total_items = selected.len() as u64;
     x.total_bytes = catalog
         .members
@@ -1680,9 +1743,9 @@ fn extract_into(
         .map(|m| m.size)
         .fold(0u64, u64::saturating_add);
     let outcome = match catalog.format {
-        ArchiveFormat::Zip => extract_zip(catalog, &selected, limits, &mut x),
+        ArchiveFormat::Zip if !sealed => extract_zip(catalog, &selected, limits, &mut x),
         f if f.is_tar() => extract_tar(catalog, &selected, limits, &mut x),
-        ArchiveFormat::SevenZip | ArchiveFormat::Rar => {
+        ArchiveFormat::Zip | ArchiveFormat::SevenZip | ArchiveFormat::Rar => {
             extract_seven(catalog, members, password, limits, &mut x)
         }
         _ => extract_stream(catalog, limits, &mut x),
@@ -1693,6 +1756,9 @@ fn extract_into(
     let mut report = x.finish();
     report.elapsed = start.elapsed();
     if let Err(error) = outcome {
+        if !existed {
+            let _ = fs::remove_dir(dest);
+        }
         return Err(InterruptedExtract { error, report }.into());
     }
     Ok(report)
@@ -2149,6 +2215,85 @@ mod seven_tests {
         assert!(status.success());
         let catalog = catalog(&archive).unwrap();
         assert!(catalog.members.iter().any(|m| m.path == "src" && m.is_dir));
+    }
+
+    #[test]
+    fn protected_archives_open_only_with_the_right_password() {
+        let Some(seven) = seven_tool() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("Documents")).unwrap();
+        fs::write(dir.path().join("Documents/note.md"), "alpha").unwrap();
+        fs::write(dir.path().join("[a].txt"), "beta").unwrap();
+        for (name, method) in [
+            ("a.zip", "-mem=AES256"),
+            ("b.zip", "-mem=ZipCrypto"),
+            ("c.7z", "-mhe=off"),
+        ] {
+            let made = std::process::Command::new(&seven)
+                .current_dir(dir.path())
+                .args(["a", "-psecret", method, name, "Documents", "[a].txt"])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(made.success(), "{name}");
+            let archive = dir.path().join(name);
+            let out = dir.path().join(format!("{name} out"));
+            let open = |password, members: Option<&[String]>| {
+                extract(&archive, members, &out, password, &OpContext::default())
+            };
+            for password in [None, Some("nope")] {
+                let error = open(password, None).unwrap_err();
+                assert!(is_password_error(&error), "{name}: {error:#}");
+                assert!(stopped_report(&error, archive.clone(), &out).locked);
+                assert!(!out.exists(), "{name} left a folder behind");
+            }
+            open(Some("secret"), Some(&["Documents".into()])).unwrap();
+            assert!(!out.join("[a].txt").exists());
+            assert_eq!(fs::read(out.join("Documents/note.md")).unwrap(), b"alpha");
+            open(Some("secret"), Some(&["[a].txt".into()])).unwrap();
+            assert_eq!(fs::read(out.join("[a].txt")).unwrap(), b"beta");
+        }
+    }
+
+    #[test]
+    fn folders_inside_an_archive_say_what_they_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src/deep")).unwrap();
+        fs::write(dir.path().join("src/deep/a"), "12345").unwrap();
+        fs::write(dir.path().join("src/b"), "123").unwrap();
+        let archive = dir.path().join("photos.tar.gz");
+        create(
+            &[dir.path().join("src")],
+            &archive,
+            ArchiveFormat::TarGz,
+            Compression::Fast,
+            None,
+            &OpContext::default(),
+        )
+        .unwrap();
+        let place = ArchiveLocation {
+            source: archive.clone(),
+            inner: Vec::new(),
+        };
+        let listed = list_folder(&place, ListOptions::default()).unwrap();
+        assert_eq!(listed[0].folder_items(), Some(3));
+        assert_eq!(listed[0].folder_size(), Some(8));
+        assert_eq!(folder_name(&archive), "photos");
+        assert_eq!(folder_name(Path::new("/x/v1.2.zip")), "v1.2");
+        assert_eq!(folder_name(Path::new("/x/a.tgz")), "a");
+        let out = dir.path().join("out");
+        extract(
+            &archive,
+            Some(&["src/deep".into()]),
+            &out,
+            None,
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert!(out.join("src/deep/a").exists());
+        assert!(!out.join("src/b").exists());
     }
 
     #[test]

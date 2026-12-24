@@ -90,6 +90,7 @@ pub fn list_entries() -> Result<Vec<Entry>> {
         let mut entry = Entry::from_path(&item.trashed_path, false);
         let name = item.original_path.file_name();
         entry.rename(name.unwrap_or("Trash item".as_ref()));
+        entry.retype();
         entry.set_real_path(Some(item.original_path.clone()));
         entry.modified = item.deleted_at.or(entry.modified);
         entry.size = item.size;

@@ -417,6 +417,11 @@ impl Entry {
             .map(|mime| mime.name.as_str())
     }
 
+    pub(crate) fn retype(&mut self) {
+        self.mime = OnceLock::new();
+        self.mime();
+    }
+
     pub fn known_mime(&self) -> Option<&str> {
         self.mime.get()?.map(|mime| mime.name.as_str())
     }
