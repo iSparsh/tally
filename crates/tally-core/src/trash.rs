@@ -543,7 +543,16 @@ pub(crate) fn restore_paths(items: &[TrashItem]) -> Result<Vec<PathBuf>> {
 }
 
 pub fn restore_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
-    let resolved: Vec<PathBuf> = items.iter().map(resolve_trashed).collect();
+    let resolved: Vec<PathBuf> = items
+        .iter()
+        .map(|item| {
+            if ctx.finished(&item.trashed_path) {
+                item.trashed_path.clone()
+            } else {
+                resolve_trashed(item)
+            }
+        })
+        .collect();
     let items = items.iter().zip(&resolved).map(|(item, trashed)| Job {
         trashed: trashed.as_path(),
         volume: item.volume_device,
