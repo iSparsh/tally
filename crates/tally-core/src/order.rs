@@ -8,6 +8,7 @@ use crate::entry::{Entry, Sort, SortKey, chain_end, compare_names, natural_cmp, 
 use crate::listing::PARALLEL_FROM;
 
 const END: u8 = 0;
+const ESCAPE: u8 = 1;
 const NUMBER: u8 = 1;
 const TEXT: u8 = 2;
 const NO_TIME: i128 = i128::MAX;
@@ -43,6 +44,13 @@ fn push_number(out: &mut Vec<u8>, chain: &[u8], segments: usize) {
     }
 }
 
+fn push_text_byte(out: &mut Vec<u8>, byte: u8) {
+    if byte <= ESCAPE {
+        out.push(ESCAPE);
+    }
+    out.push(byte);
+}
+
 fn push_text(out: &mut Vec<u8>, text: &str) {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -59,12 +67,17 @@ fn push_text(out: &mut Vec<u8>, text: &str) {
             .position(u8::is_ascii_digit)
             .map_or(bytes.len(), |run| i + run);
         out.push(TEXT);
-        if bytes[i..end].is_ascii() {
+        if bytes[i..end]
+            .iter()
+            .all(|byte| byte.is_ascii() && *byte > ESCAPE)
+        {
             out.extend(bytes[i..end].iter().map(u8::to_ascii_lowercase));
         } else {
             let mut utf8 = [0; 4];
             for c in text[i..end].chars().flat_map(char::to_lowercase) {
-                out.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+                for &byte in c.encode_utf8(&mut utf8).as_bytes() {
+                    push_text_byte(out, byte);
+                }
             }
         }
         out.push(END);
@@ -302,6 +315,52 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn natural_key_matches_natural_cmp_on_arbitrary_strings() {
+        use tear_pbt::prelude::*;
+
+        const RUNS: usize = 500;
+        const SEED: u64 = 0x7a11_5005;
+
+        let name = gens::frequency([
+            (
+                4,
+                gens::vec(gens::usize_range(0..=PIECES.len()), 0..=6).map(|picks| {
+                    picks
+                        .into_iter()
+                        .map(|i| if i == PIECES.len() { "\0" } else { PIECES[i] })
+                        .collect::<String>()
+                }),
+            ),
+            (4, gens::string().max_len(40)),
+        ]);
+
+        property((name.clone(), name), |_, (a, b)| {
+            let by_key = natural_key(&a)
+                .cmp(&natural_key(&b))
+                .then_with(|| a.cmp(&b));
+            prop_assert_eq!(by_key, natural_cmp(&a, &b), "{a:?} {b:?}");
+        })
+        .id("fuzz-order-natural-key-agrees")
+        .seed(SEED)
+        .runs(RUNS)
+        .failure_dir("none")
+        .check();
+    }
+
+    #[test]
+    fn natural_key_agrees_with_natural_cmp_on_nul_bytes() {
+        for (a, b) in [
+            ("a0", "a\0"),
+            ("a\0", "a.b"),
+            ("a\0", "a\x01"),
+            ("a\x01", "a\x02"),
+        ] {
+            let by_key = natural_key(a).cmp(&natural_key(b)).then_with(|| a.cmp(b));
+            assert_eq!(by_key, natural_cmp(a, b), "{a:?} {b:?}");
         }
     }
 }

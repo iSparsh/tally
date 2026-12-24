@@ -145,10 +145,10 @@ impl State {
                     return None;
                 };
                 let secs = self.recent_visits.get(uri).copied().unwrap_or(0);
-                Some((
-                    path,
-                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs),
-                ))
+                let visited = std::time::UNIX_EPOCH
+                    .checked_add(std::time::Duration::from_secs(secs))
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((path, visited))
             })
             .collect()
     }
@@ -241,5 +241,16 @@ mod tests {
             loaded.last_chooser_folder.as_deref(),
             Some("smb://me@nas/share")
         );
+    }
+
+    #[test]
+    fn recent_folders_handles_extreme_timestamps() {
+        let mut state = State {
+            recent_locations: vec!["file:///tmp/a".into()],
+            ..State::default()
+        };
+        state.recent_visits.insert("file:///tmp/a".into(), u64::MAX);
+        let folders = state.recent_folders();
+        assert_eq!(folders.len(), 1);
     }
 }

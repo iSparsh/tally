@@ -1257,7 +1257,7 @@ pub fn show_settings(ui: &mut Ui, tab: Option<usize>) {
 }
 
 pub fn ensure_folder_tree(ui: &mut Ui) {
-    if ui.folder_tree.is_some() || !ui.services.config().appearance.sidebar_tree {
+    if ui.folder_tree_ready || !ui.services.config().appearance.sidebar_tree {
         return;
     }
     let Some(home) = dirs::home_dir() else { return };
@@ -1270,7 +1270,8 @@ pub fn ensure_folder_tree(ui: &mut Ui) {
                 tree.expand_to(&current);
                 tree.select(&current);
             }
-            ui.folder_tree = Some(tree);
+            ui.folder_tree = tree;
+            ui.folder_tree_ready = true;
         },
     );
 }

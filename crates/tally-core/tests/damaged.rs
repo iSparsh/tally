@@ -1,8 +1,8 @@
 mod own_home;
+mod record;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use tally_core::agent::WindowDef;
@@ -15,6 +15,8 @@ use tally_core::state::State;
 use tally_core::task::Task;
 use tally_core::trash;
 use tear_pbt::prelude::*;
+
+use record::{checked, lines};
 
 const TRASH: &str = "TALLY_TRASH_DIR";
 const HIDDEN: &str = ".tally-0b2c5f0e-5a0c-4a39-9a11-3d1e8a0f4c21";
@@ -123,25 +125,31 @@ fn a_damaged_record_never_costs_a_file() {
         journal.flushed().unwrap();
         journal.leave();
         let record = fs::read_dir(&records).unwrap().next().unwrap().unwrap();
-        let mut lines = fs::File::options()
-            .append(true)
-            .open(record.path())
-            .unwrap();
+        let mut lines = lines(&fs::read_to_string(record.path()).unwrap());
         for (name, claim) in [(PART, "\"Name\""), (OTHER_PART, "\"Empty\"")] {
             let path = file_uri(&home.join(name));
-            writeln!(
-                lines,
+            lines.push(format!(
                 r#"{{"Partial":{{"path":"{path}","source":"{path}","claim":{claim},"mount":null}}}}"#
-            )
-            .unwrap();
+            ));
         }
-        writeln!(lines, r#"{{"Stage":"{}"}}"#, file_uri(&home.join(HIDDEN))).unwrap();
+        lines.push(format!(r#"{{"Stage":"{}"}}"#, file_uri(&home.join(HIDDEN))));
         if let Some(user) = USER_PATHS.get(misled / 3) {
             cx.collect("points at a user file");
             let hidden = [HIDDEN, PARKED, PART][misled % 3];
-            let text = fs::read_to_string(record.path()).unwrap();
-            fs::write(record.path(), text.replace(hidden, user)).unwrap();
+            for line in &mut lines {
+                *line = line.replace(hidden, user);
+            }
+            let text = if misled % 2 == 0 {
+                checked(&lines)
+            } else {
+                lines[0] = lines[0].replacen("\"version\":4", "\"version\":3", 1);
+                lines.remove(1);
+                lines.join("\n") + "\n"
+            };
+            fs::write(record.path(), text).unwrap();
+            prop_assert_eq!(journal::unfinished_in(&records).len(), 1);
         } else {
+            fs::write(record.path(), checked(&lines)).unwrap();
             damage(&record.path(), &damages);
         }
 

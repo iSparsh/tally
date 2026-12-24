@@ -20,7 +20,7 @@ use tally_core::entry::{GroupKey, SortKey};
 
 use crate::actions;
 use crate::services::Services;
-use crate::state::Ui;
+use crate::state::{Ui, stray};
 
 const ROW_PX: f32 = 12.0;
 const ROW_PY: f32 = 8.0;
@@ -226,7 +226,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                     .label("Search settings")
                     .placeholder("Search settings")
                     .leading_icon(&lucide::SEARCH)
-                    .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().search);
+                    .on_edit(|s: &mut Ui| match s.settings.as_mut() {
+                        Some(owner) => &mut owner.search,
+                        None => stray(&mut s.stray),
+                    });
                 if !settings.search.text.is_empty() {
                     input = input.clear_button().on_action(|s: &mut Ui, tx| {
                         if let Some(state) = &mut s.settings {
@@ -720,7 +723,10 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
                 .placeholder("$TERMINAL")
                 .label("Terminal command")
                 .reveal_caret_on_focus(true)
-                .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().terminal)
+                .on_edit(|s: &mut Ui| match s.settings.as_mut() {
+                    Some(owner) => &mut owner.terminal,
+                    None => stray(&mut s.stray),
+                })
                 .on_submit(|s: &mut Ui, _| commit_terminal(s))
                 .on_blur(|s: &mut Ui, _| commit_terminal(s))
                 .build(k),
@@ -964,7 +970,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         |s: &mut Ui| {
             s.services
                 .update_config(|c| c.appearance.sidebar_tree = !c.appearance.sidebar_tree);
-            s.folder_tree = None;
+            s.folder_tree_ready = false;
             actions::ensure_folder_tree(s);
         },
     );
@@ -1840,10 +1846,8 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             move |s: &mut Ui| {
                 s.settings
                     .as_mut()
-                    .unwrap()
-                    .recorders
-                    .get_mut(&access_id)
-                    .unwrap()
+                    .and_then(|settings| settings.recorders.get_mut(&access_id))
+                    .unwrap_or(&mut s.stray_recorder)
             },
         )
         .label(command.label)
@@ -1998,7 +2002,10 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
                 .placeholder("info")
                 .label("Log level")
                 .reveal_caret_on_focus(true)
-                .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().log_level)
+                .on_edit(|s: &mut Ui| match s.settings.as_mut() {
+                    Some(owner) => &mut owner.log_level,
+                    None => stray(&mut s.stray),
+                })
                 .on_submit(|s: &mut Ui, _| commit_log_level(s))
                 .on_blur(|s: &mut Ui, _| commit_log_level(s))
                 .build(k),
@@ -2581,7 +2588,7 @@ fn recorder_hint(k: &Kit, key: String, cap: &str, label: &str) -> El {
 
 pub fn segment_kit(k: &Kit) -> &Kit {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, OnceLock, PoisonError};
     if !k.dark {
         return k;
     }
@@ -2589,7 +2596,7 @@ pub fn segment_kit(k: &Kit) -> &Kit {
     let mut cache = CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .unwrap();
+        .unwrap_or_else(PoisonError::into_inner);
     cache.entry(k as *const Kit as usize).or_insert_with(|| {
         let mut lifted = k.clone();
         lifted.c.bg_base = k.c.layer_03;

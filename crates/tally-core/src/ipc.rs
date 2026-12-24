@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -6,6 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+const MESSAGE_LIMIT: u64 = 64 << 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -94,7 +96,7 @@ pub fn write_line(stream: &mut UnixStream, value: &impl Serialize) -> Result<()>
 }
 
 pub fn read_line(stream: &UnixStream) -> Result<Request> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut reader = BufReader::new(stream.try_clone()?.take(MESSAGE_LIMIT));
     let mut line = String::new();
     reader.read_line(&mut line)?;
     if line.trim().is_empty() {

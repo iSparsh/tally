@@ -4412,4 +4412,17 @@ mod gio_tests {
         assert!(dst.join("note").is_symlink());
         assert_eq!(fs::read(&src).unwrap(), b"copy");
     }
+
+    #[test]
+    fn gio_transfer_rejects_root_paths_without_passing_slash_to_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        let ctx = OpContext::default();
+        for source in [PathBuf::from("/"), PathBuf::from("sftp://host/")] {
+            let report = gio_transfer(&[source], &dst, false, &ctx);
+            assert!(!report.ok());
+            assert_eq!(report.failed.len(), 1);
+        }
+    }
 }

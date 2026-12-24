@@ -23,7 +23,7 @@ const PROGRESS_PERIOD: f64 = 1.6;
 const SCOPE_ICON_SIZE: f32 = 14.0;
 const VIEW_SWITCH_MIN_WIDTH: f32 = 520.0;
 const VIEW_SEGMENT: [f32; 2] = [28.0, 24.0];
-use crate::state::{FocusArea, OperationsAnchor, Ui};
+use crate::state::{FocusArea, OperationsAnchor, Ui, stray};
 
 fn view_switch(s: &Ui, k: &Kit) -> El {
     use tally_core::config::ViewMode;
@@ -295,7 +295,10 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
             .label("Location")
             .placeholder("Type a path or location")
             .leading_icon(&lucide::FOLDER)
-            .on_edit(|s: &mut Ui| s.location_edit.as_mut().unwrap())
+            .on_edit(|s: &mut Ui| match s.location_edit.as_mut() {
+                Some(edit) => edit,
+                None => stray(&mut s.stray),
+            })
             .on_submit(|s: &mut Ui, tx| commit_location(s, tx))
             .on_key(|s: &mut Ui, ev, tx| match &ev.key {
                 rune::Key::Escape => {

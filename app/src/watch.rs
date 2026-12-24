@@ -122,7 +122,10 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
         }
         let path = match &pane.location {
             Location::Local(p) => p.clone(),
-            Location::Recent => recent.parent().unwrap().to_owned(),
+            Location::Recent => match recent.parent() {
+                Some(folder) => folder.to_owned(),
+                None => continue,
+            },
             Location::Trash => trash.clone(),
             _ => continue,
         };
