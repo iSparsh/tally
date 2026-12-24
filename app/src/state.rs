@@ -12,7 +12,7 @@ use tally_core::archive::{ArchiveFormat, Compression};
 pub use tally_core::arrange::Row;
 use tally_core::arrange::{Arrange, Arrangement};
 use tally_core::config::{ChooserStart, Config, ViewMode};
-use tally_core::entry::{Entry, GroupKey, Sort};
+use tally_core::entry::{Entry, GroupKey, Sort, SortKey};
 use tally_core::listing::{Entries, ListOptions, Listing};
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
@@ -730,6 +730,8 @@ impl Pane {
         }
         if !self.shown.follows(&self.how()) {
             self.rebuild_rows();
+        } else if self.sorts_by_size() && !self.folder_sizes.is_empty() {
+            self.reorder();
         }
         self.retain_listing_selection();
         for path in &followed {
@@ -825,6 +827,10 @@ impl Pane {
             self.stale = true;
             self.arranging = None;
         }
+    }
+
+    pub fn sorts_by_size(&self) -> bool {
+        matches!(self.sort.key, SortKey::Size | SortKey::Items)
     }
 
     pub fn reorder_when_needed(&mut self) {
@@ -2868,6 +2874,38 @@ mod history_tests {
         std::fs::create_dir(&path).unwrap();
         h.reload();
         assert!(!h.pane.folder_sizes.contains_key(&path));
+    }
+
+    #[test]
+    fn a_refresh_keeps_folders_in_size_order() {
+        let mut h = Harness::new();
+        for name in ["few", "many", "none"] {
+            std::fs::create_dir(h.root.join(name)).unwrap();
+        }
+        h.pane.view = ViewMode::List;
+        h.pane.sort = Sort {
+            key: SortKey::Items,
+            descending: true,
+            ..h.pane.sort
+        };
+        h.reload();
+        for (name, items) in [("few", 4), ("many", 9), ("none", 0)] {
+            let known = (Some(items), Some(items));
+            h.pane.folder_sizes.insert(h.root.join(name), known);
+        }
+        let listing = list(&h.pane.location, ListOptions::default());
+        let reply = Reply {
+            shown: Some(h.pane.how().apply(&listing.entries)),
+            ..Reply::default()
+        };
+        h.pane.apply_listing(listing, reply, &h.config);
+        let shown: Vec<_> = h
+            .pane
+            .visible_entries()
+            .filter(|entry| entry.folder_items().is_some())
+            .map(|entry| entry.name.to_string())
+            .collect();
+        assert_eq!(shown, ["many", "few", "none"]);
     }
 
     #[test]

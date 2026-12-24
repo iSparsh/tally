@@ -101,12 +101,7 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
                     updated = true;
                 }
             }
-            if updated
-                && matches!(
-                    pane.sort.key,
-                    tally_core::entry::SortKey::Size | tally_core::entry::SortKey::Items
-                )
-            {
+            if updated && pane.sorts_by_size() {
                 pane.reorder();
             }
         }
