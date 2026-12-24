@@ -773,7 +773,7 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
         if user_focus {
             input = input.autofocus();
         }
-        fields = fields.child(labeled(k, "Username", input.build(k)));
+        fields = fields.child(labeled(k, "Username", input.build(k).key("auth-user")));
     }
     if form.needs_domain() {
         let mut input = TextInput::new(form.domain())
@@ -785,7 +785,7 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
         if domain_focus {
             input = input.autofocus();
         }
-        fields = fields.child(labeled(k, "Domain", input.build(k)));
+        fields = fields.child(labeled(k, "Domain", input.build(k).key("auth-domain")));
     }
     if form.needs_password() {
         let mut input = TextInput::new(form.password())
@@ -798,7 +798,7 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
         if password_focus {
             input = input.autofocus();
         }
-        fields = fields.child(labeled(k, "Password", input.build(k)));
+        fields = fields.child(labeled(k, "Password", input.build(k).key("auth-password")));
     }
     if let Some(selected) = form.save_index() {
         let options = crate::auth::SAVE_OPTIONS.map(|(label, _)| label);
@@ -1095,6 +1095,7 @@ fn conflict_dialog(
             row()
                 .key("conflict-item")
                 .focusable(true)
+                .no_focus_ring()
                 .autofocus()
                 .w_full()
                 .gap(GAP)
@@ -1221,7 +1222,8 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     _ => stray(&mut s.stray),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_batch_rename(s))
-                .build(k),
+                .build(k)
+                .key("rename-replace"),
         ))
         .child(
             row()
@@ -1380,7 +1382,8 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     _ => stray(&mut s.stray),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_compress(s))
-                .build(k),
+                .build(k)
+                .key("compress-password"),
         ));
     }
     if let Some(error) = error {

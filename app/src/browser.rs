@@ -11,7 +11,7 @@ use rune::{
 use rune_kit::{Kit, Spinner, TextInput};
 use rune_theme_opencode::file_icons;
 
-use tally_core::config::{Config, DateFormat, Density, IconTheme, TimeFormat, ViewMode};
+use tally_core::config::{Columns, Config, DateFormat, Density, IconTheme, TimeFormat, ViewMode};
 use tally_core::entry::{Entry, GroupKey, Sort, SortKey, format_size, format_time};
 use tally_core::listing::Entries;
 use tally_core::location::Location;
@@ -418,22 +418,26 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         .child(body)
 }
 
-fn column_width(config: &Config, key: SortKey) -> f32 {
+type Column = (SortKey, f32);
+
+fn long_dates(config: &Config) -> bool {
+    config.views.date_format == DateFormat::Iso && config.views.time_format == TimeFormat::H12
+}
+
+fn least_width(config: &Config, key: SortKey) -> f32 {
     let dated = matches!(
         key,
         SortKey::Modified | SortKey::Accessed | SortKey::Created
     );
-    let long =
-        config.views.date_format == DateFormat::Iso && config.views.time_format == TimeFormat::H12;
-    let least = if dated && long {
+    if dated && long_dates(config) {
         LONG_DATE_WIDTH
     } else {
         COLUMN_MIN_WIDTH
-    };
-    config.columns.width(key).max(least)
+    }
 }
 
-fn fitted_columns(config: &Config, width: f32, located: bool) -> Vec<SortKey> {
+fn fitted_columns(config: &Config, width: f32, located: bool) -> Vec<Column> {
+    let usual = Columns::default();
     let place = if located {
         LOCATION_MIN_WIDTH + ROW_GAP
     } else {
@@ -453,22 +457,23 @@ fn fitted_columns(config: &Config, width: f32, located: bool) -> Vec<SortKey> {
             .position(|p| p == key)
             .unwrap_or(COLUMN_PRIORITY.len())
     });
-    let mut kept = Vec::new();
+    let mut kept: Vec<Column> = Vec::new();
     for key in ranked {
-        let column = column_width(config, key) + ROW_GAP;
-        if column > available {
-            continue;
+        let least = least_width(config, key);
+        let fitting = [config.columns.width(key), usual.width(key)]
+            .map(|width| width.max(least))
+            .into_iter()
+            .find(|width| width + ROW_GAP <= available);
+        if let Some(width) = fitting {
+            available -= width + ROW_GAP;
+            kept.push((key, width));
         }
-        available -= column;
-        kept.push(key);
     }
-    visible
-        .into_iter()
-        .filter(|key| kept.contains(key))
-        .collect()
+    kept.sort_by_key(|(key, _)| visible.iter().position(|shown| shown == key));
+    kept
 }
 
-fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room: f32) -> El {
+fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[Column], room: f32) -> El {
     let mut header = row()
         .key("list-header")
         .w_full()
@@ -480,11 +485,16 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room:
         .fill(k.c.bg_base);
     let name = header_cell(pane.id, "Name", SortKey::Name, pane.sorting(), k, true);
     let located = pane.shows_location();
-    let spare = columns
-        .iter()
-        .fold(room - (ROW_PAD_X + LIST_INSET) * 2.0, |spare, key| {
-            spare - column_width(config, *key) - ROW_GAP
-        });
+    let spare = columns.iter().fold(
+        room - (ROW_PAD_X + LIST_INSET) * 2.0,
+        |spare, (_, width)| spare - width - ROW_GAP,
+    );
+    let least_name = NAME_MIN_WIDTH
+        + if located {
+            LOCATION_MIN_WIDTH + ROW_GAP
+        } else {
+            0.0
+        };
     let flexes = move |spare: f32| {
         let name = if located {
             (spare - ROW_GAP) / 2.0
@@ -494,8 +504,9 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room:
         name < NAME_MAX_WIDTH
     };
     header = header.child(name.key("name").max_w(NAME_MAX_WIDTH));
-    for key in columns.iter().copied() {
-        let width = column_width(config, key);
+    for (key, width) in columns.iter().copied() {
+        let least = least_width(config, key);
+        let most = (width + spare - least_name).max(least);
         let cell = el()
             .key(format!("column-{key:?}"))
             .w(width)
@@ -528,7 +539,7 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room:
                             (true, false) => -1.0,
                             (false, _) => 1.0,
                         };
-                        let next = (drag.data + drag.dx * pull).clamp(64.0, 2048.0);
+                        let next = (drag.data + drag.dx * pull).clamp(least, most);
                         s.services
                             .update_config_silent(move |c| c.columns.set_width(key, next));
                     }
@@ -654,7 +665,7 @@ fn list(
     pane: &Pane,
     k: &'static Kit,
     config: &Arc<Config>,
-    columns: &[SortKey],
+    columns: &[Column],
     focused: bool,
     viewport: [f32; 2],
 ) -> El {
@@ -767,7 +778,7 @@ fn list_row(
     index: usize,
     k: &Kit,
     config: &Config,
-    columns: &[SortKey],
+    columns: &[Column],
     icon_size: f32,
     height: f32,
     focused: bool,
@@ -859,8 +870,7 @@ fn list_row(
         .items_center()
         .child(no_autoscroll(item));
     r = r.child(name_cell);
-    for key in columns.iter().copied() {
-        let width = column_width(config, key);
+    for (key, width) in columns.iter().copied() {
         r = r.child(
             row()
                 .key(format!("column-{key:?}"))
@@ -945,6 +955,7 @@ fn inline_input(inline: &InlineEdit, k: &Kit, height: f32) -> El {
             }
         })
         .build(k)
+        .key("inline-name")
         .focus_return(crate::state::pane_focus_key(inline.pane))
 }
 
@@ -1268,11 +1279,15 @@ fn grid_tile(
         captions.extend(entry.known_type_label());
     }
     if config.views.show_modified_caption && entry.has_details() {
-        captions.push(format_time(
+        let when = format_time(
             entry.modified,
             config.views.date_format,
             config.views.time_format,
-        ));
+        );
+        captions.push(match when.split_once(' ') {
+            Some((day, _)) if long_dates(config) => day.to_owned(),
+            _ => when,
+        });
     }
     if !captions.is_empty() {
         tile = tile.child(col().w_full().children(captions.into_iter().map(|caption| {
@@ -1634,7 +1649,12 @@ fn empty_state(s: &Ui, pane: &Pane, k: &Kit) -> El {
     } else if pane.location.is_trash() {
         "Trash is empty"
     } else {
-        s.nothing_to_choose().unwrap_or("This folder is empty")
+        s.nothing_to_choose()
+            .unwrap_or(if pane.location.is_recent() {
+                "No recent files"
+            } else {
+                "This folder is empty"
+            })
     };
     col()
         .w_full()
@@ -1653,6 +1673,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
     let active_index = pane.miller_active.min(count - 1);
     let marqueeing = s.marquee.as_ref().is_some_and(|m| m.active_in(pane.id));
     let mut columns = row().w_full().h_full().min_h(0.0);
+    let mut before = None;
     for index in 0..count {
         let column = pane.miller.get(index);
         let active = index == active_index;
@@ -1780,15 +1801,27 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                                 })
                                 .truncate(),
                         )
-                        .children((!last).then(|| miller_grip(index, width))),
+                        .children((!last).then(|| {
+                            miller_grip(index, width)
+                                .key("column-grip")
+                                .absolute(width - COLUMN_GRIP, 0.0)
+                                .w(COLUMN_GRIP)
+                        })),
                 )
                 .child(
                     draft_inline(s, pane)
                         .filter(|_| active)
                         .map_or_else(el, |inline| draft_row(s, inline, k, icon_size, height)),
                 )
-                .child(body),
+                .child(body)
+                .children(before.map(|before| {
+                    miller_grip(index - 1, before)
+                        .key("column-edge")
+                        .absolute(0.0, 0.0)
+                        .w(LIST_INSET)
+                })),
         );
+        before = Some(width);
     }
     crate::view::landing(col(), pane)
         .key(format!("miller-{}-scroll", pane.id))
@@ -1800,10 +1833,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
 }
 
 fn miller_grip(index: usize, width: f32) -> El {
-    el().key("column-grip")
-        .absolute(width - COLUMN_GRIP, 0.0)
-        .w(COLUMN_GRIP)
-        .h_full()
+    el().h_full()
         .cursor(rune::Cursor::ResizeEw)
         .on_drag(move |s: &mut Ui, drag, _| match drag.phase {
             rune::Phase::Down => drag.data = width,

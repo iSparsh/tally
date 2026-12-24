@@ -335,7 +335,6 @@ fn generate_video(
             size.to_string(),
             "-q".into(),
             "8".into(),
-            "-f".into(),
         ]);
     }
     if let Some(tool) = crate::xdg::which("ffmpeg") {

@@ -14,6 +14,7 @@ use crate::actions;
 use crate::icons;
 use crate::state::{FocusArea, Ui};
 
+const FIELD_PARTS: [&str; 2] = ["value", "input"];
 const DISCLOSURE_SIZE: f32 = 12.0;
 const MENU_ICON_SIZE: f32 = 14.0;
 const MENU_MIN_WIDTH: f32 = 220.0;
@@ -493,7 +494,11 @@ pub fn field_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         .min_width(CONTEXT_MENU_MIN_WIDTH)
         .inner_border(0.0)
         .on_close_tx(close_field_menu);
-    if let Some(key) = request.field_key() {
+    if let Some(key) = request
+        .field_path()
+        .rsplit('/')
+        .find(|part| !FIELD_PARTS.contains(part) && !part.starts_with('#'))
+    {
         menu = menu.focus_return(key);
     }
     for entry in request.menu().entries() {

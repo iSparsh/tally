@@ -1063,9 +1063,9 @@ fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
                 .help(help)
                 .shortcut(shortcut)
                 .disabled(disabled)
-                .on_press(move |s: &mut Ui| {
+                .on_press(move |s: &mut Ui, tx: &mut Tx| {
                     if !(pdf && pdf_page_step(s, delta as i32)) {
-                        step(s, delta);
+                        step(s, delta, tx);
                     }
                 })
                 .build(k)
@@ -1095,7 +1095,12 @@ fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
         ))
 }
 
-pub fn step(ui: &mut Ui, delta: isize) {
+pub fn step(ui: &mut Ui, delta: isize, tx: &mut Tx) {
+    tx.instant();
+    step_to(ui, delta);
+}
+
+pub fn step_to(ui: &mut Ui, delta: isize) {
     let Some(glance) = &ui.glance else { return };
     let pane = ui.pane();
     let Some(last) = pane.shown.order.len().checked_sub(1) else {
@@ -1140,11 +1145,11 @@ fn gallery_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Left => {
-            step(s, -1);
+            step(s, -1, tx);
             true
         }
         Key::Right => {
-            step(s, 1);
+            step(s, 1, tx);
             true
         }
         _ => false,
@@ -1155,13 +1160,13 @@ fn pdf_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Left => {
             if !pdf_page_step(s, -1) {
-                step(s, -1);
+                step(s, -1, tx);
             }
             true
         }
         Key::Right => {
             if !pdf_page_step(s, 1) {
-                step(s, 1);
+                step(s, 1, tx);
             }
             true
         }

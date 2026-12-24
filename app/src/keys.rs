@@ -78,11 +78,11 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             Key::Left => {
-                actions::glance_step(s, -1);
+                crate::glance::step(s, -1, tx);
                 true
             }
             Key::Right => {
-                actions::glance_step(s, 1);
+                crate::glance::step(s, 1, tx);
                 true
             }
             _ => false,
@@ -978,6 +978,20 @@ pub(crate) mod tests {
                 let kept = f.rt.state.services.config().views.miller_column_width;
                 assert!(kept > 240.0);
                 assert!(f.rt.state.pane().miller.iter().all(|c| c.width == kept));
+                let line =
+                    f.rt.elements()
+                        .into_iter()
+                        .rfind(|e| e.key.as_deref() == Some("column-edge"))
+                        .expect("the line between columns")
+                        .rect;
+                let (x, y) = (line[0] + line[2] / 2.0, line[1] + line[3] * 0.8);
+                f.rt.pointer_move(x, y);
+                f.rt.pointer_down(x, y);
+                f.rt.pointer_move(x + 10.0, y);
+                f.rt.pointer_move(x + 20.0, y);
+                f.rt.pointer_up(x + 20.0, y);
+                f.frame();
+                assert!(f.rt.state.services.config().views.miller_column_width > kept);
             },
         );
     }
@@ -1047,6 +1061,176 @@ pub(crate) mod tests {
                 f.type_text("grid");
                 let typed = f.rt.state.palette.as_ref().map(|p| p.edit.text.clone());
                 assert_eq!(typed.as_deref(), Some("grid"));
+            },
+        );
+    }
+
+    #[test]
+    fn closing_a_text_box_menu_leaves_the_cursor_in_that_box() {
+        crate::isolated_test::run(
+            "keys::tests::closing_a_text_box_menu_leaves_the_cursor_in_that_box",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                f.rt.hooks.on_field_menu = Some(crate::menus::open_field_menu);
+                let peek = |f: &mut Fixture, key: &str| {
+                    let field =
+                        f.rt.elements()
+                            .into_iter()
+                            .find(|e| e.role == "textbox" && e.key.as_deref() == Some(key))
+                            .unwrap_or_else(|| panic!("no field called {key}"))
+                            .rect;
+                    let (x, y) = (field[0] + 12.0, field[1] + field[3] / 2.0);
+                    f.rt.secondary_down(x, y);
+                    f.rt.secondary_up(x, y);
+                    f.frame();
+                    assert!(f.rt.state.field_menu.is_some());
+                    f.press(Key::Escape);
+                    f.frame();
+                    assert!(f.rt.state.field_menu.is_none());
+                };
+                f.set(|s| {
+                    s.pane_mut().select_all();
+                    crate::actions::compress_dialog(s);
+                });
+                f.frame();
+                f.set(|s| {
+                    if let Some(crate::state::Dialog::Compress { format, .. }) = &mut s.dialog {
+                        *format = tally_core::archive::ArchiveFormat::SevenZip;
+                    }
+                });
+                f.frame();
+                peek(&mut f, "compress-password");
+                f.type_text("secret");
+                let Some(crate::state::Dialog::Compress { name, password, .. }) =
+                    &f.rt.state.dialog
+                else {
+                    panic!("Compress closed");
+                };
+                assert_eq!(password.text, "secret");
+                assert!(!name.text.contains("secret"));
+            },
+        );
+    }
+
+    #[test]
+    fn stepping_in_quick_look_shows_one_file_at_a_time() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        std::fs::write(f.path("a.txt"), "some words").unwrap();
+        std::fs::create_dir(f.path("folder")).unwrap();
+        f.set(crate::actions::refresh);
+        until(&mut f, |s| s.pane().entries.len() == 3);
+        let (text, folder) = (f.path("a.txt"), f.path("folder"));
+        f.set(move |s| s.pane_mut().select_only(text));
+        f.press(Key::Text(" ".into()));
+        until(&mut f, |s| {
+            matches!(
+                s.glance.as_ref().map(|g| &g.content),
+                Some(crate::state::GlanceContent::Text { .. })
+            )
+        });
+        let bodies = |f: &Fixture| {
+            f.rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("glance-text-body"))
+                .count()
+        };
+        f.frame();
+        assert_eq!(bodies(&f), 1);
+        f.rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        });
+        f.rt.frame(0.016);
+        let shown = f.rt.state.glance.as_ref().map(|g| g.entry.path());
+        assert_eq!(shown, Some(folder));
+        assert_eq!(bodies(&f), 0);
+    }
+
+    #[test]
+    fn columns_view_keeps_the_open_folder_in_sight_when_narrow() {
+        let mut f = Fixture::new(&["a.txt"]);
+        std::fs::create_dir(f.path("inside")).unwrap();
+        f.rt.set_viewport((420.0, 600.0), 1.0);
+        f.set(|s| {
+            s.window_size = [420.0, 600.0];
+            s.sidebar_open = false;
+            s.preview_open = false;
+            crate::actions::refresh(s);
+            crate::actions::set_view(s, tally_core::config::ViewMode::Miller);
+        });
+        until(&mut f, |s| s.pane().entries.len() == 2);
+        let inside = f.path("inside");
+        f.set(move |s| s.pane_mut().select_only(inside));
+        until(&mut f, |s| {
+            s.pane().miller.len() == s.pane().miller_active + 2
+        });
+        f.rt.update(|s, tx| {
+            crate::runtime::poll(s, 0.0, tx);
+        });
+        for _ in 0..20 {
+            f.frame();
+        }
+        let pane = f.rt.state.pane();
+        let key = format!("miller-{}-{}", pane.id, pane.miller_active);
+        let column =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(&key))
+                .expect("the open folder")
+                .rect;
+        assert!(
+            (0.0..100.0).contains(&column[0])
+                && f.rt.state.pane().miller.len() == 2 + pane.miller_active,
+            "{column:?}"
+        );
+    }
+
+    #[test]
+    fn a_list_column_dragged_far_stays_and_drags_back() {
+        crate::isolated_test::run(
+            "keys::tests::a_list_column_dragged_far_stays_and_drags_back",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                f.set(|s| {
+                    s.services.update_config(|c| c.columns.type_width = 2000.0);
+                    crate::actions::set_view(s, tally_core::config::ViewMode::List);
+                });
+                f.frame();
+                let column = |f: &Fixture| {
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some("column-Type"))
+                        .expect("the Type column")
+                        .rect
+                };
+                let drag = |f: &mut Fixture, by: f32| {
+                    let at = column(f);
+                    let grip =
+                        f.rt.elements()
+                            .into_iter()
+                            .filter(|e| e.key.as_deref() == Some("column-grip"))
+                            .min_by(|a, b| {
+                                let off = |e: [f32; 4]| (e[0] + e[2] / 2.0 - at[0]).abs();
+                                off(a.rect).total_cmp(&off(b.rect))
+                            })
+                            .expect("a grip")
+                            .rect;
+                    let (x, y) = (grip[0] + grip[2] / 2.0, grip[1] + grip[3] / 2.0);
+                    f.rt.pointer_move(x, y);
+                    f.rt.pointer_down(x, y);
+                    f.rt.pointer_move(x + by / 2.0, y);
+                    f.rt.pointer_move(x + by, y);
+                    f.rt.pointer_up(x + by, y);
+                    for _ in 0..10 {
+                        f.frame();
+                    }
+                };
+                let usual = column(&f)[2];
+                drag(&mut f, -900.0);
+                let wide = column(&f)[2];
+                assert!(wide > usual, "{wide} {usual}");
+                drag(&mut f, 60.0);
+                assert!(column(&f)[2] < wide);
             },
         );
     }
@@ -1727,11 +1911,11 @@ pub(crate) mod tests {
             let ahead = &s.glance.as_ref().unwrap().ahead;
             shows(s, "a.txt") && ahead.holds(&next) && ahead.holds(&last)
         });
-        f.set(|s| crate::actions::glance_step(s, 1));
+        f.set(|s| crate::glance::step_to(s, 1));
         assert!(shows(&f.rt.state, "b.txt"));
-        f.set(|s| crate::actions::glance_step(s, 1));
+        f.set(|s| crate::glance::step_to(s, 1));
         assert!(shows(&f.rt.state, "c.txt"));
-        f.set(|s| crate::actions::glance_step(s, -1));
+        f.set(|s| crate::glance::step_to(s, -1));
         assert!(shows(&f.rt.state, "b.txt"));
     }
 
@@ -3171,7 +3355,7 @@ pub(crate) mod tests {
                 panic!("{} has no preview", glance.entry.name);
             };
             seen.push(content.to_string());
-            f.set(|s| crate::actions::glance_step(s, 1));
+            f.set(|s| crate::glance::step_to(s, 1));
         }
         seen.sort();
         assert_eq!(seen, ["first", "second"]);

@@ -826,10 +826,6 @@ pub fn close_glance(ui: &mut Ui, tx: &mut Tx) {
     ui.glance = None;
 }
 
-pub fn glance_step(ui: &mut Ui, delta: isize) {
-    crate::glance::step(ui, delta);
-}
-
 pub fn miller_click(ui: &mut Ui, pane_id: u64, column_location: Location, path: PathBuf) {
     ui.focus = FocusArea::View;
     if let Some(pane) = ui.find_pane_mut(pane_id) {
@@ -899,9 +895,15 @@ pub fn miller_poll(ui: &mut Ui, tx: &mut rune::Tx) -> bool {
                 pane.miller_pending = None;
                 continue;
             }
-            if pane.miller_scroll_end {
-                pane.miller_scroll_end = false;
-                tx.scroll_to_x(format!("miller-{}-scroll", pane.id), 1_000_000.0);
+            if pane.miller_reveal {
+                pane.miller_reveal = false;
+                let before: f32 = pane
+                    .miller
+                    .iter()
+                    .take(pane.miller_active)
+                    .map(|column| column.width)
+                    .sum();
+                tx.scroll_to_x(format!("miller-{}-scroll", pane.id), before);
                 changed = true;
             }
             let wanted = pane.miller_wanted();

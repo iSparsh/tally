@@ -190,7 +190,7 @@ impl ShowingAct {
                     crate::actions::open_glance(&mut app.rt.state);
                 }
             }
-            Self::Step(delta) => crate::actions::glance_step(&mut app.rt.state, isize::from(delta)),
+            Self::Step(delta) => crate::glance::step_to(&mut app.rt.state, isize::from(delta)),
             Self::Close => {
                 app.rt.state.glance = None;
             }

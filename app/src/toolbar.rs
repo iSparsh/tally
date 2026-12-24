@@ -59,7 +59,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         .fill(k.c.bg_deep);
 
     let compact = s.window_size[0] < crate::view::COMPACT_WIDTH;
-    let mut display_shown = false;
+    let mut display_shown = compact && s.location_edit.is_some();
     let mut order = config.appearance.toolbar_order.clone();
     if !order.contains(&ToolbarItem::Preview) {
         order.push(ToolbarItem::Preview);
@@ -134,6 +134,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             ToolbarItem::Search => {
                 if s.search_open {
                     bar.child(search_field(s, k))
+                } else if compact && s.location_edit.is_some() {
+                    bar
                 } else {
                     bar.child(
                         IconButton::new(&lucide::SEARCH)
@@ -306,12 +308,9 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                 _ => false,
             })
             .build(k)
+            .key("location-field")
             .focus_return(crate::state::pane_focus_key(s.pane().id));
-        return el()
-            .key("location-edit")
-            .grow(1.0)
-            .min_w(200.0)
-            .child(field);
+        return el().key("location-edit").grow(1.0).min_w(0.0).child(field);
     }
     if config.general.always_show_full_path {
         let path = s.pane().location.display_path();
@@ -319,7 +318,7 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
             k,
             el().key("location-full")
                 .grow(1.0)
-                .min_w(160.0)
+                .min_w(0.0)
                 .h(30.0)
                 .px(10.0)
                 .center_y()

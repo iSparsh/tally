@@ -197,7 +197,7 @@ pub struct Pane {
     pub archive_password: Option<String>,
     pub query: String,
     pub auto_select: bool,
-    pub miller_scroll_end: bool,
+    pub miller_reveal: bool,
     pub miller_active: usize,
     pub miller_pending: Option<(PathBuf, Instant)>,
     pub grid_columns: AtomicUsize,
@@ -244,7 +244,7 @@ impl Pane {
             archive_password: None,
             query: String::new(),
             auto_select: true,
-            miller_scroll_end: false,
+            miller_reveal: false,
             miller_active: 0,
             miller_pending: None,
             grid_columns: AtomicUsize::new(0),
@@ -297,7 +297,7 @@ impl Pane {
                 String::new()
             },
             auto_select: self.auto_select,
-            miller_scroll_end: self.miller_scroll_end,
+            miller_reveal: self.miller_reveal,
             miller_active: self.miller_active,
             miller_pending: None,
             grid_columns: AtomicUsize::new(0),
@@ -442,7 +442,7 @@ impl Pane {
         let places = |columns: &[MillerColumn]| -> Vec<Location> {
             columns.iter().map(|c| c.location.clone()).collect()
         };
-        self.miller_scroll_end |= places(&old) != places(&self.miller);
+        self.miller_reveal |= places(&old) != places(&self.miller);
         requests
     }
 
@@ -486,7 +486,7 @@ impl Pane {
             loading: true,
             error: None,
         });
-        self.miller_scroll_end = true;
+        self.miller_reveal = true;
         Some((id, location))
     }
 
@@ -548,7 +548,7 @@ impl Pane {
         if let Some(first) = first {
             self.select_only(first);
         }
-        self.miller_scroll_end = true;
+        self.miller_reveal = true;
         true
     }
 

@@ -21,6 +21,14 @@ use crate::actions;
 use crate::services::Services;
 use crate::state::{Ui, stray};
 
+const LOG_LEVELS: [(&str, &str); 6] = [
+    ("Off", "off"),
+    ("Errors", "error"),
+    ("Warnings", "warn"),
+    ("Info", "info"),
+    ("Debug", "debug"),
+    ("Trace", "trace"),
+];
 const ROW_PX: f32 = 12.0;
 const ROW_PY: f32 = 8.0;
 const ROW_MIN_H: f32 = 48.0;
@@ -55,7 +63,6 @@ pub struct SettingsState {
     pub cache_size: Option<u64>,
     pub search: TextEdit,
     pub terminal: TextEdit,
-    pub log_level: TextEdit,
     pub recorders: HashMap<String, ShortcutRecorderState>,
     pub conflict_owner: HashMap<String, String>,
     pub saved_at: HashMap<String, std::time::Instant>,
@@ -78,7 +85,6 @@ impl SettingsState {
             cache_size: None,
             search: TextEdit::new(""),
             terminal: TextEdit::new(config.general.terminal_command.clone()),
-            log_level: TextEdit::new(config.advanced.log_level.clone()),
             recorders,
             conflict_owner: HashMap::new(),
             saved_at: HashMap::new(),
@@ -531,7 +537,7 @@ fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState
         5 => thumbnails(s, k, query),
         6 => chooser(s, k, query),
         7 => keybinds(s, k, query, settings),
-        _ => advanced(s, k, query, settings),
+        _ => advanced(s, k, query),
     }
 }
 
@@ -753,7 +759,8 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
                 })
                 .on_submit(|s: &mut Ui, _| commit_terminal(s))
                 .on_blur(|s: &mut Ui, _| commit_terminal(s))
-                .build(k),
+                .build(k)
+                .key("settings-terminal-field"),
         ),
     );
     p.finish()
@@ -1791,7 +1798,7 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
     p.finish()
 }
 
-fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
+fn advanced(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     let c = &s.services.config().advanced;
     let mut p = Panel::new(k, query);
 
@@ -1846,18 +1853,19 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         "Log level",
         "How much Tally writes to the system log.",
         el().key("settings-log-level").w_full().child(
-            TextInput::new(&settings.log_level)
-                .width(None)
-                .placeholder("info")
-                .label("Log level")
-                .reveal_caret_on_focus(true)
-                .on_edit(|s: &mut Ui| match s.settings.as_mut() {
-                    Some(owner) => &mut owner.log_level,
-                    None => stray(&mut s.stray),
-                })
-                .on_submit(|s: &mut Ui, _| commit_log_level(s))
-                .on_blur(|s: &mut Ui, _| commit_log_level(s))
-                .build(k),
+            SegmentedControl::new(
+                &LOG_LEVELS.map(|(label, _)| label),
+                LOG_LEVELS
+                    .iter()
+                    .position(|(_, level)| level.eq_ignore_ascii_case(c.log_level.trim())),
+            )
+            .label("Log level")
+            .width(None)
+            .on_pick(|s: &mut Ui, i, _| {
+                s.services
+                    .update_config(move |c| c.advanced.log_level = LOG_LEVELS[i].1.into())
+            })
+            .build(segment_kit(k)),
         ),
     );
     p.action(
@@ -2072,18 +2080,6 @@ fn commit_terminal(s: &mut Ui) {
     if s.services.config().general.terminal_command != value {
         s.services
             .update_config(move |config| config.general.terminal_command = value);
-    }
-}
-
-fn commit_log_level(s: &mut Ui) {
-    let value = s
-        .settings
-        .as_ref()
-        .map(|state| state.log_level.text.trim().to_owned())
-        .unwrap_or_default();
-    if s.services.config().advanced.log_level != value {
-        s.services
-            .update_config(move |config| config.advanced.log_level = value);
     }
 }
 

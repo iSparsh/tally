@@ -3628,28 +3628,11 @@ fn settings_text_fields_commit_and_reload() {
                 }
             });
             app.tick(FRAMES[1]);
-            assert!(
-                click_key(&mut app, "settings-log-level"),
-                "log level field missing"
-            );
-            press(&mut app, Key::Command('a'), ctrl());
-            app.rt.paste("debug");
-            press(&mut app, Key::Enter, Mods::default());
+            assert!(click_matching(&mut app, "radio", "Debug"));
             wait_for(&mut app, "log level commit", SETTLE_MS, |_app| {
                 Services::global().config().advanced.log_level == "debug"
             });
             assert!(config_roundtrips());
-            press(&mut app, Key::Escape, Mods::default());
-            wait_for(&mut app, "settings close again", SETTLE_MS, |app| {
-                app.rt.state.settings.is_none()
-            });
-            app.rt
-                .update(|s, _| crate::actions::show_settings(s, Some(8)));
-            app.tick(FRAMES[1]);
-            assert_eq!(
-                app.rt.state.settings.as_ref().unwrap().log_level.text,
-                "debug"
-            );
         },
     );
 }

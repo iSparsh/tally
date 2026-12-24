@@ -713,7 +713,9 @@ pub fn trigger(s: &Ui, k: &Kit) -> El {
     if s.operations_open {
         button = button.fill(k.c.pressed);
     }
-    if let Some(model) = model {
+    if let Some(model) = model
+        && s.window_size[0] >= crate::view::COMPACT_WIDTH
+    {
         button = button.child(
             text(model.status)
                 .font(k.ty.text_small.features("'tnum' 1"))
