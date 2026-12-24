@@ -451,12 +451,6 @@ fn handle_event(
                 crate::glance::on_thumbnail(s, &path, &result);
             }
         }
-        crate::services::Event::Text { path, result } => {
-            crate::glance::on_text(s, &path, result);
-        }
-        crate::services::Event::Picture { path, result } => {
-            crate::glance::on_picture(s, &path, result);
-        }
         crate::services::Event::Media { path, info } => {
             if let Some(Dialog::Properties {
                 entry, info: slot, ..

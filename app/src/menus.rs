@@ -388,6 +388,12 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                     s.menus.main_open = false;
                 }),
         )
+        .item(
+            menu_item(k, icons_on, "File Operations").on_select(|s: &mut Ui| {
+                s.menus.main_open = false;
+                actions::run_command(s, "operations");
+            }),
+        )
         .separator()
         .item(
             menu_item(k, icons_on, "Settings")

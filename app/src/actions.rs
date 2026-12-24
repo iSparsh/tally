@@ -37,8 +37,8 @@ const TRASH_FIXED: &[&str] = &[
 ];
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
 use crate::state::{
-    Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive,
-    RenameProblem, Renamed, SavePlan, SpringTarget, Ui, plan_save,
+    Dialog, FocusArea, Glance, InlineEdit, InlineKind, PendingArchive, RenameProblem, Renamed,
+    SavePlan, SpringTarget, Ui, plan_save,
 };
 
 pub fn selected_paths(ui: &Ui) -> Vec<PathBuf> {
@@ -799,20 +799,7 @@ fn show_glance(ui: &mut Ui) {
         return;
     };
     let index = ui.pane().visible_place(&entry.path()).unwrap_or(0);
-    let content = if entry.is_dir_like() {
-        GlanceContent::Error("Folders have no preview".into())
-    } else {
-        GlanceContent::Loading
-    };
-    ui.glance = Some(Glance {
-        entry,
-        index,
-        zoom: rune_kit::ImageZoom::new(),
-        content,
-        player: None,
-        playhead: Default::default(),
-        member: None,
-    });
+    ui.glance = Some(Glance::new(entry, index, Default::default()));
     crate::glance::request_preview(ui);
 }
 
@@ -1162,6 +1149,7 @@ pub fn track_job(ui: &mut Ui, id: u64, label: &str) {
         destination: None,
         report: None,
         origin: Some(ui.pane().location.clone()),
+        seen: false,
         diagnostic: None,
     });
     trim_jobs(&mut ui.jobs);
@@ -3235,6 +3223,12 @@ pub const COMMANDS: &[Command] = &[
         shortcut: "Ctrl+Shift+Z",
     },
     Command {
+        id: "operations",
+        label: "File Operations",
+        category: "View",
+        shortcut: "",
+    },
+    Command {
         id: "settings",
         label: "Settings",
         category: "App",
@@ -3386,6 +3380,7 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         "preview" => toggle_preview(ui),
         "undo" => step_history(ui, crate::services::HistoryDirection::Undo),
         "redo" => step_history(ui, crate::services::HistoryDirection::Redo),
+        "operations" => ui.operations_open = true,
         "settings" => show_settings(ui, None),
         "shortcuts" => show_settings(ui, Some(7)),
         "palette" => crate::palette::open(ui),

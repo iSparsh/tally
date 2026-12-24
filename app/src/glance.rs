@@ -1,19 +1,19 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::lucide;
 use parking_lot::Mutex;
 use rune::{Cx, El, Key, KeyEvent, Player, PlayerState, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, ImageZoom, Kit, Preview, PreviewFrame,
-    Slider, Spinner,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Preview, PreviewFrame, Slider,
+    Spinner,
 };
 
 use tally_core::Entry;
@@ -52,11 +52,18 @@ const PDF_ERROR: &str = "Could not render this page";
 const PICTURE_ERROR: &str = "This picture can’t be shown";
 const EMPTY_ERROR: &str = "This file is empty";
 const BINARY_ERROR: &str = "This file looks binary and can't be shown as text";
-const PDF_PAGES_KEPT: usize = 4;
+const PDF_PAGES_KEPT: usize = 8;
+const NEXT_PREPARED: isize = 3;
+const PREPARED_AT_ONCE: usize = 4;
+const SPINNER_AFTER: Duration = Duration::from_millis(150);
 const FACTS_KEPT: usize = 256;
 const TEXT_MIN_H: f32 = 160.0;
 const PLAYHEAD_EVERY: Duration = Duration::from_millis(250);
 const VIDEO_MAX_W: f32 = 960.0;
+const VIDEO_SHAPE: (u32, u32) = (16, 9);
+const PLAYER_MIN_W: f32 = 380.0;
+const PLAYER_PAD_X: f32 = 8.0;
+const GAP_CONTROLS: f32 = 8.0;
 const VIDEO_MIN_H: f32 = 180.0;
 const VIDEO_MAX_SHARE: f32 = 0.62;
 const AUDIO_ART_PX: f32 = 180.0;
@@ -178,15 +185,18 @@ fn stamp_of(entry: &Entry) -> Stamp {
 }
 
 fn facts_snapshot(entry: &Entry) -> Facts {
-    let stamp = stamp_of(entry);
+    facts_at(&entry.path(), stamp_of(entry))
+}
+
+fn facts_at(path: &Path, stamp: Stamp) -> Facts {
     let mut map = facts_map().lock();
-    if let Some(facts) = map.facts.get(&entry.path())
+    if let Some(facts) = map.facts.get(path)
         && facts.stamp == stamp
     {
         return facts.clone();
     }
     let facts = Facts::new(stamp);
-    keep_facts(&mut map, entry.path(), facts.clone());
+    keep_facts(&mut map, path.to_path_buf(), facts.clone());
     facts
 }
 
@@ -229,71 +239,263 @@ fn archive_member(
     ))
 }
 
+#[derive(Default)]
+pub struct Ahead {
+    ready: HashMap<PathBuf, (Stamp, Prepared)>,
+    loading: HashSet<PathBuf>,
+    backward: bool,
+}
+
+#[cfg(test)]
+impl Ahead {
+    pub fn holds(&self, path: &Path) -> bool {
+        self.ready.contains_key(path)
+    }
+}
+
+#[derive(Clone)]
+enum Prepared {
+    Ready(Box<Loaded>),
+    Refused(String),
+    Skipped,
+}
+
+#[derive(Clone)]
+struct Loaded {
+    entry: Entry,
+    kind: Kind,
+    playable: bool,
+    body: Option<Body>,
+}
+
+#[derive(Clone)]
+enum Body {
+    Picture(rune::Image),
+    Text(Arc<str>),
+    Video,
+    Failed(String),
+}
+
+impl From<Body> for GlanceContent {
+    fn from(body: Body) -> Self {
+        match body {
+            Body::Picture(image) => Self::Image { image },
+            Body::Text(text) => Self::Text {
+                content: (&*text).into(),
+            },
+            Body::Video => Self::Video,
+            Body::Failed(error) => Self::Error(error),
+        }
+    }
+}
+
+type Member = (ArchiveLocation, String, Option<String>);
+
+struct Request {
+    entry: Entry,
+    member: Option<Member>,
+    px: u32,
+    pdf_px: u32,
+    ahead: bool,
+}
+
+fn wanted(ui: &Ui) -> Vec<(Entry, bool)> {
+    let Some(glance) = &ui.glance else {
+        return Vec::new();
+    };
+    let mut wanted = Vec::new();
+    if !glance.settled {
+        wanted.push((glance.entry.clone(), false));
+    }
+    let pane = ui.pane();
+    if pane.location.is_archive() || pane.location.is_remote() {
+        return wanted;
+    }
+    let onward = if glance.ahead.backward { -1 } else { 1 };
+    let steps = [onward, 2 * onward, -onward]
+        .into_iter()
+        .chain((3..=NEXT_PREPARED).map(|far| far * onward));
+    for step in steps {
+        let Some(index) = glance.index.checked_add_signed(step) else {
+            continue;
+        };
+        if let Some(entry) = pane.nth_visible(index).map(|at| pane.entries[at].clone())
+            && !entry.is_dir_like()
+        {
+            wanted.push((entry, true));
+        }
+    }
+    wanted
+}
+
 pub fn request_preview(ui: &mut Ui) {
-    let Some(glance) = &ui.glance else { return };
-    let entry = glance.entry.clone();
-    let path = entry.path().to_path_buf();
-    let member = archive_member(ui.pane(), &entry);
-    let extracted = member.is_some();
+    settle(ui);
+    let wanted = wanted(ui);
+    let px = preview_px(ui.window_size).round() as u32;
+    let pdf_px = pdf_px(ui.window_size);
+    let mut started = Vec::new();
+    let Some(glance) = &mut ui.glance else { return };
+    let shown = glance.listed_path();
+    let ahead = &mut glance.ahead;
+    ahead
+        .ready
+        .retain(|path, _| *path == shown || wanted.iter().any(|(entry, _)| entry.path() == *path));
+    for (entry, early) in wanted {
+        let path = entry.path();
+        if ahead.loading.len() >= PREPARED_AT_ONCE {
+            break;
+        }
+        let known = ahead.ready.get(&path).is_some_and(|(stamp, found)| {
+            *stamp == stamp_of(&entry) && (early || !matches!(found, Prepared::Skipped))
+        });
+        if known || !ahead.loading.insert(path) {
+            continue;
+        }
+        started.push((entry, early));
+    }
+    for (entry, ahead) in started {
+        let member = archive_member(ui.pane(), &entry);
+        prepare(
+            ui,
+            Request {
+                entry,
+                member,
+                px,
+                pdf_px,
+                ahead,
+            },
+        );
+    }
+}
+
+fn prepare(ui: &Ui, request: Request) {
+    let path = request.entry.path();
+    let stamp = stamp_of(&request.entry);
+    let services = ui.services.clone();
     ui.services.offload(
         ui.id,
         move || {
-            let computed = crate::services::guarded(move || {
-                let entry = match member {
-                    Some((location, name, password)) => {
-                        let copy = tally_core::archive::extract_member_to_temp(
-                            &location,
-                            &name,
-                            password.as_deref(),
-                        )
-                        .map_err(|error| crate::diagnostics::plain_cause(&error.to_string()))?;
-                        Entry::from_path(&copy, true)
-                    }
-                    None => entry,
-                };
-                entry.read_details();
-                let mime = tally_core::xdg::detect_mime(&entry.path());
-                let playable = entry.path().is_file();
-                Ok((entry, mime, playable))
-            })
-            .and_then(|computed| computed);
-            (path, computed)
+            crate::services::guarded(move || load(&services, request))
+                .unwrap_or_else(Prepared::Refused)
         },
-        move |ui, _, (path, computed)| {
-            if !ui
-                .glance
-                .as_ref()
-                .is_some_and(|glance| glance.entry.path() == path.as_path())
-            {
+        move |ui, _, found| {
+            let Some(glance) = &mut ui.glance else { return };
+            if !glance.ahead.loading.remove(&path) {
                 return;
             }
-            match computed {
-                Ok((entry, mime, playable)) => {
-                    if let Some(glance) = &mut ui.glance {
-                        glance.entry = entry.clone();
-                        glance.member = extracted.then_some(path);
-                    }
-                    show_preview(ui, entry, &mime, playable);
-                }
-                Err(error) => {
-                    if let Some(glance) = &mut ui.glance
-                        && matches!(glance.content, GlanceContent::Loading)
-                    {
-                        glance.content = GlanceContent::Error(error);
-                    }
-                }
-            }
+            glance.ahead.ready.insert(path, (stamp, found));
+            request_preview(ui);
         },
     );
 }
 
-fn show_preview(ui: &mut Ui, entry: Entry, mime: &str, playable: bool) {
+fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared {
+    let Request {
+        mut entry,
+        member,
+        px,
+        pdf_px,
+        ahead,
+    } = request;
+    if ahead && !tally_core::mounts::is_local(&entry.path()) {
+        return Prepared::Skipped;
+    }
+    if let Some((location, name, password)) = member {
+        match tally_core::archive::extract_member_to_temp(&location, &name, password.as_deref()) {
+            Ok(copy) => entry = Entry::from_path(&copy, true),
+            Err(error) => {
+                return Prepared::Refused(crate::diagnostics::plain_cause(&error.to_string()));
+            }
+        }
+    }
+    entry.read_details();
+    let path = entry.path();
+    let stamp = stamp_of(&entry);
+    let kind = kind_of(&entry, Some(&tally_core::xdg::detect_mime(&path)));
+    let playable = path.is_file();
+    let body = match kind {
+        Kind::Image => Some(match services.read_picture(&path, px) {
+            Ok(image) => Body::Picture(image),
+            Err(error) => Body::Failed(error),
+        }),
+        Kind::Text => Some(match services.read_text(&path, TEXT_MAX_BYTES) {
+            Ok(text) if text_is_binary(&text) => Body::Failed(BINARY_ERROR.into()),
+            Ok(text) => Body::Text(text.into()),
+            Err(error) => Body::Failed(error),
+        }),
+        Kind::Video if playable => Some(Body::Video),
+        Kind::Video | Kind::Audio if !playable => Some(Body::Failed(NO_PREVIEW.into())),
+        Kind::Other => Some(Body::Failed(NO_PREVIEW.into())),
+        Kind::Folder | Kind::Pdf | Kind::Video | Kind::Audio => None,
+    };
+    update_facts(&path, stamp, |facts| facts.kind = Some(kind));
+    if ahead {
+        prepare_facts(services, &path, stamp, kind, pdf_px);
+    }
+    Prepared::Ready(Box::new(Loaded {
+        entry,
+        kind,
+        playable,
+        body,
+    }))
+}
+
+fn prepare_facts(
+    services: &Arc<crate::services::Services>,
+    path: &Path,
+    stamp: Stamp,
+    kind: Kind,
+    pdf_px: u32,
+) {
+    let facts = facts_at(path, stamp);
+    if kind == Kind::Pdf
+        && let Some(page) = claim_page(path, stamp)
+    {
+        draw_page(services, path, stamp, page, pdf_px);
+    }
+    if kind == Kind::Video && facts.poster.is_none() {
+        let poster = services.read_still(path, &services.config().thumbnails);
+        update_facts(path, stamp, |facts| facts.poster = poster);
+    }
+    let probed = matches!(kind, Kind::Image | Kind::Pdf | Kind::Video | Kind::Audio);
+    if probed && facts.info.is_none() {
+        let info = tally_core::thumbnails::media_info(path);
+        update_facts(path, stamp, |facts| facts.info = Some(info));
+    }
+}
+
+fn settle(ui: &mut Ui) {
+    let Some(glance) = &mut ui.glance else { return };
+    if glance.settled {
+        return;
+    }
+    let listed = glance.listed_path();
+    let found = match glance.ahead.ready.get(&listed) {
+        Some((stamp, found)) if *stamp == stamp_of(&glance.entry) => found.clone(),
+        _ => return,
+    };
+    match found {
+        Prepared::Skipped => {}
+        Prepared::Refused(error) => {
+            glance.settled = true;
+            glance.content = GlanceContent::Error(error);
+        }
+        Prepared::Ready(loaded) => {
+            glance.settled = true;
+            glance.member = (loaded.entry.path() != listed).then_some(listed);
+            glance.entry = loaded.entry.clone();
+            if let Some(body) = loaded.body {
+                glance.content = body.into();
+            }
+            show_preview(ui, loaded.entry, loaded.kind, loaded.playable);
+        }
+    }
+}
+
+fn show_preview(ui: &mut Ui, entry: Entry, kind: Kind, playable: bool) {
     let config = ui.services.config();
     let path = entry.path();
-    let kind = kind_of(&entry, Some(mime));
     let stamp = stamp_of(&entry);
-    update_facts(&path, stamp, |facts| facts.kind = Some(kind));
-
     match kind {
         Kind::Folder => {
             ui.services.request_folder_size(
@@ -307,13 +509,10 @@ fn show_preview(ui: &mut Ui, entry: Entry, mime: &str, playable: bool) {
             ensure_media(ui, &entry);
             ensure_pdf_page(ui, &entry, stamp);
         }
-        Kind::Video => {
-            if playable {
-                if let Some(glance) = &mut ui.glance {
-                    glance.content = GlanceContent::Video;
-                }
-                ensure_player(ui, &entry, false);
-                ensure_media(ui, &entry);
+        Kind::Video if playable => {
+            ensure_player(ui, &entry, false);
+            ensure_media(ui, &entry);
+            if facts_snapshot(&entry).poster.is_none() {
                 ui.services.request_thumbnail(
                     ui.id,
                     path,
@@ -321,53 +520,15 @@ fn show_preview(ui: &mut Ui, entry: Entry, mime: &str, playable: bool) {
                     &config.thumbnails,
                     (entry.size, entry.modified),
                 );
-            } else if let Some(glance) = &mut ui.glance {
-                glance.content = GlanceContent::Error(NO_PREVIEW.into());
             }
         }
-        Kind::Audio => {
-            if playable {
-                ensure_player(ui, &entry, true);
-                ensure_media(ui, &entry);
-            } else if let Some(glance) = &mut ui.glance {
-                glance.content = GlanceContent::Error(NO_PREVIEW.into());
-            }
-        }
-        Kind::Image => {
+        Kind::Audio if playable => {
+            ensure_player(ui, &entry, true);
             ensure_media(ui, &entry);
-            prepare_image(ui, &entry);
         }
-        Kind::Text => {
-            if ui
-                .glance
-                .as_ref()
-                .is_some_and(|glance| matches!(glance.content, GlanceContent::Loading))
-            {
-                ui.services.request_text(ui.id, path, TEXT_MAX_BYTES);
-            }
-        }
-        Kind::Other => {
-            if let Some(glance) = &mut ui.glance
-                && matches!(glance.content, GlanceContent::Loading)
-            {
-                glance.content = GlanceContent::Error(NO_PREVIEW.into());
-            }
-        }
+        Kind::Image => ensure_media(ui, &entry),
+        Kind::Video | Kind::Audio | Kind::Text | Kind::Other => {}
     }
-}
-
-pub fn on_text(ui: &mut Ui, path: &Path, result: Result<String, String>) {
-    let Some(glance) = &mut ui.glance else { return };
-    if glance.entry.path() != path || !matches!(glance.content, GlanceContent::Loading) {
-        return;
-    }
-    glance.content = match result {
-        Ok(text) if text_is_binary(&text) => GlanceContent::Error(BINARY_ERROR.into()),
-        Ok(text) => GlanceContent::Text {
-            content: text.into(),
-        },
-        Err(e) => GlanceContent::Error(e),
-    };
 }
 
 pub fn on_thumbnail(
@@ -427,16 +588,6 @@ fn pdf_px(window: [f32; 2]) -> u32 {
         .round() as u32
 }
 
-fn prepare_image(ui: &mut Ui, entry: &Entry) {
-    let loading = ui.glance.as_ref().is_some_and(|glance| {
-        glance.entry.path() == entry.path() && matches!(glance.content, GlanceContent::Loading)
-    });
-    if loading {
-        let px = preview_px(ui.window_size).round() as u32;
-        ui.services.request_picture(ui.id, entry.path(), px);
-    }
-}
-
 pub fn picture_problem(path: &Path, error: &str) -> String {
     if error.contains(crate::diagnostics::OS_ERROR) {
         crate::diagnostics::plain_cause(error)
@@ -445,17 +596,6 @@ pub fn picture_problem(path: &Path, error: &str) -> String {
     } else {
         PICTURE_ERROR.into()
     }
-}
-
-pub fn on_picture(ui: &mut Ui, path: &Path, result: Result<rune::Image, String>) {
-    let Some(glance) = &mut ui.glance else { return };
-    if glance.entry.path() != path {
-        return;
-    }
-    glance.content = match result {
-        Ok(image) => GlanceContent::Image { image },
-        Err(e) => GlanceContent::Error(e),
-    };
 }
 
 fn natural_size(info: Option<&MediaInfo>, shown: &rune::Image) -> [f32; 2] {
@@ -494,11 +634,11 @@ fn ensure_player(ui: &mut Ui, entry: &Entry, audio: bool) {
         move || {
             if audio {
                 let _ = player.state();
+            } else {
+                player.preload();
             }
             player.set_looping(false);
-            if !audio {
-                player.set_muted(true);
-            }
+            player.set_muted(false);
             player
         },
         move |ui, _, player| {
@@ -577,67 +717,79 @@ fn ensure_media(ui: &mut Ui, entry: &Entry) {
     });
 }
 
-fn ensure_pdf_page(ui: &mut Ui, entry: &Entry, stamp: Stamp) {
-    let facts = facts_snapshot(entry);
+fn claim_page(path: &Path, stamp: Stamp) -> Option<u32> {
+    let facts = facts_at(path, stamp);
     if facts.page_handle.is_some() || facts.page_pending {
-        return;
+        return None;
     }
-    let page = facts.pdf_page.max(1);
-    update_facts(&entry.path(), stamp, |facts| {
+    update_facts(path, stamp, |facts| {
         facts.page_error = None;
         facts.page_pending = true;
     });
-    let services = ui.services.clone();
+    Some(facts.pdf_page.max(1))
+}
+
+fn ensure_pdf_page(ui: &mut Ui, entry: &Entry, stamp: Stamp) {
     let path = entry.path();
-    let px = pdf_px(ui.window_size);
-    let settled = Settle {
-        path: path.clone(),
-        stamp,
-        clear: move |facts: &mut Facts| facts.page_pending &= facts.pdf_page != page,
+    let Some(page) = claim_page(&path, stamp) else {
+        return;
     };
+    let services = ui.services.clone();
+    let px = pdf_px(ui.window_size);
+    let settled = page_settled(&path, stamp, page);
     ui.services.newest(ui.id, Lane::Page, move || {
-        let settled = settled;
-        let rendered = crate::services::guarded(|| {
-            let result = render_pdf_page(&path, stamp, page, px);
-            let handle = result
-                .as_ref()
-                .ok()
-                .map(|page_path| services.images().file_scaled(page_path, px as f32, 1.0));
-            let mut shown = false;
-            update_facts(&path, stamp, |facts| {
-                if facts.pdf_page != page {
-                    return;
-                }
-                facts.page_pending = false;
-                match result {
-                    Ok(_) => {
-                        facts.page_handle = handle;
-                        shown = true;
-                        facts.page_error = None;
-                    }
-                    Err(e) => {
-                        facts.page_handle = None;
-                        facts.page_error = Some(e);
-                    }
-                }
-            });
-            if shown {
-                keep_page(&path);
-            }
-            services.wake();
-        });
-        if rendered.is_err() {
-            update_facts(&path, stamp, |facts| {
-                if facts.pdf_page == page {
-                    facts.page_pending = false;
-                    facts.page_error = Some(PDF_ERROR.into());
-                }
-            });
-            services.wake();
-        }
+        draw_page(&services, &path, stamp, page, px);
         drop(settled);
+        services.wake();
         let _ = render_pdf_page(&path, stamp, page + 1, px);
     });
+}
+
+fn page_settled(path: &Path, stamp: Stamp, page: u32) -> Settle<impl Fn(&mut Facts) + use<>> {
+    Settle {
+        path: path.to_path_buf(),
+        stamp,
+        clear: move |facts: &mut Facts| facts.page_pending &= facts.pdf_page != page,
+    }
+}
+
+fn draw_page(
+    services: &Arc<crate::services::Services>,
+    path: &Path,
+    stamp: Stamp,
+    page: u32,
+    px: u32,
+) {
+    let _settled = page_settled(path, stamp, page);
+    let drawn = crate::services::guarded(|| {
+        let page_path = render_pdf_page(path, stamp, page, px)?;
+        let image = services.images().file_scaled(&page_path, px as f32, 1.0);
+        let _ = image.wait();
+        Ok(image)
+    })
+    .unwrap_or_else(|_| Err(PDF_ERROR.into()));
+    let mut shown = false;
+    update_facts(path, stamp, |facts| {
+        if facts.pdf_page != page {
+            return;
+        }
+        facts.page_pending = false;
+        shown = drawn.is_ok();
+        match drawn {
+            Ok(image) => {
+                facts.page_handle = Some(image);
+                facts.page_error = None;
+            }
+            Err(error) => {
+                facts.page_handle = None;
+                facts.page_error = Some(error);
+            }
+        }
+    });
+    if shown {
+        keep_page(path);
+    }
+    services.wake();
 }
 
 fn pdf_page_step(ui: &mut Ui, delta: i32) -> bool {
@@ -676,7 +828,6 @@ fn toggle_player(ui: &mut Ui) {
     if player.is_playing() {
         player.pause();
     } else {
-        player.set_muted(false);
         player.play();
     }
 }
@@ -703,21 +854,26 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
             let thumb = (facts.pdf_page.max(1) == 1)
                 .then(|| pane_thumb(s, entry))
                 .flatten();
-            framed(pdf_card(k, &facts, window, thumb), pdf_key)
+            framed(pdf_card(k, glance, &facts, window, thumb), pdf_key)
         }
-        Kind::Video => framed(video_card(s, k, entry, &facts, window), player_key),
-        Kind::Audio => framed(audio_card(s, k, entry, &facts), player_key),
+        Kind::Video => framed(video_card(s, k, glance, &facts, window), player_key),
+        Kind::Audio => framed(audio_card(s, k, glance, &facts), player_key),
         Kind::Image => image_view(s, k, chrome, glance, &facts, window),
         Kind::Text => match &glance.content {
             GlanceContent::Text { content } => framed(text_card(k, content, window), gallery_key),
             GlanceContent::Error(message) => framed(error_card(k, message.clone()), gallery_key),
-            _ => framed(spinner_card(k, "Loading file", 360.0, 200.0), gallery_key),
+            _ => framed(
+                spinner_card(k, glance.opened, "Loading file", 360.0, 200.0),
+                gallery_key,
+            ),
         },
         Kind::Other => {
             let body = match &glance.content {
                 GlanceContent::Text { content } => text_card(k, content, window),
                 GlanceContent::Error(message) => error_card(k, message.clone()),
-                GlanceContent::Loading => spinner_card(k, "Loading preview", 360.0, 220.0),
+                GlanceContent::Loading => {
+                    spinner_card(k, glance.opened, "Loading preview", 360.0, 220.0)
+                }
                 _ => {
                     if let Some(poster) = facts.poster.clone() {
                         let image = keep_image(s.services.as_ref(), &poster, 640.0);
@@ -766,7 +922,15 @@ fn image_view(
     let image = match &glance.content {
         GlanceContent::Image { image, .. } => image,
         GlanceContent::Error(message) => return framed(error_card(k, message.clone())),
-        _ => return framed(spinner_card(k, "Loading image", 360.0, 220.0)),
+        _ => {
+            return framed(spinner_card(
+                k,
+                glance.opened,
+                "Loading image",
+                360.0,
+                220.0,
+            ));
+        }
     };
     if image.error().is_some() {
         return framed(error_card(k, PICTURE_ERROR.into()));
@@ -776,7 +940,13 @@ fn image_view(
     } else if let Some(thumb) = pane_thumb(s, &glance.entry) {
         thumb
     } else {
-        return framed(spinner_card(k, "Loading image", 360.0, 220.0));
+        return framed(spinner_card(
+            k,
+            glance.opened,
+            "Loading image",
+            360.0,
+            220.0,
+        ));
     };
     let size = natural_size(facts.info.as_ref(), shown);
     let body = el()
@@ -859,7 +1029,7 @@ fn open_pill(k: &Kit, s: &Ui, media: bool) -> El {
     } else {
         ("Open", "Open with the default app")
     };
-    let button = Button::new(label).variant(ButtonVariant::Submit).help(help);
+    let button = Button::new(label).variant(ButtonVariant::Ghost).help(help);
     let button = if media {
         button
     } else {
@@ -942,15 +1112,13 @@ pub fn step(ui: &mut Ui, delta: isize) {
         return;
     };
     ui.pane_mut().select_only(entry.path());
-    ui.glance = Some(Glance {
-        entry,
-        index: next,
-        zoom: ImageZoom::new(),
-        content: GlanceContent::Loading,
-        player: None,
-        playhead: Default::default(),
-        member: None,
-    });
+    let mut ahead = ui
+        .glance
+        .take()
+        .map(|glance| glance.ahead)
+        .unwrap_or_default();
+    ahead.backward = delta < 0;
+    ui.glance = Some(Glance::new(entry, next, ahead));
     request_preview(ui);
 }
 
@@ -1102,7 +1270,13 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
     card
 }
 
-fn pdf_card(k: &Kit, facts: &Facts, window: [f32; 2], thumb: Option<&rune::Image>) -> El {
+fn pdf_card(
+    k: &Kit,
+    glance: &Glance,
+    facts: &Facts,
+    window: [f32; 2],
+    thumb: Option<&rune::Image>,
+) -> El {
     if let Some(error) = &facts.page_error {
         return error_card(k, error.clone());
     }
@@ -1115,7 +1289,7 @@ fn pdf_card(k: &Kit, facts: &Facts, window: [f32; 2], thumb: Option<&rune::Image
         _ => thumb,
     };
     let Some(shown) = shown else {
-        return spinner_card(k, "Loading page", 420.0, 360.0);
+        return spinner_card(k, glance.opened, "Loading page", 420.0, 360.0);
     };
     let pages = facts.info.as_ref().and_then(|info| info.pages).unwrap_or(0);
     let mut body = col().w(width).gap(8.0).items_center();
@@ -1142,41 +1316,89 @@ fn pdf_card(k: &Kit, facts: &Facts, window: [f32; 2], thumb: Option<&rune::Image
     body
 }
 
-fn player_controls(k: &Kit, player: &Player, info: Option<&MediaInfo>) -> El {
+fn player_kit(k: &Kit) -> Kit {
+    let mut lifted = k.clone();
+    lifted.c.layer_03 = k.c.icon_faint;
+    if !k.dark {
+        lifted.c.border_base = k.c.icon_muted;
+    }
+    lifted
+}
+
+fn clock(k: &Kit, seconds: f64) -> El {
+    text(format_duration(seconds))
+        .font(k.ty.text_small.features("'tnum' 1"))
+        .color(k.c.text_base)
+}
+
+fn player_controls(k: &Kit, player: Option<&Player>, info: Option<&MediaInfo>) -> El {
     let duration = player
-        .duration()
+        .and_then(Player::duration)
         .or_else(|| info?.duration)
         .filter(|seconds| *seconds > 0.0);
-    let time = player.time();
-    let label = match duration {
-        None if player.is_playing() && player.state() == PlayerState::Loading => "Loading…".into(),
-        Some(duration) => format!("{} / {}", format_duration(time), format_duration(duration)),
-        None => format_duration(time),
-    };
-    let button = row()
-        .gap(10.0)
+    let time = player.map_or(0.0, Player::time);
+    let playing = player.is_some_and(Player::is_playing);
+    let muted = player.is_some_and(Player::muted);
+    let silent = player.and_then(Player::has_sound) == Some(false);
+    let whole = duration.unwrap_or(1.0);
+    row()
+        .key("glance-controls")
+        .w_full()
+        .gap(GAP_CONTROLS)
         .items_center()
         .child(
-            Button::new(if player.is_playing() { "Pause" } else { "Play" })
-                .variant(ButtonVariant::Ghost)
-                .on_press(toggle_player)
-                .build(k)
-                .press_scale(crate::view::PRESS_SCALE),
+            IconButton::new(if playing {
+                &lucide::PAUSE
+            } else {
+                &lucide::PLAY
+            })
+            .variant(IconButtonVariant::Ghost)
+            .help(if playing { "Pause" } else { "Play" })
+            .shortcut("Return")
+            .disabled(player.is_none())
+            .on_press(toggle_player)
+            .build(k)
+            .press_scale(crate::view::PRESS_SCALE)
+            .focusable(false),
         )
-        .child(text(label).font(k.ty.text_small).color(k.c.text_muted));
-    let mut controls = col().w_full().gap(8.0);
-    if let Some(duration) = duration {
-        controls = controls.child(
-            Slider::new("glance-seek", time.min(duration) as f32)
+        .child(clock(k, time))
+        .child(
+            Slider::new("glance-seek", time.min(whole) as f32)
                 .label("Position")
                 .hide_label()
-                .range(0.0..=duration as f32)
+                .range(0.0..=whole as f32)
+                .disabled(player.is_none() || duration.is_none())
                 .on_change(|s: &mut Ui, seconds, _| seek(s, seconds))
-                .build(k)
-                .w_full(),
-        );
+                .fill()
+                .build(&player_kit(k))
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .children(duration.map(|duration| clock(k, duration)))
+        .child(
+            IconButton::new(if muted || silent {
+                &lucide::VOLUME_X
+            } else {
+                &lucide::VOLUME_2
+            })
+            .variant(IconButtonVariant::Ghost)
+            .help(match (silent, muted) {
+                (true, _) => "No sound",
+                (false, true) => "Unmute",
+                (false, false) => "Mute",
+            })
+            .disabled(player.is_none() || silent)
+            .on_press(toggle_sound)
+            .build(k)
+            .press_scale(crate::view::PRESS_SCALE)
+            .focusable(false),
+        )
+}
+
+fn toggle_sound(ui: &mut Ui) {
+    if let Some(player) = ui.glance.as_ref().and_then(|glance| glance.player.as_ref()) {
+        player.set_muted(!player.muted());
     }
-    controls.child(button)
 }
 
 fn seek(ui: &mut Ui, seconds: f32) {
@@ -1189,6 +1411,12 @@ pub fn poll(ui: &mut Ui, tx: &mut Tx) -> bool {
     let Some(glance) = &mut ui.glance else {
         return false;
     };
+    if let Some(wait) = SPINNER_AFTER.checked_sub(glance.opened.elapsed()) {
+        tx.wake_after(wait);
+    } else if !glance.playhead.late {
+        glance.playhead.late = true;
+        return true;
+    }
     let Some(player) = &glance.player else {
         return false;
     };
@@ -1200,101 +1428,84 @@ pub fn poll(ui: &mut Ui, tx: &mut Tx) -> bool {
         playing: player.is_playing(),
         loading: player.state() == PlayerState::Loading,
         failed: matches!(player.state(), PlayerState::Failed(_)),
+        late: glance.playhead.late,
     };
     std::mem::replace(&mut glance.playhead, playhead) != playhead
 }
 
-fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -> El {
-    if let Some(GlanceContent::Error(message)) = s.glance.as_ref().map(|glance| &glance.content) {
+fn video_size(player: Option<&Player>, info: Option<&MediaInfo>, window: [f32; 2]) -> [f32; 2] {
+    let (w, h) = player
+        .and_then(Player::natural_size)
+        .or_else(|| info?.width.zip(info?.height))
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .unwrap_or(VIDEO_SHAPE);
+    let room = [
+        (window[0] - 2.0 * CARD_MARGIN).min(VIDEO_MAX_W),
+        VIDEO_MIN_H.max(window[1] * VIDEO_MAX_SHARE),
+    ];
+    let scale = (room[0] / w as f32).min(room[1] / h as f32);
+    [w as f32 * scale, h as f32 * scale]
+}
+
+fn video_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts, window: [f32; 2]) -> El {
+    if let GlanceContent::Error(message) = &glance.content {
         return error_card(k, message.clone());
     }
-    let Some(player) = s.glance.as_ref().and_then(|glance| glance.player.as_ref()) else {
-        return spinner_card(k, "Loading video", 420.0, 260.0);
+    let player = glance.player.as_ref();
+    let [width, height] = video_size(player, facts.info.as_ref(), window);
+    let bar = width.max(card_width(PLAYER_MIN_W));
+    let still = video_still(
+        s,
+        k,
+        el().key("glance-video")
+            .w(width)
+            .h(height)
+            .radius(k.radius.md)
+            .clip_rounded(k.radius.md),
+        facts.poster.as_deref(),
+        pane_thumb(s, &glance.entry),
+        width,
+    );
+    let body = col().w(bar).gap(GAP_NOTES).items_center();
+    let failure = player.and_then(|player| match player.state() {
+        PlayerState::Failed(error) => Some(playback_note(&error)),
+        _ => None,
+    });
+    let (frame, bar) = match (failure, player) {
+        (Some(note), _) => (
+            still,
+            text(note)
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .max_lines(2),
+        ),
+        (None, Some(player)) => (
+            still.on_press(toggle_player).child(
+                el().absolute(0.0, 0.0)
+                    .w(width)
+                    .h(height)
+                    .video(player, SurfaceFit::Fit),
+            ),
+            player_controls(k, Some(player), facts.info.as_ref()),
+        ),
+        (None, None) => (still, player_controls(k, None, facts.info.as_ref())),
     };
-    let width = (window[0] * 0.7).clamp(320.0, VIDEO_MAX_W);
-    let (nw, nh) = player
-        .natural_size()
-        .or_else(|| {
-            facts
-                .info
-                .as_ref()
-                .and_then(|info| match (info.width, info.height) {
-                    (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
-                    _ => None,
-                })
-        })
-        .unwrap_or((16, 9));
-    let height = (width * nh as f32 / nw.max(1) as f32)
-        .clamp(VIDEO_MIN_H, VIDEO_MIN_H.max(window[1] * VIDEO_MAX_SHARE));
-    let state = player.state();
-    let failed = matches!(state, PlayerState::Failed(_));
-    let poster = facts.poster.clone();
-    let pane_thumb = s
-        .pane()
-        .thumbnails
-        .get(&entry.path())
-        .and_then(|image| image.as_ref());
-    let mut body = col().w(width).gap(10.0);
-    let frame = el()
-        .key("glance-video")
-        .w(width)
-        .h(height)
-        .radius(k.radius.md)
-        .clip_rounded(k.radius.md);
-    let mut notes = col().w_full().gap(GAP_NOTES);
-    if failed {
-        body = body.child(video_still(
-            s,
-            k,
-            &frame,
-            poster.as_deref(),
-            pane_thumb,
-            width,
-        ));
-        if let PlayerState::Failed(error) = &state {
-            notes = notes.child(
-                text(playback_note(error))
-                    .font(k.ty.text_small)
-                    .color(k.c.text_muted)
-                    .max_lines(2),
-            );
-        }
-    } else {
-        body = body.child(frame.on_press(toggle_player).video(player, SurfaceFit::Fit));
-        notes = notes.child(player_controls(k, player, facts.info.as_ref()));
-    }
-    if let Some(info) = &facts.info {
-        let mut details = vec![entry.known_type_label().unwrap_or_default()];
-        if let Some(codec) = &info.codec {
-            details.push(codec.to_ascii_uppercase());
-        }
-        if let (Some(w), Some(h)) = (info.width, info.height) {
-            details.push(format!("{w} × {h}"));
-        }
-        notes = notes.child(
-            text(details.join(" · "))
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted),
-        );
-    }
-    body.child(
+    body.child(frame).child(
         pill(k, "glance-player")
             .w_full()
-            .px(TITLE_PAD_X)
-            .py(TITLE_PAD_Y)
-            .child(notes),
+            .px(PLAYER_PAD_X)
+            .child(bar),
     )
 }
 
 fn video_still(
     s: &Ui,
     k: &Kit,
-    frame: &El,
+    frame: El,
     poster: Option<&Path>,
     pane_thumb: Option<&rune::Image>,
     width: f32,
 ) -> El {
-    let frame = frame.to_owned();
     if let Some(image) = pane_thumb {
         return frame.pixels_fit(image.pixels(), SurfaceFit::Fit);
     }
@@ -1303,9 +1514,9 @@ fn video_still(
         return frame.pixels_fit(image.pixels(), SurfaceFit::Fit);
     }
     frame
-        .fill(k.c.layer_01)
+        .fill(rune::Color::BLACK)
         .center()
-        .child(rune::icon(&lucide::VIDEO, 48.0))
+        .child(rune::icon(&lucide::VIDEO, 48.0).color(k.c.icon_faint))
 }
 
 fn image_codec(codec: &str) -> bool {
@@ -1333,10 +1544,11 @@ fn playback_note(error: &str) -> String {
     }
 }
 
-fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
-    if let Some(GlanceContent::Error(message)) = s.glance.as_ref().map(|glance| &glance.content) {
+fn audio_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts) -> El {
+    if let GlanceContent::Error(message) = &glance.content {
         return error_card(k, message.clone());
     }
+    let entry = &glance.entry;
     let info = facts.info.as_ref();
     let title = info
         .and_then(|info| info.title.clone())
@@ -1362,11 +1574,10 @@ fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
             .center()
             .child(rune::icon(&lucide::MUSIC, 54.0)),
     };
-    let player = s.glance.as_ref().and_then(|glance| glance.player.as_ref());
+    let player = glance.player.as_ref();
     let state = player.map(|player| player.state());
-    let failed = matches!(state, Some(PlayerState::Failed(_)));
     let mut body = col()
-        .w(380.0)
+        .w(card_width(PLAYER_MIN_W))
         .padding(20.0)
         .gap(14.0)
         .radius(k.radius.lg)
@@ -1387,21 +1598,16 @@ fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
                 .color(k.c.text_muted)
                 .max_lines(1),
         );
-    if let Some(player) = player {
-        if failed {
-            if let Some(PlayerState::Failed(error)) = &state {
-                body = body.child(
-                    text(audio_note(error))
-                        .font(k.ty.text_small)
-                        .color(k.c.text_muted)
-                        .max_lines(2)
-                        .center(),
-                );
-            }
-        } else {
-            body = body.child(player_controls(k, player, info));
-        }
-    }
+    body = match &state {
+        Some(PlayerState::Failed(error)) => body.child(
+            text(audio_note(error))
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .max_lines(2)
+                .center(),
+        ),
+        _ => body.child(player_controls(k, player, info)),
+    };
     if let Some(info) = info {
         let mut details = Vec::new();
         if let Some(codec) = &info.codec
@@ -1456,7 +1662,10 @@ fn card_width(wanted: f32) -> f32 {
     wanted.min(window_size()[0] - 2.0 * CARD_MARGIN)
 }
 
-fn spinner_card(k: &Kit, label: &str, width: f32, height: f32) -> El {
+fn spinner_card(k: &Kit, since: Instant, label: &str, width: f32, height: f32) -> El {
+    if since.elapsed() < SPINNER_AFTER {
+        return el().w(card_width(width)).h(height);
+    }
     col()
         .w(card_width(width))
         .h(height)

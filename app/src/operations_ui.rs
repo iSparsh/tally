@@ -2,39 +2,41 @@ use std::time::{Duration, Instant};
 
 use rune::{Cursor, El, Icon, ScrollSpec, col, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, Kit, Placement,
-    Popover, Progress, Toast,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, Kit, Loader,
+    Placement, Popover, Progress, ProgressCircle, Toast,
 };
 use tally_core::entry::format_size;
 use tally_core::journal::{Kind, Unfinished};
 use tally_core::operations::{Conflict, OpReport};
 
 use crate::actions;
-use crate::depth;
 use crate::diagnostics::shown_name;
 use crate::lucide;
 use crate::services::JobView;
-use crate::state::{OperationsAnchor, Ui};
+use crate::state::Ui;
 
-pub const TOOLBAR_POPOVER_KEY: &str = "operations-toolbar";
-pub const SIDEBAR_POPOVER_KEY: &str = "operations-sidebar";
+const POPOVER_KEY: &str = "operations";
 
 const OPERATIONS_WIDTH: f32 = 360.0;
-const OPERATIONS_LIST_MAX: f32 = 280.0;
+const OPERATIONS_LIST_MAX: f32 = 400.0;
 const OPERATIONS_GAP: f32 = 8.0;
 const OPERATIONS_PADDING: f32 = 12.0;
 const JOB_LIST_GAP: f32 = 8.0;
 const JOB_ROW_GAP: f32 = 4.0;
-const SIDEBAR_CARD_PAD: f32 = 8.0;
-const SIDEBAR_CARD_GAP: f32 = 4.0;
-const SIDEBAR_HEADER_GAP: f32 = 8.0;
-const SIDEBAR_ICON_SIZE: f32 = 14.0;
+const ICON_GAP: f32 = 8.0;
+const ICON_SIZE: f32 = 14.0;
+const TRIGGER_HEIGHT: f32 = 28.0;
+const TRIGGER_PAD: f32 = 8.0;
+const TRIGGER_GAP: f32 = 6.0;
+const RING_SIZE: f32 = 16.0;
+const RING_WIDTH: f32 = 2.0;
 const SHOWN_AFTER: Duration = Duration::from_millis(400);
 const LINGER: Duration = Duration::from_secs(4);
 const PACE_EVERY: Duration = Duration::from_millis(500);
 const PACE_WEIGHT: f64 = 0.3;
 const PACE_SAMPLES: u32 = 4;
 const STALLED_AFTER: Duration = Duration::from_secs(8);
+const TITLE: &str = "File Operations";
 const SEE_PROGRESS: &str = "Open Tally to see progress";
 const UNFINISHED_SHOWN: usize = 2;
 const CANCELLED_LEAD: &str = "Cancelled · ";
@@ -96,7 +98,16 @@ impl JobView {
         let long = self
             .started
             .is_none_or(|started| self.ended.unwrap_or_else(Instant::now) - started >= SHOWN_AFTER);
-        long && (self.running || self.ended.is_some_and(|ended| ended.elapsed() < LINGER))
+        let unseen = self.failed() && !self.seen;
+        unseen || long && (self.running || self.ended.is_some_and(|ended| ended.elapsed() < LINGER))
+    }
+
+    fn failed(&self) -> bool {
+        !self.running
+            && self
+                .report
+                .as_ref()
+                .is_some_and(|report| !report.failed.is_empty())
     }
 
     fn stalled(&self) -> bool {
@@ -125,6 +136,11 @@ impl JobView {
 }
 
 pub fn poll(s: &mut Ui, tx: &mut rune::Tx) -> bool {
+    if s.operations_open {
+        for job in s.jobs.iter_mut().filter(|job| !job.running) {
+            job.seen = true;
+        }
+    }
     let next = s.jobs.iter().filter_map(JobView::changes_in).min();
     if let Some(next) = next {
         tx.wake_after(next);
@@ -315,7 +331,7 @@ fn waiting_for(job: &JobView) -> String {
     }
 }
 
-fn sidebar_detail(job: &JobView, phase: JobPhase) -> Option<String> {
+fn progress_detail(job: &JobView, phase: JobPhase) -> Option<String> {
     let current = current_item_name(job);
     let p = &job.progress;
     let moving = matches!(phase, JobPhase::Running { .. } | JobPhase::Preparing);
@@ -354,7 +370,6 @@ fn sidebar_detail(job: &JobView, phase: JobPhase) -> Option<String> {
 }
 
 struct IndicatorModel {
-    icon: &'static Icon,
     title: String,
     status: String,
     detail: Option<String>,
@@ -362,6 +377,16 @@ struct IndicatorModel {
     a11y_label: String,
     failed: bool,
     stopped: bool,
+    finished: bool,
+}
+
+impl IndicatorModel {
+    fn help(&self) -> String {
+        match &self.detail {
+            Some(detail) => format!("{} · {detail}", self.title),
+            None => self.title.clone(),
+        }
+    }
 }
 
 fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
@@ -371,29 +396,20 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
         .filter(|job| job.running && job.shown())
         .collect();
     if active.is_empty() {
-        let inspected = s.operations_open && s.operations_anchor == OperationsAnchor::Sidebar;
-        let latest = s
-            .jobs
-            .iter()
-            .rfind(|job| job.shown())
-            .or_else(|| s.jobs.last().filter(|_| inspected))?;
+        let latest = s.jobs.iter().rfind(|job| job.shown())?;
         let phase = job_phase(latest, false);
         let status = compact_status(phase);
         let title = latest.label.clone();
         let a11y_label = format!("{title}, {status}");
         return Some(IndicatorModel {
-            icon: if phase == JobPhase::Completed {
-                &lucide::CHECK
-            } else {
-                job_icon(&latest.label)
-            },
             title,
             status,
-            detail: sidebar_detail(latest, phase),
+            detail: progress_detail(latest, phase),
             bar_value: progress_bar_value(phase),
             a11y_label,
             failed: matches!(phase, JobPhase::Failed { .. }),
             stopped: phase == JobPhase::Cancelled,
+            finished: phase == JobPhase::Completed,
         });
     }
     if active.len() == 1 {
@@ -403,21 +419,22 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
         let status = compact_status(phase);
         let a11y_label = format!("{title}, {status}");
         return Some(IndicatorModel {
-            icon: job_icon(&job.label),
             title,
             status,
-            detail: sidebar_detail(job, phase),
+            detail: progress_detail(job, phase),
             bar_value: progress_bar_value(phase),
             a11y_label,
             failed: false,
             stopped: false,
+            finished: false,
         });
     }
     let queued = active.iter().filter(|job| job.queued).count();
     let current = active
         .iter()
         .copied()
-        .find(|job| !job.queued)
+        .find(|job| !job.queued && !job.paused)
+        .or_else(|| active.iter().copied().find(|job| !job.queued))
         .unwrap_or(active[0]);
     let phase = job_phase(current, s.cancelling_jobs.contains(&current.id));
     let status = compact_status(phase);
@@ -425,12 +442,11 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
     let detail = if queued > 0 && queued < active.len() {
         Some(format!("{} · {queued} queued", current.label))
     } else {
-        sidebar_detail(current, phase)
+        progress_detail(current, phase)
     };
     let title = format!("{} operations", active.len());
     let a11y_label = format!("{title}, {status}");
     Some(IndicatorModel {
-        icon: &lucide::LIST_CHECKS,
         title,
         status,
         detail,
@@ -438,119 +454,77 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
         a11y_label,
         failed: false,
         stopped: false,
+        finished: false,
     })
 }
 
-pub fn sidebar_indicator(s: &Ui, k: &Kit) -> Option<El> {
-    let model = build_indicator_model(s)?;
-    let open = s.operations_open && s.operations_anchor == OperationsAnchor::Sidebar;
-    let icon_color = if model.failed {
-        k.c.danger.icon
-    } else {
-        k.c.icon_base
-    };
-    let surface_fill = if open {
-        if k.dark { k.c.layer_02 } else { k.c.layer_01 }
-    } else if k.dark {
-        k.c.layer_01
-    } else {
-        k.c.bg_base
-    };
-    let mut card =
-        col()
-            .key("sidebar-operations-card")
-            .role("button")
-            .label(model.a11y_label)
-            .focusable(true)
-            .press_on_return()
-            .w_full()
-            .padding(SIDEBAR_CARD_PAD)
-            .gap(SIDEBAR_CARD_GAP)
-            .radius(k.radius.md)
-            .fill(surface_fill)
-            .hover(k.c.hover)
-            .cursor(Cursor::Pointer)
-            .help("Inspect active file operations")
-            .on_press(|s: &mut Ui| {
-                if s.operations_open && s.operations_anchor == OperationsAnchor::Sidebar {
-                    s.operations_open = false;
-                } else {
-                    s.operations_anchor = OperationsAnchor::Sidebar;
-                    s.operations_open = true;
-                }
-            })
-            .child(
-                row()
-                    .w_full()
-                    .gap(SIDEBAR_HEADER_GAP)
-                    .items_center()
-                    .child(rune::icon(model.icon, SIDEBAR_ICON_SIZE).color(icon_color))
-                    .child(
-                        text(model.title.clone())
-                            .font(k.ty.text_small_medium)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    )
-                    .child(text(model.status.clone()).font(k.ty.text_xsmall).color(
-                        if model.failed {
-                            k.c.danger.fg
-                        } else {
-                            k.c.text_muted
-                        },
-                    )),
-            );
-    if !model.stopped {
-        card = card.child(
-            Progress::new(model.bar_value)
-                .value_text(model.status)
-                .build(k)
-                .label(model.title),
-        );
-    }
-    if let Some(detail) = model.detail {
-        card = card.child(
-            text(detail)
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_faint)
-                .truncate_middle()
-                .w_full()
-                .min_w(0.0),
-        );
-    }
-    let card = k.focus_ring(depth::raised(k, card), 2.0, 2.0);
-    Some(
-        Popover::new(SIDEBAR_POPOVER_KEY)
-            .trigger(card)
-            .open(open)
-            .build_trigger(k),
-    )
+pub fn active(s: &Ui) -> bool {
+    s.operations_open || s.jobs.iter().any(JobView::shown)
 }
 
-pub fn tracker(s: &Ui, k: &Kit) -> Option<El> {
-    let model = build_indicator_model(s)?;
-    let color = if model.failed {
-        k.c.danger.icon
-    } else {
-        k.c.icon_base
+pub fn toggle(s: &mut Ui) {
+    s.operations_open = !s.operations_open;
+}
+
+pub fn trigger(s: &Ui, k: &Kit) -> El {
+    let model = build_indicator_model(s);
+    let mark = |icon, color| rune::icon(icon, ICON_SIZE).color(color);
+    let lead = match &model {
+        None => mark(&lucide::LIST_CHECKS, k.c.icon_base),
+        Some(model) if model.failed => mark(&lucide::CIRCLE_X, k.c.danger.icon),
+        Some(model) if model.finished => mark(&lucide::CHECK, k.c.icon_base),
+        Some(model) if model.stopped => mark(&lucide::X, k.c.icon_base),
+        Some(model) => match model.bar_value {
+            Some(value) => ProgressCircle::new(value)
+                .size(RING_SIZE)
+                .thickness(RING_WIDTH)
+                .color(k.c.icon_base)
+                .track_color(k.c.icon_faint)
+                .build(k),
+            None => Loader::new().size(RING_SIZE).build(k),
+        },
     };
-    let status = match model.detail {
-        Some(detail) => format!("{} · {detail}", model.status),
-        None => model.status,
-    };
-    let mut toast = Toast::new("operation-tracker", model.title)
-        .description(status)
-        .lead(rune::icon(model.icon, SIDEBAR_ICON_SIZE).color(color))
-        .action(k, "Show", true, |s: &mut Ui, _| {
-            s.operations_anchor = OperationsAnchor::Toolbar;
-            s.operations_open = true;
-        });
-    if let Some(fraction) = model.bar_value {
-        toast = toast.progress(fraction);
+    let label = model
+        .as_ref()
+        .map_or_else(|| TITLE.into(), |model| model.a11y_label.clone());
+    let help = model
+        .as_ref()
+        .map_or_else(|| TITLE.into(), IndicatorModel::help);
+    let mut button = row()
+        .key("operations-button")
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .h(TRIGGER_HEIGHT)
+        .px(TRIGGER_PAD)
+        .gap(TRIGGER_GAP)
+        .items_center()
+        .radius(k.radius.md)
+        .hover(k.c.hover)
+        .cursor(Cursor::Pointer)
+        .help(help)
+        .press_scale(crate::view::PRESS_SCALE)
+        .on_press(toggle)
+        .child(lead);
+    if s.operations_open {
+        button = button.fill(k.c.pressed);
     }
-    Some(toast.build(k))
+    if let Some(model) = model {
+        button = button.child(
+            text(model.status)
+                .font(k.ty.text_small.features("'tnum' 1"))
+                .color(if model.failed {
+                    k.c.danger.fg
+                } else {
+                    k.c.text_base
+                }),
+        );
+    }
+    Popover::new(POPOVER_KEY)
+        .trigger(k.focus_ring(button, 2.0, 2.0))
+        .open(s.operations_open)
+        .build_trigger(k)
 }
 
 pub fn broken_settings(s: &Ui, k: &Kit) -> Option<El> {
@@ -558,7 +532,7 @@ pub fn broken_settings(s: &Ui, k: &Kit) -> Option<El> {
     Some(
         Toast::new("broken-settings", "Settings file has a mistake")
             .description(error)
-            .lead(rune::icon(&lucide::CIRCLE_X, SIDEBAR_ICON_SIZE).color(k.c.danger.icon))
+            .lead(rune::icon(&lucide::CIRCLE_X, ICON_SIZE).color(k.c.danger.icon))
             .action(k, "Open File", true, |s: &mut Ui, _| {
                 let path = tally_core::config::Config::path();
                 actions::open_entry(s, path, Default::default());
@@ -582,7 +556,7 @@ pub fn unfinished(s: &Ui, k: &Kit) -> Vec<El> {
                 format!("{label} didn’t finish"),
             )
             .description(unfinished_detail(record))
-            .lead(rune::icon(&lucide::HISTORY, SIDEBAR_ICON_SIZE).color(k.c.warning.icon))
+            .lead(rune::icon(&lucide::HISTORY, ICON_SIZE).color(k.c.warning.icon))
             .on_close(move |s: &mut Ui| {
                 if index < s.unfinished.len() {
                     actions::dismiss_unfinished(s, index);
@@ -677,14 +651,6 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     if !s.operations_open {
         return;
     }
-    let sidebar_has_anchor =
-        s.sidebar_open && s.chooser.is_none() && build_indicator_model(s).is_some();
-    let (popover_key, placement) = match s.operations_anchor {
-        OperationsAnchor::Sidebar if sidebar_has_anchor => {
-            (SIDEBAR_POPOVER_KEY, Placement::TopStart)
-        }
-        _ => (TOOLBAR_POPOVER_KEY, Placement::BottomEnd),
-    };
     let mut body = col().w_full().gap(OPERATIONS_GAP);
     if s.jobs.is_empty() {
         body = body.child(
@@ -695,7 +661,7 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     }
     let mut job_list = col()
         .role("list")
-        .label("File operations")
+        .label(TITLE)
         .w_full()
         .gap(JOB_LIST_GAP)
         .max_h(OPERATIONS_LIST_MAX)
@@ -730,18 +696,18 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     .items_center()
                     .child(
                         row()
-                            .gap(SIDEBAR_HEADER_GAP)
+                            .gap(ICON_GAP)
                             .items_center()
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)
-                            .child(rune::icon(job_icon(&job.label), SIDEBAR_ICON_SIZE).color(
-                                if failed {
+                            .child(
+                                rune::icon(job_icon(&job.label), ICON_SIZE).color(if failed {
                                     k.c.danger.icon
                                 } else {
                                     k.c.icon_muted
-                                },
-                            ))
+                                }),
+                            )
                             .child(
                                 text(job.label.clone())
                                     .font(k.ty.text_small_medium)
@@ -753,7 +719,7 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     )
                     .child(phase_status(k, phase, summary.clone())),
             );
-        if phase != JobPhase::Cancelled && (!failed || job.diagnostic.is_none()) {
+        if running {
             item = item.child(
                 Progress::new(bar_value)
                     .value_text(summary)
@@ -846,10 +812,10 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         job_list = job_list.child(item);
     }
     body = body.child(job_list);
-    Popover::new(popover_key)
+    Popover::new(POPOVER_KEY)
         .open(true)
-        .title("File Operations")
-        .placement(placement)
+        .title(TITLE)
+        .placement(Placement::BottomEnd)
         .width(OPERATIONS_WIDTH)
         .padding(OPERATIONS_PADDING)
         .on_close(|s: &mut Ui| s.operations_open = false)
@@ -1087,7 +1053,6 @@ mod tests {
             Some("alpha\\nbeta.txt")
         );
         ui.operations_open = true;
-        ui.operations_anchor = OperationsAnchor::Sidebar;
 
         let mut rt = rune::Runtime::new(
             ui,

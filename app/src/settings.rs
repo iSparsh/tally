@@ -13,8 +13,7 @@ use rune_kit::{
 
 use tally_core::config::{
     ActivationMode, ColorScheme, Config, DateFormat, Density, DropAction, FilenameTruncation,
-    IconTheme, OperationsButton, PaletteSearch, ThumbnailPolicy, TimeFormat, ToolbarItem,
-    TypingMode, ViewMode,
+    IconTheme, PaletteSearch, ThumbnailPolicy, TimeFormat, ToolbarItem, TypingMode, ViewMode,
 };
 use tally_core::entry::{GroupKey, SortKey};
 
@@ -903,30 +902,6 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 .update_config(|c| c.appearance.show_window_close = !c.appearance.show_window_close)
         },
     );
-    p.choice(
-        "Operations button",
-        "When the background activity button appears.",
-        SegmentedControl::new(
-            &["Always", "Busy", "Never"],
-            Some(match c.operations_button {
-                OperationsButton::Always => 0,
-                OperationsButton::Busy => 1,
-                OperationsButton::Never => 2,
-            }),
-        )
-        .fit()
-        .on_pick(|s: &mut Ui, i, _| {
-            s.services.update_config(move |c| {
-                c.appearance.operations_button = match i {
-                    0 => OperationsButton::Always,
-                    1 => OperationsButton::Busy,
-                    _ => OperationsButton::Never,
-                }
-            })
-        })
-        .build(segment_kit(k)),
-    );
-
     p.section("Toolbar");
     p.toggle(
         "Sidebar button",
@@ -1055,7 +1030,6 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             ToolbarItem::EmptyTrash => "Empty Trash",
             ToolbarItem::Sort => "Sort",
             ToolbarItem::View => "View",
-            ToolbarItem::Operations => "Operations",
             ToolbarItem::Menu => "Menu",
             ToolbarItem::Preview => "Preview",
         };

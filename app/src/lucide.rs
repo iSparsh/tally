@@ -232,6 +232,15 @@ pub static FOLDER_SEARCH: Icon = Icon::svg(
     "lucide-folder-search",
     include_str!("../assets/lucide/folder-search.svg"),
 );
+pub static PAUSE: Icon = Icon::svg("lucide-pause", include_str!("../assets/lucide/pause.svg"));
+pub static VOLUME_2: Icon = Icon::svg(
+    "lucide-volume-2",
+    include_str!("../assets/lucide/volume-2.svg"),
+);
+pub static VOLUME_X: Icon = Icon::svg(
+    "lucide-volume-x",
+    include_str!("../assets/lucide/volume-x.svg"),
+);
 pub static PLAY: Icon = Icon::svg("lucide-play", include_str!("../assets/lucide/play.svg"));
 pub static TERMINAL: Icon = Icon::svg(
     "lucide-terminal",

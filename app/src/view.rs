@@ -803,21 +803,8 @@ fn sync_toast_pause(s: &mut Ui) {
 }
 
 fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
-    let covered = s.dialog.is_some()
-        || s.settings.is_some()
-        || s.palette.is_some()
-        || s.glance.is_some()
-        || s.menus.main_open
-        || s.menus.display_open;
-    let tracker = (!s.sidebar_open && !covered)
-        .then(|| crate::operations_ui::tracker(s, k))
-        .flatten();
     let settings = crate::operations_ui::broken_settings(s, k);
-    if s.toasts.entries().is_empty()
-        && s.unfinished.is_empty()
-        && tracker.is_none()
-        && settings.is_none()
-    {
+    if s.toasts.entries().is_empty() && s.unfinished.is_empty() && settings.is_none() {
         return;
     }
     let mut region = rune_kit::ToastRegion::new();
@@ -826,9 +813,6 @@ fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     }
     for card in crate::operations_ui::unfinished(s, k) {
         region = region.toast(card);
-    }
-    if let Some(tracker) = tracker {
-        region = region.toast(tracker);
     }
     for entry in s.toasts.entries() {
         let id = entry.id;
@@ -874,13 +858,12 @@ mod ui_feedback_tests {
     use std::path::PathBuf;
 
     use rune::{Env, Runtime};
-    use tally_core::config::OperationsButton;
     use tally_core::location::Location;
     use tally_core::operations::Progress as OpProgress;
 
     use crate::actions;
     use crate::services::JobView;
-    use crate::state::{Dialog, OperationsAnchor, Ui};
+    use crate::state::{Dialog, Ui};
 
     fn test_poll(s: &mut Ui, now: f64, _tx: &mut rune::Tx) -> bool {
         if let Some(Dialog::ErrorDetails { copy_state, .. }) = &mut s.dialog {
@@ -983,13 +966,16 @@ mod ui_feedback_tests {
     }
 
     #[test]
-    fn sidebar_operations_indicator_works_with_hidden_toolbar_button() {
+    fn the_operations_button_appears_with_work_and_opens_the_list() {
         let tmp = tempfile::tempdir().unwrap();
         let mut rt = test_runtime(&tmp);
-        let prev = rt.state.services.config().appearance.operations_button;
-        rt.state
-            .services
-            .update_config_silent(|c| c.appearance.operations_button = OperationsButton::Never);
+        rt.frame(0.0);
+        let button = |rt: &Runtime<Ui>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("operations-button"))
+        };
+        assert!(button(&rt).is_none());
 
         rt.state.jobs.push(JobView {
             id: 9001,
@@ -1009,18 +995,13 @@ mod ui_feedback_tests {
         });
         rt.frame(0.0);
 
-        assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.key.as_deref() == Some("sidebar-operations-card"))
-        );
-        assert!(has_text(&rt, "Copying"));
+        let shown = button(&rt).unwrap();
+        assert_eq!(shown.label.as_deref(), Some("Copying, 50%"));
         assert!(has_text(&rt, "50%"));
 
-        rt.click("sidebar-operations-card");
+        rt.click("operations-button");
         rt.frame(0.1);
         assert!(rt.state.operations_open);
-        assert_eq!(rt.state.operations_anchor, OperationsAnchor::Sidebar);
         assert!(has_text(&rt, "File Operations"));
         assert!(has_text(&rt, "Cancel"));
 
@@ -1040,10 +1021,6 @@ mod ui_feedback_tests {
         rt.frame(0.3);
         assert!(rt.state.cancelling_jobs.contains(&9001));
         assert!(has_text(&rt, "Cancelling…"));
-
-        rt.state
-            .services
-            .update_config_silent(move |c| c.appearance.operations_button = prev);
     }
 
     #[test]

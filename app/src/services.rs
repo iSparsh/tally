@@ -106,14 +106,6 @@ pub enum Event {
         path: PathBuf,
         found: Measured,
     },
-    Text {
-        path: PathBuf,
-        result: Result<String, String>,
-    },
-    Picture {
-        path: PathBuf,
-        result: Result<rune::Image, String>,
-    },
     Media {
         path: PathBuf,
         info: MediaInfo,
@@ -254,6 +246,7 @@ pub struct JobView {
     pub report: Option<Arc<OpReport>>,
     pub origin: Option<Location>,
     pub diagnostic: Option<crate::diagnostics::ErrorReport>,
+    pub seen: bool,
 }
 
 struct ThumbJob {
@@ -262,12 +255,6 @@ struct ThumbJob {
     large: bool,
     settings: Thumbnails,
     stamp: (u64, Option<SystemTime>),
-}
-
-struct TextJob {
-    window: u64,
-    path: PathBuf,
-    max_bytes: usize,
 }
 
 struct MemberJob {
@@ -292,7 +279,6 @@ struct Visit {
 
 enum Job {
     Thumb(ThumbJob),
-    Text(TextJob),
     Media {
         window: u64,
         path: PathBuf,
@@ -1235,27 +1221,22 @@ impl Services {
         }));
     }
 
-    pub fn request_text(&self, window: u64, path: PathBuf, max_bytes: usize) {
-        let _ = self.jobs.send(Job::Text(TextJob {
-            window,
-            path,
-            max_bytes,
-        }));
+    pub fn read_text(&self, path: &Path, max_bytes: usize) -> Result<String, String> {
+        let _lease = self.readers.enter(path, None)?;
+        thumbnails::read_text_preview(path, max_bytes).map_err(|e| e.to_string())
     }
 
-    pub fn request_picture(&self, window: u64, path: PathBuf, px: u32) {
-        let services = self.shared();
-        self.newest(window, newest::Lane::Picture, move || {
-            let result = guarded(|| {
-                let _lease = services.readers.enter(&path, None)?;
-                tally_core::worker::decode_animation(&path, px)
-                    .and_then(crate::decoder::shown)
-                    .map(|shown| shown.image(services.images()))
-                    .map_err(|e| crate::glance::picture_problem(&path, &e.to_string()))
-            })
-            .and_then(|result| result);
-            services.push(window, Event::Picture { path, result });
-        });
+    pub fn read_picture(&self, path: &Path, px: u32) -> Result<rune::Image, String> {
+        let _lease = self.readers.enter(path, None)?;
+        tally_core::worker::decode_animation(path, px)
+            .and_then(crate::decoder::shown)
+            .map(|shown| shown.image(self.images()))
+            .map_err(|e| crate::glance::picture_problem(path, &e.to_string()))
+    }
+
+    pub fn read_still(&self, path: &Path, settings: &Thumbnails) -> Option<PathBuf> {
+        let _lease = self.readers.enter(path, None).ok()?;
+        thumbnails::thumbnail_with_settings(path, true, settings, true).ok()?
     }
 
     pub fn request_media_info(&self, window: u64, path: PathBuf) {
@@ -2057,21 +2038,6 @@ impl Services {
                         stamp: job.stamp,
                         path: job.path,
                         large: job.large,
-                        result,
-                    },
-                );
-            }
-            Job::Text(job) => {
-                let result = guarded(|| {
-                    let _lease = self.readers.enter(&job.path, None)?;
-                    thumbnails::read_text_preview(&job.path, job.max_bytes)
-                        .map_err(|e| e.to_string())
-                })
-                .and_then(|result| result);
-                self.push(
-                    job.window,
-                    Event::Text {
-                        path: job.path,
                         result,
                     },
                 );

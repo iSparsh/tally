@@ -1,10 +1,8 @@
 use crate::lucide;
 use rune::{Cx, El, TextEdit, el, row, text};
-use rune_kit::{
-    ControlSize, IconButton, IconButtonVariant, Kit, Popover, PopupItem, PopupList, TextInput,
-};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, PopupItem, PopupList, TextInput};
 
-use tally_core::config::TypingMode;
+use tally_core::config::{ToolbarItem, TypingMode};
 use tally_core::location::Location;
 
 use crate::actions;
@@ -23,7 +21,7 @@ const PROGRESS_SEGMENT: f32 = 0.28;
 const PROGRESS_PERIOD: f64 = 1.6;
 const SCOPE_ICON_SIZE: f32 = 14.0;
 const VIEW_SEGMENT: [f32; 2] = [28.0, 24.0];
-use crate::state::{DropSite, FocusArea, OperationsAnchor, Ui, stray};
+use crate::state::{DropSite, FocusArea, Ui, stray};
 
 fn view_switch(s: &Ui, k: &Kit) -> El {
     use tally_core::config::ViewMode;
@@ -63,12 +61,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
     let compact = s.window_size[0] < crate::view::COMPACT_WIDTH;
     let mut display_shown = false;
     let mut order = config.appearance.toolbar_order.clone();
-    if !order.contains(&tally_core::config::ToolbarItem::Preview) {
-        order.push(tally_core::config::ToolbarItem::Preview);
+    if !order.contains(&ToolbarItem::Preview) {
+        order.push(ToolbarItem::Preview);
     }
     for item in &order {
         bar = match item {
-            tally_core::config::ToolbarItem::Sidebar => {
+            ToolbarItem::Sidebar => {
                 if config.appearance.show_sidebar_button {
                     bar.child(
                         IconButton::new(&lucide::PANEL_LEFT)
@@ -84,7 +82,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     bar
                 }
             }
-            tally_core::config::ToolbarItem::Back => bar.child(
+            ToolbarItem::Back => bar.child(
                 IconButton::new(&lucide::ARROW_LEFT)
                     .variant(IconButtonVariant::GhostMuted)
                     .help("Back")
@@ -94,7 +92,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     .build(k)
                     .press_scale(crate::view::PRESS_SCALE),
             ),
-            tally_core::config::ToolbarItem::Forward => bar.child(
+            ToolbarItem::Forward => bar.child(
                 IconButton::new(&lucide::ARROW_RIGHT)
                     .variant(IconButtonVariant::GhostMuted)
                     .help("Forward")
@@ -104,7 +102,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     .build(k)
                     .press_scale(crate::view::PRESS_SCALE),
             ),
-            tally_core::config::ToolbarItem::Parent => {
+            ToolbarItem::Parent => {
                 if config.appearance.show_parent_button && !compact {
                     bar.child(
                         IconButton::new(&lucide::ARROW_UP)
@@ -119,16 +117,21 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     bar
                 }
             }
-            tally_core::config::ToolbarItem::Location if compact && s.search_open => bar,
-            tally_core::config::ToolbarItem::Location => bar.child(
-                row()
-                    .key("location-slot")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .items_center()
-                    .child(location_bar(s, k)),
-            ),
-            tally_core::config::ToolbarItem::Search => {
+            ToolbarItem::Location => {
+                let shown = !(compact && s.search_open);
+                bar.children(shown.then(|| {
+                    row()
+                        .key("location-slot")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .child(location_bar(s, k))
+                }))
+                .children(
+                    crate::operations_ui::active(s).then(|| crate::operations_ui::trigger(s, k)),
+                )
+            }
+            ToolbarItem::Search => {
                 if s.search_open {
                     bar.child(search_field(s, k))
                 } else {
@@ -147,7 +150,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     )
                 }
             }
-            tally_core::config::ToolbarItem::NewFolder => {
+            ToolbarItem::NewFolder => {
                 if config.appearance.show_new_folder_button && !compact {
                     bar.child(
                         IconButton::new(&lucide::FOLDER_PLUS)
@@ -163,7 +166,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     bar
                 }
             }
-            tally_core::config::ToolbarItem::EmptyTrash => {
+            ToolbarItem::EmptyTrash => {
                 if pane.location.is_trash() {
                     bar.child(
                         IconButton::new(&lucide::TRASH_2)
@@ -178,7 +181,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     bar
                 }
             }
-            tally_core::config::ToolbarItem::Sort | tally_core::config::ToolbarItem::View => {
+            ToolbarItem::Sort | ToolbarItem::View => {
                 if display_shown {
                     bar
                 } else {
@@ -196,24 +199,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     }
                 }
             }
-            tally_core::config::ToolbarItem::Operations => {
-                let visible = match config.appearance.operations_button {
-                    tally_core::config::OperationsButton::Always => true,
-                    tally_core::config::OperationsButton::Busy => {
-                        s.operations_open || s.jobs.iter().any(crate::services::JobView::shown)
-                    }
-                    tally_core::config::OperationsButton::Never => false,
-                };
-                if visible {
-                    bar.child(operations_trigger(s, k))
-                } else {
-                    bar
-                }
-            }
-            tally_core::config::ToolbarItem::Menu => {
-                bar.child(crate::menus::main_trigger(s, k, layer))
-            }
-            tally_core::config::ToolbarItem::Preview => {
+            ToolbarItem::Menu => bar.child(crate::menus::main_trigger(s, k, layer)),
+            ToolbarItem::Preview => {
                 if s.chooser.is_none() || crate::view::preview_fits(s) {
                     bar.child(
                         IconButton::new(&lucide::PANEL_RIGHT)
@@ -259,37 +246,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             .child(crate::view::window_close(k).key("toolbar-close"));
     }
     bar
-}
-
-fn operations_trigger(s: &Ui, k: &Kit) -> El {
-    let busy = s.jobs.iter().any(|job| job.running);
-    let open = s.operations_open && s.operations_anchor == OperationsAnchor::Toolbar;
-    let button = IconButton::new(&lucide::LIST_CHECKS)
-        .variant(if busy {
-            IconButtonVariant::Neutral
-        } else {
-            IconButtonVariant::GhostMuted
-        })
-        .help(if busy {
-            "File operations running"
-        } else {
-            "File operations"
-        })
-        .pressed(open)
-        .on_press(|s: &mut Ui| {
-            if s.operations_open && s.operations_anchor == OperationsAnchor::Toolbar {
-                s.operations_open = false;
-            } else {
-                s.operations_anchor = OperationsAnchor::Toolbar;
-                s.operations_open = true;
-            }
-        })
-        .build(k)
-        .press_scale(crate::view::PRESS_SCALE);
-    Popover::new(crate::operations_ui::TOOLBAR_POPOVER_KEY)
-        .trigger(button)
-        .open(open)
-        .build_trigger(k)
 }
 
 fn location_bar(s: &Ui, k: &Kit) -> El {

@@ -68,6 +68,7 @@ pub fn action(label: &str) -> Option<&'static Icon> {
         "Default Icon Size" | "Default Interface Size" => &lucide::ROTATE_CCW,
         "Search Files" => &lucide::SEARCH,
         "Go to Folder…" => &lucide::FOLDER_SEARCH,
+        "File Operations" => &lucide::LIST_CHECKS,
         "Settings" => &lucide::SETTINGS,
         "Keyboard Shortcuts" => &lucide::KEYBOARD,
         "Command Palette" => &lucide::COMMAND,
@@ -120,7 +121,6 @@ pub fn toolbar(item: ToolbarItem) -> &'static Icon {
         ToolbarItem::EmptyTrash => &lucide::TRASH_2,
         ToolbarItem::Sort => &lucide::ARROW_UP_DOWN,
         ToolbarItem::View => &lucide::LAYOUT_GRID,
-        ToolbarItem::Operations => &lucide::LIST_CHECKS,
         ToolbarItem::Menu => &lucide::ELLIPSIS,
         ToolbarItem::Preview => &lucide::PANEL_RIGHT,
     }

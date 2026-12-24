@@ -1693,6 +1693,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stepping_in_quick_look_shows_a_neighbour_that_was_read_ahead() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(f.path(name), name).unwrap();
+        }
+        f.set(|s| s.reload_current());
+        until(&mut f, |s| {
+            !s.pane().loading && s.pane().visible_entries().all(|entry| entry.size == 5)
+        });
+        let (first, next, last) = (f.path("a.txt"), f.path("b.txt"), f.path("c.txt"));
+        f.set(|s| s.pane_mut().select_only(first.clone()));
+        f.set(crate::actions::open_glance);
+        let shows = |s: &Ui, name: &str| {
+            matches!(
+                &s.glance.as_ref().unwrap().content,
+                crate::state::GlanceContent::Text { content } if &**content == name
+            )
+        };
+        until(&mut f, |s| {
+            let ahead = &s.glance.as_ref().unwrap().ahead;
+            shows(s, "a.txt") && ahead.holds(&next) && ahead.holds(&last)
+        });
+        f.set(|s| crate::actions::glance_step(s, 1));
+        assert!(shows(&f.rt.state, "b.txt"));
+        f.set(|s| crate::actions::glance_step(s, 1));
+        assert!(shows(&f.rt.state, "c.txt"));
+        f.set(|s| crate::actions::glance_step(s, -1));
+        assert!(shows(&f.rt.state, "b.txt"));
+    }
+
+    #[test]
     fn a_folder_link_opens_here_even_when_links_are_not_followed() {
         let mut f = Fixture::new(&["a.txt"]);
         let link = f.path("link");

@@ -81,13 +81,6 @@ pub fn pane_focus_key(pane_id: u64) -> String {
     format!("pane-focus-{pane_id}")
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OperationsAnchor {
-    #[default]
-    Toolbar,
-    Sidebar,
-}
-
 pub const MILLER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Clone, Debug)]
@@ -1620,6 +1613,7 @@ pub struct Playhead {
     pub playing: bool,
     pub loading: bool,
     pub failed: bool,
+    pub late: bool,
 }
 
 pub struct Glance {
@@ -1630,9 +1624,27 @@ pub struct Glance {
     pub player: Option<Player>,
     pub playhead: Playhead,
     pub member: Option<PathBuf>,
+    pub opened: std::time::Instant,
+    pub settled: bool,
+    pub ahead: crate::glance::Ahead,
 }
 
 impl Glance {
+    pub fn new(entry: Entry, index: usize, ahead: crate::glance::Ahead) -> Self {
+        Self {
+            entry,
+            index,
+            zoom: ImageZoom::new(),
+            content: GlanceContent::Loading,
+            player: None,
+            playhead: Default::default(),
+            member: None,
+            opened: std::time::Instant::now(),
+            settled: false,
+            ahead,
+        }
+    }
+
     pub fn listed_path(&self) -> PathBuf {
         self.member.clone().unwrap_or_else(|| self.entry.path())
     }
@@ -1954,7 +1966,6 @@ pub struct Ui {
     pub menus: crate::menus::Menus,
     pub settings: Option<crate::settings::SettingsState>,
     pub operations_open: bool,
-    pub operations_anchor: OperationsAnchor,
     pub cancelling_jobs: HashSet<u64>,
     pub jobs: Vec<JobView>,
     pub jobs_shown: Vec<(bool, bool)>,
@@ -2121,7 +2132,6 @@ impl Ui {
             menus: crate::menus::Menus::default(),
             settings: None,
             operations_open: false,
-            operations_anchor: OperationsAnchor::Toolbar,
             cancelling_jobs: HashSet::new(),
             jobs: Vec::new(),
             jobs_shown: Vec::new(),

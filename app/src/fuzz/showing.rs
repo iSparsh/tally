@@ -331,9 +331,21 @@ fn work_property() {
         let mut offload: Option<Arc<AtomicBool>> = None;
         for request in &requests {
             match request {
-                WorkReq::Text => services.request_text(window, home().join("good/notes.txt"), 4096),
+                WorkReq::Text => {
+                    let reader = services.clone();
+                    services.offload(
+                        window,
+                        move || reader.read_text(&home().join("good/notes.txt"), 4096),
+                        |_, _, read| assert!(read.is_ok()),
+                    );
+                }
                 WorkReq::Picture => {
-                    services.request_picture(window, home().join("good/photo.png"), 256)
+                    let reader = services.clone();
+                    services.offload(
+                        window,
+                        move || reader.read_picture(&home().join("good/photo.png"), 256),
+                        |_, _, read| assert!(read.is_ok()),
+                    );
                 }
                 WorkReq::Thumb => {
                     let path = home().join("good/photo.png");
@@ -375,13 +387,6 @@ fn work_property() {
         }
         services.wake();
         drop(app);
-        services.push(
-            window,
-            Event::Text {
-                path: home().join("good/notes.txt"),
-                result: Ok("late".into()),
-            },
-        );
         services.push(
             window,
             Event::FolderSize {

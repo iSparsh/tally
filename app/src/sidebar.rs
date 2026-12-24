@@ -325,10 +325,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         sidebar = sidebar.child(remote.build(s, k));
     }
 
-    if let Some(indicator) = crate::operations_ui::sidebar_indicator(s, k) {
-        sidebar = sidebar.footer(indicator);
-    }
-
     col()
         .key("sidebar-host")
         .w_full()

@@ -2,11 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 
 use crate::entry::{GroupKey, SortKey};
 
 pub const SCHEMA_VERSION: u32 = 1;
+const BESIDE_LOCATION: &str = "operations";
 pub const GRID_ICON_SIZES: [f32; 5] = [48.0, 64.0, 96.0, 168.0, 256.0];
 pub const GRID_ICON_DEFAULT: f32 = 96.0;
 pub const LIST_ICON_SIZES: [f32; 5] = [16.0, 24.0, 32.0, 48.0, 64.0];
@@ -149,13 +151,13 @@ pub struct Appearance {
     pub show_recent: bool,
     pub show_preview: bool,
     pub preview_width: f32,
+    #[serde(deserialize_with = "movable_items")]
     pub toolbar_order: Vec<ToolbarItem>,
     pub show_sidebar_button: bool,
     pub show_parent_button: bool,
     pub show_new_folder_button: bool,
     pub show_sort_button: bool,
     pub show_view_switch: bool,
-    pub operations_button: OperationsButton,
     pub icon_theme: IconTheme,
     pub accent: Option<String>,
 }
@@ -193,7 +195,6 @@ impl Default for Appearance {
             show_new_folder_button: true,
             show_sort_button: true,
             show_view_switch: true,
-            operations_button: OperationsButton::Busy,
             icon_theme: IconTheme::System,
             accent: None,
         }
@@ -247,14 +248,6 @@ pub enum ColorScheme {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum OperationsButton {
-    Always,
-    Busy,
-    Never,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum IconTheme {
     Tally,
     System,
@@ -273,9 +266,16 @@ pub enum ToolbarItem {
     EmptyTrash,
     Sort,
     View,
-    Operations,
     Menu,
     Preview,
+}
+
+fn movable_items<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<ToolbarItem>, D::Error> {
+    Vec::<String>::deserialize(from)?
+        .into_iter()
+        .filter(|name| name != BESIDE_LOCATION)
+        .map(|name| ToolbarItem::deserialize(name.into_deserializer()))
+        .collect()
 }
 
 impl ToolbarItem {
@@ -290,7 +290,6 @@ impl ToolbarItem {
             ToolbarItem::NewFolder,
             ToolbarItem::Sort,
             ToolbarItem::View,
-            ToolbarItem::Operations,
             ToolbarItem::Menu,
             ToolbarItem::Preview,
         ]
@@ -842,6 +841,21 @@ group_by = "type"
             warnings.iter().any(|w| w.contains("general.mystery")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn older_settings_with_a_movable_operations_button_still_load() {
+        let text = r#"
+[appearance]
+operations_button = "busy"
+toolbar_order = ["back", "location", "operations", "menu"]
+"#;
+        let (config, _) = Config::parse(text).unwrap();
+        assert_eq!(
+            config.appearance.toolbar_order,
+            [ToolbarItem::Back, ToolbarItem::Location, ToolbarItem::Menu]
+        );
+        assert!(Config::parse("[appearance]\ntoolbar_order = [\"nope\"]").is_err());
     }
 
     #[test]

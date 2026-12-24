@@ -9,7 +9,6 @@ pub enum Lane {
     Details,
     Media,
     Page,
-    Picture,
     Player,
 }
 
@@ -75,11 +74,11 @@ mod tests {
             let ran = ran.clone();
             Box::new(move || ran.lock().push(name))
         };
-        let key = (1, Lane::Picture);
+        let key = (1, Lane::Page);
         let first = lanes.claim(key, step("first")).unwrap();
         assert!(lanes.claim(key, step("passed over")).is_none());
         assert!(lanes.claim(key, step("latest")).is_none());
-        let other = lanes.claim((2, Lane::Picture), step("other window"));
+        let other = lanes.claim((2, Lane::Page), step("other window"));
         first();
         other.unwrap()();
         lanes.next(key).unwrap()();
