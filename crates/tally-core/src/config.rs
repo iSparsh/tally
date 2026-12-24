@@ -56,7 +56,6 @@ pub struct General {
     pub browse_archives: bool,
     pub confirm_permanent_deletion: bool,
     pub confirm_drive_removal: bool,
-    pub show_permanent_deletion: bool,
     pub switch_to_new_tab: bool,
     pub single_window: bool,
     pub restore_last_window: bool,
@@ -65,8 +64,6 @@ pub struct General {
     pub always_show_full_path: bool,
     pub single_click_location_edit: bool,
     pub show_folder_in_title: bool,
-    pub use_native_frame: bool,
-    pub open_archives_in_place: bool,
     pub palette_search: PaletteSearch,
 }
 
@@ -79,7 +76,6 @@ impl Default for General {
             browse_archives: true,
             confirm_permanent_deletion: true,
             confirm_drive_removal: true,
-            show_permanent_deletion: false,
             switch_to_new_tab: true,
             single_window: false,
             restore_last_window: false,
@@ -88,8 +84,6 @@ impl Default for General {
             always_show_full_path: false,
             single_click_location_edit: false,
             show_folder_in_title: true,
-            use_native_frame: true,
-            open_archives_in_place: true,
             palette_search: PaletteSearch::Home,
         }
     }
@@ -326,7 +320,6 @@ pub struct Views {
     pub hidden_last: bool,
     pub miller_column_width: f32,
     pub miller_show_parents: bool,
-    pub expandable_folders: bool,
     pub calculate_folder_sizes: bool,
     pub folder_size_limit: u64,
 }
@@ -356,7 +349,6 @@ impl Default for Views {
             hidden_last: false,
             miller_column_width: 240.0,
             miller_show_parents: true,
-            expandable_folders: false,
             calculate_folder_sizes: true,
             folder_size_limit: 1_000_000,
         }
@@ -549,7 +541,6 @@ impl Columns {
 pub struct Thumbnails {
     pub policy: ThumbnailPolicy,
     pub max_file_mib: u64,
-    pub cache_mib: u64,
     pub show_video: bool,
     pub show_pdf: bool,
 }
@@ -559,7 +550,6 @@ impl Default for Thumbnails {
         Self {
             policy: ThumbnailPolicy::Local,
             max_file_mib: 64,
-            cache_mib: 1024,
             show_video: true,
             show_pdf: true,
         }
@@ -619,8 +609,6 @@ pub struct Advanced {
     pub log_level: String,
     pub ipc: bool,
     pub listing_workers: usize,
-    pub thumbnail_workers: usize,
-    pub search_workers: usize,
     pub follow_symlinks: bool,
     pub recent_locations: usize,
 }
@@ -631,8 +619,6 @@ impl Default for Advanced {
             log_level: "info".into(),
             ipc: true,
             listing_workers: 0,
-            thumbnail_workers: 0,
-            search_workers: 0,
             follow_symlinks: true,
             recent_locations: 10,
         }

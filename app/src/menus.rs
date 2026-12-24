@@ -17,6 +17,7 @@ const DISCLOSURE_SIZE: f32 = 12.0;
 const MENU_ICON_SIZE: f32 = 14.0;
 const MENU_MIN_WIDTH: f32 = 220.0;
 const CONTEXT_MENU_MIN_WIDTH: f32 = 232.0;
+const CONTEXT_MENU_ROOM: f32 = 288.0;
 const MENU_PADDING_COMPACT: f32 = 4.0;
 const MENU_PADDING: f32 = 8.0;
 const POINT_SUFFIX: &str = "-point";
@@ -488,6 +489,17 @@ fn cancel_removal_item(k: &Kit, icons_on: bool, key: std::path::PathBuf) -> Menu
     })
 }
 
+fn roomy_point(point: PointerPress, window: f32) -> PointerPress {
+    let right = window - CONTEXT_MENU_ROOM;
+    if point.x <= right || point.x >= CONTEXT_MENU_ROOM {
+        return point;
+    }
+    PointerPress {
+        x: right.max(0.0),
+        ..point
+    }
+}
+
 fn open_at_point(menu: Menu, k: &Kit, layer: &mut Vec<El>) {
     let start = layer.len();
     menu.build(k, layer);
@@ -777,7 +789,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     let Some(context) = &s.context_menu else {
         return;
     };
-    let point = context.point;
+    let point = roomy_point(context.point, s.window_size[0]);
     if let Some(tab) = context.tab {
         tab_menu(s, k, layer, point, tab);
         return;

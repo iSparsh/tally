@@ -19,6 +19,7 @@ const SPLIT_HANDLE: f32 = 16.0;
 pub const MAGNIFIED_SCALE: f32 = 1.15;
 const EDGE_GUTTER: f32 = 8.0;
 pub const NARROW_WIDTH: f32 = 760.0;
+pub const COMPACT_WIDTH: f32 = 520.0;
 const CONTENT_MIN_WIDTH: f32 = 560.0;
 const PREVIEW_DRAWER_CLOSE_INSET: f32 = 8.0;
 const PREVIEW_DRAWER_CLOSE_SIZE: f32 = 28.0;
@@ -31,6 +32,7 @@ pub(crate) const SIDEBAR_MIN: f32 = 160.0;
 pub(crate) const SIDEBAR_MAX: f32 = 400.0;
 const SETTINGS_PANEL: [f32; 2] = [1040.0, 800.0];
 const SETTINGS_MARGIN: f32 = 32.0;
+const SETTINGS_MARGIN_COMPACT: f32 = 8.0;
 pub const CHOOSER_NAME_KEY: &str = "chooser-name";
 const PANE_RING_WIDTH: f32 = 2.0;
 const PANE_RING_OFFSET: f32 = -2.0;
@@ -394,7 +396,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     crate::tabs::split_drop(s, k, &mut layer);
     crate::tabs::pane_ghost(s, k, &mut layer);
     crate::operations_ui::overlay(s, k, &mut layer);
-    crate::menus::context_menu(s, k, &mut layer);
     crate::dialogs::view(s, cx, &mut layer);
     if let Some(palette) = &s.palette {
         crate::palette::view(s, cx, &mut layer, palette);
@@ -414,6 +415,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         }
     }
     toasts(s, k, &mut layer);
+    crate::menus::context_menu(s, k, &mut layer);
     landing(rune_kit::root(body, layer), s.pane()).on_button(
         |s: &mut Ui, button, _: &mut rune::Tx| {
             if s.overlay_open() {
@@ -438,8 +440,13 @@ fn settings_overlay(
 ) {
     let mut popups = Vec::new();
     let panel = crate::settings::view(s, cx, &mut popups, settings);
-    let width = (s.window_size[0] - SETTINGS_MARGIN * 2.0).min(SETTINGS_PANEL[0]);
-    let height = (s.window_size[1] - SETTINGS_MARGIN * 2.0).min(SETTINGS_PANEL[1]);
+    let margin = if s.window_size[0] < COMPACT_WIDTH {
+        SETTINGS_MARGIN_COMPACT
+    } else {
+        SETTINGS_MARGIN
+    };
+    let width = (s.window_size[0] - margin * 2.0).min(SETTINGS_PANEL[0]);
+    let height = (s.window_size[1] - margin * 2.0).min(SETTINGS_PANEL[1]);
     let panel = el()
         .key("settings-panel")
         .size(width, height)
@@ -787,7 +794,7 @@ fn sync_toast_pause(s: &mut Ui) {
 }
 
 fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
-    let tracker = (!s.sidebar_open)
+    let tracker = (!s.sidebar_open && s.dialog.is_none())
         .then(|| crate::operations_ui::tracker(s, k))
         .flatten();
     let settings = crate::operations_ui::broken_settings(s, k);

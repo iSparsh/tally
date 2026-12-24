@@ -11,6 +11,7 @@ use crate::actions;
 
 pub const TOOLBAR_HEIGHT: f32 = 40.0;
 const DIVIDER_HEIGHT: f32 = 16.0;
+const BREADCRUMBS_MIN: f32 = 160.0;
 const CRUMB_CHEVRON: f32 = 12.0;
 const STATUS_HEIGHT: f32 = 24.0;
 const STATUS_PAD_X: f32 = 12.0;
@@ -21,7 +22,6 @@ const PROGRESS_FADE: f32 = 48.0;
 const PROGRESS_SEGMENT: f32 = 0.28;
 const PROGRESS_PERIOD: f64 = 1.6;
 const SCOPE_ICON_SIZE: f32 = 14.0;
-const VIEW_SWITCH_MIN_WIDTH: f32 = 520.0;
 const VIEW_SEGMENT: [f32; 2] = [28.0, 24.0];
 use crate::state::{DropSite, FocusArea, OperationsAnchor, Ui, stray};
 
@@ -60,6 +60,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         .items_center()
         .fill(k.c.bg_deep);
 
+    let compact = s.window_size[0] < crate::view::COMPACT_WIDTH;
     let mut display_shown = false;
     let mut order = config.appearance.toolbar_order.clone();
     if pane.location.is_trash() && !order.contains(&tally_core::config::ToolbarItem::EmptyTrash) {
@@ -108,7 +109,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     .build(k),
             ),
             tally_core::config::ToolbarItem::Parent => {
-                if config.appearance.show_parent_button {
+                if config.appearance.show_parent_button && !compact {
                     bar.child(
                         IconButton::new(&lucide::ARROW_UP)
                             .variant(IconButtonVariant::GhostMuted)
@@ -121,6 +122,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     bar
                 }
             }
+            tally_core::config::ToolbarItem::Location if compact && s.search_open => bar,
             tally_core::config::ToolbarItem::Location => bar.child(
                 row()
                     .key("location-slot")
@@ -148,7 +150,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 }
             }
             tally_core::config::ToolbarItem::NewFolder => {
-                if config.appearance.show_new_folder_button {
+                if config.appearance.show_new_folder_button && !compact {
                     bar.child(
                         IconButton::new(&lucide::FOLDER_PLUS)
                             .variant(IconButtonVariant::GhostMuted)
@@ -181,8 +183,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     bar
                 } else {
                     display_shown = true;
-                    let switch = config.appearance.show_view_switch
-                        && s.window_size[0] >= VIEW_SWITCH_MIN_WIDTH;
+                    let switch = config.appearance.show_view_switch && !compact;
                     let bar = if switch {
                         bar.child(view_switch(s, k))
                     } else {
@@ -363,7 +364,11 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
         label.clone_from(&drive.name);
         title.clone_from(&drive.name);
     }
-    if crumbs.len() > 3 && s.window_size[0] < 1120.0 {
+    let compact = s.window_size[0] < crate::view::COMPACT_WIDTH;
+    if compact && crumbs.len() > 1 {
+        crumbs.drain(..crumbs.len() - 2);
+        crumbs[0].0 = "…".into();
+    } else if crumbs.len() > 3 && s.window_size[0] < 1120.0 {
         let root = crumbs.first().cloned();
         let tail = crumbs.split_off(crumbs.len() - 2);
         crumbs = Vec::new();
@@ -376,7 +381,7 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
     let mut bar = row()
         .key("breadcrumbs")
         .grow(1.0)
-        .min_w(160.0)
+        .min_w(if compact { 0.0 } else { BREADCRUMBS_MIN })
         .h(30.0)
         .px(4.0)
         .items_center()
@@ -405,6 +410,8 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
         let folder = location.transfer_destination();
         let mut crumb = el()
             .key(format!("crumb-{i}"))
+            .shrink()
+            .min_w(0.0)
             .h(24.0)
             .px(7.0)
             .center()
@@ -507,7 +514,12 @@ fn search_field(s: &Ui, k: &Kit) -> El {
     } else {
         field
     };
-    field.build(k).w(280.0).min_w(200.0).key("search-field")
+    let field = field.build(k).key("search-field");
+    if s.window_size[0] < crate::view::COMPACT_WIDTH {
+        field.grow(1.0).min_w(0.0)
+    } else {
+        field.w(280.0).min_w(200.0)
+    }
 }
 
 fn start_edit_location(s: &mut Ui) {

@@ -9,7 +9,7 @@ use tally_core::operations::OpReport;
 
 pub const OS_ERROR: &str = " (os error ";
 const GONE: &str = "It is no longer there";
-const FOLDER_GONE: &str = "This folder no longer exists";
+const FOLDER_GONE: &str = "This folder does not exist";
 const ARCHIVE_GONE: &str = "This archive no longer exists";
 const CAUSES: &[(Errno, &str)] = &[
     (Errno::NOSPC, "The drive is full"),

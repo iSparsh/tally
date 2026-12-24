@@ -83,7 +83,6 @@ const CONFIG_KEYS: &[&str] = &[
     "columns.type_width",
     "columns.order",
     "thumbnails.max_file_mib",
-    "thumbnails.cache_mib",
     "chooser.grid_icon_size",
     "advanced.listing_workers",
     "advanced.recent_locations",

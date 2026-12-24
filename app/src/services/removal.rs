@@ -207,6 +207,8 @@ impl Removals {
 pub(super) trait Reach {
     fn affected_roots(&self, roots: &[PathBuf]) -> Arc<[PathBuf]>;
     fn touches(&self, root: &Path) -> bool;
+    fn small(&self) -> Option<Vec<PathBuf>>;
+    fn clear_of(&self, path: &Path) -> bool;
 }
 
 impl Reach for Operation {
@@ -249,6 +251,36 @@ impl Reach for Operation {
             }),
             Self::History { .. } => true,
         }
+    }
+
+    fn small(&self) -> Option<Vec<PathBuf>> {
+        match self {
+            Self::Rename { path, name } => Some(vec![path.clone(), path.with_file_name(name)]),
+            Self::CreateDir { parent, name } | Self::CreateFile { parent, name, .. } => {
+                Some(vec![parent.join(name)])
+            }
+            _ => None,
+        }
+        .filter(|paths| paths.iter().all(|path| path.is_absolute()))
+    }
+
+    fn clear_of(&self, path: &Path) -> bool {
+        let (Self::Copy { paths, dest } | Self::Move { paths, dest }) = self else {
+            return !self.touches(path);
+        };
+        let meets = |other: &Path| path.starts_with(other) || other.starts_with(path);
+        let arriving = path
+            .strip_prefix(dest)
+            .ok()
+            .and_then(|inside| inside.iter().next())
+            .is_some_and(|name| {
+                paths.iter().any(|source| {
+                    source.file_stem().is_some_and(|stem| {
+                        name.as_encoded_bytes().starts_with(stem.as_encoded_bytes())
+                    })
+                })
+            });
+        !arriving && !dest.starts_with(path) && !paths.iter().any(|source| meets(source))
     }
 }
 
@@ -404,6 +436,24 @@ mod tests {
         Operation::Copy {
             paths: vec![source.into()],
             dest: dest.into(),
+        }
+    }
+
+    #[test]
+    fn a_rename_runs_beside_a_copy_only_when_they_share_nothing() {
+        let running = copy("/slow/tree", "/home/pb");
+        for (path, clear) in [
+            ("/home/pb/f1.txt", true),
+            ("/home/other", true),
+            ("/slow/tree2", true),
+            ("/home/pb/tree", false),
+            ("/home/pb/tree (2)/a", false),
+            ("/home/pb", false),
+            ("/home", false),
+            ("/slow/tree/d1", false),
+            ("/slow", false),
+        ] {
+            assert_eq!(running.clear_of(Path::new(path)), clear, "{path}");
         }
     }
 

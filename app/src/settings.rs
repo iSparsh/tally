@@ -29,6 +29,7 @@ const ROW_GAP: f32 = 16.0;
 const ROW_LABEL_MIN: f32 = 200.0;
 const NAV_W: f32 = 240.0;
 const NARROW_NAV_W: f32 = 160.0;
+const COMPACT_NAV_W: f32 = 48.0;
 const PAGE_PX: f32 = 32.0;
 const NARROW_PAGE_PX: f32 = 16.0;
 const ACCENT_SWATCH: f32 = 20.0;
@@ -210,10 +211,15 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
     FLASH.with(|f| *f.borrow_mut() = settings.highlight.as_ref().map(|(key, _)| key.clone()));
     let query = settings.search.text.trim().to_lowercase();
     let narrow = s.window_size[0] < crate::view::NARROW_WIDTH;
+    let compact = s.window_size[0] < crate::view::COMPACT_WIDTH;
 
     let mut nav = col()
         .key("settings-nav")
-        .w(if narrow { NARROW_NAV_W } else { NAV_W })
+        .w(match (compact, narrow) {
+            (true, _) => COMPACT_NAV_W,
+            (_, true) => NARROW_NAV_W,
+            _ => NAV_W,
+        })
         .h_full()
         .min_h(0.0)
         .px(8.0)
@@ -221,72 +227,81 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         .gap(2.0)
         .fill(k.c.layer_01)
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
-    nav = nav.child(
-        el().key("settings-search")
-            .w_full()
-            .h(SETTINGS_HEADER_H)
-            .center_y()
-            .child({
-                let mut input = TextInput::new(&settings.search)
-                    .width(None)
-                    .label("Search settings")
-                    .placeholder("Search settings")
-                    .leading_icon(&lucide::SEARCH)
-                    .on_edit(|s: &mut Ui| match s.settings.as_mut() {
-                        Some(owner) => &mut owner.search,
-                        None => stray(&mut s.stray),
-                    });
-                if !settings.search.text.is_empty() {
-                    input = input.clear_button().on_action(|s: &mut Ui, tx| {
-                        if let Some(state) = &mut s.settings {
-                            state.search.replace_text("");
-                            state.search.focused = true;
-                        }
-                        tx.focus("settings-search", true);
-                    });
-                }
-                input.build(k)
-            }),
-    );
+    let search = el()
+        .key("settings-search")
+        .h(SETTINGS_HEADER_H)
+        .center_y()
+        .child({
+            let mut input = TextInput::new(&settings.search)
+                .width(None)
+                .label("Search settings")
+                .placeholder("Search settings")
+                .leading_icon(&lucide::SEARCH)
+                .on_edit(|s: &mut Ui| match s.settings.as_mut() {
+                    Some(owner) => &mut owner.search,
+                    None => stray(&mut s.stray),
+                });
+            if !settings.search.text.is_empty() {
+                input = input.clear_button().on_action(|s: &mut Ui, tx| {
+                    if let Some(state) = &mut s.settings {
+                        state.search.replace_text("");
+                        state.search.focused = true;
+                    }
+                    tx.focus("settings-search", true);
+                });
+            }
+            input.build(k)
+        });
+    let (nav_search, page_search) = if compact {
+        (None, Some(search.grow(1.0).min_w(0.0)))
+    } else {
+        (Some(search.w_full()), None)
+    };
+    nav = match nav_search {
+        Some(search) => nav.child(search),
+        None => nav.pt(8.0),
+    };
 
     let mut nav_list = col().w_full().gap(2.0);
     for (index, (label, _description)) in TABS.iter().enumerate() {
         let active = query.is_empty() && settings.tab == index;
-        nav_list = nav_list.child(
-            row()
-                .key(format!("settings-tab-{index}"))
-                .w_full()
-                .h(32.0)
-                .px(8.0)
-                .gap(8.0)
-                .items_center()
-                .radius(k.radius.md)
-                .fill(if active {
-                    k.c.pressed
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .hover(if active { k.c.pressed } else { k.c.hover })
-                .on_press(move |s: &mut Ui| {
-                    if let Some(state) = &mut s.settings {
-                        state.tab = index;
-                        if !state.search.text.is_empty() {
-                            state.search.replace_text("");
-                            state.search.focused = false;
-                        }
+        let tab = row()
+            .key(format!("settings-tab-{index}"))
+            .w_full()
+            .h(32.0)
+            .px(8.0)
+            .gap(8.0)
+            .items_center()
+            .radius(k.radius.md)
+            .fill(if active {
+                k.c.pressed
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(if active { k.c.pressed } else { k.c.hover })
+            .on_press(move |s: &mut Ui| {
+                if let Some(state) = &mut s.settings {
+                    state.tab = index;
+                    if !state.search.text.is_empty() {
+                        state.search.replace_text("");
+                        state.search.focused = false;
                     }
-                })
-                .child(rune::icon(TAB_ICONS[index], 16.0).color(if active {
-                    k.c.icon_base
-                } else {
-                    k.c.icon_muted
-                }))
-                .child(text(*label).font(k.ty.ui_compact).color(if active {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })),
-        );
+                }
+            })
+            .child(rune::icon(TAB_ICONS[index], 16.0).color(if active {
+                k.c.icon_base
+            } else {
+                k.c.icon_muted
+            }));
+        nav_list = nav_list.child(if compact {
+            tab.help(*label)
+        } else {
+            tab.child(text(*label).font(k.ty.ui_compact).color(if active {
+                k.c.text_base
+            } else {
+                k.c.text_muted
+            }))
+        });
     }
     nav = nav.child(
         col()
@@ -374,50 +389,16 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
     })
     .control_size(ControlSize::Small)
     .icon(&lucide::ROTATE_CCW)
-    .on_press(move |s: &mut Ui| {
-        let Some(state) = s.settings.as_mut() else {
-            return;
-        };
-        if armed {
-            state.restore_armed = None;
-            s.services
-                .update_config(|c| *c = tally_core::config::Config::default());
-            let config = s.services.config();
-            if let Some(state) = s.settings.as_mut() {
-                state.conflict_owner.clear();
-                state.saved_at.clear();
-                for command in actions::COMMANDS {
-                    if let Some(recorder) = state.recorders.get_mut(command.id) {
-                        recorder.finish_change(effective_shortcut(&config, command), Ok(()));
-                    }
-                }
-            }
-            s.sidebar_open =
-                config.appearance.show_sidebar && s.window_size[0] >= crate::view::NARROW_WIDTH;
-            s.preview_open = config.appearance.show_preview && crate::view::preview_fits(s);
-            s.sidebar_width = config.appearance.sidebar_width;
-            s.preview_width = config.appearance.preview_width;
-            s.folder_tree_ready = false;
-            actions::ensure_folder_tree(s);
-            let mut hidden_changed = false;
-            for tab in &mut s.tabs {
-                for pane in &mut tab.panes {
-                    if pane.show_hidden != config.views.show_hidden {
-                        pane.show_hidden = config.views.show_hidden;
-                        hidden_changed = true;
-                    }
-                }
-            }
-            if hidden_changed {
-                s.start_listing();
-            }
-        } else {
-            state.restore_armed = Some(std::time::Instant::now());
-        }
-    })
+    .on_press(move |s: &mut Ui| restore_defaults(s, armed))
     .build(k);
     let restore = if armed {
         restore.no_press_on_return()
+    } else if compact {
+        IconButton::new(&lucide::ROTATE_CCW)
+            .variant(IconButtonVariant::GhostMuted)
+            .help("Restore defaults")
+            .on_press(move |s: &mut Ui| restore_defaults(s, armed))
+            .build(k)
     } else {
         restore
     };
@@ -425,8 +406,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         .key("settings-header")
         .w_full()
         .h(SETTINGS_HEADER_H)
-        .pl(20.0)
-        .pr(10.0)
+        .pl(if compact { 8.0 } else { 20.0 })
+        .pr(if compact { 8.0 } else { 10.0 })
         .gap(8.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
@@ -441,8 +422,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                 .into_iter()
                 .flatten(),
         )
-        .child(text(page).font(k.ty.ui_medium).color(k.c.text_base))
-        .child(el().grow(1.0))
+        .children((!compact).then(|| text(page).font(k.ty.ui_medium).color(k.c.text_base)))
+        .child(
+            page_search
+                .filter(|_| !armed)
+                .unwrap_or_else(|| el().grow(1.0)),
+        )
         .child(restore)
         .child(
             IconButton::new(&lucide::X)
@@ -470,6 +455,48 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                 .child(body),
         )
         .key_layer(settings_key)
+}
+
+fn restore_defaults(s: &mut Ui, armed: bool) {
+    let Some(state) = s.settings.as_mut() else {
+        return;
+    };
+    if armed {
+        state.restore_armed = None;
+        s.services
+            .update_config(|c| *c = tally_core::config::Config::default());
+        let config = s.services.config();
+        if let Some(state) = s.settings.as_mut() {
+            state.conflict_owner.clear();
+            state.saved_at.clear();
+            for command in actions::COMMANDS {
+                if let Some(recorder) = state.recorders.get_mut(command.id) {
+                    recorder.finish_change(effective_shortcut(&config, command), Ok(()));
+                }
+            }
+        }
+        s.sidebar_open =
+            config.appearance.show_sidebar && s.window_size[0] >= crate::view::NARROW_WIDTH;
+        s.preview_open = config.appearance.show_preview && crate::view::preview_fits(s);
+        s.sidebar_width = config.appearance.sidebar_width;
+        s.preview_width = config.appearance.preview_width;
+        s.folder_tree_ready = false;
+        actions::ensure_folder_tree(s);
+        let mut hidden_changed = false;
+        for tab in &mut s.tabs {
+            for pane in &mut tab.panes {
+                if pane.show_hidden != config.views.show_hidden {
+                    pane.show_hidden = config.views.show_hidden;
+                    hidden_changed = true;
+                }
+            }
+        }
+        if hidden_changed {
+            s.start_listing();
+        }
+    } else {
+        state.restore_armed = Some(std::time::Instant::now());
+    }
 }
 
 fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -601,16 +628,6 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
                 .update_config(|c| c.general.browse_archives = !c.general.browse_archives)
         },
     );
-    p.toggle(
-        "Open archives in place",
-        "Browse an archive where it sits instead of a copy.",
-        c.open_archives_in_place,
-        |s: &mut Ui| {
-            s.services.update_config(|c| {
-                c.general.open_archives_in_place = !c.general.open_archives_in_place
-            })
-        },
-    );
 
     p.section("Command palette");
     p.choice(
@@ -688,16 +705,6 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
         },
     );
     p.toggle(
-        "Show permanent delete",
-        "Also offer Delete Permanently beside Trash.",
-        c.show_permanent_deletion,
-        |s: &mut Ui| {
-            s.services.update_config(|c| {
-                c.general.show_permanent_deletion = !c.general.show_permanent_deletion
-            })
-        },
-    );
-    p.toggle(
         "Remember opened files",
         "Add them to the shared recent files list.",
         c.remember_recent,
@@ -735,15 +742,6 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
         |s: &mut Ui| {
             s.services
                 .update_config(|c| c.general.show_folder_in_title = !c.general.show_folder_in_title)
-        },
-    );
-    p.toggle(
-        "Use native window frame",
-        "Let the desktop draw the title bar and borders.",
-        c.use_native_frame,
-        |s: &mut Ui| {
-            s.services
-                .update_config(|c| c.general.use_native_frame = !c.general.use_native_frame)
         },
     );
 
@@ -1238,15 +1236,6 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         },
     );
     p.toggle(
-        "Expandable folders",
-        "Let folders open inside the list.",
-        c.expandable_folders,
-        |s: &mut Ui| {
-            s.services
-                .update_config(|c| c.views.expandable_folders = !c.views.expandable_folders)
-        },
-    );
-    p.toggle(
         "Show emblems",
         "Mark links, mounts and special files.",
         c.show_emblems,
@@ -1641,18 +1630,6 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 .update_config(move |c| c.thumbnails.max_file_mib = value as u64);
         },
     );
-    p.slider(
-        "thumbnail-cache-size",
-        "Cache budget",
-        64.0,
-        8192.0,
-        c.cache_mib as f32,
-        " MiB",
-        |s: &mut Ui, value| {
-            s.services
-                .update_config(move |c| c.thumbnails.cache_mib = value as u64);
-        },
-    );
     p.custom(
         "Thumbnail cache",
         "Clear generated previews on disk.",
@@ -1999,30 +1976,6 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         |s: &mut Ui, value| {
             s.services
                 .update_config(move |c| c.advanced.listing_workers = value as usize);
-        },
-    );
-    p.slider(
-        "thumbnail-workers",
-        "Thumbnail workers",
-        0.0,
-        32.0,
-        c.thumbnail_workers as f32,
-        "",
-        |s: &mut Ui, value| {
-            s.services
-                .update_config(move |c| c.advanced.thumbnail_workers = value as usize);
-        },
-    );
-    p.slider(
-        "search-workers",
-        "Search workers",
-        0.0,
-        32.0,
-        c.search_workers as f32,
-        "",
-        |s: &mut Ui, value| {
-            s.services
-                .update_config(move |c| c.advanced.search_workers = value as usize);
         },
     );
 
@@ -2487,12 +2440,14 @@ impl<'a> Panel<'a> {
             let mut c = c.borrow_mut();
             match c.as_mut() {
                 Some(items) => {
-                    items.push(SettingItem {
-                        tab,
-                        title: title.to_owned(),
-                        description: description.to_owned(),
-                        key: key.clone(),
-                    });
+                    if items.iter().all(|item| item.key != key) {
+                        items.push(SettingItem {
+                            tab,
+                            title: title.to_owned(),
+                            description: description.to_owned(),
+                            key: key.clone(),
+                        });
+                    }
                     true
                 }
                 None => false,

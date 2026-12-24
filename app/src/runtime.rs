@@ -782,6 +782,7 @@ fn handle_event(
                 if failed {
                     actions::error_for_op(s, id, &label, &report);
                 }
+                actions::history_done(s, id, !failed && !report.cancelled);
                 actions::report_notices(s, id, &report);
                 if let Some(first) = report.trashed.first() {
                     let text = match report.trashed.len() {

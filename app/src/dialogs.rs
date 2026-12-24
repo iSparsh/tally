@@ -1020,6 +1020,8 @@ fn conflict_dialog(
                 .child(
                     col()
                         .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
                         .gap(GAP_LABEL)
                         .child(
                             text(source.clone())

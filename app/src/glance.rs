@@ -757,7 +757,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
             .w_full()
             .h(window[1])
             .child(
-                root.child(title(chrome, entry))
+                root.child(title(chrome, entry, window[0]))
                     .transition(pop_transition(k)),
             ),
     )
@@ -848,7 +848,8 @@ fn pill(k: &Kit, key: &'static str) -> El {
     )
 }
 
-fn title(k: &Kit, entry: &Entry) -> El {
+fn title(k: &Kit, entry: &Entry, window: f32) -> El {
+    let name_w = BAR_NAME_MAX_W.min(window - 2.0 * (TITLE_PAD_X + TITLE_TOP));
     row()
         .key("glance-title-row")
         .pin(Some(0.0), Some(TITLE_TOP), Some(0.0), None)
@@ -863,7 +864,7 @@ fn title(k: &Kit, entry: &Entry) -> El {
                         .font(k.ty.text_small_medium)
                         .color(k.c.text_base)
                         .max_lines(1)
-                        .max_w(BAR_NAME_MAX_W)
+                        .max_w(name_w)
                         .truncate_middle(),
                 ),
         )
@@ -968,7 +969,7 @@ pub fn step(ui: &mut Ui, delta: isize) {
 fn close(s: &mut Ui, tx: &mut Tx) {
     actions::close_glance(s, tx);
     if s.glance.is_none() {
-        crate::keys::back_to_pane(s, tx);
+        crate::keys::back_from_glance(s, tx);
     }
 }
 

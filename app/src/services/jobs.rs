@@ -23,18 +23,16 @@ pub(crate) enum Record {
 }
 
 pub(super) fn keep_ledger(submitted: &crossbeam_channel::Receiver<Work>, recorded: &Sender<Work>) {
-    for mut work in submitted {
+    for work in submitted {
+        let work = keep_record(work);
         let mut written = None;
-        if let Work::Files(request) = &mut work {
-            if let Record::New(begun) = &mut request.record {
-                request.record = open_record(&request.operation, std::mem::take(begun));
+        if let Work::Files(request) = &work
+            && let Record::Open(journal) = &request.record
+        {
+            if !request.operation.destroys() {
+                let _ = journal.queued();
             }
-            if let Record::Open(journal) = &request.record {
-                if !request.operation.destroys() {
-                    let _ = journal.queued();
-                }
-                written = journal.share().ok();
-            }
+            written = journal.share().ok();
         }
         if recorded.send(work).is_err() {
             return;
@@ -43,6 +41,15 @@ pub(super) fn keep_ledger(submitted: &crossbeam_channel::Receiver<Work>, recorde
             let _ = file.sync_data();
         }
     }
+}
+
+pub(super) fn keep_record(mut work: Work) -> Work {
+    if let Work::Files(request) = &mut work
+        && let Record::New(begun) = &mut request.record
+    {
+        request.record = open_record(&request.operation, std::mem::take(begun));
+    }
+    work
 }
 
 fn open_record(operation: &Operation, begun: Vec<(PathBuf, PathBuf)>) -> Record {

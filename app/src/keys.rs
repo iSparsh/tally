@@ -7,23 +7,38 @@ use crate::state::{CursorMove, FocusArea, Ui, pane_focus_key};
 pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.surface_conflict();
     let was_open = s.overlay_open();
+    let was_glance = s.glance.is_some();
+    if !was_open {
+        s.ring_before = tx.focus_visible();
+    }
     let pane = s.pane().id;
     let handled = route(s, ev, tx);
     let open = s.overlay_open();
     if (was_open || pane != s.pane().id) && !open && returns_to_pane(s) {
-        tx.focus(pane_focus_key(s.pane().id), true);
+        tx.focus(pane_focus_key(s.pane().id), !was_glance || s.ring_before);
+    } else if handled && !was_open && !open && returns_to_pane(s) {
+        let pane = pane_focus_key(s.pane().id);
+        if tx.focused().is_some_and(|key| key != pane) && !tx.focus_within(&pane) {
+            tx.focus(pane, tx.focus_visible());
+        }
     }
     s.overlay_was_open = open;
     handled
 }
 
 pub fn back_to_pane(s: &mut Ui, tx: &mut Tx) {
+    let ring = tx.by_keys() || tx.focus_visible();
+    focus_pane(s, ring, tx);
+}
+
+pub fn back_from_glance(s: &mut Ui, tx: &mut Tx) {
+    focus_pane(s, s.ring_before, tx);
+}
+
+fn focus_pane(s: &mut Ui, ring: bool, tx: &mut Tx) {
     s.overlay_was_open = s.overlay_open();
     if !s.overlay_was_open && returns_to_pane(s) {
-        tx.focus(
-            pane_focus_key(s.pane().id),
-            tx.by_keys() || tx.focus_visible(),
-        );
+        tx.focus(pane_focus_key(s.pane().id), ring);
     }
 }
 
@@ -907,6 +922,23 @@ pub(crate) mod tests {
         assert_pane_ring(&f, "closing Quick Look");
         f.press(Key::Down);
         assert_eq!(f.rt.state.pane().cursor, Some(f.path("b.txt")));
+    }
+
+    #[test]
+    fn quick_look_after_a_click_leaves_no_ring_behind() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        let pane = pane_key(&f);
+        for close in [Key::Text(" ".into()), Key::Escape] {
+            f.rt.click(&pane);
+            f.frame();
+            assert!(!f.focused().is_some_and(|(_, ring)| ring));
+            f.press(Key::Down);
+            f.press(Key::Text(" ".into()));
+            assert!(f.rt.state.glance.is_some());
+            f.press(close);
+            assert!(f.rt.state.glance.is_none());
+            assert!(!f.focused().is_some_and(|(_, ring)| ring));
+        }
     }
 
     #[test]

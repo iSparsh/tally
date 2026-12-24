@@ -431,16 +431,17 @@ impl Trial {
         }
     }
 
+    fn controls_cleared(&self) -> bool {
+        let controls = self.services.op_controls.lock();
+        self.jobs.iter().all(|job| !controls.contains_key(&job.id))
+    }
+
     fn check_world(&self) {
-        let ids: Vec<u64> = self.jobs.iter().map(|job| job.id).collect();
-        prop_assert!(
-            self.services
-                .op_controls
-                .lock()
-                .keys()
-                .all(|id| !ids.contains(id)),
-            "controls-cleared"
-        );
+        let deadline = Instant::now() + QUIET;
+        while !self.controls_cleared() && Instant::now() < deadline {
+            std::thread::park_timeout(POLL);
+        }
+        prop_assert!(self.controls_cleared(), "controls-cleared");
         prop_assert!(
             self.services
                 .inboxes

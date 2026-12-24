@@ -561,10 +561,12 @@ fn ask_to_delete(ui: &mut Ui) {
         .map(tally_core::operations::DeleteTarget::selected)
         .collect();
     if !targets.is_empty() {
-        ui.dialog = Some(Dialog::ConfirmDelete {
-            targets,
-            in_trash: pane.location.is_trash(),
-        });
+        let in_trash = pane.location.is_trash();
+        if ui.services.config().general.confirm_permanent_deletion {
+            ui.dialog = Some(Dialog::ConfirmDelete { targets, in_trash });
+        } else {
+            delete_for_good(ui, targets, in_trash);
+        }
     }
 }
 
@@ -1686,11 +1688,19 @@ pub fn confirm_delete(ui: &mut Ui) {
         return;
     }
     if let Some(Dialog::ConfirmDelete { targets, in_trash }) = ui.dialog.take() {
-        let id = ui
-            .services
-            .submit_operation(ui.id, Operation::Delete { targets, in_trash });
-        track_job(ui, id, "Delete");
+        delete_for_good(ui, targets, in_trash);
     }
+}
+
+fn delete_for_good(
+    ui: &mut Ui,
+    targets: Vec<tally_core::operations::DeleteTarget>,
+    in_trash: bool,
+) {
+    let id = ui
+        .services
+        .submit_operation(ui.id, Operation::Delete { targets, in_trash });
+    track_job(ui, id, "Delete");
 }
 
 pub fn confirm_batch_rename(ui: &mut Ui) {
@@ -2177,13 +2187,13 @@ fn held_operation(mods: Mods) -> Option<rune::DragOperation> {
 }
 
 fn asked_operation(
-    ui: &Ui,
-    dest: &Path,
-    files: &[PathBuf],
-    tx: &Tx,
+    mods: Mods,
+    chosen: Option<rune::DragOperation>,
+    usual: Option<rune::DragOperation>,
 ) -> Option<rune::DragOperation> {
-    let offered = usual_operation(ui, dest, files).unwrap_or(rune::DragOperation::Copy);
-    held_operation(tx.drag_mods()).or(tx.drop_operation().filter(|chosen| *chosen != offered))
+    use rune::DragOperation;
+    held_operation(mods).or(chosen
+        .filter(|chosen| *chosen == DragOperation::Copy && usual == Some(DragOperation::Move)))
 }
 
 fn usual_operation(ui: &Ui, dest: &Path, files: &[PathBuf]) -> Option<rune::DragOperation> {
@@ -2215,7 +2225,8 @@ pub fn drop_feedback(ui: &Ui, dest: &Path, info: &rune::DropInfo) -> rune::DropF
 }
 
 pub fn drop_into(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], tx: &Tx) {
-    let asked = asked_operation(ui, &dest, files, tx);
+    let usual = usual_operation(ui, &dest, files);
+    let asked = asked_operation(tx.drag_mods(), tx.drop_operation(), usual);
     place_files(ui, dest, files, asked);
 }
 
@@ -2937,29 +2948,51 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         "interface-reset" => step_interface_scale(ui, 0),
         "sidebar" => toggle_sidebar(ui),
         "preview" => toggle_preview(ui),
-        "undo" => {
-            match ui
-                .services
-                .submit_history(ui.id, crate::services::HistoryDirection::Undo)
-            {
-                Ok(Some(id)) => track_job(ui, id, "Undo"),
-                Ok(None) => {}
-                Err(what) => toast(ui, &format!("{what} can’t be undone"), None),
-            }
-        }
-        "redo" => {
-            if let Ok(Some(id)) = ui
-                .services
-                .submit_history(ui.id, crate::services::HistoryDirection::Redo)
-            {
-                track_job(ui, id, "Redo");
-            }
-        }
+        "undo" => step_history(ui, crate::services::HistoryDirection::Undo),
+        "redo" => step_history(ui, crate::services::HistoryDirection::Redo),
         "settings" => show_settings(ui, None),
         "shortcuts" => show_settings(ui, Some(7)),
         "palette" => crate::palette::open(ui),
         "quit" => ui.services.push_command(crate::services::AppCommand::Quit),
         _ => {}
+    }
+}
+
+fn step_history(ui: &mut Ui, direction: crate::services::HistoryDirection) {
+    if ui.services.working() {
+        if ui.history_job.is_some() {
+            ui.history_steps.push_back(direction);
+        } else {
+            toast(ui, "Wait for the running file operation to finish", None);
+        }
+        return;
+    }
+    match ui.services.submit_history(ui.id, direction) {
+        Ok(Some(id)) => {
+            ui.history_job = Some(id);
+            let label = match direction {
+                crate::services::HistoryDirection::Undo => "Undo",
+                crate::services::HistoryDirection::Redo => "Redo",
+            };
+            track_job(ui, id, label);
+        }
+        Ok(None) => ui.history_steps.clear(),
+        Err(what) => {
+            ui.history_steps.clear();
+            toast(ui, &format!("{what} can’t be undone"), None);
+        }
+    }
+}
+
+pub fn history_done(ui: &mut Ui, id: u64, went_well: bool) {
+    if ui.history_job != Some(id) {
+        return;
+    }
+    ui.history_job = None;
+    if !went_well {
+        ui.history_steps.clear();
+    } else if let Some(next) = ui.history_steps.pop_front() {
+        step_history(ui, next);
     }
 }
 
@@ -3123,7 +3156,7 @@ fn conclude_chooser(ui: &mut Ui, choice: Choice) {
         return;
     };
     match choice {
-        Choice::MissingFolder => toast(ui, "This folder no longer exists", None),
+        Choice::MissingFolder => toast(ui, "This folder does not exist", None),
         Choice::NoFolder => toast(ui, "Choose a local folder", None),
         Choice::Unavailable => toast(ui, "Choose an available file", None),
         Choice::Nothing => toast(ui, "Choose a file", None),
@@ -3340,6 +3373,33 @@ mod tests {
             .find(|e| e.label.as_deref() == Some("New folder"))
             .expect("toolbar has a New folder button")
             .focusable
+    }
+
+    #[test]
+    fn a_plain_drag_follows_the_setting_and_held_keys_decide() {
+        use rune::DragOperation::{Copy, Link, Move};
+        let plain = Mods::default();
+        let ctrl = Mods {
+            ctrl: true,
+            ..plain
+        };
+        let shift = Mods {
+            shift: true,
+            ..plain
+        };
+        let both = Mods {
+            ctrl: true,
+            shift: true,
+            ..plain
+        };
+        for usual in [Some(Copy), Some(Move), None] {
+            assert_eq!(asked_operation(plain, Some(Move), usual), None);
+            assert_eq!(asked_operation(ctrl, Some(Move), usual), Some(Copy));
+            assert_eq!(asked_operation(shift, Some(Move), usual), Some(Move));
+            assert_eq!(asked_operation(both, Some(Move), usual), Some(Link));
+        }
+        assert_eq!(asked_operation(plain, Some(Copy), Some(Move)), Some(Copy));
+        assert_eq!(asked_operation(plain, Some(Copy), None), None);
     }
 
     #[test]

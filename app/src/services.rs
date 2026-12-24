@@ -1757,13 +1757,29 @@ impl Services {
         );
         let rejoined = matches!(record, Record::Running(_));
         control.begun.store(rejoined, Ordering::Release);
-        self.op_controls.lock().insert(id, control);
-        let result = self.operations.send(Work::Files(Box::new(OperationRequest {
+        let beside = {
+            let mut controls = self.op_controls.lock();
+            let beside = operation.small().filter(|paths| {
+                !rejoined
+                    && !controls.is_empty()
+                    && controls.values().all(|other| {
+                        let scope = other.scope.as_ref();
+                        scope.is_some_and(|scope| paths.iter().all(|path| scope.clear_of(path)))
+                    })
+            });
+            controls.insert(id, control);
+            beside
+        };
+        let work = Work::Files(Box::new(OperationRequest {
             window,
             id,
             operation,
             record,
-        })));
+        }));
+        let result = match beside {
+            Some(paths) => self.run_beside(work, &paths[0]),
+            None => self.operations.send(work),
+        };
         drop(pending);
         if let Err(crossbeam_channel::SendError(Work::Files(request))) = result {
             self.op_controls.lock().remove(&id);
@@ -1775,6 +1791,28 @@ impl Services {
             );
         }
         id
+    }
+
+    fn run_beside(
+        &self,
+        work: Work,
+        path: &Path,
+    ) -> Result<(), crossbeam_channel::SendError<Work>> {
+        let services = self.shared();
+        let path = path.to_path_buf();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("tally-op-beside".into())
+            .spawn(move || {
+                if let Ok(work) = rx.recv() {
+                    let _lease = services.readers.enter(&path, None);
+                    services.run_work(jobs::keep_record(work));
+                }
+            });
+        match spawned {
+            Ok(_) => tx.send(work),
+            Err(_) => self.operations.send(work),
+        }
     }
 
     fn reject_operation(&self, window: u64, id: u64, operation: Operation, reason: &str) {
