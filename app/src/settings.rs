@@ -26,6 +26,7 @@ const ROW_PX: f32 = 12.0;
 const ROW_PY: f32 = 8.0;
 const ROW_MIN_H: f32 = 48.0;
 const ROW_GAP: f32 = 16.0;
+const ROW_LABEL_MIN: f32 = 200.0;
 const ACCENT_SWATCH: f32 = 20.0;
 const SETTINGS_HEADER_H: f32 = 48.0;
 const SECTION_GAP: f32 = 24.0;
@@ -1092,7 +1093,7 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 })
             })
             .build(k);
-        let down = IconButton::new(&lucide::ARROW_DOWN_TO_LINE)
+        let down = IconButton::new(&lucide::ARROW_DOWN)
             .variant(IconButtonVariant::GhostMuted)
             .help("Move down")
             .disabled(index + 1 >= order.len())
@@ -2047,9 +2048,12 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
                     .build(k),
             )
             .child(
-                text(s.services.config_path().display().to_string())
+                text(crate::diagnostics::shown_path(&s.services.config_path()))
                     .font(description_style(k))
-                    .color(k.c.text_muted),
+                    .color(k.c.text_muted)
+                    .wrap_anywhere()
+                    .grow(1.0)
+                    .min_w(0.0),
             ),
     );
     p.finish()
@@ -2167,8 +2171,13 @@ fn choice_row(k: &Kit, title: &str, description: &str, control: El) -> El {
         .px(ROW_PX)
         .py(ROW_PY)
         .gap(ROW_GAP)
+        .flex_wrap()
         .items_center()
-        .child(row_text(k, title, description))
+        .child(
+            row_text(k, title, description)
+                .w(ROW_LABEL_MIN)
+                .min_w(ROW_LABEL_MIN),
+        )
         .child(control.label(title.to_owned()))
 }
 
@@ -2205,31 +2214,40 @@ fn slider_row(
         .px(ROW_PX)
         .py(ROW_PY)
         .gap(ROW_GAP)
+        .flex_wrap()
         .items_center()
         .child(
             text(title.to_owned())
                 .font(title_style(k))
                 .color(k.c.text_base)
+                .w(ROW_LABEL_MIN)
+                .min_w(ROW_LABEL_MIN)
                 .grow(1.0)
-                .min_w(0.0)
                 .wrap(),
         )
         .child(
-            row().w(96.0).justify_end().child(
-                text(shown.clone())
-                    .font(description_style(k))
-                    .color(k.c.text_muted),
-            ),
-        )
-        .child(
-            Slider::new(key.to_owned(), value)
-                .label(title.to_owned())
-                .hide_label()
-                .range(min..=max)
-                .width(180.0)
-                .value_text(shown)
-                .on_change(move |s: &mut Ui, value, _| on_change(s, value))
-                .build(k),
+            row()
+                .gap(ROW_GAP)
+                .grow(1.0)
+                .justify_end()
+                .items_center()
+                .child(
+                    row().w(96.0).justify_end().child(
+                        text(shown.clone())
+                            .font(description_style(k))
+                            .color(k.c.text_muted),
+                    ),
+                )
+                .child(
+                    Slider::new(key.to_owned(), value)
+                        .label(title.to_owned())
+                        .hide_label()
+                        .range(min..=max)
+                        .width(180.0)
+                        .value_text(shown)
+                        .on_change(move |s: &mut Ui, value, _| on_change(s, value))
+                        .build(k),
+                ),
         )
 }
 

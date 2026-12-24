@@ -347,10 +347,7 @@ fn sidebar_detail(job: &JobView, phase: JobPhase) -> Option<String> {
             }
         }
         JobPhase::Queued | JobPhase::Preparing => current,
-        JobPhase::Cancelled => job
-            .report
-            .as_ref()
-            .and_then(|r| Some(r.summary().strip_prefix(CANCELLED_LEAD)?.to_owned())),
+        JobPhase::Cancelled => job.report.as_deref().and_then(after_cancelled),
         JobPhase::Failed { .. } | JobPhase::Completed => job.report.as_ref().map(|r| r.summary()),
     }
 }
@@ -654,7 +651,16 @@ pub fn finished_notice(label: &str, report: &OpReport) -> (String, String) {
     } else {
         format!("{label} finished")
     };
-    (title, report.summary())
+    let detail = if report.cancelled && report.failed.is_empty() {
+        after_cancelled(report).unwrap_or_default()
+    } else {
+        report.summary()
+    };
+    (title, detail)
+}
+
+fn after_cancelled(report: &OpReport) -> Option<String> {
+    Some(report.summary().strip_prefix(CANCELLED_LEAD)?.to_owned())
 }
 
 fn phase_status(k: &Kit, phase: JobPhase, summary: String) -> El {

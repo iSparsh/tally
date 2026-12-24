@@ -12,6 +12,10 @@ pub static ARROW_LEFT_RIGHT: Icon = Icon::svg(
     "lucide-arrow-left-right",
     include_str!("../assets/lucide/arrow-left-right.svg"),
 );
+pub static ARROW_DOWN: Icon = Icon::svg(
+    "lucide-arrow-down",
+    include_str!("../assets/lucide/arrow-down.svg"),
+);
 pub static ARROW_DOWN_TO_LINE: Icon = Icon::svg(
     "lucide-arrow-down-to-line",
     include_str!("../assets/lucide/arrow-down-to-line.svg"),
