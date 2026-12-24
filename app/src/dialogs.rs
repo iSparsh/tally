@@ -1853,6 +1853,7 @@ fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectFor
         .position(|&p| p == form.protocol)
         .unwrap_or(0);
     let protocol_picker = SegmentedControl::new(&labels, Some(active_idx))
+        .width(None)
         .on_pick(|s: &mut Ui, index, _| {
             if let Some(DialogState::ConnectServer(form)) = &mut s.dialog
                 && let Some(&proto) = ServerProtocol::ALL.get(index)

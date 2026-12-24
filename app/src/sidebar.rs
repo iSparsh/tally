@@ -43,7 +43,7 @@ const REMOTE: Glyph = Glyph(
     &["folder-remote-symbolic", "network-server-symbolic"],
     &crate::lucide::SERVER,
 );
-const CLOUD: Glyph = Glyph(&["folder-remote-symbolic"], &crate::lucide::CLOUD);
+const CLOUD: Glyph = Glyph(&[], &crate::lucide::CLOUD);
 const EJECT_NAMES: &[&str] = &["media-eject-symbolic"];
 
 fn with_glyph(row: SidebarRow, s: &Ui, k: &Kit, glyph: Glyph) -> SidebarRow {

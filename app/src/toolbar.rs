@@ -535,6 +535,9 @@ fn commit_location(s: &mut Ui, tx: &mut rune::Tx) {
 }
 
 pub fn status_wanted(s: &Ui, pane: &crate::state::Pane, active: bool) -> bool {
+    if pane.location.is_network() {
+        return (active && s.status_note.is_some()) || pane.error.is_some();
+    }
     s.services.config().appearance.always_show_status_bar
         || (active && s.status_note.is_some())
         || pane.loading

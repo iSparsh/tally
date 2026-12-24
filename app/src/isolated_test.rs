@@ -1,11 +1,12 @@
 const ISOLATED: &str = "TALLY_ISOLATED_TEST";
-const FORWARDED: [&str; 6] = [
+const FORWARDED: [&str; 7] = [
     "PBT_REPLAY",
     "PBT_SEED",
     "PBT_MAX_RUNS",
     "PBT_STATS",
     "PBT_FAILURE_DIR",
     "PBT_PROFILE",
+    "TALLY_NEARBY_SHOTS_DIR",
 ];
 
 pub fn run(name: &str, test: impl FnOnce()) {

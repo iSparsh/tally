@@ -24,7 +24,7 @@ use crate::services::NearbyEvent;
 use crate::state::{Dialog, Ui, stray};
 
 const PICKER_WIDTH: f32 = 520.0;
-const PICKER_MAX_HEIGHT: f32 = 460.0;
+const PICKER_MAX_HEIGHT: f32 = 500.0;
 const PICKER_HEAD_HEIGHT: f32 = 52.0;
 const PICKER_FOOTER_HEIGHT: f32 = 36.0;
 const PICKER_ROW_HEIGHT: f32 = 36.0;
@@ -824,7 +824,9 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
             .on_press(move |s: &mut Ui, tx: &mut Tx| {
                 dispatch_send(s, tx, sources.clone(), target.clone());
             })
-            .child(icon(item.icon, PICKER_ICON_SIZE).color(if item.muted {
+            .child(icon(item.icon, PICKER_ICON_SIZE).color(if active {
+                k.c.text_base
+            } else if item.muted {
                 k.c.icon_faint
             } else {
                 k.c.icon_muted
@@ -832,14 +834,18 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
             .child(
                 text(item.label.clone())
                     .font(k.ty.ui_compact)
-                    .color(label_color)
+                    .color(if active { k.c.text_base } else { label_color })
                     .max_w(260.0)
                     .truncate(),
             )
             .child(
                 text(item.detail.clone())
                     .font(k.ty.text_xsmall)
-                    .color(k.c.text_faint)
+                    .color(if active {
+                        k.c.text_base.alpha(0.78)
+                    } else {
+                        k.c.text_faint
+                    })
                     .grow(1.0)
                     .truncate(),
             );
@@ -1129,6 +1135,7 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
         .press_scale(crate::view::PRESS_SCALE);
 
     let header = row()
+        .key("network-header")
         .w_full()
         .items_center()
         .gap(12.0)
@@ -1208,18 +1215,32 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
     content = content.child(servers_section(s, k));
 
     col()
-        .key(format!("network-page-{pane_id}"))
+        .key(format!("network-page-host-{pane_id}"))
         .w_full()
         .h_full()
         .min_h(0.0)
-        .px(PAGE_PAD_X)
-        .py(PAGE_PAD_Y)
-        .items_center()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k))
-        .child(content)
+        .child(
+            col()
+                .key(format!("network-page-{pane_id}"))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_anchor_off_top()
+                .child(
+                    row()
+                        .w_full()
+                        .justify_center()
+                        .items_start()
+                        .px(PAGE_PAD_X)
+                        .pt(PAGE_PAD_Y)
+                        .pb(32.0)
+                        .child(content),
+                )
+                .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k)),
+        )
 }
 
 fn active_receive_strip(s: &Ui, k: &Kit, rx: &ActiveReceive) -> El {
@@ -1850,5 +1871,314 @@ fn tailscale_page_banner(k: &Kit, state: &TailscaleState, loaded: bool) -> Optio
                 .build(k),
         ),
         other => tailscale_picker_hint(k, other, true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Duration;
+
+    use crossbeam_channel::bounded;
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use tally_core::config::ColorScheme;
+    use tally_core::mounts::NetworkMount;
+    use tally_core::nearby::localsend::{IncomingFileMeta, Protocol};
+
+    const SHOT_SIZE: (f32, f32) = (1200.0, 760.0);
+    const STEP: f64 = 1.0 / 60.0;
+
+    fn save_shot(rt: &mut Runtime<Ui>, name: &str) -> (u64, u64) {
+        let pixels = rt
+            .capture_subtree_pixels("kit-root")
+            .expect("capture kit-root");
+        let (w, h, rgba) = pixels.to_rgba().expect("rgba bytes");
+        assert_eq!((w, h), (SHOT_SIZE.0 as u32, SHOT_SIZE.1 as u32));
+        if let Ok(dir) = std::env::var("TALLY_NEARBY_SHOTS_DIR")
+            && !dir.is_empty()
+        {
+            let out_dir = PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&out_dir);
+            let img = image::RgbaImage::from_raw(w, h, rgba).expect("rgba image");
+            img.save(out_dir.join(format!("{name}.png")))
+                .expect("save png");
+        }
+        pixels.signature()
+    }
+
+    fn settle(rt: &mut Runtime<Ui>) {
+        rt.frame(STEP);
+        rt.settle_all();
+        rt.frame(STEP);
+    }
+
+    fn sample_peers() -> (Vec<TailscalePeer>, Vec<LocalSendPeer>) {
+        let ts_peers = vec![
+            TailscalePeer {
+                id: "n1".into(),
+                label: "Sparsh’s Pixel 9".into(),
+                host: "pixel-9.tail1234.ts.net".into(),
+                ipv4: "100.64.0.12".into(),
+                ipv6: String::new(),
+                os: "android".into(),
+                online: true,
+                is_mobile: true,
+                is_own_device: true,
+                can_taildrop: true,
+                no_file_sharing_reason: String::new(),
+            },
+            TailscalePeer {
+                id: "n2".into(),
+                label: "Workstation".into(),
+                host: "workstation.tail1234.ts.net".into(),
+                ipv4: "100.64.0.20".into(),
+                ipv6: String::new(),
+                os: "linux".into(),
+                online: true,
+                is_mobile: false,
+                is_own_device: true,
+                can_taildrop: true,
+                no_file_sharing_reason: String::new(),
+            },
+            TailscalePeer {
+                id: "n3".into(),
+                label: "MacBook Air".into(),
+                host: "macbook.tail1234.ts.net".into(),
+                ipv4: "100.64.0.30".into(),
+                ipv6: String::new(),
+                os: "macos".into(),
+                online: false,
+                is_mobile: false,
+                is_own_device: true,
+                can_taildrop: true,
+                no_file_sharing_reason: String::new(),
+            },
+        ];
+        let ls_peers = vec![LocalSendPeer {
+            alias: "Living Room iPad".into(),
+            device_model: "iPad Air".into(),
+            device_type: "mobile".into(),
+            fingerprint: "AABBCCDD".into(),
+            address: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
+            port: 53317,
+            protocol: Protocol::Https,
+        }];
+        (ts_peers, ls_peers)
+    }
+
+    fn populate_ui(ui: &mut Ui, dark: bool) {
+        ui.services.update_config(move |c| {
+            c.appearance.color_scheme = if dark {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            };
+            c.appearance.show_sidebar = true;
+            c.appearance.show_network = true;
+        });
+        ui.window_size = [SHOT_SIZE.0, SHOT_SIZE.1];
+        ui.last_frame_size = [SHOT_SIZE.0, SHOT_SIZE.1];
+        ui.sidebar_open = true;
+
+        let (ts_peers, ls_peers) = sample_peers();
+        ui.nearby.tailscale = TailscaleState::Ready {
+            taildrop_enabled: true,
+            peers: ts_peers,
+        };
+        ui.nearby.tailscale_loaded = true;
+        ui.nearby.tailscale_loading = false;
+        ui.nearby.localsend_peers = ls_peers;
+        ui.nearby.localsend_scanning = false;
+        ui.nearby.waiting_files = vec![WaitingFile {
+            name: "boarding-pass.pdf".into(),
+            size: 184_320,
+        }];
+        ui.nearby.receiver = Some(ActiveReceive {
+            alias: "thinkpad".into(),
+            port: 53317,
+            pin: Some("4829".into()),
+            expires_at: Instant::now() + Duration::from_secs(540),
+            dest_dir: PathBuf::from("/tmp/Downloads"),
+            progress: Some(TransferProgress {
+                done_bytes: 3_500_000,
+                total_bytes: 8_000_000,
+                done_items: 0,
+                total_items: 2,
+                current: "vacation-clip.mp4".into(),
+                phase: "Receiving".into(),
+            }),
+        });
+        ui.nearby.receive_require_pin = true;
+
+        ui.cloud_remotes = vec![
+            CloudRemote {
+                name: "Google Drive".into(),
+                backend: "drive".into(),
+                provider_label: "Google Drive".into(),
+            },
+            CloudRemote {
+                name: "Work OneDrive".into(),
+                backend: "onedrive".into(),
+                provider_label: "OneDrive".into(),
+            },
+        ];
+        ui.network_mounts = vec![NetworkMount {
+            label: "homelab".into(),
+            mountpoint: PathBuf::from("/mnt/homelab"),
+            fstype: "fuse.sshfs".into(),
+            source: "sparsh@homelab.ts.net:/srv".into(),
+            is_fuse: true,
+        }];
+        ui.remote_mounts = vec![("NAS Media".into(), "smb://nas.local/media".into())];
+    }
+
+    #[test]
+    fn nearby_views_and_dialogs_render_and_respond_to_input() {
+        crate::isolated_test::run(
+            "nearby::tests::nearby_views_and_dialogs_render_and_respond_to_input",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let sample = dir.path().join("proposal.pdf");
+                std::fs::write(&sample, b"hello").unwrap();
+
+                let mut dark_sig = (0, 0);
+                let mut light_sig = (0, 0);
+
+                for dark in [true, false] {
+                    let theme = if dark { "dark" } else { "light" };
+                    let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                    populate_ui(&mut ui, dark);
+                    ui.pane_mut().location = Location::Network;
+                    ui.pane_mut().loading = false;
+                    let _ = ui.services.drain(ui.id);
+
+                    let mut rt =
+                        Runtime::new(ui, crate::view::view, SHOT_SIZE, Env::new(dark, 1.0));
+                    rt.on_key = Some(crate::keys::on_key);
+                    settle(&mut rt);
+
+                    let sig = save_shot(&mut rt, &format!("network-{theme}"));
+                    if dark {
+                        dark_sig = sig;
+                    } else {
+                        light_sig = sig;
+                    }
+
+                    if dark {
+                        let mut perm_ui =
+                            Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                        populate_ui(&mut perm_ui, true);
+                        perm_ui.pane_mut().location = Location::Network;
+                        perm_ui.pane_mut().loading = false;
+                        perm_ui.nearby.receiver = None;
+                        perm_ui.nearby.waiting_files.clear();
+                        perm_ui.nearby.tailscale = TailscaleState::NeedsPermission {
+                            command: "sudo tailscale set --operator=sparsh".into(),
+                        };
+                        let _ = perm_ui.services.drain(perm_ui.id);
+                        let mut perm_rt = Runtime::new(
+                            perm_ui,
+                            crate::view::view,
+                            SHOT_SIZE,
+                            Env::new(true, 1.0),
+                        );
+                        settle(&mut perm_rt);
+                        let perm_sig = save_shot(&mut perm_rt, "network-permission-dark");
+                        assert_ne!(perm_sig, dark_sig);
+                    }
+
+                    rt.update(|s, _| {
+                        s.pane_mut().location = Location::local(dir.path().to_path_buf());
+                        s.send_picker = Some(SendPickerState::new(vec![sample.clone()]));
+                    });
+                    settle(&mut rt);
+                    let picker_sig = save_shot(&mut rt, &format!("send-picker-{theme}"));
+                    assert_ne!(picker_sig, sig);
+
+                    rt.key(KeyEvent {
+                        key: Key::Down,
+                        mods: Mods::default(),
+                    });
+                    settle(&mut rt);
+                    assert_eq!(rt.state.send_picker.as_ref().unwrap().selected, 1);
+
+                    rt.update(|s, _| {
+                        if let Some(p) = s.send_picker.as_mut() {
+                            p.edit.replace_text("ipad");
+                            p.selected = 0;
+                        }
+                    });
+                    settle(&mut rt);
+                    assert_eq!(picker_items(&rt.state, "ipad").len(), 1);
+
+                    rt.key(KeyEvent {
+                        key: Key::Escape,
+                        mods: Mods::default(),
+                    });
+                    settle(&mut rt);
+                    assert!(rt.state.send_picker.is_none());
+
+                    rt.update(|s, _| {
+                        let mut form = ConnectForm::default();
+                        form.host
+                            .replace_text("sftp://alice@nas.local:2222/srv/media");
+                        form.apply_uri_if_pasted();
+                        assert_eq!(form.protocol, ServerProtocol::Sftp);
+                        assert_eq!(form.host.text, "nas.local");
+                        assert_eq!(form.port.text, "2222");
+                        assert_eq!(form.path.text, "/srv/media");
+                        assert_eq!(form.username.text, "alice");
+                        s.dialog = Some(Dialog::ConnectServer(Box::new(form)));
+                    });
+                    settle(&mut rt);
+                    let connect_sig = save_shot(&mut rt, &format!("connect-server-{theme}"));
+                    assert_ne!(connect_sig, picker_sig);
+
+                    let (dec_tx, dec_rx) = bounded(1);
+                    rt.update(|s, _| {
+                        s.dialog = Some(Dialog::IncomingTransfer {
+                            offer: Box::new(IncomingOffer {
+                                session_id: "s1".into(),
+                                sender_alias: "Sparsh’s Pixel 9".into(),
+                                sender_model: "Pixel 9".into(),
+                                sender_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55)),
+                                files: vec![
+                                    IncomingFileMeta {
+                                        id: "1".into(),
+                                        relative_path: PathBuf::from("IMG_2041.jpg"),
+                                        display_name: "IMG_2041.jpg".into(),
+                                        size: 4_200_000,
+                                    },
+                                    IncomingFileMeta {
+                                        id: "2".into(),
+                                        relative_path: PathBuf::from("notes.txt"),
+                                        display_name: "notes.txt".into(),
+                                        size: 2_048,
+                                    },
+                                ],
+                                total_bytes: 4_202_048,
+                                default_dest: PathBuf::from("/home/sparsh/Downloads"),
+                                decision: dec_tx,
+                            }),
+                            dest: TextEdit::new("/home/sparsh/Downloads"),
+                        });
+                    });
+                    settle(&mut rt);
+                    let incoming_sig = save_shot(&mut rt, &format!("incoming-transfer-{theme}"));
+                    assert_ne!(incoming_sig, connect_sig);
+
+                    rt.key(KeyEvent {
+                        key: Key::Escape,
+                        mods: Mods::default(),
+                    });
+                    settle(&mut rt);
+                    assert!(rt.state.dialog.is_none());
+                    assert!(matches!(dec_rx.recv().unwrap(), OfferDecision::Decline));
+                }
+
+                assert_ne!(dark_sig, light_sig);
+            },
+        );
     }
 }
