@@ -259,6 +259,46 @@ fn renaming_a_result_keeps_the_search_and_gives_the_folder_back() {
 }
 
 #[test]
+fn the_selection_stays_put_when_a_result_is_renamed_or_removed() {
+    use crate::services::Operation;
+    isolated(|home| {
+        for name in ["pin_a.txt", "pin_b.txt", "pin_c.txt", "pin_d.txt"] {
+            std::fs::write(home.join(name), name).unwrap();
+        }
+        let mut b = Browser::open(home, true);
+        b.type_text("pin");
+        b.wait_search();
+        let run = |b: &mut Browser, operation: Operation| {
+            b.rt.update(|s, _| {
+                let id = s.services.submit_operation(s.id, operation);
+                crate::actions::track_job(s, id, "Change");
+            });
+            b.wait(|s| s.jobs.iter().all(|job| !job.running));
+            b.wait_search();
+            let pane = b.rt.state.pane();
+            let selected: Vec<_> = pane.selection.iter().collect();
+            assert_eq!(pane.cursor.as_ref(), selected.first());
+            selected
+        };
+        b.rt.update(|s, _| s.pane_mut().select_only(home.join("pin_c.txt")));
+        let rename = Operation::Rename {
+            path: home.join("pin_c.txt"),
+            name: "pin_zz.txt".into(),
+        };
+        assert_eq!(run(&mut b, rename), [home.join("pin_zz.txt")]);
+        b.rt.update(|s, _| s.pane_mut().select_only(home.join("pin_b.txt")));
+        let rows = b.rows();
+        let place = rows.iter().position(|row| row == "pin_b.txt").unwrap();
+        let next = rows.get(place + 1).or(rows.get(place.wrapping_sub(1)));
+        let next = home.join(next.unwrap());
+        let trash = Operation::Trash {
+            paths: vec![home.join("pin_b.txt")],
+        };
+        assert_eq!(run(&mut b, trash), [next]);
+    });
+}
+
+#[test]
 fn switching_to_filter_and_escape_cancel_only_the_active_pane_and_restore_folder() {
     isolated(|home| {
         let mut b = Browser::open(home, true);

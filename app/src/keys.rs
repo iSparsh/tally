@@ -1061,7 +1061,6 @@ pub(crate) mod tests {
         assert!(f.rt.state.leaving.is_none());
 
         f.set(|s| s.dialog = Some(Dialog::Quit));
-        f.focus_button("Quit");
         f.press(Key::Enter);
         assert!(f.rt.state.dialog.is_none());
         assert!(matches!(
@@ -1576,6 +1575,25 @@ pub(crate) mod tests {
         assert_eq!(read("one (2).txt"), "first");
         assert_eq!(read("two.txt"), "second");
         assert!(source.is_file());
+        let step = |f: &mut Fixture, undo: bool| {
+            let jobs = f.rt.state.jobs.len();
+            f.rt.update(|s, _| {
+                let command = if undo { "undo" } else { "redo" };
+                crate::actions::run_command(s, command);
+            });
+            until(f, |s| {
+                s.jobs.len() == jobs + 1 && s.jobs.iter().all(|job| !job.running)
+            });
+        };
+        for _ in 0..2 {
+            step(&mut f, true);
+            assert!(!dest.join("one (2).txt").exists());
+            assert!(!dest.join("two.txt").exists());
+            assert_eq!(read("one.txt"), "mine");
+            step(&mut f, false);
+            assert_eq!(read("one (2).txt"), "first");
+            assert_eq!(read("two.txt"), "second");
+        }
     }
 
     #[test]

@@ -592,13 +592,18 @@ pub fn refresh(ui: &mut Ui) {
     ui.services.refresh_places();
 }
 
-pub fn refresh_after_job(ui: &mut Ui) {
-    let Some(search) = &mut ui.pane_mut().search else {
+pub fn refresh_after_job(ui: &mut Ui, moved: &[(PathBuf, PathBuf)]) {
+    let pane = ui.pane_mut();
+    let Some(search) = &mut pane.search else {
         return refresh(ui);
     };
     search.interrupted = true;
-    ui.pane_mut().folder_sizes.clear();
+    let kept = pane.keep_for_search(moved);
+    pane.folder_sizes.clear();
     run_search(ui);
+    if let Some(search) = &mut ui.pane_mut().search {
+        search.kept = Some(kept);
+    }
     ui.services.refresh_places();
 }
 
@@ -1415,6 +1420,7 @@ pub fn run_search(ui: &mut Ui) {
         generation,
         loading: true,
         interrupted,
+        kept: None,
     });
     ui.services.start_search(
         ui.id,
@@ -2082,8 +2088,8 @@ pub fn extract_to_dialog(ui: &mut Ui) {
         ask_where_to_extract(ui, a, members);
         return;
     }
-    let paths = selected_paths(ui);
-    let Some(path) = paths.first().cloned() else {
+    let archives = |path: &PathBuf| archive::format_for(path).is_some();
+    let Some(path) = ui.pane().selection.iter().find(archives) else {
         return;
     };
     let stem = archive::folder_name(&path);

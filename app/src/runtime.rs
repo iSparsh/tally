@@ -384,10 +384,12 @@ fn handle_event(
                         search.scanned = scanned;
                         search.done = true;
                         search.loading = false;
+                        p.search_ended();
                     }
                     tally_core::search::SearchEvent::Failed(e) => {
                         search.done = true;
                         search.loading = false;
+                        p.search_ended();
                         failed = Some(e);
                     }
                 }
@@ -805,7 +807,7 @@ fn handle_event(
                     });
                     tx.wake_after(STATUS_NOTE_TTL);
                 }
-                actions::refresh_after_job(s);
+                actions::refresh_after_job(s, &report.moved);
                 actions::refresh_around(s, &report);
             }
         },

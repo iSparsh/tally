@@ -18,7 +18,7 @@ use crate::journal::Journal;
 use crate::listing::ListOptions;
 use crate::location::ArchiveLocation;
 use crate::operations::draft::{self, Draft, Spot};
-use crate::operations::{OpContext, OpReport};
+use crate::operations::{CopyRecord, OpContext, OpReport};
 
 pub const MAX_EXTRACT_BYTES: u64 = 8 << 30;
 pub const MAX_ENTRIES: u64 = 100_000;
@@ -1857,6 +1857,12 @@ fn unpack(
     }
     let mut report = x.finish();
     report.elapsed = start.elapsed();
+    for (_, name) in named {
+        let made = dest.join(name);
+        if report.created.iter().any(|path| path.starts_with(&made)) {
+            report.receipts.push(CopyRecord::capture(&made, &made));
+        }
+    }
     if let Err(error) = outcome {
         if !existed {
             let _ = fs::remove_dir(dest);

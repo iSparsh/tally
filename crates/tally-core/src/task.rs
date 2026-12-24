@@ -438,10 +438,10 @@ impl Task {
             Self::BatchRename { pairs } => report.ok().then(|| HistoryAction::Rename {
                 pairs: pairs.clone(),
             }),
-            Self::Delete { .. }
-            | Self::Compress { .. }
-            | Self::Extract { .. }
-            | Self::History { .. } => None,
+            Self::Extract { .. } => (!report.receipts.is_empty()).then(|| HistoryAction::Restore {
+                items: report.receipts.iter().map(trash::made_item).collect(),
+            }),
+            Self::Delete { .. } | Self::Compress { .. } | Self::History { .. } => None,
         }
     }
 }

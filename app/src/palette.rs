@@ -1099,6 +1099,13 @@ fn command_ready(s: &Ui, id: &str) -> bool {
     match id {
         "back" => pane.history_index > 0,
         "forward" => pane.history_index + 1 < pane.history.len(),
+        "extract-here" | "extract-to" => {
+            pane.location.is_archive()
+                || (!pane.selection.is_empty()
+                    && pane.cursor_entry().is_some_and(|entry| {
+                        tally_core::archive::format_for(&entry.path()).is_some()
+                    }))
+        }
         _ => actions::command_allowed(s, id),
     }
 }

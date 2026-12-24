@@ -124,6 +124,13 @@ fn confirm_footer(
     ])
 }
 
+fn question_footer(k: &Kit, label: &str, on_press: impl Fn(&mut Ui) + 'static) -> El {
+    footer(vec![
+        cancel_button(k),
+        action_button(k, label, ButtonVariant::Submit, true, on_press).autofocus(),
+    ])
+}
+
 fn replace_save(k: &Kit, layer: &mut Vec<El>, paths: Vec<std::path::PathBuf>) {
     let summary = match paths.as_slice() {
         [only] => file_name(only),
@@ -359,11 +366,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             }
             base("eject-drive", "Eject Drive", WIDTH_NARROW)
                 .child(content)
-                .footer(confirm_footer(
+                .footer(question_footer(
                     k,
                     if busy { "Queue Eject" } else { "Eject" },
-                    ButtonVariant::Submit,
-                    true,
                     move |s: &mut Ui| {
                         actions::eject_drive(s, drive.clone());
                         s.dialog = None;
@@ -382,25 +387,25 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     true,
                     stop_and_leave,
                 ));
-                buttons.push(action_button(
-                    k,
-                    "Finish in Background",
-                    ButtonVariant::Submit,
-                    true,
-                    |s| {
-                        s.dialog = None;
-                        s.leaving = Some(crate::state::Leaving::Background);
-                        s.services.close_others(s.id);
-                    },
-                ));
+                buttons.push(
+                    action_button(
+                        k,
+                        "Finish in Background",
+                        ButtonVariant::Submit,
+                        true,
+                        |s| {
+                            s.dialog = None;
+                            s.leaving = Some(crate::state::Leaving::Background);
+                            s.services.close_others(s.id);
+                        },
+                    )
+                    .autofocus(),
+                );
             } else {
-                buttons.push(action_button(
-                    k,
-                    "Quit",
-                    ButtonVariant::Submit,
-                    true,
-                    stop_and_leave,
-                ));
+                buttons.push(
+                    action_button(k, "Quit", ButtonVariant::Submit, true, stop_and_leave)
+                        .autofocus(),
+                );
             }
             let message = if working {
                 "File operations are still running."
@@ -439,11 +444,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             }
             base("eject-drive-trash", "Eject Drive", WIDTH_NARROW)
                 .child(content)
-                .footer(confirm_footer(
+                .footer(question_footer(
                     k,
                     if busy { "Queue Eject" } else { "Eject" },
-                    ButtonVariant::Submit,
-                    true,
                     move |s: &mut Ui| {
                         actions::eject_drive(s, drive.clone());
                         s.dialog = None;
@@ -501,7 +504,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                             actions::eject_drive(s, drive_for_eject.clone());
                             s.dialog = None;
                         },
-                    ),
+                    )
+                    .autofocus(),
                 ]))
                 .build(k, layer);
         }

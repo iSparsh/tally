@@ -731,6 +731,20 @@ pub fn restored_item(item: &Restoring, receipt: &CopyRecord) -> Option<TrashItem
     })
 }
 
+pub(crate) fn made_item(receipt: &CopyRecord) -> TrashItem {
+    let meta = receipt.destination.symlink_metadata().ok();
+    TrashItem {
+        trashed_path: PathBuf::new(),
+        info_path: PathBuf::new(),
+        original_path: receipt.destination.clone(),
+        deleted_at: None,
+        is_dir: meta.as_ref().is_some_and(std::fs::Metadata::is_dir),
+        size: meta.as_ref().map_or(0, std::fs::Metadata::len),
+        volume_device: None,
+        receipt: Some(receipt.clone()),
+    }
+}
+
 struct RestorePlan {
     trashed: PathBuf,
     info_path: PathBuf,

@@ -62,6 +62,7 @@ const PLAYHEAD_EVERY: Duration = Duration::from_millis(250);
 const VIDEO_MAX_W: f32 = 960.0;
 const AUDIO_ART_PX: f32 = 180.0;
 const PANEL_MAX_W: f32 = 440.0;
+const CARD_MARGIN: f32 = 16.0;
 
 const IMAGE_EXT: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "jxl", "svg", "svgz",
@@ -699,7 +700,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
     let glance = s.glance.as_ref()?;
     PIXEL_RATIO.store(cx.env().scale.to_bits(), Ordering::Relaxed);
     let k = crate::view::kit_for(s, cx);
-    let window = rune::memo::layout_size("tally-root").unwrap_or([1200.0, 800.0]);
+    let window = window_size();
     let window = [window[0], (window[1] - BAR_LIFT).max(0.0)];
     let entry = &glance.entry;
     let facts = facts_snapshot(entry);
@@ -738,7 +739,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
                     if let Some(poster) = facts.poster.clone() {
                         let image = keep_image(s.services.as_ref(), &poster, 640.0);
                         el().key("glance-poster")
-                            .w(520.0)
+                            .w(card_width(520.0))
                             .h(320.0)
                             .radius(k.radius.md)
                             .clip_rounded(k.radius.md)
@@ -1067,7 +1068,7 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
                 .child(text(sub).font(k.ty.text_small).color(k.c.text_muted)),
         );
     let mut card = col()
-        .w(PANEL_MAX_W)
+        .w(card_width(PANEL_MAX_W))
         .padding(20.0)
         .gap(14.0)
         .radius(k.radius.lg)
@@ -1460,9 +1461,17 @@ fn text_card(k: &Kit, content: &rune::TextStr, lines: usize, window: [f32; 2]) -
         )
 }
 
+fn window_size() -> [f32; 2] {
+    rune::memo::layout_size("tally-root").unwrap_or([1200.0, 800.0])
+}
+
+fn card_width(wanted: f32) -> f32 {
+    wanted.min(window_size()[0] - 2.0 * CARD_MARGIN)
+}
+
 fn spinner_card(k: &Kit, label: &str, width: f32, height: f32) -> El {
     col()
-        .w(width)
+        .w(card_width(width))
         .h(height)
         .center()
         .gap(12.0)
@@ -1480,7 +1489,7 @@ fn spinner_card(k: &Kit, label: &str, width: f32, height: f32) -> El {
 
 fn error_card(k: &Kit, message: String) -> El {
     col()
-        .w(PANEL_MAX_W)
+        .w(card_width(PANEL_MAX_W))
         .padding(22.0)
         .gap(10.0)
         .radius(k.radius.lg)

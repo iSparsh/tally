@@ -121,6 +121,15 @@ pub struct SearchView {
     pub generation: u64,
     pub loading: bool,
     pub interrupted: bool,
+    pub kept: Option<Kept>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Kept {
+    selected: Vec<PathBuf>,
+    cursor: Option<PathBuf>,
+    nearby: Vec<PathBuf>,
+    marked: (usize, Option<PathBuf>),
 }
 
 #[derive(Clone, Debug)]
@@ -789,6 +798,103 @@ impl Pane {
 
     pub fn show_found(&mut self, entries: Arc<Entries>, shown: Arrangement) {
         self.replace_entries(entries, Arc::new(shown));
+        if self.mark_kept() {
+            return self.retain_shown();
+        }
+        self.keep_a_cursor();
+        self.retain_shown();
+    }
+
+    pub fn search_ended(&mut self) {
+        let waiting = self.mark_kept();
+        let nearby = self
+            .search
+            .as_mut()
+            .and_then(|search| search.kept.take())
+            .map(|kept| kept.nearby)
+            .unwrap_or_default();
+        if waiting && self.selection.is_empty() && self.cursor.is_none() {
+            let near = nearby
+                .into_iter()
+                .find(|path| self.entries.position(path).is_some());
+            if let Some(near) = near {
+                self.select_only(near);
+            }
+            self.keep_a_cursor();
+        }
+    }
+
+    pub fn keep_for_search(&mut self, moved: &[(PathBuf, PathBuf)]) -> Kept {
+        let now = |path: &Path| {
+            moved
+                .iter()
+                .find_map(|(from, to)| {
+                    let rest = path.strip_prefix(from).ok()?;
+                    Some(if rest.as_os_str().is_empty() {
+                        to.clone()
+                    } else {
+                        to.join(rest)
+                    })
+                })
+                .unwrap_or_else(|| path.to_path_buf())
+        };
+        let marked = self.marked();
+        let earlier = self
+            .search
+            .as_mut()
+            .and_then(|search| search.kept.take())
+            .filter(|kept| kept.marked == marked);
+        let (selected, cursor, nearby) = match earlier {
+            Some(kept) => (kept.selected, kept.cursor, kept.nearby),
+            None => (
+                self.selection.iter().collect(),
+                self.cursor.clone(),
+                self.nearby().collect(),
+            ),
+        };
+        Kept {
+            selected: selected.iter().map(|path| now(path)).collect(),
+            cursor: cursor.as_deref().map(now),
+            nearby,
+            marked: (0, None),
+        }
+    }
+
+    fn marked(&self) -> (usize, Option<PathBuf>) {
+        (self.selection.len(), self.cursor.clone())
+    }
+
+    fn mark_kept(&mut self) -> bool {
+        let marked = self.marked();
+        let Some(search) = &mut self.search else {
+            return false;
+        };
+        let Some(mut kept) = search.kept.take_if(|kept| kept.marked == marked) else {
+            search.kept = None;
+            return false;
+        };
+        let mut wanted = Selection::on(&self.entries);
+        for place in kept
+            .selected
+            .iter()
+            .filter_map(|path| self.entries.position(path))
+        {
+            wanted.mark(place);
+        }
+        self.selection = wanted;
+        self.cursor = kept
+            .cursor
+            .clone()
+            .filter(|path| self.entries.position(path).is_some());
+        self.anchor = self.cursor.clone();
+        kept.marked = self.marked();
+        if let Some(search) = &mut self.search {
+            search.kept = Some(kept);
+        }
+        true
+    }
+
+    fn keep_a_cursor(&mut self) {
         if self
             .cursor
             .as_ref()
@@ -799,7 +905,6 @@ impl Pane {
                 None => self.clear_selection(),
             }
         }
-        self.retain_shown();
     }
 
     fn sync_column(&mut self) {
@@ -1142,18 +1247,26 @@ impl Pane {
     }
 
     fn neighbour(&self, entries: &Entries) -> Option<PathBuf> {
-        let cursor = self.cursor.as_ref()?;
-        if entries.find(cursor).is_some() {
+        if entries.find(self.cursor.as_ref()?).is_some() {
             return None;
         }
-        let place = self.visible_place(cursor)?;
-        let after = place + 1..(place + 1 + NEIGHBOUR_REACH).min(self.shown.order.len());
-        let before = (place.saturating_sub(NEIGHBOUR_REACH)..place).rev();
-        after
-            .chain(before)
+        self.nearby().find(|path| entries.find(path).is_some())
+    }
+
+    fn nearby(&self) -> impl Iterator<Item = PathBuf> {
+        let place = self
+            .cursor
+            .as_ref()
+            .and_then(|cursor| self.visible_place(cursor));
+        place
+            .into_iter()
+            .flat_map(|place| {
+                let after = place + 1..(place + 1 + NEIGHBOUR_REACH).min(self.shown.order.len());
+                let before = (place.saturating_sub(NEIGHBOUR_REACH)..place).rev();
+                after.chain(before)
+            })
             .filter_map(|place| self.entries.get(self.nth_visible(place)?))
             .map(Entry::path)
-            .find(|path| entries.find(path).is_some())
     }
 
     fn retain_listing_selection(&mut self) {
