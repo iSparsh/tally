@@ -90,6 +90,7 @@ pub fn close_window(s: &mut Ui, tx: &mut rune::Tx) {
             }
         }
     }
+    s.closed = true;
     s.services.registry.remove(s.id);
     s.services.windows_changed();
     s.services.detach(s.id);
@@ -155,6 +156,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx) {
     s.services.close_notice();
     s.away = false;
     s.services.away.store(false, Ordering::Release);
+    s.closed = true;
     s.services.registry.remove(s.id);
     s.services.detach(s.id);
     if s.services.registry.ids().is_empty() && !s.services.chooser_open() {
@@ -205,5 +207,31 @@ mod tests {
         assert!(transient_parent("wayland:").is_none());
         assert!(transient_parent("x11:0").is_none());
         assert!(transient_parent("tally:owner").is_none());
+    }
+
+    #[test]
+    fn a_closed_window_is_not_kept_for_the_next_start() {
+        crate::isolated_test::run(
+            "windows::tests::a_closed_window_is_not_kept_for_the_next_start",
+            || {
+                let kept = Ui::new(None, None);
+                let closing = Ui::new(None, None);
+                let (kept_id, closing_id) = (kept.id, closing.id);
+                let services = kept.services.clone();
+                let mut rt = rune::Runtime::new(
+                    closing,
+                    crate::view::view,
+                    (1280.0, 800.0),
+                    rune::Env::new(true, 1.0),
+                );
+                rt.poll = Some(crate::runtime::poll);
+                assert_eq!(services.registry.ids().len(), 2);
+                rt.update(close_window);
+                rt.state.add_tab(tally_core::location::Location::Trash);
+                rt.frame(0.1);
+                assert!(!services.registry.ids().contains(&closing_id));
+                assert_eq!(services.registry.ids(), [kept_id]);
+            },
+        );
     }
 }

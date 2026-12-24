@@ -1618,6 +1618,7 @@ pub struct Ui {
     pub conflicts: Vec<crate::services::Question>,
     pub unfinished: Vec<tally_core::journal::Unfinished>,
     pub away: bool,
+    pub closed: bool,
     pub leaving: Option<Leaving>,
     pub conflict_default: Option<ConflictChoice>,
     pub overlay_was_open: bool,
@@ -1772,6 +1773,7 @@ impl Ui {
             conflicts: Vec::new(),
             unfinished: Vec::new(),
             away: false,
+            closed: false,
             leaving: None,
             conflict_default: None,
             overlay_was_open: false,
@@ -2399,6 +2401,9 @@ impl Ui {
     }
 
     pub fn update_window_info(&mut self) {
+        if self.closed {
+            return;
+        }
         if self.chooser_request.is_some() {
             return;
         }
