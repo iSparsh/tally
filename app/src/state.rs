@@ -176,6 +176,7 @@ pub struct Pane {
     pub folder_sizes: HashMap<PathBuf, (Option<u64>, Option<u64>)>,
     pub pending_selection: Vec<PathBuf>,
     pub archive_password: Option<String>,
+    pub auto_select: bool,
     pub miller_scroll_end: bool,
     pub miller_active: usize,
     pub miller_pending: Option<(PathBuf, Instant)>,
@@ -217,6 +218,7 @@ impl Pane {
             folder_sizes: HashMap::new(),
             pending_selection: Vec::new(),
             archive_password: None,
+            auto_select: true,
             miller_scroll_end: false,
             miller_active: 0,
             miller_pending: None,
@@ -260,6 +262,7 @@ impl Pane {
             folder_sizes: Default::default(),
             pending_selection: Vec::new(),
             archive_password: self.archive_password.clone(),
+            auto_select: self.auto_select,
             miller_scroll_end: self.miller_scroll_end,
             miller_active: self.miller_active,
             miller_pending: None,
@@ -695,13 +698,15 @@ impl Pane {
             self.anchor = self.cursor.clone();
             self.pending_selection.clear();
         }
-        if self.cursor.is_none() {
-            self.cursor = self.first_path();
-        }
-        if self.selection.is_empty()
-            && let Some(cursor) = self.cursor.clone()
-        {
-            self.selection.insert(cursor);
+        if self.auto_select {
+            if self.cursor.is_none() {
+                self.cursor = self.first_path();
+            }
+            if self.selection.is_empty()
+                && let Some(cursor) = self.cursor.clone()
+            {
+                self.selection.insert(cursor);
+            }
         }
         if self.view == ViewMode::Miller {
             let column = self.current_column(config, self.cursor.clone());
@@ -1615,6 +1620,7 @@ impl Ui {
             pane.sort.key = config.chooser.sort_by;
             pane.sort.descending = config.chooser.sort_descending;
             pane.show_hidden = config.chooser.show_hidden;
+            pane.auto_select = false;
         }
         let mut ui = Ui::with_tabs(id, services, &config, chooser, vec![Tab::new(pane)]);
         ui.start_listing();
