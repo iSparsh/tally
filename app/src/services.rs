@@ -412,6 +412,23 @@ pub struct Services {
 pub struct History {
     pub undo: Vec<HistoryAction>,
     pub redo: Vec<HistoryAction>,
+    lasting: Vec<(usize, &'static str)>,
+}
+
+impl History {
+    fn last(&mut self, what: &'static str) {
+        let depth = self.undo.len();
+        self.lasting.retain(|(at, _)| *at < depth);
+        self.lasting.push((depth, what));
+        self.redo.clear();
+    }
+
+    fn take_lasting(&mut self) -> Option<&'static str> {
+        let depth = self.undo.len();
+        self.lasting
+            .pop_if(|(at, _)| *at >= depth)
+            .map(|(_, what)| what)
+    }
 }
 
 type Picked = Vec<Vec<crate::selection::Selection>>;
@@ -1870,15 +1887,27 @@ impl Services {
         let _ = self.refresh.try_send(());
     }
 
-    pub fn submit_history(&self, window: u64, direction: HistoryDirection) -> Option<u64> {
+    pub fn submit_history(
+        &self,
+        window: u64,
+        direction: HistoryDirection,
+    ) -> Result<Option<u64>, &'static str> {
         if !self.op_controls.lock().is_empty() {
-            return None;
+            return Ok(None);
         }
+        let mut history = self.history.lock();
         let action = match direction {
-            HistoryDirection::Undo => self.history.lock().undo.pop()?,
-            HistoryDirection::Redo => self.history.lock().redo.pop()?,
+            HistoryDirection::Undo => {
+                if let Some(what) = history.take_lasting() {
+                    return Err(what);
+                }
+                history.undo.pop()
+            }
+            HistoryDirection::Redo => history.redo.pop(),
         };
-        Some(self.submit_operation(window, Operation::History { action, direction }))
+        drop(history);
+        Ok(action
+            .map(|action| self.submit_operation(window, Operation::History { action, direction })))
     }
 
     fn run_job(&self, job: Job) {
@@ -2082,6 +2111,8 @@ impl Services {
             let mut h = self.history.lock();
             h.undo.push(action);
             h.redo.clear();
+        } else if let Some(what) = operation.lasting(&report) {
+            self.history.lock().last(what);
         }
         if report.locked
             && let Operation::Extract {
@@ -2215,6 +2246,23 @@ mod tests {
         Operation::Restore {
             items: entries.iter().map(Into::into).collect(),
         }
+    }
+
+    #[test]
+    fn undo_stops_once_at_a_change_that_cannot_be_undone() {
+        let step = |name: &str| HistoryAction::CreateDir {
+            paths: vec![name.into()],
+        };
+        let mut history = History::default();
+        history.undo.push(step("older"));
+        history.last("Deleting");
+        history.last("Replacing files");
+        history.undo.push(step("newer"));
+        assert_eq!(history.take_lasting(), None);
+        history.undo.pop();
+        assert_eq!(history.take_lasting(), Some("Replacing files"));
+        assert_eq!(history.take_lasting(), None);
+        assert_eq!(history.undo.len(), 1);
     }
 
     #[test]

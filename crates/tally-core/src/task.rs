@@ -361,6 +361,20 @@ impl Task {
         }
     }
 
+    pub fn lasting(&self, report: &OpReport) -> Option<&'static str> {
+        if report.items == 0 && report.succeeded == 0 {
+            return None;
+        }
+        match self {
+            Self::History { .. } => None,
+            Self::Copy { .. } | Self::Move { .. } => Some("Replacing files"),
+            Self::Delete { .. } => Some("Deleting"),
+            Self::Compress { .. } => Some("Compressing"),
+            Self::Extract { .. } => Some("Extracting"),
+            _ => Some("That change"),
+        }
+    }
+
     pub fn undoable(&self, report: &OpReport) -> Option<HistoryAction> {
         let made = || report.created.first().filter(|path| !is_remote(path));
         match self {

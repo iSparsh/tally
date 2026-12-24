@@ -2913,15 +2913,17 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         "sidebar" => toggle_sidebar(ui),
         "preview" => toggle_preview(ui),
         "undo" => {
-            if let Some(id) = ui
+            match ui
                 .services
                 .submit_history(ui.id, crate::services::HistoryDirection::Undo)
             {
-                track_job(ui, id, "Undo");
+                Ok(Some(id)) => track_job(ui, id, "Undo"),
+                Ok(None) => {}
+                Err(what) => toast(ui, &format!("{what} can’t be undone"), None),
             }
         }
         "redo" => {
-            if let Some(id) = ui
+            if let Ok(Some(id)) = ui
                 .services
                 .submit_history(ui.id, crate::services::HistoryDirection::Redo)
             {
