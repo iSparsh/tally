@@ -2485,6 +2485,9 @@ fn delete_each<'a>(
             break;
         }
         sweep.starting(path);
+        if ctx.halt(&mut report) {
+            break;
+        }
         if let Some(target) = target
             && let Err(error) = target.verify()
         {

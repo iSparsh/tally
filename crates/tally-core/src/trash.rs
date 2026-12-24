@@ -327,6 +327,9 @@ pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
             break;
         }
         report_progress(ctx, "Move to Trash", path, report.items, total);
+        if ctx.halt(&mut report) {
+            break;
+        }
         if crate::operations::is_remote(path) {
             use gio::prelude::*;
             match crate::operations::gio_file(path).trash(gio::Cancellable::NONE) {
@@ -911,6 +914,9 @@ fn delete_checked<T>(
             break;
         }
         sweep.starting(path);
+        if ctx.halt(&mut report) {
+            break;
+        }
         let checked = if resumed && gone(path) {
             Ok(())
         } else {
@@ -949,6 +955,9 @@ fn empty_in(roots: &[PathBuf], ctx: &OpContext) -> OpReport {
             return report;
         }
         sweep.starting(path);
+        if ctx.halt(&mut report) {
+            return report;
+        }
         match remove_trashed(roots, path, &mounts, &mut sweep) {
             Ok(()) => {
                 report.succeeded += 1;
