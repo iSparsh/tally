@@ -276,7 +276,12 @@ fn main() {
         .on_open_url(open_url);
     #[cfg(target_os = "linux")]
     let _ = &services;
+    rune::fast_exit(put_away);
     app.run();
+    put_away();
+}
+
+fn put_away() {
     ipc::stop();
     Services::global().flush_saves();
     Services::global().finish_session();

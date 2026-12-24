@@ -318,7 +318,7 @@ fn read_zip(file: File) -> Result<Vec<Member>> {
             is_dir: name.ends_with('/') || entry.is_dir(),
             path: normalize_member(&name),
             size: entry.size(),
-            modified: None,
+            modified: entry.last_modified().and_then(zip_system_time),
             encrypted: entry.encrypted(),
             index: i,
         });
@@ -418,7 +418,7 @@ fn read_seven(path: &Path, password: Option<&str>) -> Result<Vec<Member>> {
                                 .ok()
                         })
                 })
-                .map(naive_to_system);
+                .and_then(local_system_time);
             let encrypted = fields.get("Encrypted").is_some_and(|v| v == "+");
             out.push(Member {
                 path: normalize_member(&path),
@@ -1244,7 +1244,6 @@ fn selected_set(catalog: &Catalog, members: Option<&[String]>) -> HashSet<String
 }
 
 fn zip_system_time(time: zip::DateTime) -> Option<SystemTime> {
-    use chrono::{Local, TimeZone};
     let date = chrono::NaiveDate::from_ymd_opt(
         i32::from(time.year()),
         u32::from(time.month()),
@@ -1255,9 +1254,14 @@ fn zip_system_time(time: zip::DateTime) -> Option<SystemTime> {
         u32::from(time.minute()),
         u32::from(time.second()),
     )?;
+    local_system_time(naive)
+}
+
+fn local_system_time(naive: chrono::NaiveDateTime) -> Option<SystemTime> {
+    use chrono::{Local, TimeZone};
     Local
         .from_local_datetime(&naive)
-        .single()
+        .earliest()
         .map(SystemTime::from)
 }
 
@@ -2201,11 +2205,6 @@ pub fn suggested_name(single: Option<(&Path, bool)>, taken: impl Fn(&str) -> boo
         .unwrap_or(plain)
 }
 
-fn naive_to_system(dt: chrono::NaiveDateTime) -> SystemTime {
-    let secs = dt.and_utc().timestamp();
-    system_time_from_unix(secs).unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
 pub fn is_password_error(error: &anyhow::Error) -> bool {
     let text = error.to_string().to_ascii_lowercase();
     text.contains("password") || text.contains("encrypted") || text.contains("wrong passphrase")
@@ -2263,6 +2262,38 @@ mod seven_tests {
         assert!(status.success());
         let catalog = catalog(&archive).unwrap();
         assert!(catalog.members.iter().any(|m| m.path == "src" && m.is_dir));
+    }
+
+    #[test]
+    fn listed_times_match_the_packed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.txt");
+        fs::write(&note, "alpha").unwrap();
+        let packed = fs::metadata(&note).unwrap().modified().unwrap();
+        for format in [
+            ArchiveFormat::Zip,
+            ArchiveFormat::Tar,
+            ArchiveFormat::SevenZip,
+        ] {
+            if format == ArchiveFormat::SevenZip && seven_tool().is_none() {
+                continue;
+            }
+            let archive = dir.path().join(format!("out.{}", format.label()));
+            create(
+                std::slice::from_ref(&note),
+                &archive,
+                format,
+                Compression::Fast,
+                None,
+                &OpContext::default(),
+            )
+            .unwrap();
+            let listed = catalog(&archive).unwrap().members[0].modified.unwrap();
+            let apart = packed
+                .duration_since(listed)
+                .unwrap_or_else(|e| e.duration());
+            assert!(apart <= Duration::from_secs(2), "{format:?}: {apart:?}");
+        }
     }
 
     #[test]

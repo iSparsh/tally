@@ -543,7 +543,8 @@ pub fn settle_focus(s: &mut Ui, tx: &mut Tx) -> bool {
     if closed && returns_to_pane(s) {
         tx.focus(pane_focus_key(s.pane().id), tx.focus_visible());
     }
-    surfaced || closed
+    let kept = crate::dialogs::keep_field_focused(s, tx);
+    surfaced || closed || kept
 }
 
 fn rebound_default(s: &Ui, ev: &KeyEvent, tx: &Tx) -> bool {
@@ -997,6 +998,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_narrow_window_comes_back_with_its_side_panels_put_away() {
+        for (width, shown) in [(400.0, false), (1600.0, true)] {
+            let mut f = Fixture::new(&["a.txt"]);
+            f.set(|s| {
+                s.window_size[0] = width;
+                (s.sidebar_open, s.preview_open) = (false, false);
+                s.apply_def(tally_core::agent::WindowDef {
+                    show_sidebar: Some(true),
+                    show_preview: Some(true),
+                    ..Default::default()
+                });
+                assert_eq!((s.sidebar_open, s.preview_open), (shown, shown));
+                assert_eq!((s.sidebar_tucked, s.preview_tucked), (!shown, !shown));
+            });
+        }
+    }
+
+    #[test]
+    fn a_missing_folder_says_so_in_every_view() {
+        use tally_core::config::ViewMode;
+        for view in [ViewMode::List, ViewMode::Grid, ViewMode::Miller] {
+            let mut f = Fixture::new(&["a.txt"]);
+            let gone = Location::local(f.path("gone"));
+            let config = f.rt.state.services.config();
+            f.set(|s| {
+                let listing = tally_core::listing::list(&gone, Default::default());
+                let pane = s.pane_mut();
+                pane.location = gone;
+                pane.view = view;
+                pane.apply_listing(listing, Default::default(), &config);
+            });
+            assert!(
+                f.rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("pane-error-more-info")),
+                "{view:?}"
+            );
+        }
+    }
+
+    #[test]
     fn return_presses_the_focused_dialog_button() {
         let mut f = Fixture::new(&["a.txt"]);
         f.set(|s| s.dialog = Some(Dialog::Quit));
@@ -1006,7 +1048,7 @@ pub(crate) mod tests {
         assert!(f.rt.state.leaving.is_none());
 
         f.set(|s| s.dialog = Some(Dialog::Quit));
-        f.focus_button("Pause and Quit");
+        f.focus_button("Quit");
         f.press(Key::Enter);
         assert!(f.rt.state.dialog.is_none());
         assert!(matches!(
@@ -1415,6 +1457,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn return_compresses_after_a_format_is_clicked() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.set(crate::actions::compress_dialog);
+        let choice =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some("7z") || e.label.as_deref() == Some("7z"))
+                .expect("the 7z choice");
+        f.rt.click(&choice.path);
+        f.frame();
+        assert!(matches!(
+            f.rt.state.dialog,
+            Some(Dialog::Compress {
+                format: tally_core::archive::ArchiveFormat::SevenZip,
+                ..
+            })
+        ));
+        f.press(Key::Enter);
+        assert_eq!(f.rt.state.jobs.len(), 1);
+    }
+
+    #[test]
     fn compress_never_offers_or_accepts_a_taken_name() {
         let mut f = Fixture::new(&["big.bin", "big.zip", "big (2).zip"]);
         let source = f.path("big.bin");
@@ -1476,6 +1540,35 @@ pub(crate) mod tests {
             source,
             inner: Vec::new(),
         })
+    }
+
+    #[test]
+    fn extract_all_ignores_the_selection() {
+        let mut f = Fixture::new(&[]);
+        std::fs::write(f.path("loose.txt"), "loose").unwrap();
+        std::fs::create_dir(f.path("Notes")).unwrap();
+        let source = f.path("both.zip");
+        tally_core::archive::create(
+            &[f.path("Notes"), f.path("loose.txt")],
+            &source,
+            tally_core::archive::ArchiveFormat::Zip,
+            tally_core::archive::Compression::Fast,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        let archive = Location::Archive(tally_core::location::ArchiveLocation {
+            source,
+            inner: Vec::new(),
+        });
+        f.set(|s| s.navigate(archive));
+        until(&mut f, |s| !s.pane().loading);
+        assert_eq!(f.rt.state.pane().selection.len(), 1);
+        f.set(crate::actions::extract_all_here);
+        let out = f.path("both");
+        until(&mut f, |_| {
+            out.join("loose.txt").exists() && out.join("Notes").exists()
+        });
     }
 
     #[test]

@@ -1301,13 +1301,13 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             menu = menu
                 .item(
                     menu_item(k, icons_on, "Extract All Here").on_select(|s: &mut Ui| {
-                        actions::extract_here(s);
+                        actions::extract_all_here(s);
                         s.context_menu = None;
                     }),
                 )
                 .item(
                     menu_item(k, icons_on, "Extract All To…").on_select(|s: &mut Ui| {
-                        actions::extract_to_dialog(s);
+                        actions::extract_all_to_dialog(s);
                         s.context_menu = None;
                     }),
                 );

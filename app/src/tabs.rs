@@ -24,6 +24,7 @@ const CHIP_ICON: f32 = 14.0;
 const CHIP_ICON_GAP: f32 = 6.0;
 const CHIP_CLOSE_ROOM: f32 = 28.0;
 const PANE_CLOSE_INSET: f32 = 6.0;
+pub const PANE_CLOSE_ROOM: f32 = 40.0;
 const GHOST_OFFSET: [f32; 2] = [12.0, 10.0];
 const GHOST_HEIGHT: f32 = 28.0;
 const GHOST_MAX_WIDTH: f32 = 220.0;

@@ -377,7 +377,7 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         list(s, pane, k, &config, &columns, focused, viewport)
     };
     let archive = archive_banner(s, pane, k)
-        .or_else(|| trash_banner(pane, k))
+        .or_else(|| trash_banner(s, pane, k))
         .unwrap_or_else(el);
     let draft = draft_inline(s, pane).map_or_else(el, |inline| {
         if view == ViewMode::Grid {
@@ -1607,6 +1607,8 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
         let pane_id = pane.id;
         let body = if loading && row_count == 0 {
             reading(k, MILLER_SPINNER_SIZE).grow(1.0)
+        } else if active && pane.error.is_some() {
+            empty_state(pane, k).grow(1.0).min_h(0.0).px(LIST_INSET)
         } else {
             let selected_key = if active {
                 miller_selected_key(pane)
@@ -1995,7 +1997,7 @@ fn grid_row_key(pane: &Pane, rows: &GridRows, index: usize) -> Option<RowKey> {
     })
 }
 
-fn trash_banner(pane: &Pane, k: &Kit) -> Option<El> {
+fn trash_banner(s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
     if !pane.location.is_trash() || pane.entries.is_empty() {
         return None;
     }
@@ -2011,7 +2013,7 @@ fn trash_banner(pane: &Pane, k: &Kit) -> Option<El> {
         tally_core::entry::format_size(size),
     );
     Some(
-        banner(k, "trash-banner", &crate::lucide::TRASH_2, label).child(
+        banner(s, k, "trash-banner", &crate::lucide::TRASH_2, label).child(
             row()
                 .gap(BANNER_ACTION_GAP)
                 .child(
@@ -2032,12 +2034,18 @@ fn trash_banner(pane: &Pane, k: &Kit) -> Option<El> {
     )
 }
 
-fn banner(k: &Kit, key: &str, icon: &'static rune::Icon, label: String) -> El {
+fn banner(s: &Ui, k: &Kit, key: &str, icon: &'static rune::Icon, label: String) -> El {
+    let split = s.tab().panes.len() > 1;
     row()
         .key(key)
         .w_full()
         .h(BANNER_HEIGHT)
-        .px(BANNER_PAD_X)
+        .pl(BANNER_PAD_X)
+        .pr(if split {
+            crate::tabs::PANE_CLOSE_ROOM
+        } else {
+            BANNER_PAD_X
+        })
         .gap(8.0)
         .items_center()
         .fill(k.c.layer_01)
@@ -2052,7 +2060,7 @@ fn banner(k: &Kit, key: &str, icon: &'static rune::Icon, label: String) -> El {
         )
 }
 
-fn archive_banner(_s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
+fn archive_banner(s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
     let Location::Archive(a) = &pane.location else {
         return None;
     };
@@ -2074,10 +2082,10 @@ fn archive_banner(_s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
         tally_core::entry::format_size(catalog.compressed_size),
     );
     Some(
-        banner(k, "archive-banner", &crate::lucide::ARCHIVE, label).child(
+        banner(s, k, "archive-banner", &crate::lucide::ARCHIVE, label).child(
             rune_kit::Button::new("Extract All")
                 .variant(rune_kit::ButtonVariant::Ghost)
-                .on_press(|s: &mut Ui| actions::extract_here(s))
+                .on_press(|s: &mut Ui| actions::extract_all_here(s))
                 .build(k),
         ),
     )

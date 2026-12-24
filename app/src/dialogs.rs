@@ -16,6 +16,8 @@ use tally_core::xdg::AppEntry;
 use crate::actions;
 use crate::state::{Dialog as DialogState, RenameProblem, Ui, stray};
 
+const FIELD_KEY: &str = "dialog-field";
+const CLOSE_KEY: &str = "close";
 const WIDTH_NARROW: f32 = 400.0;
 const WIDTH_WIDE: f32 = 520.0;
 const WIDTH_ERROR: f32 = 560.0;
@@ -46,6 +48,33 @@ fn base(key: &str, title: &str, width: f32) -> Dialog {
         .fit()
         .body_padded(true)
         .on_close(close)
+}
+
+fn stop_and_leave(s: &mut Ui) {
+    s.dialog = None;
+    s.leaving = Some(crate::state::Leaving::Stopping {
+        since: std::time::Instant::now(),
+    });
+    s.cancelling_jobs.extend(s.jobs.iter().map(|job| job.id));
+    s.services.put_down_all();
+}
+
+pub fn keep_field_focused(s: &Ui, tx: &mut rune::Tx) -> bool {
+    let typing = matches!(
+        s.dialog,
+        Some(
+            DialogState::Compress { .. }
+                | DialogState::BatchRename { .. }
+                | DialogState::ExtractTo { .. }
+                | DialogState::Password { .. }
+                | DialogState::Unlock { .. }
+        )
+    );
+    let strayed = typing && tx.focused() == Some(CLOSE_KEY) && !tx.focus_visible();
+    if strayed {
+        tx.focus(FIELD_KEY, false);
+    }
+    strayed
 }
 
 fn cancel_button(k: &Kit) -> El {
@@ -284,7 +313,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     _ => stray(&mut s.stray),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_archive_password(s))
-                .build(k);
+                .build(k)
+                .key(FIELD_KEY);
             base("archive-password", "Archive Password", WIDTH_NARROW)
                 .child(
                     body().child(
@@ -342,30 +372,44 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .build(k, layer);
         }
         DialogState::Quit => {
-            base("quit", "Quit Tally?", WIDTH_WIDE)
-                .child(body().child(body_text(k, "File operations are still running.")))
-                .footer(footer(vec![
-                    cancel_button(k),
-                    action_button(k, "Pause and Quit", ButtonVariant::Neutral, true, |s| {
+            let working = s.services.working();
+            let mut buttons = vec![cancel_button(k)];
+            if working {
+                buttons.push(action_button(
+                    k,
+                    "Pause and Quit",
+                    ButtonVariant::Neutral,
+                    true,
+                    stop_and_leave,
+                ));
+                buttons.push(action_button(
+                    k,
+                    "Finish in Background",
+                    ButtonVariant::Submit,
+                    true,
+                    |s| {
                         s.dialog = None;
-                        s.leaving = Some(crate::state::Leaving::Stopping {
-                            since: std::time::Instant::now(),
-                        });
-                        s.cancelling_jobs.extend(s.jobs.iter().map(|job| job.id));
-                        s.services.put_down_all();
-                    }),
-                    action_button(
-                        k,
-                        "Finish in Background",
-                        ButtonVariant::Submit,
-                        true,
-                        |s| {
-                            s.dialog = None;
-                            s.leaving = Some(crate::state::Leaving::Background);
-                            s.services.close_others(s.id);
-                        },
-                    ),
-                ]))
+                        s.leaving = Some(crate::state::Leaving::Background);
+                        s.services.close_others(s.id);
+                    },
+                ));
+            } else {
+                buttons.push(action_button(
+                    k,
+                    "Quit",
+                    ButtonVariant::Submit,
+                    true,
+                    stop_and_leave,
+                ));
+            }
+            let message = if working {
+                "File operations are still running."
+            } else {
+                "File operations have finished."
+            };
+            base("quit", "Quit Tally?", WIDTH_WIDE)
+                .child(body().child(body_text(k, message)))
+                .footer(footer(buttons))
                 .build(k, layer);
         }
         DialogState::EjectTrash { drive, count, size } => {
@@ -1117,7 +1161,8 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     _ => stray(&mut s.stray),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_batch_rename(s))
-                .build(k),
+                .build(k)
+                .key(FIELD_KEY),
         ))
         .child(checked(
             k,
@@ -1221,7 +1266,8 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     _ => stray(&mut s.stray),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_compress(s))
-                .build(k),
+                .build(k)
+                .key(FIELD_KEY),
         )
         .child(labeled(
             k,
@@ -1324,7 +1370,8 @@ fn extract_to(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             _ => stray(&mut s.stray),
         })
         .on_submit(|s: &mut Ui, _| actions::confirm_extract_to(s))
-        .build(k);
+        .build(k)
+        .key(FIELD_KEY);
     base("extract-to", "Extract", WIDTH_WIDE)
         .description(file_name(archive))
         .child(body().child(input))
@@ -1355,7 +1402,8 @@ fn unlock(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 _ => stray(&mut s.stray),
             })
             .on_submit(|s: &mut Ui, _| actions::confirm_unlock(s))
-            .build(k),
+            .build(k)
+            .key(FIELD_KEY),
     );
     if let Some(error) = error {
         content = content.child(error_callout(k, error));

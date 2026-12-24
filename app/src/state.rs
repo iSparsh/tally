@@ -1968,9 +1968,7 @@ impl Ui {
             typeahead_at: None,
             closed_tabs: Vec::new(),
         };
-        if !crate::view::preview_fits(&ui) {
-            ui.preview_tucked = std::mem::take(&mut ui.preview_open);
-        }
+        ui.tuck_panels();
         ui.update_window_info();
         ui
     }
@@ -2720,8 +2718,18 @@ impl Ui {
                 crate::view::PREVIEW_MAX_WIDTH,
             );
         }
+        self.tuck_panels();
         self.start_listing();
         self.update_window_info();
+    }
+
+    fn tuck_panels(&mut self) {
+        if self.sidebar_open && self.window_size[0] < crate::view::NARROW_WIDTH {
+            self.sidebar_tucked = std::mem::take(&mut self.sidebar_open);
+        }
+        if self.preview_open && !crate::view::preview_fits(self) {
+            self.preview_tucked = std::mem::take(&mut self.preview_open);
+        }
     }
 }
 

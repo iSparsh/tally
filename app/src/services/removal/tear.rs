@@ -391,6 +391,7 @@ fn isolated_services() -> Isolated {
         notice: Default::default(),
         awake: Default::default(),
         session: Default::default(),
+        session_file: Default::default(),
         config_error: Default::default(),
         history: Mutex::default(),
         commands: Mutex::default(),

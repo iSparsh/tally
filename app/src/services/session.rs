@@ -17,13 +17,18 @@ impl Services {
     }
 
     pub(super) fn write_session(&self) {
+        let _writing = self.session_file.lock();
         let windows = self.session.lock().clone();
+        if windows.is_empty() {
+            return;
+        }
         if let Err(error) = Session::running(windows).save_to(&Session::path()) {
             tracing::warn!("saving open tabs: {error:#}");
         }
     }
 
     pub fn finish_session(&self) {
+        let _writing = self.session_file.lock();
         let windows = std::mem::take(&mut *self.session.lock());
         let path = Session::path();
         if !self.config().general.restore_last_window {

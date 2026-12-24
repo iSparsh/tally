@@ -832,13 +832,23 @@ pub fn miller_poll(ui: &mut Ui, tx: &mut rune::Tx) -> bool {
     changed
 }
 
+pub fn extract_all_here(ui: &mut Ui) {
+    if let Location::Archive(a) = ui.pane().location.clone() {
+        extract_opened(ui, a, None);
+    }
+}
+
+fn extract_opened(ui: &mut Ui, a: ArchiveLocation, members: Option<Vec<String>>) {
+    let dest = archive::folder_beside(&a.source);
+    let stem = archive::folder_name(&a.source);
+    let password = ui.pane().archive_password.clone();
+    extract_beside(ui, a.source, members, dest.join(stem), password);
+}
+
 pub fn extract_here(ui: &mut Ui) {
     if let Location::Archive(a) = ui.pane().location.clone() {
         let members = chosen_members(ui, &a);
-        let dest = archive::folder_beside(&a.source);
-        let stem = archive::folder_name(&a.source);
-        let password = ui.pane().archive_password.clone();
-        extract_beside(ui, a.source, members, dest.join(stem), password);
+        extract_opened(ui, a, members);
         return;
     }
     for path in selected_paths(ui) {
@@ -1961,16 +1971,26 @@ pub fn empty_trash(ui: &mut Ui) {
     });
 }
 
+pub fn extract_all_to_dialog(ui: &mut Ui) {
+    if let Location::Archive(a) = ui.pane().location.clone() {
+        ask_where_to_extract(ui, a, None);
+    }
+}
+
+fn ask_where_to_extract(ui: &mut Ui, a: ArchiveLocation, members: Option<Vec<String>>) {
+    let stem = archive::folder_name(&a.source);
+    let dest = archive::folder_beside(&a.source).join(stem);
+    ui.dialog = Some(Dialog::ExtractTo {
+        path: TextEdit::new(dest.display().to_string()),
+        archive: a.source,
+        members,
+    });
+}
+
 pub fn extract_to_dialog(ui: &mut Ui) {
     if let Location::Archive(a) = ui.pane().location.clone() {
-        let stem = archive::folder_name(&a.source);
-        let dest = archive::folder_beside(&a.source).join(stem);
         let members = chosen_members(ui, &a);
-        ui.dialog = Some(Dialog::ExtractTo {
-            path: TextEdit::new(dest.display().to_string()),
-            archive: a.source,
-            members,
-        });
+        ask_where_to_extract(ui, a, members);
         return;
     }
     let paths = selected_paths(ui);
