@@ -1619,7 +1619,7 @@ mod tests {
 
     #[test]
     fn restore_refuses_an_original_folder_that_changed_volumes() {
-        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+        let Ok(other) = tempfile::tempdir_in(crate::own_home::other_drive()) else {
             return;
         };
         let (dir, root, _roots) = fixture();

@@ -1,3 +1,5 @@
+mod own_home;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -12,7 +14,6 @@ use tally_core::operations::{Conflict, ConflictChoice, OpContext, OpReport};
 use tally_core::task::Task;
 
 const WINDOW: &str = "--window";
-const OTHER_DRIVE: &str = "/dev/shm";
 const LARGE: usize = 48 * 1024 * 1024;
 const SMALL: usize = 40;
 const DELAYS_MS: [u64; 7] = [0, 2, 5, 9, 15, 25, 45];
@@ -60,7 +61,7 @@ impl Place {
     fn new(kind: Kind) -> Self {
         let place = Self {
             here: tempfile::tempdir().unwrap(),
-            there: tempfile::tempdir_in(OTHER_DRIVE).unwrap(),
+            there: tempfile::tempdir_in(own_home::other_drive()).unwrap(),
             kind,
         };
         let album = place.here.path().join("items/album");

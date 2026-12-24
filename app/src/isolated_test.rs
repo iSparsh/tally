@@ -36,6 +36,7 @@ pub fn run(name: &str, test: impl FnOnce()) {
         ])
         .env_clear()
         .env(ISOLATED, name)
+        .env(crate::own_home::OWN_HOME, dir.path())
         .env("HOME", &home)
         .env("TMPDIR", dir.path())
         .env("XDG_CONFIG_HOME", home.join("config"))

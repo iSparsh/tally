@@ -1,3 +1,5 @@
+mod own_home;
+
 use std::fs;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -10,7 +12,6 @@ use tally_core::operations::{ConflictChoice, Drafts, HistoryAction, OpContext};
 use tally_core::task::Task;
 use tear_pbt::prelude::*;
 
-const OTHER_DRIVE: &str = "/dev/shm";
 const LARGE: usize = 20 * 1024 * 1024;
 const SHOWN_FROM: u64 = 1024 * 1024;
 const STEP: usize = 4096;
@@ -189,7 +190,7 @@ fn a_paused_transfer_ends_like_one_that_never_stopped() {
         |_, (moving, stop, how)| {
             let stop = stop as u64;
             let here = tempfile::tempdir().unwrap();
-            let there = tempfile::tempdir_in(OTHER_DRIVE).unwrap();
+            let there = tempfile::tempdir_in(own_home::other_drive()).unwrap();
             let private = tempfile::tempdir().unwrap();
             let records = private.path().join("records");
             let source = here.path().join("album");
@@ -262,7 +263,7 @@ fn a_paused_transfer_ends_like_one_that_never_stopped() {
 #[test]
 fn resuming_does_not_write_the_finished_part_again() {
     let here = tempfile::tempdir().unwrap();
-    let there = tempfile::tempdir_in(OTHER_DRIVE).unwrap();
+    let there = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let private = tempfile::tempdir().unwrap();
     let records = private.path().join("records");
     let source = here.path().join("big");
@@ -296,7 +297,7 @@ fn resuming_does_not_write_the_finished_part_again() {
 #[test]
 fn undo_after_a_resume_covers_the_items_copied_before_it() {
     let here = tempfile::tempdir().unwrap();
-    let there = tempfile::tempdir_in(OTHER_DRIVE).unwrap();
+    let there = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let private = tempfile::tempdir().unwrap();
     let records = private.path().join("records");
     let items: Vec<PathBuf> = (0..4)
@@ -591,7 +592,7 @@ fn queued_jobs_come_back_in_the_order_they_were_asked_for() {
 fn dismissing_a_job_removes_its_part_and_keeps_what_finished() {
     for finished in [true, false] {
         let here = tempfile::tempdir().unwrap();
-        let there = tempfile::tempdir_in(OTHER_DRIVE).unwrap();
+        let there = tempfile::tempdir_in(own_home::other_drive()).unwrap();
         let private = tempfile::tempdir().unwrap();
         let records = private.path().join("records");
         let album = here.path().join("album");

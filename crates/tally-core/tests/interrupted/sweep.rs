@@ -17,7 +17,6 @@ const WORK: &str = "work";
 const RECOVER: &str = "recover";
 const REPORT: &str = "report";
 const OK: &str = "ok";
-const OTHER_DRIVE: &str = "/dev/shm";
 const FAILURES: [i32; 2] = [libc::EIO, libc::ENOSPC];
 const RECOVERY_STRIDE: usize = 7;
 const HIDDEN: &str = ".tally";
@@ -37,7 +36,7 @@ impl Place {
         let here = tempfile::tempdir().unwrap();
         let there = scenario
             .crosses_drives()
-            .then(|| tempfile::tempdir_in(OTHER_DRIVE).unwrap());
+            .then(|| tempfile::tempdir_in(crate::own_home::other_drive()).unwrap());
         let world = World {
             here: here.path().to_owned(),
             there: there.as_ref().unwrap_or(&here).path().to_owned(),

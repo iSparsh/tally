@@ -18,6 +18,9 @@ mod lucide;
 mod marquee;
 mod menus;
 mod operations_ui;
+#[cfg(test)]
+#[path = "../../crates/tally-core/tests/own_home/mod.rs"]
+mod own_home;
 mod palette;
 mod portal;
 mod preview;

@@ -1,3 +1,6 @@
+#[path = "../../crates/tally-core/tests/own_home/mod.rs"]
+mod own_home;
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
 

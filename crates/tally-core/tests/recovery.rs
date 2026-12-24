@@ -1,3 +1,5 @@
+mod own_home;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
@@ -92,7 +94,7 @@ fn a_failed_cross_device_move_keeps_the_source_and_existing_destination() {
     }
 
     let source = tempfile::tempdir().unwrap();
-    let Ok(destination) = tempfile::tempdir_in("/dev/shm") else {
+    let Ok(destination) = tempfile::tempdir_in(own_home::other_drive()) else {
         return;
     };
     let root = source.path();
@@ -128,7 +130,7 @@ fn replacing_the_new_copy_cannot_trigger_source_deletion() {
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     let source = tempfile::tempdir().unwrap();
-    let Ok(destination) = tempfile::tempdir_in("/dev/shm") else {
+    let Ok(destination) = tempfile::tempdir_in(own_home::other_drive()) else {
         return;
     };
     if source.path().metadata().unwrap().dev() == destination.path().metadata().unwrap().dev() {

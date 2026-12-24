@@ -1,3 +1,5 @@
+mod own_home;
+
 use std::path::{Path, PathBuf};
 use tally_core::xdg::{open_terminal, run_program};
 

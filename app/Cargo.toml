@@ -50,3 +50,4 @@ image.workspace = true
 tar.workspace = true
 tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "ddecb8dcef31f320f67fc771985454e550497307" }
 tempfile = "3"
+libc.workspace = true

@@ -42,6 +42,7 @@ fn isolated(test: impl FnOnce(&Path)) {
         ])
         .env_clear()
         .env(CHILD, root.path())
+        .env(crate::own_home::OWN_HOME, root.path())
         .env("HOME", root.path().join("home"))
         .env("DBUS_SESSION_BUS_ADDRESS", "");
     for key in [

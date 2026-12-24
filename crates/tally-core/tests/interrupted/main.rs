@@ -1,3 +1,5 @@
+#[path = "../own_home/mod.rs"]
+mod own_home;
 #[cfg(target_arch = "x86_64")]
 mod scenario;
 #[cfg(target_arch = "x86_64")]

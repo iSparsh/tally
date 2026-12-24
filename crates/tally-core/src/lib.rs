@@ -24,6 +24,10 @@ pub mod trash;
 pub mod worker;
 pub mod xdg;
 
+#[cfg(test)]
+#[path = "../tests/own_home/mod.rs"]
+mod own_home;
+
 pub use entry::Entry;
 pub use location::Location;
 

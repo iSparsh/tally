@@ -3109,6 +3109,7 @@ dependencies = [
  "flate2",
  "globset",
  "image",
+ "libc",
  "notify",
  "parking_lot",
  "png",

@@ -1,3 +1,5 @@
+mod own_home;
+
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -67,7 +69,7 @@ fn replacing_a_link_never_writes_through_it() {
 #[test]
 fn move_merge_keeps_skipped_files_and_undo_preserves_existing_children() {
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     for dst in [tmp.path().join("local"), other.path().join("cross")] {
         let src = tmp.path().join("folder");
         let target = dst.join("folder");
@@ -709,7 +711,7 @@ fn a_failed_folder_copy_keeps_the_finished_file_and_can_be_undone() {
 #[test]
 fn a_cross_device_move_refuses_a_folder_changed_while_it_copies() {
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let source = tmp.path().join("folder");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("a"), "a").unwrap();
@@ -735,7 +737,7 @@ fn a_cross_device_move_refuses_a_folder_changed_while_it_copies() {
 fn cancelling_at_the_end_of_a_cross_device_move_keeps_the_source() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let source = tmp.path().join("large");
     fs::File::create(&source)
         .unwrap()
@@ -777,7 +779,7 @@ fn a_cross_device_move_keeps_the_source_when_it_cannot_be_removed() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     if tmp.path().metadata().unwrap().dev() == other.path().metadata().unwrap().dev() {
         return;
     }
@@ -801,7 +803,7 @@ fn a_cross_device_move_keeps_the_source_when_it_cannot_be_removed() {
 #[test]
 fn cross_device_move_replaces_a_file_with_a_folder() {
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let source = tmp.path().join("folder");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("inside"), "data").unwrap();
@@ -819,7 +821,7 @@ fn cross_device_move_replaces_a_file_with_a_folder() {
 #[test]
 fn cross_device_move_replaces_a_link_with_a_folder_without_touching_its_target() {
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let outside = tmp.path().join("outside");
     fs::write(&outside, "outside").unwrap();
     let source = tmp.path().join("folder");
@@ -871,7 +873,7 @@ fn copy_progress_reports_the_estimated_total_bytes_and_items() {
 #[test]
 fn cross_device_move_keeps_a_symlink_link_only() {
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let target = tmp.path().join("target");
     let link = tmp.path().join("link");
     fs::write(&target, "data").unwrap();
@@ -892,7 +894,7 @@ fn a_cancelled_folder_copy_keeps_finished_files_and_drops_the_part() {
     use std::sync::atomic::Ordering;
     for moving in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir_in("/dev/shm").unwrap();
+        let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
         let source = tmp.path().join("album");
         fs::create_dir_all(source.join("deep")).unwrap();
         for name in ["one", "two", "deep/three"] {
