@@ -386,6 +386,25 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                     }
                 }
             }
+            s.sidebar_open = config.appearance.show_sidebar
+                && s.window_size[0] >= crate::view::NARROW_WIDTH;
+            s.preview_open = config.appearance.show_preview && crate::view::preview_fits(s);
+            s.sidebar_width = config.appearance.sidebar_width;
+            s.preview_width = config.appearance.preview_width;
+            s.folder_tree_ready = false;
+            actions::ensure_folder_tree(s);
+            let mut hidden_changed = false;
+            for tab in &mut s.tabs {
+                for pane in &mut tab.panes {
+                    if pane.show_hidden != config.views.show_hidden {
+                        pane.show_hidden = config.views.show_hidden;
+                        hidden_changed = true;
+                    }
+                }
+            }
+            if hidden_changed {
+                s.start_listing();
+            }
         } else {
             state.restore_armed = Some(std::time::Instant::now());
         }
