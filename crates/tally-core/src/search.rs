@@ -62,6 +62,7 @@ struct Scan<'a> {
     scanned: usize,
     batch: Vec<Entry>,
     found: usize,
+    loose: usize,
 }
 
 impl Scan<'_> {
@@ -81,11 +82,17 @@ impl Scan<'_> {
         if !self.opts.list.show_hidden && name.starts_with('.') {
             return false;
         }
+        if name.to_lowercase().contains(self.query) {
+            self.found += 1;
+        } else if self.loose < self.opts.max_results {
+            self.loose += 1;
+        } else {
+            return false;
+        }
         let mut entry = Entry::from_path(path, self.opts.list.follow_links);
         entry.hidden = name.starts_with('.');
         entry.set_score(score);
         self.batch.push(entry);
-        self.found += 1;
         if self.batch.len() >= 128 {
             self.flush();
         }
@@ -224,6 +231,7 @@ pub fn run(
         scanned: 0,
         batch: Vec::new(),
         found: 0,
+        loose: 0,
     };
     if opts.respect_ignore {
         let mut skip = opts.skip.clone();
@@ -371,6 +379,38 @@ mod integration_tests {
         }
         names.sort();
         names
+    }
+
+    #[test]
+    fn loose_matches_do_not_crowd_out_a_name_that_contains_the_query() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("deep")).unwrap();
+        for n in 0..9 {
+            std::fs::write(dir.path().join(format!("l-o-c-k-{n}")), "a").unwrap();
+        }
+        std::fs::write(dir.path().join("deep/lock"), "a").unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        run(
+            dir.path().to_path_buf(),
+            "lock".into(),
+            SearchOptions {
+                max_results: 3,
+                ..SearchOptions::default()
+            },
+            SearchControl::default(),
+            tx,
+        );
+        let names: Vec<_> = rx
+            .iter()
+            .filter_map(|event| match event {
+                SearchEvent::Batch(entries) => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .map(|e| e.name.to_string())
+            .collect();
+        assert_eq!(names.len(), 4);
+        assert!(names.iter().any(|name| name == "lock"));
     }
 
     #[test]

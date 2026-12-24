@@ -358,3 +358,26 @@ fn palette_and_pane_search_cancellation_are_isolated_per_window_including_detach
         assert!(other.cancelled() && pane_b.cancelled());
     });
 }
+
+#[test]
+fn palette_lists_the_closest_names_first_however_many_files_match_loosely() {
+    isolated(|home| {
+        for n in 0..90 {
+            std::fs::write(home.join(format!("LICENSE.vendor{n}")), b"fixture").unwrap();
+        }
+        let deep = home.join("sub/deeper");
+        std::fs::create_dir_all(deep.join("locked")).unwrap();
+        for file in ["locked.zip", "unlocked.txt", "locked-door.txt"] {
+            std::fs::write(deep.join(file), b"fixture").unwrap();
+        }
+        let mut b = Browser::open(home, true);
+        b.palette("locked");
+        b.wait(|s| s.palette.as_ref().unwrap().files_done);
+        let files = &b.rt.state.palette.as_ref().unwrap().files;
+        let names: Vec<_> = files.iter().take(4).map(|e| &*e.name).collect();
+        assert_eq!(
+            names,
+            ["locked", "locked.zip", "locked-door.txt", "unlocked.txt"]
+        );
+    });
+}

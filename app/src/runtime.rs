@@ -346,7 +346,11 @@ fn handle_event(
                 match event {
                     tally_core::search::SearchEvent::Batch(mut entries) => {
                         palette.files.append(&mut entries);
-                        crate::palette::sort_files(&mut palette.files, near.as_deref());
+                        crate::palette::sort_files(
+                            &mut palette.files,
+                            &palette.searched,
+                            near.as_deref(),
+                        );
                         palette.files.truncate(crate::palette::STREAM_LIMIT);
                     }
                     tally_core::search::SearchEvent::Done { .. } => {

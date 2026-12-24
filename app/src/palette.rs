@@ -16,6 +16,7 @@ use crate::state::{Ui, stray};
 pub const FILE_LIMIT: usize = 6;
 pub const STREAM_LIMIT: usize = FILE_LIMIT * 8;
 const MATCH_LIMIT: usize = 40;
+const LOOSE_MATCH: u8 = 4;
 const SETTING_LIMIT: usize = 8;
 const SETTING_TITLE_FLOOR: u32 = 800;
 const SETTING_DESCRIPTION_SCORE: u32 = 300;
@@ -486,12 +487,35 @@ fn proximity(path: &Path, near: Option<&Path>, home: Option<&Path>) -> u8 {
     }
 }
 
-pub fn sort_files(files: &mut [FileEntry], near: Option<&Path>) {
+fn name_match(name: &str, query: &str) -> u8 {
+    let name = name.to_lowercase();
+    let stem = name.split_once('.').map_or(name.as_str(), |(stem, _)| stem);
+    if name == query {
+        0
+    } else if stem == query {
+        1
+    } else if name.starts_with(query) {
+        2
+    } else if name.contains(query) {
+        3
+    } else {
+        LOOSE_MATCH
+    }
+}
+
+pub fn sort_files(files: &mut [FileEntry], query: &str, near: Option<&Path>) {
+    let query = query.trim().trim_end_matches('/').to_lowercase();
+    let wanted = query.rsplit('/').next().unwrap_or_default();
     let home = Location::home();
     let home = home.native_path();
     files.sort_by(|a, b| {
-        b.folder_items()
-            .cmp(&a.folder_items())
+        let grade = name_match(&a.name, wanted);
+        grade
+            .cmp(&name_match(&b.name, wanted))
+            .then_with(|| match grade {
+                LOOSE_MATCH => b.score().cmp(&a.score()),
+                _ => std::cmp::Ordering::Equal,
+            })
             .then_with(|| proximity(&a.path(), near, home).cmp(&proximity(&b.path(), near, home)))
             .then_with(|| {
                 a.path()
@@ -509,6 +533,14 @@ fn scope_label(scope: PaletteSearch) -> &'static str {
         PaletteSearch::Folder => "This folder",
         PaletteSearch::Home => "Home",
         PaletteSearch::Computer => "Computer",
+    }
+}
+
+fn found_label(scope: PaletteSearch) -> &'static str {
+    match scope {
+        PaletteSearch::Folder => "Found in this folder",
+        PaletteSearch::Home => "Found in Home",
+        PaletteSearch::Computer => "Found on this computer",
     }
 }
 
@@ -838,7 +870,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         list = list.child(row);
     }
     if !files.is_empty() || palette.files_loading {
-        list = list.child(section(k, "palette-section-files".into(), "Files".into()));
+        list = list.child(section(
+            k,
+            "palette-section-files".into(),
+            found_label(palette.scope).into(),
+        ));
     }
     for (offset, entry) in files.iter().enumerate() {
         let index = matches.len() + offset;
