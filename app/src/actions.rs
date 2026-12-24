@@ -2982,9 +2982,10 @@ pub fn spring_poll(s: &mut Ui, tx: &mut Tx) -> bool {
     };
     match target {
         SpringTarget::Folder(path, site) => {
-            if let crate::state::DropSite::Pane(id) = site
-                && let Some(index) = s.tab().panes.iter().position(|p| p.id == id)
-            {
+            if let crate::state::DropSite::Pane(id) = site {
+                let Some(index) = s.tab().panes.iter().position(|pane| pane.id == id) else {
+                    return true;
+                };
                 s.tab_mut().active = index;
             }
             if s.pane().location.transfer_destination().as_ref() != Some(&path) {
