@@ -512,12 +512,8 @@ fn push_location_facts(
         shown,
     );
     if local {
-        push_fact(
-            rows,
-            k,
-            "Owner",
-            format!("{} · {}", entry.owner(), entry.group()),
-        );
+        push_fact(rows, k, "Owner", entry.owner());
+        push_fact(rows, k, "Group", entry.group());
         push_fact(rows, k, "Permissions", entry.permissions());
     }
 }

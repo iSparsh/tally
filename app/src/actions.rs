@@ -149,7 +149,7 @@ pub fn click_entry(ui: &mut Ui, pane_id: u64, path: PathBuf, mods: Mods) {
     if !pane.is_shown(&path) {
         return;
     }
-    let was_selected = pane.selection.contains(&path);
+    let choosing = mods.cmd || mods.ctrl || mods.shift;
     if mods.cmd || mods.ctrl {
         pane.toggle_select(path.clone());
     } else if mods.shift {
@@ -157,11 +157,16 @@ pub fn click_entry(ui: &mut Ui, pane_id: u64, path: PathBuf, mods: Mods) {
     } else {
         pane.select_only(path.clone());
     }
-    if config.general.activation == ActivationMode::SingleClick && !was_selected {
-        let path = path.clone();
+    if config.general.activation == ActivationMode::SingleClick && !choosing {
         open_entry(ui, path, mods);
     }
     ui.update_window_info();
+}
+
+pub fn double_click_entry(ui: &mut Ui, path: PathBuf, mods: Mods) {
+    if ui.services.config().general.activation != ActivationMode::SingleClick {
+        open_entry(ui, path, mods);
+    }
 }
 
 pub fn folder_location(parent: &Location, entry: &tally_core::entry::Entry) -> Option<Location> {

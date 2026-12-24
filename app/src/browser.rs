@@ -765,7 +765,7 @@ fn list_row(
     };
     let open = {
         let path = path.clone();
-        move |s: &mut Ui, tx: &mut Tx| actions::open_entry(s, path.clone(), tx.mods())
+        move |s: &mut Ui, tx: &mut Tx| actions::double_click_entry(s, path.clone(), tx.mods())
     };
     let context = context_handler(pane_id, path.clone());
     let mut r = hoverable(
@@ -1199,7 +1199,7 @@ fn grid_tile(
     })
     .on_double_press({
         let path = path.clone();
-        move |s: &mut Ui, tx: &mut Tx| actions::open_entry(s, path.clone(), tx.mods())
+        move |s: &mut Ui, tx: &mut Tx| actions::double_click_entry(s, path.clone(), tx.mods())
     })
     .on_secondary_press(context_handler(pane_id, path.clone()));
     tile = drag_source(tile, s, k, pane_id, &path, true);

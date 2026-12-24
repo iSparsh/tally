@@ -1554,6 +1554,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn one_click_opens_and_ctrl_click_only_chooses() {
+        crate::isolated_test::run(
+            "keys::tests::one_click_opens_and_ctrl_click_only_chooses",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let folder = f.path("sub");
+                std::fs::create_dir(&folder).unwrap();
+                f.rt.update(|s, _| {
+                    s.services.update_config(|c| {
+                        c.general.activation = tally_core::config::ActivationMode::SingleClick
+                    });
+                    s.reload_current();
+                });
+                until(&mut f, |s| s.pane().entries.len() == 2);
+                let click = |f: &mut Fixture, mods: Mods| {
+                    let path = folder.clone();
+                    f.rt.update(move |s, _| {
+                        let pane = s.pane().id;
+                        crate::actions::click_entry(s, pane, path, mods)
+                    });
+                    f.frame();
+                };
+                let here = f.dir.path().to_path_buf();
+                let ctrl = Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                };
+                click(&mut f, ctrl);
+                assert_eq!(f.rt.state.pane().location.native_path(), Some(&*here));
+                assert!(f.rt.state.pane().selection.contains(&folder));
+                click(&mut f, Mods::default());
+                until(&mut f, |s| {
+                    s.pane().location.native_path() == Some(folder.as_path())
+                });
+            },
+        );
+    }
+
+    #[test]
     fn properties_follow_the_file_they_describe() {
         let mut f = Fixture::new(&["a.txt", "b.txt"]);
         let (old, new) = (f.path("a.txt"), f.path("c.txt"));
