@@ -386,8 +386,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                     }
                 }
             }
-            s.sidebar_open = config.appearance.show_sidebar
-                && s.window_size[0] >= crate::view::NARROW_WIDTH;
+            s.sidebar_open =
+                config.appearance.show_sidebar && s.window_size[0] >= crate::view::NARROW_WIDTH;
             s.preview_open = config.appearance.show_preview && crate::view::preview_fits(s);
             s.sidebar_width = config.appearance.sidebar_width;
             s.preview_width = config.appearance.preview_width;
@@ -2270,6 +2270,16 @@ fn effective_shortcut(config: &Config, command: &actions::Command) -> Option<Sho
     }
 }
 
+fn command_chords(config: &Config, command: &actions::Command) -> Vec<Shortcut> {
+    match config.keybinds.get(command.id) {
+        Some(bindings) => bindings
+            .iter()
+            .filter_map(|value| value.parse().ok())
+            .collect(),
+        None => default_shortcut(command).into_iter().collect(),
+    }
+}
+
 fn default_shortcut(command: &actions::Command) -> Option<Shortcut> {
     if command.shortcut.is_empty() {
         None
@@ -2290,7 +2300,7 @@ fn assign_shortcut(
             if command.id == id {
                 continue;
             }
-            if effective_shortcut(&config, command).as_ref() == Some(shortcut) {
+            if command_chords(&config, command).contains(shortcut) {
                 if let Some(state) = ui.settings.as_mut() {
                     state
                         .conflict_owner
