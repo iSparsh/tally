@@ -25,6 +25,7 @@ pub mod mounts;
 mod named;
 pub mod operations;
 pub mod order;
+pub mod plugins;
 pub mod process;
 pub mod recent;
 pub mod remote;
