@@ -523,6 +523,142 @@ fn selection_matches(
     action.matches(&ctx, settings)
 }
 
+enum PluginJobKind {
+    Script { cwd: PathBuf, input: Option<String> },
+    Request(Request),
+}
+
+fn spawn_plugin_job(
+    ui: &mut Ui,
+    record: PluginRecord,
+    label: String,
+    paths: Vec<PathBuf>,
+    kind: PluginJobKind,
+) {
+    let job_id = crate::services::next_id();
+    let cancel = CancelHandle::new();
+    let cancel_on_quit = !matches!(kind, PluginJobKind::Script { .. });
+    ui.services
+        .register_plugin_cancel(job_id, cancel.clone(), cancel_on_quit);
+    actions::track_job(ui, job_id, &label);
+
+    let window = ui.id;
+    let services = ui.services.clone();
+    let location = ui.pane().location.clone();
+    let err_record = record.clone();
+    let err_label = label.clone();
+
+    let spawned = std::thread::Builder::new()
+        .name("tally-plugin".into())
+        .spawn(move || {
+            run_plugin_job(
+                &services, window, job_id, record, label, paths, location, kind, cancel,
+            );
+        });
+    if let Err(error) = spawned {
+        abort_unstarted_job(ui, job_id, &err_label, &err_record, error);
+    }
+}
+
+fn abort_unstarted_job(
+    ui: &mut Ui,
+    job_id: u64,
+    label: &str,
+    record: &PluginRecord,
+    error: std::io::Error,
+) {
+    ui.services.unregister_plugin_cancel(job_id);
+    ui.jobs.retain(|job| job.id != job_id);
+    deliver_error_now(
+        ui,
+        label,
+        record,
+        PluginError::plain(format!("Could not start worker thread: {error}")),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_plugin_job(
+    services: &Arc<Services>,
+    window: u64,
+    job_id: u64,
+    record: PluginRecord,
+    label: String,
+    paths: Vec<PathBuf>,
+    location: Location,
+    kind: PluginJobKind,
+    cancel: CancelHandle,
+) {
+    services.push_plugin_op(
+        window,
+        job_id,
+        OpEvent::Started {
+            destination: None,
+            items: paths.clone(),
+        },
+    );
+    let plugin_id = record.id.clone();
+
+    let result = match kind {
+        PluginJobKind::Script { cwd, input } => {
+            tally_core::plugins::run_script(&record, &paths, &cwd, input.as_deref(), &cancel).map(
+                |res| Outcome::Done {
+                    message: res.message,
+                    copy: res.copy,
+                },
+            )
+        }
+        PluginJobKind::Request(request) => {
+            let mut report_progress = |update: tally_core::plugins::ProgressUpdate| {
+                let progress = Progress {
+                    operation: label.clone(),
+                    done_items: update.done,
+                    total_items: update.total,
+                    done_bytes: update.done,
+                    total_bytes: update.total,
+                    current: PathBuf::from(update.message),
+                    paused: false,
+                    ..Progress::default()
+                };
+                services.push_plugin_op(window, job_id, OpEvent::Progress(progress));
+            };
+            tally_core::plugins::call(&record, &request, "done", &cancel, &mut report_progress)
+        }
+    };
+
+    match result {
+        Ok(Outcome::Done { message, copy }) => {
+            services.clear_plugin_error(&plugin_id);
+            finish_job(services, window, job_id, &label, false);
+            deliver_success(services, window, &label, message, copy);
+        }
+        Ok(Outcome::OperationError(message)) => {
+            services.clear_plugin_error(&plugin_id);
+            finish_job(services, window, job_id, &label, false);
+            deliver_error(
+                services,
+                window,
+                &label,
+                &location,
+                &record,
+                PluginError::plain(message),
+            );
+        }
+        Ok(_) => {
+            finish_job(services, window, job_id, &label, false);
+        }
+        Err(error) => {
+            let cancelled = error.cancelled;
+            finish_job(services, window, job_id, &label, cancelled);
+            if !cancelled {
+                services.record_plugin_error(&plugin_id, error.message.clone());
+                deliver_error(services, window, &label, &location, &record, error);
+            }
+        }
+    }
+    services.unregister_plugin_cancel(job_id);
+}
+
 fn start_action_job(
     ui: &mut Ui,
     record: PluginRecord,
@@ -532,7 +668,10 @@ fn start_action_job(
     settings: Map<String, Value>,
     input: Option<String>,
 ) {
-    let json_request = if !record.source.is_script() {
+    let kind = if record.source.is_script() {
+        let cwd = folder.unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
+        PluginJobKind::Script { cwd, input }
+    } else {
         let utf8_selected = match utf8_paths(&paths) {
             Ok(list) => list,
             Err(error) => {
@@ -547,7 +686,7 @@ fn start_action_job(
                 return;
             }
         };
-        let input_map = match (&action.input, input.clone()) {
+        let input_map = match (&action.input, input) {
             (Some(def), Some(val)) => {
                 let mut map = Map::new();
                 map.insert(def.key.clone(), Value::String(val));
@@ -555,121 +694,15 @@ fn start_action_job(
             }
             _ => None,
         };
-        Some(Request::Run {
-            action: action.id.clone(),
+        PluginJobKind::Request(Request::Run {
+            action: action.id,
             paths: utf8_selected,
             folder: utf8_folder,
             settings,
             input: input_map,
         })
-    } else {
-        None
     };
-
-    let job_id = crate::services::next_id();
-    let cancel = CancelHandle::new();
-    let cancel_on_quit = !record.source.is_script();
-    ui.services
-        .register_plugin_cancel(job_id, cancel.clone(), cancel_on_quit);
-    actions::track_job(ui, job_id, &action.label);
-
-    let window = ui.id;
-    let services = ui.services.clone();
-    let location = ui.pane().location.clone();
-    let cwd = folder
-        .clone()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
-
-    std::thread::Builder::new()
-        .name("tally-plugin".into())
-        .spawn(move || {
-            services.push_plugin_op(
-                window,
-                job_id,
-                OpEvent::Started {
-                    destination: None,
-                    items: paths.clone(),
-                },
-            );
-            let plugin_id = record.id.clone();
-            let label = action.label.clone();
-
-            if let Some(request) = json_request {
-                let mut report_progress = |update: tally_core::plugins::ProgressUpdate| {
-                    let progress = Progress {
-                        operation: label.clone(),
-                        done_items: update.done,
-                        total_items: update.total,
-                        done_bytes: update.done,
-                        total_bytes: update.total,
-                        current: PathBuf::from(update.message),
-                        paused: false,
-                        ..Progress::default()
-                    };
-                    services.push_plugin_op(window, job_id, OpEvent::Progress(progress));
-                };
-                match tally_core::plugins::call(
-                    &record,
-                    &request,
-                    "done",
-                    &cancel,
-                    &mut report_progress,
-                ) {
-                    Ok(Outcome::Done { message, copy }) => {
-                        services.clear_plugin_error(&plugin_id);
-                        finish_job(&services, window, job_id, &label, false);
-                        deliver_success(&services, window, &label, message, copy);
-                    }
-                    Ok(Outcome::OperationError(message)) => {
-                        services.clear_plugin_error(&plugin_id);
-                        finish_job(&services, window, job_id, &label, false);
-                        deliver_error(
-                            &services,
-                            window,
-                            &label,
-                            &location,
-                            &record,
-                            PluginError::plain(message),
-                        );
-                    }
-                    Ok(_) => {
-                        finish_job(&services, window, job_id, &label, false);
-                    }
-                    Err(error) => {
-                        let cancelled = error.cancelled;
-                        finish_job(&services, window, job_id, &label, cancelled);
-                        if !cancelled {
-                            services.record_plugin_error(&plugin_id, error.message.clone());
-                            deliver_error(&services, window, &label, &location, &record, error);
-                        }
-                    }
-                }
-            } else {
-                match tally_core::plugins::run_script(
-                    &record,
-                    &paths,
-                    &cwd,
-                    input.as_deref(),
-                    &cancel,
-                ) {
-                    Ok(result) => {
-                        services.clear_plugin_error(&plugin_id);
-                        finish_job(&services, window, job_id, &label, false);
-                        deliver_success(&services, window, &label, result.message, result.copy);
-                    }
-                    Err(error) => {
-                        let cancelled = error.cancelled;
-                        finish_job(&services, window, job_id, &label, cancelled);
-                        if !cancelled {
-                            services.record_plugin_error(&plugin_id, error.message.clone());
-                            deliver_error(&services, window, &label, &location, &record, error);
-                        }
-                    }
-                }
-            }
-            services.unregister_plugin_cancel(job_id);
-        })
-        .ok();
+    spawn_plugin_job(ui, record, action.label, paths, kind);
 }
 
 pub fn open_send_dialog(ui: &mut Ui) {
@@ -786,82 +819,12 @@ pub fn send_to_target(
             return;
         }
     };
-
-    let job_id = crate::services::next_id();
-    let cancel = CancelHandle::new();
-    ui.services
-        .register_plugin_cancel(job_id, cancel.clone(), true);
-    actions::track_job(ui, job_id, &label);
-
-    let window = ui.id;
-    let services = ui.services.clone();
-    let location = ui.pane().location.clone();
-    std::thread::Builder::new()
-        .name("tally-plugin-send".into())
-        .spawn(move || {
-            services.push_plugin_op(
-                window,
-                job_id,
-                OpEvent::Started {
-                    destination: None,
-                    items: paths.clone(),
-                },
-            );
-            let request = Request::Send {
-                target: target_id,
-                paths: utf8_selected,
-                settings,
-            };
-            let mut report_progress = |update: tally_core::plugins::ProgressUpdate| {
-                let progress = Progress {
-                    operation: label.clone(),
-                    done_items: update.done,
-                    total_items: update.total,
-                    done_bytes: update.done,
-                    total_bytes: update.total,
-                    current: PathBuf::from(update.message),
-                    paused: false,
-                    ..Progress::default()
-                };
-                services.push_plugin_op(window, job_id, OpEvent::Progress(progress));
-            };
-            match tally_core::plugins::call(
-                &record,
-                &request,
-                "done",
-                &cancel,
-                &mut report_progress,
-            ) {
-                Ok(Outcome::Done { message, copy }) => {
-                    services.clear_plugin_error(&record.id);
-                    finish_job(&services, window, job_id, &label, false);
-                    deliver_success(&services, window, &label, message, copy);
-                }
-                Ok(Outcome::OperationError(msg)) => {
-                    services.clear_plugin_error(&record.id);
-                    finish_job(&services, window, job_id, &label, false);
-                    deliver_error(
-                        &services,
-                        window,
-                        &label,
-                        &location,
-                        &record,
-                        PluginError::plain(msg),
-                    );
-                }
-                Ok(_) => finish_job(&services, window, job_id, &label, false),
-                Err(error) => {
-                    let cancelled = error.cancelled;
-                    finish_job(&services, window, job_id, &label, cancelled);
-                    if !cancelled {
-                        services.record_plugin_error(&record.id, error.message.clone());
-                        deliver_error(&services, window, &label, &location, &record, error);
-                    }
-                }
-            }
-            services.unregister_plugin_cancel(job_id);
-        })
-        .ok();
+    let request = Request::Send {
+        target: target_id,
+        paths: utf8_selected,
+        settings,
+    };
+    spawn_plugin_job(ui, record, label, paths, PluginJobKind::Request(request));
 }
 
 pub fn preview_for_glance(
@@ -1942,6 +1905,46 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                     })
                 }));
                 fs::remove_dir(&state_file).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn failed_thread_spawn_clears_job_and_shows_error() {
+        crate::isolated_test::run(
+            "plugins::tests::failed_thread_spawn_clears_job_and_shows_error",
+            || {
+                install_fixture_plugins();
+                let mut app = TestApp::new(true);
+                let record = app
+                    .rt
+                    .state
+                    .services
+                    .plugins()
+                    .record("image-tools")
+                    .cloned()
+                    .unwrap();
+                let job_id = crate::services::next_id();
+                app.rt.update(move |s, _| {
+                    s.services
+                        .register_plugin_cancel(job_id, CancelHandle::new(), true);
+                    actions::track_job(s, job_id, "Resize Image");
+                    assert_eq!(s.jobs.len(), 1);
+                    abort_unstarted_job(
+                        s,
+                        job_id,
+                        "Resize Image",
+                        &record,
+                        std::io::Error::new(std::io::ErrorKind::WouldBlock, "thread limit"),
+                    );
+                });
+                assert!(app.rt.state.jobs.is_empty());
+                assert!(app.rt.state.toasts.entries().iter().any(|e| {
+                    e.options
+                        .error
+                        .as_ref()
+                        .is_some_and(|r| r.summary.contains("worker thread"))
+                }));
             },
         );
     }
