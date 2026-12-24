@@ -755,7 +755,6 @@ pub(crate) mod tests {
     pub(crate) struct Fixture {
         pub rt: Runtime<Ui>,
         pub dir: tempfile::TempDir,
-        now: f64,
     }
 
     impl Fixture {
@@ -778,7 +777,7 @@ pub(crate) mod tests {
             let mut rt = Runtime::new(ui, crate::view::view, SIZE, Env::new(true, 1.0));
             rt.on_key = Some(super::on_key);
             rt.poll = Some(|s: &mut Ui, _, tx: &mut rune::Tx| super::settle_focus(s, tx));
-            let mut fixture = Fixture { rt, dir, now: 0.0 };
+            let mut fixture = Fixture { rt, dir };
             fixture.frame();
             fixture
         }
@@ -788,10 +787,8 @@ pub(crate) mod tests {
         }
 
         pub fn frame(&mut self) {
-            self.now += STEP;
-            self.rt.frame(self.now);
-            self.now += STEP;
-            self.rt.frame(self.now);
+            self.rt.frame(STEP);
+            self.rt.frame(STEP);
         }
 
         pub fn press(&mut self, key: Key) {
@@ -1076,6 +1073,40 @@ pub(crate) mod tests {
                 f.set(|s| s.dialog = Some(Dialog::Quit));
                 f.press(Key::Enter);
                 assert!(f.rt.state.dialog.is_none());
+                assert!(matches!(
+                    f.rt.state.leaving,
+                    Some(crate::state::Leaving::Stopping { .. })
+                ));
+            },
+        );
+    }
+
+    #[test]
+    fn return_still_quits_when_the_work_ends_under_the_open_dialog() {
+        crate::isolated_test::run(
+            "keys::tests::return_still_quits_when_the_work_ends_under_the_open_dialog",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let into = f.path("sub");
+                std::fs::create_dir(&into).unwrap();
+                std::fs::write(into.join("a.txt"), "there").unwrap();
+                let file = f.path("a.txt");
+                f.set(|s| s.dialog = Some(Dialog::Quit));
+                f.rt.update(|s, _| {
+                    crate::actions::paste_paths(s, vec![file], into, false);
+                });
+                until(&mut f, |s| !s.conflicts.is_empty());
+                f.frame();
+                assert!(f.rt.state.services.working());
+                f.set(|s| s.dialog = None);
+                f.set(|s| s.dialog = Some(Dialog::Quit));
+                f.frame();
+                let (_, _, reply, _) = f.rt.state.conflicts.remove(0);
+                reply.send(ConflictChoice::Skip).unwrap();
+                until(&mut f, |s| !s.services.working());
+                f.frame();
+                f.frame();
+                f.press(Key::Enter);
                 assert!(matches!(
                     f.rt.state.leaving,
                     Some(crate::state::Leaving::Stopping { .. })
@@ -1588,6 +1619,204 @@ pub(crate) mod tests {
                 until(&mut f, |s| {
                     s.pane().location.native_path() == Some(folder.as_path())
                 });
+            },
+        );
+    }
+
+    #[test]
+    fn a_middle_click_scrolls_from_empty_space_but_not_from_a_file() {
+        let names: Vec<String> = (0..300).map(|n| format!("{n:03}.txt")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut f = Fixture::new(&names);
+        for view in [
+            tally_core::config::ViewMode::Grid,
+            tally_core::config::ViewMode::List,
+        ] {
+            f.rt.update(|s, _| crate::actions::set_view(s, view));
+            for _ in 0..10 {
+                f.frame();
+            }
+            let tiles: Vec<_> =
+                f.rt.elements()
+                    .into_iter()
+                    .filter(|e| e.role == "option" && e.rect[1] > 150.0 && e.rect[1] < 600.0)
+                    .map(|e| e.rect)
+                    .collect();
+            let [x, y, w, h] = tiles[0];
+            let top = |f: &Fixture| {
+                f.rt.elements()
+                    .into_iter()
+                    .find(|e| e.role == "option")
+                    .map(|e| (e.path, e.rect[1] as i32))
+            };
+            let spin = |f: &mut Fixture, from: (f32, f32)| {
+                let middle = rune::PointerButton::Middle;
+                f.rt.pointer_move(from.0, from.1);
+                f.rt.button_down(from.0, from.1, middle);
+                f.frame();
+                f.rt.pointer_move(from.0, from.1 + 120.0);
+                for _ in 0..20 {
+                    f.frame();
+                }
+                f.rt.button_up(from.0, from.1 + 120.0, middle);
+                f.frame();
+            };
+            let before = top(&f);
+            spin(&mut f, (x + 40.0, y + h / 2.0));
+            assert_eq!(top(&f), before, "{view:?}: a file started it");
+            assert_eq!(f.rt.state.tabs.len(), 1);
+            let blank = match view {
+                tally_core::config::ViewMode::Grid => x - 3.0,
+                _ => x + w * 0.45,
+            };
+            spin(&mut f, (blank, y + h / 2.0));
+            assert_ne!(top(&f), before, "{view:?}: empty space did not");
+        }
+    }
+
+    fn rect_ending(f: &Fixture, end: &str) -> [f32; 4] {
+        f.rt.elements()
+            .into_iter()
+            .find(|e| e.path.ends_with(end))
+            .unwrap_or_else(|| panic!("no {end}"))
+            .rect
+    }
+
+    fn middle([x, y, w, h]: [f32; 4]) -> (f32, f32) {
+        (x + w / 2.0, y + h / 2.0)
+    }
+
+    fn frames(f: &mut Fixture, count: usize) {
+        for _ in 0..count {
+            f.frame();
+        }
+    }
+
+    fn drag(f: &mut Fixture, from: (f32, f32), stops: &[(f32, f32)], rest: usize) {
+        f.rt.pointer_move(from.0, from.1);
+        f.rt.pointer_down(from.0, from.1);
+        f.frame();
+        for stop in stops {
+            f.rt.pointer_move(stop.0, stop.1);
+            frames(f, rest);
+        }
+        let last = stops.last().unwrap();
+        f.rt.pointer_up(last.0, last.1);
+        frames(f, 30);
+    }
+
+    fn folders_in(f: &mut Fixture, names: &[&str]) -> Vec<std::path::PathBuf> {
+        names
+            .iter()
+            .map(|name| {
+                let path = f.path(name);
+                std::fs::create_dir(&path).unwrap();
+                path
+            })
+            .collect()
+    }
+
+    fn shown(s: &Ui) -> Vec<Vec<String>> {
+        s.tabs
+            .iter()
+            .map(|tab| tab.panes.iter().map(|p| p.location.title()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_tab_held_over_another_joins_it_and_a_quick_pass_only_reorders() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let made = folders_in(&mut f, &["one", "two", "three"]);
+        f.rt.update(move |s, _| {
+            for path in made {
+                s.add_tab(Location::local(path));
+            }
+            s.close_tab(0);
+        });
+        frames(&mut f, 30);
+        assert_eq!(shown(&f.rt.state), [["one"], ["two"], ["three"]]);
+
+        let (first, last) = (rect_ending(&f, "t-0"), rect_ending(&f, "t-2"));
+        drag(&mut f, middle(first), &[middle(last)], 1);
+        assert_eq!(shown(&f.rt.state), [["two"], ["three"], ["one"]]);
+
+        let (first, last) = (rect_ending(&f, "t-0"), rect_ending(&f, "t-2"));
+        drag(&mut f, middle(first), &[middle(last)], 40);
+        assert_eq!(
+            shown(&f.rt.state),
+            [vec!["three".to_string()], vec!["one".into(), "two".into()]]
+        );
+        assert_eq!(f.rt.state.active_tab, 1);
+
+        let (first, last) = (rect_ending(&f, "t-1"), rect_ending(&f, "t-0"));
+        let grab = (first[0] + 20.0, middle(first).1);
+        drag(&mut f, grab, &[middle(last)], 40);
+        assert_eq!(f.rt.state.tabs.len(), 2, "a split tab joined another");
+    }
+
+    #[test]
+    fn a_folder_pulled_out_of_a_split_tab_gets_its_own_tab() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let made = folders_in(&mut f, &["one", "two", "three"]);
+        f.rt.update(move |s, _| {
+            for path in made {
+                s.add_tab(Location::local(path));
+            }
+            s.close_tab(0);
+            s.merge_tab_into(1, 0, true);
+        });
+        frames(&mut f, 30);
+        let split = vec!["one".to_string(), "two".into()];
+        let third = vec!["three".to_string()];
+        assert_eq!(shown(&f.rt.state), [split.clone(), third.clone()]);
+
+        let chip = middle(rect_ending(&f, "t-0/pane-chips/chip-0"));
+        drag(&mut f, chip, &[chip], 2);
+        assert_eq!(f.rt.state.tabs[0].active, 0);
+        assert_eq!(f.rt.state.active_tab, 0);
+
+        let chip = middle(rect_ending(&f, "t-0/pane-chips/chip-1"));
+        drag(&mut f, chip, &[(chip.0, chip.1 + 8.0)], 2);
+        assert_eq!(shown(&f.rt.state), [split, third], "a small slip split it");
+
+        let body = (chip.0, chip.1 + 200.0);
+        drag(&mut f, chip, &[body], 4);
+        assert_eq!(shown(&f.rt.state), [["one"], ["two"], ["three"]]);
+        assert!(f.rt.state.tab_drops.pane.is_none());
+
+        f.rt.update(|s, _| s.merge_tab_into(1, 0, true));
+        frames(&mut f, 30);
+        let chip = middle(rect_ending(&f, "t-0/pane-chips/chip-0"));
+        let target = middle(rect_ending(&f, "t-1"));
+        drag(&mut f, chip, &[(chip.0, chip.1 + 200.0), target], 40);
+        assert_eq!(
+            shown(&f.rt.state),
+            [vec!["two".to_string()], vec!["three".into(), "one".into()]]
+        );
+    }
+
+    #[test]
+    fn the_palette_pins_the_chosen_folder_and_offers_to_unpin_it() {
+        crate::isolated_test::run(
+            "keys::tests::the_palette_pins_the_chosen_folder_and_offers_to_unpin_it",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let folder = f.path("sub");
+                std::fs::create_dir(&folder).unwrap();
+                assert!(crate::actions::folder_to_pin(&f.rt.state).is_none());
+                f.rt.update(|s, _| s.reload_current());
+                until(&mut f, |s| s.pane().entries.len() == 2);
+                f.rt.update(|s, _| s.pane_mut().select_only(folder.clone()));
+                let label = |s: &Ui| {
+                    let command = crate::actions::COMMANDS.iter().find(|c| c.id == "pin");
+                    crate::actions::command_label(s, command.unwrap())
+                };
+                assert_eq!(label(&f.rt.state), "Pin to sidebar");
+                f.rt.update(|s, _| crate::actions::run_command(s, "pin"));
+                until(&mut f, |s| crate::actions::is_pinned(s, &folder));
+                assert_eq!(label(&f.rt.state), "Unpin from sidebar");
+                f.rt.update(|s, _| crate::actions::run_command(s, "pin"));
+                until(&mut f, |s| s.bookmarks.is_empty());
             },
         );
     }

@@ -1061,11 +1061,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 );
             }
             if is_dir {
-                let pinned = s
-                    .bookmarks
-                    .iter()
-                    .any(|b| b.uri == tally_core::location::file_uri(&path));
-                let label = if pinned {
+                let label = if actions::is_pinned(s, &path) {
                     "Unpin from Sidebar"
                 } else {
                     "Pin to Sidebar"

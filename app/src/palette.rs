@@ -34,6 +34,7 @@ const PANEL_MAX_HEIGHT: f32 = 600.0;
 const ROW_HEIGHT: f32 = 32.0;
 const HEAD_HEIGHT: f32 = 56.0;
 const FOOTER_HEIGHT: f32 = 36.0;
+const FOOTER_FULL_WIDTH: f32 = 440.0;
 const MODE_TABS_WIDTH: f32 = 168.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,7 +168,7 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
             continue;
         };
         out.push(Match {
-            label: command.label.to_owned(),
+            label: actions::command_label(s, command).to_owned(),
             detail: String::new(),
             category: "Recent".into(),
             shortcut: crate::settings::command_keycaps(&s.services.config(), command),
@@ -395,7 +396,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
         let score = if empty {
             1000
         } else {
-            tally_core::search::fuzzy_score(command.label, &query)
+            tally_core::search::fuzzy_score(actions::command_label(s, command), &query)
                 .or_else(|| {
                     tally_core::search::fuzzy_score(command.category, &query).map(|s| s / 2)
                 })
@@ -403,7 +404,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
         };
         if score > 0 {
             out.push(Match {
-                label: command.label.to_owned(),
+                label: actions::command_label(s, command).to_owned(),
                 detail: String::new(),
                 category: command.category.to_owned(),
                 shortcut: crate::settings::command_keycaps(&s.services.config(), command),
@@ -942,6 +943,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         )
         .child(footer(
             k,
+            width >= k.text_size(FOOTER_FULL_WIDTH),
             palette.mode,
             match matches.get(selected) {
                 Some(Match {
@@ -965,7 +967,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .build(layer);
 }
 
-fn footer(k: &Kit, mode: PaletteMode, enter: &str) -> El {
+fn footer(k: &Kit, roomy: bool, mode: PaletteMode, enter: &str) -> El {
     let hint = |keys: &[&str], label: &str| {
         row()
             .gap(4.0)
@@ -993,7 +995,7 @@ fn footer(k: &Kit, mode: PaletteMode, enter: &str) -> El {
         .items_center()
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
         .fill(k.c.bg_deep.mix(k.c.bg_base, 0.5))
-        .child(hint(&["↑", "↓"], "Navigate"))
+        .children(roomy.then(|| hint(&["↑", "↓"], "Navigate")))
         .child(hint(&["Return"], enter))
         .child(hint(&["Tab"], switch))
         .child(el().grow(1.0))
@@ -1099,6 +1101,7 @@ fn command_ready(s: &Ui, id: &str) -> bool {
     match id {
         "back" => pane.history_index > 0,
         "forward" => pane.history_index + 1 < pane.history.len(),
+        "pin" => actions::folder_to_pin(s).is_some(),
         "extract-here" | "extract-to" => {
             pane.location.is_archive()
                 || (!pane.selection.is_empty()

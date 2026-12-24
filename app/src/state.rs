@@ -2658,6 +2658,19 @@ impl Ui {
         }
         let moved = self.tabs.remove(source).panes.remove(0);
         let target = if source < target { target - 1 } else { target };
+        self.split_with(target, moved, trailing);
+    }
+
+    pub fn move_pane_to_tab(&mut self, tab: usize, pane: usize, target: usize) {
+        if tab == target || self.tabs.get(target).is_none_or(|t| t.panes.len() != 1) {
+            return;
+        }
+        if let Some(moved) = self.take_pane(tab, pane) {
+            self.split_with(target, moved, true);
+        }
+    }
+
+    fn split_with(&mut self, target: usize, moved: Pane, trailing: bool) {
         let tab = &mut self.tabs[target];
         if trailing {
             tab.panes.push(moved);

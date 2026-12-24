@@ -607,6 +607,7 @@ enum DropTarget {
 }
 
 fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
+    let row = crate::browser::no_autoscroll(row);
     match &target {
         DropTarget::None => row,
         DropTarget::Trash => {

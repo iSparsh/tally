@@ -35,6 +35,8 @@ const BANNER_HEIGHT: f32 = 36.0;
 const BANNER_PAD_X: f32 = 12.0;
 const BANNER_ACTION_GAP: f32 = 12.0;
 const NUMERIC_TRAIL: f32 = 16.0;
+const THOUSAND: u64 = 1_000;
+const MILLION: u64 = 1_000_000;
 const COLUMN_PRIORITY: [SortKey; 10] = [
     SortKey::Modified,
     SortKey::Size,
@@ -159,6 +161,10 @@ fn wheel_zoom(ev_dy: f32) -> f32 {
 
 fn hoverable(k: &Kit, e: El) -> El {
     k.interactive(e.hover_group().hover_motion(Anim::INSTANT, Anim::INSTANT))
+}
+
+pub(crate) fn no_autoscroll(e: El) -> El {
+    e.on_middle_press(|_: &mut Ui| ())
 }
 
 fn is_drop_target(s: &Ui, pane_id: u64, path: &Path) -> bool {
@@ -834,7 +840,7 @@ fn list_row(
         .min_w(120.0)
         .max_w(NAME_MAX_WIDTH)
         .items_center()
-        .child(item);
+        .child(no_autoscroll(item));
     r = r.child(name_cell);
     for key in columns.iter().copied() {
         let width = config.columns.width(key).max(48.0);
@@ -1171,7 +1177,7 @@ fn grid_tile(
         s.services
             .request_folder_size(s.id, pane_id, path.clone(), config.views.folder_size_limit);
     }
-    let mut tile = hoverable(
+    let mut tile = no_autoscroll(hoverable(
         k,
         col()
             .key(format!("tile-{}", path.to_string_lossy()))
@@ -1184,7 +1190,7 @@ fn grid_tile(
             .gap(TILE_PAD)
             .items_center()
             .radius(k.radius.md),
-    )
+    ))
     .fill(if dropping {
         crate::shade::drop_target(k)
     } else if selected {
@@ -1469,7 +1475,14 @@ pub fn items_label(items: u64) -> String {
 }
 
 pub fn items_count(items: u64) -> String {
-    format!("{items}{}", or_more(items))
+    if !counting_stopped(items) {
+        return items.to_string();
+    }
+    match items {
+        n if n % MILLION == 0 => format!("{}M+", n / MILLION),
+        n if n % THOUSAND == 0 => format!("{}k+", n / THOUSAND),
+        n => format!("{n}+"),
+    }
 }
 
 pub fn folder_size_label(size: u64, items: Option<u64>) -> String {
@@ -1872,7 +1885,7 @@ fn miller_row(
                 .help_when_truncated(entry.name.clone()),
         ),
     };
-    let r = r.child(item.grow(1.0));
+    let r = r.child(row().grow(1.0).min_w(0.0).child(no_autoscroll(item)));
     if entry.is_dir_like() {
         r.child(theme_glyph(
             s,

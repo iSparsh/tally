@@ -21,6 +21,8 @@ const TOAST_LIMIT: usize = 4;
 const FOLDER_TREE_DEPTH: usize = 3;
 const FOLDER_TREE_LIMIT: usize = 900;
 const NOTICE_PATHS_SHOWN: usize = 3;
+const PIN_LABEL: &str = "Pin to sidebar";
+const UNPIN_LABEL: &str = "Unpin from sidebar";
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
 use crate::state::{
     Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive,
@@ -1761,6 +1763,35 @@ pub fn unmount_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
     );
 }
 
+pub fn command_label(ui: &Ui, command: &Command) -> &'static str {
+    let pinned = || folder_to_pin(ui).is_some_and(|folder| is_pinned(ui, &folder));
+    if command.id == "pin" && pinned() {
+        UNPIN_LABEL
+    } else {
+        command.label
+    }
+}
+
+pub fn is_pinned(ui: &Ui, path: &Path) -> bool {
+    let uri = tally_core::location::file_uri(path);
+    ui.bookmarks.iter().any(|bookmark| bookmark.uri == uri)
+}
+
+pub fn folder_to_pin(ui: &Ui) -> Option<PathBuf> {
+    let pane = ui.pane();
+    if !matches!(pane.location, Location::Local(_) | Location::Recent) {
+        return None;
+    }
+    if pane.selection.is_empty() {
+        let folder = pane.location.native_path()?;
+        let place = ui.places.iter().any(|(_, known)| known == folder);
+        return (folder.parent().is_some() && !place).then(|| folder.to_path_buf());
+    }
+    let only = pane.selection.iter().next()?;
+    let folder = pane.entry(&only)?.is_dir_like();
+    (pane.selection.len() == 1 && folder).then_some(only)
+}
+
 pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {
     let target = path.clone();
     ui.services.offload(
@@ -2817,6 +2848,12 @@ pub const COMMANDS: &[Command] = &[
         shortcut: "F4",
     },
     Command {
+        id: "pin",
+        label: PIN_LABEL,
+        category: "Files",
+        shortcut: "",
+    },
+    Command {
         id: "rename",
         label: "Rename",
         category: "Files",
@@ -3121,6 +3158,11 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         }
         "compress" => compress_dialog(ui),
         "scripts" => open_scripts_dialog(ui),
+        "pin" => {
+            if let Some(folder) = folder_to_pin(ui) {
+                toggle_pin(ui, folder);
+            }
+        }
         "extract-here" => extract_here(ui),
         "extract-to" => extract_to_dialog(ui),
         "select-all" => ui.pane_mut().select_all(),

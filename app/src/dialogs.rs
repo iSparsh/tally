@@ -18,6 +18,7 @@ use crate::state::{Dialog as DialogState, RenameProblem, Ui, stray};
 
 const FIELD_KEY: &str = "dialog-field";
 const CLOSE_KEY: &str = "close";
+const QUIT_KEY: &str = "quit-answer";
 const WIDTH_NARROW: f32 = 400.0;
 const WIDTH_WIDE: f32 = 520.0;
 const WIDTH_ERROR: f32 = 560.0;
@@ -399,11 +400,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                             s.services.close_others(s.id);
                         },
                     )
+                    .key(QUIT_KEY)
                     .autofocus(),
                 );
             } else {
                 buttons.push(
                     action_button(k, "Quit", ButtonVariant::Submit, true, stop_and_leave)
+                        .key(QUIT_KEY)
                         .autofocus(),
                 );
             }
