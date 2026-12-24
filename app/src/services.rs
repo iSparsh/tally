@@ -277,6 +277,11 @@ struct SizeJob {
     limit: u64,
 }
 
+struct Visit {
+    window: u64,
+    left: Arc<AtomicBool>,
+}
+
 enum Job {
     Thumb(ThumbJob),
     Text(TextJob),
@@ -371,7 +376,7 @@ pub struct Services {
 
     sizes: Sender<SizeJob>,
     size_pending: Mutex<HashSet<(u64, PathBuf)>>,
-    visits: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    visits: Mutex<HashMap<u64, Visit>>,
     newest: newest::Newest,
     palettes_opened: AtomicU64,
     member_pending: Mutex<HashSet<(u64, PathBuf, Vec<String>, String)>>,
@@ -863,6 +868,17 @@ impl Services {
     pub fn detach(&self, window: u64) {
         self.closed.lock().insert(window);
         self.dirty.lock().remove(&window);
+        {
+            let mut visits = self.visits.lock();
+            visits.retain(|_, visit| {
+                if visit.window == window {
+                    visit.left.store(true, Ordering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         self.stay_awake(window, false);
         crate::auth::release_window(window);
         self.removals.lock().detach(window);
@@ -1148,7 +1164,7 @@ impl Services {
         if !path.is_absolute() || !self.size_pending.lock().insert((pane, path.clone())) {
             return;
         }
-        let left = self.visit(pane);
+        let left = self.visit(window, pane);
         let _ = self.sizes.send(SizeJob {
             window,
             pane,
@@ -1158,18 +1174,27 @@ impl Services {
         });
     }
 
-    fn visit(&self, pane: u64) -> Arc<AtomicBool> {
+    fn visit(&self, window: u64, pane: u64) -> Arc<AtomicBool> {
         let mut visits = self.visits.lock();
-        let visit = visits.entry(pane).or_default();
-        if visit.load(Ordering::Relaxed) {
-            *visit = Arc::default();
+        if let Some(visit) = visits.get(&pane)
+            && !visit.left.load(Ordering::Relaxed)
+        {
+            return visit.left.clone();
         }
-        visit.clone()
+        let left = Arc::new(AtomicBool::new(false));
+        visits.insert(
+            pane,
+            Visit {
+                window,
+                left: left.clone(),
+            },
+        );
+        left
     }
 
     pub fn leave(&self, pane: u64) {
         if let Some(visit) = self.visits.lock().remove(&pane) {
-            visit.store(true, Ordering::Relaxed);
+            visit.left.store(true, Ordering::Relaxed);
         }
     }
 
