@@ -373,6 +373,16 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
             state.restore_armed = None;
             s.services
                 .update_config(|c| *c = tally_core::config::Config::default());
+            let config = s.services.config();
+            if let Some(state) = s.settings.as_mut() {
+                state.conflict_owner.clear();
+                state.saved_at.clear();
+                for command in actions::COMMANDS {
+                    if let Some(recorder) = state.recorders.get_mut(command.id) {
+                        recorder.finish_change(effective_shortcut(&config, command), Ok(()));
+                    }
+                }
+            }
         } else {
             state.restore_armed = Some(std::time::Instant::now());
         }
