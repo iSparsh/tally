@@ -407,6 +407,8 @@ pub struct Services {
     pub history: Mutex<History>,
     commands: Mutex<VecDeque<AppCommand>>,
     plugins: RwLock<crate::plugins::PluginCatalog>,
+    plugins_io: Mutex<()>,
+    plugins_gen: AtomicU64,
     plugin_cancels: Mutex<HashMap<u64, (tally_core::plugins::CancelHandle, bool)>>,
     pub nearby: nearby::NearbyServices,
 }
@@ -783,6 +785,8 @@ impl Services {
             history: Mutex::new(History::default()),
             commands: Mutex::new(VecDeque::new()),
             plugins: RwLock::new(crate::plugins::PluginCatalog::default()),
+            plugins_io: Mutex::default(),
+            plugins_gen: AtomicU64::new(0),
             plugin_cancels: Mutex::new(HashMap::new()),
             nearby: nearby::NearbyServices::default(),
         });
@@ -1938,11 +1942,24 @@ impl Services {
     pub fn refresh_plugins(&self) {
         let services = self.shared();
         self.background(move || {
+            let _io = services.plugins_io.lock();
+            let start_gen = services.plugins_gen.load(Ordering::Acquire);
             let fresh = crate::plugins::PluginCatalog::load();
             {
                 let mut current = services.plugins.write();
                 let errors = std::mem::take(&mut current.runtime_errors);
-                *current = fresh;
+                if services.plugins_gen.load(Ordering::Acquire) == start_gen {
+                    *current = fresh;
+                } else {
+                    let store = current.store.clone();
+                    let store_error = current.store_error.clone();
+                    let records = tally_core::plugins::discover(&store);
+                    let watched_dirs =
+                        crate::plugins::PluginCatalog::compute_watched_dirs(&records);
+                    current.records = records;
+                    current.watched_dirs = watched_dirs;
+                    current.store_error = store_error;
+                }
                 let ids: HashSet<&str> = current.records.iter().map(|r| r.id.as_str()).collect();
                 current.runtime_errors = errors
                     .into_iter()
@@ -1953,8 +1970,32 @@ impl Services {
         });
     }
 
+    pub fn plugins_store_error(&self) -> Option<String> {
+        self.plugins.read().store_error.clone()
+    }
+
+    pub fn reset_plugins_store(&self) {
+        let services = self.shared();
+        self.background(move || {
+            let _io = services.plugins_io.lock();
+            let fresh_store = tally_core::plugins::PluginStore::default();
+            if let Err(error) = fresh_store.save() {
+                services.report_plugins_save_error(error.to_string());
+                return;
+            }
+            services.plugins_gen.fetch_add(1, Ordering::AcqRel);
+            let fresh = crate::plugins::PluginCatalog::load();
+            {
+                let mut current = services.plugins.write();
+                *current = fresh;
+            }
+            services.wake();
+        });
+    }
+
     #[cfg(test)]
     pub fn reload_plugins_sync(&self) {
+        let _io = self.plugins_io.lock();
         let fresh = crate::plugins::PluginCatalog::load();
         let mut current = self.plugins.write();
         let errors = std::mem::take(&mut current.runtime_errors);
@@ -1966,9 +2007,40 @@ impl Services {
             .collect();
     }
 
+    fn save_plugins_store_async(&self) {
+        let services = self.shared();
+        self.background(move || {
+            let _io = services.plugins_io.lock();
+            let snapshot = services.plugins.read().store.clone();
+            if snapshot.broken {
+                return;
+            }
+            if let Err(error) = snapshot.save() {
+                services.report_plugins_save_error(error.to_string());
+            }
+        });
+    }
+
+    fn report_plugins_save_error(&self, message: String) {
+        tracing::warn!("saving plugins.toml: {message}");
+        let target = self.registry.focused().or_else(|| self.registry.first());
+        if let Some(window) = target {
+            self.push_followup(window, move |ui, _| {
+                crate::actions::error_toast(
+                    ui,
+                    crate::diagnostics::ErrorReport::new("Could not save plugin settings", message)
+                        .target_path(&tally_core::plugins::state_path()),
+                );
+            });
+        }
+    }
+
     pub fn set_plugin_enabled(&self, id: &str, enabled: bool) {
-        let snapshot = {
+        {
             let mut catalog = self.plugins.write();
+            if catalog.store.broken {
+                return;
+            }
             catalog.store.set_enabled(id, enabled);
             for record in &mut catalog.records {
                 if record.id == id {
@@ -1976,13 +2048,9 @@ impl Services {
                 }
             }
             catalog.runtime_errors.remove(id);
-            catalog.store.clone()
-        };
-        self.background(move || {
-            if let Err(error) = snapshot.save() {
-                tracing::warn!("saving plugins.toml: {error:#}");
-            }
-        });
+            self.plugins_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        self.save_plugins_store_async();
         self.wake();
     }
 
@@ -1992,8 +2060,11 @@ impl Services {
         key: &str,
         value: tally_core::plugins::SettingValue,
     ) {
-        let snapshot = {
+        {
             let mut catalog = self.plugins.write();
+            if catalog.store.broken {
+                return;
+            }
             let clamped = catalog
                 .record(plugin_id)
                 .and_then(|r| r.manifest.as_ref())
@@ -2001,13 +2072,9 @@ impl Services {
                 .map(|def| def.clamp(Some(&value)))
                 .unwrap_or(value);
             catalog.store.set_setting(plugin_id, key, clamped);
-            catalog.store.clone()
-        };
-        self.background(move || {
-            if let Err(error) = snapshot.save() {
-                tracing::warn!("saving plugins.toml: {error:#}");
-            }
-        });
+            self.plugins_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        self.save_plugins_store_async();
         self.wake();
     }
 
@@ -2022,14 +2089,31 @@ impl Services {
                         },
                         false,
                     );
-                    let snapshot = {
-                        let mut catalog = services.plugins.write();
-                        catalog.store.remove_plugin(&id);
-                        catalog.runtime_errors.remove(&id);
-                        catalog.records = tally_core::plugins::discover(&catalog.store);
-                        catalog.store.clone()
+                    let _io = services.plugins_io.lock();
+                    let save_error = {
+                        let store_snapshot = {
+                            let mut catalog = services.plugins.write();
+                            if !catalog.store.broken {
+                                catalog.store.remove_plugin(&id);
+                                services.plugins_gen.fetch_add(1, Ordering::AcqRel);
+                            }
+                            catalog.runtime_errors.remove(&id);
+                            catalog.store.clone()
+                        };
+                        let records = tally_core::plugins::discover(&store_snapshot);
+                        let watched_dirs =
+                            crate::plugins::PluginCatalog::compute_watched_dirs(&records);
+                        {
+                            let mut catalog = services.plugins.write();
+                            catalog.records = records;
+                            catalog.watched_dirs = watched_dirs;
+                        }
+                        if store_snapshot.broken {
+                            None
+                        } else {
+                            store_snapshot.save().err()
+                        }
                     };
-                    let save_error = snapshot.save().err();
                     let closed_id = id.clone();
                     services.push_followup(window, move |ui, _| {
                         if let Some(state) = ui.settings.as_mut()

@@ -1955,6 +1955,8 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
         return plugin_detail_page(s, k, settings, id);
     }
     let catalog = s.services.plugins();
+    let store_broken = catalog.store.broken;
+    let store_error = catalog.store_error.clone();
     let mut p = Panel::new(k, query);
 
     p.section("Folder");
@@ -2040,7 +2042,7 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
         let open_id = record.id.clone();
         let toggle_id = record.id.clone();
         let enabled = record.enabled && record.problem.is_none();
-        let disabled_switch = record.problem.is_some();
+        let disabled_switch = record.problem.is_some() || store_broken;
         let has_error = error.is_some();
         let label_col = col()
             .gap(2.0)
@@ -2107,7 +2109,18 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
             );
         p.custom(&record.name, &subtitle, row_el);
     }
-    p.finish()
+    let panel = p.finish();
+    if let Some(message) = store_error {
+        let mut out = col()
+            .w_full()
+            .gap(12.0)
+            .child(Callout::danger().description(message).build(k));
+        if let Some(panel) = panel {
+            out = out.child(panel);
+        }
+        return Some(out);
+    }
+    panel
 }
 
 fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Option<El> {
@@ -2128,7 +2141,8 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
         );
     };
     let error = catalog.row_error(record).map(str::to_owned);
-    let enabled = record.enabled && record.problem.is_none();
+    let enabled = record.enabled && record.problem.is_none() && !catalog.store.broken;
+    let toggle_disabled = record.problem.is_some() || catalog.store.broken;
     let toggle_id = record.id.clone();
 
     let mut out = col().w_full().gap(12.0);
@@ -2149,7 +2163,7 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
         Switch::new(enabled)
             .label(record.name.clone())
             .hide_label()
-            .disabled(record.problem.is_some())
+            .disabled(toggle_disabled)
             .on_toggle(move |s: &mut Ui| {
                 s.services.set_plugin_enabled(&toggle_id, !enabled);
             })

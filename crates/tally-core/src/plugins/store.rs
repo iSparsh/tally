@@ -20,6 +20,14 @@ pub struct PluginStore {
     pub schema: u32,
     pub enabled: BTreeMap<String, bool>,
     pub settings: BTreeMap<String, BTreeMap<String, SettingValue>>,
+    #[serde(skip)]
+    pub broken: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedPluginStore {
+    pub store: PluginStore,
+    pub error: Option<String>,
 }
 
 impl Default for PluginStore {
@@ -28,20 +36,59 @@ impl Default for PluginStore {
             schema: STORE_SCHEMA,
             enabled: BTreeMap::new(),
             settings: BTreeMap::new(),
+            broken: false,
         }
     }
 }
 
 impl PluginStore {
     pub fn load() -> Self {
-        Self::load_from(&super::state_path())
+        Self::load_checked().store
+    }
+
+    pub fn load_checked() -> LoadedPluginStore {
+        Self::load_checked_from(&super::state_path())
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
+        Self::load_checked_from(path).store
+    }
+
+    pub fn load_checked_from(path: &Path) -> LoadedPluginStore {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return LoadedPluginStore {
+                    store: Self::default(),
+                    error: None,
+                };
+            }
+            Err(error) => {
+                return LoadedPluginStore {
+                    store: Self {
+                        broken: true,
+                        ..Self::default()
+                    },
+                    error: Some(format!("Could not read plugins.toml: {error}")),
+                };
+            }
         };
-        toml::from_str(&text).unwrap_or_default()
+        match toml::from_str::<Self>(&text) {
+            Ok(store) => LoadedPluginStore { store, error: None },
+            Err(error) => {
+                let line = error
+                    .span()
+                    .and_then(|span| text.get(..span.start))
+                    .map_or(1, |before| before.matches('\n').count() + 1);
+                LoadedPluginStore {
+                    store: Self {
+                        broken: true,
+                        ..Self::default()
+                    },
+                    error: Some(format!("plugins.toml line {line}: {}", error.message())),
+                }
+            }
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -49,12 +96,18 @@ impl PluginStore {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        if self.broken {
+            bail!("refusing to overwrite broken plugins.toml");
+        }
         let text = toml::to_string_pretty(self).context("serializing plugins.toml")?;
         crate::safe_fs::save(path, text.as_bytes())
             .with_context(|| format!("saving {}", path.display()))
     }
 
     pub fn is_enabled(&self, id: &str, default_on: bool) -> bool {
+        if self.broken {
+            return false;
+        }
         self.enabled.get(id).copied().unwrap_or(default_on)
     }
 
@@ -416,5 +469,35 @@ mod tests {
         fs::write(&outside, "important").unwrap();
         assert!(trash_plugin_path_in(&outside, &plugins, &scripts, Some(&trash_root)).is_err());
         assert!(outside.exists());
+    }
+
+    #[test]
+    fn broken_plugins_toml_disables_all_and_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("plugins.toml");
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        fs::create_dir_all(&plugins).unwrap();
+        fs::create_dir_all(&scripts).unwrap();
+
+        let script = scripts.join("ok.sh");
+        fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let original = "schema = 1\n[enabled\n";
+        fs::write(&state, original).unwrap();
+
+        let loaded = PluginStore::load_checked_from(&state);
+        assert!(loaded.store.broken);
+        assert!(loaded.error.is_some());
+        assert!(!loaded.store.is_enabled("script.ok", true));
+
+        let found = discover_in(&plugins, &scripts, &loaded.store);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].enabled);
+        assert!(!found[0].usable());
+
+        assert!(loaded.store.save_to(&state).is_err());
+        assert_eq!(fs::read_to_string(&state).unwrap(), original);
     }
 }

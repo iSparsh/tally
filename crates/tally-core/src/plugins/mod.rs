@@ -13,7 +13,8 @@ pub use manifest::{
 pub use protocol::{Outcome, PreviewContent, ProgressUpdate, Request, SendTarget};
 pub use runtime::{CancelHandle, PluginError, ScriptResult, call, run_preview, run_script};
 pub use store::{
-    PluginRecord, PluginStore, discover, discover_in, trash_plugin_path, trash_plugin_path_in,
+    LoadedPluginStore, PluginRecord, PluginStore, discover, discover_in, trash_plugin_path,
+    trash_plugin_path_in,
 };
 
 pub fn plugins_dir() -> PathBuf {

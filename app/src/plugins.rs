@@ -24,19 +24,42 @@ const NON_UTF8_ERROR: &str = "This plugin cannot open files whose names are not 
 #[derive(Clone, Debug, Default)]
 pub struct PluginCatalog {
     pub store: PluginStore,
+    pub store_error: Option<String>,
     pub records: Vec<PluginRecord>,
     pub runtime_errors: HashMap<String, String>,
+    pub watched_dirs: Vec<PathBuf>,
 }
 
 impl PluginCatalog {
     pub fn load() -> Self {
-        let store = PluginStore::load();
-        let records = discover(&store);
+        let loaded = PluginStore::load_checked();
+        let records = discover(&loaded.store);
+        let watched_dirs = Self::compute_watched_dirs(&records);
         Self {
-            store,
+            store: loaded.store,
+            store_error: loaded.error,
             records,
             runtime_errors: HashMap::new(),
+            watched_dirs,
         }
+    }
+
+    pub fn compute_watched_dirs(records: &[PluginRecord]) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let plugins_dir = tally_core::plugins::plugins_dir();
+        if plugins_dir.is_dir() {
+            dirs.push(plugins_dir);
+        }
+        let scripts_dir = tally_core::plugins::scripts_dir();
+        if scripts_dir.is_dir() {
+            dirs.push(scripts_dir);
+        }
+        for record in records {
+            if let PluginSource::Folder(dir) = &record.source {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
     }
 
     pub fn record(&self, id: &str) -> Option<&PluginRecord> {
@@ -147,22 +170,8 @@ impl PluginCatalog {
         None
     }
 
-    pub fn watched_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        let plugins_dir = tally_core::plugins::plugins_dir();
-        if plugins_dir.is_dir() {
-            dirs.push(plugins_dir);
-        }
-        let scripts_dir = tally_core::plugins::scripts_dir();
-        if scripts_dir.is_dir() {
-            dirs.push(scripts_dir);
-        }
-        for record in &self.records {
-            if let PluginSource::Folder(dir) = &record.source {
-                dirs.push(dir.clone());
-            }
-        }
-        dirs
+    pub fn watched_dirs(&self) -> &[PathBuf] {
+        &self.watched_dirs
     }
 }
 
@@ -1855,6 +1864,84 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                         .as_ref()
                         .is_some_and(|r| r.summary.contains("UTF-8"))
                 }));
+            },
+        );
+    }
+
+    #[test]
+    fn broken_store_preserves_file_and_serialized_saves_report_errors() {
+        crate::isolated_test::run(
+            "plugins::tests::broken_store_preserves_file_and_serialized_saves_report_errors",
+            || {
+                let (plugins_root, _) = install_fixture_plugins();
+                let state_file = tally_core::plugins::state_path();
+                let broken_toml = "schema = 1\n[enabled\n";
+                fs::write(&state_file, broken_toml).unwrap();
+
+                let mut app = TestApp::new(true);
+                assert!(app.rt.state.services.plugins_store_error().is_some());
+                assert!(
+                    app.rt
+                        .state
+                        .services
+                        .plugins()
+                        .records
+                        .iter()
+                        .all(|r| !r.usable())
+                );
+                assert!(
+                    app.rt
+                        .state
+                        .services
+                        .plugins()
+                        .watched_dirs()
+                        .contains(&plugins_root)
+                );
+
+                app.rt
+                    .state
+                    .services
+                    .set_plugin_enabled("image-tools", true);
+                app.frame();
+                assert_eq!(fs::read_to_string(&state_file).unwrap(), broken_toml);
+
+                app.rt.state.services.reset_plugins_store();
+                assert!(app.poll_until(|s| s.services.plugins_store_error().is_none()));
+                assert!(
+                    app.rt
+                        .state
+                        .services
+                        .plugins()
+                        .record("image-tools")
+                        .is_some_and(|r| r.usable())
+                );
+
+                for enabled in [false, true, false, true, false] {
+                    app.rt
+                        .state
+                        .services
+                        .set_plugin_enabled("image-tools", enabled);
+                }
+                assert!(app.poll_until(|_| {
+                    let loaded = PluginStore::load_checked_from(&state_file);
+                    !loaded.store.broken && !loaded.store.is_enabled("image-tools", true)
+                }));
+
+                fs::remove_file(&state_file).unwrap();
+                fs::create_dir_all(&state_file).unwrap();
+                app.rt
+                    .state
+                    .services
+                    .set_plugin_enabled("image-tools", true);
+                assert!(app.poll_until(|s| {
+                    s.toasts.entries().iter().any(|e| {
+                        e.options
+                            .error
+                            .as_ref()
+                            .is_some_and(|r| r.title == "Could not save plugin settings")
+                    })
+                }));
+                fs::remove_dir(&state_file).unwrap();
             },
         );
     }
