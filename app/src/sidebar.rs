@@ -634,11 +634,7 @@ pub(crate) fn folder_drop(k: &Kit, s: &Ui, target: El, path: PathBuf, site: Drop
     let refuse = path.clone();
     let feedback = path.clone();
     let target = target
-        .accepts_drag(move |_: &Ui, paths| {
-            !paths
-                .iter()
-                .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
-        })
+        .accepts_drag(move |_: &Ui, paths| actions::takes_from(&refuse, paths))
         .on_drop_files(move |s: &mut Ui, files, tx| actions::drop_into(s, path.clone(), files, tx))
         .on_drop_hover(move |s: &mut Ui, over, tx| {
             actions::spring_hover(s, spring.clone(), over, tx)

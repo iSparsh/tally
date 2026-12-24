@@ -415,6 +415,7 @@ pub struct History {
     pub undo: Vec<HistoryAction>,
     pub redo: Vec<HistoryAction>,
     lasting: Vec<(usize, &'static str)>,
+    partial: Vec<usize>,
 }
 
 impl History {
@@ -423,6 +424,22 @@ impl History {
         self.lasting.retain(|(at, _)| *at < depth);
         self.lasting.push((depth, what));
         self.redo.clear();
+    }
+
+    fn done(&mut self, action: HistoryAction, replaced: bool) {
+        self.undo.push(action);
+        self.redo.clear();
+        let depth = self.undo.len();
+        self.partial.retain(|at| *at < depth);
+        if replaced {
+            self.partial.push(depth);
+        }
+    }
+
+    fn step_back(&mut self) -> Option<(HistoryAction, bool)> {
+        let depth = self.undo.len();
+        let action = self.undo.pop()?;
+        Some((action, self.partial.pop_if(|at| *at >= depth).is_some()))
     }
 
     fn take_lasting(&mut self) -> Option<&'static str> {
@@ -1932,7 +1949,7 @@ impl Services {
         &self,
         window: u64,
         direction: HistoryDirection,
-    ) -> Result<Option<u64>, &'static str> {
+    ) -> Result<Option<(u64, bool)>, &'static str> {
         if !self.op_controls.lock().is_empty() {
             return Ok(None);
         }
@@ -1942,13 +1959,15 @@ impl Services {
                 if let Some(what) = history.take_lasting() {
                     return Err(what);
                 }
-                history.undo.pop()
+                history.step_back()
             }
-            HistoryDirection::Redo => history.redo.pop(),
+            HistoryDirection::Redo => history.redo.pop().map(|action| (action, false)),
         };
         drop(history);
-        Ok(action
-            .map(|action| self.submit_operation(window, Operation::History { action, direction })))
+        Ok(action.map(|(action, partial)| {
+            let id = self.submit_operation(window, Operation::History { action, direction });
+            (id, partial)
+        }))
     }
 
     fn run_job(&self, job: Job) {
@@ -2149,9 +2168,7 @@ impl Services {
                 .unwrap_or_else(|| operation.perform(&ctx)),
         };
         if let Some(action) = operation.undoable(&report) {
-            let mut h = self.history.lock();
-            h.undo.push(action);
-            h.redo.clear();
+            self.history.lock().done(action, report.replaced > 0);
         } else if let Some(what) = operation.lasting(&report) {
             self.history.lock().last(what);
         }

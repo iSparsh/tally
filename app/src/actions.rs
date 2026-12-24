@@ -23,6 +23,7 @@ const FOLDER_TREE_LIMIT: usize = 900;
 const NOTICE_PATHS_SHOWN: usize = 3;
 const PIN_LABEL: &str = "Pin to sidebar";
 const UNPIN_LABEL: &str = "Unpin from sidebar";
+const ARCHIVE_FIXED: &[&str] = &["rename", "trash", "delete"];
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
 use crate::state::{
     Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive,
@@ -467,7 +468,18 @@ pub fn can_write_into(folder: &Path) -> bool {
     WRITABLE.get(folder).unwrap_or(true)
 }
 
+fn refused_in_archive(ui: &mut Ui) -> bool {
+    let refused = ui.pane().location.is_archive();
+    if refused {
+        toast(ui, "Files in an archive can’t be changed", None);
+    }
+    refused
+}
+
 pub fn command_allowed(ui: &Ui, id: &str) -> bool {
+    if ARCHIVE_FIXED.contains(&id) && ui.pane().location.is_archive() {
+        return false;
+    }
     if !WRITE_COMMANDS.contains(&id) {
         return true;
     }
@@ -483,7 +495,7 @@ pub fn command_allowed(ui: &Ui, id: &str) -> bool {
 }
 
 pub fn start_rename(ui: &mut Ui) {
-    if !command_allowed(ui, "rename") {
+    if refused_in_archive(ui) || !command_allowed(ui, "rename") {
         return;
     }
     let Some(entry) = ui.pane().cursor_entry().cloned() else {
@@ -543,7 +555,7 @@ pub fn new_file(ui: &mut Ui) {
 
 pub fn trash_selection(ui: &mut Ui) {
     let paths = selected_paths(ui);
-    if paths.is_empty() {
+    if paths.is_empty() || refused_in_archive(ui) {
         return;
     }
     if ui.pane().location.is_trash() {
@@ -557,6 +569,9 @@ pub fn trash_selection(ui: &mut Ui) {
 }
 
 pub fn delete_selection(ui: &mut Ui) {
+    if ui.pane().selection.is_empty() || refused_in_archive(ui) {
+        return;
+    }
     with_selected_details(ui, ask_to_delete);
 }
 
@@ -2365,6 +2380,14 @@ fn same_filesystem(
     Some(true)
 }
 
+pub fn holds_itself(dest: &Path, files: &[PathBuf]) -> bool {
+    files.iter().any(|path| dest.starts_with(path))
+}
+
+pub fn takes_from(dest: &Path, files: &[PathBuf]) -> bool {
+    !holds_itself(dest, files) && !files.iter().any(|path| path.parent() == Some(dest))
+}
+
 fn droppable(dest: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
     files
         .iter()
@@ -3200,7 +3223,10 @@ fn step_history(ui: &mut Ui, direction: crate::services::HistoryDirection) {
         return;
     }
     match ui.services.submit_history(ui.id, direction) {
-        Ok(Some(id)) => {
+        Ok(Some((id, partial))) => {
+            if partial {
+                toast(ui, "Files that replaced others stay where they are", None);
+            }
             ui.history_job = Some(id);
             let label = match direction {
                 crate::services::HistoryDirection::Undo => "Undo",

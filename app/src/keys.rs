@@ -1801,6 +1801,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pane_notices_when_a_folder_far_above_it_goes_away_and_comes_back() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let deep = f.path("one/two/three");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("kept.txt"), "kept").unwrap();
+        let watched = crate::watch::Watched::new(std::sync::Arc::new(|| {})).unwrap();
+        f.rt.state.changes = Some(crate::watch::Changes::follow(watched));
+        let target = deep.clone();
+        f.rt.update(move |s, _| s.navigate(Location::local(target)));
+        until(&mut f, |s| s.pane().entries.len() == 1);
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            f.frame();
+        }
+        let away = f.path("away");
+        std::fs::rename(f.path("one"), &away).unwrap();
+        until(&mut f, |s| s.pane().entries.is_empty());
+        std::fs::rename(&away, f.path("one")).unwrap();
+        until(&mut f, |s| s.pane().entries.len() == 1);
+        std::fs::write(deep.join("new.txt"), "new").unwrap();
+        until(&mut f, |s| s.pane().entries.len() == 2);
+    }
+
+    #[test]
+    fn undo_says_when_a_replaced_file_stays_behind() {
+        crate::isolated_test::run(
+            "keys::tests::undo_says_when_a_replaced_file_stays_behind",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                let into = f.path("sub");
+                std::fs::create_dir(&into).unwrap();
+                std::fs::write(into.join("a.txt"), "there").unwrap();
+                let files = vec![f.path("a.txt"), f.path("b.txt")];
+                f.rt.update({
+                    let into = into.clone();
+                    move |s, _| {
+                        crate::actions::paste_paths(s, files, into, true);
+                    }
+                });
+                until(&mut f, |s| !s.conflicts.is_empty());
+                let (_, _, reply, _) = f.rt.state.conflicts.remove(0);
+                reply.send(ConflictChoice::Replace).unwrap();
+                until(&mut f, |s| !s.services.working());
+                f.set(|s| s.dialog = None);
+                f.rt.update(|s, _| crate::actions::run_command(s, "undo"));
+                let told = |s: &Ui| {
+                    s.toasts
+                        .entries()
+                        .iter()
+                        .any(|entry| entry.options.title.contains("stay where they are"))
+                };
+                assert!(told(&f.rt.state));
+                until(&mut f, |s| !s.services.working());
+                assert!(f.path("b.txt").exists());
+                assert!(!f.path("a.txt").exists());
+                assert!(into.join("a.txt").exists());
+            },
+        );
+    }
+
+    #[test]
+    fn a_folder_never_offers_to_go_inside_itself() {
+        let folder = std::path::Path::new("/x/top");
+        let inside = std::path::Path::new("/x/top/inner");
+        assert!(!crate::actions::takes_from(inside, &[folder.into()]));
+        assert!(!crate::actions::takes_from(folder, &[folder.into()]));
+        assert!(!crate::actions::takes_from(folder, &[inside.into()]));
+        assert!(crate::actions::takes_from(inside, &["/x/other".into()]));
+    }
+
+    #[test]
     fn a_folder_pulled_out_of_a_split_tab_gets_its_own_tab() {
         let mut f = Fixture::new(&["a.txt"]);
         let made = folders_in(&mut f, &["one", "two", "three"]);

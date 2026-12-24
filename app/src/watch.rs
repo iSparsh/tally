@@ -1,7 +1,10 @@
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 use tally_core::location::Location;
 
 use crate::state::Ui;
@@ -9,15 +12,23 @@ use crate::state::Ui;
 const INTERVAL: Duration = Duration::from_millis(250);
 const LIMIT: usize = 512;
 
+#[derive(Default)]
+struct Known {
+    outer: HashSet<PathBuf>,
+    all: HashSet<PathBuf>,
+}
+
 type Events = crossbeam_channel::Receiver<notify::Result<notify::Event>>;
 
 pub struct Watched {
     watcher: notify::RecommendedWatcher,
     paths: HashSet<PathBuf>,
+    known: Arc<Mutex<Known>>,
 }
 
 struct Arm {
     paths: HashSet<PathBuf>,
+    outer: HashSet<PathBuf>,
     replaced: HashSet<PathBuf>,
     rescan: bool,
 }
@@ -37,7 +48,13 @@ impl Changes {
             .name("tally-watch".into())
             .spawn(move || {
                 for request in requests {
-                    watched.update(request.paths, &request.replaced, request.rescan);
+                    let mut paths = request.paths;
+                    paths.extend(request.outer.iter().cloned());
+                    *watched.known.lock() = Known {
+                        outer: request.outer,
+                        all: paths.clone(),
+                    };
+                    watched.update(paths, &request.replaced, request.rescan);
                 }
             })
             .ok();
@@ -50,11 +67,18 @@ impl Changes {
         }
     }
 
-    fn update(&mut self, paths: HashSet<PathBuf>, replaced: HashSet<PathBuf>, rescan: bool) {
+    fn update(
+        &mut self,
+        paths: HashSet<PathBuf>,
+        outer: HashSet<PathBuf>,
+        replaced: HashSet<PathBuf>,
+        rescan: bool,
+    ) {
         if rescan || !replaced.is_empty() || paths != self.asked {
             self.asked = paths.clone();
             let _ = self.arm.send(Arm {
                 paths,
+                outer,
                 replaced,
                 rescan,
             });
@@ -65,8 +89,10 @@ impl Changes {
 impl Watched {
     pub fn new(wake: rune::Waker) -> notify::Result<(Self, Events)> {
         let (tx, events) = crossbeam_channel::bounded(LIMIT);
+        let known = Arc::<Mutex<Known>>::default();
+        let shared = known.clone();
         let watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
-            if !matches!(&e, Ok(event) if matches!(event.kind, EventKind::Access(_))) {
+            if !matches!(&e, Ok(event) if ignored(event, &shared.lock())) {
                 let _ = tx.try_send(e);
                 wake();
             }
@@ -74,6 +100,7 @@ impl Watched {
         let watched = Self {
             watcher,
             paths: HashSet::new(),
+            known,
         };
         Ok((watched, events))
     }
@@ -99,6 +126,32 @@ impl Watched {
     }
 }
 
+fn rearranges(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Create(_)
+            | EventKind::Remove(_)
+            | EventKind::Modify(notify::event::ModifyKind::Name(_))
+    )
+}
+
+fn ignored(event: &notify::Event, known: &Known) -> bool {
+    if matches!(event.kind, EventKind::Access(_)) {
+        return true;
+    }
+    if event.need_rescan() || event.paths.is_empty() {
+        return false;
+    }
+    let moves = rearranges(&event.kind);
+    event.paths.iter().all(|path| {
+        let above = known.outer.contains(path)
+            || path
+                .parent()
+                .is_some_and(|folder| known.outer.contains(folder));
+        above && !(moves && known.all.contains(path))
+    })
+}
+
 pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let Some(changes) = s.changes.as_mut() else {
         return false;
@@ -111,6 +164,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let recent = tally_core::recent::xbel_path();
     let trash = tally_core::trash::home_trash().join("files");
     let mut paths = HashSet::new();
+    let mut outer = HashSet::new();
     let mut folders = Vec::new();
     let mut seen = HashSet::new();
     if let Some(parent) = bookmarks.parent() {
@@ -119,6 +173,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let mut add_folder = |id: u64, path: PathBuf, is_recent: bool, loading: bool| {
         if let Some(parent) = path.parent() {
             paths.insert(parent.to_owned());
+            outer.extend(parent.ancestors().skip(1).map(PathBuf::from));
         }
         paths.insert(path.clone());
         if seen.insert((id, path.clone())) {
@@ -147,11 +202,12 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             }
         }
     }
+    outer.retain(|path| !paths.contains(path));
     let caught_up = folders
         .iter()
         .any(|(id, .., loading)| !loading && changes.late.contains(id));
     if changes.events.is_empty() && !caught_up {
-        changes.update(paths, HashSet::new(), false);
+        changes.update(paths, outer, HashSet::new(), false);
         return false;
     }
     if let Some(delay) = INTERVAL.checked_sub(changes.last.elapsed()) {
@@ -172,15 +228,11 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             continue;
         };
         all |= event.need_rescan();
-        let rearm = matches!(
-            event.kind,
-            EventKind::Create(_)
-                | EventKind::Remove(_)
-                | EventKind::Modify(notify::event::ModifyKind::Name(_))
-        );
+        let rearm = rearranges(&event.kind);
         for path in event.paths {
-            if rearm && paths.contains(&path) {
-                replaced.insert(path.clone());
+            if rearm && (paths.contains(&path) || outer.contains(&path)) {
+                let within = paths.iter().chain(&outer).filter(|p| p.starts_with(&path));
+                replaced.extend(within.cloned());
             }
             if rearm && s.folder_tree_ready {
                 moved.push(path.clone());
@@ -197,7 +249,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
         }
     }
     all |= changes.events.is_full();
-    changes.update(paths, replaced, all);
+    changes.update(paths, outer, replaced.clone(), all);
     if pins || all {
         s.services.refresh_places();
     }
@@ -207,7 +259,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
         let touched = if is_recent {
             recents
         } else {
-            dirty.contains(&path) || around.contains(&path)
+            dirty.contains(&path) || around.contains(&path) || replaced.contains(&path)
         };
         if !(all || touched || late.remove(&id)) {
             continue;

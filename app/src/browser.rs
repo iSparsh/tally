@@ -274,11 +274,7 @@ fn folder_drop(e: El, pane_id: u64, target: PathBuf) -> El {
     e.on_drop_files(move |s: &mut Ui, files, tx| {
         actions::drop_files(s, pane_id, Some(target.clone()), files, tx)
     })
-    .accepts_drag(move |_: &Ui, paths| {
-        !paths
-            .iter()
-            .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
-    })
+    .accepts_drag(move |_: &Ui, paths| actions::takes_from(&refuse, paths))
     .on_drop_hover(move |s: &mut Ui, over, tx: &mut Tx| {
         actions::spring_hover(
             s,
@@ -297,7 +293,8 @@ fn background_drop(e: El, pane_id: u64, current: Option<PathBuf>) -> El {
             let Some(current) = &current else {
                 return true;
             };
-            !paths.iter().all(|p| p.parent() == Some(current.as_path()))
+            !actions::holds_itself(current, paths)
+                && !paths.iter().all(|p| p.parent() == Some(current.as_path()))
         })
         .drop_feedback(move |s: &Ui, info| match &feedback {
             Some(dest) => actions::drop_feedback(s, dest, info),

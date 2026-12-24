@@ -674,6 +674,8 @@ pub struct OpReport {
     pub succeeded: usize,
     #[serde(skip_serializing_if = "blank")]
     pub skipped: usize,
+    #[serde(skip_serializing_if = "blank")]
+    pub replaced: usize,
     #[serde(with = "written", skip_serializing_if = "Vec::is_empty")]
     pub untried: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -720,6 +722,7 @@ impl OpReport {
     pub(crate) fn absorb(&mut self, part: OpReport) {
         self.succeeded += part.succeeded;
         self.skipped += part.skipped;
+        self.replaced += part.replaced;
         self.items += part.items;
         self.bytes += part.bytes;
         self.failed.extend(part.failed);
@@ -1362,12 +1365,14 @@ impl<'a> Transfer<'a> {
             self.report.completed.push((source.into(), target.clone()));
         }
         if replace {
+            self.report.replaced += 1;
             if !self.moving {
                 self.report.created.push(target.clone());
             }
             let part = OpReport {
                 succeeded: 1,
                 items: 1,
+                replaced: 1,
                 created: (!self.moving).then(|| target.clone()).into_iter().collect(),
                 completed: (top && self.moving)
                     .then(|| (source.into(), target))
