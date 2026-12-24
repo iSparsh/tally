@@ -184,7 +184,9 @@ fn register(book: &mut BookmarkFile, path: &Path) {
         book.set_mime_type(&uri, &crate::xdg::detect_mime(path));
     }
     book.add_application(&uri, Some(APP), Some("tally %u"));
-    book.set_visited_date_time(&uri, &gio::glib::DateTime::now_utc().unwrap());
+    if let Ok(now) = gio::glib::DateTime::now_utc() {
+        book.set_visited_date_time(&uri, &now);
+    }
 }
 
 pub fn add(path: &Path) -> Result<()> {

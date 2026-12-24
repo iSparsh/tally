@@ -130,6 +130,7 @@ impl std::ops::Deref for Entry {
 impl std::ops::DerefMut for Entry {
     fn deref_mut(&mut self) -> &mut Details {
         self.details.get_or_init(|| UNREAD.clone());
+        #[expect(clippy::expect_used)]
         self.details.get_mut().expect("details were just filled")
     }
 }

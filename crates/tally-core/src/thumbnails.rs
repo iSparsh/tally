@@ -74,9 +74,7 @@ pub struct MediaInfo {
 }
 
 pub fn thumbnails_root() -> PathBuf {
-    dirs::cache_dir()
-        .expect("missing user cache directory")
-        .join("thumbnails")
+    crate::xdg::user_folder(dirs::cache_dir()).join("thumbnails")
 }
 
 pub fn cache_path(uri: &str, large: bool) -> PathBuf {

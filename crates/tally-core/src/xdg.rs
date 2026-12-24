@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::location::{Location, uri_to_path};
 
+const NO_HOME: &str = "/nonexistent";
 const OGG_MIME: &str = "application/ogg";
 const MIME_SNIFF_BYTES: usize = 4096;
 const NEUTRAL_DIR: &str = "/";
@@ -87,12 +88,16 @@ impl UserDirs {
     }
 }
 
+pub(crate) fn user_folder(found: Option<PathBuf>) -> PathBuf {
+    found.unwrap_or_else(|| PathBuf::from(NO_HOME))
+}
+
 pub fn xdg_config_home() -> PathBuf {
-    dirs::config_dir().expect("missing user configuration directory")
+    user_folder(dirs::config_dir())
 }
 
 pub fn data_home() -> PathBuf {
-    dirs::data_dir().expect("missing user data directory")
+    user_folder(dirs::data_dir())
 }
 
 pub fn data_dirs() -> Vec<PathBuf> {

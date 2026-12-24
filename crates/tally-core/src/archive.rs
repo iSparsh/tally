@@ -7,7 +7,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -188,7 +188,10 @@ pub fn catalog_with_password(path: &Path, password: Option<&str>) -> Result<Arc<
         return read_catalog(path, modified, password).map(Arc::new);
     }
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(kept) = cache.lock().unwrap().get_mut(path)
+    if let Some(kept) = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(path)
         && kept.modified == modified
         && kept.len == len
     {
@@ -202,7 +205,7 @@ pub fn catalog_with_password(path: &Path, password: Option<&str>) -> Result<Arc<
         catalog: catalog.clone(),
         used: Instant::now(),
     };
-    let mut cache = cache.lock().unwrap();
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     cache.insert(path.to_path_buf(), kept);
     if cache.len() > CATALOGS_KEPT
         && let Some(oldest) = cache
@@ -223,7 +226,12 @@ fn read_catalog(
     let format = format_for(path).context("not an archive")?;
     let compressed_size = path.metadata().map(|m| m.len()).unwrap_or(0);
     let members = match format {
-        f if f == ArchiveFormat::Zip || f.is_tar() => crate::worker::archive_members(path, f)?,
+        ArchiveFormat::Zip
+        | ArchiveFormat::Tar
+        | ArchiveFormat::TarGz
+        | ArchiveFormat::TarBz2
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::TarZst => crate::worker::archive_members(path, format)?,
         ArchiveFormat::Gzip | ArchiveFormat::Bzip2 | ArchiveFormat::Xz | ArchiveFormat::Zstd => {
             let name = name_without_suffix(path);
             vec![Member {
@@ -236,7 +244,6 @@ fn read_catalog(
             }]
         }
         ArchiveFormat::SevenZip | ArchiveFormat::Rar => read_seven(path, password)?,
-        _ => unreachable!(),
     };
     let encrypted = members.iter().any(|m| m.encrypted);
     Ok(Catalog {
@@ -1639,7 +1646,7 @@ fn temp_root(area: &mut TempArea) -> Result<PathBuf> {
 }
 
 pub fn cleanup_temp() {
-    let mut area = temp_area().lock().unwrap();
+    let mut area = temp_area().lock().unwrap_or_else(PoisonError::into_inner);
     area.depths.clear();
     if let Some(root) = area.root.take() {
         let _ = fs::remove_dir_all(root);
@@ -1659,7 +1666,7 @@ pub fn extract_member_to_temp(
     }
     let relative = safe_relative(&member.path)?;
     let (dir, depth) = {
-        let mut area = temp_area().lock().unwrap();
+        let mut area = temp_area().lock().unwrap_or_else(PoisonError::into_inner);
         let depth = area.depths.get(&location.source).copied().unwrap_or(0) + 1;
         if depth > NESTED_ARCHIVE_DEPTH {
             bail!("these archives are nested too deeply to open");
@@ -1692,7 +1699,7 @@ pub fn extract_member_to_temp(
     }
     temp_area()
         .lock()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
         .depths
         .insert(dest.clone(), depth);
     Ok(dest)

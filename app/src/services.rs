@@ -636,6 +636,7 @@ impl Services {
         SERVICES.get_or_init(Services::new).clone()
     }
 
+    #[expect(clippy::expect_used)]
     fn new() -> Arc<Services> {
         let loaded = Config::load();
         for warning in &loaded.warnings {

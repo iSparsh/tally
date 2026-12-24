@@ -426,7 +426,7 @@ fn portable_drive(portable: &Portable) -> Drive {
     Drive {
         device: PathBuf::from(&portable.root),
         uuid: portable.root.clone(),
-        physical: OwnedObjectPath::try_from("/").expect("object path"),
+        physical: OwnedObjectPath::default(),
         ejectable: false,
         name: portable.name.clone(),
         mountpoint: None,
