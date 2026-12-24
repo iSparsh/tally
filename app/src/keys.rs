@@ -1682,6 +1682,14 @@ pub(crate) mod tests {
             .rect
     }
 
+    fn tab_rect(f: &Fixture, index: usize) -> [f32; 4] {
+        rect_ending(f, &format!("/t-{}", f.rt.state.tabs[index].id))
+    }
+
+    fn chip_rect(f: &Fixture, pane: usize) -> [f32; 4] {
+        rect_ending(f, &format!("/chip-{}", f.rt.state.tabs[0].panes[pane].id))
+    }
+
     fn middle([x, y, w, h]: [f32; 4]) -> (f32, f32) {
         (x + w / 2.0, y + h / 2.0)
     }
@@ -1736,11 +1744,11 @@ pub(crate) mod tests {
         frames(&mut f, 30);
         assert_eq!(shown(&f.rt.state), [["one"], ["two"], ["three"]]);
 
-        let (first, last) = (rect_ending(&f, "t-0"), rect_ending(&f, "t-2"));
+        let (first, last) = (tab_rect(&f, 0), tab_rect(&f, 2));
         drag(&mut f, middle(first), &[middle(last)], 1);
         assert_eq!(shown(&f.rt.state), [["two"], ["three"], ["one"]]);
 
-        let (first, last) = (rect_ending(&f, "t-0"), rect_ending(&f, "t-2"));
+        let (first, last) = (tab_rect(&f, 0), tab_rect(&f, 2));
         drag(&mut f, middle(first), &[middle(last)], 40);
         assert_eq!(
             shown(&f.rt.state),
@@ -1748,10 +1756,48 @@ pub(crate) mod tests {
         );
         assert_eq!(f.rt.state.active_tab, 1);
 
-        let (first, last) = (rect_ending(&f, "t-1"), rect_ending(&f, "t-0"));
+        let (first, last) = (tab_rect(&f, 1), tab_rect(&f, 0));
         let grab = (first[0] + 20.0, middle(first).1);
         drag(&mut f, grab, &[middle(last)], 40);
         assert_eq!(f.rt.state.tabs.len(), 2, "a split tab joined another");
+    }
+
+    #[test]
+    fn a_tab_closed_while_another_is_dragged_leaves_the_rest_alone() {
+        for closed in 0..3 {
+            let mut f = Fixture::new(&["a.txt"]);
+            let made = folders_in(&mut f, &["one", "two", "three"]);
+            f.rt.update(move |s, _| {
+                for path in made {
+                    s.add_tab(Location::local(path));
+                }
+                s.close_tab(0);
+            });
+            frames(&mut f, 30);
+            let held = middle(tab_rect(&f, 1));
+            let body = (held.0, held.1 + 300.0);
+            f.rt.pointer_move(held.0, held.1);
+            f.rt.pointer_down(held.0, held.1);
+            f.frame();
+            f.rt.pointer_move(body.0, body.1);
+            f.frame();
+            let mut left = shown(&f.rt.state);
+            left.remove(closed);
+            f.rt.update(move |s, _| s.close_tab(closed));
+            f.rt.pointer_move(body.0 + 5.0, body.1);
+            f.frame();
+            f.rt.pointer_up(body.0 + 5.0, body.1);
+            frames(&mut f, 10);
+            let mut names = shown(&f.rt.state).concat();
+            let mut wanted = left.concat();
+            names.sort();
+            wanted.sort();
+            assert_eq!(names, wanted, "closing {closed}");
+            assert!(
+                f.rt.state.tab_drops.split_side().is_none(),
+                "closing {closed}"
+            );
+        }
     }
 
     #[test]
@@ -1770,12 +1816,12 @@ pub(crate) mod tests {
         let third = vec!["three".to_string()];
         assert_eq!(shown(&f.rt.state), [split.clone(), third.clone()]);
 
-        let chip = middle(rect_ending(&f, "t-0/pane-chips/chip-0"));
+        let chip = middle(chip_rect(&f, 0));
         drag(&mut f, chip, &[chip], 2);
         assert_eq!(f.rt.state.tabs[0].active, 0);
         assert_eq!(f.rt.state.active_tab, 0);
 
-        let chip = middle(rect_ending(&f, "t-0/pane-chips/chip-1"));
+        let chip = middle(chip_rect(&f, 1));
         drag(&mut f, chip, &[(chip.0, chip.1 + 8.0)], 2);
         assert_eq!(shown(&f.rt.state), [split, third], "a small slip split it");
 
@@ -1786,8 +1832,8 @@ pub(crate) mod tests {
 
         f.rt.update(|s, _| s.merge_tab_into(1, 0, true));
         frames(&mut f, 30);
-        let chip = middle(rect_ending(&f, "t-0/pane-chips/chip-0"));
-        let target = middle(rect_ending(&f, "t-1"));
+        let chip = middle(chip_rect(&f, 0));
+        let target = middle(tab_rect(&f, 1));
         drag(&mut f, chip, &[(chip.0, chip.1 + 200.0), target], 40);
         assert_eq!(
             shown(&f.rt.state),

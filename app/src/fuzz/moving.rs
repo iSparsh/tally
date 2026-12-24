@@ -13,6 +13,8 @@ use tally_core::state::State;
 use super::*;
 use crate::state::{DropSite, SpringTarget, Ui};
 
+const TAB_SETTLE: usize = 12;
+const TAB_HOLDS: [usize; 4] = [1, 4, 24, 40];
 const LARGE: usize = 3000;
 
 fn ctrl() -> Mods {
@@ -190,6 +192,8 @@ enum MoveAct {
     Restore(u8, u8, i8),
     #[arbitrary(weight = 2)]
     Typing(u8),
+    #[arbitrary(weight = 4)]
+    Tabs(u8, [u8; 2], [u8; 2], u8),
 }
 
 fn modifiers(bits: u8) -> Mods {
@@ -229,6 +233,9 @@ fn moving_act(app: &mut App, act: &MoveAct) {
         MoveAct::Destruct(how, name) => disturb(*how, *name),
         MoveAct::Sleep(how) => std::thread::sleep(Duration::from_millis(*pick(&WAITS, *how))),
         MoveAct::Restore(place, view, far) => app.restore(*place, *view, *far),
+        MoveAct::Tabs(from, stops, holds, twist) => {
+            drag_tab(app, *from, *stops, *holds, *twist);
+        }
         MoveAct::Typing(which) => {
             let typing = *pick(
                 &[
@@ -244,6 +251,64 @@ fn moving_act(app: &mut App, act: &MoveAct) {
                 .update_config_silent(move |config| config.general.typing = typing);
         }
     }
+}
+
+fn drag_tab(app: &mut App, from: u8, stops: [u8; 2], holds: [u8; 2], twist: u8) {
+    if app.rt.state.chooser_mode {
+        return;
+    }
+    while app.rt.state.tabs.len() < 3 {
+        let location = app.rt.state.pane().location.clone();
+        app.rt.update(move |s, _| s.add_tab(location));
+        app.frame(FRAMES[1]);
+    }
+    if twist & 1 == 0 {
+        app.rt.update(|s, _| s.merge_tab_into(1, 0, true));
+    }
+    for _ in 0..TAB_SETTLE {
+        app.frame(FRAMES[1]);
+    }
+    let handles = app.targets_of(|key| key.starts_with("t-") || key.starts_with("chip-"));
+    if handles.is_empty() {
+        return;
+    }
+    let (width, height) = app.size;
+    let mut places = handles.clone();
+    places.extend([(width / 2.0, height / 2.0), (width * 0.9, height * 0.6)]);
+    places.push((width + 80.0, height / 2.0));
+    let (x, y) = *pick(&handles, from);
+    app.rt.pointer_move(x, y);
+    app.rt.pointer_down(x, y);
+    app.frame(FRAMES[1]);
+    for (at, (stop, hold)) in stops.into_iter().zip(holds).enumerate() {
+        let (x, y) = *pick(&places, stop);
+        app.rt.pointer_move(x, y);
+        for _ in 0..*pick(&TAB_HOLDS, hold) {
+            app.frame(FRAMES[1]);
+        }
+        if at == 0 {
+            match twist % 8 {
+                2 => press(app, Key::Escape, Mods::default()),
+                3 => app.command("close-tab", Value::Null),
+                4 => app.command("close-pane", Value::Null),
+                5 => app.command("next-tab", Value::Null),
+                _ => {}
+            }
+        }
+    }
+    let (x, y) = *pick(&places, stops[1]);
+    app.rt.pointer_up(x, y);
+    app.frame(FRAMES[1]);
+    let drops = &app.rt.state.tab_drops;
+    prop_assert!(
+        drops.pane.is_none(),
+        "a pulled folder stayed on the pointer"
+    );
+    prop_assert!(drops.split_side().is_none(), "a split preview stayed");
+    prop_assert!(
+        drops.drag.incoming_slot().is_none() && drops.drag.incoming_target().is_none(),
+        "the tab bar still waits for a drop"
+    );
 }
 
 fn check_moving(app: &App, act: &str) {

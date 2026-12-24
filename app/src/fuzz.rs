@@ -425,14 +425,18 @@ impl App {
         self.rt
             .elements()
             .iter()
-            .filter(|e| !e.inert && e.opacity > 0.0 && e.role != "generic" && wanted(e))
+            .filter(|e| !e.inert && e.opacity > 0.0 && wanted(e))
             .map(|e| (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0))
             .filter(|(x, y)| (0.0..width).contains(x) && (0.0..height).contains(y))
             .collect()
     }
 
+    fn targets_of(&self, wanted: impl Fn(&str) -> bool) -> Vec<(f32, f32)> {
+        self.targets(|e| e.key.as_deref().is_some_and(&wanted))
+    }
+
     fn spot(&self, at: u16) -> Option<(f32, f32)> {
-        let targets = self.targets(|_| true);
+        let targets = self.targets(|e| e.role != "generic");
         (!targets.is_empty()).then(|| *pick(&targets, at))
     }
 
@@ -466,7 +470,8 @@ impl App {
             Act::Click(at) => self.click(self.spot(at), 1),
             Act::Double(at) => self.click(self.spot(at), 2),
             Act::Sidebar(at) => {
-                let targets = self.targets(|e| e.rect[0] + e.rect[2] < SIDEBAR_EDGE);
+                let targets =
+                    self.targets(|e| e.role != "generic" && e.rect[0] + e.rect[2] < SIDEBAR_EDGE);
                 self.click((!targets.is_empty()).then(|| *pick(&targets, at)), 1);
             }
             Act::Menu(at) => {

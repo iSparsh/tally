@@ -370,10 +370,7 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     };
     let header = if view == ViewMode::List {
         let header = list_header(pane, k, &config, &columns, viewport[0]);
-        match s.tab().panes.iter().position(|p| p.id == pane_id) {
-            Some(index) => crate::tabs::pane_grip(header, index),
-            None => header,
-        }
+        crate::tabs::pane_grip(header, pane_id)
     } else {
         el()
     };

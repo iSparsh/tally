@@ -1342,6 +1342,7 @@ fn split_pane(source: &Pane, id: u64, config: &Config) -> Pane {
 }
 
 pub struct Tab {
+    pub id: u64,
     pub panes: Vec<Pane>,
     pub active: usize,
     pub split_ratio: f32,
@@ -1350,6 +1351,7 @@ pub struct Tab {
 impl Tab {
     pub fn new(pane: Pane) -> Tab {
         Tab {
+            id: crate::services::next_id(),
             panes: vec![pane],
             active: 0,
             split_ratio: 0.5,
@@ -1364,6 +1366,7 @@ impl Tab {
             .map(|(index, pane)| pane.detached(window * 16 + index as u64 + 1))
             .collect();
         Tab {
+            id: crate::services::next_id(),
             active: self.active.min(panes.len().saturating_sub(1)),
             panes,
             split_ratio: self.split_ratio,
@@ -2128,6 +2131,18 @@ impl Ui {
         self.tabs[self.active_tab].active_pane_mut()
     }
 
+    pub fn tab_index(&self, id: &str) -> Option<usize> {
+        let id: u64 = id.parse().ok()?;
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    pub fn pane_place(&self, id: u64) -> Option<(usize, usize)> {
+        self.tabs.iter().enumerate().find_map(|(index, tab)| {
+            let pane = tab.panes.iter().position(|pane| pane.id == id)?;
+            Some((index, pane))
+        })
+    }
+
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.active_tab]
     }
@@ -2482,6 +2497,7 @@ impl Ui {
             return;
         }
         let removed = self.tabs.remove(index);
+        self.tab_drops.forget_split();
         for pane in &removed.panes {
             self.services.leave_pane(pane);
         }
@@ -2803,6 +2819,7 @@ impl Ui {
                 continue;
             }
             let mut tab = Tab {
+                id: crate::services::next_id(),
                 panes,
                 active: tab_def.active_pane,
                 split_ratio: tab_def
@@ -3588,6 +3605,7 @@ mod detach_tests {
         let first = configured_pane(21, &root, "one", ViewMode::Grid, SortKey::Size);
         let second = configured_pane(22, &root, "two", ViewMode::Miller, SortKey::Modified);
         let source = Tab {
+            id: crate::services::next_id(),
             panes: vec![first, second],
             active: 1,
             split_ratio: 0.62,
@@ -3691,6 +3709,7 @@ mod tab_tests {
     #[test]
     fn closing_a_split_tab_remembers_the_focused_pane() {
         let tab = Tab {
+            id: crate::services::next_id(),
             panes: vec![
                 pane(1, "/first", ViewMode::List, SortKey::Name),
                 pane(2, "/focused", ViewMode::Grid, SortKey::Modified),

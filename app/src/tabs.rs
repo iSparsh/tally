@@ -41,8 +41,7 @@ pub enum DropSide {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PaneDrag {
-    pub tab: usize,
-    pub pane: usize,
+    pub pane: u64,
     pub point: [f32; 2],
 }
 
@@ -51,10 +50,24 @@ pub struct TabDrops {
     pub drag: rune_kit::shell::TabDragState,
     pub panes: [f32; 4],
     pub strip: [f32; 4],
-    pub split: Option<DropSide>,
+    split: Option<DropSide>,
     pub pane: Option<PaneDrag>,
     folder_over: bool,
     pub dragged_folders: HashSet<PathBuf>,
+}
+
+impl TabDrops {
+    pub fn split_side(&self) -> Option<DropSide> {
+        let pulled = matches!(
+            self.drag.phase(),
+            TabDragPhase::Dragging(TabDragMode::TearOut { .. })
+        );
+        self.split.filter(|_| pulled)
+    }
+
+    pub fn forget_split(&mut self) {
+        self.split = None;
+    }
 }
 
 fn contains(rect: [f32; 4], point: [f32; 2]) -> bool {
@@ -72,7 +85,7 @@ pub fn reveal_active(s: &mut Ui, tx: &mut Tx) {
     let shown = (s.active_tab, s.tabs.len());
     if s.tab_revealed != shown {
         s.tab_revealed = shown;
-        tx.scroll_into_view_in(format!("{TAB_STRIP}-scroll"), format!("t-{}", s.active_tab));
+        tx.scroll_into_view_in(format!("{TAB_STRIP}-scroll"), format!("t-{}", s.tab().id));
     }
 }
 
@@ -86,7 +99,7 @@ fn dragging_split(s: &Ui) -> bool {
 
 pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     let config = s.services.config();
-    let active_id = s.active_tab.to_string();
+    let active_id = s.tab().id.to_string();
     let closable = config.appearance.show_close_buttons && s.tabs.len() > 1;
     let joins = !dragging_split(s);
     let items: Vec<TabItem<Ui>> = s
@@ -96,7 +109,7 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .map(|(index, tab)| {
             let split = tab.panes.len() > 1;
             let item = TabItem::new(
-                index.to_string(),
+                tab.id.to_string(),
                 if split { String::new() } else { tab.title() },
             )
             .closable(closable)
@@ -136,13 +149,13 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         .select_on_drag_start(false)
         .tear_out(tear)
         .on_select(|s: &mut Ui, id, _| {
-            if let Ok(index) = id.parse::<usize>() {
-                s.active_tab = index.min(s.tabs.len().saturating_sub(1));
+            if let Some(index) = s.tab_index(id) {
+                s.active_tab = index;
                 s.update_window_info();
             }
         })
         .on_close(|s: &mut Ui, id, _| {
-            if let Ok(index) = id.parse::<usize>() {
+            if let Some(index) = s.tab_index(id) {
                 s.close_tab(index);
             }
         })
@@ -321,6 +334,7 @@ fn pane_chips(s: &Ui, k: &Kit, tab: usize, closable: bool) -> El {
     let model = &s.tabs[tab];
     let focused = tab == s.active_tab;
     let chips = model.panes.iter().enumerate().map(|(index, pane)| {
+        let id = pane.id;
         let lit = index == model.active;
         let ink = if lit && focused {
             k.c.text_base
@@ -328,7 +342,7 @@ fn pane_chips(s: &Ui, k: &Kit, tab: usize, closable: bool) -> El {
             k.c.text_faint
         };
         let mut chip = row()
-            .key(format!("chip-{index}"))
+            .key(format!("chip-{id}"))
             .w_frac(0.5)
             .shrink()
             .min_w(0.0)
@@ -349,12 +363,16 @@ fn pane_chips(s: &Ui, k: &Kit, tab: usize, closable: bool) -> El {
             )
             .claims_drag_axis(false)
             .touch_drag_axis(false)
-            .on_press(move |s: &mut Ui| s.focus_pane(tab, index))
+            .on_press(move |s: &mut Ui| {
+                if let Some((tab, pane)) = s.pane_place(id) {
+                    s.focus_pane(tab, pane);
+                }
+            })
             .on_drag(move |s: &mut Ui, drag, _| {
                 let point = drag.window_point();
                 let pulled = s.tab_drops.pane.is_some() || !contains(s.tab_drops.strip, point);
                 if pulled {
-                    drag_pane(s, drag, tab, index, Some(tab + 1));
+                    drag_pane(s, drag, id, true);
                 }
             });
         if lit && focused {
@@ -389,15 +407,17 @@ fn tab_context(s: &mut Ui, tab: usize, point: PointerPress) {
 }
 
 fn drop_onto(s: &mut Ui, drop: TabDropOnto) {
-    s.merge_tab_into(drop.index, drop.target_index, true);
+    if let (Some(from), Some(onto)) = (s.tab_index(&drop.id), s.tab_index(&drop.target_id)) {
+        s.merge_tab_into(from, onto, true);
+    }
 }
 
 fn tear_move(s: &mut Ui, tear: TabTearMove, _: &mut Tx) {
     let target = s.active_tab;
     let mergeable = tear.torn
-        && tear.index != target
         && s.tabs[target].panes.len() == 1
-        && s.tabs[tear.index].panes.len() == 1;
+        && s.tab_index(&tear.id)
+            .is_some_and(|from| from != target && s.tabs[from].panes.len() == 1);
     let rect = s.tab_drops.panes;
     s.tab_drops.split = (mergeable && contains(rect, tear.window_point)).then(|| {
         if tear.window_point[0] < rect[0] + rect[2] / 2.0 {
@@ -409,14 +429,18 @@ fn tear_move(s: &mut Ui, tear: TabTearMove, _: &mut Tx) {
 }
 
 fn tear_out(s: &mut Ui, tear: TabTearOut, _: &mut Tx) {
-    if let Some(side) = s.tab_drops.split.take() {
-        s.merge_tab_into(tear.index, s.active_tab, side == DropSide::Trailing);
+    let split = s.tab_drops.split.take();
+    let Some(from) = s.tab_index(&tear.id) else {
+        return;
+    };
+    if let Some(side) = split {
+        s.merge_tab_into(from, s.active_tab, side == DropSide::Trailing);
         return;
     }
     if inside_window(s, tear.window_point) {
         return;
     }
-    move_tab_to_window(s, tear.index);
+    move_tab_to_window(s, from);
 }
 
 pub fn move_tab_to_window(s: &mut Ui, index: usize) {
@@ -428,7 +452,7 @@ pub fn move_tab_to_window(s: &mut Ui, index: usize) {
 }
 
 pub fn split_drop(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
-    let Some(side) = s.tab_drops.split else {
+    let Some(side) = s.tab_drops.split_side() else {
         return;
     };
     let rect = s.tab_drops.panes;
@@ -472,21 +496,24 @@ pub fn pane_close(k: &Kit, index: usize) -> El {
         .group_opacity(0.0, 1.0)
 }
 
-pub fn pane_grip(header: El, pane: usize) -> El {
+pub fn pane_grip(header: El, pane: u64) -> El {
     header
         .claims_drag_axis(false)
-        .on_drag(move |s: &mut Ui, drag, _| drag_pane(s, drag, s.active_tab, pane, None))
+        .on_drag(move |s: &mut Ui, drag, _| drag_pane(s, drag, pane, false))
 }
 
-fn drag_pane(s: &mut Ui, drag: &Drag, tab: usize, pane: usize, elsewhere: Option<usize>) {
+fn drag_pane(s: &mut Ui, drag: &Drag, pane: u64, unsplits: bool) {
     let point = drag.window_point();
     match drag.phase {
         rune::Phase::Down => {}
         rune::Phase::Move => {
-            if s.tabs.get(tab).is_none_or(|tab| tab.panes.len() < 2) {
+            let split = s
+                .pane_place(pane)
+                .is_some_and(|(tab, _)| s.tabs[tab].panes.len() > 1);
+            if !split {
                 return;
             }
-            s.tab_drops.pane = Some(PaneDrag { tab, pane, point });
+            s.tab_drops.pane = Some(PaneDrag { pane, point });
             let over = contains(s.tab_drops.strip, point).then_some(point);
             s.tab_drops.drag.set_incoming(over);
         }
@@ -500,15 +527,17 @@ fn drag_pane(s: &mut Ui, drag: &Drag, tab: usize, pane: usize, elsewhere: Option
             if drag.cancelled() {
                 return;
             }
-            let PaneDrag { tab, pane, .. } = dragged;
+            let Some((tab, pane)) = s.pane_place(dragged.pane) else {
+                return;
+            };
             if contains(s.tab_drops.strip, point) {
                 match onto {
                     Some(target) => s.move_pane_to_tab(tab, pane, target),
                     None => s.move_pane_to_new_tab(tab, pane, slot.unwrap_or(s.tabs.len())),
                 }
             } else if inside_window(s, Some(point)) {
-                if let Some(at) = elsewhere {
-                    s.move_pane_to_new_tab(tab, pane, at);
+                if unsplits {
+                    s.move_pane_to_new_tab(tab, pane, tab + 1);
                 }
             } else if !s.services.config().general.single_window
                 && let Some(pane) = s.take_pane(tab, pane)
@@ -523,11 +552,7 @@ pub fn pane_ghost(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     let Some(drag) = s.tab_drops.pane else {
         return;
     };
-    let Some(pane) = s
-        .tabs
-        .get(drag.tab)
-        .and_then(|tab| tab.panes.get(drag.pane))
-    else {
+    let Some(pane) = s.find_pane(drag.pane) else {
         return;
     };
     let chip = row()
@@ -585,10 +610,11 @@ mod tests {
             for _ in 0..60 {
                 rt.frame(1.0 / 60.0);
             }
+            let id = rt.state.tabs[wanted].id;
             let tab = rt
                 .elements()
                 .into_iter()
-                .find(|e| e.key.as_deref() == Some(&format!("t-{wanted}")))
+                .find(|e| e.key.as_deref() == Some(&format!("t-{id}")))
                 .expect("active tab");
             assert!(
                 tab.visible[2] >= tab.rect[2] - 1.0,
