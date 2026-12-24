@@ -11,6 +11,7 @@ pub struct Arrival {
     cursor: Option<PathBuf>,
     selected: usize,
     earlier: Vec<PathBuf>,
+    pub then_rename: bool,
 }
 
 impl Arrival {
@@ -48,6 +49,7 @@ pub fn expect(ui: &mut Ui, job: u64, landing: &[&Path]) {
         cursor: pane.cursor.clone(),
         selected: pane.selection.len(),
         earlier: pane.pending_selection.clone(),
+        then_rename: false,
     };
     ui.arrivals.push(arrival);
 }
@@ -102,5 +104,15 @@ pub fn select(ui: &mut Ui, job: u64, report: &OpReport) {
             other.selected = new.len();
         }
     }
+    if arrival.then_rename {
+        ui.name_next = new.first().cloned();
+    }
     pane.pending_selection = new;
+}
+
+pub fn expect_to_name(ui: &mut Ui, job: u64, folder: &Path) {
+    expect(ui, job, &[folder]);
+    if let Some(arrival) = ui.arrivals.iter_mut().find(|arrival| arrival.job == job) {
+        arrival.then_rename = true;
+    }
 }

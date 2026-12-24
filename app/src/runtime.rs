@@ -44,6 +44,7 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     s.services.refresh_places();
     s.services.refresh_plugins();
     s.services.background(crate::browser::learn_user_dirs);
+    actions::read_templates(s);
     if s.chooser_request.is_none() {
         actions::ensure_folder_tree(s);
     }
@@ -241,6 +242,15 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     {
         s.pane_mut().select_only(selected);
         s.pending_select = None;
+        changed = true;
+    }
+    if let Some(named) = s.name_next.clone()
+        && !s.pane().loading
+        && s.pane().cursor.as_ref() == Some(&named)
+        && s.pane().entries.position(&named).is_some()
+    {
+        s.name_next = None;
+        actions::start_rename(s);
         changed = true;
     }
     changed |= crate::watch::poll(s, tx, changed);

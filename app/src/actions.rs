@@ -480,6 +480,7 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
         }
     } else {
         pane.clear_selection();
+        read_templates(ui);
     }
     ui.context_menu = Some(ContextMenuState {
         point,
@@ -689,6 +690,55 @@ pub fn new_folder(ui: &mut Ui) {
 
 pub fn new_file(ui: &mut Ui) {
     start_new_item(ui, InlineKind::NewFile, "New files need a local folder");
+}
+
+pub fn read_templates(ui: &mut Ui) {
+    ui.services.offload(
+        ui.id,
+        || tally_core::xdg::UserDirs::load().templates(),
+        |ui, _, found| ui.templates = found,
+    );
+}
+
+pub fn new_from_template(ui: &mut Ui, template: PathBuf) {
+    let Some(parent) = ui.pane().location.native_path().map(Path::to_path_buf) else {
+        return;
+    };
+    if !command_allowed(ui, "new-file") {
+        return;
+    }
+    let source = template.clone();
+    ui.services.offload(
+        ui.id,
+        move || {
+            let contents = std::fs::read(&source)?;
+            let name = source.file_name().unwrap_or_default();
+            let wanted = tally_core::operations::unique_path(&parent.join(name));
+            Ok((parent, wanted, contents))
+        },
+        move |ui, _, read: std::io::Result<(PathBuf, PathBuf, Vec<u8>)>| match read {
+            Ok((parent, wanted, contents)) => {
+                let name = wanted.file_name().unwrap_or_default();
+                let id = ui.services.submit_operation(
+                    ui.id,
+                    Operation::CreateFile {
+                        name: name.to_string_lossy().into_owned(),
+                        parent: parent.clone(),
+                        contents: contents.into(),
+                    },
+                );
+                crate::arrivals::expect_to_name(ui, id, &parent);
+                track_job(ui, id, "New File");
+            }
+            Err(e) => error_for_path(
+                ui,
+                "Could not read the template",
+                &template,
+                e.to_string(),
+                Some("New File"),
+            ),
+        },
+    );
 }
 
 pub fn trash_selection(ui: &mut Ui) {

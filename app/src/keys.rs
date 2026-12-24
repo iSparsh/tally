@@ -2955,6 +2955,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_template_is_copied_here_ready_to_rename() {
+        crate::isolated_test::run(
+            "keys::tests::a_template_is_copied_here_ready_to_rename",
+            || {
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+                let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+                std::fs::write(
+                    config.join("user-dirs.dirs"),
+                    "XDG_TEMPLATES_DIR=\"$HOME/Templates\"\n",
+                )
+                .unwrap();
+                std::fs::create_dir(home.join("Templates")).unwrap();
+                std::fs::write(home.join("Templates/Letter.txt"), "Dear").unwrap();
+                let mut f = Fixture::new(&["a.txt"]);
+                f.set(|s| {
+                    let pane = s.pane().id;
+                    let point = rune::PointerPress { x: 600.0, y: 400.0 };
+                    crate::actions::context_for(s, pane, None, point);
+                });
+                until(&mut f, |s| !s.templates.is_empty());
+                let item =
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.role == "menuitem" && e.label.as_deref() == Some("Letter"))
+                        .expect("the template is in the menu");
+                let _ = f.rt.try_click(&item.path);
+                until(&mut f, |s| s.inline_edit.is_some());
+                assert_eq!(
+                    f.rt.state.inline_edit.as_ref().unwrap().edit.text,
+                    "Letter.txt"
+                );
+                assert_eq!(std::fs::read(f.path("Letter.txt")).unwrap(), b"Dear");
+            },
+        );
+    }
+
+    #[test]
     fn a_file_renamed_in_recent_stays_there() {
         crate::isolated_test::run("keys::tests::a_file_renamed_in_recent_stays_there", || {
             let mut f = Fixture::new(&["a.txt", "b.txt"]);
