@@ -794,7 +794,13 @@ fn sync_toast_pause(s: &mut Ui) {
 }
 
 fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
-    let tracker = (!s.sidebar_open && s.dialog.is_none())
+    let covered = s.dialog.is_some()
+        || s.settings.is_some()
+        || s.palette.is_some()
+        || s.glance.is_some()
+        || s.menus.main_open
+        || s.menus.display_open;
+    let tracker = (!s.sidebar_open && !covered)
         .then(|| crate::operations_ui::tracker(s, k))
         .flatten();
     let settings = crate::operations_ui::broken_settings(s, k);
