@@ -226,8 +226,11 @@ fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
             };
             if d.cancelled() {
                 pane.selection = marquee.base;
+                pane.selection.rebase(&pane.entries);
+                pane.selection.drop_missing();
                 pane.cursor = marquee.base_cursor;
                 pane.anchor = marquee.base_anchor;
+                pane.retain_shown();
             } else if !marquee.active && marquee.mode == Mode::Replace {
                 pane.clear_selection();
             }

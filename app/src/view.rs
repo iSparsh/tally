@@ -143,6 +143,13 @@ pub fn base_kit(dark: bool) -> &'static Kit {
             k.c.pressed = c(LIGHT_PRESSED);
             k.c.text_faint = c(LIGHT_TEXT_FAINT);
         }
+        k.metrics.checkbox = Some(rune_kit::CheckboxColors {
+            fill: k.c.text_base,
+            border: k.c.text_base,
+            mark: k.c.bg_base,
+            unchecked_border: Some(k.c.border_strong),
+            ..rune_kit::CheckboxColors::kit(&k)
+        });
         k
     })
 }
@@ -292,7 +299,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 let preview_fitted = preview_fits(s);
                 s.window_size = size;
                 if !was_narrow && s.window_size[0] < NARROW_WIDTH {
-                    s.sidebar_open = false;
+                    s.sidebar_tucked = std::mem::take(&mut s.sidebar_open);
+                } else if was_narrow && s.window_size[0] >= NARROW_WIDTH {
+                    s.sidebar_open |= std::mem::take(&mut s.sidebar_tucked);
                 }
                 if preview_fitted && !preview_fits(s) {
                     s.preview_open = false;
@@ -840,6 +849,26 @@ mod ui_feedback_tests {
             .into_iter()
             .filter_map(|e| e.text)
             .any(|t| t.contains(needle))
+    }
+
+    #[test]
+    fn the_sidebar_returns_when_the_window_is_wide_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        for docked in [true, false] {
+            let mut rt = test_runtime(&tmp);
+            rt.state.sidebar_open = docked;
+            rt.frame(0.0);
+            for (step, width) in [super::NARROW_WIDTH - 100.0, 1280.0]
+                .into_iter()
+                .enumerate()
+            {
+                rt.set_viewport((width, 800.0), 1.0);
+                rt.frame(step as f64 + 1.0);
+                rt.frame(step as f64 + 1.5);
+                let wide = width >= super::NARROW_WIDTH;
+                assert_eq!(rt.state.sidebar_open, docked && wide, "{width}");
+            }
+        }
     }
 
     #[test]

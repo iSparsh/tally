@@ -782,7 +782,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         })
         .build(segment_kit(k)),
     );
-    p.choice(
+    p.field(
         "Accent",
         "Tints selection, focus and links.",
         accent_swatches(&s.services.config(), k, k.dark),

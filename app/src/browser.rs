@@ -325,18 +325,19 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     let Some(pane) = s.find_pane(pane_id) else {
         return el();
     };
-    if pane.view == ViewMode::Miller {
+    let view = pane.layout();
+    if view == ViewMode::Miller {
         return miller(s, cx, pane, &config);
     }
     let viewport = cx
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
         .unwrap_or(FALLBACK_VIEWPORT);
-    let columns = if pane.view == ViewMode::List {
+    let columns = if view == ViewMode::List {
         fitted_columns(&config, viewport[0])
     } else {
         Vec::new()
     };
-    let header = if pane.view == ViewMode::List {
+    let header = if view == ViewMode::List {
         let header = list_header(pane, k, &config, &columns);
         match s.tab().panes.iter().position(|p| p.id == pane_id) {
             Some(index) => crate::tabs::pane_grip(header, index),
@@ -345,7 +346,7 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     } else {
         el()
     };
-    let body = if pane.view == ViewMode::Grid {
+    let body = if view == ViewMode::Grid {
         grid(s, cx, pane, k, &config, focused, viewport[1])
     } else {
         list(s, pane, k, &config, &columns, focused, viewport)
@@ -354,7 +355,7 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         .or_else(|| trash_banner(pane, k))
         .unwrap_or_else(el);
     let draft = draft_inline(s, pane).map_or_else(el, |inline| {
-        if pane.view == ViewMode::Grid {
+        if view == ViewMode::Grid {
             let layout = grid_layout(
                 cx.layout_size(&format!("{}-scroll", pane.scroll_key_for()))
                     .map_or(900.0, |size| size[0]),
@@ -593,6 +594,7 @@ fn list(
     let version = pane.shown.stamp();
     let icon_size = config.list_icon_size();
     let height = row_height(config.views.density, icon_size);
+    pane.show_lines(viewport[1], height);
     let key_prefix = pane.id;
     let cfg = config.clone();
     let cols = columns.to_vec();
@@ -754,6 +756,7 @@ fn list_row(
         r = folder_drop(r, pane_id, path.clone());
     }
     if entry.is_dir_like()
+        && !pane.location.is_archive()
         && !pane.folder_sizes.contains_key(&path)
         && config.views.calculate_folder_sizes
     {
@@ -996,6 +999,7 @@ fn grid(
     let grid_rows = Arc::new(GridRows::new(pane, columns));
     let grouped = pane.shown.headers() > 0;
     let row_height = layout.tile_h + GRID_ROW_GAP;
+    pane.show_lines(viewport_h, row_height);
     let version = (pane.shown.stamp(), columns);
     let key_prefix = pane.id;
     let cfg = config.clone();
@@ -1099,6 +1103,7 @@ fn grid_tile(
     let icon_size = grid_icon_size(s, config);
     let dropping = entry.is_dir_like() && is_drop_target(s, pane_id, &path);
     if entry.is_dir_like()
+        && !pane.location.is_archive()
         && !pane.folder_sizes.contains_key(&path)
         && config.views.calculate_folder_sizes
     {
@@ -1236,8 +1241,8 @@ fn special_folder_icons(path: &Path) -> &'static [&'static str] {
     }
 }
 
-fn system_icon_names(entry: &Entry) -> Vec<&str> {
-    special_folder_icons(&entry.path())
+fn folder_icon_names(path: &Path) -> Vec<&'static str> {
+    special_folder_icons(path)
         .iter()
         .copied()
         .chain(["folder", "inode-directory"])
@@ -1321,7 +1326,7 @@ fn system_icon(s: &Ui, entry: &Entry, side: f32) -> Option<rune::Image> {
         .and_then(tally_core::xdg::known_mime_icons);
     let refs = match &known {
         Some(names) => names.iter().map(String::as_str).collect(),
-        None if entry.is_dir_like() => system_icon_names(entry),
+        None if entry.is_dir_like() => folder_icon_names(&entry.path()),
         None => generic_icon_names(),
     };
     let image = s
@@ -1342,6 +1347,18 @@ pub(crate) fn theme_image(s: &Ui, names: &[&str], size: f32) -> Option<rune::Ima
         .images()
         .themed_icon(names, None, size, display_scale());
     (!image.is_not_found()).then_some(image)
+}
+
+pub(crate) fn folder_icon(s: &Ui, path: &Path, size: f32) -> El {
+    match theme_image(s, &folder_icon_names(path), size) {
+        Some(image) => el()
+            .size(size, size)
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+        None => rune::icon(
+            file_icons::folder(&crate::diagnostics::shown_name(path), false),
+            size,
+        ),
+    }
 }
 
 pub(crate) fn theme_glyph(
@@ -1555,6 +1572,9 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                 .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
             let scroll_key = format!("miller-{}-{index}-scroll", pane.id);
             let viewport = cx.layout_size(&scroll_key).unwrap_or([width, 0.0]);
+            if active {
+                pane.show_lines(viewport[1], height);
+            }
             let scroll = background_drop(
                 col()
                     .key(scroll_key.clone())
@@ -1955,14 +1975,18 @@ fn archive_banner(_s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
     let catalog = tally_core::archive::cached_catalog(&a.source)?;
     let files = catalog.files;
     let label = format!(
-        "{} · {} · {} files · {}",
+        "{} · {} · {} · {}",
         catalog
             .source
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Archive".into()),
         catalog.format.label(),
-        files,
+        if files == 1 {
+            "1 file".into()
+        } else {
+            format!("{files} files")
+        },
         tally_core::entry::format_size(catalog.compressed_size),
     );
     Some(

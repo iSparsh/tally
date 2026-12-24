@@ -229,7 +229,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             }
         };
     }
-    if s.location_edit.is_some() && !s.location_suggestions.is_empty() {
+    if s.dialog.is_none() && s.location_edit.is_some() && !s.location_suggestions.is_empty() {
         let items: Vec<PopupItem> = s
             .location_suggestions
             .iter()

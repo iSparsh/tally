@@ -40,6 +40,7 @@ const BAR_NAME_MAX_W: f32 = 480.0;
 const PILL_PAD: f32 = 2.0;
 const PILL_RADIUS: f32 = 8.0;
 const COUNTER_PAD_X: f32 = 6.0;
+const GAP_NOTES: f32 = 8.0;
 const TITLE_PAD_X: f32 = 12.0;
 const TITLE_PAD_Y: f32 = 6.0;
 const TITLE_TOP: f32 = 16.0;
@@ -1098,9 +1099,14 @@ fn pdf_card(k: &Kit, facts: &Facts, window: [f32; 2], thumb: Option<&rune::Image
     );
     if pages > 1 {
         body = body.child(
-            text(format!("Page {} of {pages}", facts.pdf_page.max(1)))
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
+            pill(k, "glance-page")
+                .px(TITLE_PAD_X)
+                .py(TITLE_PAD_Y)
+                .child(
+                    text(format!("Page {} of {pages}", facts.pdf_page.max(1)))
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                ),
         );
     }
     body
@@ -1200,6 +1206,7 @@ fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -
         .h(height)
         .radius(k.radius.md)
         .clip_rounded(k.radius.md);
+    let mut notes = col().w_full().gap(GAP_NOTES);
     if failed {
         body = body.child(video_still(
             s,
@@ -1210,7 +1217,7 @@ fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -
             width,
         ));
         if let PlayerState::Failed(error) = &state {
-            body = body.child(
+            notes = notes.child(
                 text(playback_note(error))
                     .font(k.ty.text_small)
                     .color(k.c.text_muted)
@@ -1219,7 +1226,7 @@ fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -
         }
     } else {
         body = body.child(frame.on_press(toggle_player).video(player, SurfaceFit::Fit));
-        body = body.child(player_controls(k, player));
+        notes = notes.child(player_controls(k, player));
     }
     if let Some(info) = &facts.info {
         let mut details = vec![entry.known_type_label().unwrap_or_default()];
@@ -1229,13 +1236,19 @@ fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -
         if let (Some(w), Some(h)) = (info.width, info.height) {
             details.push(format!("{w} × {h}"));
         }
-        body = body.child(
+        notes = notes.child(
             text(details.join(" · "))
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted),
         );
     }
-    body
+    body.child(
+        pill(k, "glance-player")
+            .w_full()
+            .px(TITLE_PAD_X)
+            .py(TITLE_PAD_Y)
+            .child(notes),
+    )
 }
 
 fn video_still(

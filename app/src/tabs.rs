@@ -12,6 +12,7 @@ use crate::lucide;
 use crate::selection::Selection;
 use crate::state::Ui;
 
+const TAB_STRIP: &str = "tabs";
 pub const TAB_BAR_HEIGHT: f32 = 36.0;
 const TAB_ROW_HEIGHT: f32 = 28.0;
 const TAB_GAP: f32 = 6.0;
@@ -64,6 +65,14 @@ fn inside_window(s: &Ui, point: Option<[f32; 2]>) -> bool {
     point.is_some_and(|p| contains([0.0, 0.0, s.window_size[0], s.window_size[1]], p))
 }
 
+pub fn reveal_active(s: &mut Ui, tx: &mut Tx) {
+    let shown = (s.active_tab, s.tabs.len());
+    if s.tab_revealed != shown {
+        s.tab_revealed = shown;
+        tx.scroll_into_view_in(format!("{TAB_STRIP}-scroll"), format!("t-{}", s.active_tab));
+    }
+}
+
 pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     let config = s.services.config();
     let active_id = s.active_tab.to_string();
@@ -102,7 +111,7 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k);
     let tear = (!config.general.single_window).then(TearOutSpec::default);
-    let strip = TabStrip::new("tabs", TabOrientation::Horizontal)
+    let strip = TabStrip::new(TAB_STRIP, TabOrientation::Horizontal)
         .tabs(items)
         .active(Some(active_id.as_str()))
         .row_height(TAB_ROW_HEIGHT)
@@ -519,6 +528,44 @@ pub fn pane_ghost(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn the_active_tab_is_scrolled_into_view() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = tally_core::location::Location::local(tmp.path().to_path_buf());
+        let mut ui = Ui::new(Some(location.clone()), None);
+        ui.window_size = [1280.0, 800.0];
+        let mut rt = rune::Runtime::new(
+            ui,
+            crate::view::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.poll = Some(crate::runtime::poll);
+        rt.frame(0.0);
+        for _ in 0..15 {
+            rt.state.add_tab(location.clone());
+        }
+        let mut now = 0.0;
+        for wanted in [15, 0, 9] {
+            rt.state.active_tab = wanted;
+            for _ in 0..60 {
+                now += 1.0 / 60.0;
+                rt.frame(now);
+            }
+            let tab = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(&format!("t-{wanted}")))
+                .expect("active tab");
+            assert!(
+                tab.visible[2] >= tab.rect[2] - 1.0,
+                "tab {wanted}: {:?} of {:?}",
+                tab.visible,
+                tab.rect
+            );
+        }
+    }
 
     #[test]
     fn trash_is_refused_without_touching_the_filesystem() {

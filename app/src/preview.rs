@@ -8,7 +8,7 @@ use rune::{Cx, El, ScrollSpec, col, el, row, text};
 use rune_kit::Kit;
 
 use tally_core::Entry;
-use tally_core::entry::{format_size, format_time};
+use tally_core::entry::{LinkState, format_size, format_time};
 use tally_core::thumbnails::MediaInfo;
 
 use crate::services::newest::Lane;
@@ -137,12 +137,22 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .map(str::to_owned)
         .or_else(|| probe.as_ref().and_then(|probe| probe.error.clone()))
     {
+        let (title, detail) = match entry.link_target() {
+            Some(target) if entry.link_state == LinkState::Missing => (
+                "This link is broken",
+                format!("{} is no longer there", target.display()),
+            ),
+            _ => (
+                "Can't read this item",
+                crate::diagnostics::plain_cause(&error),
+            ),
+        };
         body = body.child(
             col()
                 .w_full()
                 .padding(12.0)
                 .gap(10.0)
-                .child(error_card(k, "Can't read this item", error))
+                .child(error_card(k, title, detail))
                 .child(
                     text(entry.name.to_string())
                         .font(k.ty.ui_medium)
