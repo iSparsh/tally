@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -50,6 +51,7 @@ const FILE_MODE_KEEP: u32 = 0o755;
 const FILE_MODE_FLOOR: u32 = 0o600;
 const FOLDER_IN_WAY: &str = "a folder is in the way";
 const DEFAULT_FILE_MODE: u32 = 0o644;
+const DEFAULT_FOLDER_MODE: u32 = 0o755;
 const S_IFMT: u32 = 0o170000;
 const S_IFLNK: u32 = 0o120000;
 
@@ -520,8 +522,12 @@ pub fn find_member<'a>(catalog: &'a Catalog, inner: &[String], name: &str) -> Op
 }
 
 fn safe_relative(name: &str) -> Result<PathBuf> {
+    safe_relative_path(Path::new(name))
+}
+
+fn safe_relative_path(path: &Path) -> Result<PathBuf> {
     let mut out = PathBuf::new();
-    for component in Path::new(name).components() {
+    for component in path.components() {
         match component {
             Component::Normal(p) => out.push(p),
             Component::CurDir => {}
@@ -837,6 +843,7 @@ struct Extractor<'a> {
     report: OpReport,
     written: std::collections::HashSet<PathBuf>,
     links: Vec<(PathBuf, PathBuf)>,
+    folders: Vec<(PathBuf, u32, Option<SystemTime>)>,
     at: usize,
     reached: usize,
     noted: (usize, u64),
@@ -874,6 +881,7 @@ impl<'a> Extractor<'a> {
             },
             written: Default::default(),
             links: Vec::new(),
+            folders: Vec::new(),
             at: 0,
             reached: ctx.earlier().reached,
             noted: (0, 0),
@@ -900,9 +908,17 @@ impl<'a> Extractor<'a> {
             .push((self.dest.join(relative), reason.to_string()));
     }
 
-    fn directory(&mut self, relative: &Path) -> Result<()> {
+    fn directory(
+        &mut self,
+        relative: &Path,
+        meta: Option<(u32, Option<SystemTime>)>,
+    ) -> Result<()> {
         let fd = open_relative_dir(&self.dest_fd, relative)?;
         drop(fd);
+        if let Some((mode, modified)) = meta {
+            self.folders.retain(|(path, ..)| path != relative);
+            self.folders.push((relative.to_owned(), mode, modified));
+        }
         Ok(())
     }
 
@@ -922,9 +938,30 @@ impl<'a> Extractor<'a> {
         meta: FileMeta,
         entry_cap: u64,
     ) -> Result<EntryOutcome> {
-        if self.has(relative, meta.size) {
-            self.landed(relative, meta.size.unwrap_or_default());
-            return Ok(EntryOutcome::Done);
+        if self.at < self.reached {
+            let existing = self.dest.join(relative);
+            match existing.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    self.fail(relative, e);
+                    return Ok(EntryOutcome::Done);
+                }
+                Ok(found) => {
+                    let same = if found.is_file() && meta.size == Some(found.len()) {
+                        self.reader_matches(&existing, reader, found.len())?
+                    } else {
+                        let mut buffer = vec![0u8; COPY_CHUNK];
+                        while reader.read(&mut buffer)? > 0 {}
+                        false
+                    };
+                    if same {
+                        self.landed(relative, meta.size.unwrap_or_default());
+                    } else {
+                        self.fail(relative, "the extracted file changed");
+                    }
+                    return Ok(EntryOutcome::Done);
+                }
+            }
         }
         let (parent, name) = match self.parent_of(relative) {
             Ok(parts) => parts,
@@ -988,13 +1025,48 @@ impl<'a> Extractor<'a> {
         Ok(EntryOutcome::Done)
     }
 
-    fn has(&self, relative: &Path, size: Option<u64>) -> bool {
-        self.at < self.reached
-            && self
-                .dest
-                .join(relative)
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.is_file() && Some(meta.len()) == size)
+    fn reader_matches(
+        &self,
+        existing: &Path,
+        reader: &mut dyn Read,
+        size: u64,
+    ) -> io::Result<bool> {
+        let mut file = fs::File::open(existing)?;
+        let mut from = vec![0u8; COPY_CHUNK];
+        let mut to = vec![0u8; COPY_CHUNK];
+        let mut total = 0u64;
+        let mut same = true;
+        loop {
+            let got = reader.read(&mut from)?;
+            if got == 0 {
+                break;
+            }
+            total += got as u64;
+            if total > size {
+                same = false;
+            }
+            if same {
+                let mut read = 0;
+                while read < got {
+                    match file.read(&mut to[read..got]) {
+                        Ok(0) => {
+                            same = false;
+                            break;
+                        }
+                        Ok(n) => read += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                if read < got || to[..got] != from[..got] {
+                    same = false;
+                }
+            }
+        }
+        if same && total != size {
+            same = false;
+        }
+        Ok(same)
     }
 
     fn landed(&mut self, relative: &Path, size: u64) {
@@ -1029,8 +1101,8 @@ impl<'a> Extractor<'a> {
         self.links.push((relative, target));
     }
 
-    fn hardlink(&mut self, relative: &Path, target: &str) -> Result<()> {
-        let source_relative = safe_relative(target)?;
+    fn hardlink(&mut self, relative: &Path, target: &Path) -> Result<()> {
+        let source_relative = safe_relative_path(target)?;
         if !self.written.contains(&source_relative) {
             bail!("the archive links to a file it does not contain");
         }
@@ -1093,6 +1165,25 @@ impl<'a> Extractor<'a> {
                 self.fail(&relative, "the link points outside the folder");
             }
         }
+        if !self.report.suspended {
+            use std::os::unix::fs::PermissionsExt;
+            self.folders
+                .sort_by_key(|(relative, ..)| std::cmp::Reverse(relative.components().count()));
+            for (relative, mode, modified) in std::mem::take(&mut self.folders) {
+                let applied = (|| -> Result<()> {
+                    let fd = open_relative_dir(&self.dest_fd, &relative)?;
+                    let file = fs::File::from(fd);
+                    file.set_permissions(fs::Permissions::from_mode(mode))?;
+                    if let Some(time) = modified {
+                        let _ = file.set_modified(time);
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = applied {
+                    self.fail(&relative, e);
+                }
+            }
+        }
         self.report.succeeded = self.report.items as usize;
         self.report
     }
@@ -1106,6 +1197,24 @@ fn selected_set(
         Some(members) => members.iter().cloned().collect(),
         None => catalog.members.iter().map(|m| m.path.clone()).collect(),
     }
+}
+
+fn zip_system_time(time: zip::DateTime) -> Option<SystemTime> {
+    use chrono::{Local, TimeZone};
+    let date = chrono::NaiveDate::from_ymd_opt(
+        i32::from(time.year()),
+        u32::from(time.month()),
+        u32::from(time.day()),
+    )?;
+    let naive = date.and_hms_opt(
+        u32::from(time.hour()),
+        u32::from(time.minute()),
+        u32::from(time.second()),
+    )?;
+    Local
+        .from_local_datetime(&naive)
+        .single()
+        .map(SystemTime::from)
 }
 
 fn extract_zip(
@@ -1143,8 +1252,16 @@ fn extract_zip(
             continue;
         }
         x.budget.take_entry()?;
+        let modified = entry.last_modified().and_then(zip_system_time);
         if entry.is_dir() {
-            if let Err(e) = x.directory(&relative) {
+            let meta = Some((
+                entry
+                    .unix_mode()
+                    .map(|mode| (mode & FILE_MODE_KEEP) | (mode & 0o1000) | 0o500)
+                    .unwrap_or(DEFAULT_FOLDER_MODE),
+                modified,
+            ));
+            if let Err(e) = x.directory(&relative, meta) {
                 x.fail(&relative, e);
             }
             continue;
@@ -1155,14 +1272,14 @@ fn extract_zip(
             (&mut entry)
                 .take(LINK_TARGET_MAX)
                 .read_to_end(&mut target)?;
-            let target = PathBuf::from(String::from_utf8_lossy(&target).into_owned());
+            let target = PathBuf::from(std::ffi::OsString::from_vec(target));
             x.symlink(relative, target);
             continue;
         }
         let cap = limits.allowance(entry.compressed_size());
         let meta = FileMeta {
             mode,
-            modified: None,
+            modified,
             size: Some(entry.size()),
         };
         if let EntryOutcome::Cancelled = x.file(&relative, &mut entry, meta, cap)? {
@@ -1193,17 +1310,22 @@ fn extract_tar(
             break;
         }
         let mut entry = entry?;
-        let raw = entry.path()?.to_string_lossy().into_owned();
+        let raw_path = entry.path()?.into_owned();
+        let raw = raw_path.to_string_lossy();
         if !selected.contains(&normalize_member(&raw)) {
             continue;
         }
-        let relative = safe_relative(&raw)?;
+        let relative = safe_relative_path(&raw_path)?;
         if relative.as_os_str().is_empty() {
             continue;
         }
         x.budget.take_entry()?;
         let kind = entry.header().entry_type();
-        let mode = entry.header().mode().unwrap_or(DEFAULT_FILE_MODE);
+        let mode = entry.header().mode().unwrap_or(if kind.is_dir() {
+            DEFAULT_FOLDER_MODE
+        } else {
+            DEFAULT_FILE_MODE
+        });
         let modified = entry
             .header()
             .mtime()
@@ -1211,7 +1333,8 @@ fn extract_tar(
             .filter(|t| *t > 0)
             .and_then(|t| system_time_from_unix(t as i64));
         if kind.is_dir() || raw.ends_with('/') {
-            if let Err(e) = x.directory(&relative) {
+            let meta = Some(((mode & FILE_MODE_KEEP) | (mode & 0o1000) | 0o500, modified));
+            if let Err(e) = x.directory(&relative, meta) {
                 x.fail(&relative, e);
             }
         } else if kind.is_file() || kind.is_contiguous() {
@@ -1229,7 +1352,7 @@ fn extract_tar(
                 None => x.fail(&relative, "the link has no target"),
             }
         } else if kind.is_hard_link() {
-            let target = entry.link_name()?.map(|t| t.to_string_lossy().into_owned());
+            let target = entry.link_name()?.map(|t| t.into_owned());
             let linked = match target {
                 Some(target) => x.hardlink(&relative, &target),
                 None => Err(anyhow::anyhow!("the link has no target")),

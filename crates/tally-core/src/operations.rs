@@ -36,7 +36,6 @@ const COMPARE_CHUNK: usize = 1024 * 1024;
 const TRUST_MARGIN: u64 = 2;
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
 const SHOWN_FROM: u64 = 256 << 20;
-const COARSE_TIME: Duration = Duration::from_secs(2);
 const OWNER_ONLY: u32 = 0o700;
 const PERMISSIONS: u32 = 0o777;
 const FOLDER_PERMISSIONS: u32 = 0o1777;
@@ -381,12 +380,129 @@ pub(crate) mod written {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct Witness {
+    device: u64,
+    inode: u64,
+    kind: NodeKind,
+    mode: u32,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    #[serde(with = "written")]
+    link: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree: Option<TreeStamp>,
+}
+
+impl Witness {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        let kind = node_kind(&meta);
+        let link = (kind == NodeKind::Symlink)
+            .then(|| fs::read_link(path).ok())
+            .flatten();
+        let tree = (kind == NodeKind::Directory)
+            .then(|| tree_stamp(path).ok())
+            .flatten();
+        Some(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            kind,
+            mode: meta.mode() & 0o7777,
+            size: if matches!(kind, NodeKind::File | NodeKind::Other) {
+                meta.size()
+            } else {
+                0
+            },
+            modified: (kind != NodeKind::Symlink)
+                .then(|| meta.modified().ok())
+                .flatten(),
+            link,
+            tree,
+        })
+    }
+
+    fn matches_same(&self, path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        let kind = node_kind(&meta);
+        if self.kind == NodeKind::Directory {
+            return kind == NodeKind::Directory
+                && self.device == meta.dev()
+                && self.inode == meta.ino()
+                && self.mode == meta.mode() & 0o7777
+                && self.tree == tree_stamp(path).ok();
+        }
+        let link = (kind == NodeKind::Symlink)
+            .then(|| fs::read_link(path).ok())
+            .flatten();
+        self.device == meta.dev()
+            && self.inode == meta.ino()
+            && self.kind == kind
+            && self.mode == meta.mode() & 0o7777
+            && self.size
+                == if matches!(kind, NodeKind::File | NodeKind::Other) {
+                    meta.size()
+                } else {
+                    0
+                }
+            && self.modified
+                == (kind != NodeKind::Symlink)
+                    .then(|| meta.modified().ok())
+                    .flatten()
+            && self.link == link
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if self.kind == NodeKind::Directory {
+            if node_kind(&meta) != NodeKind::Directory || meta.mode() & 0o7777 != self.mode {
+                return false;
+            }
+            if meta.dev() == self.device {
+                return self.tree == tree_stamp(path).ok();
+            }
+            return meta.modified().ok() == self.modified;
+        }
+        if meta.dev() == self.device && meta.ino() == self.inode {
+            return node_kind(&meta) == self.kind;
+        }
+        if meta.dev() == self.device {
+            return false;
+        }
+        let kind = node_kind(&meta);
+        let size = if matches!(kind, NodeKind::File | NodeKind::Other) {
+            meta.size()
+        } else {
+            0
+        };
+        let modified = (kind != NodeKind::Symlink)
+            .then(|| meta.modified().ok())
+            .flatten();
+        let link = (kind == NodeKind::Symlink)
+            .then(|| fs::read_link(path).ok())
+            .flatten();
+        kind == self.kind
+            && meta.mode() & 0o7777 == self.mode
+            && size == self.size
+            && modified == self.modified
+            && link == self.link
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CopyRecord {
     #[serde(with = "written")]
     pub source: PathBuf,
     #[serde(with = "written")]
     pub destination: PathBuf,
     identity: DestinationIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    witness: Option<Witness>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "written")]
+    pub(crate) made_dirs: Vec<PathBuf>,
 }
 
 impl CopyRecord {
@@ -395,10 +511,12 @@ impl CopyRecord {
             source,
             destination,
             identity: DestinationIdentity::Unknown,
+            witness: None,
+            made_dirs: Vec::new(),
         }
     }
 
-    fn capture(source: &Path, destination: &Path) -> Self {
+    pub(crate) fn capture(source: &Path, destination: &Path) -> Self {
         let identity = read_identity(destination)
             .ok()
             .flatten()
@@ -407,7 +525,46 @@ impl CopyRecord {
             source: source.to_path_buf(),
             destination: destination.to_path_buf(),
             identity,
+            witness: Witness::of(destination),
+            made_dirs: Vec::new(),
         }
+    }
+
+    pub(crate) fn before(source: &Path, destination: &Path) -> Self {
+        Self {
+            source: source.to_path_buf(),
+            destination: destination.to_path_buf(),
+            identity: DestinationIdentity::Unknown,
+            witness: Witness::of(source),
+            made_dirs: Vec::new(),
+        }
+    }
+
+    pub(crate) fn matches_at(&self, path: &Path) -> bool {
+        if let Some(witness) = &self.witness {
+            return witness.matches(path);
+        }
+        read_identity(path)
+            .ok()
+            .flatten()
+            .is_some_and(|identity| identity == self.identity)
+    }
+
+    pub(crate) fn source_matches(&self, path: &Path) -> bool {
+        self.witness
+            .as_ref()
+            .is_some_and(|witness| witness.matches_same(path))
+    }
+
+    pub(crate) fn same_object(&self, path: &Path) -> bool {
+        let Some(witness) = &self.witness else {
+            return false;
+        };
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.dev() == witness.device
+                && meta.ino() == witness.inode
+                && node_kind(&meta) == witness.kind
+        })
     }
 
     pub(crate) fn at(&self, destination: &Path) -> Self {
@@ -427,6 +584,8 @@ impl CopyRecord {
             source: source.to_path_buf(),
             destination: source.to_path_buf(),
             identity: identity.clone().unwrap_or(DestinationIdentity::Unknown),
+            witness: None,
+            made_dirs: Vec::new(),
         })?;
         let same = before
             .zip(destination.symlink_metadata().ok())
@@ -438,6 +597,8 @@ impl CopyRecord {
             source: source.to_path_buf(),
             destination,
             identity,
+            witness: None,
+            made_dirs: Vec::new(),
         })
     }
 
@@ -445,9 +606,27 @@ impl CopyRecord {
         Ok(match read_identity(&self.destination)? {
             None => Check::Missing,
             Some(_) if matches!(self.identity, DestinationIdentity::Unknown) => Check::Unverifiable,
-            Some(identity) if identity == self.identity => Check::Intact,
+            Some(identity)
+                if identity == self.identity
+                    && self.witness.as_ref().is_none_or(|witness| {
+                        witness.kind == NodeKind::Directory || witness.matches(&self.destination)
+                    }) =>
+            {
+                Check::Intact
+            }
             Some(_) => Check::Changed,
         })
+    }
+
+    fn intact_at(&self, path: &Path) -> bool {
+        read_identity(path)
+            .ok()
+            .flatten()
+            .is_some_and(|identity| identity == self.identity)
+            && self
+                .witness
+                .as_ref()
+                .is_none_or(|witness| witness.kind == NodeKind::Directory || witness.matches(path))
     }
 
     fn verify(&self) -> Result<bool> {
@@ -472,6 +651,10 @@ pub struct Emptied {
     #[serde(with = "written")]
     path: PathBuf,
     mode: u32,
+    #[serde(default)]
+    modified: Option<std::time::SystemTime>,
+    #[serde(default)]
+    attributes: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -616,6 +799,7 @@ struct Tree {
     staying: Vec<PathBuf>,
     resumed: Option<Trust>,
     exact: bool,
+    unclean: bool,
 }
 
 enum Place {
@@ -876,10 +1060,11 @@ impl<'a> Transfer<'a> {
                                 "the source changed during the merge"
                             );
                             let mut part = OpReport {
-                                emptied: vec![Emptied {
-                                    path: source.into(),
-                                    mode: meta.mode() & 0o7777,
-                                }],
+                                emptied: vec![Emptied::capture(
+                                    source,
+                                    meta.mode() & 0o7777,
+                                    meta.modified().ok(),
+                                )?],
                                 ..Default::default()
                             };
                             if top {
@@ -985,7 +1170,7 @@ impl<'a> Transfer<'a> {
                 let _ = fs::remove_dir(folder);
             }
             if meta.is_dir() && !replace && !exact {
-                self.keep_finished(source, &target);
+                self.keep_finished(source, &target, tree.unclean);
             }
             return Err(e);
         }
@@ -996,7 +1181,11 @@ impl<'a> Transfer<'a> {
         }
         let mut receipt = None;
         if !self.moving && !replace {
-            let copy = CopyRecord::capture(source, &target);
+            let copy = if tree.unclean {
+                CopyRecord::unverified(source.into(), target.clone())
+            } else {
+                CopyRecord::capture(source, &target)
+            };
             self.ctx.note(|journal| journal.copied(&copy))?;
             receipt = Some(copy);
         }
@@ -1009,10 +1198,14 @@ impl<'a> Transfer<'a> {
         self.total_items = self.report.items.saturating_add(work.items);
     }
 
-    fn keep_finished(&mut self, source: &Path, target: &Path) {
+    fn keep_finished(&mut self, source: &Path, target: &Path, unclean: bool) {
         let filled = fs::read_dir(target).is_ok_and(|mut inside| inside.next().is_some());
         if filled {
-            let copy = CopyRecord::capture(source, target);
+            let copy = if unclean {
+                CopyRecord::unverified(source.into(), target.into())
+            } else {
+                CopyRecord::capture(source, target)
+            };
             self.report.copied.push((source.into(), target.into()));
             self.report.receipts.push(copy);
             self.report.created.push(target.into());
@@ -1201,16 +1394,16 @@ impl<'a> Transfer<'a> {
             let same = meta.is_symlink() && fs::read_link(source)? == fs::read_link(target)?;
             return Ok(same.then_some(Place::Whole(found)));
         }
-        let apart = match (meta.modified()?, found.modified()?) {
-            (from, to) if from > to => from.duration_since(to),
-            (from, to) => to.duration_since(from),
-        };
-        let apart = apart.unwrap_or_default();
-        let trusted = apart.is_zero() && matches!(trust, Trust::Before(_));
+        let untouched = self
+            .earlier
+            .noted
+            .is_some_and(|noted| status_changed(&found) < noted);
+        let ours = untouched && meta.modified()? == found.modified()?;
+        let trusted = ours && matches!(trust, Trust::Before(_));
         if meta.len() == found.len() && (trusted || self.same_bytes(source, target)?) {
             return Ok(Some(Place::Whole(found)));
         }
-        Ok((apart < COARSE_TIME).then_some(Place::Over(found)))
+        Ok(ours.then_some(Place::Over(found)))
     }
 
     fn same_bytes(&self, path: &Path, copy: &Path) -> Result<bool> {
@@ -1254,6 +1447,7 @@ impl<'a> Transfer<'a> {
                 };
                 self.ctx.part(source, part, &mut self.report);
                 tree.staying.push(source.into());
+                tree.unclean = true;
                 Ok(None)
             }
             ConflictChoice::Replace if !found.is_dir() && !source.is_dir() => {
@@ -1261,6 +1455,7 @@ impl<'a> Transfer<'a> {
             }
             ConflictChoice::KeepBoth => {
                 *target = unique_target(target, source.is_dir());
+                tree.unclean = true;
                 Ok(Some(Place::Free))
             }
             _ => bail!("cannot replace {}", target.display()),
@@ -1361,9 +1556,19 @@ impl<'a> Transfer<'a> {
             crate::safe_fs::make_writable(target)?;
         }
         tree.open.push(target.to_owned());
+        let mut names = HashSet::new();
         for child in fs::read_dir(source)? {
             let child = child?;
-            self.copy_new(&child.path(), &target.join(child.file_name()), tree, None)?;
+            let name = child.file_name();
+            names.insert(name.clone());
+            self.copy_new(&child.path(), &target.join(&name), tree, None)?;
+        }
+        if let Ok(entries) = fs::read_dir(target)
+            && entries
+                .flatten()
+                .any(|entry| !names.contains(&entry.file_name()))
+        {
+            tree.unclean = true;
         }
         tree.ancestors.remove(&(meta.dev(), meta.ino()));
         let original = fs::File::options()
@@ -1660,17 +1865,22 @@ fn verify_published(original: &Original) -> Result<()> {
     Ok(())
 }
 
-fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result<()> {
-    use rustix::fs::{
-        XattrFlags, fgetxattr, fgetxattr_query, flistxattr, flistxattr_query, fsetxattr,
-    };
+fn status_changed(meta: &fs::Metadata) -> std::time::SystemTime {
+    let seconds = Duration::from_secs(meta.ctime().max(0) as u64);
+    let nanos = Duration::from_nanos(meta.ctime_nsec().max(0) as u64);
+    std::time::UNIX_EPOCH + seconds + nanos
+}
+
+fn read_attributes(source: &fs::File) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use rustix::fs::{fgetxattr, fgetxattr_query, flistxattr, flistxattr_query};
     let len = match flistxattr_query(source) {
-        Ok(0) | Err(rustix::io::Errno::NOTSUP) => return Ok(()),
+        Ok(0) | Err(rustix::io::Errno::NOTSUP) => return Ok(Vec::new()),
         Ok(n) => n,
         Err(e) => return Err(e.into()),
     };
     let mut names = vec![0; len];
     let used = flistxattr(source, &mut names[..])?;
+    let mut attributes = Vec::new();
     for name in names[..used].split(|b| *b == 0) {
         let acl = matches!(
             name,
@@ -1685,7 +1895,24 @@ fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result
             count <= data.len(),
             "file attributes changed during transfer"
         );
-        match fsetxattr(target, name, &data[..count], XattrFlags::empty()) {
+        data.truncate(count);
+        attributes.push((name.to_vec(), data));
+    }
+    Ok(attributes)
+}
+
+fn write_attributes(
+    target: &fs::File,
+    attributes: &[(Vec<u8>, Vec<u8>)],
+    moving: bool,
+) -> Result<()> {
+    use rustix::fs::{XattrFlags, fsetxattr};
+    for (name, data) in attributes {
+        let acl = matches!(
+            name.as_slice(),
+            b"system.posix_acl_access" | b"system.posix_acl_default"
+        );
+        match fsetxattr(target, name.as_slice(), data, XattrFlags::empty()) {
             Ok(()) => (),
             Err(rustix::io::Errno::NOTSUP) if !moving && !acl => (),
             Err(e) => {
@@ -1696,6 +1923,11 @@ fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result
         }
     }
     Ok(())
+}
+
+fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result<()> {
+    let attributes = read_attributes(source)?;
+    write_attributes(target, &attributes, moving)
 }
 
 fn same_contents(path: &Path, copy: &Path) -> Result<bool> {
@@ -2268,6 +2500,9 @@ fn delete_each<'a>(
             break;
         }
         sweep.starting(path);
+        if ctx.halt(&mut report) {
+            break;
+        }
         if let Some(target) = target
             && let Err(error) = target.verify()
         {
@@ -2450,13 +2685,50 @@ pub enum HistoryAction {
 }
 
 impl Emptied {
-    fn restore(&self) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        match fs::create_dir(&self.path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-            made => made?,
+    fn capture(path: &Path, mode: u32, modified: Option<std::time::SystemTime>) -> Result<Self> {
+        let folder = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let attributes = read_attributes(&folder)?;
+        Ok(Self {
+            path: path.into(),
+            mode,
+            modified,
+            attributes,
+        })
+    }
+
+    fn create(&self) -> Result<()> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.is_dir() => return Ok(()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "the folder is in the way",
+                )
+                .into());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode))
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(OWNER_ONLY).create(&self.path)?;
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.path)?;
+        write_attributes(&folder, &self.attributes, false)?;
+        folder.set_permissions(fs::Permissions::from_mode(self.mode))?;
+        if let Some(time) = self.modified {
+            let _ = folder.set_modified(time);
+        }
+        Ok(())
     }
 }
 
@@ -2512,7 +2784,7 @@ fn undo_copy(record: &CopyRecord, ctx: &OpContext) -> Result<bool> {
         let change = (Some(record.destination.as_path()), &*item.trashed_path);
         ctx.expect(&record.destination, change, undone.clone())
     };
-    trash_intact(record, "copy", &about).map(|_| true)
+    trash_intact(record, "copy", None, &about).map(|_| true)
 }
 
 fn undone_copy(record: &CopyRecord, changed: bool) -> OpReport {
@@ -2523,12 +2795,14 @@ fn undone_copy(record: &CopyRecord, changed: bool) -> OpReport {
     }
 }
 
-fn trash_intact(record: &CopyRecord, noun: &str, about: trash::About) -> Result<TrashItem> {
-    let item = trash::trash_noted(&record.destination, about)?;
-    let intact = read_identity(&item.trashed_path)
-        .ok()
-        .flatten()
-        .is_some_and(|identity| identity == record.identity);
+fn trash_intact(
+    record: &CopyRecord,
+    noun: &str,
+    preferred: Option<(&Path, &Path)>,
+    about: trash::About,
+) -> Result<TrashItem> {
+    let item = trash::trash_noted_slot(&record.destination, preferred, about)?;
+    let intact = record.intact_at(&item.trashed_path);
     if !intact {
         match trash::restore_paths(std::slice::from_ref(&item)) {
             Ok(_) => bail!("the {noun} changed while it was being removed"),
@@ -2585,10 +2859,25 @@ fn trash_restored_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
             let change = (Some(path.as_path()), &*trashed.trashed_path);
             ctx.expect(path, change, part(trashed))
         };
-        let trashed =
-            verified.and_then(|record| record.map(|r| trash_intact(r, "item", &about)).transpose());
+        let made = item
+            .receipt
+            .as_ref()
+            .map(|record| record.made_dirs.clone())
+            .unwrap_or_default();
+        let preferred = (!item.trashed_path.as_os_str().is_empty())
+            .then_some((item.trashed_path.as_path(), item.info_path.as_path()));
+        let trashed = verified.and_then(|record| {
+            record
+                .map(|r| trash_intact(r, "item", preferred, &about))
+                .transpose()
+        });
         match trashed {
-            Ok(Some(trashed)) => report.absorb(part(&trashed)),
+            Ok(Some(trashed)) => {
+                for folder in made.iter().rev() {
+                    let _ = fs::remove_dir(folder);
+                }
+                report.absorb(part(&trashed));
+            }
             Ok(None) => {
                 report.skipped += 1;
                 report.completed.push((path.clone(), path.clone()));
@@ -2688,20 +2977,25 @@ impl HistoryAction {
                 .iter()
                 .map(|(trashed, target)| (trashed, target))
                 .collect();
-            let receipts: HashMap<_, _> = report
-                .receipts
+            let restored_by_original: HashMap<_, _> = report
+                .restored
                 .iter()
-                .map(|record| (&record.source, record))
+                .map(|restored| (&restored.original, &restored.target))
                 .collect();
             let mut done = Vec::new();
             let mut pending = Vec::new();
             for mut item in items.drain(..) {
-                match restored.get(&item.trashed_path) {
-                    Some(&target) => {
-                        item.receipt = receipts
-                            .get(&item.trashed_path)
-                            .filter(|record| &record.destination == target)
-                            .map(|&record| record.clone());
+                let target = restored
+                    .get(&item.trashed_path)
+                    .copied()
+                    .or_else(|| restored_by_original.get(&item.original_path).copied());
+                match target {
+                    Some(target) => {
+                        item.receipt = report
+                            .receipts
+                            .iter()
+                            .find(|record| &record.destination == target)
+                            .cloned();
                         item.original_path.clone_from(target);
                         done.push(item);
                     }
@@ -2858,9 +3152,17 @@ impl HistoryAction {
             }
             HistoryAction::Move { pairs, emptied } => {
                 for folder in emptied.iter().rev() {
-                    folder.restore()?;
+                    folder.create()?;
                 }
-                replay(pairs.iter().rev().map(|(a, b)| (b, a)), true, ctx)
+                let mut report = replay(pairs.iter().rev().map(|(a, b)| (b, a)), true, ctx)?;
+                if report.ok() {
+                    for folder in emptied {
+                        if let Err(error) = folder.finish() {
+                            report.failed.push((folder.path.clone(), error.to_string()));
+                        }
+                    }
+                }
+                Ok(report)
             }
             HistoryAction::Trash { items } => Ok(trash::restore_items(items, ctx)),
             HistoryAction::Restore { items } => Ok(OpReport {
@@ -2876,11 +3178,28 @@ impl HistoryAction {
                 ctx,
                 |path| Ok(fs::remove_dir(path)?),
             )),
-            HistoryAction::CreateFile { paths, .. } => Ok(unmake_each(
+            HistoryAction::CreateFile {
+                paths,
+                contents,
+                made,
+            } => Ok(unmake_each(
                 "Undo Create",
                 paths.iter().rev(),
                 ctx,
                 |path| {
+                    match fs::symlink_metadata(path) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                        Err(e) => return Err(e.into()),
+                        Ok(meta) => {
+                            anyhow::ensure!(meta.is_file(), "the file has changed");
+                            anyhow::ensure!(
+                                meta.len() == contents.len() as u64
+                                    && meta.modified().ok() == Some(*made)
+                                    && fs::read(path)? == contents.as_ref(),
+                                "the file has changed"
+                            );
+                        }
+                    }
                     let about = |item: &TrashItem| {
                         ctx.expect(path, (Some(path), &item.trashed_path), OpReport::one())
                     };

@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,6 +27,8 @@ pub(crate) struct Saved {
     length: u64,
     bytes: u64,
     partial: Option<Partial>,
+    #[serde(default)]
+    links: Vec<((u64, u64), Vec<u8>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +211,7 @@ struct Packer<'p, 'a, 'c> {
     skip: Option<Saved>,
     saved: (Instant, u64),
     index: Option<PathBuf>,
+    links: HashMap<(u64, u64), PathBuf>,
 }
 
 fn index_at(folder: &Path, length: u64) -> PathBuf {
@@ -300,6 +304,7 @@ fn write(
         entries: 0,
         skip,
         index: None,
+        links: HashMap::new(),
     };
     for source in sources {
         packer.add_tree(source)?;
@@ -353,6 +358,11 @@ impl Packer<'_, '_, '_> {
                 self.meter.items = saved.entries;
                 self.meter.bytes = saved.bytes;
                 self.saved.1 = saved.bytes;
+                self.links.extend(
+                    saved.links.into_iter().map(|(key, name)| {
+                        (key, PathBuf::from(std::ffi::OsString::from_vec(name)))
+                    }),
+                );
                 saved.partial
             }
             None => None,
@@ -407,6 +417,19 @@ impl Packer<'_, '_, '_> {
                 source.display()
             );
             return self.body(item, partial.offset);
+        }
+        if meta.is_file() && meta.nlink() > 1 {
+            let key = (meta.dev(), meta.ino());
+            if let Some(previous) = self.links.get(&key).cloned() {
+                let mut header = tar::Header::new_gnu();
+                header.set_metadata(meta);
+                header.set_entry_type(tar::EntryType::Link);
+                header.set_size(0);
+                self.tar()?.append_link(&mut header, name, previous)?;
+                self.meter.bytes += meta.len();
+                return Ok(());
+            }
+            self.links.insert(key, name.clone());
         }
         if meta.is_symlink() {
             let target = fs::read_link(source)?;
@@ -488,6 +511,11 @@ impl Packer<'_, '_, '_> {
             length,
             bytes: self.meter.bytes,
             partial,
+            links: self
+                .links
+                .iter()
+                .map(|(key, path)| (*key, path.as_os_str().as_bytes().to_vec()))
+                .collect(),
         };
         journal.packed(self.part, &saved)?;
         let index = index_at(&journal.aside(), length);
@@ -560,6 +588,7 @@ fn add_to_zip(
         return Ok(zip.add_symlink(&name, target.to_string_lossy(), options)?);
     }
     if item.meta.is_dir() {
+        let options = options.unix_permissions(item.meta.mode() & 0o777);
         return Ok(zip.add_directory(format!("{name}/"), options)?);
     }
     zip.start_file(&name, options.unix_permissions(item.meta.mode() & 0o777))?;
