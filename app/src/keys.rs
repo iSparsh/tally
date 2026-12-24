@@ -4,6 +4,8 @@ use tally_core::config::ViewMode;
 use crate::actions;
 use crate::state::{CursorMove, FocusArea, Ui, pane_focus_key};
 
+const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(16);
+
 pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.surface_conflict();
     let was_open = s.overlay_open();
@@ -543,6 +545,14 @@ pub fn settle_focus(s: &mut Ui, tx: &mut Tx) -> bool {
     if closed && returns_to_pane(s) {
         tx.focus(pane_focus_key(s.pane().id), tx.focus_visible());
     }
+    let menu = s.menus.main_open || s.menus.display_open;
+    let lost = !open && !closed && !menu && returns_to_pane(s) && tx.focused().is_none();
+    let still_lost = std::mem::replace(&mut s.focus_lost, lost) && lost;
+    if still_lost {
+        back_to_pane(s, tx);
+    } else if lost {
+        tx.wake_after(FOCUS_SETTLE);
+    }
     let kept = crate::dialogs::keep_field_focused(s, tx);
     surfaced || closed || kept
 }
@@ -1053,20 +1063,25 @@ pub(crate) mod tests {
 
     #[test]
     fn return_presses_the_focused_dialog_button() {
-        let mut f = Fixture::new(&["a.txt"]);
-        f.set(|s| s.dialog = Some(Dialog::Quit));
-        f.focus_button("Cancel");
-        f.press(Key::Enter);
-        assert!(f.rt.state.dialog.is_none());
-        assert!(f.rt.state.leaving.is_none());
+        crate::isolated_test::run(
+            "keys::tests::return_presses_the_focused_dialog_button",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                f.set(|s| s.dialog = Some(Dialog::Quit));
+                f.focus_button("Cancel");
+                f.press(Key::Enter);
+                assert!(f.rt.state.dialog.is_none());
+                assert!(f.rt.state.leaving.is_none());
 
-        f.set(|s| s.dialog = Some(Dialog::Quit));
-        f.press(Key::Enter);
-        assert!(f.rt.state.dialog.is_none());
-        assert!(matches!(
-            f.rt.state.leaving,
-            Some(crate::state::Leaving::Stopping { .. })
-        ));
+                f.set(|s| s.dialog = Some(Dialog::Quit));
+                f.press(Key::Enter);
+                assert!(f.rt.state.dialog.is_none());
+                assert!(matches!(
+                    f.rt.state.leaving,
+                    Some(crate::state::Leaving::Stopping { .. })
+                ));
+            },
+        );
     }
 
     #[test]
@@ -1256,22 +1271,27 @@ pub(crate) mod tests {
 
     #[test]
     fn a_typed_path_keeps_its_capital_letters_and_only_real_folders_are_recent() {
-        let mut f = Fixture::new(&[]);
-        let real = f.path("Real");
-        std::fs::create_dir(&real).unwrap();
-        for (typed, exists) in [(f.path("Gone"), false), (real, true)] {
-            f.set(crate::palette::open);
-            f.set(|s| {
-                let palette = s.palette.as_mut().unwrap();
-                palette.edit.replace_text(typed.display().to_string());
-            });
-            f.press(Key::Enter);
-            let title = typed.file_name().unwrap().to_string_lossy().into_owned();
-            until(&mut f, |s| listed(s, &title));
-            assert_eq!(f.rt.state.pane().error.is_none(), exists);
-            let recent = f.rt.state.services.state.lock().recent_decoded(1);
-            assert_eq!(recent.contains(&Location::local(typed)), exists);
-        }
+        crate::isolated_test::run(
+            "keys::tests::a_typed_path_keeps_its_capital_letters_and_only_real_folders_are_recent",
+            || {
+                let mut f = Fixture::new(&[]);
+                let real = f.path("Real");
+                std::fs::create_dir(&real).unwrap();
+                for (typed, exists) in [(f.path("Gone"), false), (real, true)] {
+                    f.set(crate::palette::open);
+                    f.set(|s| {
+                        let palette = s.palette.as_mut().unwrap();
+                        palette.edit.replace_text(typed.display().to_string());
+                    });
+                    f.press(Key::Enter);
+                    let title = typed.file_name().unwrap().to_string_lossy().into_owned();
+                    until(&mut f, |s| listed(s, &title));
+                    assert_eq!(f.rt.state.pane().error.is_none(), exists);
+                    let recent = f.rt.state.services.state.lock().recent_decoded(1);
+                    assert_eq!(recent.contains(&Location::local(typed)), exists);
+                }
+            },
+        );
     }
 
     #[test]
@@ -1533,6 +1553,27 @@ pub(crate) mod tests {
         until(&mut f, |_| landed.exists());
     }
 
+    #[test]
+    fn properties_follow_the_file_they_describe() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        let (old, new) = (f.path("a.txt"), f.path("c.txt"));
+        f.rt.update(|s, _| {
+            let path = s.pane().cursor.clone().unwrap();
+            crate::actions::open_properties(s, path);
+        });
+        let shows = |path: PathBuf, size: u64| move |s: &Ui| matches!(&s.dialog, Some(Dialog::Properties { entry, .. }) if entry.path() == path && entry.size == size);
+        until(&mut f, shows(old.clone(), 1));
+        std::fs::write(&old, "longer").unwrap();
+        f.rt.update(|s, _| s.reload_current());
+        until(&mut f, shows(old.clone(), 6));
+        std::fs::rename(&old, &new).unwrap();
+        f.rt.update(|s, _| s.reload_current());
+        until(&mut f, shows(new.clone(), 6));
+        std::fs::remove_file(&new).unwrap();
+        f.rt.update(|s, _| s.reload_current());
+        until(&mut f, |s| s.dialog.is_none());
+    }
+
     fn archived(f: &Fixture) -> Location {
         let folder = f.path("Notes");
         std::fs::create_dir(&folder).unwrap();
@@ -1556,44 +1597,53 @@ pub(crate) mod tests {
 
     #[test]
     fn files_dropped_from_an_archive_are_unpacked_beside_what_is_there() {
-        let mut f = Fixture::new(&[]);
-        let Location::Archive(archive) = archived(&f) else {
-            unreachable!()
-        };
-        let source = archive.source;
-        let dest = f.path("Out");
-        std::fs::create_dir(&dest).unwrap();
-        std::fs::write(dest.join("one.txt"), "mine").unwrap();
-        let picked = ["one.txt", "two.txt"].map(|name| source.join("Notes").join(name));
-        let to = dest.clone();
-        f.rt.update(|s, tx| crate::actions::drop_into(s, to, &picked, tx));
-        until(&mut f, |s| {
-            s.jobs.len() == 1 && s.jobs.iter().all(|job| !job.running)
-        });
-        let read = |name: &str| std::fs::read_to_string(dest.join(name)).unwrap();
-        assert_eq!(read("one.txt"), "mine");
-        assert_eq!(read("one (2).txt"), "first");
-        assert_eq!(read("two.txt"), "second");
-        assert!(source.is_file());
-        let step = |f: &mut Fixture, undo: bool| {
-            let jobs = f.rt.state.jobs.len();
-            f.rt.update(|s, _| {
-                let command = if undo { "undo" } else { "redo" };
-                crate::actions::run_command(s, command);
-            });
-            until(f, |s| {
-                s.jobs.len() == jobs + 1 && s.jobs.iter().all(|job| !job.running)
-            });
-        };
-        for _ in 0..2 {
-            step(&mut f, true);
-            assert!(!dest.join("one (2).txt").exists());
-            assert!(!dest.join("two.txt").exists());
-            assert_eq!(read("one.txt"), "mine");
-            step(&mut f, false);
-            assert_eq!(read("one (2).txt"), "first");
-            assert_eq!(read("two.txt"), "second");
-        }
+        crate::isolated_test::run(
+            "keys::tests::files_dropped_from_an_archive_are_unpacked_beside_what_is_there",
+            || {
+                let mut f = Fixture::new(&[]);
+                let Location::Archive(archive) = archived(&f) else {
+                    unreachable!()
+                };
+                let source = archive.source;
+                let dest = f.path("Out");
+                std::fs::create_dir(&dest).unwrap();
+                std::fs::write(dest.join("one.txt"), "mine").unwrap();
+                let picked = ["one.txt", "two.txt"].map(|name| source.join("Notes").join(name));
+                let to = dest.clone();
+                f.rt.update(|s, tx| crate::actions::drop_into(s, to, &picked, tx));
+                until(&mut f, |s| {
+                    s.jobs.len() == 1 && s.jobs.iter().all(|job| !job.running)
+                });
+                let read = |name: &str| std::fs::read_to_string(dest.join(name)).unwrap();
+                assert_eq!(read("one.txt"), "mine");
+                assert_eq!(read("one (2).txt"), "first");
+                assert_eq!(read("two.txt"), "second");
+                assert!(source.is_file());
+                let step = |f: &mut Fixture, undo: bool| {
+                    let jobs = f.rt.state.jobs.len();
+                    f.rt.update(|s, _| {
+                        let command = if undo { "undo" } else { "redo" };
+                        crate::actions::run_command(s, command);
+                    });
+                    until(f, |s| {
+                        s.jobs.len() == jobs + 1 && s.jobs.iter().all(|job| !job.running)
+                    });
+                };
+                for _ in 0..2 {
+                    step(&mut f, true);
+                    assert!(!dest.join("one (2).txt").exists());
+                    assert!(!dest.join("two.txt").exists());
+                    assert_eq!(read("one.txt"), "mine");
+                    step(&mut f, false);
+                    assert_eq!(read("one (2).txt"), "first");
+                    assert_eq!(read("two.txt"), "second");
+                }
+                let trash = tally_core::trash::home_trash();
+                for emptied in ["files", "info"] {
+                    std::fs::remove_dir(trash.join(emptied)).unwrap();
+                }
+            },
+        );
     }
 
     #[test]

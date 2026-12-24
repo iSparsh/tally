@@ -469,9 +469,10 @@ fn search_field(s: &Ui, k: &Kit) -> El {
         })
         .on_edit(|s: &mut Ui| &mut s.search_edit)
         .on_change(|s: &mut Ui, _| actions::run_search(s))
-        .on_submit(|s: &mut Ui, _| {
+        .on_submit(|s: &mut Ui, tx| {
             s.focus = FocusArea::View;
             s.search_edit.focused = false;
+            crate::keys::back_to_pane(s, tx);
         })
         .on_key(|s: &mut Ui, ev, tx| {
             if matches!(&ev.key, rune::Key::Escape) {

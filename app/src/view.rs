@@ -109,6 +109,9 @@ pub fn kit_for(s: &Ui, cx: &mut Cx<Ui>) -> &'static Kit {
     let k = themed_kit(config.appearance.accent.as_deref(), dark);
     cx.foreground(k.c.text_base);
     cx.focus_ring(2.0, 2.0, k.c.border_focus);
+    if !s.overlay_open() {
+        cx.no_focus_rescue();
+    }
     k
 }
 

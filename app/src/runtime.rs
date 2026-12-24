@@ -263,6 +263,7 @@ fn handle_event(
                     p.apply_listing(listing, reply, &config);
                 }
                 s.remember_arrival(pane);
+                actions::recheck_properties(s, pane);
                 if let Some(p) = s.find_pane(pane)
                     && let (Location::Archive(a), Some(error)) = (&p.location, &p.error)
                     && s.dialog.is_none()

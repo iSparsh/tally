@@ -299,6 +299,28 @@ fn the_selection_stays_put_when_a_result_is_renamed_or_removed() {
 }
 
 #[test]
+fn the_file_list_has_the_keyboard_after_a_found_folder_opens() {
+    isolated(|home| {
+        let mut b = Browser::open(home, true);
+        b.type_text("sub");
+        b.wait_search();
+        b.key(Key::Enter);
+        b.key(Key::Enter);
+        let sub = home.join("sub");
+        b.wait(|s| s.pane().location.native_path() == Some(sub.as_path()) && !s.pane().loading);
+        b.wait(|s| !s.search_open);
+        for _ in 0..10 {
+            b.frame();
+        }
+        let focused = b.rt.elements().into_iter().find(|e| e.focused);
+        let pane = crate::state::pane_focus_key(b.rt.state.pane().id);
+        assert_eq!(focused.and_then(|e| e.key), Some(pane));
+        b.key(Key::Text(" ".into()));
+        assert!(b.rt.state.glance.is_some());
+    });
+}
+
+#[test]
 fn switching_to_filter_and_escape_cancel_only_the_active_pane_and_restore_folder() {
     isolated(|home| {
         let mut b = Browser::open(home, true);

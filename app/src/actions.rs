@@ -1944,6 +1944,60 @@ pub fn open_properties(ui: &mut Ui, path: PathBuf) {
     );
 }
 
+pub fn recheck_properties(ui: &mut Ui, pane: u64) {
+    let Some(Dialog::Properties { entry: shown, .. }) = &ui.dialog else {
+        return;
+    };
+    let path = shown.path();
+    let Some(pane) = ui.find_pane(pane).filter(|pane| {
+        pane.location
+            .native_path()
+            .is_some_and(|folder| path.parent() == Some(folder))
+    }) else {
+        return;
+    };
+    let same_file = |entry: &tally_core::Entry| {
+        entry.inode != 0 && (entry.dev, entry.inode) == (shown.dev, shown.inode)
+    };
+    let renamed = match pane.entries.find(&path) {
+        Some(_) => None,
+        None => pane
+            .entries
+            .iter()
+            .find(|entry| same_file(entry))
+            .map(tally_core::Entry::path),
+    };
+    let facts = |entry: &tally_core::Entry| (entry.path(), entry.size, entry.modified, entry.mode);
+    let before = facts(shown);
+    ui.services.offload(
+        ui.id,
+        move || {
+            let now = [Some(path), renamed]
+                .into_iter()
+                .flatten()
+                .find(|path| path.symlink_metadata().is_ok())?;
+            let entry = tally_core::Entry::from_path(&now, true);
+            entry.read_details();
+            entry.type_label();
+            Some(entry)
+        },
+        move |ui, _, entry| {
+            let same = matches!(
+                &ui.dialog,
+                Some(Dialog::Properties { entry: shown, .. }) if facts(shown) == before
+            );
+            match entry {
+                _ if !same => {}
+                None => ui.dialog = None,
+                Some(entry) if entry.error.is_none() && facts(&entry) != before => {
+                    show_properties(ui, entry)
+                }
+                Some(_) => {}
+            }
+        },
+    );
+}
+
 fn show_properties(ui: &mut Ui, entry: tally_core::Entry) {
     if let Some(error) = entry.error.clone() {
         error_for_path(
