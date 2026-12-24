@@ -36,10 +36,6 @@ pub static ARROW_UP_DOWN: Icon = Icon::svg(
     "lucide-arrow-up-down",
     include_str!("../assets/lucide/arrow-up-down.svg"),
 );
-pub static ARROW_UP_RIGHT: Icon = Icon::svg(
-    "lucide-arrow-up-right",
-    include_str!("../assets/lucide/arrow-up-right.svg"),
-);
 pub static CHECK: Icon = Icon::svg("lucide-check", include_str!("../assets/lucide/check.svg"));
 pub static CHEVRON_DOWN: Icon = Icon::svg(
     "lucide-chevron-down",
@@ -65,7 +61,6 @@ pub static CIRCLE_X: Icon = Icon::svg(
     "lucide-circle-x",
     include_str!("../assets/lucide/circle-x.svg"),
 );
-pub static CODE: Icon = Icon::svg("lucide-code", include_str!("../assets/lucide/code.svg"));
 pub static COLUMNS_2: Icon = Icon::svg(
     "lucide-columns-2",
     include_str!("../assets/lucide/columns-2.svg"),
@@ -75,10 +70,6 @@ pub static COLUMNS_3: Icon = Icon::svg(
     include_str!("../assets/lucide/columns-3.svg"),
 );
 pub static COPY: Icon = Icon::svg("lucide-copy", include_str!("../assets/lucide/copy.svg"));
-pub static CORNER_DOWN_LEFT: Icon = Icon::svg(
-    "lucide-corner-down-left",
-    include_str!("../assets/lucide/corner-down-left.svg"),
-);
 pub static DOWNLOAD: Icon = Icon::svg(
     "lucide-download",
     include_str!("../assets/lucide/download.svg"),
@@ -179,14 +170,9 @@ pub static SLIDERS_HORIZONTAL: Icon = Icon::svg(
     "lucide-sliders-horizontal",
     include_str!("../assets/lucide/sliders-horizontal.svg"),
 );
-pub static SQUARE: Icon = Icon::svg("lucide-square", include_str!("../assets/lucide/square.svg"));
 pub static SQUARE_ARROW_OUT_UP_RIGHT: Icon = Icon::svg(
     "lucide-square-arrow-out-up-right",
     include_str!("../assets/lucide/square-arrow-out-up-right.svg"),
-);
-pub static SQUARE_CHEVRON_RIGHT: Icon = Icon::svg(
-    "lucide-square-chevron-right",
-    include_str!("../assets/lucide/square-chevron-right.svg"),
 );
 pub static SQUARE_TERMINAL: Icon = Icon::svg(
     "lucide-square-terminal",
@@ -203,11 +189,98 @@ pub static USERS: Icon = Icon::svg("lucide-users", include_str!("../assets/lucid
 pub static VIDEO: Icon = Icon::svg("lucide-video", include_str!("../assets/lucide/video.svg"));
 pub static X: Icon = Icon::svg("lucide-x", include_str!("../assets/lucide/x.svg"));
 pub static GROUP: Icon = Icon::svg("lucide-group", include_str!("../assets/lucide/group.svg"));
-pub static SUN_MOON: Icon = Icon::svg(
-    "lucide-sun-moon",
-    include_str!("../assets/lucide/sun-moon.svg"),
+pub static PALETTE: Icon = Icon::svg(
+    "lucide-palette",
+    include_str!("../assets/lucide/palette.svg"),
 );
-pub static CLIPBOARD: Icon = Icon::svg(
-    "lucide-clipboard",
-    include_str!("../assets/lucide/clipboard.svg"),
+pub static PANEL_TOP: Icon = Icon::svg(
+    "lucide-panel-top",
+    include_str!("../assets/lucide/panel-top.svg"),
 );
+pub static CLIPBOARD_PASTE: Icon = Icon::svg(
+    "lucide-clipboard-paste",
+    include_str!("../assets/lucide/clipboard-paste.svg"),
+);
+pub static PIN: Icon = Icon::svg("lucide-pin", include_str!("../assets/lucide/pin.svg"));
+pub static PIN_OFF: Icon = Icon::svg(
+    "lucide-pin-off",
+    include_str!("../assets/lucide/pin-off.svg"),
+);
+pub static PLUG: Icon = Icon::svg("lucide-plug", include_str!("../assets/lucide/plug.svg"));
+pub static UNPLUG: Icon = Icon::svg("lucide-unplug", include_str!("../assets/lucide/unplug.svg"));
+pub static LOCK_OPEN: Icon = Icon::svg(
+    "lucide-lock-open",
+    include_str!("../assets/lucide/lock-open.svg"),
+);
+pub static FOLDER_OPEN: Icon = Icon::svg(
+    "lucide-folder-open",
+    include_str!("../assets/lucide/folder-open.svg"),
+);
+pub static ARCHIVE_RESTORE: Icon = Icon::svg(
+    "lucide-archive-restore",
+    include_str!("../assets/lucide/archive-restore.svg"),
+);
+pub static FOLDER_OUTPUT: Icon = Icon::svg(
+    "lucide-folder-output",
+    include_str!("../assets/lucide/folder-output.svg"),
+);
+pub static FOLDER_SEARCH: Icon = Icon::svg(
+    "lucide-folder-search",
+    include_str!("../assets/lucide/folder-search.svg"),
+);
+pub static PLAY: Icon = Icon::svg("lucide-play", include_str!("../assets/lucide/play.svg"));
+pub static TERMINAL: Icon = Icon::svg(
+    "lucide-terminal",
+    include_str!("../assets/lucide/terminal.svg"),
+);
+pub static FILE_PLUS: Icon = Icon::svg(
+    "lucide-file-plus",
+    include_str!("../assets/lucide/file-plus.svg"),
+);
+pub static LOG_OUT: Icon = Icon::svg(
+    "lucide-log-out",
+    include_str!("../assets/lucide/log-out.svg"),
+);
+pub static COMMAND: Icon = Icon::svg(
+    "lucide-command",
+    include_str!("../assets/lucide/command.svg"),
+);
+pub static LIST_X: Icon = Icon::svg("lucide-list-x", include_str!("../assets/lucide/list-x.svg"));
+pub static FOLD_HORIZONTAL: Icon = Icon::svg(
+    "lucide-fold-horizontal",
+    include_str!("../assets/lucide/fold-horizontal.svg"),
+);
+pub static ARROW_DOWN_A_Z: Icon = Icon::svg(
+    "lucide-arrow-down-a-z",
+    include_str!("../assets/lucide/arrow-down-a-z.svg"),
+);
+pub static SHAPES: Icon = Icon::svg("lucide-shapes", include_str!("../assets/lucide/shapes.svg"));
+pub static RULER: Icon = Icon::svg("lucide-ruler", include_str!("../assets/lucide/ruler.svg"));
+pub static CALENDAR: Icon = Icon::svg(
+    "lucide-calendar",
+    include_str!("../assets/lucide/calendar.svg"),
+);
+pub static CALENDAR_PLUS: Icon = Icon::svg(
+    "lucide-calendar-plus",
+    include_str!("../assets/lucide/calendar-plus.svg"),
+);
+pub static CALENDAR_CLOCK: Icon = Icon::svg(
+    "lucide-calendar-clock",
+    include_str!("../assets/lucide/calendar-clock.svg"),
+);
+pub static USER: Icon = Icon::svg("lucide-user", include_str!("../assets/lucide/user.svg"));
+pub static SHIELD: Icon = Icon::svg("lucide-shield", include_str!("../assets/lucide/shield.svg"));
+pub static MAP_PIN: Icon = Icon::svg(
+    "lucide-map-pin",
+    include_str!("../assets/lucide/map-pin.svg"),
+);
+pub static HASH: Icon = Icon::svg("lucide-hash", include_str!("../assets/lucide/hash.svg"));
+pub static SQUARE_DASHED: Icon = Icon::svg(
+    "lucide-square-dashed",
+    include_str!("../assets/lucide/square-dashed.svg"),
+);
+pub static TABLE_2: Icon = Icon::svg(
+    "lucide-table-2",
+    include_str!("../assets/lucide/table-2.svg"),
+);
+pub static ROUTE: Icon = Icon::svg("lucide-route", include_str!("../assets/lucide/route.svg"));

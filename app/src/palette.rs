@@ -12,7 +12,6 @@ use crate::actions::{self, COMMANDS};
 use crate::settings::SettingItem;
 use crate::state::{Ui, stray};
 
-/// File matches listed under the command sections.
 pub const FILE_LIMIT: usize = 6;
 pub const STREAM_LIMIT: usize = FILE_LIMIT * 8;
 const LIST_KEY: &str = "palette-list";
@@ -33,6 +32,7 @@ const LIST_PAD_TRAILING: f32 = 16.0;
 const LIST_PAD_BOTTOM: f32 = 12.0;
 const PANEL_MAX_HEIGHT: f32 = 600.0;
 const ROW_HEIGHT: f32 = 32.0;
+const ROW_ICON: f32 = 16.0;
 const HEAD_HEIGHT: f32 = 56.0;
 const FOOTER_HEIGHT: f32 = 36.0;
 const FOOTER_FULL_WIDTH: f32 = 440.0;
@@ -117,6 +117,15 @@ enum Entry {
     Navigate(Location),
     Settings(usize),
     Setting(SettingItem),
+}
+
+fn match_icon(item: &Match) -> Option<&'static rune::Icon> {
+    match &item.entry {
+        Entry::Command(_) => crate::icons::action(&item.label),
+        Entry::Navigate(_) => Some(&crate::lucide::FOLDER),
+        Entry::Settings(tab) => Some(crate::settings::TAB_ICONS[*tab]),
+        Entry::Setting(found) => Some(crate::settings::TAB_ICONS[found.tab]),
+    }
 }
 
 struct Match {
@@ -416,17 +425,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
     }
     if !query.is_empty() {
         push_settings(s, &query, &mut out);
-        for (label, index) in [
-            ("General", 0usize),
-            ("Appearance", 1),
-            ("Toolbar", 2),
-            ("Views", 3),
-            ("List Columns", 4),
-            ("Thumbnails", 5),
-            ("File Picker", 6),
-            ("Keybinds", 7),
-            ("Advanced", 8),
-        ] {
+        for (index, (label, _)) in crate::settings::TABS.iter().enumerate() {
             if label.to_lowercase().contains(&query) {
                 out.push(Match {
                     label: format!("Settings: {label}"),
@@ -833,10 +832,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
                 let query = palette.edit.text.clone();
                 move |s: &mut Ui, tx: &mut Tx| run_match(s, tx, &query, mode, index)
             })
-            .children(
-                matches!(item.entry, Entry::Setting(_))
-                    .then(|| icon(&crate::lucide::SETTINGS, 16.0).color(k.c.icon_muted)),
-            )
+            .child(match match_icon(item) {
+                Some(shown) => icon(shown, ROW_ICON).color(k.c.icon_muted),
+                None => el().size(ROW_ICON, ROW_ICON),
+            })
             .child(
                 text(item.label.clone())
                     .font(k.ty.ui_compact)
@@ -896,6 +895,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             .drag_out(drag_source(k.c.bg_base, path.clone()))
             .on_drag_start(close_on_drag)
             .on_press(move |s: &mut Ui, tx: &mut Tx| run_file(s, tx, path.clone()))
+            .child(crate::browser::entry_icon(s, entry, ROW_ICON, false))
             .child(
                 text(entry.name.clone())
                     .font(k.ty.ui_compact)

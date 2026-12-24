@@ -953,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn error_details_preview_is_byte_identical_to_clipboard_and_wraps_long_paths() {
+    fn error_details_copy_the_whole_report_and_wrap_long_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let board = rune::clipboard::memory();
         let mut ui = Ui::new(
@@ -999,20 +999,6 @@ mod tests {
             .find(|e| e.role == "dialog")
             .expect("error details dialog")
             .rect;
-        let preview_code = rt
-            .elements()
-            .into_iter()
-            .find(|e| {
-                e.path.contains("error-prompt-preview")
-                    && e.text.as_deref() == Some(expected.as_str())
-            })
-            .expect("prompt preview text node matching report.prompt() byte-for-byte");
-        assert!(
-            preview_code.rect[2] <= dialog_rect[2] + 1.0,
-            "preview width {} exceeded dialog width {}",
-            preview_code.rect[2],
-            dialog_rect[2]
-        );
         let items_box = rt
             .elements()
             .into_iter()
@@ -1031,10 +1017,6 @@ mod tests {
         assert_eq!(
             board.text().as_deref().map(String::as_str),
             Some(expected.as_str())
-        );
-        assert_eq!(
-            preview_code.text.as_deref(),
-            board.text().as_deref().map(String::as_str)
         );
     }
 

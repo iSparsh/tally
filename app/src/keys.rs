@@ -2838,10 +2838,10 @@ pub(crate) mod tests {
                     let command = crate::actions::COMMANDS.iter().find(|c| c.id == "pin");
                     crate::actions::command_label(s, command.unwrap())
                 };
-                assert_eq!(label(&f.rt.state), "Pin to sidebar");
+                assert_eq!(label(&f.rt.state), "Pin to Sidebar");
                 f.rt.update(|s, _| crate::actions::run_command(s, "pin"));
                 until(&mut f, |s| crate::actions::is_pinned(s, &folder));
-                assert_eq!(label(&f.rt.state), "Unpin from sidebar");
+                assert_eq!(label(&f.rt.state), "Unpin from Sidebar");
                 f.rt.update(|s, _| crate::actions::run_command(s, "pin"));
                 until(&mut f, |s| s.bookmarks.is_empty());
             },

@@ -952,13 +952,13 @@ mod ui_feedback_tests {
         assert!(!expected_prompt.contains("hunter2"));
         assert!(!expected_prompt.contains("tok_secret_999"));
         assert!(expected_prompt.contains("smb://[redacted]@nas.local/docs?token=[redacted]"));
-        assert!(has_text(&rt, "Copy Prompt"));
+        assert!(has_text(&rt, "Copy Details"));
 
         board.fail_writes(Some("clipboard locked"));
         rt.click("copy-prompt-button");
         rt.frame(0.2);
         rt.frame(0.3);
-        assert!(has_text(&rt, "Copy Prompt"));
+        assert!(has_text(&rt, "Copy Details"));
         assert!(!has_text(&rt, "Copied"));
         assert!(has_text(&rt, "clipboard locked"));
 
@@ -973,7 +973,7 @@ mod ui_feedback_tests {
         );
 
         rt.frame(3.5);
-        assert!(has_text(&rt, "Copy Prompt"));
+        assert!(has_text(&rt, "Copy Details"));
     }
 
     #[test]

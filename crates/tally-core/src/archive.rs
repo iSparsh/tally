@@ -2109,7 +2109,10 @@ pub fn create(
             (meter.items, meter.bytes) = (0, 0);
             if format == ArchiveFormat::SevenZip {
                 let staging = Staging::over(draft::name_for(&target, &target, ctx)?, ctx);
-                let made = create_seven(sources, &staging.path, compression, password, &mut meter);
+                let made = {
+                    let paths = (staging.path.as_path(), target.as_path());
+                    create_seven(sources, paths, compression, password, &mut meter)
+                };
                 (staging, made)
             } else if format.is_tar() || format == ArchiveFormat::Zip {
                 let (draft, part) = Draft::shown(&target, ctx)?;
@@ -2305,7 +2308,7 @@ fn renamed_beside(sources: &[PathBuf]) -> Result<(Option<Links>, Vec<PathBuf>)> 
 
 fn create_seven(
     sources: &[PathBuf],
-    output: &Path,
+    (output, shown): (&Path, &Path),
     compression: Compression,
     password: Option<&str>,
     meter: &mut Meter,
@@ -2339,13 +2342,13 @@ fn create_seven(
     let mut seven =
         crate::process::Watched::new(command.spawn().context("7-Zip could not start")?)?;
     let mut printed = Vec::new();
-    meter.tell(output);
+    meter.tell(shown);
     loop {
         anyhow::ensure!(hold_while_paused(&seven, meter.ctx), "cancelled");
         let status = seven.step(SEVEN_POLL, &mut printed)?;
         if let Some(percent) = percent_printed(&printed) {
             meter.bytes = (u128::from(meter.total_bytes) * u128::from(percent) / 100) as u64;
-            meter.tell(output);
+            meter.tell(shown);
         }
         if let Some(status) = status {
             anyhow::ensure!(status.success(), "7-Zip could not create the archive");

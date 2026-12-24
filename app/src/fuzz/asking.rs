@@ -1966,17 +1966,14 @@ fn main_menu_items_close_the_menu_and_search_focuses_search() {
                 app.rt.state.menus.main_open
             });
             assert!(
-                click_matching(&mut app, "menuitem", "Search files…"),
-                "could not pick Search files…"
+                click_matching(&mut app, "menuitem", "Search Files"),
+                "could not pick Search Files"
             );
-            assert!(
-                app.rt.state.search_open,
-                "Search files… did not open search"
-            );
+            assert!(app.rt.state.search_open, "Search Files did not open search");
             assert_eq!(app.rt.state.focus, FocusArea::Search, "search focus area");
             assert!(
                 !app.rt.state.menus.main_open,
-                "main menu stayed open after Search files…"
+                "main menu stayed open after Search Files"
             );
             press(&mut app, Key::Escape, Mods::default());
             assert!(!app.rt.state.search_open, "Escape did not clear search");

@@ -7,7 +7,7 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar,
-    SegmentedControl, ShortcutRecorderState, Slider, State, Switch, TextInput, headless,
+    SegmentedControl, ShortcutRecorderState, Slider, Switch, TextInput, headless,
     shortcut_rejection_message,
 };
 
@@ -89,26 +89,30 @@ impl SettingsState {
     }
 }
 
-const TABS: &[(&str, &str)] = &[
+const ROW_ICON: f32 = 16.0;
+const COLUMN_SLIDER: f32 = 120.0;
+const COLUMN_WIDTHS: std::ops::RangeInclusive<f32> = 48.0..=400.0;
+
+pub const TABS: &[(&str, &str)] = &[
     ("General", "Opening, typing, drops"),
-    ("Appearance", "Theme, panes, chrome"),
+    ("Appearance", "Theme, size, panes"),
     ("Toolbar", "Buttons and order"),
     ("Views", "Mode, zoom, sorting"),
     ("List Columns", "Details and widths"),
-    ("Thumbnails", "Policy and cache"),
-    ("File Picker", "Portal chooser"),
-    ("Keybinds", "Keyboard shortcuts"),
-    ("Advanced", "IPC and logging"),
+    ("Thumbnails", "Previews and cache"),
+    ("File Picker", "Open and save windows"),
+    ("Keyboard Shortcuts", "Keys for every command"),
+    ("Advanced", "Scripting and logs"),
 ];
 
-const TAB_ICONS: &[&rune::Icon] = &[
+pub const TAB_ICONS: &[&rune::Icon] = &[
     &lucide::SETTINGS,
-    &lucide::SUN_MOON,
-    &lucide::PANEL_LEFT,
+    &lucide::PALETTE,
+    &lucide::PANEL_TOP,
     &lucide::LAYOUT_GRID,
-    &lucide::LIST,
+    &lucide::TABLE_2,
     &lucide::IMAGE,
-    &lucide::FOLDER,
+    &lucide::FOLDER_OPEN,
     &lucide::KEYBOARD,
     &lucide::SLIDERS_HORIZONTAL,
 ];
@@ -839,7 +843,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         },
     );
 
-    p.section("Chrome");
+    p.section("Window");
     p.toggle(
         "Always show tab bar",
         "Keep it visible with a single tab.",
@@ -871,7 +875,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "Icons in context menus",
-        "Show a glyph beside each menu action.",
+        "Show an icon beside each menu action.",
         c.context_menu_icons,
         |s: &mut Ui| {
             s.services.update_config(|c| {
@@ -945,7 +949,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "New folder button",
-        "Show Create Folder in the toolbar.",
+        "Show New Folder in the toolbar.",
         c.show_new_folder_button,
         |s: &mut Ui| {
             s.services.update_config(|c| {
@@ -1069,10 +1073,10 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             ToolbarItem::Sidebar => "Sidebar",
             ToolbarItem::Back => "Back",
             ToolbarItem::Forward => "Forward",
-            ToolbarItem::Parent => "Parent folder",
+            ToolbarItem::Parent => "Parent Folder",
             ToolbarItem::Location => "Location",
             ToolbarItem::Search => "Search",
-            ToolbarItem::NewFolder => "New folder",
+            ToolbarItem::NewFolder => "New Folder",
             ToolbarItem::EmptyTrash => "Empty Trash",
             ToolbarItem::Sort => "Sort",
             ToolbarItem::View => "View",
@@ -1112,6 +1116,7 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             .py(ROW_PY)
             .gap(ROW_GAP)
             .items_center()
+            .child(rune::icon(crate::icons::toolbar(item), ROW_ICON).color(k.c.icon_muted))
             .child(
                 text(label.to_owned())
                     .font(title_style(k))
@@ -1120,7 +1125,6 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             )
             .child(up)
             .child(down);
-        let _ = item;
         p.custom(label, "Move this toolbar button", item_row);
     }
     p.finish()
@@ -1186,7 +1190,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     p.section("Entries");
     p.toggle(
         "Show hidden files",
-        "Dotfiles and hidden folders.",
+        "Names that start with a dot.",
         c.show_hidden,
         |s: &mut Ui| {
             s.services
@@ -1235,7 +1239,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         "Group by",
         "Type groups or date groups in List and Grid.",
         SegmentedControl::new(
-            &["None", "Type", "Date"],
+            &["None", "Type", "Modified"],
             Some(match c.group_by {
                 GroupKey::None => 0,
                 GroupKey::Type => 1,
@@ -1440,104 +1444,68 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     let order = column_order(&config);
     let mut p = Panel::new(k, query);
 
-    p.section("Visible columns");
-    for key in [
-        SortKey::Type,
-        SortKey::Size,
-        SortKey::Modified,
-        SortKey::Accessed,
-        SortKey::Created,
-        SortKey::Owner,
-        SortKey::Group,
-        SortKey::Permissions,
-        SortKey::Location,
-        SortKey::Items,
-    ] {
+    p.section("Columns");
+    let last = order.len().saturating_sub(1);
+    for (position, key) in order.into_iter().enumerate() {
         let visible = c.visible(key);
-        p.toggle(
-            key.label(),
-            "Show this detail column in List view.",
-            visible,
-            move |s: &mut Ui| {
-                s.services.update_config(move |c| {
-                    let next = !c.columns.visible(key);
-                    c.columns.set_visible(key, next);
-                });
-            },
-        );
-    }
-
-    p.section("Order");
-    for (position, key) in order.iter().copied().enumerate() {
         let width = c.width(key);
-        let row_key = key;
-        let description = if key == SortKey::Name {
-            "Fixed first column."
-        } else {
-            "Move left or right, and set its width."
+        let toggle = move |s: &mut Ui| {
+            s.services
+                .update_config(move |c| c.columns.set_visible(key, !c.columns.visible(key)));
         };
-        let mut item = col()
+        let mut item = row()
             .w_full()
             .min_h(ROW_MIN_H)
             .px(ROW_PX)
             .py(ROW_PY)
-            .gap(6.0);
-        let mut buttons = row().items_center().gap(2.0);
-        let mut left = IconButton::new(&lucide::ARROW_LEFT)
-            .variant(IconButtonVariant::GhostMuted)
-            .help("Move left");
-        left = if position > 0 {
-            left.on_press(move |s: &mut Ui| move_column(s, row_key, -1))
-        } else {
-            left.state(State::Disabled)
-        };
-        let mut right = IconButton::new(&lucide::ARROW_RIGHT)
-            .variant(IconButtonVariant::GhostMuted)
-            .help("Move right");
-        right = if position + 1 < order.len() {
-            right.on_press(move |s: &mut Ui| move_column(s, row_key, 1))
-        } else {
-            right.state(State::Disabled)
-        };
-        buttons = buttons.child(left.build(k)).child(right.build(k)).child(
-            text(key.label())
-                .font(title_style(k))
-                .color(k.c.text_base)
-                .grow(1.0),
-        );
-        item = item.child(buttons);
-        if key != SortKey::Name {
+            .gap(ROW_GAP)
+            .items_center()
+            .child(rune::icon(crate::icons::field(key), ROW_ICON).color(k.c.icon_muted))
+            .child(
+                text(key.label())
+                    .font(title_style(k))
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .on_press(toggle),
+            );
+        if visible {
             item = item.child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .pl(28.0)
-                    .child(
-                        text("Width")
-                            .font(description_style(k))
-                            .color(k.c.text_muted),
-                    )
-                    .child(
-                        Slider::new(format!("col-width-{}", key.id()), width)
-                            .label(format!("{} width", key.label()))
-                            .hide_label()
-                            .range(0.0..=400.0)
-                            .step(4.0)
-                            .width(160.0)
-                            .value_text(if width <= 0.0 {
-                                "Auto".to_owned()
-                            } else {
-                                format!("{width:.0}")
-                            })
-                            .on_change(move |s: &mut Ui, value, _| {
-                                s.services
-                                    .update_config(move |c| c.columns.set_width(row_key, value))
-                            })
-                            .build(k),
-                    ),
+                Slider::new(format!("col-width-{}", key.id()), width)
+                    .label(format!("{} width", key.label()))
+                    .hide_label()
+                    .range(COLUMN_WIDTHS)
+                    .step(4.0)
+                    .width(COLUMN_SLIDER)
+                    .value_text(format!("{width:.0} pt"))
+                    .on_change(move |s: &mut Ui, value, _| {
+                        s.services
+                            .update_config(move |c| c.columns.set_width(key, value))
+                    })
+                    .build(k),
             );
         }
-        p.custom(key.label(), description, item);
+        let step = |icon, help, enabled: bool, by| {
+            IconButton::new(icon)
+                .variant(IconButtonVariant::GhostMuted)
+                .help(help)
+                .disabled(!enabled)
+                .on_press(move |s: &mut Ui| move_column(s, key, by))
+                .build(k)
+        };
+        item = item
+            .child(
+                row()
+                    .child(step(&lucide::ARROW_UP, "Move up", position > 0, -1))
+                    .child(step(&lucide::ARROW_DOWN, "Move down", position < last, 1)),
+            )
+            .child(
+                Switch::new(visible)
+                    .label(key.label())
+                    .hide_label()
+                    .on_toggle(toggle)
+                    .build(k),
+            );
+        p.custom(key.label(), "", item);
     }
     p.finish()
 }
@@ -1559,10 +1527,10 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     let c = &s.services.config().thumbnails;
     let mut p = Panel::new(k, query);
 
-    p.section("Policy");
+    p.section("Previews");
     p.choice(
         "Show thumbnails",
-        "Shared freedesktop cache, then built-in decoders.",
+        "Small previews in place of file icons. Local skips network folders.",
         SegmentedControl::new(
             &["Never", "Local", "All"],
             Some(match c.policy {
@@ -1585,7 +1553,7 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "Video frames",
-        "Generate a still for video files.",
+        "Show a frame from each video.",
         c.show_video,
         |s: &mut Ui| {
             s.services
@@ -1594,7 +1562,7 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "PDF first page",
-        "Render the first page when poppler is installed.",
+        "Show the first page of each PDF.",
         c.show_pdf,
         |s: &mut Ui| {
             s.services
@@ -1615,34 +1583,19 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 .update_config(move |c| c.thumbnails.max_file_mib = value as u64);
         },
     );
-    p.custom(
+    let used = s
+        .settings
+        .as_ref()
+        .and_then(|state| state.cache_size)
+        .filter(|n| *n != u64::MAX)
+        .map(|n| format!("{} on disk", tally_core::entry::format_size(n)))
+        .unwrap_or_default();
+    p.action(
         "Thumbnail cache",
-        "Clear generated previews on disk.",
-        row()
-            .w_full()
-            .min_h(ROW_MIN_H)
-            .px(ROW_PX)
-            .py(ROW_PY)
-            .gap(ROW_GAP)
-            .items_center()
-            .child(
-                Button::new("Clear thumbnail cache")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Ui| cache_task(s, true))
-                    .build(k),
-            )
-            .child(
-                text(
-                    s.settings
-                        .as_ref()
-                        .and_then(|state| state.cache_size)
-                        .filter(|n| *n != u64::MAX)
-                        .map(|n| format!("{} on disk", tally_core::entry::format_size(n)))
-                        .unwrap_or_default(),
-                )
-                .font(description_style(k))
-                .color(k.c.text_muted),
-            ),
+        &used,
+        Button::new("Clear")
+            .help("Clear thumbnail cache")
+            .on_press(|s: &mut Ui| cache_task(s, true)),
     );
     p.finish()
 }
@@ -1920,8 +1873,8 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
 
     p.section("System");
     p.toggle(
-        "Agent IPC",
-        "Let scripts drive Tally over a local socket.",
+        "Control from other programs",
+        "Let scripts and other programs control Tally.",
         c.ipc,
         |s: &mut Ui| {
             s.services
@@ -1929,8 +1882,8 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         },
     );
     p.toggle(
-        "Follow symlinks in listings",
-        "Classify links by their target.",
+        "Follow links",
+        "Show links as the file or folder they point to.",
         c.follow_symlinks,
         |s: &mut Ui| {
             s.services
@@ -1950,10 +1903,10 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         },
     );
 
-    p.section("Workers");
+    p.section("Speed");
     p.slider(
         "listing-workers",
-        "Listing workers",
+        "Folders read at once",
         0.0,
         32.0,
         c.listing_workers as f32,
@@ -1967,7 +1920,7 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
     p.section("Logging");
     p.field(
         "Log level",
-        "Journal priority under systemd. Empty means info.",
+        "How much Tally writes to the system log.",
         el().key("settings-log-level").w_full().child(
             TextInput::new(&settings.log_level)
                 .width(None)
@@ -1983,30 +1936,10 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
                 .build(k),
         ),
     );
-    p.custom(
-        "Configuration file",
-        "Open the folder holding config.toml.",
-        row()
-            .w_full()
-            .min_h(ROW_MIN_H)
-            .px(ROW_PX)
-            .py(ROW_PY)
-            .gap(ROW_GAP)
-            .items_center()
-            .child(
-                Button::new("Open config.toml")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(crate::actions::open_config_folder)
-                    .build(k),
-            )
-            .child(
-                text(crate::diagnostics::shown_path(&s.services.config_path()))
-                    .font(description_style(k))
-                    .color(k.c.text_muted)
-                    .wrap_anywhere()
-                    .grow(1.0)
-                    .min_w(0.0),
-            ),
+    p.action(
+        "Settings file",
+        &crate::diagnostics::shown_path(&s.services.config_path()),
+        Button::new("Open Folder").on_press(crate::actions::open_config_folder),
     );
     p.finish()
 }
@@ -2039,12 +1972,12 @@ fn row_text(k: &Kit, title: &str, description: &str) -> El {
                 .color(k.c.text_base)
                 .wrap(),
         )
-        .child(
+        .children((!description.is_empty()).then(|| {
             text(description.to_owned())
                 .font(description_style(k))
                 .color(k.c.text_muted)
-                .wrap(),
-        )
+                .wrap_anywhere()
+        }))
 }
 
 fn interface_stepper(k: &Kit, scale: f32) -> El {
@@ -2307,8 +2240,7 @@ fn assign_shortcut(
 }
 
 fn column_order(config: &Config) -> Vec<SortKey> {
-    const ALL: [SortKey; 11] = [
-        SortKey::Name,
+    const ALL: [SortKey; 10] = [
         SortKey::Type,
         SortKey::Size,
         SortKey::Modified,
@@ -2335,11 +2267,14 @@ fn move_column(ui: &mut Ui, key: SortKey, delta: isize) {
         let Some(position) = order.iter().position(|entry| *entry == key) else {
             return;
         };
-        let target = position as isize + delta;
-        if target < 0 || target >= order.len() as isize {
+        let Some(target) = position
+            .checked_add_signed(delta)
+            .filter(|target| *target < order.len())
+        else {
             return;
-        }
-        order.swap(position, target as usize);
+        };
+        order.swap(position, target);
+        order.insert(0, SortKey::Name);
         config.columns.order = order;
     });
 }
@@ -2402,6 +2337,22 @@ impl<'a> Panel<'a> {
         if let Some(row_key) = self.admit(title, "") {
             let row = slider_row(self.k, key, title, min, max, value, unit, on_change);
             self.push_row(row_key, row);
+        }
+    }
+
+    fn action(&mut self, title: &str, description: &str, button: Button) {
+        if let Some(key) = self.admit(title, description) {
+            let button = button.variant(ButtonVariant::Neutral).build(self.k);
+            let row = row()
+                .w_full()
+                .min_h(ROW_MIN_H)
+                .px(ROW_PX)
+                .py(ROW_PY)
+                .gap(ROW_GAP)
+                .items_center()
+                .child(row_text(self.k, title, description))
+                .child(button);
+            self.push_row(key, row);
         }
     }
 

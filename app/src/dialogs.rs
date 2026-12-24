@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use crate::lucide;
 use rune::{Cx, El, Key, KeyEvent, ScrollSpec, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Callout, Checkbox, CodeView, ControlSize, DescriptionList, Dialog,
-    Divider, Kit, ListRow, SegmentedControl, TextInput,
+    Button, ButtonVariant, Callout, Checkbox, ControlSize, DescriptionList, Dialog, Divider, Kit,
+    ListRow, SegmentedControl, TextInput,
 };
 use rune_theme_opencode::file_icons;
 
@@ -29,7 +29,6 @@ const SECTION_GAP: f32 = 16.0;
 const HEADER_ICON: f32 = 40.0;
 const APP_ICON: f32 = 24.0;
 const LIST_MAX_HEIGHT: f32 = 312.0;
-const PROMPT_MAX_HEIGHT: f32 = 180.0;
 const ERROR_ITEMS_MAX_HEIGHT: f32 = 148.0;
 const COPIED_DURATION_SECS: f64 = 2.5;
 const LABEL_WIDTH: f32 = 96.0;
@@ -202,15 +201,7 @@ fn checked(k: &Kit, label: &str, problem: Option<&str>, control: El) -> El {
 }
 
 fn labeled(k: &Kit, label: &str, child: El) -> El {
-    col()
-        .w_full()
-        .gap(GAP_LABEL)
-        .child(
-            text(label.to_owned())
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
-        )
-        .child(child)
+    checked(k, label, None, child)
 }
 
 fn checkbox_label(
@@ -330,6 +321,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             action,
         } => {
             let input = TextInput::new(edit)
+                .width(None)
                 .secure()
                 .label("Archive password")
                 .placeholder("Password")
@@ -369,9 +361,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             let waiting = s.services.removal_waiting(&drive.device);
             let drive = drive.clone();
             let mut content = body().child(body_text(k, drive.name.clone()));
-            if let Some(mountpoint) = &drive.mountpoint {
-                content = content.child(muted_text(k, crate::diagnostics::shown_path(mountpoint)));
-            }
             if waiting || busy {
                 content = content.child(
                     Callout::warning()
@@ -678,17 +667,6 @@ fn error_details(
     }
 
     let prompt = report.prompt();
-    let prompt_box = CodeView::new(&prompt)
-        .label("Diagnostic prompt")
-        .line_numbers(false)
-        .wrap_anywhere(true)
-        .max_height(PROMPT_MAX_HEIGHT)
-        .padding(GAP, GAP_TIGHT)
-        .scroll_bar(true)
-        .build(k)
-        .key("error-prompt-preview");
-    content = content.child(labeled(k, "Diagnostic prompt", prompt_box));
-
     if let Some(err) = copy_error {
         content = content.child(
             Callout::danger()
@@ -700,9 +678,8 @@ fn error_details(
 
     let copied = copy_state.is_copied();
     let copy_button = {
-        let mut btn = Button::new(if copied { "Copied" } else { "Copy Prompt" })
+        let mut btn = Button::new(if copied { "Copied" } else { "Copy Details" })
             .variant(ButtonVariant::Submit)
-            .help("Copy the sanitized diagnostic prompt to the clipboard")
             .on_press(move |_: &mut Ui, tx: &mut rune::Tx| {
                 tx.copy_then(prompt.clone(), |s: &mut Ui, result, tx| {
                     if let Some(DialogState::ErrorDetails {
@@ -941,7 +918,7 @@ fn properties(
     }
     if let Some(info) = info {
         if let (Some(w), Some(h)) = (info.width, info.height) {
-            general = general.item("Dimensions", format!("{w} × {h} px"));
+            general = general.item("Dimensions", format!("{w} × {h}"));
         }
         if let Some(pages) = info.pages {
             general = general.item("Pages", pages.to_string());
@@ -954,12 +931,8 @@ fn properties(
         }
     }
     let pane = s.pane();
-    general = if pane.location.is_trash() {
-        let (place, folder) = crate::preview::location_fact(pane, entry);
-        general.item_el(place, path_value(k, std::path::Path::new(&folder)))
-    } else {
-        general.item_el("Location", path_value(k, &entry.path()))
-    };
+    let (place, folder) = crate::preview::location_fact(pane, entry);
+    general = general.item_el(place, path_value(k, std::path::Path::new(&folder)));
     if let Some(target) = &entry.link_target() {
         general = general.item_el("Link target", path_value(k, target));
     }
@@ -977,7 +950,8 @@ fn properties(
             "Permissions",
             format!("{} ({:o})", entry.permissions(), entry.mode & 0o777),
         )
-        .item("Owner", format!("{}:{}", entry.owner(), entry.group()));
+        .item("Owner", entry.owner())
+        .item("Group", entry.group());
 
     let content = col()
         .w_full()
@@ -1049,7 +1023,7 @@ fn properties_header(k: &Kit, icon: El, name: &str, kind: String) -> El {
 
 fn path_value(k: &Kit, path: &std::path::Path) -> El {
     text(path.display().to_string())
-        .font(k.ty.mono)
+        .font(k.ty.ui)
         .color(k.c.text_base)
         .wrap()
         .wrap_anywhere()
@@ -1092,6 +1066,9 @@ fn conflict_dialog(
     let content = body()
         .child(
             row()
+                .key("conflict-item")
+                .focusable(true)
+                .autofocus()
                 .w_full()
                 .gap(GAP)
                 .items_center()
@@ -1113,7 +1090,7 @@ fn conflict_dialog(
                                 .truncate_middle(),
                         )
                         .child(
-                            text(format!("already in {dest}"))
+                            text(format!("Already in {dest}"))
                                 .font(k.ty.text_small)
                                 .color(k.c.text_muted)
                                 .truncate_middle(),
@@ -1294,7 +1271,9 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         Compression::None => 3,
     };
     let mut content = body()
-        .child(
+        .child(labeled(
+            k,
+            "Name",
             TextInput::new(name)
                 .width(None)
                 .label("Name")
@@ -1307,7 +1286,7 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .on_submit(|s: &mut Ui, _| actions::confirm_compress(s))
                 .build(k)
                 .key(FIELD_KEY),
-        )
+        ))
         .child(labeled(
             k,
             "Format",
@@ -1361,28 +1340,29 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .build(k),
         ));
     if *format == ArchiveFormat::SevenZip {
-        content = content.child(
+        content = content.child(labeled(
+            k,
+            "Password",
             TextInput::new(password)
                 .width(None)
                 .secure()
                 .label("Password")
-                .placeholder("Password (optional)")
+                .placeholder("Optional")
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::Compress { password, .. }) => password,
                     _ => stray(&mut s.stray),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_compress(s))
                 .build(k),
-        );
+        ));
     }
     if let Some(error) = error {
         content = content.child(error_callout(k, error));
     }
     base("compress", "Compress", WIDTH_WIDE)
-        .description(if sources.len() == 1 {
-            "1 item".to_owned()
-        } else {
-            format!("{} items", sources.len())
+        .description(match sources.as_slice() {
+            [only] => file_name(only),
+            many => format!("{} items", many.len()),
         })
         .child(content)
         .footer(confirm_footer(
@@ -1401,6 +1381,7 @@ fn extract_to(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         return;
     };
     let input = TextInput::new(path)
+        .width(None)
         .label("Folder")
         .autofocus()
         .select_all_on_focus(true)
@@ -1413,7 +1394,7 @@ fn extract_to(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         .key(FIELD_KEY);
     base("extract-to", "Extract", WIDTH_WIDE)
         .description(file_name(archive))
-        .child(body().child(input))
+        .child(body().child(labeled(k, "Folder", input)))
         .footer(confirm_footer(
             k,
             "Extract",
@@ -1431,6 +1412,7 @@ fn unlock(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     };
     let mut content = body().child(
         TextInput::new(edit)
+            .width(None)
             .secure()
             .label("Passphrase")
             .placeholder("Passphrase")
@@ -1549,19 +1531,20 @@ fn app_icon_el(s: &Ui, name: Option<&str>) -> El {
         }
     }
     el().size(APP_ICON, APP_ICON)
-        .child(rune::icon(&lucide::SQUARE_TERMINAL, APP_ICON - 4.0))
+        .child(rune::icon(&lucide::APP_WINDOW, APP_ICON - 4.0))
 }
 
 fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let k = crate::view::kit_for(s, cx);
-    if !matches!(s.dialog, Some(DialogState::OpenWith { .. })) {
+    let Some(DialogState::OpenWith { paths }) = &s.dialog else {
         return;
-    }
+    };
     let apps = filtered_apps(s);
     let selected = s.open_with_selected.min(apps.len().saturating_sub(1));
 
     let active = apps.get(selected).map(app_row_key);
     let search = TextInput::new(&s.open_with_filter)
+        .width(None)
         .label("Search applications")
         .placeholder("Search applications")
         .leading_icon(&lucide::SEARCH)
@@ -1592,9 +1575,6 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 s.open_with_selected = index;
                 tx.focus(OPEN_WITH_SEARCH, false);
             });
-        if let Some(comment) = app.comment.as_ref().filter(|c| **c != app.name) {
-            item = item.description(comment.clone());
-        }
         if is_default {
             item = item
                 .trailing_accessory(text("Default").font(k.ty.text_xsmall).color(k.c.text_faint));
@@ -1634,6 +1614,10 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         open_selected,
     );
     base("open-with", "Open With", WIDTH_WIDE)
+        .description(match paths.as_slice() {
+            [only] => file_name(only),
+            many => format!("{} items", many.len()),
+        })
         .child(body().child(search).child(list))
         .footer(footer(vec![
             Button::new("Cancel")
@@ -1672,7 +1656,7 @@ fn scripts(
             rows = rows.child(
                 ListRow::new(label.clone())
                     .key(format!("script-{label}"))
-                    .leading(rune::icon(&lucide::SQUARE_TERMINAL, APP_ICON - 4.0))
+                    .leading(rune::icon(&lucide::FILE_CODE, APP_ICON - 4.0))
                     .on_press(move |s: &mut Ui| {
                         actions::run_custom_script(s, script.clone(), paths.clone());
                         s.dialog = None;

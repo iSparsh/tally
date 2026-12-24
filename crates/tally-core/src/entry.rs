@@ -616,6 +616,9 @@ fn plain_label(entry: &Entry) -> Option<String> {
             LinkState::Inaccessible => "Inaccessible link",
             _ => "Symbolic link",
         },
+        EntryKind::File if entry.name.ends_with(crate::operations::draft::PART_SUFFIX) => {
+            "Unfinished file"
+        }
         EntryKind::File | EntryKind::Other => return None,
     };
     Some(label.into())
@@ -818,7 +821,7 @@ impl GroupKey {
         match self {
             GroupKey::None => "None",
             GroupKey::Type => "Type",
-            GroupKey::Modified => "Date Modified",
+            GroupKey::Modified => "Modified",
         }
     }
 }

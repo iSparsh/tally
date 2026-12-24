@@ -11,6 +11,7 @@ use tally_core::location::Location;
 use tally_core::mounts::Drive;
 
 use crate::actions;
+use crate::icons;
 use crate::state::{FocusArea, Ui};
 
 const DISCLOSURE_SIZE: f32 = 12.0;
@@ -29,14 +30,6 @@ pub struct Menus {
     pub display_open: bool,
     pub sort_sub_open: bool,
     pub group_sub_open: bool,
-}
-
-pub fn view_icon(view: tally_core::config::ViewMode) -> &'static Icon {
-    match view {
-        tally_core::config::ViewMode::Grid => &lucide::LAYOUT_GRID,
-        tally_core::config::ViewMode::List => &lucide::LIST,
-        tally_core::config::ViewMode::Miller => &lucide::COLUMNS_3,
-    }
 }
 
 fn menu_padding(s: &Ui) -> f32 {
@@ -92,74 +85,13 @@ impl CommandShortcut for MenuItem {
     }
 }
 
-fn menu_icon(label: &str) -> Option<&'static Icon> {
-    Some(match label {
-        "Mount" => &lucide::CORNER_DOWN_LEFT,
-        "Browse Archive" => &lucide::ARCHIVE,
-        "Unlock" => &lucide::LOCK,
-        "Quick Look" => &lucide::EYE,
-        "Open With…" => &lucide::APP_WINDOW,
-        "Show in Containing Folder" => &lucide::FOLDER,
-        "Cut" => &lucide::SCISSORS,
-        "Copy" => &lucide::COPY,
-        "Copy Path" => &lucide::CLIPBOARD,
-        "Copy Name" => &lucide::TYPE,
-        "Copy URI" => &lucide::GLOBE,
-        "Paste" => &lucide::ARROW_DOWN_TO_LINE,
-        "Rename" => &lucide::PENCIL_LINE,
-        "Create Link" => &lucide::LINK,
-        "Run as Program" => &lucide::CODE,
-        "Run in Terminal" | "Open Terminal Here" => &lucide::SQUARE_TERMINAL,
-        "Extract Here" | "Extract All Here" => &lucide::DOWNLOAD,
-        "Extract To…" | "Extract All To…" => &lucide::ARROW_UP_RIGHT,
-        "Compress…" => &lucide::ARCHIVE,
-        "Move to Trash" | "Empty Trash" => &lucide::TRASH_2,
-        "Delete Permanently" => &lucide::TRASH_2,
-        "Restore" => &lucide::UNDO_2,
-        "Properties" => &lucide::INFO,
-        "New tab" | "Open in New Tab" => &lucide::PLUS,
-        "Split view" | "Open in Split View" | "Split View" => &lucide::COLUMNS_2,
-        "Unsplit" => &lucide::SQUARE,
-        "Swap Panes" => &lucide::ARROW_LEFT_RIGHT,
-        "Move Right Pane to New Tab" => &lucide::PLUS,
-        "Move to New Window" => &lucide::SQUARE_ARROW_OUT_UP_RIGHT,
-        "Close Tab" | "Cancel Removal" => &lucide::X,
-        "New window" | "Open in New Window" => &lucide::SQUARE_ARROW_OUT_UP_RIGHT,
-        "Pin to Sidebar" | "Unpin from Sidebar" => &lucide::PANEL_LEFT,
-        "Remove from Recent" => &lucide::X,
-        "Clear Recent…" => &lucide::ROTATE_CCW,
-        "Unmount" => &lucide::X,
-        "Disconnect" => &lucide::X,
-        "Eject" => &lucide::EJECT,
-        "New Folder" => &lucide::FOLDER_PLUS,
-        "New File" => &lucide::FILE_TEXT,
-        "Select All" => &lucide::LIST_CHECKS,
-        "Refresh" => &lucide::REFRESH_CW,
-        "Grid" => &lucide::LAYOUT_GRID,
-        "List" => &lucide::LIST,
-        "Columns" => &lucide::COLUMNS_3,
-        "Sort by" => &lucide::ARROW_UP_DOWN,
-        "Group by" => &lucide::GROUP,
-        "Folders first" => &lucide::FOLDER,
-        "Hidden last" => &lucide::EYE_OFF,
-        "Show hidden files" => &lucide::EYE,
-        "Show preview" => &lucide::PANEL_RIGHT,
-        "Search files…" => &lucide::SEARCH,
-        "Go to location…" => &lucide::FOLDER,
-        "Scripts…" => &lucide::FILE_CODE,
-        "Settings" => &lucide::SETTINGS,
-        "Keyboard shortcuts" => &lucide::KEYBOARD,
-        "Command palette" => &lucide::SQUARE_CHEVRON_RIGHT,
-        "Undo" => &lucide::UNDO_2,
-        "Redo" => &lucide::REDO_2,
-        "Quit Tally" => &lucide::X,
-        _ => return None,
-    })
-}
-
 fn icon_spacer(k: &Kit) -> El {
     let size = k.text_size(MENU_ICON_SIZE);
     el().size(size, size)
+}
+
+fn with_icon(item: MenuItem, icons_on: bool, icon: &'static Icon) -> MenuItem {
+    if icons_on { item.icon(icon) } else { item }
 }
 
 fn menu_item(k: &Kit, icons_on: bool, label: impl Into<String>) -> MenuItem {
@@ -168,10 +100,14 @@ fn menu_item(k: &Kit, icons_on: bool, label: impl Into<String>) -> MenuItem {
     if !icons_on {
         return item;
     }
-    match menu_icon(&label) {
+    match icons::action(&label) {
         Some(icon) => item.icon(icon),
         None => item.lead(icon_spacer(k)),
     }
+}
+
+fn sort_item(icons_on: bool, key: SortKey) -> MenuItem {
+    with_icon(MenuItem::new(key.label()), icons_on, icons::field(key))
 }
 
 pub struct ContextMenuState {
@@ -189,7 +125,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
     let icon = if beside_switch {
         &lucide::ARROW_UP_DOWN
     } else {
-        view_icon(pane.view)
+        icons::view(pane.view)
     };
     let toggle = |s: &mut Ui| {
         if s.menus.display_open {
@@ -271,7 +207,8 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
         } else {
             None
         };
-        let mut item = MenuItem::new(crate::browser::column_label(pane, key))
+        let label = crate::browser::column_label(pane, key);
+        let mut item = with_icon(MenuItem::new(label), icons_on, icons::field(key))
             .checked(checked)
             .on_select_tx(move |s: &mut Ui, tx| {
                 actions::sort_by(s, key);
@@ -286,12 +223,12 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
     menu = menu
         .separator()
         .item(
-            menu_item(k, icons_on, "Sort by")
+            menu_item(k, icons_on, "Sort By")
                 .submenu(sort_entries, sort_open)
                 .on_submenu(|s: &mut Ui, open| s.menus.sort_sub_open = open),
         )
         .item(
-            menu_item(k, icons_on, "Folders first")
+            menu_item(k, icons_on, "Folders First")
                 .checked(pane.sort.directories_first)
                 .on_select(|s: &mut Ui| {
                     let value = !s.pane().sort.directories_first;
@@ -302,7 +239,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
                 }),
         )
         .item(
-            menu_item(k, icons_on, "Hidden last")
+            menu_item(k, icons_on, "Hidden Last")
                 .checked(pane.sort.hidden_last)
                 .on_select(|s: &mut Ui| {
                     let value = !s.pane().sort.hidden_last;
@@ -315,7 +252,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
     let mut group_entries = Vec::new();
     for key in [GroupKey::None, GroupKey::Type, GroupKey::Modified] {
         group_entries.push(MenuEntry::item(
-            MenuItem::new(key.label())
+            with_icon(MenuItem::new(key.label()), icons_on, icons::group(key))
                 .checked(pane.group == key)
                 .on_select_tx(move |s: &mut Ui, tx| {
                     actions::set_group(s, key);
@@ -325,14 +262,14 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
     }
     let group_open = s.menus.group_sub_open;
     menu = menu.item(
-        menu_item(k, icons_on, "Group by")
+        menu_item(k, icons_on, "Group By")
             .submenu(group_entries, group_open)
             .on_submenu(|s: &mut Ui, open| s.menus.group_sub_open = open),
     );
     menu = menu
         .separator()
         .item(
-            menu_item(k, icons_on, "Show hidden files")
+            menu_item(k, icons_on, "Show Hidden Files")
                 .command_shortcut(s, "hidden")
                 .checked(pane.show_hidden)
                 .on_select(|s: &mut Ui| {
@@ -341,7 +278,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
                 }),
         )
         .item(
-            menu_item(k, icons_on, "Show preview")
+            menu_item(k, icons_on, "Show Preview")
                 .checked(s.preview_open)
                 .command_shortcut(s, "preview")
                 .on_select(|s: &mut Ui| {
@@ -378,7 +315,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.chooser.is_none() {
         menu = menu
             .item(
-                menu_item(k, icons_on, "New tab")
+                menu_item(k, icons_on, "New Tab")
                     .command_shortcut(s, "new-tab")
                     .on_select(|s: &mut Ui| {
                         let location = s.pane().location.clone();
@@ -387,7 +324,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                     }),
             )
             .item(
-                menu_item(k, icons_on, "New window")
+                menu_item(k, icons_on, "New Window")
                     .command_shortcut(s, "new-window")
                     .on_select(|s: &mut Ui| {
                         s.menus.main_open = false;
@@ -395,7 +332,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                     }),
             )
             .item(
-                menu_item(k, icons_on, "Split view")
+                menu_item(k, icons_on, "Split View")
                     .command_shortcut(s, "split")
                     .on_select(|s: &mut Ui| {
                         s.toggle_split();
@@ -406,7 +343,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     menu = menu
         .item(
-            menu_item(k, icons_on, "Search files…")
+            menu_item(k, icons_on, "Search Files")
                 .command_shortcut(s, "search")
                 .on_select(|s: &mut Ui| {
                     s.search_open = true;
@@ -416,7 +353,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            menu_item(k, icons_on, "Go to location…")
+            menu_item(k, icons_on, "Go to Folder…")
                 .command_shortcut(s, "goto")
                 .on_select(|s: &mut Ui| {
                     crate::palette::open_folders(s);
@@ -424,7 +361,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            menu_item(k, icons_on, "Command palette")
+            menu_item(k, icons_on, "Command Palette")
                 .command_shortcut(s, "palette")
                 .on_select(|s: &mut Ui| {
                     crate::palette::open(s);
@@ -458,7 +395,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            menu_item(k, icons_on, "Keyboard shortcuts")
+            menu_item(k, icons_on, "Keyboard Shortcuts")
                 .command_shortcut(s, "shortcuts")
                 .on_select(|s: &mut Ui| {
                     actions::show_settings(s, Some(7));
@@ -1216,7 +1153,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             )
             .group_label("Sort")
             .item(
-                menu_item(k, icons_on, "Name")
+                sort_item(icons_on, tally_core::entry::SortKey::Name)
                     .checked(s.pane().sorted_by(tally_core::entry::SortKey::Name))
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Name);
@@ -1224,7 +1161,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .item(
-                menu_item(k, icons_on, "Type")
+                sort_item(icons_on, tally_core::entry::SortKey::Type)
                     .checked(s.pane().sorted_by(tally_core::entry::SortKey::Type))
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Type);
@@ -1232,7 +1169,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .item(
-                menu_item(k, icons_on, "Size")
+                sort_item(icons_on, tally_core::entry::SortKey::Size)
                     .checked(s.pane().sorted_by(tally_core::entry::SortKey::Size))
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Size);
@@ -1240,7 +1177,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .item(
-                menu_item(k, icons_on, "Date Modified")
+                sort_item(icons_on, tally_core::entry::SortKey::Modified)
                     .checked(s.pane().sorted_by(tally_core::entry::SortKey::Modified))
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Modified);
@@ -1492,7 +1429,7 @@ mod tests {
                 rt.state.menus.sort_sub_open = true;
                 rt.frame(0.0);
 
-                for label in ["List", "Folders first", "Show hidden files", "Show preview"] {
+                for label in ["List", "Folders First", "Show Hidden Files", "Show Preview"] {
                     let item = rt
                         .elements()
                         .into_iter()

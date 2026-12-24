@@ -60,7 +60,7 @@ impl ErrorReport {
         let summary = if summary_raw.trim().is_empty() {
             title.clone()
         } else {
-            sanitize_inline(&summary_raw)
+            sentence_case(sanitize_inline(&summary_raw))
         };
         Self {
             title,

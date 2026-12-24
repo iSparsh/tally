@@ -23,8 +23,8 @@ const TOAST_LIMIT: usize = 4;
 const FOLDER_TREE_DEPTH: usize = 3;
 const FOLDER_TREE_LIMIT: usize = 900;
 const NOTICE_PATHS_SHOWN: usize = 3;
-const PIN_LABEL: &str = "Pin to sidebar";
-const UNPIN_LABEL: &str = "Unpin from sidebar";
+const PIN_LABEL: &str = "Pin to Sidebar";
+const UNPIN_LABEL: &str = "Unpin from Sidebar";
 const ARCHIVE_FIXED: &[&str] = &["cut", "rename", "trash", "delete"];
 const STRAY_BYTE: u32 = 0x10_FE00;
 const TRASH_FIXED: &[&str] = &[
@@ -2942,13 +2942,13 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "up",
-        label: "Parent folder",
+        label: "Parent Folder",
         category: "Navigation",
         shortcut: "Alt+Up",
     },
     Command {
         id: "home",
-        label: "Home folder",
+        label: "Home Folder",
         category: "Navigation",
         shortcut: "Alt+Home",
     },
@@ -2960,67 +2960,67 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "goto",
-        label: "Jump to folder",
+        label: "Go to Folder…",
         category: "Navigation",
         shortcut: "Ctrl+Shift+P",
     },
     Command {
         id: "search",
-        label: "Search files",
+        label: "Search Files",
         category: "Navigation",
         shortcut: "Ctrl+F",
     },
     Command {
         id: "edit-location",
-        label: "Edit location",
+        label: "Edit Location",
         category: "Navigation",
         shortcut: "Ctrl+L",
     },
     Command {
         id: "new-tab",
-        label: "New tab",
+        label: "New Tab",
         category: "Tabs",
         shortcut: "Ctrl+T",
     },
     Command {
         id: "close-tab",
-        label: "Close tab",
+        label: "Close Tab",
         category: "Tabs",
         shortcut: "Ctrl+W",
     },
     Command {
         id: "next-tab",
-        label: "Next tab",
+        label: "Next Tab",
         category: "Tabs",
         shortcut: "Ctrl+Tab",
     },
     Command {
         id: "previous-tab",
-        label: "Previous tab",
+        label: "Previous Tab",
         category: "Tabs",
         shortcut: "Ctrl+Shift+Tab",
     },
     Command {
         id: "split",
-        label: "Toggle split view",
+        label: "Split View",
         category: "Tabs",
         shortcut: "F3",
     },
     Command {
         id: "close-pane",
-        label: "Close pane",
+        label: "Close Pane",
         category: "Tabs",
         shortcut: "Ctrl+Alt+W",
     },
     Command {
         id: "switch-pane",
-        label: "Switch pane",
+        label: "Switch Pane",
         category: "Tabs",
         shortcut: "F6",
     },
     Command {
         id: "new-window",
-        label: "New window",
+        label: "New Window",
         category: "Windows",
         shortcut: "Ctrl+N",
     },
@@ -3038,13 +3038,13 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "open-with",
-        label: "Open with…",
+        label: "Open With…",
         category: "Files",
         shortcut: "",
     },
     Command {
         id: "open-terminal",
-        label: "Open terminal here",
+        label: "Open Terminal Here",
         category: "Files",
         shortcut: "F4",
     },
@@ -3062,13 +3062,13 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "new-folder",
-        label: "New folder",
+        label: "New Folder",
         category: "Files",
         shortcut: "Ctrl+Shift+N",
     },
     Command {
         id: "new-file",
-        label: "New file",
+        label: "New File",
         category: "Files",
         shortcut: "Ctrl+Alt+N",
     },
@@ -3098,7 +3098,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "delete",
-        label: "Delete permanently",
+        label: "Delete Permanently",
         category: "Files",
         shortcut: "Shift+Delete",
     },
@@ -3122,103 +3122,103 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "extract-here",
-        label: "Extract here",
+        label: "Extract Here",
         category: "Archives",
         shortcut: "",
     },
     Command {
         id: "extract-to",
-        label: "Extract to…",
+        label: "Extract To…",
         category: "Archives",
         shortcut: "",
     },
     Command {
         id: "select-all",
-        label: "Select all",
+        label: "Select All",
         category: "Selection",
         shortcut: "Ctrl+A",
     },
     Command {
         id: "invert-selection",
-        label: "Invert selection",
+        label: "Invert Selection",
         category: "Selection",
         shortcut: "Ctrl+Shift+I",
     },
     Command {
         id: "clear-selection",
-        label: "Clear selection",
+        label: "Clear Selection",
         category: "Selection",
         shortcut: "Escape",
     },
     Command {
         id: "hidden",
-        label: "Show hidden files",
+        label: "Show Hidden Files",
         category: "View",
         shortcut: "Ctrl+H",
     },
     Command {
         id: "grid",
-        label: "Grid view",
+        label: "Grid View",
         category: "View",
         shortcut: "Ctrl+1",
     },
     Command {
         id: "list",
-        label: "List view",
+        label: "List View",
         category: "View",
         shortcut: "Ctrl+2",
     },
     Command {
         id: "miller",
-        label: "Columns view",
+        label: "Columns View",
         category: "View",
         shortcut: "Ctrl+3",
     },
     Command {
         id: "zoom-in",
-        label: "Larger icons",
+        label: "Larger Icons",
         category: "View",
         shortcut: "Ctrl+Plus",
     },
     Command {
         id: "zoom-out",
-        label: "Smaller icons",
+        label: "Smaller Icons",
         category: "View",
         shortcut: "Ctrl+Minus",
     },
     Command {
         id: "zoom-reset",
-        label: "Default icon size",
+        label: "Default Icon Size",
         category: "View",
         shortcut: "Ctrl+0",
     },
     Command {
         id: "interface-larger",
-        label: "Larger interface",
+        label: "Larger Interface",
         category: "View",
         shortcut: "Ctrl+Alt+Plus",
     },
     Command {
         id: "interface-smaller",
-        label: "Smaller interface",
+        label: "Smaller Interface",
         category: "View",
         shortcut: "Ctrl+Alt+Minus",
     },
     Command {
         id: "interface-reset",
-        label: "Default interface size",
+        label: "Default Interface Size",
         category: "View",
         shortcut: "Ctrl+Alt+0",
     },
     Command {
         id: "sidebar",
-        label: "Toggle sidebar",
+        label: "Show Sidebar",
         category: "View",
         shortcut: "F9",
     },
     Command {
         id: "preview",
-        label: "Toggle preview",
+        label: "Show Preview",
         category: "View",
         shortcut: "F8",
     },
@@ -3242,13 +3242,13 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "shortcuts",
-        label: "Keyboard shortcuts",
+        label: "Keyboard Shortcuts",
         category: "App",
         shortcut: "F1",
     },
     Command {
         id: "palette",
-        label: "Command palette",
+        label: "Command Palette",
         category: "App",
         shortcut: "Ctrl+P",
     },
@@ -3803,7 +3803,7 @@ mod tests {
         let item = rt
             .elements()
             .into_iter()
-            .find(|e| e.label.as_deref() == Some(label) || e.text.as_deref() == Some(label))
+            .find(|e| e.role == "menuitem" && e.label.as_deref() == Some(label))
             .unwrap_or_else(|| panic!("{label} is in the menu"));
         let _ = rt.try_click(&item.path);
         rt.frame(0.1);
@@ -3823,8 +3823,8 @@ mod tests {
         rt.frame(0.0);
         rt.elements()
             .into_iter()
-            .find(|e| e.label.as_deref() == Some("New folder"))
-            .expect("toolbar has a New folder button")
+            .find(|e| e.label.as_deref() == Some("New Folder"))
+            .expect("toolbar has a New Folder button")
             .focusable
     }
 

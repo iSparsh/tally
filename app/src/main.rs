@@ -24,6 +24,7 @@ mod drag_card;
 #[cfg(test)]
 mod fuzz;
 mod glance;
+mod icons;
 mod ipc;
 #[cfg(test)]
 mod isolated_test;

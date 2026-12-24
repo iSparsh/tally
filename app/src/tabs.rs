@@ -129,7 +129,7 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
     let add = IconButton::new(&lucide::PLUS)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .help("New tab")
+        .help("New Tab")
         .shortcut("Ctrl+T")
         .on_press(|s: &mut Ui| {
             let location = s.pane().location.clone();
@@ -487,7 +487,7 @@ pub fn pane_close(k: &Kit, index: usize) -> El {
     IconButton::new(&lucide::X)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .help("Close pane")
+        .help("Close Pane")
         .shortcut("Ctrl+Alt+W")
         .on_press(move |s: &mut Ui| s.close_pane(s.active_tab, index))
         .build(k)
