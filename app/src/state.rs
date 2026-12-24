@@ -1018,13 +1018,16 @@ impl Pane {
     }
 
     pub fn move_cursor(&mut self, delta: isize, how: CursorMove) {
+        let last = self.shown.order.len().saturating_sub(1);
         let current = self
             .cursor
             .as_ref()
-            .and_then(|path| self.visible_place(path))
-            .unwrap_or(0);
-        let last = self.shown.order.len().saturating_sub(1);
-        let next = current.saturating_add_signed(delta).min(last);
+            .and_then(|path| self.visible_place(path));
+        let next = match current {
+            Some(current) => current.saturating_add_signed(delta).min(last),
+            None if delta >= isize::MAX / 4 => last,
+            None => 0,
+        };
         let Some(path) = self.nth_visible(next).map(|i| self.entries[i].path()) else {
             return;
         };
