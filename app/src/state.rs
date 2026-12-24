@@ -122,6 +122,7 @@ pub struct SearchView {
     pub generation: u64,
     pub loading: bool,
     pub interrupted: bool,
+    pub sort: Option<(SortKey, bool)>,
     pub kept: Option<Kept>,
 }
 
@@ -705,12 +706,31 @@ impl Pane {
         self.loading && self.shown.rows.is_empty()
     }
 
+    pub fn sorting(&self) -> Option<Sort> {
+        let Some(search) = &self.search else {
+            return Some(self.sort);
+        };
+        search.sort.map(|(key, descending)| Sort {
+            key,
+            descending,
+            ..self.sort
+        })
+    }
+
+    pub fn sorted_by(&self, key: SortKey) -> bool {
+        self.sorting().is_some_and(|sort| sort.key == key)
+    }
+
     pub fn how(&self) -> Arrange {
+        let (filter, group) = match self.search {
+            Some(_) => (None, GroupKey::None),
+            None => (self.filter.clone(), self.group),
+        };
         Arrange {
-            filter: self.filter.clone(),
-            sort: self.sort,
-            group: self.group,
-            ranked: self.search.is_some(),
+            filter,
+            sort: self.sorting().unwrap_or(self.sort),
+            group,
+            ranked: self.sorting().is_none(),
         }
     }
 
@@ -835,6 +855,9 @@ impl Pane {
 
     pub fn show_found(&mut self, entries: Arc<Entries>, shown: Arrangement) {
         self.replace_entries(entries, Arc::new(shown));
+        if self.sorting().is_some() {
+            self.rebuild_rows();
+        }
         if self.mark_kept() {
             return self.retain_shown();
         }
@@ -981,7 +1004,7 @@ impl Pane {
     }
 
     pub fn sorts_by_size(&self) -> bool {
-        matches!(self.sort.key, SortKey::Size | SortKey::Items)
+        self.sorted_by(SortKey::Size) || self.sorted_by(SortKey::Items)
     }
 
     pub fn reorder_when_needed(&mut self) {

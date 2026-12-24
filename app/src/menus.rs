@@ -261,9 +261,9 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
         SortKey::Location,
         SortKey::Items,
     ] {
-        let checked = pane.sort.key == key;
+        let checked = pane.sorted_by(key);
         let badge = if checked {
-            Some(if pane.sort.descending {
+            Some(if pane.sorting().is_some_and(|sort| sort.descending) {
                 "Descending".to_string()
             } else {
                 "Ascending".to_string()
@@ -1218,7 +1218,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             .group_label("Sort")
             .item(
                 menu_item(k, icons_on, "Name")
-                    .checked(s.pane().sort.key == tally_core::entry::SortKey::Name)
+                    .checked(s.pane().sorted_by(tally_core::entry::SortKey::Name))
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Name);
                         s.context_menu = None;
@@ -1226,7 +1226,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             )
             .item(
                 menu_item(k, icons_on, "Type")
-                    .checked(s.pane().sort.key == tally_core::entry::SortKey::Type)
+                    .checked(s.pane().sorted_by(tally_core::entry::SortKey::Type))
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Type);
                         s.context_menu = None;
@@ -1234,7 +1234,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             )
             .item(
                 menu_item(k, icons_on, "Size")
-                    .checked(s.pane().sort.key == tally_core::entry::SortKey::Size)
+                    .checked(s.pane().sorted_by(tally_core::entry::SortKey::Size))
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Size);
                         s.context_menu = None;
@@ -1242,7 +1242,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             )
             .item(
                 menu_item(k, icons_on, "Date Modified")
-                    .checked(s.pane().sort.key == tally_core::entry::SortKey::Modified)
+                    .checked(s.pane().sorted_by(tally_core::entry::SortKey::Modified))
                     .on_select(|s: &mut Ui| {
                         actions::sort_by(s, tally_core::entry::SortKey::Modified);
                         s.context_menu = None;

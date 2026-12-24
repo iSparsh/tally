@@ -2105,6 +2105,79 @@ pub(crate) mod tests {
                 .into_iter()
                 .find(|e| e.role == "option" && e.label.as_deref() == Some("d79"));
         assert!(row.is_some_and(|row| row.visible[3] >= row.rect[3] - 0.5));
+        let top = |f: &Fixture| {
+            let shown = |e: &rune::ElementInfo| {
+                e.label.as_deref().is_some_and(|name| name.starts_with('d'))
+                    && e.role == "option"
+                    && e.visible[3] >= e.rect[3] - 0.5
+            };
+            f.rt.elements().into_iter().find(shown).unwrap().label
+        };
+        let column = f.rt.state.pane().miller.len() - 2;
+        let scroll = format!("miller-{}-{column}-scroll", f.rt.state.pane().id);
+        f.rt.update(|_, tx| tx.scroll_to(scroll.as_str(), 0.0, 0.0));
+        for _ in 0..20 {
+            f.frame();
+        }
+        assert_eq!(top(&f).as_deref(), Some("d00"));
+        std::fs::create_dir(f.path("c")).unwrap();
+        f.set(Ui::reload_current);
+        until(&mut f, |s| {
+            s.pane().miller.iter().any(|c| c.entries.len() == 82)
+        });
+        for _ in 0..20 {
+            f.frame();
+        }
+        assert_eq!(top(&f).as_deref(), Some("d00"));
+    }
+
+    #[test]
+    fn search_results_sort_by_the_column_you_pick() {
+        let mut f = Fixture::new(&["other"]);
+        for (name, size) in [("f1", 30), ("f2", 10), ("f3", 20)] {
+            std::fs::write(f.path(name), "x".repeat(size)).unwrap();
+        }
+        let before = f.rt.state.pane().sort;
+        f.set(|s| {
+            s.search_edit.replace_text("f");
+            crate::actions::run_search(s);
+        });
+        let found = |s: &Ui| {
+            s.pane()
+                .search
+                .as_ref()
+                .is_some_and(|v| v.done && !v.loading)
+        };
+        until(&mut f, |s| found(s) && s.pane().entries.len() == 3);
+        let names = |f: &Fixture| {
+            let shown = f.rt.state.pane().visible_entries();
+            shown.map(|e| e.name.to_string()).collect::<Vec<_>>()
+        };
+        let size = tally_core::entry::SortKey::Size;
+        assert!(f.rt.state.pane().sorting().is_none());
+        f.set(|s| crate::actions::sort_by(s, size));
+        assert_eq!(names(&f), ["f2", "f3", "f1"]);
+        f.set(|s| crate::actions::sort_by(s, size));
+        assert_eq!(names(&f), ["f1", "f3", "f2"]);
+        f.set(crate::actions::run_search);
+        until(&mut f, |s| found(s) && s.pane().entries.len() == 3);
+        assert_eq!(names(&f), ["f1", "f3", "f2"]);
+        let modified = tally_core::entry::SortKey::Modified;
+        for (name, age) in [("f1", 10), ("f2", 30), ("f3", 20)] {
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            let file = std::fs::File::options()
+                .write(true)
+                .open(f.path(name))
+                .unwrap();
+            file.set_modified(time).unwrap();
+        }
+        f.set(crate::actions::run_search);
+        until(&mut f, |s| found(s) && s.pane().entries.len() == 3);
+        f.set(|s| crate::actions::sort_by(s, modified));
+        until(&mut f, |s| !s.pane().stale);
+        assert_eq!(names(&f), ["f2", "f3", "f1"]);
+        f.set(crate::actions::clear_search);
+        assert_eq!(f.rt.state.pane().sort, before);
     }
 
     #[test]

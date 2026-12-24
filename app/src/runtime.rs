@@ -277,12 +277,7 @@ fn handle_event(
                 if s.dialog.is_none() {
                     actions::ask_to_unlock(s, pane);
                 }
-                if s.find_pane(pane).is_some_and(|p| {
-                    matches!(
-                        p.sort.key,
-                        tally_core::entry::SortKey::Size | tally_core::entry::SortKey::Items
-                    )
-                }) {
+                if s.find_pane(pane).is_some_and(|p| p.sorts_by_size()) {
                     actions::ensure_sizes(s);
                 }
             } else if s.find_pane(pane).is_none() {

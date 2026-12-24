@@ -12,7 +12,7 @@ use rune_kit::{Kit, Spinner, TextInput};
 use rune_theme_opencode::file_icons;
 
 use tally_core::config::{Config, Density, IconTheme, ViewMode};
-use tally_core::entry::{Entry, GroupKey, SortKey, format_size, format_time};
+use tally_core::entry::{Entry, GroupKey, Sort, SortKey, format_size, format_time};
 use tally_core::listing::Entries;
 use tally_core::location::Location;
 
@@ -460,15 +460,7 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room:
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .fill(k.c.bg_base);
-    let name = header_cell(
-        pane.id,
-        "Name",
-        SortKey::Name,
-        pane.sort.key,
-        pane.sort.descending,
-        k,
-        true,
-    );
+    let name = header_cell(pane.id, "Name", SortKey::Name, pane.sorting(), k, true);
     let located = shows_location(pane);
     let spare = columns
         .iter()
@@ -494,8 +486,7 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room:
                 pane.id,
                 column_label(pane, key),
                 key,
-                pane.sort.key,
-                pane.sort.descending,
+                pane.sorting(),
                 k,
                 false,
             )))
@@ -565,12 +556,12 @@ fn header_cell(
     pane_id: u64,
     label: &str,
     key: SortKey,
-    current: SortKey,
-    descending: bool,
+    sort: Option<Sort>,
     k: &Kit,
     grow: bool,
 ) -> El {
-    let active = key == current;
+    let sort = sort.filter(|sort| sort.key == key);
+    let active = sort.is_some();
     let mut cell = row()
         .h_full()
         .items_center()
@@ -589,9 +580,9 @@ fn header_cell(
                     k.c.text_muted
                 }),
         );
-    if active {
+    if let Some(sort) = sort {
         cell = cell.child(
-            text(if descending { "↓" } else { "↑" })
+            text(if sort.descending { "↓" } else { "↑" })
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted),
         );
@@ -635,9 +626,17 @@ fn want_from(wanted: Option<&Sender<u32>>, entries: &Entries, index: usize) {
     }
 }
 
-fn miller_selected_key(pane: &Pane) -> Option<RowKey> {
-    let index = pane.shown.place_of(cursor_index(pane)?)?;
-    Some(RowKey::indexed('m', index))
+fn miller_row_key(pane: Option<&Pane>, column: usize, active: bool, row: usize) -> RowKey {
+    let place = pane.and_then(|pane| {
+        let index = miller_index(pane, column, active, row)?;
+        let entries = if active {
+            &pane.entries
+        } else {
+            &pane.miller.get(column)?.entries
+        };
+        entries.keys().get(index).map(|key| RowKey::entry(*key))
+    });
+    place.unwrap_or_else(|| RowKey::indexed('x', row))
 }
 
 fn list(
@@ -1667,12 +1666,16 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
             empty_state(pane, k).grow(1.0).min_h(0.0).px(LIST_INSET)
         } else {
             let selected_key = if active {
-                miller_selected_key(pane)
+                cursor_index(pane).map(|index| RowKey::entry(pane.entries.keys()[index]))
             } else {
                 column.and_then(|column| {
                     let index = column.entries.position(column.selection.as_ref()?)?;
-                    Some(RowKey::indexed('m', column.shown.place_of(index)?))
+                    Some(RowKey::entry(column.entries.keys()[index]))
                 })
+            };
+            let stamp = match column {
+                Some(column) if !active => column.shown.stamp(),
+                _ => pane.shown.stamp(),
             };
             let rows = col()
                 .key(format!("miller-{}-{index}-rows", pane.id))
@@ -1685,11 +1688,14 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                 .virtual_rows_key_with(
                     row_count,
                     height,
-                    |_s: &Ui, i, emit| emit(RowKey::indexed('m', i).as_str()),
+                    move |s: &Ui, i, emit| {
+                        let pane = s.find_pane(pane_id);
+                        emit(miller_row_key(pane, index, active, i).as_str());
+                    },
                     move |s: &Ui, i| miller_row(s, pane_id, index, i, k, icon_size, height),
                 )
                 .reveal_selected(!marqueeing)
-                .virtual_rows_version(row_count)
+                .virtual_rows_version(stamp)
                 .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
             let scroll_key = format!("miller-{}-{index}-scroll", pane.id);
             let viewport = cx.layout_size(&scroll_key).unwrap_or([width, 0.0]);

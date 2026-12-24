@@ -46,18 +46,22 @@ pub fn selected_paths(ui: &Ui) -> Vec<PathBuf> {
 }
 
 pub fn sort_by(ui: &mut Ui, key: SortKey) {
-    {
-        let pane = ui.pane_mut();
-        if pane.sort.key == key {
-            pane.sort.descending = !pane.sort.descending;
-        } else {
-            pane.sort.key = key;
-            pane.sort.descending = false;
-        }
-        pane.rebuild_rows();
+    let pane = ui.pane_mut();
+    let descending = pane
+        .sorting()
+        .is_some_and(|sort| sort.key == key && !sort.descending);
+    let searching = pane.search.is_some();
+    if let Some(search) = &mut pane.search {
+        search.sort = Some((key, descending));
+    } else {
+        pane.sort.key = key;
+        pane.sort.descending = descending;
     }
+    pane.rebuild_rows();
     ensure_sizes(ui);
-    persist_view(ui);
+    if !searching {
+        persist_view(ui);
+    }
     ui.update_window_info();
 }
 
@@ -66,8 +70,7 @@ pub fn ensure_sizes(ui: &mut Ui) {
     if !config.views.calculate_folder_sizes {
         return;
     }
-    let key = ui.pane().sort.key;
-    if key != SortKey::Size && key != SortKey::Items {
+    if !ui.pane().sorts_by_size() {
         return;
     }
     let (services, window, pane) = (ui.services.clone(), ui.id, ui.pane().id);
@@ -1522,7 +1525,9 @@ pub fn run_search(ui: &mut Ui) {
             .search
             .as_ref()
             .is_some_and(|search| search.interrupted);
+    let sort = pane.search.as_ref().and_then(|search| search.sort);
     pane.search = Some(crate::state::SearchView {
+        sort,
         scanned: 0,
         done: false,
         generation,
