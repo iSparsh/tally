@@ -53,6 +53,7 @@ const TOOL_STDOUT_BYTES: usize = 64 * 1024;
 const PDF_ERROR: &str = "Could not render this page";
 const BINARY_ERROR: &str = "This file looks binary and can't be shown as text";
 const PDF_PAGES_KEPT: usize = 4;
+const FACTS_KEPT: usize = 256;
 const TEXT_MAX_LINES: usize = 512;
 const PLAYHEAD_EVERY: Duration = Duration::from_millis(250);
 const VIDEO_MAX_W: f32 = 960.0;
@@ -149,6 +150,16 @@ fn facts_map() -> &'static Mutex<HashMap<PathBuf, Facts>> {
     FACTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn keep_facts(map: &mut HashMap<PathBuf, Facts>, path: PathBuf, facts: Facts) {
+    if map.len() >= FACTS_KEPT
+        && !map.contains_key(&path)
+        && let Some(oldest) = map.keys().next().cloned()
+    {
+        map.remove(&oldest);
+    }
+    map.insert(path, facts);
+}
+
 fn stamp_of(entry: &Entry) -> Stamp {
     Stamp {
         size: entry.size,
@@ -159,26 +170,27 @@ fn stamp_of(entry: &Entry) -> Stamp {
 fn facts_snapshot(entry: &Entry) -> Facts {
     let stamp = stamp_of(entry);
     let mut map = facts_map().lock();
-    match map.get(&entry.path()) {
-        Some(facts) if facts.stamp == stamp => facts.clone(),
-        _ => {
-            let facts = Facts::new(stamp);
-            map.insert(entry.path(), facts.clone());
-            facts
-        }
+    if let Some(facts) = map.get(&entry.path())
+        && facts.stamp == stamp
+    {
+        return facts.clone();
     }
+    let facts = Facts::new(stamp);
+    keep_facts(&mut map, entry.path(), facts.clone());
+    facts
 }
 
 fn update_facts(path: &Path, stamp: Stamp, f: impl FnOnce(&mut Facts)) {
     let mut map = facts_map().lock();
-    match map.get_mut(path) {
-        Some(facts) if facts.stamp == stamp => f(facts),
-        _ => {
-            let mut facts = Facts::new(stamp);
-            f(&mut facts);
-            map.insert(path.to_path_buf(), facts);
-        }
+    if let Some(facts) = map.get_mut(path)
+        && facts.stamp == stamp
+    {
+        f(facts);
+        return;
     }
+    let mut facts = Facts::new(stamp);
+    f(&mut facts);
+    keep_facts(&mut map, path.to_path_buf(), facts);
 }
 
 pub fn request_preview(ui: &mut Ui) {
