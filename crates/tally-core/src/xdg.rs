@@ -185,6 +185,9 @@ fn themed_names(icon: gio::Icon) -> Vec<String> {
 }
 
 pub fn matches_mime(mime: &str, pattern: &str) -> bool {
+    if mime.contains('\0') || pattern.contains('\0') {
+        return false;
+    }
     if let Some(prefix) = pattern.strip_suffix('*') {
         return mime.starts_with(prefix);
     }
@@ -203,6 +206,9 @@ pub fn known_mime_icons(mime: &str) -> Option<Arc<[String]>> {
 }
 
 pub fn mime_icons(mime: &str) -> Arc<[String]> {
+    if mime.contains('\0') {
+        return Arc::from([]);
+    }
     known_mime_icons(mime).unwrap_or_else(|| {
         let icons: Arc<[String]> = themed_names(gio::content_type_get_icon(mime)).into();
         MIME_ICONS
@@ -214,6 +220,9 @@ pub fn mime_icons(mime: &str) -> Arc<[String]> {
 }
 
 pub fn apps_for(mime: &str) -> Vec<AppEntry> {
+    if mime.contains('\0') {
+        return Vec::new();
+    }
     let mut apps: Vec<_> = gio::AppInfo::all_for_type(mime)
         .into_iter()
         .filter(|a| a.should_show())
@@ -232,17 +241,28 @@ pub fn apps_for(mime: &str) -> Vec<AppEntry> {
 }
 
 pub fn default_app(mime: &str) -> Option<String> {
+    if mime.contains('\0') {
+        return None;
+    }
     gio::AppInfo::default_for_type(mime, false)?
         .id()
         .map(|id| id.to_string())
 }
 
 pub fn filename_mime(path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    if path.as_os_str().as_bytes().contains(&0) {
+        return None;
+    }
     let (mime, uncertain) = gio::content_type_guess(Some(path), None);
     (!uncertain || gio::content_type_is_a(&mime, OGG_MIME)).then(|| mime.to_string())
 }
 
 pub fn detect_mime(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    if path.as_os_str().as_bytes().contains(&0) {
+        return "application/octet-stream".into();
+    }
     if path.is_dir() {
         return "inode/directory".into();
     }

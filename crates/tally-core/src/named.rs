@@ -15,7 +15,8 @@ pub fn child(folder: &gio::File, name: impl AsRef<Path>) -> Result<gio::File> {
 }
 
 pub fn name(info: &gio::FileInfo) -> Option<PathBuf> {
+    let named = info.attribute_type(gio::FILE_ATTRIBUTE_STANDARD_NAME)
+        == gio::FileAttributeType::ByteString;
     #[expect(clippy::disallowed_methods)]
-    info.has_attribute(gio::FILE_ATTRIBUTE_STANDARD_NAME)
-        .then(|| info.name())
+    named.then(|| info.name())
 }

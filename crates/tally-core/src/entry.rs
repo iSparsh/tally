@@ -369,7 +369,7 @@ impl Entry {
         entry.size = size;
         entry.modified = modified;
         entry.set_archive_index(Some(index));
-        if !is_dir {
+        if !is_dir && !entry.name.contains('\0') {
             let (guess, _) = gio::content_type_guess(Some(Path::new(&*entry.name)), None);
             entry.set_mime((!gio::content_type_is_unknown(&guess)).then(|| guess.to_string()));
         }
@@ -577,8 +577,11 @@ impl Mime {
             return mime;
         }
         drop(known);
-        crate::xdg::mime_icons(name);
-        let named = !(name.is_empty() || name.contains('\0') || gio::content_type_is_unknown(name));
+        let valid = !(name.is_empty() || name.contains('\0'));
+        if valid {
+            crate::xdg::mime_icons(name);
+        }
+        let named = valid && !gio::content_type_is_unknown(name);
         let label = named.then(|| gio::content_type_get_description(name).to_string());
         let mut known = MIMES.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(mime) = known.get(name) {
@@ -1075,11 +1078,35 @@ pub fn group_entries<'a>(
     out
 }
 
+fn local_time(time: SystemTime) -> Option<DateTime<Local>> {
+    use chrono::TimeZone;
+    let (secs, nanos) = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => (i64::try_from(after.as_secs()).ok()?, after.subsec_nanos()),
+        Err(before) => {
+            let dur = before.duration();
+            let secs = i64::try_from(dur.as_secs()).ok()?;
+            let nanos = dur.subsec_nanos();
+            if nanos == 0 {
+                (secs.checked_neg()?, 0)
+            } else {
+                (secs.checked_neg()?.checked_sub(1)?, 1_000_000_000 - nanos)
+            }
+        }
+    };
+    Local.timestamp_opt(secs, nanos).earliest()
+}
+
 pub fn date_group(time: Option<SystemTime>, now: DateTime<Local>) -> &'static str {
     let Some(time) = time else {
         return "Unknown Date";
     };
-    let dt: DateTime<Local> = time.into();
+    let Some(dt) = local_time(time) else {
+        return if time < SystemTime::UNIX_EPOCH {
+            "Older"
+        } else {
+            "Future"
+        };
+    };
     let today = now.date_naive();
     let day = dt.date_naive();
     if day > today {
@@ -1118,7 +1145,9 @@ pub fn relative_time(time: Option<SystemTime>, now: DateTime<Local>) -> String {
     let Some(time) = time else {
         return "Unknown".into();
     };
-    let dt: DateTime<Local> = time.into();
+    let Some(dt) = local_time(time) else {
+        return "Unknown".into();
+    };
     let secs = (now - dt).num_seconds();
     if secs.abs() < 60 {
         "Just now".into()
@@ -1161,7 +1190,9 @@ pub fn format_time(
     let Some(time) = time else {
         return String::new();
     };
-    let dt: DateTime<Local> = time.into();
+    let Some(dt) = local_time(time) else {
+        return String::new();
+    };
     match format {
         crate::config::DateFormat::Iso => match clock {
             crate::config::TimeFormat::H24 => dt.format("%Y-%m-%d %H:%M").to_string(),
@@ -1505,5 +1536,33 @@ mod tests {
             assert_eq!(renamed.path().as_os_str(), path.as_os_str());
             assert_eq!(renamed.raw_name(), OsStr::from_bytes(b"\xfe"));
         }
+    }
+
+    #[test]
+    fn archive_nul_names_and_extreme_dates_never_panic() {
+        let now = Local::now();
+        let far_past = system_time_from_unix(i64::MIN / 2);
+        let far_future = system_time_from_unix(i64::MAX / 2);
+        let entry = Entry::from_archive(
+            Path::new("/z.zip"),
+            &[],
+            "a\0b.txt".into(),
+            false,
+            10,
+            far_past,
+            0,
+        );
+        assert!(entry.known_mime().is_none());
+        assert_eq!(date_group(far_past, now), "Older");
+        assert_eq!(date_group(far_future, now), "Future");
+        assert_eq!(relative_time(far_past, now), "Unknown");
+        assert_eq!(
+            format_time(
+                far_past,
+                crate::config::DateFormat::Iso,
+                crate::config::TimeFormat::H24
+            ),
+            ""
+        );
     }
 }

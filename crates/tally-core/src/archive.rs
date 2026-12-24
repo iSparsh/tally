@@ -881,7 +881,7 @@ impl<'a> Extractor<'a> {
             current,
             done_items: self.report.items,
             total_items: self.total_items,
-            done_bytes: self.report.bytes + more,
+            done_bytes: self.report.bytes.saturating_add(more),
             total_bytes: self.total_bytes,
             paused: false,
         });
@@ -992,7 +992,7 @@ impl<'a> Extractor<'a> {
 
     fn landed(&mut self, relative: &Path, size: u64) {
         self.report.items += 1;
-        self.report.bytes += size;
+        self.report.bytes = self.report.bytes.saturating_add(size);
         self.report.created.push(self.dest.join(relative));
         self.written.insert(relative.to_path_buf());
     }
@@ -1299,7 +1299,7 @@ fn measure_tree(root: &Path, max_bytes: u64, max_entries: u64) -> Result<(u64, u
         if let Ok(meta) = entry.metadata()
             && meta.is_file()
         {
-            bytes += meta.len();
+            bytes = bytes.saturating_add(meta.len());
         }
         if bytes > max_bytes || count > max_entries {
             bail!("the archive expands to more than it is allowed to");
@@ -1331,7 +1331,7 @@ fn clean_staging(root: &Path, x: &mut Extractor) -> Result<()> {
         if keep {
             if kind.is_file() {
                 x.report.items += 1;
-                x.report.bytes += meta.len();
+                x.report.bytes = x.report.bytes.saturating_add(meta.len());
             }
             continue;
         }
@@ -1431,7 +1431,7 @@ fn extract_seven(
         .iter()
         .filter(|m| !m.is_dir && selected.contains(&m.path))
         .map(|m| m.size)
-        .sum();
+        .fold(0u64, u64::saturating_add);
     if declared > x.budget.cap {
         bail!(
             "the archive expands to more than {}",
@@ -1548,7 +1548,7 @@ fn extract_into(
         .iter()
         .filter(|m| !m.is_dir && selected.contains(&m.path))
         .map(|m| m.size)
-        .sum();
+        .fold(0u64, u64::saturating_add);
     let outcome = match catalog.format {
         ArchiveFormat::Zip => extract_zip(catalog, &selected, limits, &mut x),
         f if f.is_tar() => extract_tar(catalog, &selected, limits, &mut x),
