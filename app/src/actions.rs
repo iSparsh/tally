@@ -1189,6 +1189,7 @@ pub fn run_search(ui: &mut Ui) {
         pane.query = query.clone();
         pane.filter = (!query.is_empty()).then_some(query);
         pane.clear_search_state();
+        pane.retain_filter();
         if interrupted {
             ui.start_pane_listing(pane_id, &ui.services.config());
         }
@@ -1205,6 +1206,7 @@ pub fn run_search(ui: &mut Ui) {
     if pane.search_backup.is_none() {
         pane.search_backup = Some((pane.entries.clone(), pane.shown.clone()));
     }
+    pane.clear_selection();
     pane.empty_entries();
     pane.filter = None;
     pane.generation += 1;

@@ -711,6 +711,7 @@ impl Pane {
         {
             self.selection.insert(cursor);
         }
+        self.retain_shown();
         if self.view == ViewMode::Miller {
             let column = self.current_column(config, self.cursor.clone());
             match self.miller.get_mut(self.miller_active) {
@@ -740,6 +741,7 @@ impl Pane {
                 None => self.clear_selection(),
             }
         }
+        self.retain_shown();
     }
 
     fn sync_column(&mut self) {
@@ -793,7 +795,94 @@ impl Pane {
         discard(std::mem::replace(&mut self.shown, Arc::new(shown)));
         self.stale = false;
         self.arranging = None;
+        self.retain_visible(|_| true);
         self.sync_column();
+    }
+
+    fn retain_visible(&mut self, visible: impl Fn(&Entry) -> bool) {
+        let ordered: Vec<usize> = self
+            .shown
+            .order
+            .iter()
+            .copied()
+            .filter(|&index| {
+                self.entries
+                    .get(index)
+                    .is_some_and(|entry| visible(entry))
+            })
+            .collect();
+        let allowed: HashSet<usize> = ordered.iter().copied().collect();
+        let mut next = Selection::on(&self.entries);
+        if self.selection.len() > 0 {
+            let previous =
+                std::mem::replace(&mut self.selection, Selection::on(&self.entries));
+            if previous.based_on(&self.entries) {
+                for index in previous.indices() {
+                    if allowed.contains(&index) {
+                        next.mark(index);
+                    }
+                }
+            } else {
+                for path in previous.iter() {
+                    if let Some(index) = self.entries.position(&path)
+                        && allowed.contains(&index)
+                    {
+                        next.mark(index);
+                    }
+                }
+            }
+            if previous.len() > IN_PLACE {
+                discard(previous);
+            }
+        }
+        self.selection = next;
+        let in_visible = |pane: &Pane, path: &PathBuf| {
+            pane.entries
+                .position(path)
+                .is_some_and(|index| allowed.contains(&index))
+        };
+        let cursor_hidden = self
+            .cursor
+            .as_ref()
+            .is_some_and(|path| !in_visible(self, path));
+        if cursor_hidden {
+            let replacement = ordered
+                .iter()
+                .filter_map(|&index| self.entries.get(index))
+                .map(Entry::path)
+                .find(|path| self.selection.contains(path))
+                .or_else(|| {
+                    ordered
+                        .first()
+                        .and_then(|&index| self.entries.get(index))
+                        .map(Entry::path)
+                });
+            self.cursor = replacement.clone();
+            self.anchor = replacement;
+            if self.selection.is_empty()
+                && let Some(cursor) = self.cursor.clone()
+            {
+                self.selection.insert(cursor);
+            }
+        } else if self
+            .anchor
+            .as_ref()
+            .is_some_and(|path| !in_visible(self, path))
+        {
+            self.anchor = self.cursor.clone();
+        }
+    }
+
+    fn retain_shown(&mut self) {
+        self.retain_visible(|_| true);
+    }
+
+    pub fn retain_filter(&mut self) {
+        let Some(filter) = self.filter.clone() else {
+            return;
+        };
+        let needle = filter.to_lowercase();
+        self.retain_visible(|entry| entry.name.to_lowercase().contains(&needle));
     }
 
     #[cfg(test)]
@@ -1023,6 +1112,7 @@ impl Pane {
         if !self.shown.follows(&self.how()) {
             self.rebuild_rows();
         }
+        self.retain_shown();
     }
 
     pub fn clear_selection(&mut self) {
