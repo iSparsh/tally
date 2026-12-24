@@ -18,7 +18,6 @@ const ERROR_TOAST_SECONDS: f64 = 10.0;
 const TOAST_LIMIT: usize = 4;
 const FOLDER_TREE_DEPTH: usize = 3;
 const FOLDER_TREE_LIMIT: usize = 900;
-const NAME_MAX_BYTES: usize = 255;
 const NOTICE_PATHS_SHOWN: usize = 3;
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
 use crate::state::{
@@ -355,7 +354,7 @@ fn name_problem(taken: impl Fn(&str) -> bool, name: &str) -> Option<NameProblem>
         || name.contains('\0')
         || name == "."
         || name == ".."
-        || name.len() > NAME_MAX_BYTES
+        || name.len() > tally_core::operations::NAME_MAX_BYTES
     {
         return Some(NameProblem::Invalid);
     }
@@ -2787,6 +2786,7 @@ pub fn cancel_replace_save(ui: &mut Ui, tx: &mut Tx) {
 
 enum Choice {
     NoFolder,
+    MissingFolder,
     Unavailable,
     Nothing,
     Save(SavePlan),
@@ -2818,6 +2818,7 @@ impl Choosing {
                 _ => folder,
             };
             return match dir {
+                Some(dir) if !dir.is_dir() => Choice::MissingFolder,
                 Some(dir) => Choice::Save(plan_save(
                     &dir,
                     &self.files,
@@ -2902,6 +2903,7 @@ fn conclude_chooser(ui: &mut Ui, choice: Choice) {
         return;
     };
     match choice {
+        Choice::MissingFolder => toast(ui, "This folder no longer exists", None),
         Choice::NoFolder => toast(ui, "Choose a local folder", None),
         Choice::Unavailable => toast(ui, "Choose an available file", None),
         Choice::Nothing => toast(ui, "Choose a file", None),

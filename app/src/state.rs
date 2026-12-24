@@ -27,7 +27,6 @@ use crate::services::{
 };
 use crate::thumbs::Thumbs;
 
-const FALLBACK_NAME_MAX: usize = 255;
 const IN_PLACE: usize = 1000;
 
 #[derive(Clone, Debug)]
@@ -1466,7 +1465,7 @@ pub fn name_max(dir: &Path) -> usize {
         .ok()
         .and_then(|s| usize::try_from(s.f_namemax).ok())
         .filter(|&n| n > 0)
-        .unwrap_or(FALLBACK_NAME_MAX)
+        .unwrap_or(tally_core::operations::NAME_MAX_BYTES)
 }
 
 pub fn save_name_error(dir: &Path, name: &str) -> Option<SaveNameError> {

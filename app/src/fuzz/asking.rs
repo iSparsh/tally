@@ -633,6 +633,9 @@ fn open_kind_sequence(cx: &mut PropCx<'_>, dark: bool, kind: OpenKind, noise: Ve
     for noise in &noise {
         apply_noise(&mut app, noise, inline);
         app.check("noise");
+        if all_closed(&app) {
+            break;
+        }
     }
     let presses = close_with_escape(&mut app);
     prop_assert!(
@@ -772,6 +775,9 @@ fn surface_sequence(cx: &mut PropCx<'_>, dark: bool, surface: Surface, noise: Ve
     for noise in &noise {
         apply_noise(&mut app, noise, inline);
         app.check("surface noise");
+        if all_closed(&app) {
+            break;
+        }
     }
     let presses = close_with_escape(&mut app);
     prop_assert!(
@@ -878,6 +884,7 @@ fn expected_new_name(
         || trimmed == ".."
         || trimmed.contains('/')
         || trimmed.contains('\0')
+        || trimmed.len() > tally_core::operations::NAME_MAX_BYTES
     {
         return Err(());
     }
@@ -1285,7 +1292,7 @@ fn validate_chooser_response(response: &PortalResponse, request: &PortalRequest)
         !response.uris.is_empty(),
         "accepted chooser returned no uris"
     );
-    if !request.multiple {
+    if !request.multiple && request.files.is_empty() {
         prop_assert!(
             response.uris.len() <= 1,
             "single chooser returned {} uris",

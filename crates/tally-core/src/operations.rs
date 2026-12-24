@@ -23,6 +23,7 @@ use crate::trash::{self, TrashItem};
 use draft::{Draft, Spot};
 use flush::{SteadyWriter, Unflushed};
 
+pub const NAME_MAX_BYTES: usize = 255;
 const STAT_BLOCK: u64 = 512;
 const BTRFS: u64 = 0x9123_683E;
 const XFS: u64 = 0x5846_5342;
@@ -2474,6 +2475,9 @@ pub fn valid_name(name: &str) -> Result<String> {
     }
     if trimmed == "." || trimmed == ".." || trimmed.contains('/') || trimmed.contains('\0') {
         bail!("that name cannot be used");
+    }
+    if trimmed.len() > NAME_MAX_BYTES {
+        bail!("that name is too long");
     }
     Ok(trimmed.to_string())
 }
