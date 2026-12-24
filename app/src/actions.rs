@@ -1544,9 +1544,10 @@ fn renamed_pairs(
         };
         let (stem, ext) = name.split_at(split);
         let new_name = format!("{}{ext}", rename(stem));
-        if let Err(e) = tally_core::operations::valid_name(&new_name) {
-            return Err(("Invalid file name", Some(path.clone()), e.to_string()));
-        }
+        let new_name = match tally_core::operations::valid_name(&new_name) {
+            Ok(name) => name,
+            Err(e) => return Err(("Invalid file name", Some(path.clone()), e.to_string())),
+        };
         if new_name != name
             && let Some(parent) = path.parent()
         {
