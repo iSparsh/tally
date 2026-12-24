@@ -259,7 +259,7 @@ pub fn folder_location(parent: &Location, entry: &tally_core::entry::Entry) -> O
         return None;
     }
     match parent {
-        Location::Trash => None,
+        Location::Trash | Location::Network => None,
         Location::Archive(_) => parent.child(&entry.name),
         Location::Remote { .. } => Location::from_desktop_uri(entry.path().to_str()?),
         Location::Local(_) | Location::Recent => Some(Location::local(entry.path())),

@@ -1,5 +1,7 @@
+pub mod connect;
 pub mod http;
 pub mod localsend;
+pub mod rclone;
 pub mod tailscale;
 
 use std::fs::{self, File};

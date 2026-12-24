@@ -36,6 +36,29 @@ const NETWORK_FSTYPES: &[&str] = &[
     "davfs",
 ];
 
+const NETWORK_FUSE_FSTYPES: &[&str] = &[
+    "fuse.sshfs",
+    "fuse.rclone",
+    "fuse.s3fs",
+    "fuse.gcsfuse",
+    "fuse.protondrive",
+    "fuse.davfs2",
+    "fuse.curlftpfs",
+    "fuse.smbnetfs",
+    "fuse.ceph-fuse",
+    "fuse.glusterfs",
+    "fuse.juicefs",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkMount {
+    pub label: String,
+    pub mountpoint: PathBuf,
+    pub fstype: String,
+    pub source: String,
+    pub is_fuse: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Drive {
     pub device: PathBuf,
@@ -152,6 +175,99 @@ impl MountSnapshot {
     pub fn removed(&self, current: &Self) -> Vec<PathBuf> {
         self.table.removed(&current.table)
     }
+
+    pub fn network_mounts(&self) -> Vec<NetworkMount> {
+        extract_network_mounts(self.table.records())
+    }
+}
+
+fn extract_network_mounts(records: &[mountinfo::MountRecord]) -> Vec<NetworkMount> {
+    let mut by_point: HashMap<&Path, &mountinfo::MountRecord> = HashMap::new();
+    for rec in records {
+        let is_fuse = NETWORK_FUSE_FSTYPES.contains(&rec.fstype.as_str());
+        let is_net = NETWORK_FSTYPES.contains(&rec.fstype.as_str());
+        if !is_fuse && !is_net {
+            continue;
+        }
+        if is_ignored_network_mountpoint(&rec.mountpoint) {
+            continue;
+        }
+        match by_point.get(rec.mountpoint.as_path()) {
+            Some(prev) if prev.id >= rec.id => {}
+            _ => {
+                by_point.insert(rec.mountpoint.as_path(), rec);
+            }
+        }
+    }
+    let deduped: Vec<&mountinfo::MountRecord> = by_point.into_values().collect();
+    let mut out = Vec::new();
+    for rec in &deduped {
+        let is_child_automount = matches!(rec.fstype.as_str(), "cifs" | "smb3" | "smbfs")
+            && deduped.iter().any(|other| {
+                other.mountpoint != rec.mountpoint
+                    && other.fstype == rec.fstype
+                    && rec.mountpoint.starts_with(&other.mountpoint)
+            });
+        if is_child_automount {
+            continue;
+        }
+        let source = rec.source.display().to_string();
+        let label = rec
+            .mountpoint
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| source.clone());
+        let is_fuse = NETWORK_FUSE_FSTYPES.contains(&rec.fstype.as_str());
+        out.push(NetworkMount {
+            label,
+            mountpoint: rec.mountpoint.clone(),
+            fstype: rec.fstype.clone(),
+            source,
+            is_fuse,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.label
+            .to_lowercase()
+            .cmp(&b.label.to_lowercase())
+            .then_with(|| a.mountpoint.cmp(&b.mountpoint))
+    });
+    out
+}
+
+fn is_ignored_network_mountpoint(path: &Path) -> bool {
+    if path == Path::new("/") {
+        return true;
+    }
+    for prefix in ["/proc", "/sys", "/dev"] {
+        if path.starts_with(prefix) {
+            return true;
+        }
+    }
+    let text = path.to_string_lossy();
+    text.contains("/gvfs")
+}
+
+pub fn unmount_fuse(path: &Path) -> Result<()> {
+    let bin = crate::nearby::find_program("fusermount3")
+        .or_else(|| crate::nearby::find_program("fusermount"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("fusermount3 is not installed. Cannot disconnect FUSE mount.")
+        })?;
+    let output = std::process::Command::new(bin)
+        .arg("-u")
+        .arg(path)
+        .output()
+        .with_context(|| format!("failed to disconnect {}", path.display()))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if detail.is_empty() {
+            bail!("Could not disconnect {}", path.display());
+        }
+        bail!("{detail}");
+    }
+    Ok(())
 }
 
 pub fn follow(changed: impl Fn()) -> std::io::Result<()> {
@@ -878,6 +994,35 @@ mod tests {
             Path::new("/media/encoded drive/item")
         ));
         assert!(!notrash_mount(mounts, Path::new("/media/home/item")));
+    }
+
+    #[test]
+    fn network_mounts_recognizes_fuse_and_kernel_shares_and_deduplicates_cifs_children() {
+        let raw = b"30 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            41 30 0:51 / /mnt/sshbox rw - fuse.sshfs alice@box:/srv rw\n\
+            42 30 0:52 / /run/user/1000/tally/mounts/cloud-gdrive rw - fuse.rclone gdrive: rw\n\
+            43 30 0:53 / /run/user/1000/gvfs/sftp:host=a rw - fuse.gvfsd-fuse gvfsd-fuse rw\n\
+            44 30 0:54 / /mnt/nas rw - cifs //nas.local/media rw\n\
+            45 44 0:55 / /mnt/nas/child rw - cifs //nas.local/media/child rw\n\
+            46 30 0:56 / /mnt/nfs rw - nfs4 server:/export rw\n";
+        let snapshot = MountSnapshot {
+            table: mountinfo::MountTable::parse(raw),
+            ..Default::default()
+        };
+        let mounts = snapshot.network_mounts();
+        let names: Vec<(&str, bool)> = mounts
+            .iter()
+            .map(|m| (m.label.as_str(), m.is_fuse))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("cloud-gdrive", true),
+                ("nas", false),
+                ("nfs", false),
+                ("sshbox", true),
+            ]
+        );
     }
 }
 
