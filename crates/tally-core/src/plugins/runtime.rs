@@ -1,14 +1,15 @@
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
 use rustix::process::{
     Pid, PidfdFlags, Resource, Rlimit, Signal, getpid, getppid, kill_process_group, nice,
@@ -25,6 +26,8 @@ use super::store::PluginRecord;
 
 pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
 const TARGETS_TIMEOUT: Duration = Duration::from_secs(15);
+const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const REAP_GRACE: Duration = Duration::from_millis(250);
 const POLL_SLICE: Duration = Duration::from_millis(50);
 const SCRIPT_EXIT_DRAIN: Duration = Duration::from_millis(50);
 const READ_CHUNK: usize = 16 * 1024;
@@ -291,19 +294,23 @@ pub fn call(
         .spawn()
         .map_err(|e| PluginError::plain(format!("Could not start {}: {e}", record.name)))?;
     cancel.attach(&child);
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(line.as_bytes());
-        let _ = stdin.flush();
-    }
-    let result = read_oneshot_outcome(
-        &mut child,
-        expected,
-        MAX_LINE_BYTES,
-        timeout,
-        cancel,
-        None,
-        on_progress,
-    );
+    let write_timeout = timeout.map_or(STDIN_WRITE_TIMEOUT, |t| t.min(STDIN_WRITE_TIMEOUT));
+    let write_result = match child.stdin.take() {
+        Some(stdin) => write_request_bounded(stdin, line.as_bytes(), write_timeout, cancel),
+        None => Ok(()),
+    };
+    let result = match write_result {
+        Ok(()) => read_oneshot_outcome(
+            &mut child,
+            expected,
+            MAX_LINE_BYTES,
+            timeout,
+            cancel,
+            None,
+            on_progress,
+        ),
+        Err(error) => Err(error),
+    };
     cancel.detach();
     match result {
         Ok(outcome) => Ok(outcome),
@@ -379,20 +386,23 @@ pub fn run_preview(
         }
     };
     cancel.attach(&child);
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(line.as_bytes());
-        let _ = stdin.flush();
-    }
+    let write_result = match child.stdin.take() {
+        Some(stdin) => write_request_bounded(stdin, line.as_bytes(), PREVIEW_TIMEOUT, cancel),
+        None => Ok(()),
+    };
     let mut no_progress = |_| {};
-    let result = read_oneshot_outcome(
-        &mut child,
-        "preview",
-        MAX_LINE_BYTES,
-        Some(PREVIEW_TIMEOUT),
-        cancel,
-        Some(&out_dir),
-        &mut no_progress,
-    );
+    let result = match write_result {
+        Ok(()) => read_oneshot_outcome(
+            &mut child,
+            "preview",
+            MAX_LINE_BYTES,
+            Some(PREVIEW_TIMEOUT),
+            cancel,
+            Some(&out_dir),
+            &mut no_progress,
+        ),
+        Err(error) => Err(error),
+    };
     cancel.detach();
 
     match result {
@@ -471,7 +481,9 @@ fn read_oneshot_outcome(
                     }
                 }
                 Ok(ParsedLine::Final(outcome)) => {
-                    let _ = child.try_wait();
+                    drop(stdout);
+                    drop(stderr);
+                    reap_after_reply(child, &exited);
                     return Ok(outcome);
                 }
                 Err(error) => {
@@ -497,6 +509,7 @@ fn read_oneshot_outcome(
                     if let Ok(ParsedLine::Final(outcome)) =
                         parse_reply_line(&text, expected, out_dir)
                     {
+                        reap_after_reply(child, &exited);
                         return Ok(outcome);
                     }
                     return Err(PluginError::with_stderr(
@@ -564,6 +577,85 @@ fn read_oneshot_outcome(
             status = child.wait().ok();
         }
     }
+}
+
+fn write_request_bounded(
+    stdin: ChildStdin,
+    bytes: &[u8],
+    timeout: Duration,
+    cancel: &CancelHandle,
+) -> std::result::Result<(), PluginError> {
+    let fd = OwnedFd::from(stdin);
+    let flags = fcntl_getfl(&fd).map_err(|e| PluginError::plain(format!("stdin flags: {e}")))?;
+    fcntl_setfl(&fd, flags | OFlags::NONBLOCK)
+        .map_err(|e| PluginError::plain(format!("stdin nonblock: {e}")))?;
+    let deadline = Instant::now() + timeout;
+    let mut written = 0usize;
+
+    while written < bytes.len() {
+        if cancel.is_cancelled() {
+            return Err(PluginError::cancelled());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(PluginError::plain(format!(
+                "Timed out sending request after {} seconds",
+                timeout.as_secs()
+            )));
+        }
+        let wait = (deadline - now).min(POLL_SLICE);
+        let mut fds = [PollFd::from_borrowed_fd(fd.as_fd(), PollFlags::OUT)];
+        let ts = Timespec::try_from(wait)
+            .map_err(|e| PluginError::plain(format!("Poll timeout: {e}")))?;
+        match poll(&mut fds, Some(&ts)) {
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(error) => return Err(PluginError::plain(format!("Poll failed: {error}"))),
+        }
+        let revents = fds[0].revents();
+        if revents.is_empty() {
+            continue;
+        }
+        if !revents.contains(PollFlags::OUT)
+            && (revents.contains(PollFlags::ERR) || revents.contains(PollFlags::HUP))
+        {
+            break;
+        }
+        match rustix::io::write(&fd, &bytes[written..]) {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(Errno::AGAIN | Errno::INTR) => {}
+            Err(Errno::PIPE) => break,
+            Err(error) => {
+                return Err(PluginError::plain(format!(
+                    "Could not write plugin request: {error}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reap_after_reply(child: &mut Child, exited: &OwnedFd) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    let deadline = Instant::now() + REAP_GRACE;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait = (deadline - now).min(POLL_SLICE);
+        let mut fds = [PollFd::from_borrowed_fd(exited.as_fd(), PollFlags::IN)];
+        if let Ok(ts) = Timespec::try_from(wait) {
+            let _ = poll(&mut fds, Some(&ts));
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+    }
+    crate::process::kill_group(child);
+    let _ = child.wait();
 }
 
 fn gather_script(
@@ -1158,5 +1250,97 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
         assert!(msg.contains("NoNewPrivs:0"), "unexpected status: {msg}");
         let nofile: u64 = msg.split("nofile=").nth(1).unwrap().trim().parse().unwrap();
         assert!(nofile > 256, "unexpected RLIMIT_NOFILE: {nofile}");
+    }
+
+    #[test]
+    fn oneshot_plugin_reaps_lingering_child_and_bounds_unread_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        let linger_dir = plugins.join("example.linger");
+        std::fs::create_dir_all(&linger_dir).unwrap();
+        let pid_file = dir.path().join("linger.pid");
+        std::fs::write(
+            linger_dir.join("plugin.toml"),
+            "name = \"Linger\"\nrun = \"run.py\"\n[[actions]]\nid = \"go\"\nlabel = \"Go\"\n",
+        )
+        .unwrap();
+        write_exec(
+            &linger_dir.join("run.py"),
+            &format!(
+                "#!/usr/bin/env python3\nimport json, os, sys, time\nsys.stdin.readline()\nopen({:?}, 'w').write(str(os.getpid()))\nprint(json.dumps({{'op': 'done', 'message': 'finished'}}), flush=True)\ntime.sleep(30)\n",
+                pid_file
+            ),
+        );
+
+        let block_dir = plugins.join("example.block");
+        std::fs::create_dir_all(&block_dir).unwrap();
+        std::fs::write(
+            block_dir.join("plugin.toml"),
+            "name = \"Block\"\nrun = \"run.py\"\ntimeout_secs = 1\n[[actions]]\nid = \"go\"\nlabel = \"Go\"\n",
+        )
+        .unwrap();
+        write_exec(
+            &block_dir.join("run.py"),
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n",
+        );
+
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let linger = found.iter().find(|r| r.id == "example.linger").unwrap();
+        let req = Request::Run {
+            action: "go".into(),
+            paths: Vec::new(),
+            folder: None,
+            settings: Default::default(),
+            input: None,
+        };
+        let started = Instant::now();
+        let mut ignore = |_| {};
+        let out = call(linger, &req, "done", &CancelHandle::new(), &mut ignore).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            out,
+            Outcome::Done {
+                message: Some("finished".into()),
+                copy: None,
+            }
+        );
+        let linger_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(
+            unsafe { libc::kill(linger_pid, 0) },
+            0,
+            "lingering plugin child must be killed and reaped"
+        );
+
+        let blocker = found.iter().find(|r| r.id == "example.block").unwrap();
+        let huge_paths: Vec<String> = (0..3000)
+            .map(|i| format!("/tmp/very-long-path-segment-for-pipe-buffer-fill-{i:06}.bin"))
+            .collect();
+        let huge_req = Request::Run {
+            action: "go".into(),
+            paths: huge_paths,
+            folder: None,
+            settings: Default::default(),
+            input: None,
+        };
+        let started = Instant::now();
+        let err = call(
+            blocker,
+            &huge_req,
+            "done",
+            &CancelHandle::new(),
+            &mut ignore,
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(
+            err.message.contains("Timed out"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 }
