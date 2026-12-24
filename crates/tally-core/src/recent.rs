@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use gio::{glib::BookmarkFile, prelude::*};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -193,6 +194,38 @@ pub fn add(path: &Path) -> Result<()> {
     ensure!(path.is_absolute(), "invalid recent file path");
     update(&xbel_path(), |book| {
         register(book, path);
+        Ok(())
+    })
+}
+
+pub fn follow_moves(pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let left: HashSet<&Path> = pairs.iter().map(|(from, _)| from.as_path()).collect();
+    let moved: Vec<_> = list_items()?
+        .into_iter()
+        .filter_map(|item| {
+            let path = uri_to_path(&item.href)?;
+            if !path.ancestors().any(|folder| left.contains(folder)) {
+                return None;
+            }
+            let mut title = item.title;
+            let next = crate::xdg::follow_path(&path, pairs, title.as_mut());
+            (next != path && path.symlink_metadata().is_err()).then_some((item.href, next, title))
+        })
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    update(&xbel_path(), |book| {
+        for (uri, path, title) in &moved {
+            if !book.has_item(uri) {
+                continue;
+            }
+            let next = file_uri(path);
+            book.move_item(uri, Some(&next))?;
+            if let Some(title) = title {
+                book.set_title(Some(&next), title);
+            }
+        }
         Ok(())
     })
 }

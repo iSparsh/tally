@@ -416,9 +416,24 @@ pub struct History {
     pub redo: Vec<HistoryAction>,
     lasting: Vec<(usize, &'static str)>,
     partial: Vec<usize>,
+    stuck: Option<(HistoryDirection, usize)>,
 }
 
 impl History {
+    fn retry(&mut self, direction: HistoryDirection, action: HistoryAction, moved_on: bool) {
+        let steps = match direction {
+            HistoryDirection::Undo => &mut self.undo,
+            HistoryDirection::Redo => &mut self.redo,
+        };
+        let place = Some((direction, steps.len()));
+        if !moved_on && self.stuck == place {
+            self.stuck = None;
+            return;
+        }
+        self.stuck = place.filter(|_| !moved_on);
+        steps.push(action);
+    }
+
     fn last(&mut self, what: &'static str) {
         let depth = self.undo.len();
         self.lasting.retain(|(at, _)| *at < depth);
@@ -429,6 +444,7 @@ impl History {
     fn done(&mut self, action: HistoryAction, replaced: bool) {
         self.undo.push(action);
         self.redo.clear();
+        self.stuck = None;
         let depth = self.undo.len();
         self.partial.retain(|at| *at < depth);
         if replaced {
@@ -2225,6 +2241,14 @@ impl Services {
         {
             tracing::warn!("{error:#}");
         }
+        if !relocated.is_empty() {
+            if self.state.lock().follow_moves(relocated) {
+                self.save_state();
+            }
+            if let Err(error) = tally_core::recent::follow_moves(relocated) {
+                tracing::warn!("{error:#}");
+            }
+        }
         if let Operation::History { action, direction } = operation {
             let undo = direction == HistoryDirection::Undo;
             let before = action.clone();
@@ -2234,12 +2258,15 @@ impl Services {
                 let waiting = if undo { &mut h.undo } else { &mut h.redo };
                 HistoryAction::follow_trash(waiting, &before, done, undo);
             }
+            let moved_on = done.is_some() || report.cancelled || report.suspended;
             if undo {
                 h.redo.extend(done);
-                h.undo.extend(retry);
             } else {
                 h.undo.extend(done);
-                h.redo.extend(retry);
+            }
+            match retry {
+                Some(action) => h.retry(direction, action, moved_on),
+                None => h.stuck = None,
             }
         }
         let stopped = control.apart.load(Ordering::Acquire) && !report.failed.is_empty();

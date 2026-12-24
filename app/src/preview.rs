@@ -121,6 +121,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 crate::diagnostics::plain_cause(&error),
             ),
         };
+        let (place, folder) = location_fact(pane, &entry);
         body = body.child(
             col()
                 .w_full()
@@ -133,19 +134,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                         .color(k.c.text_base)
                         .max_lines(2),
                 )
-                .child(fact_row(k, "Location", entry.path().display().to_string())),
+                .child(fact_row(k, place, folder)),
         );
         return body;
     }
 
-    let location = if pane.location.is_remote() {
-        pane.location.uri()
-    } else {
-        tally_core::archive::shown_path(&entry.path())
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default()
-    };
     if entry.is_dir_like() {
         let known = pane.folder_sizes.get(&entry.path()).copied();
         let size = entry.folder_size().or(known.and_then(|(size, _)| size));
@@ -190,9 +183,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             &mut facts,
             k,
             &entry,
-            s.pane().location.is_trash(),
+            location_fact(s.pane(), &entry),
             local,
-            &location,
         );
         let visual = icon_card(crate::browser::entry_icon(s, &entry, HERO_ICON, true));
         body = body.child(scroll_body(
@@ -321,7 +313,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             config.views.time_format,
         ),
     );
-    push_location_facts(&mut rows, k, &entry, trashed, local, &location);
+    push_location_facts(&mut rows, k, &entry, location_fact(s.pane(), &entry), local);
     body = body.child(scroll_body(hero(k, visual, &entry.name, summary), rows));
     body
 }
@@ -487,30 +479,33 @@ fn scroll_body(hero: El, facts: Vec<El>) -> El {
         )
 }
 
+pub fn location_fact(pane: &Pane, entry: &Entry) -> (&'static str, String) {
+    if pane.location.is_trash() {
+        let folder = entry.real_path().and_then(Path::parent);
+        return (
+            "Deleted from",
+            folder.map_or_else(String::new, tally_core::location::display_local),
+        );
+    }
+    let folder = if pane.location.is_remote() {
+        pane.location.uri()
+    } else {
+        tally_core::archive::shown_path(&entry.path())
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    };
+    ("Location", folder)
+}
+
 fn push_location_facts(
     rows: &mut Vec<El>,
     k: &Kit,
     entry: &Entry,
-    trashed: bool,
+    (place, folder): (&'static str, String),
     local: bool,
-    location: &str,
 ) {
-    let shown = if trashed {
-        entry
-            .real_path()
-            .as_ref()
-            .and_then(|path| path.parent())
-            .map(tally_core::location::display_local)
-            .unwrap_or_else(|| location.to_owned())
-    } else {
-        location.to_owned()
-    };
-    push_fact(
-        rows,
-        k,
-        if trashed { "Deleted from" } else { "Location" },
-        shown,
-    );
+    push_fact(rows, k, place, folder);
     if local {
         push_fact(rows, k, "Owner", entry.owner());
         push_fact(rows, k, "Group", entry.group());

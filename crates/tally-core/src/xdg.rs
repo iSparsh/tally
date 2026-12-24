@@ -162,25 +162,35 @@ pub fn edit_bookmarks<T>(edit: impl FnOnce(&mut Vec<Bookmark>) -> T) -> Result<(
     Ok((bookmarks, out))
 }
 
+pub fn follow_path(
+    path: &Path,
+    pairs: &[(PathBuf, PathBuf)],
+    mut label: Option<&mut String>,
+) -> PathBuf {
+    let mut path = path.to_owned();
+    for (from, to) in pairs {
+        if path == *from {
+            let named = from.file_name().map(|name| name.to_string_lossy());
+            if let Some(label) = label.as_deref_mut()
+                && named.as_deref() == Some(label.as_str())
+                && let Some(name) = to.file_name()
+            {
+                *label = name.to_string_lossy().into_owned();
+            }
+            path.clone_from(to);
+        } else if let Ok(rest) = path.strip_prefix(from) {
+            path = to.join(rest);
+        }
+    }
+    path
+}
+
 pub fn follow_moves(bookmarks: &mut [Bookmark], pairs: &[(PathBuf, PathBuf)]) {
     for bookmark in bookmarks {
         let Some(pinned) = uri_to_path(&bookmark.uri) else {
             continue;
         };
-        let mut path = pinned.clone();
-        for (from, to) in pairs {
-            if path == *from {
-                let named = from.file_name().map(|name| name.to_string_lossy());
-                if named.as_deref() == Some(&bookmark.label)
-                    && let Some(name) = to.file_name()
-                {
-                    bookmark.label = name.to_string_lossy().into_owned();
-                }
-                path.clone_from(to);
-            } else if let Ok(rest) = path.strip_prefix(from) {
-                path = to.join(rest);
-            }
-        }
+        let path = follow_path(&pinned, pairs, Some(&mut bookmark.label));
         if path != pinned {
             bookmark.uri = crate::location::file_uri(&path);
         }

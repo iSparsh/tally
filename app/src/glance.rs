@@ -59,6 +59,8 @@ const FACTS_KEPT: usize = 256;
 const TEXT_MIN_H: f32 = 160.0;
 const PLAYHEAD_EVERY: Duration = Duration::from_millis(250);
 const VIDEO_MAX_W: f32 = 960.0;
+const VIDEO_MIN_H: f32 = 180.0;
+const VIDEO_MAX_SHARE: f32 = 0.62;
 const AUDIO_ART_PX: f32 = 180.0;
 const PANEL_MAX_W: f32 = 440.0;
 const CARD_MARGIN: f32 = 16.0;
@@ -807,7 +809,7 @@ fn image_view(
     .on_close(close)
     .on_key(gallery_key)
     .leading(nav_pill(chrome, s, glance, false))
-    .trailing(open_pill(chrome, false))
+    .trailing(open_pill(chrome, s, false))
     .build(&glance.zoom, chrome, window, false)
 }
 
@@ -824,7 +826,7 @@ fn frame(
         .on_close(close)
         .on_key(on_key)
         .leading(nav_pill(k, s, glance, pdf))
-        .trailing(open_pill(k, media))
+        .trailing(open_pill(k, s, media))
         .build(k)
 }
 
@@ -867,10 +869,13 @@ fn title(k: &Kit, entry: &Entry, window: f32) -> El {
         )
 }
 
-fn open_pill(k: &Kit, media: bool) -> El {
-    let button = Button::new("Open")
-        .variant(ButtonVariant::Submit)
-        .help("Open with the default app");
+fn open_pill(k: &Kit, s: &Ui, media: bool) -> El {
+    let (label, help) = if s.pane().location.is_trash() {
+        ("Restore", "Put it back where it was")
+    } else {
+        ("Open", "Open with the default app")
+    };
+    let button = Button::new(label).variant(ButtonVariant::Submit).help(help);
     let button = if media {
         button
     } else {
@@ -1075,21 +1080,16 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
         .child(header);
+    let (place, folder) = crate::preview::location_fact(s.pane(), entry);
     for (label, value) in [
         (
             "Size",
             size.map(|size| crate::browser::folder_size_label(size, items))
                 .unwrap_or_default(),
         ),
+        (place, folder),
         (
-            "Location",
-            tally_core::archive::shown_path(&entry.path())
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-        ),
-        (
-            "Modified",
+            crate::browser::column_label(s.pane(), tally_core::entry::SortKey::Modified),
             tally_core::entry::format_time(
                 entry.modified,
                 config.views.date_format,
@@ -1242,7 +1242,8 @@ fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -
                 })
         })
         .unwrap_or((16, 9));
-    let height = (width * nh as f32 / nw.max(1) as f32).clamp(180.0, window[1] * 0.62);
+    let height = (width * nh as f32 / nw.max(1) as f32)
+        .clamp(VIDEO_MIN_H, VIDEO_MIN_H.max(window[1] * VIDEO_MAX_SHARE));
     let state = player.state();
     let failed = matches!(state, PlayerState::Failed(_));
     let poster = facts.poster.clone();

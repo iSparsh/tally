@@ -1891,6 +1891,147 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn trash_offers_restore_and_hides_what_needs_a_real_folder() {
+        crate::isolated_test::run(
+            "keys::tests::trash_offers_restore_and_hides_what_needs_a_real_folder",
+            || {
+                let mut f = Fixture::new(&["a.zip"]);
+                let file = f.path("a.zip");
+                let folder = f.path("");
+                f.set(|s| s.pane_mut().select_only(file));
+                f.set(crate::actions::trash_selection);
+                until(&mut f, |s| !s.services.working());
+                f.set(|s| s.navigate(Location::Trash));
+                until(&mut f, |s| s.pane().entries.len() == 1 && !s.pane().loading);
+                f.set(|s| s.pane_mut().select_all());
+                for id in [
+                    "compress",
+                    "open-with",
+                    "scripts",
+                    "extract-here",
+                    "extract-to",
+                ] {
+                    f.rt.update(|s, _| crate::actions::run_command(s, id));
+                    f.frame();
+                    assert!(f.rt.state.dialog.is_none(), "{id}");
+                    assert!(!crate::palette::command_ready(&f.rt.state, id), "{id}");
+                }
+                let entry = f.rt.state.pane().visible_entries().next().cloned().unwrap();
+                let (place, from) = crate::preview::location_fact(f.rt.state.pane(), &entry);
+                assert_eq!(place, "Deleted from");
+                assert_eq!(
+                    from,
+                    tally_core::location::display_local(folder.components().as_path())
+                );
+                f.set(|s| {
+                    crate::actions::set_view(s, tally_core::config::ViewMode::Miller);
+                });
+                let has = |f: &Fixture, key: &str| {
+                    f.rt.elements()
+                        .iter()
+                        .any(|e| e.key.as_deref() == Some(key))
+                };
+                assert!(has(&f, "trash-banner"));
+                f.set(crate::actions::open_glance);
+                until(&mut f, |s| s.glance.is_some());
+                f.frame();
+                assert!(has(&f, "glance-open"));
+                let labels: Vec<_> =
+                    f.rt.elements()
+                        .into_iter()
+                        .filter_map(|e| e.label)
+                        .collect();
+                assert!(!labels.iter().any(|label| label == "Open"), "{labels:?}");
+                f.set(|s| s.glance = None);
+                f.set(|s| crate::actions::run_command(s, "undo"));
+                until(&mut f, |s| !s.services.working());
+                for part in ["files", "info"] {
+                    std::fs::remove_dir(tally_core::trash::home_trash().join(part)).unwrap();
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn an_undo_that_keeps_failing_lets_the_earlier_ones_through() {
+        crate::isolated_test::run(
+            "keys::tests::an_undo_that_keeps_failing_lets_the_earlier_ones_through",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let (old, new) = (f.path("a.txt"), f.path("z.txt"));
+                let parent = f.path("");
+                let window = f.rt.state.id;
+                let services = f.rt.state.services.clone();
+                services.submit_operation(
+                    window,
+                    tally_core::task::Task::Rename {
+                        path: old.clone(),
+                        name: "z.txt".into(),
+                    },
+                );
+                until(&mut f, |s| !s.services.working());
+                for name in ["box", "tin"] {
+                    services.submit_operation(
+                        window,
+                        tally_core::task::Task::CreateDir {
+                            parent: parent.clone(),
+                            name: name.into(),
+                        },
+                    );
+                    until(&mut f, |s| !s.services.working());
+                    std::fs::write(f.path(name).join("kept"), "x").unwrap();
+                }
+                let undo = |f: &mut Fixture| {
+                    f.set(|s| s.dialog = None);
+                    f.rt.update(|s, _| crate::actions::run_command(s, "undo"));
+                    until(f, |s| !s.services.working());
+                };
+                undo(&mut f);
+                std::fs::remove_file(f.path("tin/kept")).unwrap();
+                undo(&mut f);
+                assert!(!f.path("tin").exists());
+                undo(&mut f);
+                undo(&mut f);
+                assert!(f.path("box/kept").exists() && new.exists());
+                undo(&mut f);
+                assert!(old.exists() && !new.exists());
+            },
+        );
+    }
+
+    #[test]
+    fn a_file_renamed_in_recent_stays_there() {
+        crate::isolated_test::run("keys::tests::a_file_renamed_in_recent_stays_there", || {
+            let mut f = Fixture::new(&["a.txt", "b.txt"]);
+            let (old, new) = (f.path("a.txt"), f.path("z.txt"));
+            for name in ["a.txt", "b.txt"] {
+                tally_core::recent::add(&f.path(name)).unwrap();
+            }
+            f.set(|s| s.navigate(Location::Recent));
+            until(&mut f, |s| {
+                s.pane().entry(&old).is_some() && !s.pane().loading
+            });
+            f.set(|s| s.pane_mut().select_only(old.clone()));
+            f.press(Key::Function(2));
+            f.set(|s| {
+                let edit = &mut s.inline_edit.as_mut().unwrap().edit;
+                edit.replace_text("z.txt");
+            });
+            f.set(crate::actions::commit_inline_edit);
+            for (gone, here, next) in [(&old, &new, "undo"), (&new, &old, "")] {
+                until(&mut f, |s| {
+                    s.pane().entry(gone).is_none()
+                        && s.pane().entry(here).is_some()
+                        && !s.pane().loading
+                        && !s.services.working()
+                });
+                assert_eq!(f.rt.state.pane().cursor.as_ref(), Some(here));
+                f.rt.update(|s, _| crate::actions::run_command(s, next));
+            }
+        });
+    }
+
+    #[test]
     fn the_palette_keeps_its_highlight_in_view() {
         let mut f = Fixture::new(&["a.txt"]);
         f.set(crate::palette::open);

@@ -1120,18 +1120,20 @@ fn run_match(s: &mut Ui, tx: &mut Tx, query: &str, mode: PaletteMode, index: usi
     }
 }
 
-fn command_ready(s: &Ui, id: &str) -> bool {
+pub fn command_ready(s: &Ui, id: &str) -> bool {
     let pane = s.pane();
     match id {
         "back" => pane.history_index > 0,
         "forward" => pane.history_index + 1 < pane.history.len(),
         "pin" => actions::folder_to_pin(s).is_some(),
+        "open" => !pane.location.is_trash(),
         "extract-here" | "extract-to" => {
-            pane.location.is_archive()
-                || (!pane.selection.is_empty()
-                    && pane.cursor_entry().is_some_and(|entry| {
-                        tally_core::archive::format_for(&entry.path()).is_some()
-                    }))
+            actions::command_allowed(s, id)
+                && (pane.location.is_archive()
+                    || (!pane.selection.is_empty()
+                        && pane.cursor_entry().is_some_and(|entry| {
+                            tally_core::archive::format_for(&entry.path()).is_some()
+                        })))
         }
         _ => actions::command_allowed(s, id),
     }

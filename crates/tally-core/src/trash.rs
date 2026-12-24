@@ -151,7 +151,7 @@ fn collect_items(roots: &[PathBuf]) -> Result<Vec<TrashItem>> {
             present.insert(name.clone());
             let trashed_path = files.join(&name);
             let info_path = info.join(info_file_name(&name));
-            let meta = parse_info(&info_path).ok();
+            let meta = read_info(&info_path).ok();
             let is_dir = trashed_path
                 .symlink_metadata()
                 .map(|m| m.is_dir())
@@ -206,6 +206,15 @@ fn volume_root(root: &Path) -> Option<&Path> {
 }
 
 fn parse_info(path: &Path) -> Result<InfoMeta> {
+    let meta = read_info(path)?;
+    let parent = meta.path.parent().unwrap_or(Path::new("/"));
+    let root = path.parent().and_then(Path::parent);
+    let base = root.and_then(volume_root).unwrap_or(Path::new("/"));
+    check_parent_chain(base, parent.strip_prefix(base)?)?;
+    Ok(meta)
+}
+
+fn read_info(path: &Path) -> Result<InfoMeta> {
     let root = path
         .parent()
         .and_then(Path::parent)
@@ -254,12 +263,6 @@ fn parse_info(path: &Path) -> Result<InfoMeta> {
         ensure_volume(root, volume, None)?;
     }
     let path = base.join(&original);
-    if original.is_relative() {
-        check_parent_chain(base, original.parent().unwrap_or(Path::new("")))?;
-    } else {
-        let parent = original.parent().unwrap_or(Path::new("/"));
-        check_parent_chain(Path::new("/"), parent.strip_prefix("/")?)?;
-    }
     let deleted_at = deleted
         .and_then(|value| std::str::from_utf8(value).ok())
         .and_then(parse_local_time);
@@ -295,7 +298,10 @@ fn check_parent_chain(start: &Path, parent: &Path) -> Result<()> {
         match current.symlink_metadata() {
             Ok(m) if m.is_dir() => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-            _ => bail!("invalid folder in original path"),
+            Ok(_) => bail!("{} is not a real folder", current.display()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("checking {}", current.display()));
+            }
         }
     }
     Ok(())
@@ -843,7 +849,7 @@ fn move_restored(
             Ok(()) => return Ok(target),
             Err(e) if e == Errno::EXIST => last = e.into(),
             Err(e) => {
-                return Err(e).with_context(|| format!("restoring {}", trashed.display()));
+                return Err(e).with_context(|| format!("restoring to {}", target_parent.display()));
             }
         }
     }
@@ -899,7 +905,7 @@ pub fn name_before(trashed: &Path) -> Option<OsString> {
     if trashed.parent()?.file_name()? != FILES_DIR {
         return None;
     }
-    let meta = parse_info(&find_info_for(trashed).ok()?).ok()?;
+    let meta = read_info(&find_info_for(trashed).ok()?).ok()?;
     meta.path.file_name().map(ToOwned::to_owned)
 }
 
@@ -1669,6 +1675,26 @@ mod tests {
         assert_eq!(fs::read_to_string(&source).unwrap(), "new");
         assert_eq!(fs::read_to_string(&expected).unwrap(), "old");
         assert_eq!(source, dir.path().join("note.txt"));
+    }
+
+    #[test]
+    fn the_original_place_is_known_after_a_file_takes_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trash");
+        fs::create_dir_all(root.join(FILES_DIR)).unwrap();
+        fs::create_dir_all(root.join(INFO_DIR)).unwrap();
+        let folder = dir.path().join("p");
+        let source = folder.join("note.txt");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&source, "old").unwrap();
+        let item = trash_one_at(&source, &root).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        fs::write(&folder, "now a file").unwrap();
+        let listed = collect_items(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(listed[0].original_path, source);
+        assert!(listed[0].deleted_at.is_some());
+        assert_ne!(restore(&[item]).ok(), Some(1));
+        assert!(listed[0].trashed_path.exists());
     }
 
     #[test]

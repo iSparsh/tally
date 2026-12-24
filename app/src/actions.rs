@@ -24,6 +24,14 @@ const NOTICE_PATHS_SHOWN: usize = 3;
 const PIN_LABEL: &str = "Pin to sidebar";
 const UNPIN_LABEL: &str = "Unpin from sidebar";
 const ARCHIVE_FIXED: &[&str] = &["cut", "rename", "trash", "delete"];
+const TRASH_FIXED: &[&str] = &[
+    "rename",
+    "compress",
+    "open-with",
+    "scripts",
+    "extract-here",
+    "extract-to",
+];
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
 use crate::state::{
     Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive,
@@ -479,22 +487,25 @@ pub fn refused_in_archive(ui: &mut Ui) -> bool {
 fn refused_in_trash(ui: &mut Ui) -> bool {
     let refused = ui.pane().location.is_trash();
     if refused {
-        toast(ui, "Files in Trash can’t be renamed", None);
+        toast(ui, "Restore files from Trash first", None);
     }
     refused
 }
 
 pub fn command_allowed(ui: &Ui, id: &str) -> bool {
-    if id == "rename" && ui.pane().location.is_trash() {
+    if TRASH_FIXED.contains(&id) && ui.pane().location.is_trash() {
         return false;
     }
     if ARCHIVE_FIXED.contains(&id) && ui.pane().location.is_archive() {
         return false;
     }
+    let pane = ui.pane();
+    if id == "compress" {
+        return pane.location.native_path().is_some();
+    }
     if !WRITE_COMMANDS.contains(&id) {
         return true;
     }
-    let pane = ui.pane();
     let folder = match id {
         "rename" => pane
             .cursor_entry()
@@ -1035,6 +1046,10 @@ fn listed_here(pane: &crate::state::Pane, name: &str) -> bool {
 pub fn compress_dialog(ui: &mut Ui) {
     let paths = selected_paths(ui);
     if paths.is_empty() {
+        return;
+    }
+    if !command_allowed(ui, "compress") {
+        toast(ui, "Compress needs a local folder", None);
         return;
     }
     let pane = ui.pane();
@@ -3117,6 +3132,9 @@ fn browser_command(id: &str) -> bool {
 
 pub fn run_command(ui: &mut Ui, id: &str) {
     if ui.chooser.is_some() && browser_command(id) {
+        return;
+    }
+    if TRASH_FIXED.contains(&id) && refused_in_trash(ui) {
         return;
     }
     {

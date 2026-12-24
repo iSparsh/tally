@@ -934,13 +934,22 @@ fn properties(
             general = general.item("Codec", codec.clone());
         }
     }
-    general = general.item_el("Location", path_value(k, &entry.path()));
+    let pane = s.pane();
+    general = if pane.location.is_trash() {
+        let (place, folder) = crate::preview::location_fact(pane, entry);
+        general.item_el(place, path_value(k, std::path::Path::new(&folder)))
+    } else {
+        general.item_el("Location", path_value(k, &entry.path()))
+    };
     if let Some(target) = &entry.link_target() {
         general = general.item_el("Link target", path_value(k, target));
     }
 
     let dates = list()
-        .item("Modified", time(entry.modified))
+        .item(
+            crate::browser::column_label(pane, tally_core::entry::SortKey::Modified),
+            time(entry.modified),
+        )
         .item("Accessed", time(entry.accessed))
         .item("Created", time(entry.created));
 

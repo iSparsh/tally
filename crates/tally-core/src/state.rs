@@ -130,6 +130,29 @@ impl State {
         self.recent_visits.retain(|uri, _| kept.contains(uri));
     }
 
+    pub fn follow_moves(&mut self, pairs: &[(PathBuf, PathBuf)]) -> bool {
+        let mut changed = false;
+        for uri in &mut self.recent_locations {
+            let Some(path) = crate::location::uri_to_path(uri) else {
+                continue;
+            };
+            let next = crate::xdg::follow_path(&path, pairs, None);
+            if next != path {
+                let next = crate::location::file_uri(&next);
+                if let Some(at) = self.recent_visits.remove(uri) {
+                    self.recent_visits.insert(next.clone(), at);
+                }
+                *uri = next;
+                changed = true;
+            }
+        }
+        if changed {
+            let mut seen = std::collections::HashSet::new();
+            self.recent_locations.retain(|uri| seen.insert(uri.clone()));
+        }
+        changed
+    }
+
     pub fn forget_location(&mut self, uri: &str) -> bool {
         let before = self.recent_locations.len();
         self.recent_locations.retain(|known| known != uri);

@@ -358,7 +358,12 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     };
     let view = pane.layout();
     if view == ViewMode::Miller {
-        return miller(s, cx, pane, &config);
+        return crate::view::landing(col(), pane)
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(place_banner(s, pane, k))
+            .child(miller(s, cx, pane, &config).grow(1.0));
     }
     let viewport = cx
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
@@ -379,9 +384,6 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     } else {
         list(s, pane, k, &config, &columns, focused, viewport)
     };
-    let archive = archive_banner(s, pane, k)
-        .or_else(|| trash_banner(s, pane, k))
-        .unwrap_or_else(el);
     let draft = draft_inline(s, pane).map_or_else(el, |inline| {
         if view == ViewMode::Grid {
             let layout = grid_layout(
@@ -402,16 +404,11 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(k.c.bg_base);
-    let browser = if matches!(pane.layout(), ViewMode::Miller) {
-        area
-    } else {
-        area.on_drop_files(move |s: &mut Ui, files, tx| {
+        .fill(k.c.bg_base)
+        .on_drop_files(move |s: &mut Ui, files, tx| {
             actions::drop_files(s, pane_id, None, files, tx)
-        })
-    };
-    browser
-        .child(archive)
+        });
+    area.child(place_banner(s, pane, k))
         .child(header)
         .child(draft)
         .child(body)
@@ -551,7 +548,7 @@ fn shows_location(pane: &Pane) -> bool {
     pane.search.is_some() || pane.location.is_recent() || pane.location.is_trash()
 }
 
-fn column_label(pane: &Pane, key: SortKey) -> &'static str {
+pub fn column_label(pane: &Pane, key: SortKey) -> &'static str {
     match key {
         SortKey::Modified if pane.location.is_trash() => "Deleted",
         _ => key.label(),
@@ -2020,6 +2017,12 @@ fn grid_row_key(pane: &Pane, rows: &GridRows, index: usize) -> Option<RowKey> {
             Row::Group(_) => return None,
         },
     })
+}
+
+fn place_banner(s: &Ui, pane: &Pane, k: &Kit) -> El {
+    archive_banner(s, pane, k)
+        .or_else(|| trash_banner(s, pane, k))
+        .unwrap_or_else(el)
 }
 
 fn trash_banner(s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
