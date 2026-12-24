@@ -35,7 +35,56 @@ const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OFFER_FILES: usize = 1000;
 const MAX_PEERS: usize = 128;
+const MAX_PIN_ATTEMPTS: u32 = 5;
+const MAX_TRACKED_PIN_IPS: usize = 256;
+const PIN_MODULUS: u16 = 10_000;
+const PIN_UNBIASED_LIMIT: u16 = 60_000;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn fill_random_bytes(mut out: &mut [u8]) -> Result<(), LocalSendError> {
+    use rustix::rand::{GetRandomFlags, getrandom};
+    while !out.is_empty() {
+        match getrandom(&mut *out, GetRandomFlags::empty()) {
+            Ok(0) => {
+                return Err(LocalSendError::Message(
+                    "System random generator returned no bytes.".into(),
+                ));
+            }
+            Ok(n) => {
+                out = &mut out[n..];
+            }
+            Err(err) if err == rustix::io::Errno::INTR => continue,
+            Err(err) => {
+                return Err(LocalSendError::Message(format!(
+                    "Could not read random bytes: {err}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn generate_pin() -> Result<String, LocalSendError> {
+    let mut bytes = [0u8; 2];
+    loop {
+        fill_random_bytes(&mut bytes)?;
+        let value = u16::from_le_bytes(bytes);
+        if value < PIN_UNBIASED_LIMIT {
+            return Ok(format!("{:04}", value % PIN_MODULUS));
+        }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -981,6 +1030,7 @@ struct ReceiverShared {
     identity: Identity,
     stop: AtomicBool,
     session: Mutex<Option<ActiveSession>>,
+    pin_failures: Mutex<HashMap<IpAddr, u32>>,
     events: Sender<ReceiverEvent>,
 }
 
@@ -1025,6 +1075,7 @@ impl LocalSendReceiver {
             identity,
             stop: AtomicBool::new(false),
             session: Mutex::new(None),
+            pin_failures: Mutex::new(HashMap::new()),
             events: tx,
         });
 
@@ -1267,10 +1318,29 @@ fn handle_prepare_upload(
         return;
     };
     if let Some(expected_pin) = &shared.pin {
+        let blocked = shared
+            .pin_failures
+            .lock()
+            .map(|guard| guard.get(&ip).copied().unwrap_or(0) >= MAX_PIN_ATTEMPTS)
+            .unwrap_or(false);
+        if blocked {
+            let _ = http::write_empty_response(reader.get_mut(), 429);
+            return;
+        }
         let got_pin = req.query.get("pin").map(String::as_str).unwrap_or("");
-        if got_pin != expected_pin {
+        if !constant_time_eq(got_pin.as_bytes(), expected_pin.as_bytes()) {
+            if let Ok(mut guard) = shared.pin_failures.lock() {
+                if guard.len() >= MAX_TRACKED_PIN_IPS && !guard.contains_key(&ip) {
+                    guard.clear();
+                }
+                let count = guard.entry(ip).or_insert(0);
+                *count = count.saturating_add(1);
+            }
             let _ = http::write_empty_response(reader.get_mut(), 401);
             return;
+        }
+        if let Ok(mut guard) = shared.pin_failures.lock() {
+            guard.remove(&ip);
         }
     }
     let Ok(prepare) = serde_json::from_slice::<PrepareUploadRequest>(&body) else {
@@ -1574,18 +1644,22 @@ fn clear_session(shared: &ReceiverShared, session_id: &str) {
 }
 
 fn random_token(seed: &str) -> String {
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let mut hasher = Sha256::new();
-    hasher.update(seed.as_bytes());
-    hasher.update(seq.to_le_bytes());
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    if fill_random_bytes(&mut bytes).is_err() {
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mut hasher = Sha256::new();
+        hasher.update(seed.as_bytes());
+        hasher.update(seq.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        let digest = hasher.finalize();
+        bytes.copy_from_slice(&digest[..16]);
+    }
     let mut out = String::with_capacity(32);
-    for byte in &digest[..16] {
+    for byte in &bytes {
         use std::fmt::Write;
         let _ = write!(&mut out, "{byte:02x}");
     }
@@ -1939,6 +2013,53 @@ mod tests {
         let over_head = http::read_response_head(&mut BufReader::new(oversize)).unwrap();
         assert_eq!(over_head.status, 422);
         assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0);
+        rx.stop();
+    }
+
+    #[test]
+    fn wrong_pin_attempts_are_rate_limited_with_429_and_pins_use_os_randomness() {
+        let mut pins = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let pin = generate_pin().unwrap();
+            assert_eq!(pin.len(), 4);
+            assert!(pin.bytes().all(|b| b.is_ascii_digit()));
+            pins.insert(pin);
+        }
+        assert!(pins.len() > 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        let src = dir.path().join("note.txt");
+        std::fs::write(&src, b"secret").unwrap();
+
+        let mut rx = loopback_receiver(&dst, Some("7391"), Protocol::Https);
+        let peer = peer_for(&rx);
+        let cancel = AtomicBool::new(false);
+
+        for _ in 0..MAX_PIN_ATTEMPTS {
+            let err = send_files(
+                &peer,
+                "Guesser",
+                std::slice::from_ref(&src),
+                Some("0000"),
+                &cancel,
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(err, LocalSendError::PinRequired);
+        }
+
+        let blocked = send_files(
+            &peer,
+            "Guesser",
+            std::slice::from_ref(&src),
+            Some("7391"),
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(blocked, LocalSendError::TooManyRequests);
         rx.stop();
     }
 }

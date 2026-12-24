@@ -12,7 +12,8 @@ use tally_core::nearby::connect::{
 };
 use tally_core::nearby::localsend::{
     DEFAULT_PORT, DEFAULT_RECEIVE_DURATION, IncomingOffer, LocalSendError, LocalSendPeer,
-    LocalSendReceiver, Protocol, ReceiverConfig, ReceiverEvent, discover_on_lan, send_files,
+    LocalSendReceiver, Protocol, ReceiverConfig, ReceiverEvent, discover_on_lan, generate_pin,
+    send_files,
 };
 use tally_core::nearby::rclone::{CloudRemote, RcloneClient};
 use tally_core::nearby::tailscale::{
@@ -111,14 +112,6 @@ fn to_op_progress(operation: &str, p: &TransferProgress) -> Progress {
         paused: false,
         ..Progress::default()
     }
-}
-
-fn generate_pin() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1357, |d| d.subsec_nanos());
-    let mixed = nanos.wrapping_mul(2_654_435_761) ^ std::process::id().wrapping_mul(40_503);
-    format!("{:04}", mixed % 10_000)
 }
 
 impl Services {
@@ -482,7 +475,22 @@ impl Services {
                 existing.stop();
             }
             let alias = default_device_name();
-            let pin = require_pin.then(generate_pin);
+            let pin = if require_pin {
+                match generate_pin() {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        svc.push(
+                            window,
+                            Event::Nearby(NearbyEvent::ReceiveStopped {
+                                reason: Some(err.to_string()),
+                            }),
+                        );
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let config = ReceiverConfig {
                 alias: alias.clone(),
                 dest_dir: dest_dir.clone(),
