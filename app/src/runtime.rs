@@ -68,6 +68,11 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    if config.views != s.view_settings {
+        let before = std::mem::replace(&mut s.view_settings, config.views.clone());
+        actions::follow_view_settings(s, &before, &config);
+        changed = true;
+    }
     let scale = crate::view::ui_scale();
     if scale != s.scale_seen {
         if scale > crate::view::MAGNIFIED_SCALE && s.scale_seen <= crate::view::MAGNIFIED_SCALE {

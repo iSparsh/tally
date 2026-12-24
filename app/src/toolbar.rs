@@ -669,6 +669,7 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
         .w_full()
         .h(STATUS_HEIGHT)
         .px(STATUS_PAD_X)
+        .gap(STATUS_PAD_X)
         .items_center()
         .justify_between()
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
@@ -680,7 +681,11 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
         )
         .child(match s.status_note.as_ref().filter(|_| active) {
             Some(note) => status_note(k, note),
-            None => text(status).font(k.ty.text_xsmall).color(k.c.text_muted),
+            None => text(status)
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink(),
         })
         .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted))
 }
@@ -689,6 +694,8 @@ fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {
     let reveal = note.reveal.clone();
     row()
         .key("status-note")
+        .shrink()
+        .min_w(0.0)
         .h(20.0)
         .px(4.0)
         .gap(4.0)
@@ -706,6 +713,8 @@ fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {
         .child(
             text(note.text.clone())
                 .font(k.ty.text_xsmall)
-                .color(k.c.text_base),
+                .color(k.c.text_base)
+                .truncate_middle()
+                .shrink(),
         )
 }

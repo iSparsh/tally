@@ -24,6 +24,7 @@ use draft::{Draft, Spot};
 use flush::{SteadyWriter, Unflushed};
 
 pub const NAME_MAX_BYTES: usize = 255;
+const EXTENSION_KEPT_BYTES: usize = 64;
 const STAT_BLOCK: u64 = 512;
 const BTRFS: u64 = 0x9123_683E;
 const XFS: u64 = 0x5846_5342;
@@ -2592,18 +2593,30 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 fn duplicate_name(path: &Path, directory: bool, number: u64) -> std::ffi::OsString {
-    let mut name = if directory {
-        path.file_name()
-    } else {
+    let ext = path
+        .extension()
+        .filter(|ext| !directory && ext.len() <= EXTENSION_KEPT_BYTES);
+    let stem = if ext.is_some() {
         path.file_stem()
+    } else {
+        path.file_name()
+    };
+    let mut tail = std::ffi::OsString::from(format!(" ({number})"));
+    if let Some(ext) = ext {
+        tail.push(".");
+        tail.push(ext);
     }
-    .unwrap_or_default()
-    .to_owned();
-    name.push(format!(" ({number})"));
-    if !directory && let Some(ext) = path.extension() {
-        name.push(".");
-        name.push(ext);
+    name_with_tail(stem.unwrap_or_default(), &tail)
+}
+
+pub fn name_with_tail(stem: &std::ffi::OsStr, tail: &std::ffi::OsStr) -> std::ffi::OsString {
+    let bytes = stem.as_bytes();
+    let mut end = bytes.len().min(NAME_MAX_BYTES.saturating_sub(tail.len()));
+    while end < bytes.len() && end > 0 && bytes[end] & 0b1100_0000 == 0b1000_0000 {
+        end -= 1;
     }
+    let mut name = std::ffi::OsStr::from_bytes(&bytes[..end]).to_owned();
+    name.push(tail);
     name
 }
 
@@ -3327,6 +3340,30 @@ impl HistoryAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_names_for_long_files_still_fit_the_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            format!("{}.txt", "M".repeat(250)),
+            format!("{}.txt", "\u{e9}".repeat(125)),
+            format!("a.{}", "x".repeat(250)),
+        ] {
+            let first = dir.path().join(&name);
+            fs::write(&first, "1").unwrap();
+            for _ in 0..2 {
+                let next = unique_path(&first);
+                fs::write(&next, "2").unwrap();
+                assert!(next.to_str().is_some());
+                assert_eq!(
+                    name.ends_with(".txt"),
+                    next.extension() == Some("txt".as_ref())
+                );
+            }
+            assert_eq!(fs::read_to_string(&first).unwrap(), "1");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 9);
+    }
 
     #[test]
     fn a_partial_move_reports_done_skipped_failed_and_cancelled_items() {

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use rune::{Mods, PointerPress, TextEdit, Tx};
 use tally_core::archive::{self, ArchiveFormat, Compression};
-use tally_core::config::{ActivationMode, TypingMode, ViewMode};
+use tally_core::config::{ActivationMode, Config, TypingMode, ViewMode, Views};
 use tally_core::entry::{GroupKey, LinkState, SortKey};
 use tally_core::location::{ArchiveLocation, Location};
 use tally_core::operations::ConflictChoice;
@@ -132,6 +132,57 @@ pub fn set_view(ui: &mut Ui, view: ViewMode) {
         ui.start_miller(id, &config);
     }
     persist_view(ui);
+    ui.update_window_info();
+}
+
+pub fn follow_view_settings(ui: &mut Ui, before: &Views, config: &Config) {
+    let views = &config.views;
+    let hidden = before.show_hidden != views.show_hidden;
+    let grouped = before.group_by != views.group_by;
+    let ordered = before.directories_first != views.directories_first
+        || before.hidden_last != views.hidden_last;
+    let listed = hidden || before.show_backups != views.show_backups;
+    if ui.chooser.is_some() || !(listed || grouped || ordered) {
+        return;
+    }
+    let mut stale = Vec::new();
+    let services = ui.services.clone();
+    let mut state = services.state.lock();
+    if hidden {
+        for view in state.folder_views.values_mut() {
+            view.show_hidden = views.show_hidden;
+        }
+    }
+    for pane in ui.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+        if hidden {
+            pane.show_hidden = views.show_hidden;
+        }
+        if grouped {
+            pane.group = views.group_by;
+            if let Some(view) = state.folder_views.get_mut(&pane.location.uri()) {
+                view.group_by = views.group_by;
+            }
+        }
+        if before.directories_first != views.directories_first {
+            pane.sort.directories_first = views.directories_first;
+        }
+        if before.hidden_last != views.hidden_last {
+            pane.sort.hidden_last = views.hidden_last;
+        }
+        if grouped || ordered {
+            pane.rebuild_rows();
+        }
+        if pane.search.is_none() && (listed || pane.view == ViewMode::Miller) {
+            stale.push(pane.id);
+        }
+    }
+    drop(state);
+    if hidden || grouped {
+        services.save_state();
+    }
+    for pane in stale {
+        ui.start_pane_listing(pane, config);
+    }
     ui.update_window_info();
 }
 
@@ -2615,10 +2666,10 @@ pub fn create_link(ui: &mut Ui, hard: bool) {
     let work = move || {
         let mut ops = Vec::new();
         for target in selected.iter() {
-            let Some(mut name) = target.file_name().map(|n| n.to_owned()) else {
+            let Some(name) = target.file_name() else {
                 continue;
             };
-            name.push(" (link)");
+            let name = tally_core::operations::name_with_tail(name, " (link)".as_ref());
             let parent = target.parent().unwrap_or(Path::new("/"));
             let link = tally_core::operations::unique_path(&parent.join(name));
             let target = target.clone();

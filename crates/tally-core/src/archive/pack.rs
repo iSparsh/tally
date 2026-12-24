@@ -600,7 +600,7 @@ fn add_to_zip(
     options: zip::write::SimpleFileOptions,
     meter: &mut Meter,
 ) -> Result<()> {
-    let name = item.name.to_string_lossy().replace('\\', "/");
+    let name = item.name.to_string_lossy().into_owned();
     let options = options.last_modified_time(zip_time(&item.meta));
     if item.meta.is_symlink() {
         let target = fs::read_link(&item.source)?;

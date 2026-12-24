@@ -482,18 +482,6 @@ fn restore_defaults(s: &mut Ui, armed: bool) {
         s.preview_width = config.appearance.preview_width;
         s.folder_tree_ready = false;
         actions::ensure_folder_tree(s);
-        let mut hidden_changed = false;
-        for tab in &mut s.tabs {
-            for pane in &mut tab.panes {
-                if pane.show_hidden != config.views.show_hidden {
-                    pane.show_hidden = config.views.show_hidden;
-                    hidden_changed = true;
-                }
-            }
-        }
-        if hidden_changed {
-            s.start_listing();
-        }
     } else {
         state.restore_armed = Some(std::time::Instant::now());
     }
@@ -1203,9 +1191,6 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         |s: &mut Ui| {
             s.services
                 .update_config(|c| c.views.show_hidden = !c.views.show_hidden);
-            let hidden = !s.pane().show_hidden;
-            s.pane_mut().show_hidden = hidden;
-            s.start_listing();
         },
     );
     p.toggle(

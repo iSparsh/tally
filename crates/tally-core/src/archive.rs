@@ -56,6 +56,7 @@ const FOLDER_IN_WAY: &str = "a folder is in the way";
 const DEFAULT_FILE_MODE: u32 = 0o644;
 const DEFAULT_FOLDER_MODE: u32 = 0o755;
 const S_IFMT: u32 = 0o170000;
+const S_IFREG: u32 = 0o100000;
 const S_IFLNK: u32 = 0o120000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -311,6 +312,13 @@ pub fn read_members(file: File, format: ArchiveFormat) -> Result<Vec<Member>> {
     }
 }
 
+fn is_zip_folder(entry: &zip::read::ZipFile<'_, impl Read>) -> bool {
+    let plain = entry
+        .unix_mode()
+        .is_some_and(|mode| mode & S_IFMT == S_IFREG);
+    entry.is_dir() && (entry.name().ends_with('/') || !plain)
+}
+
 fn read_zip(file: File) -> Result<Vec<Member>> {
     let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
     if archive.len() as u64 > MAX_ENTRIES {
@@ -324,7 +332,7 @@ fn read_zip(file: File) -> Result<Vec<Member>> {
             continue;
         }
         out.push(Member {
-            is_dir: name.ends_with('/') || entry.is_dir(),
+            is_dir: is_zip_folder(&entry),
             path: normalize_member(&name),
             size: entry.size(),
             modified: entry
@@ -1351,7 +1359,7 @@ fn extract_zip(
         }
         x.budget.take_entry()?;
         let modified = entry.last_modified().and_then(zip_system_time);
-        if entry.is_dir() {
+        if is_zip_folder(&entry) {
             let meta = Some((
                 entry
                     .unix_mode()
@@ -2347,6 +2355,29 @@ mod tests {
 #[cfg(test)]
 mod seven_tests {
     use super::*;
+    #[test]
+    fn zip_keeps_backslashes_in_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        for name in ["a\\b.txt", "end\\"] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        let zip_path = dir.path().join("test.zip");
+        let format = ArchiveFormat::Zip;
+        let ctx = OpContext::default();
+        let sources = std::slice::from_ref(&src);
+        create(sources, &zip_path, format, Compression::Fast, None, &ctx).unwrap();
+        let out = dir.path().join("out");
+        extract(&zip_path, None, &out, None, &ctx).unwrap();
+        for name in ["a\\b.txt", "end\\"] {
+            assert_eq!(
+                fs::read_to_string(out.join("src").join(name)).unwrap(),
+                name
+            );
+        }
+    }
+
     #[test]
     fn seven_zip_marks_folders() {
         let dir = tempfile::tempdir().unwrap();

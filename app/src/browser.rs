@@ -30,6 +30,7 @@ pub(crate) const GROUP_HEADER_HEIGHT: f32 = 32.0;
 const COLUMN_HEADER_HEIGHT: f32 = 28.0;
 const MILLER_MIN_WIDTH: f32 = 180.0;
 const NAME_MIN_WIDTH: f32 = 180.0;
+const LOCATION_MIN_WIDTH: f32 = 140.0;
 const NAME_MAX_WIDTH: f32 = 720.0;
 const BANNER_HEIGHT: f32 = 36.0;
 const BANNER_PAD_X: f32 = 12.0;
@@ -369,7 +370,7 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
         .unwrap_or(FALLBACK_VIEWPORT);
     let columns = if view == ViewMode::List {
-        fitted_columns(&config, viewport[0])
+        fitted_columns(&config, viewport[0], shows_location(pane))
     } else {
         Vec::new()
     };
@@ -414,8 +415,13 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         .child(body)
 }
 
-fn fitted_columns(config: &Config, width: f32) -> Vec<SortKey> {
-    let mut available = (width - (ROW_PAD_X + LIST_INSET) * 2.0 - NAME_MIN_WIDTH).max(0.0);
+fn fitted_columns(config: &Config, width: f32, located: bool) -> Vec<SortKey> {
+    let place = if located {
+        LOCATION_MIN_WIDTH + ROW_GAP
+    } else {
+        0.0
+    };
+    let mut available = (width - (ROW_PAD_X + LIST_INSET) * 2.0 - NAME_MIN_WIDTH - place).max(0.0);
     let visible: Vec<SortKey> = config
         .columns
         .visible_columns()
@@ -527,7 +533,7 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room:
             row()
                 .key("location")
                 .grow(1.0)
-                .min_w(140.0)
+                .min_w(LOCATION_MIN_WIDTH)
                 .h_full()
                 .items_center()
                 .child(
@@ -827,9 +833,12 @@ fn list_row(
         .cursor(rune::Cursor::Default)
         .child(entry_visual(s, pane, entry, k, config, icon_size, false));
     let item = match renaming(s, pane_id, &path) {
-        Some(inline) => item
-            .grow(1.0)
-            .child(inline_input(inline, k, height - ROW_INPUT_INSET * 2.0).grow(1.0)),
+        Some(inline) => item.grow(1.0).child(
+            inline_input(inline, k, height - ROW_INPUT_INSET * 2.0)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        ),
         None => item.child(name_text(entry, k, config).shrink()),
     };
     let located = shows_location(pane);
@@ -882,7 +891,7 @@ fn list_row(
             row()
                 .key("location")
                 .grow(1.0)
-                .min_w(140.0)
+                .min_w(LOCATION_MIN_WIDTH)
                 .pr(ROW_PAD_X)
                 .items_center()
                 .child(

@@ -1866,6 +1866,7 @@ pub fn stray(edit: &mut TextEdit) -> &mut TextEdit {
 pub struct Ui {
     pub changes: Option<crate::watch::Changes>,
     pub thumbnail_settings: tally_core::config::Thumbnails,
+    pub view_settings: tally_core::config::Views,
     pub id: u64,
     pub services: Arc<Services>,
     pub tabs: Vec<Tab>,
@@ -2023,6 +2024,7 @@ impl Ui {
         let mut ui = Ui {
             changes: None,
             thumbnail_settings: config.thumbnails.clone(),
+            view_settings: config.views.clone(),
             id,
             services,
             tabs,
@@ -2220,7 +2222,10 @@ impl Ui {
 
     pub fn start_pane_listing(&mut self, pane_id: u64, config: &Config) {
         let saved = if config.views.remember_folder_views {
-            let uri = self.find_pane(pane_id).map(|p| p.location.uri());
+            let uri = self
+                .find_pane(pane_id)
+                .filter(|pane| pane.visited.as_ref() != Some(&pane.location))
+                .map(|pane| pane.location.uri());
             uri.and_then(|uri| self.services.state.lock().folder_views.get(&uri).cloned())
         } else {
             None

@@ -48,10 +48,11 @@ impl Services {
     }
 
     pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
-        let before = self.config.read().thumbnails.clone();
+        let before = self.config.read().clone();
         self.update_config_silent(f);
         self.save_config();
-        if before != self.config.read().thumbnails {
+        let now = self.config.read().clone();
+        if before.thumbnails != now.thumbnails || before.views != now.views {
             self.wake();
         }
     }

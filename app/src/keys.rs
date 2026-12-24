@@ -2032,6 +2032,116 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn default_views_reach_every_open_pane() {
+        crate::isolated_test::run("keys::tests::default_views_reach_every_open_pane", || {
+            let mut f = Fixture::new(&["a.txt", ".b"]);
+            std::fs::create_dir(f.path("z")).unwrap();
+            f.set(|s| crate::actions::set_view(s, tally_core::config::ViewMode::Grid));
+            f.set(crate::state::Ui::toggle_split);
+            until(&mut f, |s| s.tab().panes.iter().all(|p| !p.loading));
+            f.rt.state.services.update_config(|c| {
+                c.views.show_hidden = true;
+                c.views.directories_first = false;
+                c.views.group_by = tally_core::entry::GroupKey::Type;
+            });
+            until(&mut f, |s| {
+                s.tab().panes.iter().all(|p| {
+                    p.entries.len() == 3
+                        && !p.loading
+                        && !p.sort.directories_first
+                        && p.group == tally_core::entry::GroupKey::Type
+                })
+            });
+        });
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_view_of_each_pane() {
+        crate::isolated_test::run("keys::tests::a_refresh_keeps_the_view_of_each_pane", || {
+            let mut f = Fixture::new(&["a.txt"]);
+            f.set(|s| crate::actions::set_view(s, tally_core::config::ViewMode::List));
+            f.set(crate::state::Ui::toggle_split);
+            until(&mut f, |s| s.tab().panes.iter().all(|p| !p.loading));
+            f.set(|s| crate::actions::set_view(s, tally_core::config::ViewMode::Grid));
+            std::fs::write(f.path("b.txt"), "x").unwrap();
+            f.set(|s| {
+                let config = s.services.config();
+                let ids: Vec<_> = s.tab().panes.iter().map(|p| p.id).collect();
+                for id in ids {
+                    s.start_pane_listing(id, &config);
+                }
+            });
+            until(&mut f, |s| {
+                s.tab()
+                    .panes
+                    .iter()
+                    .all(|p| !p.loading && p.entries.len() == 2)
+            });
+            let views: Vec<_> = f.rt.state.tab().panes.iter().map(|p| p.view).collect();
+            assert_eq!(
+                views,
+                [
+                    tally_core::config::ViewMode::List,
+                    tally_core::config::ViewMode::Grid
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn long_names_leave_room_for_what_is_next_to_them() {
+        crate::isolated_test::run(
+            "keys::tests::long_names_leave_room_for_what_is_next_to_them",
+            || {
+                let long = format!("{}.txt", "W".repeat(250));
+                let mut f = Fixture::new(&[&long]);
+                f.set(|s| {
+                    s.services.update_config(|c| {
+                        c.columns.show_accessed = true;
+                        c.columns.show_created = true;
+                        c.columns.show_items = true;
+                    });
+                    crate::actions::set_view(s, tally_core::config::ViewMode::List);
+                });
+                let rect = |f: &Fixture, key: &str| {
+                    f.rt.elements()
+                        .into_iter()
+                        .rfind(|e| e.key.as_deref() == Some(key))
+                        .unwrap()
+                        .rect
+                };
+                let plain = rect(&f, "column-Size");
+                f.press(Key::Function(2));
+                assert!(f.rt.state.inline_edit.is_some());
+                for _ in 0..10 {
+                    f.frame();
+                }
+                assert_eq!(rect(&f, "column-Size"), plain);
+                f.press(Key::Escape);
+                tally_core::recent::add(&f.path(&long)).unwrap();
+                f.set(|s| s.navigate(Location::Recent));
+                until(&mut f, |s| {
+                    !s.pane().loading && !s.pane().entries.is_empty()
+                });
+                for _ in 0..10 {
+                    f.frame();
+                }
+                assert!(rect(&f, "name")[2] >= 160.0, "{:?}", rect(&f, "name"));
+                let bar = rect(&f, "status");
+                f.set(|s| {
+                    s.status_note = Some(crate::state::StatusNote {
+                        text: format!("Moved “{long}” to Trash"),
+                        created: std::time::Instant::now(),
+                        reveal: None,
+                    });
+                });
+                let note = rect(&f, "status-note");
+                assert!(note[0] + note[2] <= bar[0] + bar[2], "{note:?} {bar:?}");
+            },
+        );
+    }
+
+    #[test]
     fn the_palette_keeps_its_highlight_in_view() {
         let mut f = Fixture::new(&["a.txt"]);
         f.set(crate::palette::open);

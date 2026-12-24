@@ -295,7 +295,7 @@ impl ToolbarItem {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Views {
     pub view_mode: ViewMode,
