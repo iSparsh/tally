@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, percent_encode};
@@ -374,6 +376,12 @@ pub struct ManagedMount {
 type MountCheckFn = fn(&Path) -> bool;
 type UnmountFn = fn(&Path) -> Result<(), String>;
 
+#[derive(Debug)]
+pub struct RunningMount {
+    pub record: ManagedMount,
+    child: Child,
+}
+
 pub struct ManagedMounts {
     base_dir: PathBuf,
     entries: Vec<ManagedMount>,
@@ -409,6 +417,18 @@ impl ManagedMounts {
         }
     }
 
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    pub fn mount_check(&self) -> MountCheckFn {
+        self.mount_check
+    }
+
+    pub fn unmount_fn(&self) -> UnmountFn {
+        self.unmount_fn
+    }
+
     pub fn list(&self) -> Vec<ManagedMount> {
         self.entries.clone()
     }
@@ -424,6 +444,35 @@ impl ManagedMounts {
         })
     }
 
+    pub fn mountpoint_for_sshfs(&self, target: &str) -> Option<PathBuf> {
+        self.entries.iter().find_map(|m| match &m.kind {
+            ManagedKind::Sshfs { target: t } if t == target => Some(m.mountpoint.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn insert(&mut self, running: RunningMount) -> PathBuf {
+        let mountpoint = running.record.mountpoint.clone();
+        self.entries.retain(|m| m.mountpoint != mountpoint);
+        self.entries.push(running.record);
+        self.children.insert(mountpoint.clone(), running.child);
+        mountpoint
+    }
+
+    pub fn take_running(&mut self, mountpoint: &Path) -> Option<RunningMount> {
+        let idx = self
+            .entries
+            .iter()
+            .position(|m| m.mountpoint == mountpoint)?;
+        let record = self.entries.remove(idx);
+        let child = self.children.remove(mountpoint)?;
+        Some(RunningMount { record, child })
+    }
+
+    pub fn restore(&mut self, running: RunningMount) {
+        self.insert(running);
+    }
+
     pub fn mount_rclone(
         &mut self,
         remote: &str,
@@ -437,50 +486,16 @@ impl ManagedMounts {
         {
             return Ok(existing);
         }
-        let slug = slug_for("cloud", remote);
-        let mountpoint = self.prepare_mountpoint(&slug)?;
-
-        let mut cmd = Command::new(rclone_bin);
-        for (key, _) in std::env::vars_os() {
-            if key
-                .to_str()
-                .is_some_and(|k| k.starts_with("RCLONE_") && k != "RCLONE_CONFIG")
-            {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.arg("mount")
-            .arg(format!("{remote}:"))
-            .arg(&mountpoint)
-            .arg("--vfs-cache-mode")
-            .arg("full")
-            .arg("--dir-cache-time")
-            .arg("30s")
-            .arg("--poll-interval")
-            .arg("15s")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        if let Some(cfg) = config_path {
-            cmd.arg("--config").arg(cfg);
-        }
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start rclone mount: {e}"))?;
-        self.wait_for_mount(
-            child,
-            mountpoint.clone(),
-            ManagedMount {
-                id: format!("rclone:{remote}"),
-                label: clean_display_text(label),
-                mountpoint,
-                kind: ManagedKind::Rclone {
-                    remote: remote.to_string(),
-                },
-            },
+        let running = start_rclone_mount(
+            &self.base_dir,
+            remote,
+            label,
+            rclone_bin,
+            config_path,
+            self.mount_check,
             cancel,
-        )
+        )?;
+        Ok(self.insert(running))
     }
 
     pub fn mount_sshfs(
@@ -490,54 +505,179 @@ impl ManagedMounts {
         cancel: &AtomicBool,
     ) -> Result<PathBuf, String> {
         let target = spec.sshfs_target()?;
-        if let Some(existing) = self.entries.iter().find_map(|m| match &m.kind {
-            ManagedKind::Sshfs { target: t } if *t == target => Some(m.mountpoint.clone()),
-            _ => None,
-        }) && (self.mount_check)(&existing)
+        if let Some(existing) = self.mountpoint_for_sshfs(&target)
+            && (self.mount_check)(&existing)
         {
             return Ok(existing);
         }
-        let slug = slug_for("sshfs", &spec.effective_label());
-        let mountpoint = self.prepare_mountpoint(&slug)?;
-
-        let mut cmd = Command::new(sshfs_bin);
-        cmd.arg("-f")
-            .arg("-o")
-            .arg("reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,BatchMode=yes")
-            .arg(&target)
-            .arg(&mountpoint)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        if let Some(port) = spec.port
-            && port != 0
-            && port != ServerProtocol::Sftp.default_port()
-        {
-            cmd.arg("-p").arg(port.to_string());
-        }
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start sshfs: {e}"))?;
-        self.wait_for_mount(
-            child,
-            mountpoint.clone(),
-            ManagedMount {
-                id: format!("sshfs:{target}"),
-                label: spec.effective_label(),
-                mountpoint,
-                kind: ManagedKind::Sshfs { target },
-            },
-            cancel,
-        )
+        let running = start_sshfs_mount(&self.base_dir, spec, sshfs_bin, self.mount_check, cancel)?;
+        Ok(self.insert(running))
     }
 
     pub fn unmount(&mut self, mountpoint: &Path) -> Result<(), String> {
-        if !self.is_managed(mountpoint) {
+        let Some(running) = self.take_running(mountpoint) else {
             return Err("Mount is not managed by Tally.".into());
+        };
+        let res = finish_unmount(mountpoint, Some(running.child), self.unmount_fn);
+        if res.is_err() {
+            self.entries.push(running.record);
         }
-        let unmount_result = (self.unmount_fn)(mountpoint);
-        if let Some(mut child) = self.children.remove(mountpoint) {
+        res
+    }
+
+    pub fn unmount_all(&mut self) {
+        let targets: Vec<PathBuf> = self.entries.iter().map(|m| m.mountpoint.clone()).collect();
+        for mountpoint in targets {
+            let _ = self.unmount(&mountpoint);
+        }
+        for (_, mut child) in self.children.drain() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.entries.clear();
+    }
+}
+
+pub fn start_rclone_mount(
+    base_dir: &Path,
+    remote: &str,
+    label: &str,
+    rclone_bin: &Path,
+    config_path: Option<&Path>,
+    mount_check: MountCheckFn,
+    cancel: &AtomicBool,
+) -> Result<RunningMount, String> {
+    let slug = slug_for("cloud", remote);
+    let mountpoint = prepare_mountpoint(base_dir, &slug)?;
+
+    let mut cmd = Command::new(rclone_bin);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|k| k.starts_with("RCLONE_") && k != "RCLONE_CONFIG")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.arg("mount")
+        .arg(format!("{remote}:"))
+        .arg(&mountpoint)
+        .arg("--vfs-cache-mode")
+        .arg("full")
+        .arg("--dir-cache-time")
+        .arg("30s")
+        .arg("--poll-interval")
+        .arg("15s")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some(cfg) = config_path {
+        cmd.arg("--config").arg(cfg);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start rclone mount: {e}"))?;
+    let last_stderr = child.stderr.take().map(spawn_stderr_drain);
+    wait_for_mount(
+        child,
+        last_stderr,
+        mountpoint.clone(),
+        ManagedMount {
+            id: format!("rclone:{remote}"),
+            label: clean_display_text(label),
+            mountpoint,
+            kind: ManagedKind::Rclone {
+                remote: remote.to_string(),
+            },
+        },
+        mount_check,
+        cancel,
+    )
+}
+
+pub fn start_sshfs_mount(
+    base_dir: &Path,
+    spec: &ConnectSpec,
+    sshfs_bin: &Path,
+    mount_check: MountCheckFn,
+    cancel: &AtomicBool,
+) -> Result<RunningMount, String> {
+    let target = spec.sshfs_target()?;
+    let slug = slug_for("sshfs", &spec.effective_label());
+    let mountpoint = prepare_mountpoint(base_dir, &slug)?;
+
+    let mut cmd = Command::new(sshfs_bin);
+    cmd.arg("-f")
+        .arg("-o")
+        .arg("reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,BatchMode=yes")
+        .arg(&target)
+        .arg(&mountpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some(port) = spec.port
+        && port != 0
+        && port != ServerProtocol::Sftp.default_port()
+    {
+        cmd.arg("-p").arg(port.to_string());
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start sshfs: {e}"))?;
+    let last_stderr = child.stderr.take().map(spawn_stderr_drain);
+    wait_for_mount(
+        child,
+        last_stderr,
+        mountpoint.clone(),
+        ManagedMount {
+            id: format!("sshfs:{target}"),
+            label: spec.effective_label(),
+            mountpoint,
+            kind: ManagedKind::Sshfs { target },
+        },
+        mount_check,
+        cancel,
+    )
+}
+
+pub fn finish_unmount(
+    mountpoint: &Path,
+    child: Option<Child>,
+    unmount_fn: UnmountFn,
+) -> Result<(), String> {
+    let unmount_result = unmount_fn(mountpoint);
+    if let Some(mut child) = child {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+    if unmount_result.is_ok() {
+        let _ = fs::remove_dir(mountpoint);
+    }
+    unmount_result
+}
+
+pub fn finish_unmount_running(
+    mountpoint: &Path,
+    running: RunningMount,
+    unmount_fn: UnmountFn,
+) -> Result<(), Box<(String, RunningMount)>> {
+    let RunningMount { record, mut child } = running;
+    match unmount_fn(mountpoint) {
+        Ok(()) => {
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 match child.try_wait() {
@@ -552,89 +692,92 @@ impl ManagedMounts {
                     }
                 }
             }
-        }
-        if unmount_result.is_ok() {
-            self.entries.retain(|m| m.mountpoint != mountpoint);
             let _ = fs::remove_dir(mountpoint);
+            Ok(())
         }
-        unmount_result
-    }
-
-    pub fn unmount_all(&mut self) {
-        let targets: Vec<PathBuf> = self.entries.iter().map(|m| m.mountpoint.clone()).collect();
-        for mountpoint in targets {
-            let _ = self.unmount(&mountpoint);
-        }
-        for (_, mut child) in self.children.drain() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        self.entries.clear();
-    }
-
-    fn prepare_mountpoint(&self, slug: &str) -> Result<PathBuf, String> {
-        fs::create_dir_all(&self.base_dir)
-            .map_err(|e| format!("Could not create mount folder: {e}"))?;
-        let mountpoint = self.base_dir.join(slug);
-        fs::create_dir_all(&mountpoint).map_err(|e| format!("Could not create mountpoint: {e}"))?;
-        Ok(mountpoint)
-    }
-
-    fn wait_for_mount(
-        &mut self,
-        mut child: Child,
-        mountpoint: PathBuf,
-        record: ManagedMount,
-        cancel: &AtomicBool,
-    ) -> Result<PathBuf, String> {
-        let deadline = Instant::now() + MOUNT_TIMEOUT;
-        while Instant::now() < deadline {
-            if cancel.load(Ordering::Acquire) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = fs::remove_dir(&mountpoint);
-                return Err("Mount cancelled.".into());
-            }
-            if (self.mount_check)(&mountpoint) {
-                self.entries.retain(|m| m.mountpoint != mountpoint);
-                self.entries.push(record);
-                self.children.insert(mountpoint.clone(), child);
-                return Ok(mountpoint);
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let stderr = read_child_stderr(&mut child);
-                    let _ = fs::remove_dir(&mountpoint);
-                    return Err(if stderr.is_empty() {
-                        format!("Mount exited with status {status}.")
-                    } else {
-                        stderr
-                    });
-                }
-                Ok(None) => std::thread::sleep(MOUNT_POLL_INTERVAL),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_dir(&mountpoint);
-                    return Err(format!("Mount process failed: {e}"));
-                }
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_dir(&mountpoint);
-        Err("Timed out waiting for mount to become ready.".into())
+        Err(err) => Err(Box::new((err, RunningMount { record, child }))),
     }
 }
 
-fn read_child_stderr(child: &mut Child) -> String {
-    use std::io::Read;
-    let Some(mut stderr) = child.stderr.take() else {
-        return String::new();
-    };
-    let mut buf = String::new();
-    let _ = stderr.read_to_string(&mut buf);
-    clean_display_text(buf.lines().last().unwrap_or(""))
+fn prepare_mountpoint(base_dir: &Path, slug: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(base_dir).map_err(|e| format!("Could not create mount folder: {e}"))?;
+    let mountpoint = base_dir.join(slug);
+    fs::create_dir_all(&mountpoint).map_err(|e| format!("Could not create mountpoint: {e}"))?;
+    Ok(mountpoint)
+}
+
+fn spawn_stderr_drain(stderr: ChildStderr) -> Arc<Mutex<String>> {
+    let last_line = Arc::new(Mutex::new(String::new()));
+    let slot = last_line.clone();
+    let _ = std::thread::Builder::new()
+        .name("tally-mount-stderr".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let cleaned = clean_display_text(&line);
+                        if !cleaned.is_empty()
+                            && let Ok(mut guard) = slot.lock()
+                        {
+                            *guard = cleaned;
+                        }
+                    }
+                }
+            }
+        });
+    last_line
+}
+
+fn wait_for_mount(
+    mut child: Child,
+    last_stderr: Option<Arc<Mutex<String>>>,
+    mountpoint: PathBuf,
+    record: ManagedMount,
+    mount_check: MountCheckFn,
+    cancel: &AtomicBool,
+) -> Result<RunningMount, String> {
+    let deadline = Instant::now() + MOUNT_TIMEOUT;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir(&mountpoint);
+            return Err("Mount cancelled.".into());
+        }
+        if mount_check(&mountpoint) {
+            return Ok(RunningMount { record, child });
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                std::thread::sleep(Duration::from_millis(20));
+                let stderr = last_stderr
+                    .as_ref()
+                    .and_then(|s| s.lock().ok().map(|g| g.clone()))
+                    .unwrap_or_default();
+                let _ = fs::remove_dir(&mountpoint);
+                return Err(if stderr.is_empty() {
+                    format!("Mount exited with status {status}.")
+                } else {
+                    stderr
+                });
+            }
+            Ok(None) => std::thread::sleep(MOUNT_POLL_INTERVAL),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir(&mountpoint);
+                return Err(format!("Mount process failed: {e}"));
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir(&mountpoint);
+    Err("Timed out waiting for mount to become ready.".into())
 }
 
 fn default_unmount_fuse(path: &Path) -> Result<(), String> {
@@ -755,5 +898,82 @@ mod tests {
         assert!(mgr.list().is_empty());
         assert!(!mp.exists());
         assert!(external.exists());
+    }
+
+    #[test]
+    fn rclone_mount_drains_large_stderr_without_blocking_and_respects_cancel() {
+        fn ready_when_marker_exists(path: &Path) -> bool {
+            path.join(".mounted").exists()
+        }
+        fn never_ready(_path: &Path) -> bool {
+            false
+        }
+        fn fake_unmount(path: &Path) -> Result<(), String> {
+            let _ = fs::remove_file(path.join(".mounted"));
+            Ok(())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mounts_root = dir.path().join("mounts");
+        let noisy = dir.path().join("noisy-rclone");
+        fs::write(
+            &noisy,
+            "#!/bin/sh\n\
+             mkdir -p \"$3\"\n\
+             touch \"$3/.mounted\"\n\
+             i=0\n\
+             while [ $i -lt 2048 ]; do\n\
+               printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n' >&2\n\
+               i=$((i + 1))\n\
+             done\n\
+             touch \"$3/.drained\"\n\
+             while [ -f \"$3/.mounted\" ]; do sleep 0.05; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&noisy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let running = start_rclone_mount(
+            &mounts_root,
+            "noisy",
+            "Noisy",
+            &noisy,
+            None,
+            ready_when_marker_exists,
+            &cancel,
+        )
+        .unwrap();
+        let mp = running.record.mountpoint.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mp.join(".drained").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mp.join(".drained").exists());
+        finish_unmount_running(&mp, running, fake_unmount).unwrap();
+
+        let slow = dir.path().join("slow-rclone");
+        fs::write(&slow, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+        let cancel_slow = Arc::new(AtomicBool::new(false));
+        let trigger = cancel_slow.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(180));
+            trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = start_rclone_mount(
+            &mounts_root,
+            "slow",
+            "Slow",
+            &slow,
+            None,
+            never_ready,
+            &cancel_slow,
+        )
+        .err()
+        .unwrap();
+        handle.join().unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

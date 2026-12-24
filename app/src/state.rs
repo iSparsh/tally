@@ -2041,6 +2041,7 @@ pub struct Ui {
     pub drives: Vec<Drive>,
     pub remote_mounts: Vec<(String, String)>,
     pub network_mounts: Vec<tally_core::mounts::NetworkMount>,
+    pub managed_mounts: Vec<tally_core::nearby::connect::ManagedMount>,
     pub cloud_remotes: Vec<tally_core::nearby::rclone::CloudRemote>,
     pub dropbox_folders: Vec<tally_core::nearby::rclone::DropboxFolder>,
     pub drive_busy: HashSet<PathBuf>,
@@ -2078,6 +2079,19 @@ impl Ui {
             || self.glance.is_some()
             || self.dialog.is_some()
             || self.settings.is_some()
+    }
+
+    pub fn managed_mount_path(&self, remote: &str) -> Option<PathBuf> {
+        self.managed_mounts.iter().find_map(|m| match &m.kind {
+            tally_core::nearby::connect::ManagedKind::Rclone { remote: r } if r == remote => {
+                Some(m.mountpoint.clone())
+            }
+            _ => None,
+        })
+    }
+
+    pub fn is_managed_mount(&self, path: &Path) -> bool {
+        self.managed_mounts.iter().any(|m| m.mountpoint == path)
     }
 
     pub fn new(initial: Option<Location>, chooser: Option<ChooserState>) -> Ui {
@@ -2217,6 +2231,7 @@ impl Ui {
             drives: Vec::new(),
             remote_mounts: Vec::new(),
             network_mounts: Vec::new(),
+            managed_mounts: Vec::new(),
             cloud_remotes: Vec::new(),
             dropbox_folders: Vec::new(),
             drive_busy: HashSet::new(),

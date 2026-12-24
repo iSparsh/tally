@@ -364,7 +364,7 @@ pub fn submit_connect_server(s: &mut Ui) {
 }
 
 pub fn open_cloud_remote(s: &mut Ui, remote: CloudRemote) {
-    if let Some(existing) = s.services.managed_mount_path(&remote.name) {
+    if let Some(existing) = s.managed_mount_path(&remote.name) {
         s.navigate(Location::local(existing));
         return;
     }
@@ -484,14 +484,19 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             label,
             result,
             open,
+            managed_mounts,
         } => {
             s.nearby.mount_busy.remove(&key);
+            s.managed_mounts = managed_mounts;
             match result {
                 Ok(path) => {
                     s.nearby.error = None;
                     if open {
                         s.navigate(Location::local(path));
                     }
+                }
+                Err(err) if err == "Mount cancelled." => {
+                    actions::toast(s, "Mount cancelled", Some(label));
                 }
                 Err(err) => {
                     s.nearby.error = Some(err.clone());
@@ -508,8 +513,10 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             path,
             label,
             result,
+            managed_mounts,
         } => {
             s.nearby.mount_busy.remove(&path.display().to_string());
+            s.managed_mounts = managed_mounts;
             match result {
                 Ok(()) => {
                     s.nearby.error = None;
@@ -638,7 +645,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
     }
 
     for mount in &s.network_mounts {
-        if s.services.is_managed_mount(&mount.mountpoint) {
+        if s.is_managed_mount(&mount.mountpoint) {
             continue;
         }
         let detail = mount.source.clone();
@@ -707,7 +714,7 @@ fn dispatch_send(s: &mut Ui, tx: &mut Tx, sources: Vec<PathBuf>, target: SendTar
             s.services.send_localsend(s.id, peer, sources, None);
         }
         SendTarget::CloudRemote(remote) => {
-            if let Some(mountpoint) = s.services.managed_mount_path(&remote.name) {
+            if let Some(mountpoint) = s.managed_mount_path(&remote.name) {
                 actions::copy_into(s, sources, mountpoint);
             } else {
                 s.services.send_rclone(s.id, remote, sources);
@@ -1622,7 +1629,7 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
 fn online_drives_section(s: &Ui, k: &Kit) -> El {
     let mut rows = Vec::new();
     for remote in &s.cloud_remotes {
-        let mounted = s.services.managed_mount_path(&remote.name);
+        let mounted = s.managed_mount_path(&remote.name);
         let key = format!("cloud:{}", remote.name);
         let busy = s.nearby.mount_busy.contains(&key);
         let subtitle = if busy {
@@ -1634,9 +1641,22 @@ fn online_drives_section(s: &Ui, k: &Kit) -> El {
         };
         let open_remote = remote.clone();
         let trailing = if busy {
-            el().size(24.0, 24.0)
-                .center()
-                .child(Spinner::new().size(14.0).build(k))
+            let cancel_key = key.clone();
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    el().size(20.0, 20.0)
+                        .center()
+                        .child(Spinner::new().size(14.0).build(k)),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut Ui| s.services.cancel_mount(&cancel_key))
+                        .build(k),
+                )
         } else if let Some(mp) = mounted.clone() {
             let open_mp = mp.clone();
             let disc_label = remote.name.clone();
@@ -1748,7 +1768,7 @@ fn servers_section(s: &Ui, k: &Kit) -> El {
     }
 
     for mount in &s.network_mounts {
-        if s.services.is_managed_mount(&mount.mountpoint) {
+        if s.is_managed_mount(&mount.mountpoint) {
             continue;
         }
         let open_mp = mount.mountpoint.clone();

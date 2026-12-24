@@ -1,12 +1,14 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tally_core::nearby::connect::{
-    ConnectSpec, ManagedMounts, fusermount_available, sshfs_available,
+    ConnectSpec, ManagedMount, ManagedMounts, finish_unmount_running, fusermount_available,
+    sshfs_available, start_rclone_mount, start_sshfs_mount,
 };
 use tally_core::nearby::localsend::{
     DEFAULT_PORT, DEFAULT_RECEIVE_DURATION, IncomingOffer, LocalSendError, LocalSendPeer,
@@ -60,17 +62,20 @@ pub enum NearbyEvent {
         label: String,
         result: Result<PathBuf, String>,
         open: bool,
+        managed_mounts: Vec<ManagedMount>,
     },
     UnmountDone {
         path: PathBuf,
         label: String,
         result: Result<(), String>,
+        managed_mounts: Vec<ManagedMount>,
     },
 }
 
 #[derive(Default)]
 pub struct NearbyServices {
     managed_mounts: Mutex<ManagedMounts>,
+    mount_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     receiver: Mutex<Option<LocalSendReceiver>>,
     localsend_cache: Mutex<Option<(Instant, Vec<LocalSendPeer>)>>,
     localsend_scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
@@ -79,6 +84,9 @@ pub struct NearbyServices {
 impl NearbyServices {
     pub fn cleanup(&self) {
         if let Some(cancel) = self.localsend_scan_cancel.lock().take() {
+            cancel.store(true, Ordering::Release);
+        }
+        for cancel in self.mount_cancels.lock().drain().map(|(_, c)| c) {
             cancel.store(true, Ordering::Release);
         }
         if let Some(mut rx) = self.receiver.lock().take() {
@@ -118,15 +126,14 @@ impl Services {
         self.nearby.cleanup();
     }
 
-    pub fn managed_mount_path(&self, remote: &str) -> Option<PathBuf> {
-        self.nearby
-            .managed_mounts
-            .lock()
-            .mountpoint_for_rclone(remote)
+    pub fn managed_mounts_snapshot(&self) -> Vec<ManagedMount> {
+        self.nearby.managed_mounts.lock().list()
     }
 
-    pub fn is_managed_mount(&self, path: &Path) -> bool {
-        self.nearby.managed_mounts.lock().is_managed(path)
+    pub fn cancel_mount(&self, key: &str) {
+        if let Some(cancel) = self.nearby.mount_cancels.lock().get(key) {
+            cancel.store(true, Ordering::Release);
+        }
     }
 
     fn begin_nearby_job(
@@ -595,6 +602,11 @@ impl Services {
     pub fn mount_cloud_remote(self: &Arc<Self>, window: u64, remote: CloudRemote, open: bool) {
         let key = format!("cloud:{}", remote.name);
         let label = remote.name.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.nearby
+            .mount_cancels
+            .lock()
+            .insert(key.clone(), cancel.clone());
         let svc = self.clone();
         self.background(move || {
             let client = RcloneClient::default();
@@ -606,16 +618,34 @@ impl Services {
                     "fusermount3 is not installed. Install fuse3 to mount online drives.".into(),
                 ),
                 Some(bin) => {
-                    let cancel = AtomicBool::new(false);
-                    svc.nearby.managed_mounts.lock().mount_rclone(
-                        &remote.name,
-                        &remote.name,
-                        &bin,
-                        client.config_path.as_deref(),
-                        &cancel,
-                    )
+                    let (existing, base_dir, mount_check) = {
+                        let guard = svc.nearby.managed_mounts.lock();
+                        (
+                            guard.mountpoint_for_rclone(&remote.name),
+                            guard.base_dir().to_path_buf(),
+                            guard.mount_check(),
+                        )
+                    };
+                    if let Some(mp) = existing
+                        && mount_check(&mp)
+                    {
+                        Ok(mp)
+                    } else {
+                        start_rclone_mount(
+                            &base_dir,
+                            &remote.name,
+                            &remote.name,
+                            &bin,
+                            client.config_path.as_deref(),
+                            mount_check,
+                            &cancel,
+                        )
+                        .map(|running| svc.nearby.managed_mounts.lock().insert(running))
+                    }
                 }
             };
+            svc.nearby.mount_cancels.lock().remove(&key);
+            let managed_mounts = svc.managed_mounts_snapshot();
             if result.is_ok() {
                 svc.refresh_places();
             }
@@ -626,6 +656,7 @@ impl Services {
                     label,
                     result,
                     open,
+                    managed_mounts,
                 }),
             );
         });
@@ -634,6 +665,11 @@ impl Services {
     pub fn mount_sshfs_server(self: &Arc<Self>, window: u64, spec: ConnectSpec) {
         let label = spec.effective_label();
         let key = format!("sshfs:{label}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.nearby
+            .mount_cancels
+            .lock()
+            .insert(key.clone(), cancel.clone());
         let svc = self.clone();
         self.background(move || {
             let result = match find_program("sshfs") {
@@ -644,14 +680,30 @@ impl Services {
                 Some(_) if !fusermount_available() => {
                     Err("fusermount3 is not installed. Install fuse3 to mount with sshfs.".into())
                 }
-                Some(bin) => {
-                    let cancel = AtomicBool::new(false);
-                    svc.nearby
-                        .managed_mounts
-                        .lock()
-                        .mount_sshfs(&spec, &bin, &cancel)
-                }
+                Some(bin) => match spec.sshfs_target() {
+                    Err(e) => Err(e),
+                    Ok(target) => {
+                        let (existing, base_dir, mount_check) = {
+                            let guard = svc.nearby.managed_mounts.lock();
+                            (
+                                guard.mountpoint_for_sshfs(&target),
+                                guard.base_dir().to_path_buf(),
+                                guard.mount_check(),
+                            )
+                        };
+                        if let Some(mp) = existing
+                            && mount_check(&mp)
+                        {
+                            Ok(mp)
+                        } else {
+                            start_sshfs_mount(&base_dir, &spec, &bin, mount_check, &cancel)
+                                .map(|running| svc.nearby.managed_mounts.lock().insert(running))
+                        }
+                    }
+                },
             };
+            svc.nearby.mount_cancels.lock().remove(&key);
+            let managed_mounts = svc.managed_mounts_snapshot();
             if result.is_ok() {
                 svc.refresh_places();
             }
@@ -662,6 +714,7 @@ impl Services {
                     label,
                     result,
                     open: true,
+                    managed_mounts,
                 }),
             );
         });
@@ -670,15 +723,22 @@ impl Services {
     pub fn unmount_network_mount(self: &Arc<Self>, window: u64, path: PathBuf, label: String) {
         let svc = self.clone();
         self.background(move || {
-            let result = {
-                let mut managed = svc.nearby.managed_mounts.lock();
-                if managed.is_managed(&path) {
-                    managed.unmount(&path)
-                } else {
-                    drop(managed);
-                    tally_core::mounts::unmount_fuse(&path).map_err(|e| e.to_string())
-                }
+            let (taken, unmount_fn) = {
+                let mut guard = svc.nearby.managed_mounts.lock();
+                (guard.take_running(&path), guard.unmount_fn())
             };
+            let result = match taken {
+                Some(running) => match finish_unmount_running(&path, running, unmount_fn) {
+                    Ok(()) => Ok(()),
+                    Err(failed) => {
+                        let (err, restored) = *failed;
+                        svc.nearby.managed_mounts.lock().restore(restored);
+                        Err(err)
+                    }
+                },
+                None => tally_core::mounts::unmount_fuse(&path).map_err(|e| e.to_string()),
+            };
+            let managed_mounts = svc.managed_mounts_snapshot();
             if result.is_ok() {
                 svc.refresh_places();
             }
@@ -688,6 +748,7 @@ impl Services {
                     path,
                     label,
                     result,
+                    managed_mounts,
                 }),
             );
         });

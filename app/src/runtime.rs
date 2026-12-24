@@ -650,6 +650,7 @@ fn handle_event(
             drives,
             remote,
             network_mounts,
+            managed_mounts,
             cloud_remotes,
             dropbox_folders,
             bookmarks,
@@ -678,6 +679,7 @@ fn handle_event(
             }
             s.remote_mounts = remote;
             s.network_mounts = network_mounts;
+            s.managed_mounts = managed_mounts;
             s.cloud_remotes = cloud_remotes;
             s.dropbox_folders = dropbox_folders;
             s.bookmarks = bookmarks;

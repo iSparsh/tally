@@ -157,6 +157,7 @@ pub enum Event {
         drives: Vec<tally_core::mounts::Drive>,
         remote: Vec<(String, String)>,
         network_mounts: Vec<tally_core::mounts::NetworkMount>,
+        managed_mounts: Vec<tally_core::nearby::connect::ManagedMount>,
         cloud_remotes: Vec<tally_core::nearby::rclone::CloudRemote>,
         dropbox_folders: Vec<tally_core::nearby::rclone::DropboxFolder>,
         places: Arc<Vec<(String, PathBuf)>>,
@@ -903,6 +904,7 @@ impl Services {
                         .chain(remote.iter().map(|(_, uri)| PathBuf::from(uri)))
                         .collect();
                     let network_mounts = previous.network_mounts();
+                    let managed_mounts = worker.managed_mounts_snapshot();
                     let cloud_remotes = tally_core::nearby::rclone::discover_remotes();
                     let dropbox_folders = tally_core::nearby::rclone::discover_dropbox_folders();
                     let bookmarks = tally_core::xdg::read_bookmarks();
@@ -914,6 +916,7 @@ impl Services {
                                 drives: drives.clone(),
                                 remote: remote.clone(),
                                 network_mounts: network_mounts.clone(),
+                                managed_mounts: managed_mounts.clone(),
                                 cloud_remotes: cloud_remotes.clone(),
                                 dropbox_folders: dropbox_folders.clone(),
                                 bookmarks: bookmarks.clone(),
