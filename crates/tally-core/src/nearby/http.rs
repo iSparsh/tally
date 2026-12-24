@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TRAILER_LINES: usize = 64;
 const STREAM_BUF: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
@@ -41,12 +42,7 @@ pub fn read_request_head<R: Read>(reader: &mut BufReader<R>) -> io::Result<Optio
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP target"))?;
     let (path, query) = split_target(target);
     let headers = read_headers(reader)?;
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<u64>().ok());
-    let chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let (content_length, chunked) = parse_framing_headers(&headers)?;
     Ok(Some(RequestHead {
         method,
         path,
@@ -74,18 +70,32 @@ pub fn read_response_head<R: Read>(reader: &mut BufReader<R>) -> io::Result<Resp
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status"))?;
     let headers = read_headers(reader)?;
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<u64>().ok());
-    let chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let (content_length, chunked) = parse_framing_headers(&headers)?;
     Ok(ResponseHead {
         status,
         headers,
         content_length,
         chunked,
     })
+}
+
+fn parse_framing_headers(headers: &HashMap<String, String>) -> io::Result<(Option<u64>, bool)> {
+    let content_length = match headers.get("content-length") {
+        Some(v) => Some(v.parse::<u64>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
+        })?),
+        None => None,
+    };
+    let chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    if chunked && content_length.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "conflicting Transfer-Encoding and Content-Length headers",
+        ));
+    }
+    Ok((content_length, chunked))
 }
 
 pub fn read_body_bytes<R: Read>(
@@ -202,11 +212,19 @@ impl<R: Read> Read for BodyReader<'_, R> {
                     if size == 0 {
                         *done = true;
                         let mut trailer = String::new();
+                        let mut count = 0usize;
                         loop {
                             trailer.clear();
                             let n = read_line_capped(self.reader, &mut trailer, 4096)?;
                             if n == 0 || trailer == "\r\n" || trailer == "\n" {
                                 break;
+                            }
+                            count += 1;
+                            if count > MAX_TRAILER_LINES {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "too many chunked trailer lines",
+                                ));
                             }
                         }
                         return Ok(0);
@@ -225,6 +243,12 @@ impl<R: Read> Read for BodyReader<'_, R> {
                 if *remaining == 0 {
                     let mut crlf = [0u8; 2];
                     self.reader.read_exact(&mut crlf)?;
+                    if crlf != *b"\r\n" {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "missing CRLF after chunk",
+                        ));
+                    }
                 }
                 Ok(n)
             }
@@ -350,7 +374,15 @@ fn read_headers<R: Read>(reader: &mut BufReader<R>) -> io::Result<HashMap<String
             break;
         }
         if let Some((name, value)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            let key = name.trim().to_ascii_lowercase();
+            let val = value.trim().to_string();
+            if key == "content-length" && headers.contains_key(&key) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate Content-Length header",
+                ));
+            }
+            headers.insert(key, val);
         }
     }
     Ok(headers)
@@ -440,4 +472,32 @@ pub fn encode_query_value(value: &str) -> String {
 
 pub fn encode_path_segment(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_conflicting_headers_duplicate_content_length_bad_crlf_and_trailer_flood() {
+        let dup = b"POST /x HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n";
+        let mut r = BufReader::new(&dup[..]);
+        assert!(read_request_head(&mut r).is_err());
+
+        let both = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n";
+        let mut r2 = BufReader::new(&both[..]);
+        assert!(read_request_head(&mut r2).is_err());
+
+        let bad_crlf = b"4\r\nTESTxx0\r\n\r\n";
+        let mut r3 = BufReader::new(&bad_crlf[..]);
+        assert!(read_body_bytes(&mut r3, None, true, 1024).is_err());
+
+        let mut flood = b"0\r\n".to_vec();
+        for _ in 0..80 {
+            flood.extend_from_slice(b"X-T: 1\r\n");
+        }
+        flood.extend_from_slice(b"\r\n");
+        let mut r4 = BufReader::new(&flood[..]);
+        assert!(read_body_bytes(&mut r4, None, true, 1024).is_err());
+    }
 }

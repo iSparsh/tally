@@ -11,9 +11,9 @@ use tally_core::nearby::connect::{
     sshfs_available, start_rclone_mount, start_sshfs_mount,
 };
 use tally_core::nearby::localsend::{
-    DEFAULT_PORT, DEFAULT_RECEIVE_DURATION, IncomingOffer, LocalSendError, LocalSendPeer,
-    LocalSendReceiver, OfferDecision, Protocol, ReceiverConfig, ReceiverEvent, discover_on_lan,
-    generate_pin, send_files,
+    DEFAULT_PORT, DEFAULT_RECEIVE_DURATION, DEFAULT_SESSION_IDLE_TIMEOUT, IncomingOffer,
+    LocalSendError, LocalSendPeer, LocalSendReceiver, OfferDecision, Protocol, ReceiverConfig,
+    ReceiverEvent, discover_on_lan, generate_pin, send_files,
 };
 use tally_core::nearby::rclone::{CloudRemote, RcloneClient};
 use tally_core::nearby::tailscale::{
@@ -614,6 +614,7 @@ impl Services {
                 protocol: Protocol::Https,
                 multicast: true,
                 duration: DEFAULT_RECEIVE_DURATION,
+                session_idle_timeout: DEFAULT_SESSION_IDLE_TIMEOUT,
             };
             let started = LocalSendReceiver::start(config.clone())
                 .or_else(|_| LocalSendReceiver::start(ReceiverConfig { port: 0, ..config }));
