@@ -1294,6 +1294,29 @@ pub(crate) mod tests {
         assert_eq!(pane.cursor, Some(f.path("d.txt")));
     }
 
+    #[test]
+    fn a_folder_link_opens_here_even_when_links_are_not_followed() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let link = f.path("link");
+        std::fs::create_dir(f.path("folder")).unwrap();
+        std::os::unix::fs::symlink(f.path("folder"), &link).unwrap();
+        f.set(|s| {
+            let config = s.services.config();
+            let options = tally_core::listing::ListOptions {
+                follow_links: false,
+                ..Default::default()
+            };
+            let listing = tally_core::listing::list(&s.pane().location, options);
+            s.pane_mut()
+                .apply_listing(listing, Default::default(), &config);
+            s.pane_mut().select_only(link.clone());
+        });
+        f.press(Key::Enter);
+        until(&mut f, |s| {
+            s.pane().location == Location::local(link.clone())
+        });
+    }
+
     fn archived(f: &Fixture) -> Location {
         let folder = f.path("Notes");
         std::fs::create_dir(&folder).unwrap();

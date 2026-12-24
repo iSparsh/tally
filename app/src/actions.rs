@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use rune::{Mods, PointerPress, TextEdit, Tx};
 use tally_core::archive::{self, ArchiveFormat, Compression};
 use tally_core::config::{ActivationMode, TypingMode, ViewMode};
-use tally_core::entry::{GroupKey, SortKey};
+use tally_core::entry::{GroupKey, LinkState, SortKey};
 use tally_core::location::{ArchiveLocation, Location};
 use tally_core::operations::ConflictChoice;
 use tally_core::search::SearchOptions;
@@ -189,12 +189,29 @@ pub fn open_entry(ui: &mut Ui, path: PathBuf, _mods: Mods) {
 }
 
 fn open_known(ui: &mut Ui, path: &Path) {
-    let config = ui.services.config();
     let pane = ui.pane();
-    let location = pane.location.clone();
     let Some(entry) = pane.entry(path).cloned() else {
         return;
     };
+    let unchecked = entry.is_symlink() && entry.link_state == LinkState::Unchecked;
+    if !unchecked || !matches!(pane.location, Location::Local(_) | Location::Recent) {
+        return open_resolved(ui, entry);
+    }
+    let (pane_id, path) = (pane.id, entry.path());
+    ui.services.offload(
+        ui.id,
+        move || tally_core::Entry::from_path(path, true),
+        move |ui, _, entry| {
+            if ui.pane().id == pane_id {
+                open_resolved(ui, entry);
+            }
+        },
+    );
+}
+
+fn open_resolved(ui: &mut Ui, entry: tally_core::Entry) {
+    let config = ui.services.config();
+    let location = ui.pane().location.clone();
     if let Some(problem) = entry.link_problem() {
         error_for_path(
             ui,
@@ -2323,15 +2340,21 @@ pub fn open_scripts_dialog(ui: &mut Ui) {
 
 pub fn open_scripts_folder(ui: &mut Ui) {
     let dir = tally_core::xdg::scripts_dir();
-    let target = dir.clone();
-    attempt(
-        ui,
-        "Could not open the scripts folder",
-        &dir,
-        "Open",
-        move || {
-            std::fs::create_dir_all(&target)?;
-            tally_core::xdg::open_default(&target)
+    open_own_folder(ui, "Could not open the scripts folder", dir);
+}
+
+fn open_own_folder(ui: &mut Ui, title: &'static str, folder: PathBuf) {
+    let target = folder.clone();
+    ui.services.offload(
+        ui.id,
+        move || std::fs::create_dir_all(&target),
+        move |ui, _, made| match made {
+            Ok(()) => {
+                ui.dialog = None;
+                ui.settings = None;
+                ui.add_tabs([Location::local(folder)], true);
+            }
+            Err(e) => error_for_path(ui, title, &folder, e.to_string(), Some("Open")),
         },
     );
 }
@@ -2339,14 +2362,7 @@ pub fn open_scripts_folder(ui: &mut Ui) {
 pub fn open_config_folder(ui: &mut Ui) {
     let path = ui.services.config_path();
     let folder = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-    let target = folder.clone();
-    attempt(
-        ui,
-        "Could not open the settings folder",
-        &folder,
-        "Open",
-        move || tally_core::xdg::open_default(&target),
-    );
+    open_own_folder(ui, "Could not open the settings folder", folder);
 }
 
 pub fn run_custom_script(ui: &mut Ui, script: tally_core::xdg::Script, paths: Vec<PathBuf>) {
@@ -2609,6 +2625,12 @@ pub const COMMANDS: &[Command] = &[
         shortcut: "",
     },
     Command {
+        id: "scripts",
+        label: "Scripts…",
+        category: "Files",
+        shortcut: "",
+    },
+    Command {
         id: "extract-here",
         label: "Extract here",
         category: "Archives",
@@ -2846,6 +2868,7 @@ pub fn run_command(ui: &mut Ui, id: &str) {
             }
         }
         "compress" => compress_dialog(ui),
+        "scripts" => open_scripts_dialog(ui),
         "extract-here" => extract_here(ui),
         "extract-to" => extract_to_dialog(ui),
         "select-all" => ui.pane_mut().select_all(),

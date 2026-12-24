@@ -263,6 +263,18 @@ fn item_name(path: &Path) -> String {
 }
 
 pub fn plain_cause(message: &str) -> String {
+    sentence_case(without_code(message))
+}
+
+fn sentence_case(mut message: String) -> String {
+    let first = message.split(' ').next().unwrap_or_default();
+    if !first.is_empty() && first.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        message[..1].make_ascii_uppercase();
+    }
+    message
+}
+
+fn without_code(message: &str) -> String {
     let Some((before, after)) = message.rsplit_once(OS_ERROR) else {
         return message.to_owned();
     };

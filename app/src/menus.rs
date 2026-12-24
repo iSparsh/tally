@@ -1074,6 +1074,16 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         }),
                 );
             }
+            if s.pane().location.native_path().is_some() {
+                menu = menu.item(
+                    menu_item(k, icons_on, "Scripts…")
+                        .command_shortcut(s, "scripts")
+                        .on_select(|s: &mut Ui| {
+                            actions::open_scripts_dialog(s);
+                            s.context_menu = None;
+                        }),
+                );
+            }
             menu = menu.separator().item(
                 menu_item(k, icons_on, "Properties")
                     .command_shortcut(s, "properties")
@@ -1237,10 +1247,14 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             );
         }
         menu = menu
-            .item(menu_item(k, icons_on, "Scripts…").on_select(|s: &mut Ui| {
-                actions::open_scripts_dialog(s);
-                s.context_menu = None;
-            }))
+            .item(
+                menu_item(k, icons_on, "Scripts…")
+                    .command_shortcut(s, "scripts")
+                    .on_select(|s: &mut Ui| {
+                        actions::open_scripts_dialog(s);
+                        s.context_menu = None;
+                    }),
+            )
             .separator()
             .item(
                 menu_item(k, icons_on, "Settings")
