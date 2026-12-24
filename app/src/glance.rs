@@ -255,22 +255,32 @@ fn show_preview(ui: &mut Ui, entry: Entry, mime: &str) {
             ensure_pdf_page(ui, &entry, stamp);
         }
         Kind::Video => {
-            if let Some(glance) = &mut ui.glance {
-                glance.content = GlanceContent::Video;
+            if path.is_file() {
+                if let Some(glance) = &mut ui.glance {
+                    glance.content = GlanceContent::Video;
+                }
+                ensure_player(ui, &entry, false);
+                ensure_media(ui, &entry);
+                ui.services.request_thumbnail(
+                    ui.id,
+                    path,
+                    true,
+                    &config.thumbnails,
+                    (entry.size, entry.modified),
+                );
+            } else if let Some(glance) = &mut ui.glance {
+                glance.content =
+                    GlanceContent::Error("No preview is available for this file".into());
             }
-            ensure_player(ui, &entry, false);
-            ensure_media(ui, &entry);
-            ui.services.request_thumbnail(
-                ui.id,
-                path,
-                true,
-                &config.thumbnails,
-                (entry.size, entry.modified),
-            );
         }
         Kind::Audio => {
-            ensure_player(ui, &entry, true);
-            ensure_media(ui, &entry);
+            if path.is_file() {
+                ensure_player(ui, &entry, true);
+                ensure_media(ui, &entry);
+            } else if let Some(glance) = &mut ui.glance {
+                glance.content =
+                    GlanceContent::Error("No preview is available for this file".into());
+            }
         }
         Kind::Image => {
             ensure_media(ui, &entry);
@@ -416,7 +426,7 @@ fn natural_size(info: Option<&MediaInfo>, shown: &rune::Image) -> [f32; 2] {
 
 fn ensure_player(ui: &mut Ui, entry: &Entry, audio: bool) {
     let Some(glance) = &mut ui.glance else { return };
-    if glance.entry.path() != entry.path() || glance.player.is_some() {
+    if glance.entry.path() != entry.path() || glance.player.is_some() || !entry.path().is_file() {
         return;
     }
     let player = if audio {
@@ -1147,6 +1157,9 @@ pub fn poll(ui: &mut Ui, tx: &mut Tx) -> bool {
 }
 
 fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -> El {
+    if let Some(GlanceContent::Error(message)) = s.glance.as_ref().map(|glance| &glance.content) {
+        return error_card(k, message.clone());
+    }
     let Some(player) = s.glance.as_ref().and_then(|glance| glance.player.as_ref()) else {
         return spinner_card(k, "Loading video", 420.0, 260.0);
     };
@@ -1265,6 +1278,9 @@ fn playback_note(error: &str) -> String {
 }
 
 fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
+    if let Some(GlanceContent::Error(message)) = s.glance.as_ref().map(|glance| &glance.content) {
+        return error_card(k, message.clone());
+    }
     let info = facts.info.as_ref();
     let title = info
         .and_then(|info| info.title.clone())
