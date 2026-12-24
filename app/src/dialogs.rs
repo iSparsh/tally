@@ -1059,7 +1059,7 @@ fn conflict_dialog(
     apply_all: bool,
 ) {
     let k = crate::view::kit_for(s, cx);
-    let source = file_name(&conflict.source);
+    let name = file_name(&conflict.destination);
     let dest = conflict
         .destination
         .parent()
@@ -1079,7 +1079,7 @@ fn conflict_dialog(
                 .child(if conflict.is_dir {
                     crate::browser::folder_icon(s, &conflict.destination, HEADER_ICON)
                 } else {
-                    rune::icon(file_icons::file(&source), HEADER_ICON)
+                    rune::icon(file_icons::file(&name), HEADER_ICON)
                 })
                 .child(
                     col()
@@ -1088,7 +1088,7 @@ fn conflict_dialog(
                         .min_w(0.0)
                         .gap(GAP_LABEL)
                         .child(
-                            text(source.clone())
+                            text(name.clone())
                                 .font(k.ty.ui_medium)
                                 .color(k.c.text_base)
                                 .truncate_middle(),
