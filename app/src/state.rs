@@ -2527,8 +2527,19 @@ impl Ui {
         if tabs.is_empty() {
             return;
         }
+        for tab in &self.tabs {
+            for pane in &tab.panes {
+                self.services.leave_pane(pane);
+            }
+        }
         self.tabs = tabs;
         self.active_tab = def.active_tab.min(self.tabs.len() - 1);
+        self.inline_edit = None;
+        self.context_menu = None;
+        self.marquee = None;
+        self.spring = None;
+        self.dragging.clear();
+        self.pending_select = None;
         if let Some(title) = def.title.clone() {
             self.title_override = Some(title);
         }
