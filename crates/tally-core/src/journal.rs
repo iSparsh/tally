@@ -132,6 +132,7 @@ enum Step {
     Copied(Box<CopyRecord>),
     Landing(String, Landing),
     Moved(String, String),
+    MovedCheck(String, String, Box<CopyRecord>),
     Paused,
     Detached(i32),
     Attached,
@@ -154,7 +155,46 @@ impl Part {
     fn stands(&self) -> bool {
         match &self.change {
             None => self.settled,
-            Some((from, to)) => from.as_ref().is_none_or(|from| !there(from)) && there(to),
+            Some((from, to)) => {
+                let trashed = self.report.trashed.first();
+                if !there(to) {
+                    return from.as_ref().is_some_and(|from| {
+                        there(from)
+                            && trashed.is_some_and(|item| {
+                                item.receipt
+                                    .as_ref()
+                                    .is_some_and(|record| !record.source_matches(from))
+                            })
+                    });
+                }
+                if from.as_ref().is_none_or(|from| !there(from)) {
+                    return true;
+                }
+                if let Some(item) = trashed
+                    && item.trashed_path == *to
+                {
+                    if item
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|record| record.matches_at(to))
+                    {
+                        return true;
+                    }
+                    if let Some(from) = from
+                        && there(from)
+                        && item
+                            .receipt
+                            .as_ref()
+                            .is_some_and(|record| !record.source_matches(from))
+                    {
+                        return true;
+                    }
+                }
+                self.report
+                    .receipts
+                    .iter()
+                    .any(|record| record.destination == *to && record.matches_at(to))
+            }
         }
     }
 }
@@ -448,7 +488,8 @@ impl Journal {
     }
 
     pub(crate) fn moved(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.write(&Step::Moved(encode(from), encode(to)))
+        let check = CopyRecord::before(from, to);
+        self.write(&Step::MovedCheck(encode(from), encode(to), Box::new(check)))
     }
 
     pub(crate) fn earlier(&self) -> Earlier {
@@ -727,6 +768,7 @@ impl Unfinished {
         let mut fillings = Vec::new();
         let mut made = Vec::new();
         let mut moved = HashSet::new();
+        let mut moved_checks = HashMap::new();
         let mut parts: Vec<Part> = Vec::new();
         for step in steps {
             match step {
@@ -827,6 +869,13 @@ impl Unfinished {
                         record.earlier.moved.push(pair);
                     }
                 }
+                Step::MovedCheck(from, to, check) => {
+                    let pair = (decode(&from), decode(&to));
+                    moved_checks.insert(pair.clone(), *check);
+                    if moved.insert(pair.clone()) {
+                        record.earlier.moved.push(pair);
+                    }
+                }
                 Step::Resumed(at) => {
                     if at != boot {
                         unsettled.clear();
@@ -849,10 +898,13 @@ impl Unfinished {
         } else {
             record.earlier.reached = 0;
         }
-        record
-            .earlier
-            .moved
-            .retain(|(from, to)| !there(from) && there(to));
+        record.earlier.moved.retain(|pair| {
+            if let Some(check) = moved_checks.get(pair) {
+                check.matches_at(&pair.1) && (!there(&pair.0) || !check.same_object(&pair.0))
+            } else {
+                !there(&pair.0) && there(&pair.1)
+            }
+        });
         let trust = |place: &Place, path: &Path| {
             let same = !lost && place.boot == now && place.mount.is_some();
             if same && place.mount == parent_mount(path) {
