@@ -176,6 +176,7 @@ pub struct Pane {
     pub folder_sizes: HashMap<PathBuf, (Option<u64>, Option<u64>)>,
     pub pending_selection: Vec<PathBuf>,
     pub archive_password: Option<String>,
+    pub query: String,
     pub miller_scroll_end: bool,
     pub miller_active: usize,
     pub miller_pending: Option<(PathBuf, Instant)>,
@@ -217,6 +218,7 @@ impl Pane {
             folder_sizes: HashMap::new(),
             pending_selection: Vec::new(),
             archive_password: None,
+            query: String::new(),
             miller_scroll_end: false,
             miller_active: 0,
             miller_pending: None,
@@ -260,6 +262,11 @@ impl Pane {
             folder_sizes: Default::default(),
             pending_selection: Vec::new(),
             archive_password: self.archive_password.clone(),
+            query: if self.filter.is_some() {
+                self.query.clone()
+            } else {
+                String::new()
+            },
             miller_scroll_end: self.miller_scroll_end,
             miller_active: self.miller_active,
             miller_pending: None,
@@ -567,6 +574,7 @@ impl Pane {
         self.pending_selection.clear();
         self.folder_sizes.clear();
         self.filter = None;
+        self.query.clear();
         self.loading = true;
     }
 
@@ -1526,6 +1534,7 @@ pub struct Ui {
     pub location_suggestion: Option<String>,
     pub location_suggest_query: Option<String>,
     pub search_edit: TextEdit,
+    pub search_pane: Option<u64>,
     pub search_open: bool,
     pub search_scope: tally_core::config::TypingMode,
     pub palette: Option<crate::palette::PaletteState>,
@@ -1670,6 +1679,7 @@ impl Ui {
             location_suggestion: None,
             location_suggest_query: None,
             search_edit: TextEdit::new(""),
+            search_pane: None,
             search_open: false,
             search_scope: config.general.typing,
             palette: None,
@@ -1797,6 +1807,7 @@ impl Ui {
                     if pane.search.is_some() {
                         self.services.cancel_search(pane.id);
                         pane.clear_search_state();
+                        pane.query.clear();
                     }
                 }
             }

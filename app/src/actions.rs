@@ -1186,6 +1186,7 @@ pub fn run_search(ui: &mut Ui) {
         ui.services.cancel_search(pane_id);
         let pane = ui.pane_mut();
         let interrupted = pane.search.is_some() && pane.loading;
+        pane.query = query.clone();
         pane.filter = (!query.is_empty()).then_some(query);
         pane.clear_search_state();
         if interrupted {
@@ -1200,6 +1201,7 @@ pub fn run_search(ui: &mut Ui) {
     let config = ui.services.config();
     let filter = ui.chooser.as_ref().map(|chooser| chooser.filter.clone());
     let pane = ui.pane_mut();
+    pane.query = query.clone();
     if pane.search_backup.is_none() {
         pane.search_backup = Some((pane.entries.clone(), pane.shown.clone()));
     }

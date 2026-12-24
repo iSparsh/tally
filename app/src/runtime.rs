@@ -105,6 +105,30 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         changed = true;
         handle_command(s, command, tx);
     }
+    let active_pane = s.pane().id;
+    if s.search_pane != Some(active_pane) {
+        s.search_pane = Some(active_pane);
+        let query = s.pane().query.clone();
+        let scope = if s.pane().search.is_some() {
+            tally_core::config::TypingMode::Search
+        } else if s.pane().filter.is_some() {
+            tally_core::config::TypingMode::Filter
+        } else {
+            s.services.config().general.typing
+        };
+        if s.search_scope != scope {
+            s.search_scope = scope;
+            changed = true;
+        }
+        if s.search_edit.text != query {
+            s.search_edit.replace_text(&query);
+            changed = true;
+        }
+        if !query.is_empty() && !s.search_open {
+            s.search_open = true;
+            changed = true;
+        }
+    }
     if let Some(request) = s.chooser_request
         && s.chooser.is_none()
     {
