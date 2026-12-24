@@ -609,6 +609,10 @@ impl Pane {
         Some(forward)
     }
 
+    pub fn opening(&self) -> bool {
+        self.loading && self.shown.rows.is_empty()
+    }
+
     pub fn how(&self) -> Arrange {
         Arrange {
             filter: self.filter.clone(),

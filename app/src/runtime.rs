@@ -226,6 +226,9 @@ fn handle_event(
                     return;
                 }
                 if let Some(p) = s.find_pane_mut(pane) {
+                    if p.opening() {
+                        tx.instant();
+                    }
                     p.apply_listing(listing, reply, &config);
                 }
                 if let Some(p) = s.find_pane(pane)

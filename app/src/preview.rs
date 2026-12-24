@@ -64,7 +64,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     } else {
         pane.cursor_entry().cloned()
     };
-    let mut body = col().w_full().h_full().min_h(0.0).fill(k.c.bg_base);
+    let mut body = crate::view::landing(col(), pane)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(k.c.bg_base);
+    if pane.opening() {
+        return body;
+    }
     if totals.count > 1 {
         let folders = totals.folders;
         let files = totals.count - folders;

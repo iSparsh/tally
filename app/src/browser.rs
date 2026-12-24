@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::Sender;
 use rune::{
-    Align, Anim, Color, Cx, DropFeedback, El, GrowthSpec, ScrollSpec, Tx, col, el, row, text,
+    Align, Anim, Color, Cx, DropFeedback, El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, row,
+    text,
 };
 use rune_kit::{Kit, Spinner, TextInput};
 use rune_theme_opencode::file_icons;
@@ -47,6 +48,8 @@ const COLUMN_PRIORITY: [SortKey; 10] = [
     SortKey::Permissions,
 ];
 const MILLER_SPINNER_SIZE: f32 = 16.0;
+const READING_SPINNER_SIZE: f32 = 18.0;
+const READING_GRACE: f32 = 0.15;
 const MILLER_CHEVRON: f32 = 12.0;
 const ROW_PAD_X: f32 = 8.0;
 pub(crate) const LIST_INSET: f32 = 4.0;
@@ -310,6 +313,16 @@ fn current_folder(pane: &Pane) -> Option<PathBuf> {
     pane.location.transfer_destination()
 }
 
+fn reading(k: &Kit, size: f32) -> El {
+    col().w_full().center().animated_changes().child(
+        col()
+            .transition(Transition::opacity())
+            .enter_delay(READING_GRACE)
+            .time_scale(1.0 / crate::view::ANIMATION_SPEED)
+            .child(Spinner::new().size(size).build(k)),
+    )
+}
+
 pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     let config = s.services.config();
     let k = crate::view::kit_for(s, cx);
@@ -359,7 +372,7 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
             draft_row(s, inline, k, icon_size, height)
         }
     });
-    col()
+    crate::view::landing(col(), pane)
         .key(format!("browser-{pane_id}"))
         .w_full()
         .h_full()
@@ -578,13 +591,8 @@ fn list(
     focused: bool,
     viewport: [f32; 2],
 ) -> El {
-    if pane.loading && pane.shown.rows.is_empty() {
-        return col().w_full().h_full().center().child(
-            Spinner::new()
-                .size(18.0)
-                .build(k)
-                .time_scale(1.0 / crate::view::ANIMATION_SPEED),
-        );
+    if pane.opening() {
+        return reading(k, READING_SPINNER_SIZE).h_full();
     }
     let count = pane.shown.rows.len();
     let version = pane.shown.stamp();
@@ -977,13 +985,8 @@ fn grid(
     focused: bool,
     viewport_h: f32,
 ) -> El {
-    if pane.loading && pane.entries.is_empty() {
-        return col().w_full().h_full().center().child(
-            Spinner::new()
-                .size(18.0)
-                .build(k)
-                .time_scale(1.0 / crate::view::ANIMATION_SPEED),
-        );
+    if pane.opening() {
+        return reading(k, READING_SPINNER_SIZE).h_full();
     }
     let width = cx
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
@@ -1534,12 +1537,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
         };
         let pane_id = pane.id;
         let body = if loading && row_count == 0 {
-            col().w_full().grow(1.0).center().child(
-                Spinner::new()
-                    .size(MILLER_SPINNER_SIZE)
-                    .build(k)
-                    .time_scale(1.0 / crate::view::ANIMATION_SPEED),
-            )
+            reading(k, MILLER_SPINNER_SIZE).grow(1.0)
         } else {
             let selected_key = if active {
                 miller_selected_key(pane)
@@ -1649,7 +1647,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                 .child(body),
         );
     }
-    col()
+    crate::view::landing(col(), pane)
         .key(format!("miller-{}-scroll", pane.id))
         .w_full()
         .h_full()

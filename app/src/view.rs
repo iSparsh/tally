@@ -10,7 +10,7 @@ use rune_theme_opencode::kit;
 use tally_core::config::ColorScheme;
 
 use crate::actions;
-use crate::state::Ui;
+use crate::state::{Pane, Ui};
 
 pub const ANIMATION_SPEED: f32 = 4.0;
 const SPLIT_GUTTER: f32 = 8.0;
@@ -78,6 +78,14 @@ pub fn window_close(k: &Kit) -> El {
         .help("Close window")
         .on_press(|_: &mut Ui, tx: &mut rune::Tx| tx.close_window())
         .build(k)
+}
+
+pub fn landing(el: El, pane: &Pane) -> El {
+    if pane.opening() {
+        el.instant_changes()
+    } else {
+        el
+    }
 }
 
 pub fn kit_for(s: &Ui, cx: &mut Cx<Ui>) -> &'static Kit {
