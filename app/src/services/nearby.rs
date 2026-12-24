@@ -32,8 +32,14 @@ pub enum NearbyEvent {
     TailscaleLoaded {
         state: TailscaleState,
         waiting: Vec<WaitingFile>,
+        waiting_error: Option<String>,
     },
-    LocalSendPeers(Vec<LocalSendPeer>),
+    LocalSendPeers(Result<Vec<LocalSendPeer>, String>),
+    ActionError {
+        title: String,
+        detail: String,
+        location: &'static str,
+    },
     ReceiveStarted {
         alias: String,
         port: u16,
@@ -205,14 +211,27 @@ impl Services {
         self.background(move || {
             let client = TailscaleClient::default();
             let state = client.status();
-            let waiting = if matches!(state, TailscaleState::Ready { .. }) {
-                client.waiting_files().unwrap_or_default()
+            let (waiting, waiting_error) = if matches!(
+                state,
+                TailscaleState::Ready {
+                    taildrop_enabled: true,
+                    ..
+                }
+            ) {
+                match client.waiting_files() {
+                    Ok(files) => (files, None),
+                    Err(err) => (Vec::new(), Some(err.to_string())),
+                }
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
             svc.push(
                 window,
-                Event::Nearby(NearbyEvent::TailscaleLoaded { state, waiting }),
+                Event::Nearby(NearbyEvent::TailscaleLoaded {
+                    state,
+                    waiting,
+                    waiting_error,
+                }),
             );
         });
 
@@ -220,7 +239,10 @@ impl Services {
             && let Some((at, peers)) = self.nearby.localsend_cache.lock().clone()
             && at.elapsed() < LOCALSEND_CACHE_TTL
         {
-            self.push(window, Event::Nearby(NearbyEvent::LocalSendPeers(peers)));
+            self.push(
+                window,
+                Event::Nearby(NearbyEvent::LocalSendPeers(Ok(peers))),
+            );
             return;
         }
 
@@ -237,10 +259,23 @@ impl Services {
         let svc = self.clone();
         self.background(move || {
             let alias = default_device_name();
-            let peers = discover_on_lan(&alias, &cancel).unwrap_or_default();
+            let result = discover_on_lan(&alias, &cancel);
             if !cancel.load(Ordering::Acquire) {
-                *svc.nearby.localsend_cache.lock() = Some((Instant::now(), peers.clone()));
-                svc.push(window, Event::Nearby(NearbyEvent::LocalSendPeers(peers)));
+                match result {
+                    Ok(peers) => {
+                        *svc.nearby.localsend_cache.lock() = Some((Instant::now(), peers.clone()));
+                        svc.push(
+                            window,
+                            Event::Nearby(NearbyEvent::LocalSendPeers(Ok(peers))),
+                        );
+                    }
+                    Err(err) => {
+                        svc.push(
+                            window,
+                            Event::Nearby(NearbyEvent::LocalSendPeers(Err(err.to_string()))),
+                        );
+                    }
+                }
             }
         });
     }
@@ -426,10 +461,17 @@ impl Services {
                 Ok(_) => {
                     svc.finish_nearby_job(window, id, label, 1, Vec::new(), false);
                     let state = client.status();
-                    let waiting = client.waiting_files().unwrap_or_default();
+                    let (waiting, waiting_error) = match client.waiting_files() {
+                        Ok(files) => (files, None),
+                        Err(err) => (Vec::new(), Some(err.to_string())),
+                    };
                     svc.push(
                         window,
-                        Event::Nearby(NearbyEvent::TailscaleLoaded { state, waiting }),
+                        Event::Nearby(NearbyEvent::TailscaleLoaded {
+                            state,
+                            waiting,
+                            waiting_error,
+                        }),
                     );
                 }
                 Err(TailscaleError::Cancelled) => {
@@ -453,12 +495,28 @@ impl Services {
         let svc = self.clone();
         self.background(move || {
             let client = TailscaleClient::default();
-            let _ = client.discard_waiting_file(&name);
+            if let Err(err) = client.discard_waiting_file(&name) {
+                svc.push(
+                    window,
+                    Event::Nearby(NearbyEvent::ActionError {
+                        title: format!("Could not discard {name}"),
+                        detail: err.to_string(),
+                        location: "Taildrop",
+                    }),
+                );
+            }
             let state = client.status();
-            let waiting = client.waiting_files().unwrap_or_default();
+            let (waiting, waiting_error) = match client.waiting_files() {
+                Ok(files) => (files, None),
+                Err(err) => (Vec::new(), Some(err.to_string())),
+            };
             svc.push(
                 window,
-                Event::Nearby(NearbyEvent::TailscaleLoaded { state, waiting }),
+                Event::Nearby(NearbyEvent::TailscaleLoaded {
+                    state,
+                    waiting,
+                    waiting_error,
+                }),
             );
         });
     }

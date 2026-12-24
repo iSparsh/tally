@@ -55,7 +55,9 @@ pub struct NearbyState {
     pub tailscale_loaded: bool,
     pub tailscale_loading: bool,
     pub waiting_files: Vec<WaitingFile>,
+    pub waiting_error: Option<String>,
     pub localsend_peers: Vec<LocalSendPeer>,
+    pub localsend_error: Option<String>,
     pub localsend_scanning: bool,
     pub receiver: Option<ActiveReceive>,
     pub receive_require_pin: bool,
@@ -73,7 +75,9 @@ impl Default for NearbyState {
             tailscale_loaded: false,
             tailscale_loading: false,
             waiting_files: Vec::new(),
+            waiting_error: None,
             localsend_peers: Vec::new(),
+            localsend_error: None,
             localsend_scanning: false,
             receiver: None,
             receive_require_pin: false,
@@ -443,17 +447,39 @@ pub fn disconnect_network_mount(s: &mut Ui, path: PathBuf, label: String) {
 
 pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
     match event {
-        NearbyEvent::TailscaleLoaded { state, waiting } => {
+        NearbyEvent::TailscaleLoaded {
+            state,
+            waiting,
+            waiting_error,
+        } => {
             s.nearby.tailscale = state;
             s.nearby.tailscale_loaded = true;
             s.nearby.tailscale_loading = false;
             s.nearby.waiting_files = waiting;
+            s.nearby.waiting_error = waiting_error;
             sync_send_picker(s);
         }
-        NearbyEvent::LocalSendPeers(peers) => {
-            s.nearby.localsend_peers = peers;
+        NearbyEvent::LocalSendPeers(result) => {
+            match result {
+                Ok(peers) => {
+                    s.nearby.localsend_peers = peers;
+                    s.nearby.localsend_error = None;
+                }
+                Err(err) => {
+                    s.nearby.localsend_peers.clear();
+                    s.nearby.localsend_error = Some(err);
+                }
+            }
             s.nearby.localsend_scanning = false;
             sync_send_picker(s);
+        }
+        NearbyEvent::ActionError {
+            title,
+            detail,
+            location,
+        } => {
+            s.nearby.error = Some(detail.clone());
+            actions::error_with_location(s, &title, detail, Some(location));
         }
         NearbyEvent::ReceiveStarted {
             alias,
@@ -1085,6 +1111,15 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
             .child(Callout::warning().description(err.clone()).build(k));
     }
 
+    if let Some(err) = &s.nearby.localsend_error {
+        list = list.child(el().h(4.0)).child(
+            Callout::warning()
+                .title("LocalSend scan failed")
+                .description(err.clone())
+                .build(k),
+        );
+    }
+
     if let Some(hint) = tailscale_picker_hint(k, &s.nearby.tailscale, s.nearby.tailscale_loaded) {
         list = list.child(el().h(4.0)).child(hint);
     }
@@ -1429,6 +1464,13 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
 
     if !s.nearby.waiting_files.is_empty() {
         content = content.child(waiting_files_section(s, k));
+    } else if let Some(err) = &s.nearby.waiting_error {
+        content = content.child(
+            Callout::warning()
+                .title("Could not check Taildrop inbox")
+                .description(err.clone())
+                .build(k),
+        );
     }
 
     content = content.child(devices_section(s, k));
@@ -1628,6 +1670,14 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
         tailscale_page_banner(k, &s.nearby.tailscale, s.nearby.tailscale_loaded)
     {
         section = section.child(status_banner);
+    }
+    if let Some(err) = &s.nearby.localsend_error {
+        section = section.child(
+            Callout::warning()
+                .title("Could not scan for LocalSend devices")
+                .description(err.clone())
+                .build(k),
+        );
     }
 
     let mut rows = Vec::new();
@@ -2576,6 +2626,67 @@ mod tests {
                 });
                 assert!(matches!(stale_rx.try_recv(), Ok(OfferDecision::Decline)));
                 assert!(rt.state.nearby.pending_offers.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn surfaced_discovery_inbox_and_discard_errors_show_in_ui() {
+        crate::isolated_test::run(
+            "nearby::tests::surfaced_discovery_inbox_and_discard_errors_show_in_ui",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                ui.pane_mut().location = Location::Network;
+                ui.pane_mut().loading = false;
+                let mut rt = Runtime::new(ui, crate::view::view, SHOT_SIZE, Env::new(true, 1.0));
+
+                rt.update(|s, tx| {
+                    handle_event(
+                        s,
+                        NearbyEvent::TailscaleLoaded {
+                            state: TailscaleState::Ready {
+                                taildrop_enabled: true,
+                                peers: Vec::new(),
+                            },
+                            waiting: Vec::new(),
+                            waiting_error: Some("Operator permission required".into()),
+                        },
+                        tx,
+                    );
+                    handle_event(
+                        s,
+                        NearbyEvent::LocalSendPeers(Err("No network interface available".into())),
+                        tx,
+                    );
+                    handle_event(
+                        s,
+                        NearbyEvent::ActionError {
+                            title: "Could not discard file.txt".into(),
+                            detail: "Taildrop rejected delete".into(),
+                            location: "Taildrop",
+                        },
+                        tx,
+                    );
+                });
+                settle(&mut rt);
+
+                let texts: Vec<String> = rt
+                    .elements()
+                    .into_iter()
+                    .filter_map(|e| e.text.or(e.label))
+                    .collect();
+                assert!(
+                    texts
+                        .iter()
+                        .any(|t| t.contains("Operator permission required"))
+                );
+                assert!(
+                    texts
+                        .iter()
+                        .any(|t| t.contains("No network interface available"))
+                );
+                assert!(texts.iter().any(|t| t.contains("Taildrop rejected delete")));
             },
         );
     }
