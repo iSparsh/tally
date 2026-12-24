@@ -1417,6 +1417,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn return_presses_the_ringed_button_in_quick_look() {
+        crate::isolated_test::run(
+            "keys::tests::return_presses_the_ringed_button_in_quick_look",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                let inner = f.path("inner");
+                std::fs::create_dir(&inner).unwrap();
+                f.set(|s| s.reload_current());
+                until(&mut f, |s| s.pane().entries.len() == 3);
+                f.set(move |s| s.pane_mut().select_only(inner));
+                let folder = f.rt.state.pane().location.clone();
+                f.press(Key::Text(" ".into()));
+                assert!(f.rt.state.glance.is_some());
+                f.focus_button("Close");
+                f.press(Key::Enter);
+                f.rt.update(|s, tx| {
+                    crate::runtime::poll(s, 0.0, tx);
+                });
+                assert!(f.rt.state.glance.is_none());
+                assert_eq!(f.rt.state.pane().location, folder);
+            },
+        );
+    }
+
+    #[test]
     fn a_picker_for_one_file_never_holds_two() {
         crate::isolated_test::run("keys::tests::a_picker_for_one_file_never_holds_two", || {
             let ctrl = Mods {

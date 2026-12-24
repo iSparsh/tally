@@ -177,6 +177,7 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
             state
                 .recent_commands
                 .iter()
+                .filter(|id| s.chooser.is_none() || actions::command_allowed(s, id))
                 .take(5)
                 .cloned()
                 .collect::<Vec<_>>(),

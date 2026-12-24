@@ -47,6 +47,7 @@ const TEXT_MAX_BYTES: usize = 512 * 1024;
 const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_STDOUT_BYTES: usize = 64 * 1024;
+const FRAME_KEY: &str = "image-preview";
 const NO_PREVIEW: &str = "No preview is available for this file";
 const PDF_ERROR: &str = "Could not render this page";
 const PICTURE_ERROR: &str = "This picture can’t be shown";
@@ -1157,8 +1158,13 @@ fn close(s: &mut Ui, tx: &mut Tx) {
     }
 }
 
+fn on_a_button(tx: &Tx) -> bool {
+    tx.focus_visible() && tx.focused().is_some_and(|key| key != FRAME_KEY)
+}
+
 fn gallery_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
+        Key::Enter if on_a_button(tx) => false,
         Key::Enter if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift => {
             open_glanced(s);
             true
@@ -1199,7 +1205,7 @@ fn pdf_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn player_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
-        Key::Enter => {
+        Key::Enter if !on_a_button(tx) => {
             toggle_player(s);
             true
         }
