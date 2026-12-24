@@ -183,6 +183,76 @@ pub fn unique_wire_name(used: &mut HashSet<String>, raw: &str) -> String {
     raw.to_string()
 }
 
+fn ensure_safe_parent(dest_dir: &Path, relative: &Path) -> io::Result<PathBuf> {
+    let mut current = dest_dir.to_path_buf();
+    if let Some(parent) = relative.parent() {
+        for comp in parent.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid destination path component",
+                ));
+            };
+            current.push(seg);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "destination path traverses a symbolic link",
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&current)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn publish_without_overwrite(
+    temp_path: &Path,
+    parent: &Path,
+    file_name: &str,
+) -> io::Result<PathBuf> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+
+    let (stem, ext) = split_stem_ext(file_name);
+    for n in 1..=10_000u32 {
+        let candidate_name = if n == 1 {
+            file_name.to_string()
+        } else if ext.is_empty() {
+            format!("{stem} ({n})")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        let candidate = parent.join(candidate_name);
+        match renameat_with(CWD, temp_path, CWD, &candidate, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(candidate),
+            Err(Errno::EXIST) => continue,
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+                match fs::hard_link(temp_path, &candidate) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(temp_path);
+                        return Ok(candidate);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not pick a free file name",
+    ))
+}
+
 pub fn write_stream_atomically<R: Read>(
     dest_dir: &Path,
     relative: &Path,
@@ -191,9 +261,13 @@ pub fn write_stream_atomically<R: Read>(
     cancel: &AtomicBool,
     mut on_bytes: impl FnMut(u64),
 ) -> io::Result<(PathBuf, u64)> {
-    let final_path = unique_destination(dest_dir, relative)?;
-    let parent = final_path.parent().unwrap_or(dest_dir);
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(dest_dir)?;
+    let parent = ensure_safe_parent(dest_dir, relative)?;
+    let file_name = relative
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing destination name"))?;
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp_path = parent.join(format!(".tally-incoming-{}-{seq}.part", std::process::id()));
     let mut file = File::create(&temp_path)?;
@@ -239,11 +313,13 @@ pub fn write_stream_atomically<R: Read>(
         let _ = fs::remove_file(&temp_path);
         return Err(err);
     }
-    let target = unique_destination(dest_dir, relative)?;
-    if let Err(err) = fs::rename(&temp_path, &target) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
+    let target = match publish_without_overwrite(&temp_path, &parent, &file_name) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+    };
     Ok((target, written))
 }
 
@@ -332,5 +408,46 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!dir.path().join("big.txt").exists());
+    }
+
+    #[test]
+    fn write_stream_atomically_blocks_symlink_escape_and_dangling_symlink_clobber() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, dest.join("Album")).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut body = io::Cursor::new(b"escape".to_vec());
+        let err = write_stream_atomically(
+            &dest,
+            Path::new("Album/evil.txt"),
+            &mut body,
+            Some(6),
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!outside.join("evil.txt").exists());
+
+        let dangling_target = outside.join("victim.txt");
+        symlink(&dangling_target, dest.join("clash.txt")).unwrap();
+        let mut body2 = io::Cursor::new(b"safe".to_vec());
+        let (saved, _) = write_stream_atomically(
+            &dest,
+            Path::new("clash.txt"),
+            &mut body2,
+            Some(4),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(saved, dest.join("clash (2).txt"));
+        assert!(!dangling_target.exists());
     }
 }
