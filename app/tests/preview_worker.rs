@@ -105,3 +105,29 @@ fn animations_cross_the_helper_with_their_frames() {
     assert_eq!(&moving.frame(1)[..4], &[0, 0, 255, 255]);
     assert_eq!(worker::decode_image(&path, 20).unwrap().frame_count(), 1);
 }
+
+#[test]
+fn zip_times_from_the_helper_match_the_packed_file() {
+    helper();
+    let dir = tempfile::tempdir().unwrap();
+    let note = dir.path().join("note.txt");
+    std::fs::write(&note, "alpha").unwrap();
+    let path = dir.path().join("note.zip");
+    archive::create(
+        std::slice::from_ref(&note),
+        &path,
+        archive::ArchiveFormat::Zip,
+        archive::Compression::Fast,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    let packed = note.metadata().unwrap().modified().unwrap();
+    let listed = archive::catalog(&path).unwrap().members[0]
+        .modified
+        .unwrap();
+    let apart = packed
+        .duration_since(listed)
+        .unwrap_or_else(|e| e.duration());
+    assert!(apart.as_secs() <= 2, "{apart:?}");
+}

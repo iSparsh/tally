@@ -340,7 +340,7 @@ fn pane_chips(s: &Ui, k: &Kit, tab: usize, closable: bool) -> El {
                     s.focus_pane(tab, index);
                 }
             });
-        if lit {
+        if lit && focused {
             chip = crate::depth::raised(k, chip.fill(raised));
         }
         chip

@@ -526,7 +526,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     }),
                     action_button(k, "Move", ButtonVariant::Submit, true, |s: &mut Ui| {
                         actions::confirm_drop(s, false)
-                    }),
+                    })
+                    .autofocus(),
                 ]))
                 .build(k, layer);
         }

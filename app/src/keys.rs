@@ -1039,6 +1039,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn return_moves_what_was_dropped_when_asked() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let dest = f.path("Out");
+        std::fs::create_dir(&dest).unwrap();
+        let paths = vec![f.path("a.txt")];
+        let to = dest.clone();
+        f.set(|s| s.dialog = Some(Dialog::Drop { paths, dest: to }));
+        f.press(Key::Enter);
+        assert!(f.rt.state.dialog.is_none());
+        until(&mut f, |_| dest.join("a.txt").exists());
+    }
+
+    #[test]
     fn return_presses_the_focused_dialog_button() {
         let mut f = Fixture::new(&["a.txt"]);
         f.set(|s| s.dialog = Some(Dialog::Quit));

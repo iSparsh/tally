@@ -236,7 +236,15 @@ fn read_catalog(
         | ArchiveFormat::TarGz
         | ArchiveFormat::TarBz2
         | ArchiveFormat::TarXz
-        | ArchiveFormat::TarZst => crate::worker::archive_members(path, format)?,
+        | ArchiveFormat::TarZst => {
+            let mut members = crate::worker::archive_members(path, format)?;
+            if format == ArchiveFormat::Zip {
+                for member in &mut members {
+                    member.modified = member.modified.and_then(wall_clock_here);
+                }
+            }
+            members
+        }
         ArchiveFormat::Gzip | ArchiveFormat::Bzip2 | ArchiveFormat::Xz | ArchiveFormat::Zstd => {
             let name = name_without_suffix(path);
             vec![Member {
@@ -319,7 +327,10 @@ fn read_zip(file: File) -> Result<Vec<Member>> {
             is_dir: name.ends_with('/') || entry.is_dir(),
             path: normalize_member(&name),
             size: entry.size(),
-            modified: entry.last_modified().and_then(zip_system_time),
+            modified: entry
+                .last_modified()
+                .and_then(zip_wall_clock)
+                .map(|at| at.and_utc().into()),
             encrypted: entry.encrypted(),
             index: i,
         });
@@ -1275,18 +1286,25 @@ fn selected_set(catalog: &Catalog, members: Option<&[String]>) -> HashSet<String
     }
 }
 
+fn wall_clock_here(at: SystemTime) -> Option<SystemTime> {
+    local_system_time(chrono::DateTime::<chrono::Utc>::from(at).naive_utc())
+}
+
 fn zip_system_time(time: zip::DateTime) -> Option<SystemTime> {
+    zip_wall_clock(time).and_then(local_system_time)
+}
+
+fn zip_wall_clock(time: zip::DateTime) -> Option<chrono::NaiveDateTime> {
     let date = chrono::NaiveDate::from_ymd_opt(
         i32::from(time.year()),
         u32::from(time.month()),
         u32::from(time.day()),
     )?;
-    let naive = date.and_hms_opt(
+    date.and_hms_opt(
         u32::from(time.hour()),
         u32::from(time.minute()),
         u32::from(time.second()),
-    )?;
-    local_system_time(naive)
+    )
 }
 
 fn local_system_time(naive: chrono::NaiveDateTime) -> Option<SystemTime> {
