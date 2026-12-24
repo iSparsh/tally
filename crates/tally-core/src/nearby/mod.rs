@@ -1,4 +1,5 @@
 pub mod http;
+pub mod localsend;
 pub mod tailscale;
 
 use std::fs::{self, File};
