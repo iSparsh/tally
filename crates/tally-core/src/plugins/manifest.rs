@@ -27,10 +27,7 @@ pub const MAX_MIMES: usize = 64;
 pub const MAX_MIME_BYTES: usize = 256;
 pub const MAX_SETTINGS: usize = 64;
 pub const MAX_CHOICES: usize = 16;
-pub const MAX_SELECTION: usize = 512;
-pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MIN_TIMEOUT_SECS: u64 = 1;
-pub const MAX_TIMEOUT_SECS: u64 = 300;
 pub const RESERVED_ID_PREFIX: &str = "tally.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,7 +250,7 @@ pub struct Manifest {
     pub run: PathBuf,
     pub icon: Option<String>,
     pub icon_file: Option<PathBuf>,
-    pub timeout_secs: u64,
+    pub timeout_secs: Option<u64>,
     pub access: Vec<String>,
     pub settings: Vec<SettingDef>,
     pub actions: Vec<ActionDef>,
@@ -810,10 +807,7 @@ pub fn parse_manifest_toml(text: &str, fallback_id: Option<&str>) -> Result<Mani
         bail!("plugin must declare at least one action, send provider, or previewer");
     }
 
-    let timeout_secs = raw
-        .timeout_secs
-        .unwrap_or(DEFAULT_TIMEOUT_SECS)
-        .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
+    let timeout_secs = raw.timeout_secs.map(|secs| secs.max(MIN_TIMEOUT_SECS));
 
     let mut access = Vec::with_capacity(raw.access.len());
     for scope in raw.access {
@@ -886,8 +880,8 @@ fn validate_action(raw: RawAction, settings: &[SettingDef]) -> Result<ActionDef>
         } else {
             0
         });
-    let max_items = raw.max_items.unwrap_or(MAX_SELECTION);
-    if min_items > MAX_SELECTION || max_items > MAX_SELECTION || max_items < min_items {
+    let max_items = raw.max_items.unwrap_or(usize::MAX);
+    if max_items < min_items {
         bail!("action `{id}` has invalid min_items/max_items bounds");
     }
     let mime = validate_mimes(raw.mime)?;
@@ -1099,13 +1093,13 @@ pub fn load_script(path: &Path) -> Result<Manifest> {
     let mut icon = Some("file-code".to_owned());
     let mut menus = vec![MenuSurface::File, MenuSurface::Background];
     let mut min_items = 0usize;
-    let mut max_items = MAX_SELECTION;
+    let mut max_items = usize::MAX;
     let mut folders = true;
     let mut mime = Vec::new();
     let mut under = Vec::new();
     let mut output = OutputMode::Silent;
     let mut input_label: Option<String> = None;
-    let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
+    let mut timeout_secs: Option<u64> = None;
 
     for line in header_text.lines().take(MAX_SCRIPT_HEADER_LINES) {
         let Some((key, value)) = parse_script_header(line) else {
@@ -1145,12 +1139,12 @@ pub fn load_script(path: &Path) -> Result<Manifest> {
             }
             "min" | "min_items" => {
                 if let Ok(n) = value.trim().parse::<usize>() {
-                    min_items = n.min(MAX_SELECTION);
+                    min_items = n;
                 }
             }
             "max" | "max_items" => {
                 if let Ok(n) = value.trim().parse::<usize>() {
-                    max_items = n.min(MAX_SELECTION);
+                    max_items = n;
                 }
             }
             "folders" => {
@@ -1189,7 +1183,7 @@ pub fn load_script(path: &Path) -> Result<Manifest> {
             }
             "timeout" => {
                 if let Ok(secs) = value.trim().parse::<u64>() {
-                    timeout_secs = secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
+                    timeout_secs = Some(secs.max(MIN_TIMEOUT_SECS));
                 }
             }
             _ => {}
@@ -1430,6 +1424,12 @@ input = { key = "checksum", title = "Verify", label = "SHA-256", submit = "Verif
         assert!(!manifest.actions[0].folders);
         assert_eq!(manifest.actions[0].output, OutputMode::Toast);
         assert_eq!(manifest.actions[0].input.as_ref().unwrap().label, "Quality");
+        assert_eq!(manifest.timeout_secs, None);
+
+        let timed = dir.path().join("long-convert.sh");
+        std::fs::write(&timed, "#!/bin/sh\n# tally.timeout = 600\n").unwrap();
+        std::fs::set_permissions(&timed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(load_script(&timed).unwrap().timeout_secs, Some(600));
     }
 
     #[test]

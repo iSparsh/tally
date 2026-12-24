@@ -918,12 +918,20 @@ fn sync_toast_pause(s: &mut Ui) {
 
 fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     let settings = crate::operations_ui::broken_settings(s, k);
-    if s.toasts.entries().is_empty() && s.unfinished.is_empty() && settings.is_none() {
+    let plugins = crate::operations_ui::broken_plugins(s, k);
+    if s.toasts.entries().is_empty()
+        && s.unfinished.is_empty()
+        && settings.is_none()
+        && plugins.is_none()
+    {
         return;
     }
     let mut region = rune_kit::ToastRegion::new();
     if let Some(settings) = settings {
         region = region.toast(settings);
+    }
+    if let Some(plugins) = plugins {
+        region = region.toast(plugins);
     }
     for card in crate::operations_ui::unfinished(s, k) {
         region = region.toast(card);
