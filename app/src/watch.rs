@@ -113,9 +113,19 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let trash = tally_core::trash::home_trash().join("files");
     let mut paths = HashSet::new();
     let mut folders = Vec::new();
+    let mut seen = HashSet::new();
     if let Some(parent) = bookmarks.parent() {
         paths.insert(parent.to_owned());
     }
+    let mut add_folder = |id: u64, path: PathBuf, is_recent: bool, loading: bool| {
+        if let Some(parent) = path.parent() {
+            paths.insert(parent.to_owned());
+        }
+        paths.insert(path.clone());
+        if seen.insert((id, path.clone())) {
+            folders.push((id, path, is_recent, loading));
+        }
+    };
     for pane in s.tabs.iter().flat_map(|tab| &tab.panes) {
         if pane.search.is_some() {
             continue;
@@ -126,11 +136,19 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             Location::Trash => trash.clone(),
             _ => continue,
         };
-        if let Some(parent) = path.parent() {
-            paths.insert(parent.to_owned());
+        add_folder(
+            pane.id,
+            path,
+            pane.location.is_recent(),
+            pane.loading,
+        );
+        if pane.view == tally_core::config::ViewMode::Miller {
+            for column in &pane.miller {
+                if let Some(path) = column.location.native_path() {
+                    add_folder(pane.id, path.to_path_buf(), false, column.loading);
+                }
+            }
         }
-        paths.insert(path.clone());
-        folders.push((pane.id, path, pane.location.is_recent(), pane.loading));
     }
     let caught_up = folders
         .iter()
@@ -149,6 +167,8 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let mut all = changes.events.is_full();
     let mut pins = false;
     let mut recents = false;
+    let mut tree_changed = false;
+    let home = dirs::home_dir();
     for result in changes.events.try_iter().take(LIMIT) {
         let Ok(event) = result else {
             all = true;
@@ -164,6 +184,14 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
         for path in event.paths {
             if rearm && paths.contains(&path) {
                 replaced.insert(path.clone());
+            }
+            if rearm
+                && home.as_ref().is_some_and(|home| path.starts_with(home))
+                && s.folder_tree.as_ref().is_some_and(|tree| {
+                    tree.contains(&crate::actions::tree_id(&path)) || path.is_dir()
+                })
+            {
+                tree_changed = true;
             }
             pins |= path == bookmarks;
             recents |= path == recent;
@@ -190,9 +218,12 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
         }
         if loading {
             changes.late.insert(id);
-        } else {
+        } else if !stale.contains(&id) {
             stale.push(id);
         }
+    }
+    if tree_changed {
+        crate::actions::refresh_folder_tree(s);
     }
     let config = s.services.config();
     for id in &stale {
