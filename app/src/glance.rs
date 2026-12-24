@@ -1464,6 +1464,7 @@ fn text_card(k: &Kit, content: &rune::TextStr, lines: usize, window: [f32; 2]) -
                 .font(k.ty.mono)
                 .color(k.c.text_base)
                 .selectable(true)
+                .wrap_anywhere()
                 .w_full(),
         )
 }

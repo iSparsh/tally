@@ -1103,7 +1103,7 @@ pub(crate) mod tests {
                 f.frame();
                 let (_, _, reply, _) = f.rt.state.conflicts.remove(0);
                 reply.send(ConflictChoice::Skip).unwrap();
-                until(&mut f, |s| !s.services.working());
+                until(&mut f, |s| s.jobs.iter().all(|job| !job.running));
                 f.frame();
                 f.frame();
                 f.press(Key::Enter);
@@ -1494,6 +1494,70 @@ pub(crate) mod tests {
         let pane = f.rt.state.pane();
         assert!(pane.selection.is_empty());
         assert_eq!(pane.cursor, Some(f.path("d.txt")));
+    }
+
+    #[test]
+    fn undo_and_redo_of_a_rename_keep_the_file_selected() {
+        crate::isolated_test::run(
+            "keys::tests::undo_and_redo_of_a_rename_keep_the_file_selected",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+                let (old, new) = (f.path("a.txt"), f.path("z.txt"));
+                f.set(|s| s.pane_mut().select_only(old.clone()));
+                f.press(Key::Function(2));
+                f.set(|s| {
+                    let edit = &mut s.inline_edit.as_mut().unwrap().edit;
+                    edit.replace_text("z.txt");
+                });
+                f.set(crate::actions::commit_inline_edit);
+                for (gone, here, next) in
+                    [(&old, &new, "undo"), (&new, &old, "redo"), (&old, &new, "")]
+                {
+                    until(&mut f, |s| {
+                        s.pane().entry(gone).is_none() && !s.pane().loading && !s.services.working()
+                    });
+                    let pane = f.rt.state.pane();
+                    assert_eq!(pane.cursor.as_ref(), Some(here));
+                    assert_eq!(
+                        pane.selection.iter().collect::<Vec<_>>(),
+                        std::slice::from_ref(here)
+                    );
+                    f.rt.update(|s, _| crate::actions::run_command(s, next));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn long_text_lines_fit_the_quick_look_card_in_a_narrow_window() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let file = f.path("a.txt");
+        std::fs::write(
+            &file,
+            format!("{}\n{}", "some words ".repeat(20), "x".repeat(300)),
+        )
+        .unwrap();
+        f.set(|s| {
+            s.pane_mut().select_only(file.clone());
+        });
+        f.rt.set_viewport((800.0, SIZE.1), 1.0);
+        f.set(crate::actions::open_glance);
+        until(&mut f, |s| {
+            s.glance.as_ref().is_some_and(|glance| {
+                !matches!(glance.content, crate::state::GlanceContent::Loading)
+            })
+        });
+        f.frame();
+        let shown =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| {
+                    e.text
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with("some words"))
+                })
+                .expect("the text of the file");
+        assert!(shown.rect[3] > 6.0 * 18.0, "{:?}", shown.rect);
     }
 
     #[test]

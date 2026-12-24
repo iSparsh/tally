@@ -3223,16 +3223,23 @@ fn step_history(ui: &mut Ui, direction: crate::services::HistoryDirection) {
         return;
     }
     match ui.services.submit_history(ui.id, direction) {
-        Ok(Some((id, partial))) => {
-            if partial {
+        Ok(Some(step)) => {
+            if step.partial {
                 toast(ui, "Files that replaced others stay where they are", None);
             }
-            ui.history_job = Some(id);
+            ui.history_job = Some(step.id);
+            let pane = ui.pane_mut();
+            pane.renamed.extend(
+                step.renames
+                    .into_iter()
+                    .filter(|(from, _)| pane.entries.position(from).is_some())
+                    .map(|(from, to)| Renamed::new(from, to)),
+            );
             let label = match direction {
                 crate::services::HistoryDirection::Undo => "Undo",
                 crate::services::HistoryDirection::Redo => "Redo",
             };
-            track_job(ui, id, label);
+            track_job(ui, step.id, label);
         }
         Ok(None) => ui.history_steps.clear(),
         Err(what) => {

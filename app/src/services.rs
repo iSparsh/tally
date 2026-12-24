@@ -450,6 +450,12 @@ impl History {
     }
 }
 
+pub struct HistoryStep {
+    pub id: u64,
+    pub partial: bool,
+    pub renames: Vec<(PathBuf, PathBuf)>,
+}
+
 type Picked = Vec<Vec<crate::selection::Selection>>;
 
 pub struct Registry {
@@ -1949,7 +1955,7 @@ impl Services {
         &self,
         window: u64,
         direction: HistoryDirection,
-    ) -> Result<Option<(u64, bool)>, &'static str> {
+    ) -> Result<Option<HistoryStep>, &'static str> {
         if !self.op_controls.lock().is_empty() {
             return Ok(None);
         }
@@ -1965,8 +1971,23 @@ impl Services {
         };
         drop(history);
         Ok(action.map(|(action, partial)| {
-            let id = self.submit_operation(window, Operation::History { action, direction });
-            (id, partial)
+            let renames = match &action {
+                HistoryAction::Rename { pairs } | HistoryAction::Move { pairs, .. } => pairs
+                    .iter()
+                    .filter(|(from, to)| from.parent() == to.parent())
+                    .cloned()
+                    .map(|(from, to)| match direction {
+                        HistoryDirection::Undo => (to, from),
+                        HistoryDirection::Redo => (from, to),
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            HistoryStep {
+                id: self.submit_operation(window, Operation::History { action, direction }),
+                partial,
+                renames,
+            }
         }))
     }
 
