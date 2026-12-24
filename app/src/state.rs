@@ -1202,7 +1202,7 @@ impl Pane {
         self.cursor.as_ref().and_then(|p| self.entry(p))
     }
 
-    fn drop_selection(&mut self) {
+    pub(crate) fn drop_selection(&mut self) {
         let previous = std::mem::replace(&mut self.selection, Selection::on(&self.entries));
         if previous.len() > IN_PLACE {
             discard(previous);
@@ -1266,7 +1266,15 @@ impl Pane {
             None if delta >= isize::MAX / 4 => last,
             None => 0,
         };
-        let Some(path) = self.nth_visible(next).map(|i| self.entries[i].path()) else {
+        self.move_cursor_to(next, how);
+    }
+
+    pub fn move_cursor_to(&mut self, place: usize, how: CursorMove) {
+        let last = self.shown.order.len().saturating_sub(1);
+        let Some(path) = self
+            .nth_visible(place.min(last))
+            .map(|i| self.entries[i].path())
+        else {
             return;
         };
         match how {
@@ -2111,6 +2119,7 @@ pub struct Ui {
     pub last_frame_size: [f32; 2],
     pub typeahead: String,
     pub typeahead_at: Option<Instant>,
+    pub vim: crate::keys::vim::State,
     pub closed_tabs: Vec<Location>,
 }
 
@@ -2293,6 +2302,7 @@ impl Ui {
             last_frame_size: [0.0, 0.0],
             typeahead: String::new(),
             typeahead_at: None,
+            vim: Default::default(),
             closed_tabs: Vec::new(),
         };
         ui.tuck_panels();

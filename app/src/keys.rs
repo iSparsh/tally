@@ -4,6 +4,8 @@ use tally_core::config::ViewMode;
 use crate::actions;
 use crate::state::{CursorMove, FocusArea, Ui, pane_focus_key};
 
+pub mod vim;
+
 const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(16);
 
 const CHORD_COMMANDS: [&str; 2] = ["send-to", "connect-server"];
@@ -66,6 +68,11 @@ fn outside_pane(s: &Ui, tx: &Tx) -> bool {
 
 fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let mods = ev.mods;
+    let waiting = if matches!(ev.key, Key::Modifier { .. }) {
+        Default::default()
+    } else {
+        std::mem::take(&mut s.vim.waiting)
+    };
     if s.field_menu.is_some() {
         let leaving = matches!(&ev.key, Key::Escape);
         if leaving {
@@ -167,6 +174,9 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if matches!(&ev.key, Key::Escape) && vim::escape(s, tx, waiting) {
+        return true;
+    }
     if matches!(&ev.key, Key::Escape)
         && s.sidebar_open
         && s.window_size[0] < crate::view::NARROW_WIDTH
@@ -199,6 +209,9 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if context_key(s, ev) {
         return true;
+    }
+    if let Some(handled) = vim::key(s, ev, tx, waiting) {
+        return handled;
     }
     if ev.is_command('q') {
         if s.chooser.is_some() {
@@ -265,14 +278,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('l') && !mods.shift {
-        s.location_edit = Some({
-            let mut edit = TextEdit::new(s.pane().location.display_path());
-            edit.anchor = 0;
-            edit.focus = edit.text.len();
-            edit.focused = true;
-            edit
-        });
-        s.focus = FocusArea::Location;
+        edit_location(s);
         return true;
     }
     if ev.is_command('t') {
@@ -395,31 +401,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Enter if on_any_control(s, tx) => false,
         Key::Text(t) if t == " " && on_any_control(s, tx) => false,
         Key::Enter => {
-            if let Some(path) = s.pane().cursor.clone() {
-                if mods.alt && !mods.ctrl {
-                    actions::open_properties(s, path);
-                } else if mods.ctrl || mods.shift {
-                    if let Some(folder) = s
-                        .pane()
-                        .entry(&path)
-                        .and_then(|entry| actions::folder_location(&s.pane().location, entry))
-                    {
-                        if mods.alt {
-                            actions::open_in_other_pane(s, folder);
-                        } else if mods.ctrl {
-                            actions::open_in_new_tab(s, folder, mods.shift);
-                        } else {
-                            actions::new_window(s, folder);
-                        }
-                    }
-                } else if matches!(s.pane().layout(), ViewMode::Miller)
-                    && s.pane().entry(&path).is_some_and(|e| e.is_dir_like())
-                {
-                    actions::miller_right(s);
-                } else {
-                    actions::open_entry(s, path, mods);
-                }
-            }
+            open_cursor(s, mods);
             true
         }
         Key::Text(t) if t == " " => {
@@ -469,7 +451,8 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 actions::miller_left(s);
                 true
             } else if s.focus == FocusArea::View && matches!(s.pane().layout(), ViewMode::Grid) {
-                s.pane_mut().move_cursor(-1, CursorMove::from_mods(mods));
+                let how = vim::how(s, CursorMove::from_mods(mods));
+                s.pane_mut().move_cursor(-1, how);
                 true
             } else {
                 false
@@ -479,7 +462,8 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if matches!(s.pane().layout(), ViewMode::Miller) {
                 actions::miller_right(s)
             } else if s.focus == FocusArea::View && matches!(s.pane().layout(), ViewMode::Grid) {
-                s.pane_mut().move_cursor(1, CursorMove::from_mods(mods));
+                let how = vim::how(s, CursorMove::from_mods(mods));
+                s.pane_mut().move_cursor(1, how);
                 true
             } else {
                 false
@@ -488,7 +472,8 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Up => {
             if s.focus == FocusArea::View {
                 let step = line_step(s, -1);
-                s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
+                let how = vim::how(s, CursorMove::from_mods(mods));
+                s.pane_mut().move_cursor(step, how);
                 true
             } else {
                 false
@@ -497,35 +482,38 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Down => {
             if s.focus == FocusArea::View {
                 let step = line_step(s, 1);
-                s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
+                let how = vim::how(s, CursorMove::from_mods(mods));
+                s.pane_mut().move_cursor(step, how);
                 true
             } else {
                 false
             }
         }
         Key::Home => {
-            s.pane_mut()
-                .move_cursor(isize::MIN / 2, CursorMove::from_mods(mods));
+            let how = vim::how(s, CursorMove::from_mods(mods));
+            s.pane_mut().move_cursor(isize::MIN / 2, how);
             true
         }
         Key::End => {
-            s.pane_mut()
-                .move_cursor(isize::MAX / 2, CursorMove::from_mods(mods));
+            let how = vim::how(s, CursorMove::from_mods(mods));
+            s.pane_mut().move_cursor(isize::MAX / 2, how);
             true
         }
         Key::PageDown => {
             let step = page_step(s, 1);
-            s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
+            let how = vim::how(s, CursorMove::from_mods(mods));
+            s.pane_mut().move_cursor(step, how);
             true
         }
         Key::PageUp => {
             let step = page_step(s, -1);
-            s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
+            let how = vim::how(s, CursorMove::from_mods(mods));
+            s.pane_mut().move_cursor(step, how);
             true
         }
         Key::Tab => false,
         Key::Function(1) => {
-            actions::show_settings(s, Some(7));
+            actions::show_settings(s, Some(crate::settings::SHORTCUTS_TAB));
             true
         }
         Key::Function(2) => {
@@ -591,6 +579,44 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+fn edit_location(s: &mut Ui) {
+    let mut edit = TextEdit::new(s.pane().location.display_path());
+    edit.anchor = 0;
+    edit.focus = edit.text.len();
+    edit.focused = true;
+    s.location_edit = Some(edit);
+    s.focus = FocusArea::Location;
+}
+
+fn open_cursor(s: &mut Ui, mods: rune::Mods) {
+    let Some(path) = s.pane().cursor.clone() else {
+        return;
+    };
+    if mods.alt && !mods.ctrl {
+        actions::open_properties(s, path);
+    } else if mods.ctrl || mods.shift {
+        if let Some(folder) = s
+            .pane()
+            .entry(&path)
+            .and_then(|entry| actions::folder_location(&s.pane().location, entry))
+        {
+            if mods.alt {
+                actions::open_in_other_pane(s, folder);
+            } else if mods.ctrl {
+                actions::open_in_new_tab(s, folder, mods.shift);
+            } else {
+                actions::new_window(s, folder);
+            }
+        }
+    } else if matches!(s.pane().layout(), ViewMode::Miller)
+        && s.pane().entry(&path).is_some_and(|e| e.is_dir_like())
+    {
+        actions::miller_right(s);
+    } else {
+        actions::open_entry(s, path, mods);
     }
 }
 

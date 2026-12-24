@@ -655,6 +655,8 @@ fn browser_pane(s: &Ui, cx: &mut Cx<Ui>, k: &Kit, index: usize) -> El {
         );
     if crate::toolbar::status_wanted(s, model, active) {
         body = body.child(crate::toolbar::status_bar(s, k, model, active));
+    } else if let Some(keys) = crate::keys::vim::status(s, model, active) {
+        body = body.child(crate::toolbar::vim_status_chip(k, keys));
     }
     if tab.panes.len() > 1 {
         body = body.child(crate::tabs::pane_close(k, index));

@@ -3438,7 +3438,7 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         "receive-files" => crate::nearby::toggle_receive(ui),
         "operations" => ui.operations_open = true,
         "settings" => show_settings(ui, None),
-        "shortcuts" => show_settings(ui, Some(7)),
+        "shortcuts" => show_settings(ui, Some(crate::settings::SHORTCUTS_TAB)),
         "palette" => crate::palette::open(ui),
         "quit" if ui.chooser.is_some() => cancel_chooser(ui),
         "quit" => ui.services.push_command(crate::services::AppCommand::Quit),

@@ -653,7 +653,35 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
                 .truncate()
                 .shrink(),
         })
-        .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted))
+        .child(
+            row()
+                .gap(STATUS_PAD_X)
+                .min_w(0.0)
+                .shrink()
+                .children(crate::keys::vim::status(s, pane, active).map(|keys| vim_status(k, keys)))
+                .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted)),
+        )
+}
+
+pub fn vim_status_chip(k: &Kit, keys: String) -> El {
+    row()
+        .pin(None, None, Some(STATUS_PAD_X), Some(STATUS_PAD_X))
+        .h(STATUS_HEIGHT)
+        .px(STATUS_PAD_X)
+        .items_center()
+        .radius(k.radius.sm)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_muted)
+        .child(vim_status(k, keys))
+}
+
+fn vim_status(k: &Kit, keys: String) -> El {
+    text(keys)
+        .key("vim-status")
+        .font(k.ty.text_xsmall)
+        .color(k.c.text_muted)
+        .truncate()
+        .shrink()
 }
 
 fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {

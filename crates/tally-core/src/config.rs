@@ -54,6 +54,7 @@ impl Default for Config {
 pub struct General {
     pub activation: ActivationMode,
     pub typing: TypingMode,
+    pub vim_keys: bool,
     pub drop_action: DropAction,
     pub browse_archives: bool,
     pub confirm_permanent_deletion: bool,
@@ -74,6 +75,7 @@ impl Default for General {
         Self {
             activation: ActivationMode::DoubleClick,
             typing: TypingMode::Search,
+            vim_keys: false,
             drop_action: DropAction::Auto,
             browse_archives: true,
             confirm_permanent_deletion: true,

@@ -7,8 +7,8 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonVariant, Callout, ColorPicker, ControlSize, Hsv, IconButton, IconButtonVariant,
-    Kit, Placement, Popover, ScrollBar, SegmentedControl, ShortcutRecorderState, Slider, Switch,
-    TextInput, headless, shortcut_rejection_message,
+    Keybind, Kit, Placement, Popover, ScrollBar, SegmentedControl, ShortcutRecorderState, Slider,
+    Switch, TextInput, headless, shortcut_rejection_message,
 };
 
 use tally_core::config::{
@@ -34,6 +34,7 @@ const ROW_PY: f32 = 8.0;
 const ROW_MIN_H: f32 = 48.0;
 const ROW_GAP: f32 = 16.0;
 const ROW_LABEL_MIN: f32 = 200.0;
+const VIM_CHOICE_GAP: f32 = 8.0;
 const NAV_W: f32 = 240.0;
 const NARROW_NAV_W: f32 = 180.0;
 const COMPACT_NAV_W: f32 = 48.0;
@@ -68,6 +69,7 @@ fn description_style(k: &Kit) -> TextStyle {
     k.ty.ui.lh(18.0)
 }
 
+pub const SHORTCUTS_TAB: usize = 7;
 pub const PLUGINS_TAB: usize = 8;
 #[cfg(test)]
 pub const ADVANCED_TAB: usize = 9;
@@ -604,7 +606,7 @@ fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState
         4 => columns(s, k, query),
         5 => thumbnails(s, k, query),
         6 => chooser(s, k, query),
-        7 => keybinds(s, k, query, settings),
+        SHORTCUTS_TAB => keybinds(s, k, query, settings),
         PLUGINS_TAB => plugins_tab(s, k, query, settings),
         _ => advanced(s, k, query),
     }
@@ -660,6 +662,15 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
             })
         })
         .build(segment_kit(k)),
+    );
+    p.toggle(
+        "Vim keys",
+        "Move and act with letter keys instead of typing to search.",
+        c.vim_keys,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.general.vim_keys = !c.general.vim_keys)
+        },
     );
     p.choice(
         "When dropping files",
@@ -1731,6 +1742,17 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
     let mut p = Panel::new(k, query);
     let mut category = "";
 
+    if config.general.vim_keys {
+        p.section("Vim keys");
+        for binding in crate::keys::vim::BINDINGS {
+            p.custom(
+                &format!("Vim keys: {}", binding.does),
+                &binding.keys.join(" "),
+                vim_row(k, binding),
+            );
+        }
+    }
+
     for command in actions::COMMANDS {
         if command.category != category {
             category = command.category;
@@ -2511,6 +2533,33 @@ fn remove_plugin_button(s: &mut Ui, id: &str, armed: bool) {
     } else if let Some(state) = s.settings.as_mut() {
         state.remove_armed = Some((id.to_owned(), std::time::Instant::now()));
     }
+}
+
+fn vim_row(k: &Kit, binding: &crate::keys::vim::Binding) -> El {
+    let mut caps = row().items_center().gap(VIM_CHOICE_GAP);
+    for (index, keys) in binding.keys.iter().enumerate() {
+        if index > 0 {
+            caps = caps.child(text("or").font(k.ty.text_xsmall).color(k.c.text_muted));
+        }
+        let parts: Vec<&str> = keys.split([' ', '+']).collect();
+        caps = caps.child(Keybind::new(&parts).keep_case().build(k));
+    }
+    row()
+        .w_full()
+        .min_h(ROW_MIN_H)
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(ROW_GAP)
+        .items_center()
+        .child(
+            text(binding.does)
+                .font(title_style(k))
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(caps)
 }
 
 fn advanced(s: &Ui, k: &Kit, query: &str) -> Option<El> {

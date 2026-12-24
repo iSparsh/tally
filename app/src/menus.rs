@@ -416,7 +416,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             menu_item(k, icons_on, "Keyboard Shortcuts")
                 .command_shortcut(s, "shortcuts")
                 .on_select(|s: &mut Ui| {
-                    actions::show_settings(s, Some(7));
+                    actions::show_settings(s, Some(crate::settings::SHORTCUTS_TAB));
                     s.menus.main_open = false;
                 }),
         )
