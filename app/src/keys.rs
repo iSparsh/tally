@@ -144,7 +144,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let recording = settings.recorders.values().any(|r| r.is_recording());
         if matches!(&ev.key, Key::Escape) || (!recording && command_shortcut(s, ev, tx, "settings"))
         {
-            s.settings = None;
+            crate::settings::close(s);
             return true;
         }
         return false;
@@ -1183,6 +1183,69 @@ pub(crate) mod tests {
                 && f.rt.state.pane().miller.len() == 2 + pane.miller_active,
             "{column:?}"
         );
+    }
+
+    #[test]
+    fn a_custom_accent_is_picked_beside_its_button_and_reset() {
+        crate::isolated_test::run(
+            "keys::tests::a_custom_accent_is_picked_beside_its_button_and_reset",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let accent = |f: &Fixture| f.rt.state.services.config().appearance.accent.clone();
+                let press = |f: &mut Fixture, label: &str| {
+                    let at =
+                        f.rt.elements()
+                            .into_iter()
+                            .find(|e| e.role == "button" && e.label.as_deref() == Some(label))
+                            .unwrap_or_else(|| panic!("no button called {label}"))
+                            .rect;
+                    let (x, y) = (at[0] + at[2] / 2.0, at[1] + at[3] / 2.0);
+                    f.rt.pointer_move(x, y);
+                    f.rt.pointer_down(x, y);
+                    f.rt.pointer_up(x, y);
+                    f.frame();
+                    f.frame();
+                };
+                f.set(|s| crate::actions::show_settings(s, Some(1)));
+                f.frame();
+                press(&mut f, "Custom");
+                let square =
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some("square"))
+                        .expect("a palette")
+                        .rect;
+                let (x, y) = (square[0] + square[2] - 1.0, square[1] + 1.0);
+                f.rt.pointer_move(x, y);
+                f.rt.pointer_down(x, y);
+                f.rt.pointer_up(x, y);
+                f.frame();
+                let picked = accent(&f).expect("a colour");
+                assert!(rune::color::hex(&picked).is_some(), "{picked}");
+                f.press(Key::Escape);
+                assert!(
+                    f.rt.state
+                        .settings
+                        .as_ref()
+                        .is_some_and(|s| s.accent.is_none())
+                );
+                press(&mut f, "Custom");
+                press(&mut f, "Use Default");
+                assert_eq!(accent(&f), None);
+            },
+        );
+    }
+
+    #[test]
+    fn any_accent_stays_readable() {
+        for dark in [true, false] {
+            for accent in ["#000000", "#ffffff", "#ffff00", "#00001a", "nonsense"] {
+                let k = crate::view::themed_kit(Some(accent), dark);
+                let lum = |c: rune::Color| c.luminance() + 0.05;
+                let (ink, paper) = (lum(k.c.text_accent), lum(k.c.bg_base));
+                assert!(ink.max(paper) / ink.min(paper) >= 4.0, "{accent} {dark}");
+            }
+        }
     }
 
     #[test]

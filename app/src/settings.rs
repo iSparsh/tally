@@ -6,9 +6,9 @@ use rune::{
     row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar,
-    SegmentedControl, ShortcutRecorderState, Slider, Switch, TextInput, headless,
-    shortcut_rejection_message,
+    Button, ButtonVariant, ColorPicker, ControlSize, Hsv, IconButton, IconButtonVariant, Kit,
+    Placement, Popover, ScrollBar, SegmentedControl, ShortcutRecorderState, Slider, Switch,
+    TextInput, headless, shortcut_rejection_message,
 };
 
 use tally_core::config::{
@@ -40,6 +40,16 @@ const COMPACT_NAV_W: f32 = 48.0;
 const PAGE_PX: f32 = 32.0;
 const NARROW_PAGE_PX: f32 = 16.0;
 const ACCENT_SWATCH: f32 = 20.0;
+const ACCENT_GAP: f32 = 12.0;
+const ACCENT_PAD: f32 = 12.0;
+const ACCENT_PICKER: [f32; 2] = [224.0, 144.0];
+const ACCENT_POPOVER: &str = "accent-picker";
+const ACCENT_SWATCHES: [&str; 8] = [
+    "#e5484d", "#f76b15", "#e2a336", "#30a46c", "#12a594", "#0090ff", "#8e4ec6", "#e93d82",
+];
+pub const ACCENTS: [&str; 8] = [
+    "ember", "blue", "mint", "coral", "lilac", "yuzu", "solaris", "apple",
+];
 const SETTINGS_HEADER_H: f32 = 48.0;
 const SECTION_GAP: f32 = 24.0;
 const SECTION_GAP_FIRST: f32 = 8.0;
@@ -58,7 +68,13 @@ fn description_style(k: &Kit) -> TextStyle {
     k.ty.ui.lh(18.0)
 }
 
+pub struct AccentPick {
+    hsv: Hsv,
+    hex: TextEdit,
+}
+
 pub struct SettingsState {
+    pub accent: Option<AccentPick>,
     pub tab: usize,
     pub cache_size: Option<u64>,
     pub search: TextEdit,
@@ -81,6 +97,7 @@ impl SettingsState {
             );
         }
         SettingsState {
+            accent: None,
             tab: 0,
             cache_size: None,
             search: TextEdit::new(""),
@@ -213,7 +230,7 @@ pub fn poll(s: &mut Ui, tx: &mut Tx) -> bool {
     }
 }
 
-pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsState) -> El {
+pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsState) -> El {
     let k = crate::view::kit_for(s, cx);
     FLASH.with(|f| *f.borrow_mut() = settings.highlight.as_ref().map(|(key, _)| key.clone()));
     let query = settings.search.text.trim().to_lowercase();
@@ -268,6 +285,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         Some(search) => nav.child(search),
         None => nav.pt(8.0),
     };
+
+    let custom = s.services.config().appearance.accent.is_some();
+    accent_popover(k, custom, settings, layer);
 
     let mut nav_list = col().w_full().gap(2.0);
     for (index, (label, _description)) in TABS.iter().enumerate() {
@@ -530,7 +550,7 @@ fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState
     CAPTURE_TAB.with(|t| t.set(index));
     match index {
         0 => general(s, k, query, settings),
-        1 => appearance(s, k, query),
+        1 => appearance(s, k, query, settings),
         2 => toolbar(s, k, query),
         3 => views(s, k, query),
         4 => columns(s, k, query),
@@ -766,7 +786,7 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
     p.finish()
 }
 
-fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
+fn appearance(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
     let c = &s.services.config().appearance;
     let mut p = Panel::new(k, query);
 
@@ -794,10 +814,10 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         })
         .build(segment_kit(k)),
     );
-    p.field(
+    p.choice(
         "Accent",
         "Tints selection, focus and links.",
-        accent_swatches(&s.services.config(), k, k.dark),
+        accent_control(s, k, settings),
     );
     p.choice(
         "Icon theme",
@@ -2374,77 +2394,120 @@ impl<'a> Panel<'a> {
     }
 }
 
-fn accent_swatches(config: &Config, k: &Kit, dark: bool) -> El {
-    let current = config.appearance.accent.clone().filter(|a| !a.is_empty());
-    let names = [
-        "ember", "blue", "mint", "coral", "lilac", "yuzu", "solaris", "apple",
-    ];
-    let swatch = |key: String, color: rune::Color, selected: bool, tip: String| {
-        el().key(key)
-            .role("radio")
-            .label(tip.clone())
-            .checked(selected)
-            .focus_selected(selected)
-            .focusable(true)
-            .size(ACCENT_SWATCH, ACCENT_SWATCH)
-            .radius(ACCENT_SWATCH / 2.0)
-            .fill(color)
-            .border(
-                if selected { 2.0 } else { 1.0 },
-                if selected {
-                    k.c.text_base
-                } else {
-                    k.c.border_muted
-                },
-            )
-            .cursor(rune::Cursor::Pointer)
-            .help(tip)
-    };
-    let default_color = rune_theme_opencode::kit(dark).c.bg_accent;
-    let mut row = row()
-        .role("radiogroup")
-        .label("Accent")
-        .focus_group()
-        .w_full()
-        .flex_wrap()
-        .gap(8.0)
+fn accent_control(s: &Ui, k: &Kit, settings: &SettingsState) -> El {
+    let shown = settings
+        .accent
+        .as_ref()
+        .map_or_else(|| crate::view::accent_fill(s, k.dark), |a| a.hsv.to_color());
+    let button = Button::new("Custom")
+        .variant(ButtonVariant::Neutral)
+        .icon(&lucide::PALETTE)
+        .on_press({
+            let dark = k.dark;
+            move |s: &mut Ui| toggle_accent(s, dark)
+        })
+        .build(k)
+        .press_scale(crate::view::PRESS_SCALE);
+    row()
         .items_center()
-        .py(2.0)
+        .gap(ACCENT_GAP)
         .child(
-            swatch(
-                "accent-default".into(),
-                default_color,
-                current.is_none(),
-                "Default".into(),
-            )
-            .on_press(|s: &mut Ui| s.services.update_config(|c| c.appearance.accent = None)),
+            el().key("accent-shown")
+                .size(ACCENT_SWATCH, ACCENT_SWATCH)
+                .radius(ACCENT_SWATCH / 2.0)
+                .fill(shown)
+                .border(1.0, k.c.border_muted)
+                .a11y_hidden(),
         )
         .child(
-            text("Default")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .a11y_hidden()
-                .mr(8.0),
-        );
-    for name in names {
-        let color = rune_theme_opencode::scale(name, dark, 9);
-        let mut tip = name.to_string();
-        tip[..1].make_ascii_uppercase();
-        row = row.child(
-            swatch(
-                format!("accent-{name}"),
-                color,
-                current.as_deref() == Some(name),
-                tip,
-            )
-            .on_press(move |s: &mut Ui| {
-                let name = name.to_string();
-                s.services
-                    .update_config(move |c| c.appearance.accent = Some(name));
-            }),
+            Popover::new(ACCENT_POPOVER)
+                .trigger(button)
+                .open(settings.accent.is_some())
+                .build_trigger(k),
+        )
+}
+
+pub fn close(s: &mut Ui) {
+    let palette = s.settings.as_mut().and_then(|state| state.accent.take());
+    if palette.is_none() {
+        s.settings = None;
+    }
+}
+
+fn toggle_accent(s: &mut Ui, dark: bool) {
+    let current = crate::view::accent_fill(s, dark);
+    let Some(state) = s.settings.as_mut() else {
+        return;
+    };
+    state.accent = match state.accent {
+        Some(_) => None,
+        None => {
+            let hsv = Hsv::from_hex(&current.hex()[..7]).unwrap_or_default();
+            Some(AccentPick {
+                hsv,
+                hex: TextEdit::new(hsv.hex()),
+            })
+        }
+    };
+}
+
+fn preview_accent(s: &mut Ui, hsv: Hsv) {
+    if let Some(pick) = s.settings.as_mut().and_then(|state| state.accent.as_mut()) {
+        pick.hsv = hsv;
+    }
+}
+
+fn accent_popover(k: &Kit, custom: bool, settings: &SettingsState, layer: &mut Vec<El>) {
+    let Some(pick) = &settings.accent else {
+        return;
+    };
+    let mut picker = ColorPicker::new(pick.hsv)
+        .size(ACCENT_PICKER[0], ACCENT_PICKER[1])
+        .swatches(
+            ACCENT_SWATCHES
+                .iter()
+                .filter_map(|code| Hsv::from_hex(code)),
+        )
+        .hex_field(&pick.hex, |s: &mut Ui| {
+            match s.settings.as_mut().and_then(|state| state.accent.as_mut()) {
+                Some(pick) => &mut pick.hex,
+                None => stray(&mut s.stray),
+            }
+        })
+        .on_change(|s: &mut Ui, hsv, _| preview_accent(s, hsv))
+        .on_cancel(|s: &mut Ui, hsv, _| preview_accent(s, hsv))
+        .on_commit(|s: &mut Ui, hsv, _| {
+            preview_accent(s, hsv);
+            s.services
+                .update_config(move |c| c.appearance.accent = Some(hsv.hex()));
+        });
+    if custom {
+        picker = picker.footer(
+            Button::new("Use Default")
+                .variant(ButtonVariant::Ghost)
+                .icon(&lucide::ROTATE_CCW)
+                .on_press(|s: &mut Ui| {
+                    if let Some(state) = s.settings.as_mut() {
+                        state.accent = None;
+                    }
+                    s.services.update_config(|c| c.appearance.accent = None);
+                })
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         );
     }
-    row
+    Popover::new(ACCENT_POPOVER)
+        .open(true)
+        .label("Accent")
+        .placement(Placement::BottomEnd)
+        .padding(ACCENT_PAD)
+        .on_close(|s: &mut Ui| {
+            if let Some(state) = s.settings.as_mut() {
+                state.accent = None;
+            }
+        })
+        .child(picker.build(k))
+        .build_overlay(k, layer);
 }
 
 fn recorder_hint(k: &Kit, key: String, cap: &str, label: &str) -> El {

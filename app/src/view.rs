@@ -2,7 +2,10 @@ use crate::lucide;
 use crate::tabs::TAB_BAR_HEIGHT;
 use rune::{Cx, El, Spring, col, el, row, text};
 use rune_kit::shell::SplitPane;
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, headless};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TooltipAppearance,
+    TooltipStyle, headless,
+};
 use rune_theme_opencode::kit;
 
 use tally_core::config::ColorScheme;
@@ -108,6 +111,25 @@ pub fn landing(el: El, pane: &Pane) -> El {
     }
 }
 
+fn tooltip_look(k: &Kit, window: f32) -> rune::HelpLook {
+    let room = window - 2.0 * (TIP_MARGIN + TIP_PAD[0]);
+    TooltipStyle::from_kit(k, TooltipAppearance::Standard)
+        .font(k.ty.ui)
+        .padding(TIP_PAD[0], TIP_PAD[1])
+        .radius(k.radius.md)
+        .max_width(TIP_WIDTH.min(room))
+        .help_look()
+        .margin(TIP_MARGIN)
+        .keycaps(k.c.layer_03, k.c.text_muted, k.ty.text_xsmall_medium, false)
+        .keycap_shape(
+            TIP_KEY_HEIGHT,
+            TIP_KEY_PAD,
+            TIP_KEY_RADIUS,
+            TIP_KEY_GAP,
+            TIP_KEY_LEAD,
+        )
+}
+
 pub fn kit_for(s: &Ui, cx: &mut Cx<Ui>) -> &'static Kit {
     let config = s.services.config();
     let dark = match config.appearance.color_scheme {
@@ -124,12 +146,25 @@ pub fn kit_for(s: &Ui, cx: &mut Cx<Ui>) -> &'static Kit {
     let k = themed_kit(config.appearance.accent.as_deref(), dark);
     cx.foreground(k.c.text_base);
     cx.focus_ring(2.0, 2.0, k.c.border_focus);
+    cx.help_look(tooltip_look(k, s.window_size[0]));
     if !s.overlay_open() {
         cx.no_focus_rescue();
     }
     k
 }
 
+const TIP_WIDTH: f32 = 440.0;
+const TIP_PAD: [f32; 2] = [10.0, 6.0];
+const TIP_MARGIN: f32 = 8.0;
+const TIP_KEY_HEIGHT: f32 = 18.0;
+const TIP_KEY_PAD: f32 = 5.0;
+const TIP_KEY_RADIUS: f32 = 4.0;
+const TIP_KEY_GAP: f32 = 2.0;
+const TIP_KEY_LEAD: f32 = 8.0;
+const FILL_CONTRAST: f32 = 1.6;
+const FOCUS_CONTRAST: f32 = 3.0;
+const INK_CONTRAST: f32 = 4.5;
+const CONTRAST_STEPS: u8 = 20;
 const LIGHT_BG_DEEP: &str = "#e8e8ec";
 const LIGHT_BG_BASE: &str = "#ffffff";
 const LIGHT_LAYER_01: &str = "#f4f4f6";
@@ -137,7 +172,7 @@ const LIGHT_HOVER: &str = "#16161e0d";
 const LIGHT_PRESSED: &str = "#16161e17";
 const LIGHT_TEXT_FAINT: &str = "#767679";
 
-fn themed_kit(accent: Option<&str>, dark: bool) -> &'static Kit {
+pub fn themed_kit(accent: Option<&str>, dark: bool) -> &'static Kit {
     match accent {
         Some(accent) if !accent.is_empty() => accent_kit(accent, dark),
         _ => base_kit(dark),
@@ -195,6 +230,29 @@ fn lucide_glyphs() -> rune_kit::Glyphs {
     }
 }
 
+fn contrast(a: rune::Color, b: rune::Color) -> f32 {
+    let (a, b) = (a.luminance() + 0.05, b.luminance() + 0.05);
+    a.max(b) / a.min(b)
+}
+
+fn standing_out(color: rune::Color, paper: rune::Color, least: f32) -> rune::Color {
+    let far = if paper.luminance() < 0.18 {
+        rune::Color::WHITE
+    } else {
+        rune::Color::BLACK
+    };
+    (0..=CONTRAST_STEPS)
+        .map(|step| color.mix(far, step as f32 / CONTRAST_STEPS as f32))
+        .find(|shade| contrast(*shade, paper) >= least)
+        .unwrap_or(far)
+}
+
+pub fn accent_fill(s: &Ui, dark: bool) -> rune::Color {
+    themed_kit(s.services.config().appearance.accent.as_deref(), dark)
+        .c
+        .bg_accent
+}
+
 fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock, PoisonError};
@@ -207,9 +265,20 @@ fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
         return kit;
     }
     let mut custom = base_kit(dark).clone();
-    let bg = rune_theme_opencode::scale(accent, dark, 9);
-    let ink = rune_theme_opencode::scale(accent, dark, if dark { 11 } else { 9 });
-    let focus = rune_theme_opencode::scale(accent, dark, if dark { 11 } else { 9 });
+    let paper = custom.c.bg_base;
+    let (bg, ink, focus) = if crate::settings::ACCENTS.contains(&accent) {
+        let ink = rune_theme_opencode::scale(accent, dark, if dark { 11 } else { 9 });
+        (rune_theme_opencode::scale(accent, dark, 9), ink, ink)
+    } else {
+        let Some(picked) = rune::color::hex(accent) else {
+            return base_kit(dark);
+        };
+        (
+            standing_out(picked, paper, FILL_CONTRAST),
+            standing_out(picked, paper, INK_CONTRAST),
+            standing_out(picked, paper, FOCUS_CONTRAST),
+        )
+    };
     custom.c.bg_accent = bg;
     custom.c.text_accent = ink;
     custom.c.icon_accent = ink;
@@ -479,7 +548,7 @@ fn settings_overlay(
         .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
         .layer_box(col().padding(SETTINGS_MARGIN).center())
         .content(k.elevate(panel, &k.elevation.overlay))
-        .on_close(|s: &mut Ui| s.settings = None)
+        .on_close(crate::settings::close)
         .build(layer);
     layer.extend(popups);
 }
