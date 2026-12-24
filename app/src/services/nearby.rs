@@ -101,6 +101,7 @@ fn to_op_progress(operation: &str, p: &TransferProgress) -> Progress {
         done_bytes: p.done_bytes,
         total_bytes: p.total_bytes,
         paused: false,
+        ..Progress::default()
     }
 }
 
@@ -140,21 +141,13 @@ impl Services {
         self.op_controls.lock().insert(id, control);
         let now = Instant::now();
         let job = JobView {
-            queued: false,
             id,
             label,
-            progress: Progress::default(),
             running: true,
-            paused: false,
             started: Some(now),
-            ended: None,
             heard: Some(now),
-            pace: None,
             destination: destination.clone(),
-            report: None,
-            origin: None,
-            diagnostic: None,
-            seen: false,
+            ..JobView::default()
         };
         self.push(
             window,
@@ -170,7 +163,10 @@ impl Services {
             window,
             Event::Op {
                 id,
-                event: OpEvent::Started { destination },
+                event: OpEvent::Started {
+                    destination,
+                    items: Vec::new(),
+                },
             },
         );
         (id, cancel)
