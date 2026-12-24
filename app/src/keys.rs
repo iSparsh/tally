@@ -87,6 +87,12 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.inline_edit.is_some() {
         return false;
     }
+    if s.location_edit.is_some() && matches!(&ev.key, Key::Escape) {
+        s.location_edit = None;
+        s.focus = FocusArea::View;
+        back_to_pane(s, tx);
+        return true;
+    }
     if s.context_menu.is_some() && matches!(&ev.key, Key::Escape) {
         s.context_menu = None;
         s.focus = FocusArea::View;
