@@ -17,18 +17,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::Saved;
 use crate::location::{file_uri, uri_to_path};
+use crate::operations::draft::PART_SUFFIX;
 use crate::operations::{CopyRecord, OpReport, is_remote, written};
 use crate::safe_fs::{create_new_private, ensure_real_dir, random_token, rename_new};
 use crate::task::Task;
 
 pub const STAGE_PREFIX: &str = ".tally";
-pub(crate) const STAGED_ITEM: &str = "item";
-pub(crate) const REPLACED_NAME: &str = "replaced";
+const STAGED_ITEM: &str = "item";
+const REPLACED_NAME: &str = "replaced";
 const FOLDER: &str = "unfinished";
 const EXTENSION: &str = "jsonl";
 const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const EMPTY_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+const STARTS_NOTED: u32 = 2;
+const SAVED_AS: &str = "index";
 const LINE_PREFIX: &str = "tally-task-";
 const MOUNT_ID: u32 = 0x4000;
 const HAND_OVER_LIMIT: Duration = Duration::from_secs(8);
@@ -107,6 +110,18 @@ enum Step {
     },
     Making(String, String),
     Unmade(String),
+    Partial {
+        path: String,
+        source: String,
+        claim: Claim,
+        mount: Option<u64>,
+    },
+    Filling {
+        source: String,
+        target: String,
+        replaces: bool,
+        mount: Option<u64>,
+    },
     Reached(usize),
     Packed(String, Box<Saved>),
     Holds {
@@ -211,9 +226,24 @@ pub(crate) struct Landing {
     pub replaces: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Claim {
+    Empty,
+    Inode(u64),
+    Name,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Filling {
+    pub target: PathBuf,
+    pub replaces: bool,
+    pub trust: Trust,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Earlier {
     pub landings: HashMap<PathBuf, Landing>,
+    pub filling: HashMap<PathBuf, Filling>,
     partials: HashMap<PathBuf, (PathBuf, Trust)>,
     pub copied: Vec<CopyRecord>,
     pub moved: Vec<(PathBuf, PathBuf)>,
@@ -222,11 +252,13 @@ pub(crate) struct Earlier {
     pub bound: HashSet<PathBuf>,
     pub reached: usize,
     pub packed: Option<(PathBuf, Saved)>,
+    pub unpacked: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
 struct Leftovers {
     stages: BTreeSet<PathBuf>,
+    parts: BTreeMap<PathBuf, Vec<Claim>>,
     parked: BTreeMap<PathBuf, PathBuf>,
 }
 
@@ -323,6 +355,53 @@ impl Journal {
         self.write(&Step::Reached(entries))
     }
 
+    pub(crate) fn partial(&self, path: &Path, source: &Path, claim: Claim) -> io::Result<()> {
+        self.write(&Step::Partial {
+            path: encode(path),
+            source: encode(source),
+            claim,
+            mount: parent_mount(path),
+        })?;
+        self.open()
+            .parts
+            .entry(path.to_owned())
+            .or_default()
+            .push(claim);
+        Ok(())
+    }
+
+    pub(crate) fn settled(&self, path: &Path) -> io::Result<()> {
+        self.open().parts.remove(path);
+        self.write(&Step::Kept(encode(path)))
+    }
+
+    pub(crate) fn filling(&self, source: &Path, target: &Path, replaces: bool) -> io::Result<()> {
+        self.write(&Step::Filling {
+            source: encode(source),
+            target: encode(target),
+            replaces,
+            mount: parent_mount(target),
+        })
+    }
+
+    pub fn begun(&self, folders: Vec<(PathBuf, PathBuf)>) -> io::Result<()> {
+        for (source, target) in folders {
+            self.filling(&source, &target, false)?;
+            let filling = Filling {
+                target,
+                replaces: false,
+                trust: Trust::Compare,
+            };
+            let mut earlier = self.earlier.lock().unwrap_or_else(PoisonError::into_inner);
+            earlier.filling.insert(source, filling);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn aside(&self) -> PathBuf {
+        aside(&self.path)
+    }
+
     pub(crate) fn packed(&self, stage: &Path, saved: &Saved) -> io::Result<()> {
         self.write(&Step::Packed(encode(stage), Box::new(saved.clone())))
     }
@@ -354,12 +433,6 @@ impl Journal {
 
     fn open(&self) -> std::sync::MutexGuard<'_, Leftovers> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub fn stage(&self, folder: &Path) -> io::Result<()> {
-        self.write(&Step::Stage(encode(folder)))?;
-        self.open().stages.insert(folder.to_owned());
-        Ok(())
     }
 
     pub(crate) fn holds(&self, stage: &Path, source: &Path) -> io::Result<()> {
@@ -395,15 +468,6 @@ impl Journal {
         self.release();
     }
 
-    pub fn cleared(&self, folder: &Path) {
-        self.open().stages.remove(folder);
-    }
-
-    pub fn kept(&self, folder: &Path) -> io::Result<()> {
-        self.cleared(folder);
-        self.write(&Step::Kept(encode(folder)))
-    }
-
     pub fn parked(&self, original: &Path, parked: &Path) -> io::Result<()> {
         self.write(&Step::Parked(encode(original), encode(parked)))?;
         self.open()
@@ -423,9 +487,7 @@ impl Journal {
     pub fn finish(self) {
         let clean = self.open().clean();
         match clean {
-            Ok(()) => {
-                let _ = fs::remove_file(&self.path);
-            }
+            Ok(()) => forget(&self.path),
             Err(_) => {
                 let _ = self.write(&Step::Closed);
             }
@@ -497,6 +559,15 @@ pub struct Unfinished {
 pub struct Running {
     pub task: Task,
     pub line: String,
+}
+
+fn aside(record: &Path) -> PathBuf {
+    record.with_extension(SAVED_AS)
+}
+
+fn forget(record: &Path) {
+    let _ = fs::remove_dir_all(aside(record));
+    let _ = fs::remove_file(record);
 }
 
 fn line_for(record: &Path) -> String {
@@ -635,7 +706,7 @@ impl Unfinished {
             locked: header.locked,
             earlier: Earlier::default(),
             before: Before {
-                started: header.version < VERSION,
+                started: header.version < STARTS_NOTED,
                 ..Before::default()
             },
             kept,
@@ -652,6 +723,8 @@ impl Unfinished {
         let mut boot = header.boot;
         let mut lost = false;
         let mut holds = Vec::new();
+        let mut partials = Vec::new();
+        let mut fillings = Vec::new();
         let mut made = Vec::new();
         let mut moved = HashSet::new();
         let mut parts: Vec<Part> = Vec::new();
@@ -666,9 +739,33 @@ impl Unfinished {
                 Step::Stage(stage) => {
                     record.open.stages.insert(decode(&stage));
                 }
-                Step::Kept(stage) => {
-                    record.open.stages.remove(&decode(&stage));
+                Step::Kept(path) => {
+                    let path = decode(&path);
+                    record.open.stages.remove(&path);
+                    record.open.parts.remove(&path);
                 }
+                Step::Partial {
+                    path,
+                    source,
+                    claim,
+                    mount,
+                } => {
+                    let path = decode(&path);
+                    let claims = record.open.parts.entry(path.clone()).or_default();
+                    claims.push(claim);
+                    partials.push((path, decode(&source), Place::new(mount, &boot)));
+                }
+                Step::Filling {
+                    source,
+                    target,
+                    replaces,
+                    mount,
+                } => fillings.push((
+                    decode(&source),
+                    decode(&target),
+                    replaces,
+                    Place::new(mount, &boot),
+                )),
                 Step::Parked(original, parked) => {
                     record
                         .open
@@ -719,7 +816,7 @@ impl Unfinished {
                     stage,
                     source,
                     mount,
-                } => holds.push((decode(&stage), decode(&source), mount, boot.clone())),
+                } => holds.push((decode(&stage), decode(&source), Place::new(mount, &boot))),
                 Step::Copied(copy) => made.push(*copy),
                 Step::Landing(source, landing) => {
                     record.earlier.landings.insert(decode(&source), landing);
@@ -756,30 +853,39 @@ impl Unfinished {
             .earlier
             .moved
             .retain(|(from, to)| !there(from) && there(to));
-        let kind = record.task.kind();
-        if matches!(
-            kind,
-            Kind::Copy | Kind::Move | Kind::Redo | Kind::Undo | Kind::Extract
-        ) {
-            for (stage, source, mount, boot) in holds {
-                if record.open.stages.contains(&stage) && resumable(&stage) {
-                    let same = !lost && boot == now && mount.is_some() && mount == mount_of(&stage);
-                    let trust = if same {
-                        Trust::Before(header.started)
-                    } else {
-                        Trust::Compare
-                    };
-                    if same || kind != Kind::Extract {
-                        record.earlier.partials.insert(source, (stage, trust));
-                    }
-                }
+        let trust = |place: &Place, path: &Path| {
+            let same = !lost && place.boot == now && place.mount.is_some();
+            if same && place.mount == parent_mount(path) {
+                Trust::Before(header.started)
+            } else {
+                Trust::Compare
+            }
+        };
+        let continues = matches!(
+            record.task.kind(),
+            Kind::Copy | Kind::Move | Kind::Undo | Kind::Redo
+        );
+        for (path, source, place) in partials {
+            if continues && record.open.holds(&path) {
+                let trust = trust(&place, &path);
+                record.earlier.partials.insert(source, (path, trust));
             }
         }
-        if let Some((stage, _)) = &record.earlier.packed
-            && !(record.open.stages.contains(stage) && resumable(stage))
-        {
-            record.earlier.packed = None;
+        for (source, target, replaces, place) in fillings {
+            let filling = Filling {
+                trust: trust(&place, &target),
+                target,
+                replaces,
+            };
+            record.earlier.filling.insert(source, filling);
         }
+        record.earlier.unpacked = holds
+            .into_iter()
+            .map(|(stage, _, place)| (trust(&place, &stage), stage))
+            .find(|(trust, stage)| *trust != Trust::Compare && record.open.holds(stage))
+            .map(|(_, stage)| stage);
+        let packed = |(part, _): &(PathBuf, Saved)| record.open.holds(part);
+        record.earlier.packed = record.earlier.packed.take().filter(packed);
         record.settle(parts, &mut done);
         record.before.done = done;
         let items = record.task.items();
@@ -842,9 +948,10 @@ impl Unfinished {
         self.open
             .stages
             .iter()
+            .chain(self.open.parts.keys())
             .chain(self.open.parked.keys())
             .filter_map(|path| path.parent())
-            .all(Path::is_dir)
+            .all(crate::operations::is_folder)
             && self.task.reachable()
     }
 
@@ -853,19 +960,23 @@ impl Unfinished {
     }
 
     pub fn tidy(&mut self) -> Result<()> {
-        let partials: BTreeSet<_> = self
+        let resumed: BTreeSet<_> = self
             .earlier
             .partials
             .values()
-            .map(|(stage, _)| stage)
-            .chain(self.earlier.packed.iter().map(|(stage, _)| stage))
+            .map(|(path, _)| path)
+            .chain(self.earlier.packed.iter().map(|(path, _)| path))
+            .chain(&self.earlier.unpacked)
             .cloned()
             .collect();
+        let (kept, dropped) = std::mem::take(&mut self.open.parts)
+            .into_iter()
+            .partition(|(path, _)| resumed.contains(path));
         let settled = Leftovers {
-            stages: self.open.stages.difference(&partials).cloned().collect(),
-            parked: std::mem::take(&mut self.open.parked),
+            parts: dropped,
+            ..std::mem::take(&mut self.open)
         };
-        self.open.stages = partials;
+        self.open.parts = kept;
         settled.clean()
     }
 
@@ -886,19 +997,51 @@ impl Unfinished {
 
     pub fn dismiss(self) -> Result<()> {
         self.clean()?;
+        for part in self.open.parts.keys() {
+            for filling in self.earlier.filling.values() {
+                part.ancestors()
+                    .skip(1)
+                    .take_while(|folder| folder.starts_with(&filling.target))
+                    .all(|folder| fs::remove_dir(folder).is_ok());
+            }
+        }
         self.forget();
         Ok(())
     }
 
     pub fn forget(self) {
-        let _ = fs::remove_file(&self.path);
+        forget(&self.path);
+    }
+}
+
+struct Place {
+    mount: Option<u64>,
+    boot: String,
+}
+
+impl Place {
+    fn new(mount: Option<u64>, boot: &str) -> Self {
+        Self {
+            mount,
+            boot: boot.to_owned(),
+        }
     }
 }
 
 impl Leftovers {
+    fn holds(&self, part: &Path) -> bool {
+        self.parts
+            .get(part)
+            .is_some_and(|claims| claimed(part, claims).is_ok_and(|found| found.is_some()))
+    }
+
     fn clean(&self) -> Result<()> {
         for (parked, original) in &self.parked {
             unpark(original, parked)?;
+        }
+        for (part, claims) in &self.parts {
+            clear_part(part, claims)
+                .with_context(|| format!("could not remove {}", part.display()))?;
         }
         for stage in &self.stages {
             clear_stage(stage)
@@ -939,15 +1082,52 @@ fn ours(path: &Path) -> io::Result<Option<fs::Metadata>> {
     }
 }
 
-fn resumable(stage: &Path) -> bool {
-    ours(stage).is_ok_and(|meta| meta.is_some_and(|meta| meta.is_dir()))
-        && stage.join(REPLACED_NAME).symlink_metadata().is_err()
+fn is_part(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_bytes().ends_with(PART_SUFFIX.as_bytes()))
+}
+
+fn claimed(part: &Path, claims: &[Claim]) -> io::Result<Option<fs::Metadata>> {
+    if !is_part(part) {
+        return Ok(None);
+    }
+    let found = match part.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        found => found?,
+    };
+    let known = claims.iter().any(|claim| match claim {
+        Claim::Empty => !found.is_file() || found.len() == 0,
+        Claim::Inode(inode) => found.ino() == *inode || !crate::operations::keeps_inodes(part),
+        Claim::Name => true,
+    });
+    Ok(known.then_some(found))
+}
+
+fn clear_part(part: &Path, claims: &[Claim]) -> Result<()> {
+    if is_remote(part) && is_part(part) {
+        return crate::operations::remove_remote(part);
+    }
+    let Some(found) = claimed(part, claims)? else {
+        return Ok(());
+    };
+    if found.is_dir() && claims == [Claim::Empty] {
+        let _ = fs::remove_dir(part);
+        return Ok(());
+    }
+    Ok(crate::safe_fs::remove_whole(part)?)
+}
+
+fn parent_mount(path: &Path) -> Option<u64> {
+    if is_remote(path) {
+        return None;
+    }
+    path.parent().and_then(mount_of)
 }
 
 impl Earlier {
     pub fn partial(&mut self, source: &Path, parent: &Path) -> Option<(PathBuf, Trust)> {
-        let (stage, trust) = self.partials.remove(source)?;
-        (stage.parent() == Some(parent) && resumable(&stage)).then_some((stage, trust))
+        let (part, trust) = self.partials.remove(source)?;
+        (part.parent() == Some(parent)).then_some((part, trust))
     }
 
     pub fn under(&mut self, item: &Path) -> OpReport {
@@ -962,12 +1142,15 @@ impl Earlier {
         report
     }
 
-    pub fn stored(&self) -> u64 {
+    pub fn stored(&self, source: &Path) -> u64 {
         let ctx = crate::operations::OpContext::default();
-        self.partials
-            .values()
-            .map(|(stage, _)| crate::operations::estimate_work(stage, &ctx).stored)
-            .sum()
+        let stored = |path: &Path| crate::operations::estimate_work(path, &ctx).stored;
+        let filled = self.filling.get(source).map(|filling| &filling.target);
+        let apart = self
+            .partials
+            .get(source)
+            .filter(|(part, _)| filled.is_none_or(|target| !part.starts_with(target)));
+        filled.map_or(0, |target| stored(target)) + apart.map_or(0, |(part, _)| stored(part))
     }
 }
 

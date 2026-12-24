@@ -364,7 +364,7 @@ impl Disk {
     fn check_settled(&self, removing: &Path) {
         for entry in walkdir::WalkDir::new(&self.results)
             .into_iter()
-            .filter_entry(|entry| !entry.file_name().to_string_lossy().starts_with(".tally"))
+            .filter_entry(|entry| !entry.file_name().to_string_lossy().ends_with(".part"))
         {
             let entry = entry.unwrap();
             assert!(

@@ -124,7 +124,7 @@ fn gio_confirmations_reject_same_size_replacements_before_delete() {
 }
 
 #[test]
-fn replacing_the_staged_payload_cannot_trigger_source_deletion() {
+fn replacing_the_new_copy_cannot_trigger_source_deletion() {
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     let source = tempfile::tempdir().unwrap();
@@ -145,9 +145,8 @@ fn replacing_the_staged_payload_cannot_trigger_source_deletion() {
                 if progress.done_items != 1 || swapped.swap(true, Ordering::Relaxed) {
                     return;
                 }
-                let stage = fs::read_dir(&dest).unwrap().next().unwrap().unwrap().path();
-                fs::rename(stage.join("item"), dest.join("displaced")).unwrap();
-                fs::write(stage.join("item"), "unrelated").unwrap();
+                fs::rename(dest.join("photo"), dest.join("displaced")).unwrap();
+                fs::write(dest.join("photo"), "unrelated").unwrap();
             }
         })),
         ..Default::default()
@@ -156,5 +155,8 @@ fn replacing_the_staged_payload_cannot_trigger_source_deletion() {
     assert!(swapped.load(Ordering::Relaxed));
     assert!(!report.ok() && report.completed.is_empty());
     assert_eq!(fs::read(&path).unwrap(), b"original");
-    assert!(!destination.path().join("photo").exists());
+    assert_eq!(
+        fs::read(destination.path().join("photo")).unwrap(),
+        b"unrelated"
+    );
 }

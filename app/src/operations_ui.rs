@@ -815,13 +815,13 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             } else {
                 callout = callout.description(diagnostic.title.clone());
             }
-            if let Some(plan) = job.report.as_ref().and_then(|report| report.again.clone()) {
+            if let Some(retry) = job.report.as_ref().and_then(|report| report.again.clone()) {
                 callout = callout.action(
                     Button::new("Try Again")
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut Ui| {
-                            actions::try_again(s, id, (*plan).clone());
+                            actions::try_again(s, id, (*retry).clone());
                         })
                         .build(k),
                 );

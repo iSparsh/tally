@@ -1,10 +1,11 @@
+pub(crate) mod draft;
 mod flush;
 mod target;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read, Seek};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -16,8 +17,9 @@ use gio::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::entry::format_size;
-use crate::journal::{Earlier, Journal, Landing, REPLACED_NAME, STAGE_PREFIX, STAGED_ITEM, Trust};
+use crate::journal::{Claim, Earlier, Journal, Landing, Trust};
 use crate::trash::{self, TrashItem};
+use draft::{Draft, Spot};
 use flush::{SteadyWriter, Unflushed};
 
 const STAT_BLOCK: u64 = 512;
@@ -32,6 +34,16 @@ const FAT_FILE_LIMIT: u64 = u32::MAX as u64;
 const COMPARE_CHUNK: usize = 1024 * 1024;
 const TRUST_MARGIN: u64 = 2;
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
+const SHOWN_FROM: u64 = 256 << 20;
+const COARSE_TIME: Duration = Duration::from_secs(2);
+const OWNER_ONLY: u32 = 0o700;
+const PERMISSIONS: u32 = 0o777;
+const FOLDER_PERMISSIONS: u32 = 0o1777;
+const OWNER_WRITES: u32 = 0o200;
+const NEW_FILE_MODE: u32 = 0o666;
+const RENAMES_ITSELF: [&str; 10] = [
+    "file", "sftp", "smb", "ftp", "ftps", "ftpis", "dav", "davs", "nfs", "afp",
+];
 const CONTROL_RECHECK: Duration = Duration::from_secs(1);
 pub(crate) const STOPPED: &str = "stopped";
 const NEW_FOLDER: &str = "New Folder";
@@ -82,6 +94,22 @@ pub struct OpContext {
     pub progress: Option<ProgressFn>,
     pub conflict: Option<ConflictFn>,
     pub journal: Option<Journal>,
+    pub drafts: Drafts,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Drafts {
+    pub shown_from: u64,
+    pub nameless: bool,
+}
+
+impl Default for Drafts {
+    fn default() -> Self {
+        Self {
+            shown_from: SHOWN_FROM,
+            nameless: true,
+        }
+    }
 }
 
 impl Default for OpContext {
@@ -93,6 +121,7 @@ impl Default for OpContext {
             progress: None,
             conflict: None,
             journal: None,
+            drafts: Drafts::default(),
         }
     }
 }
@@ -145,14 +174,12 @@ impl OpContext {
         }
     }
 
-    pub(crate) fn stage(&self, parent: &Path, prefix: &str) -> io::Result<PathBuf> {
-        crate::safe_fs::create_private_dir_noted(parent, prefix, |stage| {
-            self.note(|journal| journal.stage(stage))
-        })
+    pub(crate) fn settled(&self, part: &Path) {
+        let _ = self.note(|journal| journal.settled(part));
     }
 
-    pub(crate) fn staged(&self, path: &Path) -> io::Result<()> {
-        self.note(|journal| journal.stage(path))
+    fn resting(&self) -> bool {
+        self.suspended() && !self.cancelled() && self.journal.is_some()
     }
 
     pub(crate) fn done(&self, item: &Path) {
@@ -458,7 +485,9 @@ pub struct OpReport {
     #[serde(with = "written", skip_serializing_if = "Vec::is_empty")]
     pub untried: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub again: Option<Box<crate::task::Task>>,
+    pub again: Option<Box<crate::task::Retry>>,
+    #[serde(with = "written", skip_serializing_if = "Vec::is_empty")]
+    pub begun: Vec<(PathBuf, PathBuf)>,
     #[serde(with = "written", skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<(PathBuf, String)>,
     #[serde(with = "written", skip_serializing_if = "Vec::is_empty")]
@@ -570,12 +599,29 @@ pub fn move_paths(paths: &[PathBuf], destination: &Path, ctx: &OpContext) -> OpR
     transfer(paths, destination, true, ctx)
 }
 
+struct Original {
+    path: PathBuf,
+    copy: PathBuf,
+    found: fs::Metadata,
+    copied: fs::Metadata,
+}
+
 #[derive(Default)]
-struct StagedTree {
-    originals: Vec<(PathBuf, fs::Metadata, fs::Metadata)>,
+struct Tree {
+    originals: Vec<Original>,
     links: HashMap<(u64, u64), PathBuf>,
     ancestors: HashSet<(u64, u64)>,
+    open: Vec<PathBuf>,
+    staying: Vec<PathBuf>,
     resumed: Option<Trust>,
+    exact: bool,
+}
+
+enum Place {
+    Free,
+    Whole(fs::Metadata),
+    Folder,
+    Over(fs::Metadata),
 }
 
 struct Transfer<'a> {
@@ -613,14 +659,15 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
             let work = estimate_work(path, ctx);
             job.total = job.total.saturating_add(work.bytes);
             job.total_items = job.total_items.saturating_add(work.items);
-            if path
-                .file_name()
-                .is_some_and(|name| destination.join(name).symlink_metadata().is_err())
+            let held = job.earlier.stored(path);
+            if held > 0
+                || path
+                    .file_name()
+                    .is_some_and(|name| destination.join(name).symlink_metadata().is_err())
             {
-                stored = stored.saturating_add(work.stored);
+                stored = stored.saturating_add(work.stored.saturating_sub(held));
             }
         }
-        let stored = stored.saturating_sub(job.earlier.stored());
         if let Err(e) = ensure_room(destination, stored) {
             job.report
                 .failed
@@ -748,7 +795,31 @@ impl<'a> Transfer<'a> {
         }
         let mut target = wanted.to_owned();
         let mut replaced = None;
+        let mut replace = false;
+        let mut place = None;
+        let mut resumed = None;
+        if let Some(filling) = self.earlier.filling.remove(source)
+            && filling.target.parent() == Some(parent)
+        {
+            let trust = if filling.replaces {
+                Trust::Compare
+            } else {
+                filling.trust
+            };
+            place = match filling.target.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Place::Free),
+                found => self
+                    .standing(source, &meta, &filling.target, found?, trust)?
+                    .filter(|place| !(filling.replaces && matches!(place, Place::Over(_)))),
+            };
+            if place.is_some() {
+                target.clone_from(&filling.target);
+                replace = filling.replaces;
+                resumed = Some(trust);
+            }
+        }
         match wanted.symlink_metadata() {
+            _ if place.is_some() => {}
             Ok(dest) => {
                 if exact {
                     bail!("the destination already exists");
@@ -835,18 +906,11 @@ impl<'a> Transfer<'a> {
             unchanged(&meta, &source.symlink_metadata()?),
             "the source changed during the transfer"
         );
-        let replace = replaced.is_some();
-        let validate = || -> Result<()> {
-            if let Some(original) = &replaced
-                && !unchanged(original, &target.symlink_metadata()?)
-            {
-                bail!("the destination changed during the transfer");
+        replace |= replaced.is_some();
+        let renamed = if self.moving && place.is_none() && !(replace && meta.is_dir()) {
+            if let Some(original) = &replaced {
+                still_there(original, &target)?;
             }
-            Ok(())
-        };
-        let mut receipt = None;
-        let renamed = if self.moving && !(replace && meta.is_dir()) {
-            validate()?;
             self.check()?;
             anyhow::ensure!(
                 unchanged(&meta, &source.symlink_metadata()?),
@@ -858,13 +922,15 @@ impl<'a> Transfer<'a> {
                 Err(e) if crosses_devices(&e) => {
                     let work = estimate_work(source, self.ctx);
                     ensure_room(parent, work.stored)?;
-                    self.total = self.total.saturating_add(work.bytes);
-                    self.total_items = self.report.items.saturating_add(work.items);
+                    self.add_work(work);
                     false
                 }
                 Err(e) => return Err(e.into()),
             }
         } else {
+            if self.moving {
+                self.add_work(estimate_work(source, self.ctx));
+            }
             false
         };
         if renamed {
@@ -874,166 +940,158 @@ impl<'a> Transfer<'a> {
             );
             self.report.items += 1;
             self.progress(source);
-        } else {
-            let destination = fs::File::options()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY)
-                .open(parent)?;
-            self.unflushed.begin(&destination)?;
-            let careful = self.moving || replace || !self.unflushed.together();
-            let (stage, resumed) = match self.earlier.partial(source, parent) {
-                Some((stage, trust)) => (stage, Some(trust)),
-                None => {
-                    let stage = self.ctx.stage(parent, STAGE_PREFIX)?;
-                    self.ctx.note(|journal| journal.holds(&stage, source))?;
-                    (stage, None)
-                }
-            };
-            let temp = stage.join(STAGED_ITEM);
-            let marker = stage.join(REPLACED_NAME);
-            let mut tree = StagedTree {
-                resumed,
-                ..Default::default()
-            };
-            let stage_meta = stage.metadata()?;
-            tree.ancestors.insert((stage_meta.dev(), stage_meta.ino()));
-            let base_items = self.report.items;
-            let base_bytes = self.report.bytes;
-            let mut preserve_stage = false;
-            let mut durable = None;
-            let result = self.copy_new(source, &temp, &mut tree).and_then(|()| {
-                self.check()?;
-                preserve_stage = true;
-                self.verify_move(&tree, source, &temp)?;
-                preserve_stage = false;
-                if !self.moving && !replace {
-                    let mut copy = CopyRecord::capture(source, &temp);
-                    copy.destination.clone_from(&target);
-                    self.ctx.note(|journal| journal.copied(&copy))?;
-                    receipt = Some(copy);
-                    self.check()?;
-                }
-                validate()?;
-                if replace {
-                    fs::write(&marker, target.file_name().unwrap_or_default().as_bytes())?;
-                }
-                let settled = if careful {
-                    let settled = self.unflushed.settle()?;
-                    sync_dir(&stage)?;
-                    Some(settled)
-                } else {
-                    None
-                };
-                self.check()?;
-                anyhow::ensure!(
-                    same_identity(&destination.metadata()?, &parent.metadata()?)
-                        && same_identity(&stage_meta, &stage.symlink_metadata()?),
-                    "the destination folder changed during the transfer"
-                );
-                anyhow::ensure!(
-                    unchanged(&meta, &source.symlink_metadata()?),
-                    "the source changed during the transfer"
-                );
-                let staged = temp.symlink_metadata()?;
-                if self.moving {
-                    self.ctx.note(|journal| {
-                        let landing = Landing {
-                            target: target.clone(),
-                            inode: staged.ino(),
-                            replaces: replace,
-                        };
-                        journal.landing(source, landing)
-                    })?;
-                }
-                if let Some(expected) = &replaced {
-                    settled
-                        .as_ref()
-                        .context("the new copy is not on the disk yet")?
-                        .replace(&self.unflushed, &temp, &target)?;
-                    preserve_stage = true;
-                    if !unchanged(expected, &temp.symlink_metadata()?) {
-                        if same_identity(&staged, &target.symlink_metadata()?) {
-                            exchange(&temp, &target)?;
-                            preserve_stage = false;
-                        }
-                        bail!("the destination changed during the transfer");
-                    }
-                } else {
-                    publish(&temp, &target, false)?;
-                }
-                if let Some(settled) = settled {
-                    durable = Some(settled.folder(&self.unflushed, &destination)?);
-                } else {
-                    self.unflushed.add_folder(parent, &destination)?;
-                }
-                anyhow::ensure!(
-                    same_identity(&staged, &target.symlink_metadata()?),
-                    "the destination changed during the transfer"
-                );
-                Ok(())
-            });
-            let stage_intact = stage
-                .symlink_metadata()
-                .is_ok_and(|current| same_identity(&stage_meta, &current));
-            if let Err(e) = result {
-                self.report.items = base_items;
-                self.report.bytes = base_bytes;
-                let resting = self.ctx.suspended() && !self.ctx.cancelled();
-                if resting && self.ctx.journal.is_some() && stage_intact {
-                    return Err(e);
-                }
-                if preserve_stage || !stage_intact {
-                    let _ = self.ctx.note(|journal| journal.kept(&stage));
-                    return Err(
-                        e.context(format!("check the transfer folder at {}", stage.display()))
-                    );
-                }
-                if let Err(cleanup) = crate::safe_fs::remove_whole(&stage) {
-                    return Err(
-                        e.context(format!("could not clean up {}: {cleanup}", stage.display()))
-                    );
-                }
+            self.arrived(source, target, None, (top, exact, replace));
+            return Ok(());
+        }
+        let destination = open_folder(parent)?;
+        self.unflushed.begin(&destination)?;
+        self.ctx
+            .note(|journal| journal.filling(source, &target, replace))?;
+        let above = destination.metadata()?;
+        let mut tree = Tree {
+            ancestors: HashSet::from([(above.dev(), above.ino())]),
+            resumed,
+            exact,
+            ..Default::default()
+        };
+        let place = place.unwrap_or_else(|| replaced.map_or(Place::Free, Place::Over));
+        let (base_items, base_bytes) = (self.report.items, self.report.bytes);
+        let copied = match place {
+            Place::Over(old) if meta.is_dir() => self.folder_over(source, &target, &old, &mut tree),
+            place => self.copy_new(source, &target, &mut tree, Some(place)),
+        }
+        .and_then(|()| {
+            self.verify_move(&tree)?;
+            anyhow::ensure!(
+                same_identity(&above, &parent.metadata()?),
+                "the destination folder changed during the transfer"
+            );
+            anyhow::ensure!(
+                unchanged(&meta, &source.symlink_metadata()?),
+                "the source changed during the transfer"
+            );
+            Ok(())
+        });
+        if let Err(e) = copied {
+            if self.ctx.resting() {
                 return Err(e);
             }
-            anyhow::ensure!(
-                stage_intact,
-                "the transfer folder changed during publication"
-            );
-            if let Some(expected) = &replaced {
-                anyhow::ensure!(
-                    unchanged(expected, &temp.symlink_metadata()?),
-                    "the previous destination changed at {}",
-                    temp.display()
-                );
-                durable
-                    .as_ref()
-                    .context("the new copy is not on the disk yet")?
-                    .remove(&self.unflushed, &temp, false)?;
-                fs::remove_file(&marker)?;
+            if exact {
+                take_back(&tree);
+                (self.report.items, self.report.bytes) = (base_items, base_bytes);
             }
-            fs::remove_dir(&stage)?;
-            if let Some(journal) = &self.ctx.journal {
-                journal.cleared(&stage);
+            for folder in tree.open.iter().rev() {
+                let _ = fs::remove_dir(folder);
             }
-            self.verify_move(&tree, source, &target)?;
-            for (path, original, copied) in tree.originals {
-                verify_published(&path, source, &target, &copied)?;
-                let current = path.symlink_metadata()?;
-                let same = if original.is_dir() {
-                    same_identity(&original, &current)
-                } else {
-                    unchanged(&original, &current)
-                };
-                if !same {
-                    bail!("{} changed during the move", path.display());
-                }
-                durable
-                    .as_ref()
-                    .context("the copy is not on the disk yet")?
-                    .remove(&self.unflushed, &path, original.is_dir())?;
+            if meta.is_dir() && !replace && !exact {
+                self.keep_finished(source, &target);
             }
+            return Err(e);
+        }
+        if self.moving {
+            self.remove_originals(source, &target, &destination, &tree, replace)?;
+        } else {
+            self.unflushed.add_folder(parent, &destination)?;
+        }
+        let mut receipt = None;
+        if !self.moving && !replace {
+            let copy = CopyRecord::capture(source, &target);
+            self.ctx.note(|journal| journal.copied(&copy))?;
+            receipt = Some(copy);
         }
         self.arrived(source, target, receipt, (top, exact, replace));
+        Ok(())
+    }
+
+    fn add_work(&mut self, work: Work) {
+        self.total = self.total.saturating_add(work.bytes);
+        self.total_items = self.report.items.saturating_add(work.items);
+    }
+
+    fn keep_finished(&mut self, source: &Path, target: &Path) {
+        let filled = fs::read_dir(target).is_ok_and(|mut inside| inside.next().is_some());
+        if filled {
+            let copy = CopyRecord::capture(source, target);
+            self.report.copied.push((source.into(), target.into()));
+            self.report.receipts.push(copy);
+            self.report.created.push(target.into());
+            self.report.begun.push((source.into(), target.into()));
+        }
+    }
+
+    fn folder_over(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        old: &fs::Metadata,
+        tree: &mut Tree,
+    ) -> Result<()> {
+        let parent = target.parent().context("missing destination folder")?;
+        let (folder, trust) = match self.earlier.partial(source, parent) {
+            Some((folder, trust)) if folder.is_dir() => (folder, trust),
+            _ => (draft::folder_for(target, source, self.ctx)?, Trust::Compare),
+        };
+        tree.resumed = Some(trust);
+        let swapped = self
+            .copy_new(source, &folder, tree, Some(Place::Folder))
+            .and_then(|()| {
+                self.verify_move(tree)?;
+                self.unflushed.settle()?;
+                still_there(old, target)?;
+                let claim = Claim::Inode(old.ino());
+                self.ctx
+                    .note(|journal| journal.partial(&folder, source, claim))?;
+                exchange(&folder, target)
+            });
+        if swapped.is_err() && self.ctx.resting() {
+            return swapped;
+        }
+        crate::safe_fs::remove_whole(&folder)?;
+        self.ctx.settled(&folder);
+        swapped?;
+        for original in &mut tree.originals {
+            if let Ok(within) = original.copy.strip_prefix(&folder) {
+                original.copy = joined(target, within);
+            }
+        }
+        tree.open.clear();
+        Ok(())
+    }
+
+    fn remove_originals(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        destination: &fs::File,
+        tree: &Tree,
+        replaces: bool,
+    ) -> Result<()> {
+        let durable = self
+            .unflushed
+            .settle()?
+            .folder(&self.unflushed, destination)?;
+        self.ctx.note(|journal| {
+            let landing = Landing {
+                target: target.to_owned(),
+                inode: target.symlink_metadata()?.ino(),
+                replaces,
+            };
+            journal.landing(source, landing)
+        })?;
+        for original in &tree.originals {
+            verify_published(original)?;
+            let (path, found) = (&original.path, &original.found);
+            let current = path.symlink_metadata()?;
+            let same = if found.is_dir() {
+                same_identity(found, &current)
+            } else {
+                unchanged(found, &current)
+            };
+            anyhow::ensure!(same, "{} changed during the move", path.display());
+            if !tree.staying.iter().any(|stays| stays.starts_with(path)) {
+                durable.remove(&self.unflushed, path, found.is_dir())?;
+            }
+        }
         Ok(())
     }
 
@@ -1068,18 +1126,9 @@ impl<'a> Transfer<'a> {
             );
             leaving.push((path, found));
         }
-        let folder = fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY)
-            .open(parent)?;
+        let folder = open_folder(parent)?;
         self.unflushed.begin(&folder)?;
         let durable = self.unflushed.settle()?.folder(&self.unflushed, &folder)?;
-        if let Some((stage, _)) = self.earlier.partial(source, parent) {
-            crate::safe_fs::remove_whole(&stage)?;
-            if let Some(journal) = &self.ctx.journal {
-                journal.cleared(&stage);
-            }
-        }
         for (path, found) in leaving {
             let current = path.symlink_metadata()?;
             anyhow::ensure!(
@@ -1133,147 +1182,362 @@ impl<'a> Transfer<'a> {
         }
     }
 
-    fn copy_new(&mut self, source: &Path, target: &Path, tree: &mut StagedTree) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
+    fn standing(
+        &self,
+        source: &Path,
+        meta: &fs::Metadata,
+        target: &Path,
+        found: fs::Metadata,
+        trust: Trust,
+    ) -> Result<Option<Place>> {
+        if found.file_type() != meta.file_type() {
+            return Ok(None);
+        }
+        if meta.is_dir() {
+            return Ok(Some(Place::Folder));
+        }
+        if !meta.is_file() {
+            let same = meta.is_symlink() && fs::read_link(source)? == fs::read_link(target)?;
+            return Ok(same.then_some(Place::Whole(found)));
+        }
+        let apart = match (meta.modified()?, found.modified()?) {
+            (from, to) if from > to => from.duration_since(to),
+            (from, to) => to.duration_since(from),
+        };
+        let apart = apart.unwrap_or_default();
+        let trusted = apart.is_zero() && matches!(trust, Trust::Before(_));
+        if meta.len() == found.len() && (trusted || self.same_bytes(source, target)?) {
+            return Ok(Some(Place::Whole(found)));
+        }
+        Ok((apart < COARSE_TIME).then_some(Place::Over(found)))
+    }
+
+    fn same_bytes(&self, path: &Path, copy: &Path) -> Result<bool> {
+        let mut from = io::BufReader::with_capacity(COMPARE_CHUNK, fs::File::open(path)?);
+        let mut to = io::BufReader::with_capacity(COMPARE_CHUNK, fs::File::open(copy)?);
+        loop {
+            self.check()?;
+            let (left, right) = (from.fill_buf()?, to.fill_buf()?);
+            let size = left.len().min(right.len());
+            if left[..size] != right[..size] {
+                return Ok(false);
+            }
+            if size == 0 {
+                return Ok(left.len() == right.len());
+            }
+            from.consume(size);
+            to.consume(size);
+        }
+    }
+
+    fn clash(
+        &mut self,
+        source: &Path,
+        target: &mut PathBuf,
+        found: fs::Metadata,
+        tree: &mut Tree,
+    ) -> Result<Option<Place>> {
+        anyhow::ensure!(!tree.exact, "the destination already exists");
+        let choice = self.ctx.resolve(Conflict {
+            source: source.into(),
+            destination: target.clone(),
+            is_dir: false,
+            top_level: false,
+        });
+        self.check()?;
+        match choice {
+            ConflictChoice::Skip => {
+                let part = OpReport {
+                    skipped: 1,
+                    ..Default::default()
+                };
+                self.ctx.part(source, part, &mut self.report);
+                tree.staying.push(source.into());
+                Ok(None)
+            }
+            ConflictChoice::Replace if !found.is_dir() && !source.is_dir() => {
+                Ok(Some(Place::Over(found)))
+            }
+            ConflictChoice::KeepBoth => {
+                *target = unique_target(target, source.is_dir());
+                Ok(Some(Place::Free))
+            }
+            _ => bail!("cannot replace {}", target.display()),
+        }
+    }
+
+    fn copy_new(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        tree: &mut Tree,
+        place: Option<Place>,
+    ) -> Result<()> {
         self.check()?;
         let meta = source.symlink_metadata()?;
         let key = (meta.dev(), meta.ino());
-        let resumed = match tree.resumed {
-            Some(trust) => ready_to_resume(&meta, target)?.then_some(trust),
-            None => None,
+        let mut target = target.to_owned();
+        let place = match (place, tree.resumed) {
+            (Some(place), _) => place,
+            (None, None) => Place::Free,
+            (None, Some(trust)) => match target.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Place::Free,
+                found => {
+                    let found = found?;
+                    let standing = self.standing(source, &meta, &target, found.clone(), trust)?;
+                    match standing {
+                        Some(place) => place,
+                        None => match self.clash(source, &mut target, found, tree)? {
+                            Some(place) => place,
+                            None => return Ok(()),
+                        },
+                    }
+                }
+            },
         };
-        let copied = if meta.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(source)?, target)?;
+        let shares = meta.is_file() && meta.nlink() > 1;
+        let copied = if let Place::Whole(found) = place {
+            if meta.is_file() {
+                self.unflushed.add(source, fs::File::open(&target)?)?;
+                self.report.bytes = self.report.bytes.saturating_add(meta.len());
+            }
+            found
+        } else if meta.is_symlink() {
+            let points_to = fs::read_link(source)?;
+            if let Place::Over(old) = &place {
+                still_there(old, &target)?;
+                draft::link_over(&points_to, &target, source, self.ctx)?;
+            } else {
+                std::os::unix::fs::symlink(points_to, &target)?;
+            }
             target.symlink_metadata()?
-        } else if meta.is_file()
-            && meta.nlink() > 1
+        } else if shares
+            && matches!(place, Place::Free)
             && let Some(existing) = tree.links.get(&key)
-            && fs::hard_link(existing, target).is_ok()
+            && fs::hard_link(existing, &target).is_ok()
         {
             self.report.bytes = self.report.bytes.saturating_add(meta.len());
             target.symlink_metadata()?
+        } else if meta.is_dir() {
+            anyhow::ensure!(
+                tree.ancestors.insert(key),
+                "folder loop at {}",
+                source.display()
+            );
+            self.copy_folder(source, &meta, &target, tree, &place)?
+        } else if meta.is_file() {
+            self.copy_file(source, &meta, &target, &place)?
         } else {
-            let (original, file) = if meta.is_dir() {
-                if !tree.ancestors.insert(key) {
-                    bail!("folder loop at {}", source.display());
-                }
-                if resumed.is_some() {
-                    for staged in fs::read_dir(target)? {
-                        let staged = staged?;
-                        if source.join(staged.file_name()).symlink_metadata().is_err() {
-                            crate::safe_fs::remove_whole(&staged.path())?;
-                        }
-                    }
-                } else {
-                    fs::create_dir(target)?;
-                }
-                for child in fs::read_dir(source)? {
-                    let child = child?;
-                    self.copy_new(&child.path(), &target.join(child.file_name()), tree)?;
-                }
-                tree.ancestors.remove(&key);
-                let original = fs::File::options()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                    .open(source)?;
-                anyhow::ensure!(
-                    unchanged(&meta, &original.metadata()?),
-                    "source folder changed during copy"
-                );
-                (original, fs::File::open(target)?)
-            } else if meta.is_file() {
-                let mut input = fs::File::options()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(source)?;
-                if !unchanged(&meta, &input.metadata()?) {
-                    bail!("source changed during copy");
-                }
-                let mut offset = 0;
-                let mut output = match resumed {
-                    Some(trust) => {
-                        let mut output = fs::File::options().read(true).write(true).open(target)?;
-                        offset = self.kept_bytes(&input, &meta, &output, trust)?;
-                        output.set_len(offset)?;
-                        input.seek(io::SeekFrom::Start(offset))?;
-                        output.seek(io::SeekFrom::Start(offset))?;
-                        self.report.bytes = self.report.bytes.saturating_add(offset);
-                        self.progress(source);
-                        output
-                    }
-                    None => fs::File::create_new(target)?,
-                };
-                ensure_fits(&output, meta.len())?;
-                let sparse = meta.blocks().saturating_mul(512) < meta.len();
-                let mut steady = SteadyWriter::from(offset);
-                let mut data_end = 0;
-                loop {
-                    use rustix::fs::{SeekFrom, seek};
-                    self.check()?;
-                    let mut limit = COPY_CHUNK;
-                    if sparse {
-                        if offset == meta.len() {
-                            output.set_len(offset)?;
-                            break;
-                        }
-                        if offset >= data_end {
-                            let next = match seek(&input, SeekFrom::Data(offset)) {
-                                Ok(next) => next,
-                                Err(rustix::io::Errno::NXIO) => meta.len(),
-                                Err(e) => return Err(e.into()),
-                            };
-                            if next > offset {
-                                let skip = (next - offset).min(COPY_CHUNK);
-                                offset += skip;
-                                seek(&output, SeekFrom::Start(offset))?;
-                                self.report.bytes = self.report.bytes.saturating_add(skip);
-                                self.progress(source);
-                                continue;
-                            }
-                            data_end = seek(&input, SeekFrom::Hole(offset))?.min(meta.len());
-                            anyhow::ensure!(data_end > offset, "source changed during copy");
-                            seek(&input, SeekFrom::Start(offset))?;
-                        }
-                        limit = limit.min(data_end - offset);
-                    }
-                    let copied = io::copy(&mut input.by_ref().take(limit), &mut output)?;
-                    offset += copied;
-                    self.report.bytes = self.report.bytes.saturating_add(copied);
-                    if copied < limit {
-                        break;
-                    }
-                    steady.wrote(&output, offset)?;
-                    self.progress(source);
-                }
-                if (self.moving || sparse) && offset != meta.len() {
-                    bail!("source size changed during transfer")
-                }
-                if !unchanged(&meta, &input.metadata()?) {
-                    bail!("source changed during copy");
-                }
-                if meta.nlink() > 1 {
-                    tree.links.insert(key, target.into());
-                }
-                (input, output)
-            } else {
-                bail!("cannot copy special file {}", source.display());
-            };
-            if let Ok(time) = meta.modified() {
-                let _ = file.set_modified(time);
-            }
-            file.set_permissions(fs::Permissions::from_mode(
-                meta.permissions().mode() & if meta.is_dir() { 0o1777 } else { 0o777 },
-            ))?;
-            copy_attributes(&original, &file, self.moving)?;
-            let copied = file.metadata()?;
-            self.unflushed.add(source, file)?;
-            copied
+            bail!("cannot copy special file {}", source.display());
         };
-        if self.moving {
-            tree.originals.push((source.into(), meta, copied));
+        if shares {
+            tree.links.entry(key).or_insert_with(|| target.clone());
+        }
+        if self.moving || tree.exact {
+            tree.originals.push(Original {
+                path: source.into(),
+                copy: target,
+                found: meta,
+                copied,
+            });
         }
         self.report.items += 1;
         self.progress(source);
+        Ok(())
+    }
+
+    fn copy_folder(
+        &mut self,
+        source: &Path,
+        meta: &fs::Metadata,
+        target: &Path,
+        tree: &mut Tree,
+        place: &Place,
+    ) -> Result<fs::Metadata> {
+        if !matches!(place, Place::Folder) {
+            fs::DirBuilder::new().mode(OWNER_ONLY).create(target)?;
+        } else if target.symlink_metadata()?.mode() & OWNER_ONLY != OWNER_ONLY {
+            crate::safe_fs::make_writable(target)?;
+        }
+        tree.open.push(target.to_owned());
+        for child in fs::read_dir(source)? {
+            let child = child?;
+            self.copy_new(&child.path(), &target.join(child.file_name()), tree, None)?;
+        }
+        tree.ancestors.remove(&(meta.dev(), meta.ino()));
+        let original = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(source)?;
+        anyhow::ensure!(
+            unchanged(meta, &original.metadata()?),
+            "source folder changed during copy"
+        );
+        let folder = fs::File::open(target)?;
+        let copied = self.dress(&original, &folder, meta)?;
+        self.unflushed.add(source, folder)?;
+        tree.open.pop();
+        Ok(copied)
+    }
+
+    fn copy_file(
+        &mut self,
+        source: &Path,
+        meta: &fs::Metadata,
+        target: &Path,
+        place: &Place,
+    ) -> Result<fs::Metadata> {
+        let mut input = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(source)?;
+        if !unchanged(meta, &input.metadata()?) {
+            bail!("source changed during copy");
+        }
+        let spot = Spot::at(target);
+        let mode = (meta.mode() & PERMISSIONS) | OWNER_WRITES;
+        let (mut draft, offset) = match self.earlier_draft(source, target, &input, meta)? {
+            Some(earlier) => earlier,
+            None => (
+                Draft::begin(&spot, (meta.len(), mode), source, self.ctx)?,
+                0,
+            ),
+        };
+        let before = self.report.bytes;
+        let landed = self
+            .fill(source, meta, &mut input, &mut draft.file, offset)
+            .and_then(|()| self.dress(&input, &draft.file, meta))
+            .and_then(|copied| {
+                self.check()?;
+                if let Place::Over(old) = place {
+                    draft.file.sync_all()?;
+                    still_there(old, target)?;
+                }
+                let replace = matches!(place, Place::Over(_));
+                draft.land(&spot, replace, source, self.ctx)?;
+                Ok(copied)
+            });
+        let copied = match landed {
+            Ok(copied) => copied,
+            Err(e) => {
+                self.report.bytes = before;
+                if !self.ctx.resting() {
+                    draft.discard(rustix::fs::CWD, self.ctx);
+                }
+                return Err(e);
+            }
+        };
+        self.unflushed.add(source, draft.file)?;
+        Ok(copied)
+    }
+
+    fn earlier_draft(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        input: &fs::File,
+        meta: &fs::Metadata,
+    ) -> Result<Option<(Draft, u64)>> {
+        let parent = target.parent().context("missing destination folder")?;
+        let Some((path, trust)) = self.earlier.partial(source, parent) else {
+            return Ok(None);
+        };
+        if !crate::safe_fs::is_plain_file(&path) {
+            return Ok(None);
+        }
+        crate::safe_fs::make_writable(&path)?;
+        let file = fs::File::options().read(true).write(true).open(&path)?;
+        let offset = self.kept_bytes(input, meta, &file, trust)?;
+        file.set_len(offset)?;
+        Ok(Some((Draft::resumed(file, path), offset)))
+    }
+
+    fn dress(&self, from: &fs::File, to: &fs::File, meta: &fs::Metadata) -> Result<fs::Metadata> {
+        use std::os::unix::fs::PermissionsExt;
+        copy_attributes(from, to, self.moving)?;
+        if let Ok(time) = meta.modified() {
+            let _ = to.set_modified(time);
+        }
+        let kept = if meta.is_dir() {
+            FOLDER_PERMISSIONS
+        } else {
+            PERMISSIONS
+        };
+        let dressed = to.metadata()?;
+        if dressed.mode() & kept == meta.mode() & kept {
+            return Ok(dressed);
+        }
+        to.set_permissions(fs::Permissions::from_mode(meta.mode() & kept))?;
+        Ok(to.metadata()?)
+    }
+
+    fn fill(
+        &mut self,
+        source: &Path,
+        meta: &fs::Metadata,
+        input: &mut fs::File,
+        output: &mut fs::File,
+        mut offset: u64,
+    ) -> Result<()> {
+        use rustix::fs::{SeekFrom, seek};
+        ensure_fits(output, meta.len())?;
+        if offset > 0 {
+            input.seek(io::SeekFrom::Start(offset))?;
+            output.seek(io::SeekFrom::Start(offset))?;
+            self.report.bytes = self.report.bytes.saturating_add(offset);
+            self.progress(source);
+        }
+        let sparse = meta.blocks().saturating_mul(STAT_BLOCK) < meta.len();
+        let mut steady = SteadyWriter::from(offset);
+        let mut data_end = 0;
+        loop {
+            self.check()?;
+            let mut limit = COPY_CHUNK;
+            if !sparse && offset < meta.len() {
+                limit = limit.min(meta.len() - offset);
+            } else if !sparse && offset > 0 {
+                break;
+            }
+            if sparse {
+                if offset == meta.len() {
+                    output.set_len(offset)?;
+                    break;
+                }
+                if offset >= data_end {
+                    let next = match seek(&*input, SeekFrom::Data(offset)) {
+                        Ok(next) => next,
+                        Err(rustix::io::Errno::NXIO) => meta.len(),
+                        Err(e) => return Err(e.into()),
+                    };
+                    if next > offset {
+                        let skip = (next - offset).min(COPY_CHUNK);
+                        offset += skip;
+                        seek(&*output, SeekFrom::Start(offset))?;
+                        self.report.bytes = self.report.bytes.saturating_add(skip);
+                        self.progress(source);
+                        continue;
+                    }
+                    data_end = seek(&*input, SeekFrom::Hole(offset))?.min(meta.len());
+                    anyhow::ensure!(data_end > offset, "source changed during copy");
+                    seek(&*input, SeekFrom::Start(offset))?;
+                }
+                limit = limit.min(data_end - offset);
+            }
+            let copied = io::copy(&mut input.by_ref().take(limit), output)?;
+            offset += copied;
+            self.report.bytes = self.report.bytes.saturating_add(copied);
+            if copied < limit {
+                break;
+            }
+            steady.wrote(output, offset)?;
+            self.progress(source);
+        }
+        if (self.moving || sparse) && offset != meta.len() {
+            bail!("source size changed during transfer")
+        }
+        if !unchanged(meta, &input.metadata()?) {
+            bail!("source changed during copy");
+        }
         Ok(())
     }
 
@@ -1315,14 +1579,16 @@ impl<'a> Transfer<'a> {
         Ok(offset)
     }
 
-    fn verify_move(&self, tree: &StagedTree, source: &Path, target: &Path) -> Result<()> {
-        for (path, original, copied) in &tree.originals {
-            verify_published(path, source, target, copied)?;
-            let current = path.symlink_metadata()?;
+    fn verify_move(&self, tree: &Tree) -> Result<()> {
+        if !self.moving {
+            return Ok(());
+        }
+        for original in &tree.originals {
+            verify_published(original)?;
             anyhow::ensure!(
-                unchanged(original, &current),
+                unchanged(&original.found, &original.path.symlink_metadata()?),
                 "{} changed during the move",
-                path.display()
+                original.path.display()
             );
         }
         Ok(())
@@ -1341,34 +1607,52 @@ impl<'a> Transfer<'a> {
     }
 }
 
-fn ready_to_resume(meta: &fs::Metadata, target: &Path) -> Result<bool> {
-    let staged = match target.symlink_metadata() {
-        Ok(staged) => staged,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    let same_kind = staged.file_type() == meta.file_type();
-    if same_kind && (meta.is_dir() || meta.is_file() && meta.nlink() == 1 && staged.nlink() == 1) {
-        crate::safe_fs::make_writable(target)?;
-        return Ok(true);
-    }
-    crate::safe_fs::remove_whole(target)?;
-    Ok(false)
+fn open_folder(path: &Path) -> io::Result<fs::File> {
+    fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)
 }
 
-fn verify_published(
-    path: &Path,
-    source: &Path,
-    target: &Path,
-    expected: &fs::Metadata,
-) -> Result<()> {
-    let copy = if path == source {
-        target.to_owned()
+fn joined(folder: &Path, within: &Path) -> PathBuf {
+    if within.as_os_str().is_empty() {
+        folder.to_owned()
     } else {
-        target.join(path.strip_prefix(source)?)
+        folder.join(within)
+    }
+}
+
+fn still_there(expected: &fs::Metadata, target: &Path) -> Result<()> {
+    anyhow::ensure!(
+        unchanged(expected, &target.symlink_metadata()?),
+        "the destination changed during the transfer"
+    );
+    Ok(())
+}
+
+fn take_back(tree: &Tree) {
+    for Original { copy, copied, .. } in &tree.originals {
+        let Ok(found) = copy.symlink_metadata() else {
+            continue;
+        };
+        if found.is_dir() {
+            let _ = fs::remove_dir(copy);
+        } else if unchanged(copied, &found) {
+            let _ = fs::remove_file(copy);
+        }
+    }
+}
+
+fn verify_published(original: &Original) -> Result<()> {
+    let Original { copy, copied, .. } = original;
+    let found = copy.symlink_metadata()?;
+    let same = if copied.is_dir() {
+        same_identity(copied, &found)
+    } else {
+        unchanged(copied, &found)
     };
     anyhow::ensure!(
-        unchanged(expected, &copy.symlink_metadata()?),
+        same,
         "the copy at {} changed during the move",
         copy.display()
     );
@@ -1474,14 +1758,6 @@ fn stops_everything(error: &anyhow::Error) -> bool {
 
 fn crosses_devices(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::CrossesDevices || error.raw_os_error() == Some(libc::EXDEV)
-}
-
-fn sync_dir(path: &Path) -> io::Result<()> {
-    fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)?
-        .sync_all()
 }
 
 fn publish(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
@@ -1793,15 +2069,15 @@ fn place_file(
     ctx: &OpContext,
 ) -> io::Result<()> {
     use std::io::Write;
-    let temp = path.with_file_name(format!("{STAGE_PREFIX}-{}", crate::safe_fs::random_token()));
-    ctx.staged(&temp)?;
-    let mut file = fs::File::create_new(&temp)?;
-    let placed = file
+    let spot = Spot::at(path);
+    let mut draft = Draft::begin(&spot, (contents.len() as u64, NEW_FILE_MODE), path, ctx)?;
+    let placed = draft
+        .file
         .write_all(contents)
-        .and_then(|()| modified.map_or(Ok(()), |time| file.set_modified(time)))
-        .and_then(|()| crate::safe_fs::rename_new(&temp, path));
+        .and_then(|()| modified.map_or(Ok(()), |time| draft.file.set_modified(time)))
+        .and_then(|()| draft.land(&spot, false, path, ctx));
     if placed.is_err() {
-        let _ = fs::remove_file(&temp);
+        draft.discard(rustix::fs::CWD, ctx);
     }
     placed
 }
@@ -2109,6 +2385,18 @@ fn ensure_room(folder: &Path, needed: u64) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub(crate) fn keeps_inodes(path: &Path) -> bool {
+    let folder = path.parent().unwrap_or(path);
+    rustix::fs::statfs(folder).is_ok_and(|fs| flush::FLUSHED_WHOLE.contains(&(fs.f_type as u64)))
+}
+
+pub(crate) fn remove_remote(path: &Path) -> Result<()> {
+    match gio_file(path).delete(gio::Cancellable::NONE) {
+        Err(e) if !e.matches(gio::IOErrorEnum::NotFound) => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 fn ensure_fits(file: &fs::File, size: u64) -> Result<()> {
@@ -2849,6 +3137,27 @@ fn gio_path(file: &gio::File) -> PathBuf {
     PathBuf::from(file.uri().as_str())
 }
 
+fn renames(file: &gio::File) -> bool {
+    file.uri_scheme()
+        .is_some_and(|scheme| RENAMES_ITSELF.contains(&scheme.as_str()))
+}
+
+fn cannot_move_whole(error: &gio::glib::Error) -> bool {
+    [
+        gio::IOErrorEnum::NotSupported,
+        gio::IOErrorEnum::WouldRecurse,
+    ]
+    .into_iter()
+    .any(|kind| error.matches(kind))
+}
+
+fn gio_size(file: &gio::File) -> Option<i64> {
+    let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
+    file.query_info("standard::size", flags, gio::Cancellable::NONE)
+        .ok()
+        .map(|info| info.size())
+}
+
 type GioState = (bool, bool, bool);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2866,6 +3175,27 @@ impl Transfer<'_> {
     ) -> Result<GioOutcome, gio::glib::Error> {
         let cancel = gio::Cancellable::new();
         let path = gio_path(file);
+        let mut flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
+        if overwrite {
+            flags |= gio::FileCopyFlags::OVERWRITE;
+        }
+        let whole = flags | gio::FileCopyFlags::NO_FALLBACK_FOR_MOVE;
+        if self.moving {
+            match file.move_(target, whole, Some(&cancel), None) {
+                Ok(()) => return Ok(GioOutcome::Copied),
+                Err(e) if cannot_move_whole(&e) => (),
+                Err(e) => return Err(e),
+            }
+        }
+        if !overwrite && target.query_exists(Some(&cancel)) {
+            return Err(gio::glib::Error::new(
+                gio::IOErrorEnum::Exists,
+                "the destination already exists",
+            ));
+        }
+        let part = renames(target).then(|| self.gio_part(file, target));
+        let part = part.transpose()?;
+        let landing = part.as_ref().unwrap_or(target);
         let mut written = 0;
         let result = {
             let mut progress = |done: i64, total: i64| {
@@ -2882,30 +3212,57 @@ impl Transfer<'_> {
                     ..Default::default()
                 });
             };
-            let mut flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
-            if overwrite {
-                flags |= gio::FileCopyFlags::OVERWRITE;
-            }
+            let mut how = flags;
             if self.moving {
-                file.move_(
-                    target,
-                    flags | gio::FileCopyFlags::ALL_METADATA,
-                    Some(&cancel),
-                    Some(&mut progress),
-                )
-            } else {
-                file.copy(target, flags, Some(&cancel), Some(&mut progress))
+                how |= gio::FileCopyFlags::ALL_METADATA;
             }
+            file.copy(landing, how, Some(&cancel), Some(&mut progress))
         };
+        let result = result.and_then(|()| {
+            part.as_ref().map_or(Ok(()), |part| {
+                part.move_(target, whole, gio::Cancellable::NONE, None)
+            })
+        });
+        if let Some(part) = &part {
+            if result.is_err() {
+                let _ = part.delete(gio::Cancellable::NONE);
+            }
+            self.ctx.settled(&gio_path(part));
+        }
         match result {
             Err(e) if e.matches(gio::IOErrorEnum::WouldRecurse) => target
                 .make_directory(Some(&cancel))
                 .map(|_| GioOutcome::Created),
             Ok(()) => {
+                if self.moving {
+                    file.delete(gio::Cancellable::NONE)?;
+                }
                 self.report.bytes = self.report.bytes.saturating_add(written);
                 Ok(GioOutcome::Copied)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    fn gio_part(
+        &self,
+        file: &gio::File,
+        target: &gio::File,
+    ) -> Result<gio::File, gio::glib::Error> {
+        let failed = |why: String| gio::glib::Error::new(gio::IOErrorEnum::Failed, &why);
+        let (Some(name), Some(folder)) = (target.basename(), target.parent()) else {
+            return Err(failed("missing destination name".into()));
+        };
+        let mut number = 1;
+        loop {
+            let part = folder.child(draft::part_name(name.as_os_str(), number));
+            if !part.query_exists(gio::Cancellable::NONE) {
+                self.ctx
+                    .note(|journal| journal.partial(&gio_path(&part), &gio_path(file), Claim::Name))
+                    .map_err(|e| failed(e.to_string()))?;
+                return Ok(part);
+            }
+            number += 1;
         }
     }
 
@@ -3006,10 +3363,17 @@ impl Transfer<'_> {
             (gio::FileType::Unknown, _) => Some((false, false, true)),
             (gio::FileType::Directory, gio::FileType::Directory) => Some((true, true, true)),
             (_, gio::FileType::Directory) => None,
-            _ => {
+            _ if !renames(&target) => {
                 target.delete(gio::Cancellable::NONE)?;
                 None
             }
+            _ if gio_size(&file).is_some() && gio_size(&file) == gio_size(&target) => {
+                if self.moving {
+                    file.delete(gio::Cancellable::NONE)?;
+                }
+                Some((false, false, true))
+            }
+            _ => None,
         };
         Ok(Some((target, state)))
     }

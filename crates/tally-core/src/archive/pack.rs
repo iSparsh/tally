@@ -199,7 +199,7 @@ struct Item {
 
 struct Packer<'p, 'a, 'c> {
     output: Output,
-    stage: &'p Path,
+    part: &'p Path,
     options: zip::write::SimpleFileOptions,
     meter: &'p mut Meter<'c>,
     journal: Option<&'a Journal>,
@@ -210,12 +210,17 @@ struct Packer<'p, 'a, 'c> {
     index: Option<PathBuf>,
 }
 
-fn index_at(stage: &Path, length: u64) -> PathBuf {
-    stage.join(format!("{INDEX_PREFIX}-{length}"))
+fn index_at(folder: &Path, length: u64) -> PathBuf {
+    folder.join(format!("{INDEX_PREFIX}-{length}"))
 }
 
-fn reopened(stage: &Path, output: &Path, saved: &Saved, format: ArchiveFormat) -> Result<File> {
-    let mut file = File::options().read(true).write(true).open(output)?;
+fn reopened(
+    part: &Path,
+    saved: &Saved,
+    format: ArchiveFormat,
+    journal: Option<&Journal>,
+) -> Result<File> {
+    let mut file = File::options().read(true).write(true).open(part)?;
     anyhow::ensure!(
         file.metadata()?.len() >= saved.length,
         "the archive is short"
@@ -223,7 +228,8 @@ fn reopened(stage: &Path, output: &Path, saved: &Saved, format: ArchiveFormat) -
     file.set_len(saved.length)?;
     file.seek(SeekFrom::End(0))?;
     if format == ArchiveFormat::Zip {
-        file.write_all(&fs::read(index_at(stage, saved.length))?)?;
+        let folder = journal.context("nothing was saved")?.aside();
+        file.write_all(&fs::read(index_at(&folder, saved.length))?)?;
     }
     Ok(file)
 }
@@ -238,20 +244,34 @@ fn append_at(file: File, end: u64) -> Result<zip::ZipWriter<Sink>> {
 
 pub(super) fn pack(
     sources: &[PathBuf],
-    (stage, output): (&Path, &Path),
+    part: &Path,
+    file: File,
+    how: (ArchiveFormat, Compression),
+    meter: &mut Meter,
+) -> Result<()> {
+    write(sources, part, file, how, None, meter)
+}
+
+pub(super) fn resume(
+    sources: &[PathBuf],
+    part: &Path,
+    how: (ArchiveFormat, Compression),
+    saved: Saved,
+    meter: &mut Meter,
+) -> Result<()> {
+    let file = reopened(part, &saved, how.0, meter.ctx.journal.as_ref())?;
+    write(sources, part, file, how, Some(saved), meter)
+}
+
+fn write(
+    sources: &[PathBuf],
+    part: &Path,
+    file: File,
     (format, compression): (ArchiveFormat, Compression),
     skip: Option<Saved>,
     meter: &mut Meter,
 ) -> Result<()> {
     let ctx = meter.ctx;
-    let file = match &skip {
-        Some(saved) => reopened(stage, output, saved, format)?,
-        None => File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(output)?,
-    };
     let output = if format == ArchiveFormat::Zip {
         let place = file.try_clone()?;
         let zip = match &skip {
@@ -269,7 +289,7 @@ pub(super) fn pack(
     };
     let mut packer = Packer {
         output,
-        stage,
+        part,
         options: zip::write::SimpleFileOptions::default()
             .compression_method(method)
             .large_file(true),
@@ -460,7 +480,7 @@ impl Packer<'_, '_, '_> {
         }
         let length = match &mut self.output {
             Output::Tar(tar) => tar.get_mut().save()?,
-            Output::Zip(..) => self.save_zip()?,
+            Output::Zip(..) => self.save_zip(&journal.aside())?,
         };
         let saved = Saved {
             entries: self.entries,
@@ -469,9 +489,10 @@ impl Packer<'_, '_, '_> {
             bytes: self.meter.bytes,
             partial,
         };
-        journal.packed(self.stage, &saved)?;
-        if let Some(old) = self.index.replace(index_at(self.stage, length))
-            && old != index_at(self.stage, length)
+        journal.packed(self.part, &saved)?;
+        let index = index_at(&journal.aside(), length);
+        if let Some(old) = self.index.replace(index.clone())
+            && old != index
         {
             let _ = fs::remove_file(old);
         }
@@ -479,14 +500,15 @@ impl Packer<'_, '_, '_> {
         Ok(())
     }
 
-    fn save_zip(&mut self) -> Result<u64> {
+    fn save_zip(&mut self, folder: &Path) -> Result<u64> {
         let Output::Zip(zip, _) = &mut self.output else {
             bail!("not a zip archive");
         };
         let mut file = zip.take().context("the archive is closed")?.finish()?.file;
         let end = file.metadata()?.len();
         let start = zip::ZipArchive::new(file.try_clone()?)?.central_directory_start();
-        let mut index = File::create(index_at(self.stage, start))?;
+        crate::safe_fs::ensure_real_dir(folder)?;
+        let mut index = File::create(index_at(folder, start))?;
         file.seek(SeekFrom::Start(start))?;
         io::copy(&mut (&file).take(end - start), &mut index)?;
         index.sync_data()?;

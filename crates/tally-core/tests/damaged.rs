@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use tally_core::agent::WindowDef;
 use tally_core::config::Config;
 use tally_core::journal::{self, Journal};
-use tally_core::location::Location;
+use tally_core::location::{Location, file_uri};
 use tally_core::operations::OpContext;
 use tally_core::session::Session;
 use tally_core::state::State;
@@ -16,8 +17,10 @@ use tear_pbt::prelude::*;
 const TRASH: &str = "TALLY_TRASH_DIR";
 const HIDDEN: &str = ".tally-0b2c5f0e-5a0c-4a39-9a11-3d1e8a0f4c21";
 const PARKED: &str = ".tally-6f0f3a55-0f4e-4a51-8d5c-2b1f3f6f9e10";
+const PART: &str = "clip.part";
+const OTHER_PART: &str = "theirs.part";
 const PRECIOUS: &str = "only copy";
-const USER_FILES: [&str; 5] = ["one", "two", "trip/photo", "tally", ".hidden"];
+const USER_FILES: [&str; 6] = ["one", "two", "trip/photo", "tally", ".hidden", OTHER_PART];
 const USER_PATHS: [&str; 5] = ["one", "trip", "tally", ".hidden", "."];
 const RUNS: usize = 1_500;
 
@@ -88,7 +91,7 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 #[test]
 fn a_damaged_record_never_costs_a_file() {
-    let misled = gens::usize_range(0..=2 * USER_PATHS.len());
+    let misled = gens::usize_range(0..=3 * USER_PATHS.len());
     property((misled, damages()), |cx, (misled, damages)| {
         let dir = tempfile::tempdir().unwrap();
         let records = dir.path().join("records");
@@ -102,6 +105,7 @@ fn a_damaged_record_never_costs_a_file() {
         fs::create_dir(home.join(HIDDEN)).unwrap();
         fs::write(home.join(HIDDEN).join("item"), "half a copy").unwrap();
         fs::write(home.join(PARKED), PRECIOUS).unwrap();
+        fs::write(home.join(PART), "half a copy").unwrap();
         let journal = Journal::begin_in(
             &records,
             &Task::Copy {
@@ -110,7 +114,6 @@ fn a_damaged_record_never_costs_a_file() {
             },
         )
         .unwrap();
-        journal.stage(&home.join(HIDDEN)).unwrap();
         journal
             .parked(&home.join("renamed"), &home.join(PARKED))
             .unwrap();
@@ -118,9 +121,22 @@ fn a_damaged_record_never_costs_a_file() {
         journal.flushed().unwrap();
         journal.leave();
         let record = fs::read_dir(&records).unwrap().next().unwrap().unwrap();
-        if let Some(user) = USER_PATHS.get(misled / 2) {
+        let mut lines = fs::File::options()
+            .append(true)
+            .open(record.path())
+            .unwrap();
+        for (name, claim) in [(PART, "\"Name\""), (OTHER_PART, "\"Empty\"")] {
+            let path = file_uri(&home.join(name));
+            writeln!(
+                lines,
+                r#"{{"Partial":{{"path":"{path}","source":"{path}","claim":{claim},"mount":null}}}}"#
+            )
+            .unwrap();
+        }
+        writeln!(lines, r#"{{"Stage":"{}"}}"#, file_uri(&home.join(HIDDEN))).unwrap();
+        if let Some(user) = USER_PATHS.get(misled / 3) {
             cx.collect("points at a user file");
-            let hidden = [HIDDEN, PARKED][misled % 2];
+            let hidden = [HIDDEN, PARKED, PART][misled % 3];
             let text = fs::read_to_string(record.path()).unwrap();
             fs::write(record.path(), text.replace(hidden, user)).unwrap();
         } else {

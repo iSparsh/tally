@@ -312,7 +312,7 @@ fn leaves_newer_records_alone() {
     let mut records = fs::read_dir(place.records()).unwrap();
     let path = records.next().unwrap().unwrap().path();
     let text = fs::read_to_string(&path).unwrap();
-    let newer = text.replacen("\"version\":2", "\"version\":9", 1);
+    let newer = text.replacen("\"version\":3", "\"version\":9", 1);
     assert_ne!(text, newer);
     fs::write(&path, &newer).unwrap();
     assert!(place.take_over().is_empty());

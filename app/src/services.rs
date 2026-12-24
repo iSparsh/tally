@@ -1536,7 +1536,7 @@ impl Services {
     }
 
     pub fn submit_operation(&self, window: u64, operation: Operation) -> u64 {
-        self.submit_with(window, operation, Record::New)
+        self.submit_with(window, operation, Record::New(Vec::new()))
     }
 
     pub(crate) fn submit_with(&self, window: u64, operation: Operation, record: Record) -> u64 {
@@ -1818,7 +1818,7 @@ impl Services {
         let (journal, running) = match record {
             Record::Open(journal) => (Some(*journal), None),
             Record::Running(running) => (None, Some(running)),
-            Record::New => (None, None),
+            Record::New(_) => (None, None),
         };
         let mut ctx = OpContext {
             journal,
@@ -1827,6 +1827,7 @@ impl Services {
             suspended: control.suspended.clone(),
             progress: Some(tx_progress),
             conflict: Some(tx_conflict),
+            ..OpContext::default()
         };
         if running.is_none() && !ctx.wait_here() {
             let report = OpReport {

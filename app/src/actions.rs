@@ -7,6 +7,7 @@ use tally_core::entry::{GroupKey, SortKey};
 use tally_core::location::{ArchiveLocation, Location};
 use tally_core::operations::ConflictChoice;
 use tally_core::search::SearchOptions;
+use tally_core::task::Retry;
 
 use crate::menus::ContextMenuState;
 use crate::services::{DEVICE, Operation, Record, SearchRequest, WRITABLE};
@@ -900,10 +901,6 @@ pub fn dismiss_unfinished(ui: &mut Ui, index: usize) {
     });
 }
 
-pub fn run_task(ui: &mut Ui, task: Operation) {
-    submit_recorded(ui, task, Record::New);
-}
-
 pub fn kind_label(kind: tally_core::journal::Kind) -> &'static str {
     use tally_core::journal::Kind;
     match kind {
@@ -1027,7 +1024,7 @@ pub fn error_toast(ui: &mut Ui, report: crate::diagnostics::ErrorReport) {
 fn error_toast_again(
     ui: &mut Ui,
     report: crate::diagnostics::ErrorReport,
-    again: Option<(u64, Operation)>,
+    again: Option<(u64, Retry)>,
 ) {
     let title = report.title.clone();
     let detail = report.toast_detail();
@@ -1119,13 +1116,13 @@ pub fn error_for_op(ui: &mut Ui, id: u64, label: &str, report: &tally_core::oper
     if let Some(job) = job {
         job.diagnostic = Some(diagnostic.clone());
     }
-    let again = report.again.as_deref().map(|plan| (id, plan.clone()));
+    let again = report.again.as_deref().map(|retry| (id, retry.clone()));
     error_toast_again(ui, diagnostic, again);
 }
 
-pub fn try_again(ui: &mut Ui, id: u64, plan: Operation) {
+pub fn try_again(ui: &mut Ui, id: u64, retry: Retry) {
     ui.jobs.retain(|job| job.id != id);
-    run_task(ui, plan);
+    submit_recorded(ui, retry.task, Record::New(retry.begun));
 }
 
 pub fn open_error_details(ui: &mut Ui, toast_id: u64) {

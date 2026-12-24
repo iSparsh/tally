@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tally_core::archive::{ArchiveFormat, Compression};
 use tally_core::journal::{self, Journal};
-use tally_core::operations::{HistoryAction, OpContext};
+use tally_core::operations::{ConflictChoice, Drafts, HistoryAction, OpContext};
 use tally_core::task::Task;
 use tear_pbt::prelude::*;
 
 const OTHER_DRIVE: &str = "/dev/shm";
 const LARGE: usize = 20 * 1024 * 1024;
+const SHOWN_FROM: u64 = 1024 * 1024;
 const STEP: usize = 4096;
 const RUNS: usize = 120;
 const AGE: u64 = 60;
@@ -19,7 +20,7 @@ const PACKED: usize = 3 * 1024 * 1024;
 const PACK_STOPS: [u64; 5] = [0, 1, 700_000, 2_000_000, 3_500_000];
 const MANY: usize = 400;
 
-#[derive(Clone, Copy, Debug, Arbitrary)]
+#[derive(Clone, Copy, Debug, PartialEq, Arbitrary)]
 enum Meddling {
     Nothing,
     Reboot,
@@ -91,6 +92,10 @@ fn pausing_after(bytes: u64, task: &Task, records: &Path) -> OpContext {
     let suspended = ctx.suspended.clone();
     suspended.store(bytes == 0, Ordering::Relaxed);
     OpContext {
+        drafts: Drafts {
+            shown_from: SHOWN_FROM,
+            ..Default::default()
+        },
         progress: Some(Arc::new(move |progress| {
             if progress.done_bytes >= bytes {
                 suspended.store(true, Ordering::Relaxed);
@@ -128,7 +133,7 @@ fn staged_file(folder: &Path) -> Option<PathBuf> {
         .flatten()
         .filter(|entry| entry.file_type().is_file())
         .map(|entry| entry.into_path())
-        .filter(|path| path.to_string_lossy().contains("/.tally"))
+        .filter(|path| path.extension().is_some_and(|kind| kind == "part"))
         .max_by_key(|path| path.metadata().map_or(0, |meta| meta.len()))
 }
 
@@ -201,7 +206,6 @@ fn a_paused_transfer_ends_like_one_that_never_stopped() {
             if report.suspended {
                 assert!(!report.cancelled && report.failed.is_empty());
                 assert!(source.join("inner/big").exists());
-                assert!(!there.path().join("album").exists());
                 journal.paused();
             } else {
                 assert!(report.ok(), "{:?}", report.failed);
@@ -221,12 +225,31 @@ fn a_paused_transfer_ends_like_one_that_never_stopped() {
             let (task, journal) = record.resume().unwrap();
             let ctx = OpContext {
                 journal: Some(journal),
+                conflict: Some(Arc::new(move |conflict| {
+                    assert!(how.edits_source() && !conflict.top_level);
+                    ConflictChoice::Replace
+                })),
                 ..Default::default()
             };
             let report = task.perform(&ctx);
             assert!(report.ok(), "{:?}", report.failed);
             ctx.journal.unwrap().finish();
-            assert!(contents(&there.path().join("album")) == expected);
+            let mut found = contents(&there.path().join("album"));
+            let swapped = there.path().join("album/inner/big.part/odd");
+            if swapped.exists() {
+                assert_eq!(how, Meddling::SwapPartial);
+                fs::remove_dir_all(swapped.parent().unwrap()).unwrap();
+                found = contents(&there.path().join("album"));
+            }
+            let removed = |path: &Path| path == Path::new("first");
+            found.retain(|(path, ..)| how != Meddling::RemoveSource || !removed(path));
+            let sizes = |tree: &[(PathBuf, u32, Vec<u8>)]| -> Vec<_> {
+                tree.iter()
+                    .map(|(path, mode, bytes)| (path.clone(), *mode, bytes.len()))
+                    .collect()
+            };
+            assert_eq!(sizes(&found), sizes(&expected));
+            assert!(found == expected);
             assert_eq!(source.exists(), !moving);
             assert_eq!(fs::read_dir(there.path()).unwrap().count(), 1);
             assert_eq!(fs::read_dir(&records).unwrap().count(), 0);
@@ -562,4 +585,39 @@ fn queued_jobs_come_back_in_the_order_they_were_asked_for() {
             .iter()
             .all(|record| record.waiting && !record.finished())
     );
+}
+
+#[test]
+fn dismissing_a_job_removes_its_part_and_keeps_what_finished() {
+    for finished in [true, false] {
+        let here = tempfile::tempdir().unwrap();
+        let there = tempfile::tempdir_in(OTHER_DRIVE).unwrap();
+        let private = tempfile::tempdir().unwrap();
+        let records = private.path().join("records");
+        let album = here.path().join("album");
+        fs::create_dir_all(album.join("inner")).unwrap();
+        fs::write(album.join("inner/big"), pattern(2, LARGE)).unwrap();
+        let small = here.path().join("small");
+        fs::write(&small, pattern(1, 9)).unwrap();
+        let mut paths = vec![album.clone()];
+        if finished {
+            paths.insert(0, small);
+        }
+        let task = transfer(false, paths, there.path());
+        let ctx = pausing_after(STEP as u64, &task, &records);
+        assert!(task.perform(&ctx).suspended);
+        ctx.journal.unwrap().paused();
+        assert!(staged_file(there.path()).is_some());
+        journal::unfinished_in(&records)
+            .remove(0)
+            .dismiss()
+            .unwrap();
+        let kept: Vec<_> = contents(there.path())
+            .into_iter()
+            .map(|(path, ..)| path)
+            .collect();
+        let expected: Vec<PathBuf> = finished.then(|| "small".into()).into_iter().collect();
+        assert_eq!(kept, expected);
+        assert_eq!(fs::read_dir(&records).unwrap().count(), 0);
+    }
 }

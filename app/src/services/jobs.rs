@@ -16,7 +16,7 @@ pub struct OpControl {
 }
 
 pub(crate) enum Record {
-    New,
+    New(Vec<(PathBuf, PathBuf)>),
     Open(Box<Journal>),
     Running(Running),
 }
@@ -25,8 +25,8 @@ pub(super) fn keep_ledger(submitted: &crossbeam_channel::Receiver<Work>, recorde
     for mut work in submitted {
         let mut written = None;
         if let Work::Files(request) = &mut work {
-            if matches!(request.record, Record::New) {
-                request.record = open_record(&request.operation);
+            if let Record::New(begun) = &mut request.record {
+                request.record = open_record(&request.operation, std::mem::take(begun));
             }
             if let Record::Open(journal) = &request.record {
                 if !request.operation.destroys() {
@@ -44,12 +44,17 @@ pub(super) fn keep_ledger(submitted: &crossbeam_channel::Receiver<Work>, recorde
     }
 }
 
-fn open_record(operation: &Operation) -> Record {
+fn open_record(operation: &Operation, begun: Vec<(PathBuf, PathBuf)>) -> Record {
     match Journal::begin(operation) {
-        Ok(journal) => Record::Open(Box::new(journal)),
+        Ok(journal) => {
+            if let Err(error) = journal.begun(begun) {
+                tracing::warn!("keeping a record of this operation: {error:#}");
+            }
+            Record::Open(Box::new(journal))
+        }
         Err(error) => {
             tracing::warn!("keeping a record of this operation: {error:#}");
-            Record::New
+            Record::New(Vec::new())
         }
     }
 }

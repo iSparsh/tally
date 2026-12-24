@@ -42,6 +42,13 @@ impl From<&Entry> for Restoring {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Retry {
+    pub task: Task,
+    #[serde(with = "written")]
+    pub begun: Vec<(PathBuf, PathBuf)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Task {
     Copy {
         #[serde(with = "written")]
@@ -257,7 +264,10 @@ impl Task {
             report.cancelled = false;
             report.suspended = true;
         }
-        report.again = self.left_over(&report).map(Box::new);
+        report.again = self.left_over(&report).map(|task| {
+            let begun = report.begun.clone();
+            Box::new(Retry { task, begun })
+        });
         report.elapsed = start.elapsed();
         report
     }
@@ -347,6 +357,15 @@ impl Task {
             Self::Copy { .. } => (!report.copied.is_empty()).then(|| HistoryAction::Copy {
                 copies: report.copy_records(),
             }),
+            Self::Move { .. }
+                if report.moved.is_empty()
+                    && report.emptied.is_empty()
+                    && !report.copied.is_empty() =>
+            {
+                Some(HistoryAction::Copy {
+                    copies: report.copy_records(),
+                })
+            }
             Self::Move { .. } => {
                 (!report.moved.is_empty() || !report.emptied.is_empty()).then(|| {
                     HistoryAction::Move {

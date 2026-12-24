@@ -4,6 +4,7 @@ pub(crate) use pack::Saved;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,6 +16,7 @@ use crate::entry::{Entry, system_time_from_unix};
 use crate::journal::Journal;
 use crate::listing::ListOptions;
 use crate::location::ArchiveLocation;
+use crate::operations::draft::{self, Draft, Spot};
 use crate::operations::{OpContext, OpReport};
 
 pub const MAX_EXTRACT_BYTES: u64 = 8 << 30;
@@ -36,8 +38,6 @@ const SEVEN_POLL: Duration = Duration::from_millis(250);
 const REPORT_BYTES: u64 = 4 << 20;
 const SEVEN_SIZE_CHECK: Duration = Duration::from_millis(500);
 const SEVEN_CHECK_REST: u32 = 20;
-const STAGING_PREFIX: &str = ".tally-extract";
-const COMPRESS_PREFIX: &str = ".tally-compress";
 const CATALOGS_KEPT: usize = 16;
 const TEMP_PREFIX: &str = "tally-extract";
 const TEMP_MEMBER_PREFIX: &str = "member";
@@ -48,6 +48,7 @@ const MAX_LINK_HOPS: u32 = 40;
 const LINK_TARGET_MAX: u64 = 4096;
 const FILE_MODE_KEEP: u32 = 0o755;
 const FILE_MODE_FLOOR: u32 = 0o600;
+const FOLDER_IN_WAY: &str = "a folder is in the way";
 const DEFAULT_FILE_MODE: u32 = 0o644;
 const S_IFMT: u32 = 0o170000;
 const S_IFLNK: u32 = 0o120000;
@@ -569,7 +570,7 @@ fn clear_at(dir: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Result<()> {
 
     match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(meta) if FileType::from_raw_mode(meta.st_mode) == FileType::Directory => {
-            bail!("a folder is in the way")
+            bail!(FOLDER_IN_WAY)
         }
         Ok(_) => {
             unlinkat(dir, name, AtFlags::empty())?;
@@ -821,84 +822,6 @@ struct FileMeta {
     size: Option<u64>,
 }
 
-struct Landing(Option<std::ffi::OsString>);
-
-impl Landing {
-    fn open(
-        parent: &std::os::fd::OwnedFd,
-        folder: &Path,
-        mode: u32,
-        ctx: &OpContext,
-    ) -> Result<(File, Self)> {
-        use rustix::fs::{Mode, OFlags, openat};
-        let mode = Mode::from_raw_mode(mode);
-        let nameless = openat(
-            parent,
-            ".",
-            OFlags::WRONLY | OFlags::TMPFILE | OFlags::CLOEXEC,
-            mode,
-        );
-        if let Ok(fd) = nameless {
-            return Ok((File::from(fd), Self(None)));
-        }
-        let hidden = hidden_name();
-        ctx.staged(&folder.join(&hidden))?;
-        let fd = openat(
-            parent,
-            &hidden,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            mode,
-        )?;
-        Ok((File::from(fd), Self(Some(hidden))))
-    }
-
-    fn settle(
-        self,
-        file: &File,
-        parent: &std::os::fd::OwnedFd,
-        name: &std::ffi::OsStr,
-        place: (&Path, &OpContext),
-    ) -> Result<()> {
-        use rustix::fs::{AtFlags, CWD, linkat, renameat};
-        let (folder, ctx) = place;
-        use rustix::io::Errno;
-        use std::os::fd::AsRawFd;
-        let hidden = match self.0 {
-            Some(hidden) => hidden,
-            None => {
-                let open = format!("/proc/self/fd/{}", file.as_raw_fd());
-                match linkat(CWD, &open, parent, name, AtFlags::SYMLINK_FOLLOW) {
-                    Ok(()) => return Ok(()),
-                    Err(Errno::EXIST) => (),
-                    Err(e) => return Err(e.into()),
-                }
-                let hidden = hidden_name();
-                ctx.staged(&folder.join(&hidden))?;
-                linkat(CWD, &open, parent, &hidden, AtFlags::SYMLINK_FOLLOW)?;
-                hidden
-            }
-        };
-        if let Err(e) = renameat(parent, &hidden, parent, name) {
-            remove_at(parent, &hidden);
-            if e == Errno::ISDIR {
-                bail!("a folder is in the way");
-            }
-            return Err(e.into());
-        }
-        Ok(())
-    }
-
-    fn abandon(self, parent: &std::os::fd::OwnedFd) {
-        if let Some(hidden) = self.0 {
-            remove_at(parent, &hidden);
-        }
-    }
-}
-
-fn hidden_name() -> std::ffi::OsString {
-    format!("{STAGING_PREFIX}-{}", crate::safe_fs::random_token()).into()
-}
-
 struct Extractor<'a> {
     dest: PathBuf,
     dest_fd: std::os::fd::OwnedFd,
@@ -1004,20 +927,21 @@ impl<'a> Extractor<'a> {
             }
         };
         let mode = (meta.mode & FILE_MODE_KEEP) | FILE_MODE_FLOOR;
-        let folder = self.dest.join(relative.parent().unwrap_or(Path::new("")));
-        let opened = Landing::open(&parent, &folder, mode, self.ctx);
-        let (mut file, landing) = match opened {
-            Ok(opened) => opened,
+        let shown = self.dest.join(relative);
+        let spot = Spot::within(&parent, &name, &shown);
+        let size = meta.size.unwrap_or_default();
+        let mut draft = match Draft::begin(&spot, (size, mode), &shown, self.ctx) {
+            Ok(draft) => draft,
             Err(e) => {
                 self.fail(relative, e);
                 return Ok(EntryOutcome::Done);
             }
         };
         let mut budget = std::mem::take(&mut self.budget);
-        let current = self.dest.join(relative);
+        let current = shown.clone();
         let filled = copy_capped(
             reader,
-            &mut file,
+            &mut draft.file,
             &mut budget,
             entry_cap,
             self.ctx,
@@ -1027,25 +951,30 @@ impl<'a> Extractor<'a> {
         let size = match filled {
             Ok(Fill::Done(size)) => size,
             Ok(Fill::Cancelled) => {
-                landing.abandon(&parent);
+                draft.discard(parent.as_fd(), self.ctx);
                 self.halted();
                 return Ok(EntryOutcome::Cancelled);
             }
             Ok(Fill::WriteFailed(e)) => {
-                landing.abandon(&parent);
+                draft.discard(parent.as_fd(), self.ctx);
                 self.fail(relative, e);
                 return Ok(EntryOutcome::Done);
             }
             Err(e) => {
-                landing.abandon(&parent);
+                draft.discard(parent.as_fd(), self.ctx);
                 return Err(e);
             }
         };
         if let Some(modified) = meta.modified {
-            let _ = file.set_modified(modified);
+            let _ = draft.file.set_modified(modified);
         }
-        if let Err(e) = landing.settle(&file, &parent, &name, (&folder, self.ctx)) {
-            self.fail(relative, e);
+        if let Err(e) = draft.land(&spot, true, &shown, self.ctx) {
+            draft.discard(parent.as_fd(), self.ctx);
+            if e.kind() == io::ErrorKind::IsADirectory {
+                self.fail(relative, FOLDER_IN_WAY);
+            } else {
+                self.fail(relative, e);
+            }
             return Ok(EntryOutcome::Done);
         }
         self.landed(relative, size);
@@ -1333,21 +1262,30 @@ fn extract_stream(catalog: &Catalog, limits: &ExtractLimits, x: &mut Extractor) 
     Ok(())
 }
 
-struct Staging {
+struct Staging<'a> {
     path: PathBuf,
+    ctx: &'a OpContext,
     kept: bool,
 }
 
-impl Staging {
-    fn over(path: PathBuf) -> Self {
-        Self { path, kept: false }
+impl<'a> Staging<'a> {
+    fn over(path: PathBuf, ctx: &'a OpContext) -> Self {
+        Self {
+            path,
+            ctx,
+            kept: false,
+        }
     }
 }
 
-impl Drop for Staging {
+impl Drop for Staging<'_> {
     fn drop(&mut self) {
-        if !self.kept {
-            let _ = fs::remove_dir_all(&self.path);
+        if self.kept {
+            return;
+        }
+        match crate::safe_fs::remove_whole(&self.path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => (),
+            _ => self.ctx.settled(&self.path),
         }
     }
 }
@@ -1500,10 +1438,12 @@ fn extract_seven(
             crate::entry::format_size(x.budget.cap)
         );
     }
-    if let Some((unpacked, _)) = x.ctx.earlier().partial(&catalog.source, &x.dest) {
-        return settle_seven(&Staging::over(unpacked), x);
+    if let Some(unpacked) = x.ctx.earlier().unpacked {
+        return settle_seven(&Staging::over(unpacked, x.ctx), x);
     }
-    let staging = Staging::over(x.ctx.stage(&x.dest, STAGING_PREFIX)?);
+    let target = x.dest.join(name_without_suffix(&catalog.source));
+    let folder = draft::folder_for(&target, &catalog.source, x.ctx)?;
+    let staging = Staging::over(folder, x.ctx);
     let mut command = std::process::Command::new(seven);
     command
         .arg("x")
@@ -1794,48 +1734,45 @@ pub fn create(
     if destination.symlink_metadata().is_ok() {
         bail!("An item with that name already exists");
     }
-    let name = destination.file_name().context("missing archive name")?;
+    anyhow::ensure!(destination.file_name().is_some(), "missing archive name");
+    let target = parent.join(destination.file_name().unwrap_or_default());
     let mut meter = Meter::new(sources, ctx);
-    let saved = ctx.journal.as_ref().and_then(Journal::saved);
-    let mut staging = None;
-    if let Some((stage, saved)) = saved {
-        let old = Staging::over(stage);
-        let output = old.path.join(name);
-        let packed = pack::pack(
+    let mut resumed = None;
+    if let Some((part, saved)) = ctx.journal.as_ref().and_then(Journal::saved) {
+        let staging = Staging::over(part, ctx);
+        let packed = pack::resume(
             sources,
-            (&old.path, &output),
+            &staging.path,
             (format, compression),
-            Some(saved),
+            saved,
             &mut meter,
         );
         if packed.is_ok() || ctx.halted() {
-            staging = Some((old, output, packed));
+            resumed = Some((staging, packed));
         }
     }
-    let (mut staging, output, made) = match staging {
+    let (mut staging, made) = match resumed {
         Some(resumed) => resumed,
         None => {
-            let staging = Staging::over(ctx.stage(&parent, COMPRESS_PREFIX)?);
-            let output = staging.path.join(name);
             (meter.items, meter.bytes) = (0, 0);
-            let made = match format {
-                ArchiveFormat::SevenZip => {
-                    create_seven(sources, &output, compression, password, &mut meter)
-                }
-                f if f.is_tar() || f == ArchiveFormat::Zip => pack::pack(
-                    sources,
-                    (&staging.path, &output),
-                    (format, compression),
-                    None,
-                    &mut meter,
-                ),
-                _ => bail!("this archive format cannot be created"),
-            };
-            (staging, output, made)
+            if format == ArchiveFormat::SevenZip {
+                let staging = Staging::over(draft::name_for(&target, &target, ctx)?, ctx);
+                let made = create_seven(sources, &staging.path, compression, password, &mut meter);
+                (staging, made)
+            } else if format.is_tar() || format == ArchiveFormat::Zip {
+                let (draft, part) = Draft::shown(&target, ctx)?;
+                let staging = Staging::over(part, ctx);
+                let how = (format, compression);
+                let made = pack::pack(sources, &staging.path, draft.file, how, &mut meter);
+                (staging, made)
+            } else {
+                bail!("this archive format cannot be created");
+            }
         }
     };
     if made.is_err() && ctx.halt(&mut report) {
-        staging.kept = report.suspended && ctx.journal.is_some();
+        staging.kept =
+            report.suspended && ctx.journal.is_some() && format != ArchiveFormat::SevenZip;
         report.elapsed = start.elapsed();
         return Ok(report);
     }
@@ -1848,8 +1785,12 @@ pub fn create(
     report.bytes = meter.bytes;
     report.succeeded = report.items as usize;
     report.created.push(destination.to_path_buf());
-    ctx.expect(destination, (Some(&output), destination), report.clone())?;
-    crate::safe_fs::rename_new(&output, destination)?;
+    ctx.expect(
+        destination,
+        (Some(&staging.path), destination),
+        report.clone(),
+    )?;
+    crate::safe_fs::rename_new(&staging.path, destination)?;
     report.elapsed = start.elapsed();
     Ok(report)
 }

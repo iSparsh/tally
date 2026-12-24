@@ -1240,7 +1240,7 @@ pub struct ToastState {
     pub title: String,
     pub detail: Option<String>,
     pub error: Option<crate::diagnostics::ErrorReport>,
-    pub again: Option<(u64, crate::services::Operation)>,
+    pub again: Option<(u64, tally_core::task::Retry)>,
 }
 
 #[derive(Default)]

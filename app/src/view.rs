@@ -783,9 +783,9 @@ fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             toast = toast
                 .role("alert")
                 .lead(rune::icon(&lucide::CIRCLE_X, 16.0).color(k.c.danger.icon));
-            if let Some((job, plan)) = entry.options.again.clone() {
+            if let Some((job, retry)) = entry.options.again.clone() {
                 toast = toast.action(k, "Try Again", true, move |s: &mut Ui, _| {
-                    actions::try_again(s, job, plan.clone())
+                    actions::try_again(s, job, retry.clone())
                 });
             }
             toast = toast.action(k, "More Info", true, move |s: &mut Ui, _| {

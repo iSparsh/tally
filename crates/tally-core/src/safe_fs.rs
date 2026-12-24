@@ -1,5 +1,6 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -10,8 +11,22 @@ const DIR_ATTEMPTS: usize = 16;
 const NOT_REGULAR: &str = "not a regular file";
 
 pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+    rename_new_at(rustix::fs::CWD, from, to)
+}
+
+pub fn rename_new_at(at: BorrowedFd, from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, RenameFlags, renameat, renameat_with, statat};
+    use rustix::io::Errno;
+    match renameat_with(at, from, at, to, RenameFlags::NOREPLACE) {
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+            match statat(at, to, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                Err(Errno::NOENT) => Ok(renameat(at, from, at, to)?),
+                Err(e) => Err(e.into()),
+            }
+        }
+        other => Ok(other?),
+    }
 }
 
 pub fn random_token() -> String {
@@ -86,18 +101,9 @@ pub fn read_prefix(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 pub fn create_private_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
-    create_private_dir_noted(parent, prefix, |_| Ok(()))
-}
-
-pub fn create_private_dir_noted(
-    parent: &Path,
-    prefix: &str,
-    note: impl Fn(&Path) -> io::Result<()>,
-) -> io::Result<PathBuf> {
     let mut last = io::Error::other("no directory name was free");
     for _ in 0..DIR_ATTEMPTS {
         let dir = parent.join(format!("{prefix}-{}", random_token()));
-        note(&dir)?;
         match DirBuilder::new().mode(PRIVATE_DIR_MODE).create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,

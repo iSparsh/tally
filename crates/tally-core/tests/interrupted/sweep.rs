@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::scenario::{self, ALL, Scenario, Tree, World, tree};
+use crate::scenario::{self, ALL, MODES, Mode, Scenario, Tree, World, tree};
 use crate::tracer::{self, Disk, Interruption, Outcome};
 
 const ROLE: &str = "TALLY_INTERRUPTED_ROLE";
 const SCENARIO: &str = "TALLY_INTERRUPTED_SCENARIO";
+const MODE: &str = "TALLY_INTERRUPTED_MODE";
 const HERE: &str = "TALLY_INTERRUPTED_HERE";
 const THERE: &str = "TALLY_INTERRUPTED_THERE";
 const WORK: &str = "work";
@@ -19,16 +20,20 @@ const OK: &str = "ok";
 const OTHER_DRIVE: &str = "/dev/shm";
 const FAILURES: [i32; 2] = [libc::EIO, libc::ENOSPC];
 const RECOVERY_STRIDE: usize = 7;
-const STAGING: &str = ".tally";
+const HIDDEN: &str = ".tally";
+const PART: &str = ".part";
+
+type Case = (Scenario, Mode);
 
 struct Place {
+    mode: Mode,
     _here: tempfile::TempDir,
     _there: Option<tempfile::TempDir>,
     world: World,
 }
 
 impl Place {
-    fn new(scenario: Scenario) -> Self {
+    fn new((scenario, mode): Case) -> Self {
         let here = tempfile::tempdir().unwrap();
         let there = scenario
             .crosses_drives()
@@ -39,6 +44,7 @@ impl Place {
         };
         world.prepare(scenario);
         Self {
+            mode,
             _here: here,
             _there: there,
             world,
@@ -50,6 +56,7 @@ impl Place {
         command
             .env(ROLE, role)
             .env(SCENARIO, format!("{scenario:?}"))
+            .env(MODE, format!("{:?}", self.mode))
             .env(HERE, &self.world.here)
             .env(THERE, &self.world.there)
             .env("TALLY_STATE_DIR", self.world.state())
@@ -70,25 +77,30 @@ pub fn main() {
     let wanted = |scenario: &Scenario| {
         chosen.is_empty() || chosen.iter().any(|name| *name == format!("{scenario:?}"))
     };
-    for scenario in ALL.into_iter().filter(wanted) {
-        let calls = finishes_and_flushes(scenario);
-        let expected = finished_tree(scenario);
-        let trash = finished_trash(scenario);
+    let cases = ALL
+        .into_iter()
+        .filter(wanted)
+        .flat_map(|scenario| MODES.map(|mode| (scenario, mode)))
+        .filter(|(scenario, mode)| *mode == Mode::Usual || scenario.writes_files());
+    for case in cases {
+        let calls = finishes_and_flushes(case);
+        let expected = finished_tree(case);
+        let trash = finished_trash(case);
         let killed = AtomicUsize::new(0);
         (0..calls).into_par_iter().for_each(|at| {
             killed.fetch_add(
-                usize::from(survives_a_kill(scenario, at, &expected, &trash)),
+                usize::from(survives_a_kill(case, at, &expected, &trash)),
                 Ordering::Relaxed,
             );
         });
-        assert_eq!(killed.into_inner(), calls, "{scenario:?} was not swept");
+        assert_eq!(killed.into_inner(), calls, "{case:?} was not swept");
         let failures: Vec<(usize, i32)> = (0..calls)
             .flat_map(|at| FAILURES.map(|error| (at, error)))
             .collect();
         failures
             .par_iter()
-            .for_each(|(at, error)| survives_a_failure(scenario, *at, *error, &expected));
-        println!("{scenario:?}: {calls} kills, {} failures", failures.len());
+            .for_each(|(at, error)| survives_a_failure(case, *at, *error, &expected));
+        println!("{case:?}: {calls} kills, {} failures", failures.len());
     }
 }
 
@@ -99,13 +111,18 @@ fn play(role: &str) {
         there: folder(THERE),
     };
     let scenario = Scenario::named(&std::env::var(SCENARIO).unwrap());
+    let named = std::env::var(MODE).unwrap();
+    let mode = MODES
+        .into_iter()
+        .find(|mode| format!("{mode:?}") == named)
+        .unwrap();
     if role == RECOVER {
         tracer::wait_for_tracer();
-        scenario.recover();
+        scenario.recover(mode);
         tracer::finished();
         return;
     }
-    let work = scenario.start(&world);
+    let work = scenario.start(mode, &world);
     tracer::wait_for_tracer();
     let report = work();
     tracer::finished();
@@ -122,8 +139,9 @@ fn play(role: &str) {
     fs::write(world.here.join(REPORT), text).unwrap();
 }
 
-fn finishes_and_flushes(scenario: Scenario) -> usize {
-    let place = Place::new(scenario);
+fn finishes_and_flushes(case: Case) -> usize {
+    let (scenario, _) = case;
+    let place = Place::new(case);
     let mut disk = Disk::new(place.world.sources(), place.world.results());
     let command = place.command(scenario, WORK);
     let watched = scenario.writes_before_removing().then_some(&mut disk);
@@ -136,14 +154,16 @@ fn finishes_and_flushes(scenario: Scenario) -> usize {
     calls
 }
 
-fn finished_tree(scenario: Scenario) -> [Tree; 2] {
-    let place = Place::new(scenario);
+fn finished_tree(case: Case) -> [Tree; 2] {
+    let (scenario, _) = case;
+    let place = Place::new(case);
     tracer::run(place.command(scenario, WORK), Interruption::Nothing).unwrap();
     trees(&place.world)
 }
 
-fn finished_trash(scenario: Scenario) -> Tree {
-    let place = Place::new(scenario);
+fn finished_trash(case: Case) -> Tree {
+    let (scenario, _) = case;
+    let place = Place::new(case);
     tracer::run(place.command(scenario, WORK), Interruption::Nothing).unwrap();
     trash(&place.world)
 }
@@ -184,8 +204,10 @@ fn trees(world: &World) -> [Tree; 2] {
 }
 
 fn staged(path: &Path) -> bool {
-    path.components()
-        .any(|part| part.as_os_str().to_string_lossy().starts_with(STAGING))
+    path.components().any(|part| {
+        let name = part.as_os_str().to_string_lossy();
+        name.starts_with(HIDDEN) || name.ends_with(PART)
+    })
 }
 
 fn whole(scenario: Scenario, world: &World, before: &[Tree; 2], expected: &[Tree; 2], when: &str) {
@@ -223,11 +245,13 @@ fn nothing_lost(scenario: Scenario, world: &World, before: &[Tree; 2], when: &st
         );
     }
     for (path, contents) in &before[1] {
-        let now = fs::read(world.results().join(path)).ok();
-        let replaced = scenario.replaces()
-            && scenario::originals()
+        let there = world.results().join(path);
+        let now = fs::read(&there).ok();
+        let new = there.is_dir()
+            || scenario::originals()
                 .iter()
                 .any(|new| Some(new) == now.as_ref());
+        let replaced = scenario.replaces() && new;
         assert!(
             now.as_ref() == Some(contents) || replaced,
             "{scenario:?} lost {} {when}",
@@ -236,7 +260,7 @@ fn nothing_lost(scenario: Scenario, world: &World, before: &[Tree; 2], when: &st
     }
 }
 
-fn nothing_hidden(scenario: Scenario, world: &World, when: &str) {
+fn nothing_unfinished(scenario: Scenario, world: &World, when: &str) {
     for root in [world.sources(), world.results()] {
         for entry in walkdir::WalkDir::new(&root) {
             let path = entry.unwrap().into_path();
@@ -249,15 +273,16 @@ fn nothing_hidden(scenario: Scenario, world: &World, when: &str) {
     }
 }
 
-fn survives_a_kill(scenario: Scenario, at: usize, expected: &[Tree; 2], trashed: &Tree) -> bool {
-    let place = Place::new(scenario);
+fn survives_a_kill(case: Case, at: usize, expected: &[Tree; 2], trashed: &Tree) -> bool {
+    let (scenario, mode) = case;
+    let place = Place::new(case);
     let world = &place.world;
     let before = trees(world);
     let outcome = tracer::run(place.command(scenario, WORK), Interruption::Kill(at)).unwrap();
     if outcome.finished {
         return false;
     }
-    let when = format!("after a kill at call {at} ({:?})", outcome.hit);
+    let when = format!("{mode:?} after a kill at call {at} ({:?})", outcome.hit);
     whole(scenario, world, &before, expected, &when);
     let again = Interruption::Kill(at / RECOVERY_STRIDE);
     tracer::run(place.command(scenario, RECOVER), again).unwrap();
@@ -266,7 +291,7 @@ fn survives_a_kill(scenario: Scenario, at: usize, expected: &[Tree; 2], trashed:
     tracer::run(place.command(scenario, RECOVER), Interruption::Nothing).unwrap();
     whole(scenario, world, &before, expected, &when);
     nothing_lost(scenario, world, &before, &when);
-    nothing_hidden(scenario, world, &when);
+    nothing_unfinished(scenario, world, &when);
     assert_eq!(world.unfinished(), 0, "{scenario:?} kept its record {when}");
     assert!(
         &trees(world) == expected && (scenario.replaces() || &trash(world) == trashed),
@@ -277,8 +302,9 @@ fn survives_a_kill(scenario: Scenario, at: usize, expected: &[Tree; 2], trashed:
     true
 }
 
-fn survives_a_failure(scenario: Scenario, at: usize, error: i32, expected: &[Tree; 2]) {
-    let place = Place::new(scenario);
+fn survives_a_failure(case: Case, at: usize, error: i32, expected: &[Tree; 2]) {
+    let (scenario, mode) = case;
+    let place = Place::new(case);
     let world = &place.world;
     let before = trees(world);
     let outcome =
@@ -286,7 +312,7 @@ fn survives_a_failure(scenario: Scenario, at: usize, error: i32, expected: &[Tre
     let Some(call) = outcome.hit else {
         return;
     };
-    let when = format!("after call {at} ({call}) failed with {error}");
+    let when = format!("{mode:?} after call {at} ({call}) failed with {error}");
     let told = report(world);
     whole(scenario, world, &before, expected, &when);
     if told == OK {
@@ -296,8 +322,8 @@ fn survives_a_failure(scenario: Scenario, at: usize, error: i32, expected: &[Tre
             "{scenario:?} claimed success {when}"
         );
     }
-    if !told.contains(STAGING) {
-        nothing_hidden(scenario, world, &when);
+    if !told.contains(HIDDEN) && !told.contains(PART) {
+        nothing_unfinished(scenario, world, &when);
         nothing_lost(scenario, world, &before, &when);
     }
 }

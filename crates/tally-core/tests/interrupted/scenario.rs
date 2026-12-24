@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use tally_core::archive::{self, ArchiveFormat, Compression};
 use tally_core::journal::{self, Journal};
-use tally_core::operations::{ConflictChoice, DeleteTarget, OpContext, OpReport};
+use tally_core::operations::{ConflictChoice, DeleteTarget, Drafts, OpContext, OpReport};
 use tally_core::task::{HistoryDirection, Task};
 use tally_core::trash;
 
@@ -27,8 +27,35 @@ const LARGE: usize = 300 * 1024;
 pub type Tree = BTreeMap<PathBuf, Vec<u8>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Usual,
+    Shown,
+    Named,
+}
+
+pub const MODES: [Mode; 3] = [Mode::Usual, Mode::Shown, Mode::Named];
+
+impl Mode {
+    pub fn drafts(self) -> Drafts {
+        let usual = Drafts::default();
+        match self {
+            Self::Usual => usual,
+            Self::Shown => Drafts {
+                shown_from: 0,
+                ..usual
+            },
+            Self::Named => Drafts {
+                nameless: false,
+                ..usual
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
     CopyReplacing,
+    CopyFolderOverFile,
     CopyKeepingBoth,
     MoveReplacing,
     MoveToAnotherDrive,
@@ -55,8 +82,9 @@ pub enum Scenario {
     UndoNewFile,
 }
 
-pub const ALL: [Scenario; 25] = [
+pub const ALL: [Scenario; 26] = [
     Scenario::CopyReplacing,
+    Scenario::CopyFolderOverFile,
     Scenario::CopyKeepingBoth,
     Scenario::MoveReplacing,
     Scenario::MoveToAnotherDrive,
@@ -154,6 +182,9 @@ impl World {
             | Scenario::MoveToAnotherDrive => {
                 fs::write(self.results().join(REPLACED), "the old note").unwrap();
             }
+            Scenario::CopyFolderOverFile => {
+                fs::write(self.results().join(FOLDER), "a plain file").unwrap();
+            }
             Scenario::MoveMerging => {
                 let folder = self.results().join(FOLDER);
                 fs::create_dir(&folder).unwrap();
@@ -200,6 +231,20 @@ impl Scenario {
         )
     }
 
+    pub fn writes_files(self) -> bool {
+        matches!(
+            self,
+            Self::CopyReplacing
+                | Self::CopyFolderOverFile
+                | Self::CopyKeepingBoth
+                | Self::MoveToAnotherDrive
+                | Self::UndoMoveToAnotherDrive
+                | Self::Extract
+                | Self::ExtractZip
+                | Self::NewFile
+        )
+    }
+
     pub fn writes_before_removing(self) -> bool {
         matches!(self, Self::MoveToAnotherDrive | Self::CopyReplacing)
     }
@@ -219,7 +264,10 @@ impl Scenario {
     pub fn replaces(self) -> bool {
         matches!(
             self,
-            Self::CopyReplacing | Self::MoveReplacing | Self::MoveToAnotherDrive
+            Self::CopyReplacing
+                | Self::CopyFolderOverFile
+                | Self::MoveReplacing
+                | Self::MoveToAnotherDrive
         )
     }
 
@@ -262,7 +310,9 @@ impl Scenario {
                 .collect()
         };
         match self {
-            Self::CopyReplacing | Self::CopyKeepingBoth => Task::Copy { paths, dest },
+            Self::CopyReplacing | Self::CopyFolderOverFile | Self::CopyKeepingBoth => {
+                Task::Copy { paths, dest }
+            }
             Self::MoveReplacing | Self::MoveToAnotherDrive | Self::MoveMerging => {
                 Task::Move { paths, dest }
             }
@@ -332,9 +382,10 @@ impl Scenario {
         }
     }
 
-    fn answers(self) -> OpContext {
+    fn answers(self, mode: Mode) -> OpContext {
         let choice = self.choice();
         OpContext {
+            drafts: mode.drafts(),
             conflict: Some(Arc::new(move |conflict| match choice {
                 ConflictChoice::Merge if !conflict.is_dir => ConflictChoice::Replace,
                 ConflictChoice::Replace if conflict.is_dir => ConflictChoice::Merge,
@@ -344,16 +395,16 @@ impl Scenario {
         }
     }
 
-    pub fn start(self, world: &World) -> impl FnOnce() -> OpReport {
+    pub fn start(self, mode: Mode, world: &World) -> impl FnOnce() -> OpReport {
         let task = self.task(world);
         let ctx = OpContext {
             journal: Some(Journal::begin(&task).unwrap()),
-            ..self.answers()
+            ..self.answers(mode)
         };
         move || carry_out(&task, ctx)
     }
 
-    pub fn recover(self) {
+    pub fn recover(self, mode: Mode) {
         for mut record in journal::unfinished() {
             record.tidy().unwrap();
             if record.finished() {
@@ -363,7 +414,7 @@ impl Scenario {
             let (task, journal) = record.resume().unwrap();
             let ctx = OpContext {
                 journal: Some(journal),
-                ..self.answers()
+                ..self.answers(mode)
             };
             let report = carry_out(&task, ctx);
             assert!(report.failed.is_empty(), "{:?}", report.failed);

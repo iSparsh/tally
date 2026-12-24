@@ -12,7 +12,7 @@ const ONE_BY_ONE: usize = 16;
 const WRITE_WINDOW: u64 = 64 << 20;
 const EXT4: u64 = 0xEF53;
 const TMPFS: u64 = 0x0102_1994;
-const FLUSHED_WHOLE: [u64; 6] = [BTRFS, EXT4, XFS, F2FS, BCACHEFS, TMPFS];
+pub const FLUSHED_WHOLE: [u64; 6] = [BTRFS, EXT4, XFS, F2FS, BCACHEFS, TMPFS];
 
 #[derive(Default)]
 pub struct Unflushed {
@@ -29,11 +29,6 @@ pub struct Settled(u64);
 pub struct Durable(u64);
 
 impl Settled {
-    pub fn replace(&self, written: &Unflushed, from: &Path, to: &Path) -> Result<()> {
-        written.unchanged_since(self.0)?;
-        super::exchange(from, to)
-    }
-
     pub fn folder(self, written: &Unflushed, folder: &File) -> Result<Durable> {
         written.unchanged_since(self.0)?;
         folder
@@ -75,10 +70,6 @@ impl Unflushed {
             rustix::fs::fstatfs(folder).is_ok_and(|fs| FLUSHED_WHOLE.contains(&(fs.f_type as u64)));
         self.volume = Some((device, folder.try_clone()?));
         Ok(())
-    }
-
-    pub fn together(&self) -> bool {
-        self.together
     }
 
     pub fn add(&mut self, path: &Path, file: File) -> Result<()> {
