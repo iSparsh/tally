@@ -463,6 +463,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             menu_item(k, icons_on, "Quit Tally")
                 .command_shortcut(s, "quit")
                 .on_select(|s: &mut Ui| {
+                    s.menus.main_open = false;
                     s.services.push_command(crate::services::AppCommand::Quit);
                 }),
         );
