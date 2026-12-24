@@ -1715,7 +1715,16 @@ pub fn confirm_extract_to(ui: &mut Ui) {
     else {
         return;
     };
-    let dest = PathBuf::from(path.text.trim());
+    let input = path.text.trim().to_string();
+    if input.is_empty() {
+        toast(ui, "Extract needs a folder", None);
+        return;
+    }
+    let location = Location::from_input(&input, ui.pane().location.native_path());
+    let Some(dest) = location.native_path().map(Path::to_path_buf) else {
+        toast(ui, "Extract needs a local folder", None);
+        return;
+    };
     let archive = archive.clone();
     let members = members.clone();
     let password = match &ui.pane().location {
@@ -1723,9 +1732,6 @@ pub fn confirm_extract_to(ui: &mut Ui) {
         _ => None,
     };
     ui.dialog = None;
-    if dest.as_os_str().is_empty() {
-        return;
-    }
     extract_beside(ui, archive, members, dest, password);
 }
 
