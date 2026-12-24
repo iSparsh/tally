@@ -396,6 +396,8 @@ fn isolated_services() -> Isolated {
         config_error: Default::default(),
         history: Mutex::default(),
         commands: Mutex::default(),
+        plugins: RwLock::default(),
+        plugin_cancels: Mutex::default(),
     });
     Isolated {
         services,

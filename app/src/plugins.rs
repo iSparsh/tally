@@ -1,0 +1,1679 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rune::Icon;
+use serde_json::{Map, Value};
+use tally_core::location::Location;
+use tally_core::operations::{OpReport, Progress};
+use tally_core::plugins::{
+    ActionDef, CancelHandle, MenuSurface, Outcome, PluginError, PluginRecord, PluginSource,
+    PluginStore, PreviewContent, Request, SelectionContext, SendTarget, SettingValue, discover,
+    full_action_id, split_action_id,
+};
+
+use crate::actions;
+use crate::diagnostics::ErrorReport;
+use crate::lucide;
+use crate::services::{OpEvent, Services};
+use crate::state::{Dialog, Ui};
+
+pub const INLINE_MENU_LIMIT: usize = 3;
+const MAX_SELECTION: usize = 512;
+
+#[derive(Clone, Debug, Default)]
+pub struct PluginCatalog {
+    pub store: PluginStore,
+    pub records: Vec<PluginRecord>,
+    pub runtime_errors: HashMap<String, String>,
+}
+
+impl PluginCatalog {
+    pub fn load() -> Self {
+        let store = PluginStore::load();
+        let records = discover(&store);
+        Self {
+            store,
+            records,
+            runtime_errors: HashMap::new(),
+        }
+    }
+
+    pub fn record(&self, id: &str) -> Option<&PluginRecord> {
+        self.records.iter().find(|r| r.id == id)
+    }
+
+    pub fn row_error<'a>(&'a self, record: &'a PluginRecord) -> Option<&'a str> {
+        record
+            .problem
+            .as_deref()
+            .or_else(|| self.runtime_errors.get(&record.id).map(String::as_str))
+    }
+
+    pub fn has_send_plugins(&self) -> bool {
+        self.records
+            .iter()
+            .any(|r| r.usable() && r.manifest.as_ref().is_some_and(|m| m.send.is_some()))
+    }
+
+    pub fn has_any_enabled_actions(&self) -> bool {
+        self.records
+            .iter()
+            .any(|r| r.usable() && r.manifest.as_ref().is_some_and(|m| !m.actions.is_empty()))
+    }
+
+    pub fn all_enabled_actions(&self) -> Vec<PluginActionInfo> {
+        let mut out = Vec::new();
+        for record in &self.records {
+            if !record.usable() {
+                continue;
+            }
+            let Some(manifest) = &record.manifest else {
+                continue;
+            };
+            for action in &manifest.actions {
+                out.push(PluginActionInfo {
+                    full_id: full_action_id(&record.id, &action.id),
+                    plugin_id: record.id.clone(),
+                    action_id: action.id.clone(),
+                    plugin_name: record.name.clone(),
+                    label: action.label.clone(),
+                    description: if action.description.is_empty() {
+                        manifest.description.clone()
+                    } else {
+                        action.description.clone()
+                    },
+                    icon: icon_for(
+                        action.icon.as_deref().or(manifest.icon.as_deref()),
+                        record.source.is_script(),
+                    ),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn matching_actions(&self, ctx: &SelectionContext<'_>) -> Vec<PluginActionInfo> {
+        let mut out = Vec::new();
+        for record in &self.records {
+            if !record.usable() {
+                continue;
+            }
+            let Some(manifest) = &record.manifest else {
+                continue;
+            };
+            let settings = record.settings_for(&self.store);
+            for action in &manifest.actions {
+                if action.matches(ctx, &settings) {
+                    out.push(PluginActionInfo {
+                        full_id: full_action_id(&record.id, &action.id),
+                        plugin_id: record.id.clone(),
+                        action_id: action.id.clone(),
+                        plugin_name: record.name.clone(),
+                        label: action.label.clone(),
+                        description: if action.description.is_empty() {
+                            manifest.description.clone()
+                        } else {
+                            action.description.clone()
+                        },
+                        icon: icon_for(
+                            action.icon.as_deref().or(manifest.icon.as_deref()),
+                            record.source.is_script(),
+                        ),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn preview_for(
+        &self,
+        path: &Path,
+        mime: Option<&str>,
+    ) -> Option<(PluginRecord, Map<String, Value>)> {
+        for record in &self.records {
+            if !record.usable() {
+                continue;
+            }
+            let Some(manifest) = &record.manifest else {
+                continue;
+            };
+            if manifest.preview_matches(path, mime) {
+                let settings = manifest.settings_json(self.store.settings.get(&record.id));
+                return Some((record.clone(), settings));
+            }
+        }
+        None
+    }
+
+    pub fn watched_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let plugins_dir = tally_core::plugins::plugins_dir();
+        if plugins_dir.is_dir() {
+            dirs.push(plugins_dir);
+        }
+        let scripts_dir = tally_core::plugins::scripts_dir();
+        if scripts_dir.is_dir() {
+            dirs.push(scripts_dir);
+        }
+        for record in &self.records {
+            if let PluginSource::Folder(dir) = &record.source {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PluginActionInfo {
+    pub full_id: String,
+    pub plugin_id: String,
+    pub action_id: String,
+    pub plugin_name: String,
+    pub label: String,
+    pub description: String,
+    pub icon: &'static Icon,
+}
+
+#[derive(Clone, Debug)]
+pub struct SendChoice {
+    pub plugin_id: String,
+    pub provider_label: String,
+    pub target: SendTarget,
+    pub icon: &'static Icon,
+}
+
+pub fn icon_for(name: Option<&str>, is_script: bool) -> &'static Icon {
+    let fallback = if is_script {
+        &lucide::FILE_CODE
+    } else {
+        &lucide::PLUG
+    };
+    let Some(name) = name else {
+        return fallback;
+    };
+    match name.trim().to_ascii_lowercase().as_str() {
+        "hash" => &lucide::HASH,
+        "image" => &lucide::IMAGE,
+        "file-code" | "code" => &lucide::FILE_CODE,
+        "file-text" | "file" => &lucide::FILE_TEXT,
+        "folder" => &lucide::FOLDER,
+        "folder-open" => &lucide::FOLDER_OPEN,
+        "terminal" => &lucide::TERMINAL,
+        "globe" | "network" => &lucide::GLOBE,
+        "server" => &lucide::SERVER,
+        "archive" => &lucide::ARCHIVE,
+        "download" => &lucide::DOWNLOAD,
+        "copy" => &lucide::COPY,
+        "play" => &lucide::PLAY,
+        "link" => &lucide::LINK,
+        "info" => &lucide::INFO,
+        "search" => &lucide::SEARCH,
+        "plug" => &lucide::PLUG,
+        "shield" => &lucide::SHIELD,
+        "type" => &lucide::TYPE,
+        "route" => &lucide::ROUTE,
+        "scissors" => &lucide::SCISSORS,
+        "check" => &lucide::CHECK,
+        "plus" => &lucide::PLUS,
+        "eye" => &lucide::EYE,
+        "lock" => &lucide::LOCK,
+        "trash" | "trash-2" => &lucide::TRASH_2,
+        "video" | "film" => &lucide::VIDEO,
+        "music" | "audio" => &lucide::MUSIC,
+        "sliders" => &lucide::SLIDERS_HORIZONTAL,
+        "drive" | "hard-drive" => &lucide::HARD_DRIVE,
+        "usb" => &lucide::USB,
+        "users" => &lucide::USERS,
+        "user" => &lucide::USER,
+        "monitor" => &lucide::MONITOR,
+        _ => fallback,
+    }
+}
+
+pub fn matching_menu_actions(s: &Ui, surface: MenuSurface) -> Vec<PluginActionInfo> {
+    if s.chooser.is_some() {
+        return Vec::new();
+    }
+    let Some(folder) = s.pane().location.native_path() else {
+        return Vec::new();
+    };
+    let catalog = s.services.plugins();
+    if catalog.records.is_empty() {
+        return Vec::new();
+    }
+    let (paths, has_folder, mimes) = match surface {
+        MenuSurface::File => {
+            let paths = selection_paths_for_menu(s);
+            let mut has_folder = false;
+            let mut mimes = Vec::with_capacity(paths.len());
+            for path in &paths {
+                let is_dir = s
+                    .pane()
+                    .entry(path)
+                    .is_some_and(|entry| entry.is_dir_like());
+                has_folder |= is_dir;
+                let mime = if is_dir {
+                    Some("inode/directory".to_owned())
+                } else {
+                    tally_core::xdg::filename_mime(path)
+                };
+                mimes.push(mime);
+            }
+            (paths, has_folder, mimes)
+        }
+        MenuSurface::Background => (Vec::new(), false, Vec::new()),
+    };
+    let ctx = SelectionContext {
+        surface,
+        folder: Some(folder),
+        paths: &paths,
+        has_folder,
+        mimes: &mimes,
+    };
+    catalog.matching_actions(&ctx)
+}
+
+fn selection_paths_for_menu(s: &Ui) -> Vec<PathBuf> {
+    let pane = s.pane();
+    let mut paths: Vec<PathBuf> = pane
+        .selection
+        .iter()
+        .filter(|path| path.is_absolute())
+        .take(MAX_SELECTION)
+        .collect();
+    if paths.is_empty()
+        && let Some(cursor) = pane.cursor.as_ref().filter(|p| p.is_absolute())
+    {
+        paths.push(cursor.clone());
+    }
+    paths
+}
+
+pub fn invoke_by_full_id(ui: &mut Ui, full_id: &str) -> bool {
+    let Some((plugin_id, action_id)) = split_action_id(full_id) else {
+        return false;
+    };
+    let surface = {
+        let catalog = ui.services.plugins();
+        let Some(record) = catalog.record(plugin_id) else {
+            return false;
+        };
+        if !record.usable() {
+            return false;
+        }
+        let Some(manifest) = &record.manifest else {
+            return false;
+        };
+        let Some(action) = manifest.action_by_id(action_id) else {
+            return false;
+        };
+        if action.menus.contains(&MenuSurface::File) {
+            let paths = selection_paths_for_menu(ui);
+            if !paths.is_empty() || !action.menus.contains(&MenuSurface::Background) {
+                MenuSurface::File
+            } else {
+                MenuSurface::Background
+            }
+        } else {
+            MenuSurface::Background
+        }
+    };
+    invoke_action(ui, plugin_id, action_id, surface, None);
+    true
+}
+
+pub fn invoke_action(
+    ui: &mut Ui,
+    plugin_id: &str,
+    action_id: &str,
+    surface: MenuSurface,
+    provided_input: Option<String>,
+) {
+    if ui.chooser.is_some() {
+        return;
+    }
+    let (record, action, settings_map, settings_json) = {
+        let catalog = ui.services.plugins();
+        let Some(record) = catalog.record(plugin_id).cloned() else {
+            return;
+        };
+        let Some(manifest) = record.manifest.clone() else {
+            return;
+        };
+        let Some(action) = manifest.action_by_id(action_id).cloned() else {
+            return;
+        };
+        let settings_map = record.settings_for(&catalog.store);
+        let settings_json = manifest.settings_json(catalog.store.settings.get(&record.id));
+        (record, action, settings_map, settings_json)
+    };
+    let folder = ui.pane().location.native_path().map(Path::to_path_buf);
+    let paths = match surface {
+        MenuSurface::File => selection_paths_for_menu(ui),
+        MenuSurface::Background => Vec::new(),
+    };
+    if !selection_matches(
+        &action,
+        ui,
+        surface,
+        folder.as_deref(),
+        &paths,
+        &settings_map,
+    ) {
+        actions::toast(
+            ui,
+            &format!("{} isn’t available for this selection", action.label),
+            None,
+        );
+        return;
+    }
+    if let Some(input_def) = &action.input
+        && provided_input.is_none()
+    {
+        ui.dialog = Some(Dialog::PluginInput {
+            plugin_id: record.id.clone(),
+            action_id: action.id.clone(),
+            input: input_def.clone(),
+            edit: rune::TextEdit::new(""),
+            paths,
+            folder,
+            surface,
+            error: None,
+        });
+        return;
+    }
+    start_action_job(
+        ui,
+        record,
+        action,
+        paths,
+        folder,
+        settings_json,
+        provided_input,
+    );
+}
+
+pub fn submit_input(ui: &mut Ui) {
+    let Some(Dialog::PluginInput {
+        plugin_id,
+        action_id,
+        input,
+        edit,
+        paths,
+        folder,
+        surface,
+        error,
+        ..
+    }) = &mut ui.dialog
+    else {
+        return;
+    };
+    let value = edit.text.trim().to_owned();
+    if value.is_empty() {
+        *error = Some("Enter a value first.".to_owned());
+        return;
+    }
+    if value.chars().count() > input.max_chars {
+        *error = Some(format!("Keep this under {} characters.", input.max_chars));
+        return;
+    }
+    if tally_core::plugins::manifest::has_forbidden_chars(&value) {
+        *error = Some("Remove control characters before running.".to_owned());
+        return;
+    }
+    let plugin_id = plugin_id.clone();
+    let action_id = action_id.clone();
+    let paths = paths.clone();
+    let folder = folder.clone();
+    let surface = *surface;
+    ui.dialog = None;
+
+    let (record, action, settings_map, settings_json) = {
+        let catalog = ui.services.plugins();
+        let Some(record) = catalog.record(&plugin_id).cloned() else {
+            return;
+        };
+        let Some(manifest) = record.manifest.clone() else {
+            return;
+        };
+        let Some(action) = manifest.action_by_id(&action_id).cloned() else {
+            return;
+        };
+        let settings_map = record.settings_for(&catalog.store);
+        let settings_json = manifest.settings_json(catalog.store.settings.get(&record.id));
+        (record, action, settings_map, settings_json)
+    };
+    if !selection_matches(
+        &action,
+        ui,
+        surface,
+        folder.as_deref(),
+        &paths,
+        &settings_map,
+    ) {
+        actions::toast(
+            ui,
+            &format!("{} isn’t available for this selection", action.label),
+            None,
+        );
+        return;
+    }
+    start_action_job(
+        ui,
+        record,
+        action,
+        paths,
+        folder,
+        settings_json,
+        Some(value),
+    );
+}
+
+fn selection_matches(
+    action: &ActionDef,
+    ui: &Ui,
+    surface: MenuSurface,
+    folder: Option<&Path>,
+    paths: &[PathBuf],
+    settings: &BTreeMap<String, SettingValue>,
+) -> bool {
+    let mut has_folder = false;
+    let mut mimes = Vec::with_capacity(paths.len());
+    for path in paths {
+        let is_dir = ui
+            .pane()
+            .entry(path)
+            .is_some_and(|entry| entry.is_dir_like());
+        has_folder |= is_dir;
+        let mime = if is_dir {
+            Some("inode/directory".to_owned())
+        } else {
+            tally_core::xdg::filename_mime(path)
+        };
+        mimes.push(mime);
+    }
+    let ctx = SelectionContext {
+        surface,
+        folder,
+        paths,
+        has_folder,
+        mimes: &mimes,
+    };
+    action.matches(&ctx, settings)
+}
+
+fn start_action_job(
+    ui: &mut Ui,
+    record: PluginRecord,
+    action: ActionDef,
+    paths: Vec<PathBuf>,
+    folder: Option<PathBuf>,
+    settings: Map<String, Value>,
+    input: Option<String>,
+) {
+    let job_id = crate::services::next_id();
+    let cancel = CancelHandle::new();
+    ui.services.register_plugin_cancel(job_id, cancel.clone());
+    actions::track_job(ui, job_id, &action.label);
+
+    let window = ui.id;
+    let services = ui.services.clone();
+    let location = ui.pane().location.clone();
+    let cwd = folder
+        .clone()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
+
+    std::thread::Builder::new()
+        .name("tally-plugin".into())
+        .spawn(move || {
+            services.push_plugin_op(
+                window,
+                job_id,
+                OpEvent::Started {
+                    destination: None,
+                    items: paths.clone(),
+                },
+            );
+            let plugin_id = record.id.clone();
+            let label = action.label.clone();
+
+            if record.source.is_script() {
+                match tally_core::plugins::run_script(
+                    &record,
+                    &paths,
+                    &cwd,
+                    input.as_deref(),
+                    &cancel,
+                ) {
+                    Ok(result) => {
+                        services.clear_plugin_error(&plugin_id);
+                        finish_job(&services, window, job_id, &label, false);
+                        deliver_success(&services, window, &label, result.message, result.copy);
+                    }
+                    Err(error) => {
+                        let cancelled = error.cancelled;
+                        finish_job(&services, window, job_id, &label, cancelled);
+                        if !cancelled {
+                            services.record_plugin_error(&plugin_id, error.message.clone());
+                            deliver_error(&services, window, &label, &location, &record, error);
+                        }
+                    }
+                }
+            } else {
+                let input_map = match (&action.input, input) {
+                    (Some(def), Some(val)) => {
+                        let mut map = Map::new();
+                        map.insert(def.key.clone(), Value::String(val));
+                        Some(map)
+                    }
+                    _ => None,
+                };
+                let request = Request::Run {
+                    action: action.id.clone(),
+                    paths: paths.iter().map(|p| p.display().to_string()).collect(),
+                    folder: folder.map(|p| p.display().to_string()),
+                    settings,
+                    input: input_map,
+                };
+                let mut report_progress = |update: tally_core::plugins::ProgressUpdate| {
+                    let progress = Progress {
+                        operation: label.clone(),
+                        done_items: update.done,
+                        total_items: update.total,
+                        done_bytes: update.done,
+                        total_bytes: update.total,
+                        current: PathBuf::from(update.message),
+                        paused: false,
+                        ..Progress::default()
+                    };
+                    services.push_plugin_op(window, job_id, OpEvent::Progress(progress));
+                };
+                match tally_core::plugins::call(
+                    &record,
+                    &request,
+                    "done",
+                    &cancel,
+                    &mut report_progress,
+                ) {
+                    Ok(Outcome::Done { message, copy }) => {
+                        services.clear_plugin_error(&plugin_id);
+                        finish_job(&services, window, job_id, &label, false);
+                        deliver_success(&services, window, &label, message, copy);
+                    }
+                    Ok(Outcome::OperationError(message)) => {
+                        services.clear_plugin_error(&plugin_id);
+                        finish_job(&services, window, job_id, &label, false);
+                        deliver_error(
+                            &services,
+                            window,
+                            &label,
+                            &location,
+                            &record,
+                            PluginError::plain(message),
+                        );
+                    }
+                    Ok(_) => {
+                        finish_job(&services, window, job_id, &label, false);
+                    }
+                    Err(error) => {
+                        let cancelled = error.cancelled;
+                        finish_job(&services, window, job_id, &label, cancelled);
+                        if !cancelled {
+                            services.record_plugin_error(&plugin_id, error.message.clone());
+                            deliver_error(&services, window, &label, &location, &record, error);
+                        }
+                    }
+                }
+            }
+            services.unregister_plugin_cancel(job_id);
+        })
+        .ok();
+}
+
+pub fn open_send_dialog(ui: &mut Ui) {
+    if ui.chooser.is_some() {
+        return;
+    }
+    let paths = selection_paths_for_menu(ui);
+    if paths.is_empty() {
+        return;
+    }
+    let catalog = ui.services.plugins();
+    let providers: Vec<(PluginRecord, String, &'static Icon, Map<String, Value>)> = catalog
+        .records
+        .iter()
+        .filter(|r| r.usable())
+        .filter_map(|r| {
+            let manifest = r.manifest.as_ref()?;
+            let send = manifest.send.as_ref()?;
+            let icon = icon_for(send.icon.as_deref().or(manifest.icon.as_deref()), false);
+            let settings = manifest.settings_json(catalog.store.settings.get(&r.id));
+            Some((r.clone(), send.label.clone(), icon, settings))
+        })
+        .collect();
+    drop(catalog);
+    if providers.is_empty() {
+        return;
+    }
+    let generation = crate::services::next_id();
+    ui.dialog = Some(Dialog::SendTo {
+        generation,
+        paths,
+        loading: true,
+        targets: Vec::new(),
+        errors: Vec::new(),
+    });
+    let services = ui.services.clone();
+    let worker_services = services.clone();
+    let window = ui.id;
+    services.background(move || {
+        let services = worker_services;
+        let mut choices = Vec::new();
+        let mut errors = Vec::new();
+        let cancel = CancelHandle::new();
+        for (record, provider_label, default_icon, settings) in providers {
+            let request = Request::Targets { settings };
+            let mut ignore = |_| {};
+            match tally_core::plugins::call(&record, &request, "targets", &cancel, &mut ignore) {
+                Ok(Outcome::Targets(found)) => {
+                    services.clear_plugin_error(&record.id);
+                    for target in found {
+                        let icon = target
+                            .icon
+                            .as_deref()
+                            .map(|name| icon_for(Some(name), false))
+                            .unwrap_or(default_icon);
+                        choices.push(SendChoice {
+                            plugin_id: record.id.clone(),
+                            provider_label: provider_label.clone(),
+                            target,
+                            icon,
+                        });
+                    }
+                }
+                Ok(Outcome::OperationError(msg)) => {
+                    errors.push(format!("{provider_label}: {msg}"));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    services.record_plugin_error(&record.id, err.message.clone());
+                    errors.push(format!("{provider_label}: {}", err.message));
+                }
+            }
+        }
+        services.push_followup(window, move |ui, _| {
+            if let Some(Dialog::SendTo {
+                generation: open_gen,
+                loading,
+                targets,
+                errors: dialog_errors,
+                ..
+            }) = &mut ui.dialog
+                && *open_gen == generation
+            {
+                *loading = false;
+                *targets = choices;
+                *dialog_errors = errors;
+            }
+        });
+    });
+}
+
+pub fn send_to_target(
+    ui: &mut Ui,
+    plugin_id: String,
+    target_id: String,
+    target_label: String,
+    paths: Vec<PathBuf>,
+) {
+    let catalog = ui.services.plugins();
+    let Some(record) = catalog.record(&plugin_id).cloned() else {
+        return;
+    };
+    let Some(manifest) = record.manifest.clone() else {
+        return;
+    };
+    let settings = manifest.settings_json(catalog.store.settings.get(&record.id));
+    drop(catalog);
+
+    let job_id = crate::services::next_id();
+    let cancel = CancelHandle::new();
+    let label = format!("Send to {target_label}");
+    ui.services.register_plugin_cancel(job_id, cancel.clone());
+    actions::track_job(ui, job_id, &label);
+
+    let window = ui.id;
+    let services = ui.services.clone();
+    let location = ui.pane().location.clone();
+    std::thread::Builder::new()
+        .name("tally-plugin-send".into())
+        .spawn(move || {
+            services.push_plugin_op(
+                window,
+                job_id,
+                OpEvent::Started {
+                    destination: None,
+                    items: paths.clone(),
+                },
+            );
+            let request = Request::Send {
+                target: target_id,
+                paths: paths.iter().map(|p| p.display().to_string()).collect(),
+                settings,
+            };
+            let mut report_progress = |update: tally_core::plugins::ProgressUpdate| {
+                let progress = Progress {
+                    operation: label.clone(),
+                    done_items: update.done,
+                    total_items: update.total,
+                    done_bytes: update.done,
+                    total_bytes: update.total,
+                    current: PathBuf::from(update.message),
+                    paused: false,
+                    ..Progress::default()
+                };
+                services.push_plugin_op(window, job_id, OpEvent::Progress(progress));
+            };
+            match tally_core::plugins::call(
+                &record,
+                &request,
+                "done",
+                &cancel,
+                &mut report_progress,
+            ) {
+                Ok(Outcome::Done { message, copy }) => {
+                    services.clear_plugin_error(&record.id);
+                    finish_job(&services, window, job_id, &label, false);
+                    deliver_success(&services, window, &label, message, copy);
+                }
+                Ok(Outcome::OperationError(msg)) => {
+                    services.clear_plugin_error(&record.id);
+                    finish_job(&services, window, job_id, &label, false);
+                    deliver_error(
+                        &services,
+                        window,
+                        &label,
+                        &location,
+                        &record,
+                        PluginError::plain(msg),
+                    );
+                }
+                Ok(_) => finish_job(&services, window, job_id, &label, false),
+                Err(error) => {
+                    let cancelled = error.cancelled;
+                    finish_job(&services, window, job_id, &label, cancelled);
+                    if !cancelled {
+                        services.record_plugin_error(&record.id, error.message.clone());
+                        deliver_error(&services, window, &label, &location, &record, error);
+                    }
+                }
+            }
+            services.unregister_plugin_cancel(job_id);
+        })
+        .ok();
+}
+
+pub fn preview_for_glance(
+    services: &Services,
+    path: &Path,
+    mime: Option<&str>,
+    px: u32,
+) -> Option<Result<PreviewContent, String>> {
+    let (record, settings) = {
+        let catalog = services.plugins();
+        catalog.preview_for(path, mime)?
+    };
+    let cancel = CancelHandle::new();
+    match tally_core::plugins::run_preview(&record, path, px, px, settings, &cancel) {
+        Ok(content) => {
+            services.clear_plugin_error(&record.id);
+            Some(Ok(content))
+        }
+        Err(error) => {
+            services.record_plugin_error(&record.id, error.message.clone());
+            Some(Err(error.message))
+        }
+    }
+}
+
+fn finish_job(services: &Services, window: u64, job_id: u64, label: &str, cancelled: bool) {
+    let report = OpReport {
+        operation: label.to_owned(),
+        cancelled,
+        ..OpReport::default()
+    };
+    services.push_plugin_op(
+        window,
+        job_id,
+        OpEvent::Done {
+            report: Box::new(report),
+        },
+    );
+}
+
+fn deliver_success(
+    services: &Arc<Services>,
+    window: u64,
+    label: &str,
+    message: Option<String>,
+    copy: Option<String>,
+) {
+    let label = label.to_owned();
+    services.push_followup(window, move |ui, tx| {
+        if let Some(text) = copy {
+            tx.copy(text);
+        }
+        if let Some(msg) = message {
+            actions::toast(ui, &msg, None);
+        } else if label.starts_with("Send to ") {
+            actions::toast(ui, &label, Some("Finished.".to_owned()));
+        }
+    });
+}
+
+fn deliver_error(
+    services: &Arc<Services>,
+    window: u64,
+    label: &str,
+    location: &Location,
+    record: &PluginRecord,
+    error: PluginError,
+) {
+    let title = format!("{label} failed");
+    let mut report = ErrorReport::new(title, error.message)
+        .operation(label)
+        .location(location)
+        .target_path(record.source.path());
+    if let Some(detail) = error.detail {
+        for line in detail.lines().take(20) {
+            if !line.trim().is_empty() {
+                report.push_item_str(None, line);
+            }
+        }
+    }
+    services.push_followup(window, move |ui, _| {
+        actions::error_toast(ui, report);
+    });
+}
+
+pub fn open_plugins_folder(ui: &mut Ui) {
+    let dir = tally_core::plugins::plugins_dir();
+    let target = dir.clone();
+    ui.services.offload(
+        ui.id,
+        move || std::fs::create_dir_all(&target),
+        move |ui, _, made| match made {
+            Ok(()) => {
+                ui.dialog = None;
+                ui.settings = None;
+                ui.add_tabs([Location::local(dir)], true);
+                ui.services.refresh_plugins();
+            }
+            Err(e) => actions::error_for_path(
+                ui,
+                "Could not open the plugins folder",
+                &dir,
+                e.to_string(),
+                Some("Open"),
+            ),
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use tally_core::config::ViewMode;
+    use tally_core::location::Location;
+    use tally_core::plugins::{MenuSurface, PreviewContent, SettingValue, validate_path};
+
+    use super::*;
+    use crate::state::{ChooserState, Dialog, FocusArea, Ui, pane_focus_key};
+
+    const FRAME_SIZE: (f32, f32) = (1280.0, 800.0);
+    const FRAME_STEP: f64 = 0.05;
+    const POLL_TIMEOUT: Duration = Duration::from_secs(6);
+
+    fn write_exec(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    fn install_fixture_plugins() -> (PathBuf, PathBuf) {
+        let plugins_root = tally_core::plugins::plugins_dir();
+        let scripts_root = tally_core::plugins::scripts_dir();
+        fs::create_dir_all(&plugins_root).unwrap();
+        fs::create_dir_all(&scripts_root).unwrap();
+
+        write_exec(
+            &scripts_root.join("copy-sha256.py"),
+            r#"#!/usr/bin/python3
+# tally.name = Copy SHA-256
+# tally.description = Copy the SHA-256 checksum of the selected file.
+# tally.icon = hash
+# tally.min = 1
+# tally.max = 1
+# tally.folders = false
+# tally.output = copy
+import hashlib, sys
+with open(sys.argv[1], 'rb') as fh:
+    print(hashlib.sha256(fh.read()).hexdigest())
+"#,
+        );
+
+        write_exec(
+            &plugins_root.join("fail-check.py"),
+            r#"#!/usr/bin/python3
+# tally.name = Verify Checksum
+# tally.description = Checks a file against an expected digest.
+# tally.icon = shield
+# tally.min = 1
+# tally.output = toast
+import sys
+sys.stderr.write('checksum mismatch on target file\nexpected abcdef123456\n')
+sys.exit(1)
+"#,
+        );
+
+        let img_dir = plugins_root.join("image-tools");
+        fs::create_dir_all(&img_dir).unwrap();
+        fs::write(
+            img_dir.join("plugin.toml"),
+            r#"schema = 1
+name = "Image Tools"
+version = "1.2.0"
+author = "Tally Examples"
+description = "Resize, strip metadata, and export images."
+icon = "image"
+run = "run.py"
+access = ["selection", "write:selection"]
+
+[[settings]]
+key = "keep_original"
+label = "Keep original file"
+hint = "Write resized output beside the original."
+type = "bool"
+default = true
+
+[[settings]]
+key = "quality"
+label = "Export quality"
+hint = "Higher quality produces larger files."
+type = "int"
+default = 85
+min = 10
+max = 100
+step = 5
+unit = "%"
+
+[[settings]]
+key = "suffix"
+label = "Filename suffix"
+hint = "Added before the file extension."
+type = "string"
+default = "-web"
+placeholder = "-resized"
+
+[[settings]]
+key = "format"
+label = "Output format"
+hint = "Format used for exported images."
+type = "choice"
+default = "webp"
+
+[[settings.options]]
+value = "png"
+label = "PNG"
+
+[[settings.options]]
+value = "webp"
+label = "WebP"
+
+[[settings.options]]
+value = "jpeg"
+label = "JPEG"
+
+[[actions]]
+id = "resize"
+label = "Resize Image…"
+description = "Resize selected images to a target width."
+icon = "image"
+menus = ["file"]
+min_items = 1
+folders = false
+mime = ["image/*"]
+
+[actions.input]
+key = "width"
+title = "Resize Image"
+label = "Width in pixels"
+placeholder = "1280"
+submit = "Resize"
+
+[[actions]]
+id = "strip-exif"
+label = "Strip Metadata"
+description = "Remove EXIF tags from selected images."
+icon = "shield"
+menus = ["file"]
+min_items = 1
+folders = false
+mime = ["image/*"]
+
+[[actions]]
+id = "export-web"
+label = "Export for Web"
+description = "Convert images using your saved format and quality."
+icon = "download"
+menus = ["file"]
+min_items = 1
+folders = false
+mime = ["image/*"]
+
+[[actions]]
+id = "copy-dimensions"
+label = "Copy Image Info"
+description = "Report dimensions and settings for selected images."
+icon = "info"
+menus = ["file"]
+min_items = 1
+folders = false
+mime = ["image/*"]
+"#,
+        )
+        .unwrap();
+        write_exec(
+            &img_dir.join("run.py"),
+            r#"#!/usr/bin/python3
+import json, sys
+req = json.loads(sys.stdin.readline())
+action = req.get('action', '')
+settings = req.get('settings', {})
+inp = req.get('input') or {}
+print(json.dumps({'op': 'progress', 'done': 1, 'total': 2, 'message': 'Processing image'}), flush=True)
+print(json.dumps({'op': 'progress', 'done': 2, 'total': 2, 'message': 'Finishing'}), flush=True)
+msg = f"{action} width={inp.get('width', '')} quality={settings.get('quality')} format={settings.get('format')}"
+print(json.dumps({'op': 'done', 'message': msg}), flush=True)
+"#,
+        );
+
+        let share_dir = plugins_root.join("quick-share");
+        fs::create_dir_all(&share_dir).unwrap();
+        fs::write(
+            share_dir.join("plugin.toml"),
+            r#"schema = 1
+name = "Quick Share"
+version = "0.4.0"
+author = "Tally Examples"
+description = "Send selected files to nearby devices."
+icon = "globe"
+run = "run.py"
+access = ["selection", "network"]
+
+[send]
+label = "Quick Share"
+icon = "globe"
+"#,
+        )
+        .unwrap();
+        write_exec(
+            &share_dir.join("run.py"),
+            r#"#!/usr/bin/python3
+import json, sys
+req = json.loads(sys.stdin.readline())
+if req['op'] == 'targets':
+    print(json.dumps({'op': 'targets', 'targets': [
+        {'id': 'studio-mac', 'label': 'Studio Workstation', 'detail': 'On local network', 'icon': 'monitor', 'ready': True},
+        {'id': 'field-tablet', 'label': 'Field Tablet', 'detail': 'Offline', 'icon': 'server', 'ready': False}
+    ]}), flush=True)
+elif req['op'] == 'send':
+    print(json.dumps({'op': 'progress', 'done': 1, 'total': 1, 'message': 'Sending file'}), flush=True)
+    print(json.dumps({'op': 'done', 'message': f"Sent {len(req.get('paths', []))} file to {req['target']}"}), flush=True)
+"#,
+        );
+
+        let preview_dir = plugins_root.join("data-inspector");
+        fs::create_dir_all(&preview_dir).unwrap();
+        fs::write(
+            preview_dir.join("plugin.toml"),
+            r#"schema = 1
+name = "Data Inspector"
+version = "1.0.0"
+author = "Tally Examples"
+description = "Quick Look summary for .tallydata files."
+icon = "eye"
+run = "run.py"
+timeout_secs = 4
+
+[preview]
+extensions = ["tallydata"]
+output = "text"
+"#,
+        )
+        .unwrap();
+        write_exec(
+            &preview_dir.join("run.py"),
+            r#"#!/usr/bin/python3
+import json, sys
+req = json.loads(sys.stdin.readline())
+with open(req['path'], 'r', encoding='utf-8') as fh:
+    body = fh.read()
+lines = body.splitlines()
+print(json.dumps({'op': 'preview', 'text': f'Records: {len(lines)}\n{body}'}), flush=True)
+"#,
+        );
+
+        let disabled_dir = plugins_root.join("notes-export");
+        fs::create_dir_all(&disabled_dir).unwrap();
+        fs::write(
+            disabled_dir.join("plugin.toml"),
+            r#"schema = 1
+name = "Notes Export"
+version = "0.2.0"
+description = "Bundle selected markdown files into one note."
+icon = "file-text"
+run = "run.py"
+
+[[actions]]
+id = "bundle"
+label = "Bundle Notes"
+menus = ["file"]
+"#,
+        )
+        .unwrap();
+        write_exec(
+            &disabled_dir.join("run.py"),
+            "#!/usr/bin/python3\nimport json\nprint(json.dumps({'op': 'done', 'message': 'Bundled'}))\n",
+        );
+
+        let broken_dir = plugins_root.join("broken-plugin");
+        fs::create_dir_all(&broken_dir).unwrap();
+        fs::write(
+            broken_dir.join("plugin.toml"),
+            "schema = 1\nname = \"Broken\n",
+        )
+        .unwrap();
+
+        (plugins_root, scripts_root)
+    }
+
+    struct TestApp {
+        rt: Runtime<Ui>,
+        dir: tempfile::TempDir,
+        photo: PathBuf,
+        folder: PathBuf,
+        data_file: PathBuf,
+    }
+
+    impl TestApp {
+        fn new(dark: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("Assets");
+            fs::create_dir_all(&folder).unwrap();
+            let photo = dir.path().join("photo.png");
+            fs::write(&photo, b"fake-png-content-for-hash").unwrap();
+            let note = dir.path().join("notes.txt");
+            fs::write(&note, "hello tally plugins").unwrap();
+            let data_file = dir.path().join("sample.tallydata");
+            fs::write(&data_file, "alpha=1\nbeta=2\n").unwrap();
+
+            let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+            ui.window_size = [FRAME_SIZE.0, FRAME_SIZE.1];
+            ui.last_frame_size = [FRAME_SIZE.0, FRAME_SIZE.1];
+            ui.update_window_info();
+
+            let config = ui.services.config();
+            ui.pane_mut().view = ViewMode::List;
+            ui.pane_mut().generation += 1;
+            let listing = tally_core::listing::list(&ui.pane().location, Default::default());
+            ui.pane_mut()
+                .apply_listing(listing, Default::default(), &config);
+            ui.pane_mut().select_only(photo.clone());
+            ui.services.reload_plugins_sync();
+            let _ = ui.services.drain(ui.id);
+
+            let initial = pane_focus_key(ui.pane().id);
+            let mut rt = Runtime::new(ui, test_view, FRAME_SIZE, Env::new(dark, 1.0));
+            rt.on_key = Some(crate::keys::on_key);
+            rt.poll = Some(crate::runtime::poll);
+
+            let mut app = Self {
+                rt,
+                dir,
+                photo,
+                folder,
+                data_file,
+            };
+            app.frame();
+            app.rt.update(move |s, tx| {
+                s.focus = FocusArea::View;
+                tx.focus(initial, true);
+            });
+            app.frame();
+            app
+        }
+
+        fn frame(&mut self) {
+            self.rt.frame(FRAME_STEP);
+            self.rt.settle_all();
+            self.rt.frame(FRAME_STEP);
+        }
+
+        fn press(&mut self, key: Key, mods: Mods) {
+            self.rt.key(KeyEvent { key, mods });
+            self.frame();
+        }
+
+        fn poll_until(&mut self, mut predicate: impl FnMut(&Ui) -> bool) -> bool {
+            let start = Instant::now();
+            while start.elapsed() < POLL_TIMEOUT {
+                self.frame();
+                if predicate(&self.rt.state) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            predicate(&self.rt.state)
+        }
+
+        fn capture_and_maybe_save(&mut self, name: &str) -> (u64, u64) {
+            self.frame();
+            let pixels = self
+                .rt
+                .capture_subtree_pixels("test-frame")
+                .expect("capture test-frame");
+            assert_eq!(pixels.size(), (FRAME_SIZE.0 as u32, FRAME_SIZE.1 as u32));
+            if let Ok(out_dir) = std::env::var("TALLY_RENDER_DIR")
+                && !out_dir.is_empty()
+            {
+                let out_path = PathBuf::from(out_dir);
+                fs::create_dir_all(&out_path).unwrap();
+                let file = out_path.join(format!("{name}.png"));
+                pixels
+                    .with_rgba(|w, h, bytes| {
+                        image::save_buffer(&file, bytes, w, h, image::ColorType::Rgba8).unwrap();
+                    })
+                    .expect("rgba pixels");
+            }
+            pixels.signature()
+        }
+    }
+
+    fn test_view(s: &Ui, cx: &mut rune::Cx<Ui>) -> rune::El {
+        rune::el()
+            .key("test-frame")
+            .w_full()
+            .h_full()
+            .child(crate::view::view(s, cx))
+    }
+
+    fn shift() -> Mods {
+        Mods {
+            shift: true,
+            ..Mods::default()
+        }
+    }
+
+    #[test]
+    fn end_to_end_scripts_actions_settings_send_preview_and_errors() {
+        crate::isolated_test::run(
+            "plugins::tests::end_to_end_scripts_actions_settings_send_preview_and_errors",
+            || {
+                let (plugins_root, scripts_root) = install_fixture_plugins();
+                assert!(validate_path(&plugins_root.join("image-tools")).is_ok());
+                assert!(validate_path(&scripts_root.join("copy-sha256.py")).is_ok());
+                assert!(validate_path(&plugins_root.join("broken-plugin")).is_err());
+
+                let mut app = TestApp::new(true);
+                app.rt
+                    .state
+                    .services
+                    .set_plugin_enabled("notes-export", false);
+                app.frame();
+
+                {
+                    let catalog = app.rt.state.services.plugins();
+                    assert!(
+                        catalog
+                            .record("script.copy-sha256")
+                            .is_some_and(|r| r.usable())
+                    );
+                    assert!(catalog.record("notes-export").is_some_and(|r| !r.enabled));
+                    assert!(
+                        catalog
+                            .record("broken-plugin")
+                            .is_some_and(|r| r.problem.is_some())
+                    );
+                }
+
+                let matched = matching_menu_actions(&app.rt.state, MenuSurface::File);
+                assert!(matched.len() > INLINE_MENU_LIMIT);
+
+                let folder = app.folder.clone();
+                app.rt.update(move |s, _| s.pane_mut().select_only(folder));
+                let folder_matched = matching_menu_actions(&app.rt.state, MenuSurface::File);
+                assert!(
+                    !folder_matched
+                        .iter()
+                        .any(|a| a.plugin_id == "script.copy-sha256")
+                );
+
+                let photo = app.photo.clone();
+                app.rt.update(move |s, _| s.pane_mut().select_only(photo));
+
+                app.rt.update(|s, _| {
+                    let (reply, _rx) = crossbeam_channel::bounded(1);
+                    s.chooser = Some(ChooserState {
+                        filter: Arc::new(crate::state::ChooserFilter::default()),
+                        open_select: None,
+                        request: crate::services::PortalRequest {
+                            id: 1,
+                            save: false,
+                            multiple: false,
+                            directory: false,
+                            title: "Pick a file".into(),
+                            current_folder: None,
+                            current_name: None,
+                            filters: Vec::new(),
+                            current_filter: None,
+                            choices: Vec::new(),
+                            accept_label: None,
+                            parent_window: None,
+                            files: Vec::new(),
+                            modal: false,
+                        },
+                        reply,
+                        name: rune::TextEdit::new(""),
+                        name_error: None,
+                    });
+                });
+                assert!(matching_menu_actions(&app.rt.state, MenuSurface::File).is_empty());
+                app.rt.update(|s, _| s.chooser = None);
+
+                app.press(Key::Function(10), shift());
+                assert!(app.rt.state.context_menu.is_some());
+                let menu_labels: Vec<String> = app
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .filter_map(|e| e.label.or(e.text))
+                    .collect();
+                assert!(menu_labels.iter().any(|l| l == "Plugins…"));
+                assert!(menu_labels.iter().any(|l| l == "Send to…"));
+                app.press(Key::Escape, Mods::default());
+
+                app.rt.update(|s, _| {
+                    assert!(invoke_by_full_id(s, "script.copy-sha256:run"));
+                });
+                assert!(
+                    app.poll_until(|s| {
+                        s.jobs.iter().all(|j| !j.running && j.report.is_some())
+                            && s.toasts
+                                .entries()
+                                .iter()
+                                .any(|e| e.options.title == "Copied to clipboard")
+                    }),
+                    "jobs={:?} toasts={:?}",
+                    app.rt
+                        .state
+                        .jobs
+                        .iter()
+                        .map(|j| (&j.label, j.running, j.report.is_some()))
+                        .collect::<Vec<_>>(),
+                    app.rt
+                        .state
+                        .toasts
+                        .entries()
+                        .iter()
+                        .map(|e| (&e.options.title, &e.options.detail))
+                        .collect::<Vec<_>>()
+                );
+
+                app.rt.update(|s, _| {
+                    assert!(invoke_by_full_id(s, "script.fail-check:run"));
+                });
+                assert!(app.poll_until(|s| {
+                    s.toasts.entries().iter().any(|e| e.options.error.is_some())
+                }));
+                let error_report = app
+                    .rt
+                    .state
+                    .toasts
+                    .entries()
+                    .iter()
+                    .find_map(|e| e.options.error.clone())
+                    .expect("error report toast");
+                assert!(
+                    error_report
+                        .items
+                        .iter()
+                        .any(|item| item.message.contains("checksum mismatch"))
+                );
+                assert!(
+                    app.rt
+                        .state
+                        .services
+                        .plugins()
+                        .runtime_errors
+                        .contains_key("script.fail-check")
+                );
+
+                app.rt.state.services.set_plugin_setting(
+                    "image-tools",
+                    "quality",
+                    SettingValue::Int(90),
+                );
+                app.rt.state.services.set_plugin_setting(
+                    "image-tools",
+                    "format",
+                    SettingValue::String("png".into()),
+                );
+                app.rt.update(|s, _| {
+                    assert!(invoke_by_full_id(s, "image-tools:resize"));
+                });
+                assert!(matches!(
+                    app.rt.state.dialog,
+                    Some(Dialog::PluginInput { .. })
+                ));
+
+                app.rt.update(|s, _| submit_input(s));
+                assert!(matches!(
+                    app.rt.state.dialog,
+                    Some(Dialog::PluginInput { error: Some(_), .. })
+                ));
+
+                app.rt.update(|s, _| {
+                    if let Some(Dialog::PluginInput { edit, .. }) = &mut s.dialog {
+                        *edit = rune::TextEdit::new("1280");
+                    }
+                    submit_input(s);
+                });
+                assert!(app.rt.state.dialog.is_none());
+                assert!(app.poll_until(|s| {
+                    s.toasts
+                        .entries()
+                        .iter()
+                        .any(|e| e.options.title.contains("width=1280"))
+                }));
+                let resize_toast = app
+                    .rt
+                    .state
+                    .toasts
+                    .entries()
+                    .iter()
+                    .find(|e| e.options.title.contains("width=1280"))
+                    .expect("resize toast");
+                assert!(resize_toast.options.title.contains("quality=90"));
+                assert!(resize_toast.options.title.contains("format=png"));
+
+                app.rt.update(|s, _| open_send_dialog(s));
+                assert!(app.poll_until(|s| {
+                    matches!(
+                        &s.dialog,
+                        Some(Dialog::SendTo {
+                            loading: false,
+                            targets,
+                            ..
+                        }) if targets.len() == 2
+                    )
+                }));
+                let send_paths = vec![app.photo.clone()];
+                app.rt.update(move |s, _| {
+                    s.dialog = None;
+                    send_to_target(
+                        s,
+                        "quick-share".into(),
+                        "studio-mac".into(),
+                        "Studio Workstation".into(),
+                        send_paths,
+                    );
+                });
+                assert!(app.poll_until(|s| {
+                    s.toasts
+                        .entries()
+                        .iter()
+                        .any(|e| e.options.title.contains("Sent 1 file to studio-mac"))
+                }));
+
+                let preview = preview_for_glance(&app.rt.state.services, &app.data_file, None, 640)
+                    .expect("previewer matched")
+                    .expect("previewer succeeded");
+                match preview {
+                    PreviewContent::Text(text) => {
+                        assert!(text.contains("Records: 2"));
+                        assert!(text.contains("alpha=1"));
+                    }
+                    PreviewContent::Png(_) => panic!("expected text preview"),
+                }
+
+                app.rt
+                    .state
+                    .services
+                    .set_plugin_enabled("image-tools", false);
+                assert!(
+                    !matching_menu_actions(&app.rt.state, MenuSurface::File)
+                        .iter()
+                        .any(|a| a.plugin_id == "image-tools")
+                );
+
+                app.rt
+                    .state
+                    .services
+                    .remove_plugin("notes-export")
+                    .expect("remove disabled plugin");
+                assert!(!plugins_root.join("notes-export").exists());
+                assert!(
+                    app.rt
+                        .state
+                        .services
+                        .plugins()
+                        .record("notes-export")
+                        .is_none()
+                );
+                let _ = &app.dir;
+            },
+        );
+    }
+
+    #[test]
+    fn render_plugin_surfaces_dark_and_light() {
+        crate::isolated_test::run(
+            "plugins::tests::render_plugin_surfaces_dark_and_light",
+            || {
+                install_fixture_plugins();
+                let mut pair_sigs: HashMap<&'static str, Vec<(u64, u64)>> = HashMap::new();
+
+                for dark in [true, false] {
+                    let theme = if dark { "dark" } else { "light" };
+                    let mut app = TestApp::new(dark);
+                    app.rt
+                        .state
+                        .services
+                        .set_plugin_enabled("notes-export", false);
+                    app.rt.state.services.record_plugin_error(
+                        "script.fail-check",
+                        "checksum mismatch on target file".into(),
+                    );
+                    app.frame();
+
+                    app.press(Key::Function(10), shift());
+                    assert!(app.rt.state.context_menu.is_some());
+                    let sig = app.capture_and_maybe_save(&format!("context_menu_{theme}"));
+                    pair_sigs.entry("context_menu").or_default().push(sig);
+                    app.press(Key::Escape, Mods::default());
+
+                    app.rt.update(|s, _| crate::palette::open_plugins(s));
+                    assert!(app.rt.state.palette.is_some());
+                    let sig = app.capture_and_maybe_save(&format!("palette_plugins_{theme}"));
+                    pair_sigs.entry("palette_plugins").or_default().push(sig);
+                    app.press(Key::Escape, Mods::default());
+
+                    app.rt.update(|s, _| {
+                        let mut st = crate::settings::SettingsState::new();
+                        st.tab = crate::settings::PLUGINS_TAB;
+                        s.settings = Some(st);
+                    });
+                    let sig = app.capture_and_maybe_save(&format!("settings_plugins_list_{theme}"));
+                    pair_sigs.entry("settings_list").or_default().push(sig);
+
+                    app.rt.update(|s, _| {
+                        if let Some(st) = s.settings.as_mut() {
+                            st.plugin_detail = Some("image-tools".into());
+                        }
+                    });
+                    let sig =
+                        app.capture_and_maybe_save(&format!("settings_plugins_detail_{theme}"));
+                    pair_sigs.entry("settings_detail").or_default().push(sig);
+
+                    app.rt.update(|s, _| {
+                        if let Some(st) = s.settings.as_mut() {
+                            st.plugin_detail = Some("broken-plugin".into());
+                        }
+                    });
+                    let sig =
+                        app.capture_and_maybe_save(&format!("settings_plugins_error_{theme}"));
+                    pair_sigs.entry("settings_error").or_default().push(sig);
+
+                    app.rt.update(|s, _| {
+                        s.settings = None;
+                        open_send_dialog(s);
+                    });
+                    assert!(app.poll_until(|s| {
+                        matches!(&s.dialog, Some(Dialog::SendTo { loading: false, .. }))
+                    }));
+                    let sig = app.capture_and_maybe_save(&format!("send_to_dialog_{theme}"));
+                    pair_sigs.entry("send_to").or_default().push(sig);
+
+                    app.rt.update(|s, _| {
+                        s.dialog = None;
+                        invoke_by_full_id(s, "image-tools:resize");
+                    });
+                    assert!(matches!(
+                        app.rt.state.dialog,
+                        Some(Dialog::PluginInput { .. })
+                    ));
+                    let sig = app.capture_and_maybe_save(&format!("plugin_input_dialog_{theme}"));
+                    pair_sigs.entry("plugin_input").or_default().push(sig);
+                }
+
+                for (name, sigs) in pair_sigs {
+                    assert_eq!(sigs.len(), 2, "missing dark/light render for {name}");
+                    assert_ne!(sigs[0], sigs[1], "dark and light frames matched for {name}");
+                }
+            },
+        );
+    }
+}

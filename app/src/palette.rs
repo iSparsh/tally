@@ -37,14 +37,16 @@ const HEAD_HEIGHT: f32 = 56.0;
 const FOOTER_HEIGHT: f32 = 36.0;
 const FOOTER_FULL_WIDTH: f32 = 440.0;
 const MODE_TABS_WIDTH: f32 = 168.0;
+const MODE_TABS_WIDE: f32 = 236.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PaletteMode {
     Search,
     Folders,
+    Plugins,
 }
 
-const MODES: [(PaletteMode, &str, &str, &str); 2] = [
+const MODES: [(PaletteMode, &str, &str, &str); 3] = [
     (
         PaletteMode::Search,
         "All",
@@ -57,6 +59,12 @@ const MODES: [(PaletteMode, &str, &str, &str); 2] = [
         "Ctrl+Shift+P",
         "Go to a folder or paste a path",
     ),
+    (
+        PaletteMode::Plugins,
+        "Plugins",
+        "",
+        "Search plugin and script actions",
+    ),
 ];
 
 impl PaletteMode {
@@ -64,8 +72,9 @@ impl PaletteMode {
         MODES.iter().position(|m| m.0 == self).unwrap_or(0)
     }
 
-    fn next(self) -> PaletteMode {
-        MODES[(self.index() + 1) % MODES.len()].0
+    fn next(self, show_plugins: bool) -> PaletteMode {
+        let len = if show_plugins { MODES.len() } else { 2 };
+        MODES[(self.index() + 1) % len].0
     }
 
     fn placeholder(self) -> &'static str {
@@ -114,6 +123,10 @@ impl PaletteState {
 
 enum Entry {
     Command(usize),
+    PluginAction {
+        full_id: String,
+        icon: &'static rune::Icon,
+    },
     Navigate(Location),
     Settings(usize),
     Setting(SettingItem),
@@ -122,6 +135,7 @@ enum Entry {
 fn match_icon(item: &Match) -> Option<&'static rune::Icon> {
     match &item.entry {
         Entry::Command(_) => crate::icons::action(&item.label),
+        Entry::PluginAction { icon, .. } => Some(*icon),
         Entry::Navigate(_) => Some(&crate::lucide::FOLDER),
         Entry::Settings(tab) => Some(crate::settings::TAB_ICONS[*tab]),
         Entry::Setting(found) => Some(crate::settings::TAB_ICONS[found.tab]),
@@ -285,6 +299,39 @@ fn folder_matches(s: &Ui, query: &str) -> Vec<Match> {
         }
     }
     let mut out: Vec<Match> = Vec::new();
+    if s.chooser.is_none() {
+        let config = s.services.config();
+        let plugin_actions = s.services.plugins().all_enabled_actions();
+        for action in plugin_actions {
+            let score = if query.is_empty() {
+                950
+            } else {
+                tally_core::search::fuzzy_score(&action.label, query)
+                    .or_else(|| {
+                        tally_core::search::fuzzy_score(&action.plugin_name, query).map(|v| v / 2)
+                    })
+                    .unwrap_or(0)
+            };
+            if score > 0 {
+                let detail = if action.plugin_name == action.label {
+                    String::new()
+                } else {
+                    action.plugin_name
+                };
+                out.push(Match {
+                    label: action.label,
+                    detail,
+                    category: "Plugins".into(),
+                    shortcut: crate::settings::id_keycaps(&config, &action.full_id),
+                    entry: Entry::PluginAction {
+                        full_id: action.full_id,
+                        icon: action.icon,
+                    },
+                    score,
+                });
+            }
+        }
+    }
     if !query.is_empty() {
         out.push(Match {
             label: query.to_owned(),
@@ -383,9 +430,75 @@ fn push_settings(s: &Ui, query: &str, out: &mut Vec<Match>) {
     }
 }
 
+fn plugin_matches(s: &Ui, query: &str) -> Vec<Match> {
+    let query = query.trim().to_lowercase();
+    let config = s.services.config();
+    let mut actions =
+        crate::plugins::matching_menu_actions(s, tally_core::plugins::MenuSurface::File);
+    let background =
+        crate::plugins::matching_menu_actions(s, tally_core::plugins::MenuSurface::Background);
+    for item in background {
+        if !actions
+            .iter()
+            .any(|existing| existing.full_id == item.full_id)
+        {
+            actions.push(item);
+        }
+    }
+    let mut out = Vec::new();
+    for action in actions {
+        let score = if query.is_empty() {
+            1000
+        } else {
+            tally_core::search::fuzzy_score(&action.label, &query)
+                .or_else(|| {
+                    tally_core::search::fuzzy_score(&action.plugin_name, &query).map(|v| v / 2)
+                })
+                .or_else(|| {
+                    tally_core::search::fuzzy_score(&action.description, &query).map(|v| v / 3)
+                })
+                .unwrap_or(0)
+        };
+        if score > 0 {
+            let detail = if action.plugin_name == action.label {
+                String::new()
+            } else {
+                action.plugin_name
+            };
+            out.push(Match {
+                label: action.label,
+                detail,
+                category: "Plugins".into(),
+                shortcut: crate::settings::id_keycaps(&config, &action.full_id),
+                entry: Entry::PluginAction {
+                    full_id: action.full_id,
+                    icon: action.icon,
+                },
+                score,
+            });
+        }
+    }
+    out.sort_by_key(|m| std::cmp::Reverse(m.score));
+    if query.is_empty() || "manage plugins".contains(&query) || "plugins".contains(&query) {
+        out.push(Match {
+            label: "Manage Plugins".into(),
+            detail: "Settings".into(),
+            category: "Settings".into(),
+            shortcut: Vec::new(),
+            entry: Entry::Settings(crate::settings::PLUGINS_TAB),
+            score: 100,
+        });
+    }
+    out.truncate(MATCH_LIMIT);
+    out
+}
+
 fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
     if mode == PaletteMode::Folders {
         return folder_matches(s, query);
+    }
+    if mode == PaletteMode::Plugins {
+        return plugin_matches(s, query);
     }
     let raw = query.trim().to_owned();
     let query = raw.to_lowercase();
@@ -421,6 +534,39 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
                 entry: Entry::Command(index),
                 score,
             });
+        }
+    }
+    if s.chooser.is_none() {
+        let config = s.services.config();
+        let plugin_actions = s.services.plugins().all_enabled_actions();
+        for action in plugin_actions {
+            let score = if query.is_empty() {
+                950
+            } else {
+                tally_core::search::fuzzy_score(&action.label, &query)
+                    .or_else(|| {
+                        tally_core::search::fuzzy_score(&action.plugin_name, &query).map(|v| v / 2)
+                    })
+                    .unwrap_or(0)
+            };
+            if score > 0 {
+                let detail = if action.plugin_name == action.label {
+                    String::new()
+                } else {
+                    action.plugin_name
+                };
+                out.push(Match {
+                    label: action.label,
+                    detail,
+                    category: "Plugins".into(),
+                    shortcut: crate::settings::id_keycaps(&config, &action.full_id),
+                    entry: Entry::PluginAction {
+                        full_id: action.full_id,
+                        icon: action.icon,
+                    },
+                    score,
+                });
+            }
         }
     }
     if !query.is_empty() {
@@ -619,6 +765,10 @@ pub fn open_folders(s: &mut Ui) {
     open_in(s, PaletteMode::Folders);
 }
 
+pub fn open_plugins(s: &mut Ui) {
+    open_in(s, PaletteMode::Plugins);
+}
+
 pub fn open_in(s: &mut Ui, mode: PaletteMode) {
     if s.palette.is_some() {
         set_mode(s, mode);
@@ -713,12 +863,25 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
     let width = PANEL_WIDTH.min(s.window_size[0] - 32.0);
     let max_h = PANEL_MAX_HEIGHT.min(s.window_size[1] - 48.0);
     let searching = palette.mode == PaletteMode::Search;
-    let labels: Vec<&str> = MODES.iter().map(|m| m.1).collect();
+    let show_plugins = palette.mode == PaletteMode::Plugins
+        || (s.chooser.is_none() && s.services.plugins().has_any_enabled_actions());
+    let visible_modes = if show_plugins {
+        &MODES[..]
+    } else {
+        &MODES[..2]
+    };
+    let labels: Vec<&str> = visible_modes.iter().map(|m| m.1).collect();
     let mut tabs = SegmentedControl::new(&labels, Some(palette.mode.index()))
         .as_tabs()
-        .width(Some(MODE_TABS_WIDTH));
-    for (i, mode) in MODES.iter().enumerate() {
-        tabs = tabs.shortcut(i, mode.2);
+        .width(Some(if show_plugins {
+            MODE_TABS_WIDE
+        } else {
+            MODE_TABS_WIDTH
+        }));
+    for (i, mode) in visible_modes.iter().enumerate() {
+        if !mode.2.is_empty() {
+            tabs = tabs.shortcut(i, mode.2);
+        }
     }
     let tabs = tabs
         .on_pick(|s: &mut Ui, index, tx: &mut Tx| {
@@ -755,6 +918,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .label(match palette.mode {
             PaletteMode::Search => "Search commands, folders, and files",
             PaletteMode::Folders => "Search folders",
+            PaletteMode::Plugins => "Search plugin and script actions",
         })
         .autofocus()
         .leading_icon(&crate::lucide::SEARCH)
@@ -948,7 +1112,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             palette.mode,
             match matches.get(selected) {
                 Some(Match {
-                    entry: Entry::Command(_),
+                    entry: Entry::Command(_) | Entry::PluginAction { .. },
                     ..
                 }) => "Run",
                 _ => "Open",
@@ -994,6 +1158,7 @@ fn footer(k: &Kit, roomy: bool, mode: PaletteMode, enter: &str) -> El {
     let switch = match mode {
         PaletteMode::Search => "Folders",
         PaletteMode::Folders => "All",
+        PaletteMode::Plugins => "All",
     };
     row()
         .key("palette-footer")
@@ -1071,7 +1236,9 @@ fn palette_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if ev.mods.shift {
                 cycle_scope(s);
             } else {
-                let next = palette.mode.next();
+                let show_plugins = palette.mode == PaletteMode::Plugins
+                    || (s.chooser.is_none() && s.services.plugins().has_any_enabled_actions());
+                let next = palette.mode.next(show_plugins);
                 set_mode(s, next);
             }
             true
@@ -1101,7 +1268,8 @@ fn run_match(s: &mut Ui, tx: &mut Tx, query: &str, mode: PaletteMode, index: usi
     let item = &matches[index];
     let entry = &item.entry;
     let action = match entry {
-        Entry::Command(i) => Some(COMMANDS[*i].id),
+        Entry::Command(i) => Some(COMMANDS[*i].id.to_owned()),
+        Entry::PluginAction { full_id, .. } => Some(full_id.clone()),
         _ => None,
     };
     let location = match entry {
@@ -1118,7 +1286,7 @@ fn run_match(s: &mut Ui, tx: &mut Tx, query: &str, mode: PaletteMode, index: usi
     };
     close(s, tx);
     if let Some(id) = action {
-        actions::run_command(s, id);
+        actions::run_command(s, &id);
     } else if let Some(location) = location {
         s.navigate(location);
     } else if let Some(tab) = settings {

@@ -1,0 +1,1022 @@
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use rustix::process::{
+    Pid, PidfdFlags, Resource, Rlimit, Signal, getpid, getppid, kill_process_group, nice,
+    pidfd_open, set_parent_process_death_signal, setrlimit, setsid,
+};
+use rustix::thread::set_no_new_privs;
+
+use super::manifest::{OutputMode, PluginSource, sanitize_line, sanitize_multiline};
+use super::protocol::{
+    MAX_LINE_BYTES, MAX_PROGRESS_BYTES, MAX_PROGRESS_MESSAGES, Outcome, ParsedLine, PreviewContent,
+    ProgressUpdate, Request, parse_reply_line,
+};
+use super::store::PluginRecord;
+
+pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
+pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_SLICE: Duration = Duration::from_millis(50);
+const READ_CHUNK: usize = 16 * 1024;
+const STDERR_CAP: usize = 8 * 1024;
+const STDERR_LINES: usize = 64;
+const SCRIPT_STDOUT_CAP: usize = 64 * 1024;
+const PLUGIN_OPEN_FILES: u64 = 256;
+const PREVIEW_CPU_SECONDS: u64 = 10;
+const PREVIEW_DATA_BYTES: u64 = 1 << 30;
+const PREVIEW_FILE_BYTES: u64 = 32 << 20;
+const PREVIEW_OPEN_FILES: u64 = 64;
+const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+const LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+const LANDLOCK_ADD_RULE: libc::c_long = 445;
+const LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+const LANDLOCK_VERSION_FLAG: u32 = 1;
+const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+const LANDLOCK_FS_FILE_READ: u64 = (1 << 0) | (1 << 2);
+const LANDLOCK_FS_DIR_READ: u64 = LANDLOCK_FS_FILE_READ | (1 << 3);
+const LANDLOCK_FS_RW: u64 = LANDLOCK_FS_DIR_READ
+    | (1 << 1)
+    | (1 << 4)
+    | (1 << 5)
+    | (1 << 6)
+    | (1 << 7)
+    | (1 << 8)
+    | (1 << 9)
+    | (1 << 10)
+    | (1 << 11)
+    | (1 << 12);
+const LANDLOCK_NET_ALL: u64 = 0b11;
+const SYSTEM_RO_PATHS: [&str; 8] = [
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/bin",
+    "/sbin",
+    "/etc",
+    "/dev/null",
+    "/dev/urandom",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginError {
+    pub message: String,
+    pub detail: Option<String>,
+    pub cancelled: bool,
+}
+
+impl PluginError {
+    pub fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            detail: None,
+            cancelled: false,
+        }
+    }
+
+    pub fn with_stderr(message: impl Into<String>, stderr: &[u8]) -> Self {
+        let detail = captured_stderr(stderr);
+        Self {
+            message: message.into(),
+            detail,
+            cancelled: false,
+        }
+    }
+
+    pub fn cancelled() -> Self {
+        Self {
+            message: "Cancelled".to_owned(),
+            detail: None,
+            cancelled: true,
+        }
+    }
+}
+
+impl std::fmt::Display for PluginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PluginError {}
+
+#[derive(Clone, Debug)]
+pub struct ScriptResult {
+    pub message: Option<String>,
+    pub copy: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+    pid: Arc<Mutex<Option<i32>>>,
+}
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(raw) = *self.pid.lock().unwrap_or_else(PoisonError::into_inner)
+            && let Some(pid) = Pid::from_raw(raw)
+        {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn attach(&self, child: &Child) {
+        let raw = child.id() as i32;
+        *self.pid.lock().unwrap_or_else(PoisonError::into_inner) = Some(raw);
+        if self.is_cancelled()
+            && let Some(pid) = Pid::from_raw(raw)
+        {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+
+    fn detach(&self) {
+        *self.pid.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+pub fn run_script(
+    record: &PluginRecord,
+    paths: &[PathBuf],
+    cwd: &Path,
+    input: Option<&str>,
+    cancel: &CancelHandle,
+) -> std::result::Result<ScriptResult, PluginError> {
+    let Some(manifest) = &record.manifest else {
+        return Err(PluginError::plain("Plugin manifest is invalid."));
+    };
+    let Some(executable) = &record.executable else {
+        return Err(PluginError::plain("Script file is missing."));
+    };
+    let output_mode = manifest
+        .actions
+        .first()
+        .map(|a| a.output)
+        .unwrap_or(OutputMode::Silent);
+    let timeout = Duration::from_secs(manifest.timeout_secs);
+
+    let mut command = Command::new(executable);
+    command
+        .args(paths)
+        .current_dir(cwd)
+        .env("TALLY_DIR", cwd)
+        .env("TALLY_COUNT", paths.len().to_string())
+        .env("TALLY_PLUGIN_ID", &record.id)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(value) = input {
+        command.env("TALLY_INPUT", value);
+    }
+    harden_plugin(&mut command);
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| PluginError::plain(format!("Could not start {}: {e}", record.name)))?;
+    cancel.attach(&child);
+    let gathered = gather_script(&mut child, timeout, cancel);
+    cancel.detach();
+
+    match gathered {
+        Ok((status, stdout, stderr)) => {
+            if cancel.is_cancelled() {
+                return Err(PluginError::cancelled());
+            }
+            if !status.success() {
+                let first = first_line(&stderr)
+                    .or_else(|| first_line(&stdout))
+                    .unwrap_or_else(|| match status.code() {
+                        Some(code) => format!("Exited with status {code}"),
+                        None => "Stopped unexpectedly".to_owned(),
+                    });
+                return Err(PluginError::with_stderr(first, &stderr));
+            }
+            let text = String::from_utf8_lossy(&stdout);
+            match output_mode {
+                OutputMode::Silent => Ok(ScriptResult {
+                    message: None,
+                    copy: None,
+                }),
+                OutputMode::Toast => {
+                    let first = text
+                        .lines()
+                        .map(|l| sanitize_line(l, 200))
+                        .find(|l| !l.is_empty());
+                    Ok(ScriptResult {
+                        message: first,
+                        copy: None,
+                    })
+                }
+                OutputMode::Copy => {
+                    let copied = text.trim_end_matches(['\r', '\n']).to_owned();
+                    let message = if copied.is_empty() {
+                        None
+                    } else {
+                        Some("Copied to clipboard".to_owned())
+                    };
+                    Ok(ScriptResult {
+                        message,
+                        copy: (!copied.is_empty()).then_some(copied),
+                    })
+                }
+            }
+        }
+        Err(error) => {
+            crate::process::kill_group(&mut child);
+            let _ = child.wait();
+            Err(error)
+        }
+    }
+}
+
+pub fn call(
+    record: &PluginRecord,
+    request: &Request,
+    expected: &str,
+    cancel: &CancelHandle,
+    on_progress: &mut dyn FnMut(ProgressUpdate),
+) -> std::result::Result<Outcome, PluginError> {
+    let Some(manifest) = &record.manifest else {
+        return Err(PluginError::plain("Plugin manifest is invalid."));
+    };
+    let Some(executable) = &record.executable else {
+        return Err(PluginError::plain("Plugin executable is missing."));
+    };
+    if matches!(record.source, PluginSource::Script { .. }) {
+        return Err(PluginError::plain(
+            "Scripts do not speak the JSON protocol.",
+        ));
+    }
+    let timeout = Duration::from_secs(manifest.timeout_secs);
+    let mut line = serde_json::to_string(request)
+        .map_err(|e| PluginError::plain(format!("Could not encode request: {e}")))?;
+    line.push('\n');
+
+    let mut command = Command::new(executable);
+    command
+        .current_dir(record.source.root())
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    harden_plugin(&mut command);
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| PluginError::plain(format!("Could not start {}: {e}", record.name)))?;
+    cancel.attach(&child);
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(line.as_bytes());
+        let _ = stdin.flush();
+    }
+    let result = read_oneshot_outcome(
+        &mut child,
+        expected,
+        MAX_LINE_BYTES,
+        timeout,
+        cancel,
+        None,
+        on_progress,
+    );
+    cancel.detach();
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            crate::process::kill_group(&mut child);
+            let _ = child.wait();
+            Err(error)
+        }
+    }
+}
+
+pub fn run_preview(
+    record: &PluginRecord,
+    input_file: &Path,
+    width: u32,
+    height: u32,
+    settings: serde_json::Map<String, serde_json::Value>,
+    cancel: &CancelHandle,
+) -> std::result::Result<PreviewContent, PluginError> {
+    let Some(executable) = &record.executable else {
+        return Err(PluginError::plain("Preview plugin executable is missing."));
+    };
+    let parent_tmp = std::env::temp_dir();
+    let out_dir = crate::safe_fs::create_private_dir(&parent_tmp, "tally-preview")
+        .map_err(|e| PluginError::plain(format!("Could not create preview folder: {e}")))?;
+    let plugin_root = record.source.root().to_path_buf();
+    let canonical_input = std::fs::canonicalize(input_file)
+        .map_err(|e| PluginError::plain(format!("Could not read {}: {e}", input_file.display())))?;
+    let request = Request::Preview {
+        path: canonical_input.display().to_string(),
+        out_dir: out_dir.display().to_string(),
+        width,
+        height,
+        settings,
+    };
+    let mut line = serde_json::to_string(&request)
+        .map_err(|e| PluginError::plain(format!("Could not encode preview request: {e}")))?;
+    line.push('\n');
+
+    let mut command = Command::new(executable);
+    let path_env = std::env::var_os("PATH").unwrap_or_else(|| DEFAULT_PATH.into());
+    command
+        .current_dir(&plugin_root)
+        .env_clear()
+        .env("PATH", path_env)
+        .env("LC_ALL", "C")
+        .env("TMPDIR", &out_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    harden_previewer(&mut command, plugin_root, canonical_input, out_dir.clone());
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = crate::safe_fs::remove_whole(&out_dir);
+            return Err(PluginError::plain(format!(
+                "Could not start {}: {error}",
+                record.name
+            )));
+        }
+    };
+    cancel.attach(&child);
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(line.as_bytes());
+        let _ = stdin.flush();
+    }
+    let mut no_progress = |_| {};
+    let result = read_oneshot_outcome(
+        &mut child,
+        "preview",
+        MAX_LINE_BYTES,
+        PREVIEW_TIMEOUT,
+        cancel,
+        Some(&out_dir),
+        &mut no_progress,
+    );
+    cancel.detach();
+
+    match result {
+        Ok(Outcome::Preview(content)) => {
+            if matches!(content, PreviewContent::Text(_)) {
+                let _ = crate::safe_fs::remove_whole(&out_dir);
+            }
+            Ok(content)
+        }
+        Ok(Outcome::OperationError(msg)) => {
+            let _ = crate::safe_fs::remove_whole(&out_dir);
+            Err(PluginError::plain(msg))
+        }
+        Ok(_) => {
+            let _ = crate::safe_fs::remove_whole(&out_dir);
+            Err(PluginError::plain("Unexpected preview response."))
+        }
+        Err(error) => {
+            crate::process::kill_group(&mut child);
+            let _ = child.wait();
+            let _ = crate::safe_fs::remove_whole(&out_dir);
+            Err(error)
+        }
+    }
+}
+
+fn read_oneshot_outcome(
+    child: &mut Child,
+    expected: &str,
+    max_line: usize,
+    timeout: Duration,
+    cancel: &CancelHandle,
+    out_dir: Option<&Path>,
+    on_progress: &mut dyn FnMut(ProgressUpdate),
+) -> std::result::Result<Outcome, PluginError> {
+    let exited = pidfd_open(Pid::from_child(child), PidfdFlags::empty())
+        .map_err(|e| PluginError::plain(format!("Could not monitor plugin: {e}")))?;
+    let mut stdout = child.stdout.take().map(OwnedFd::from).map(File::from);
+    let mut stderr = child.stderr.take().map(OwnedFd::from).map(File::from);
+    let mut buf = Vec::new();
+    let mut stderr_kept = Vec::new();
+    let mut status: Option<ExitStatus> = None;
+    let hard_deadline = Instant::now() + TRANSFER_TIMEOUT;
+    let mut deadline = (Instant::now() + timeout).min(hard_deadline);
+    let mut progress_count = 0usize;
+    let mut progress_bytes = 0usize;
+
+    loop {
+        while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            if pos > max_line {
+                return Err(PluginError::with_stderr(
+                    format!("Plugin reply exceeded {max_line} bytes"),
+                    &stderr_kept,
+                ));
+            }
+            let raw: Vec<u8> = buf.drain(..=pos).collect();
+            let text = String::from_utf8(raw[..pos].to_vec()).map_err(|_| {
+                PluginError::with_stderr("Plugin sent non-UTF-8 output", &stderr_kept)
+            })?;
+            if text.trim().is_empty() {
+                continue;
+            }
+            match parse_reply_line(&text, expected, out_dir) {
+                Ok(ParsedLine::Progress(update)) => {
+                    progress_count += 1;
+                    progress_bytes = progress_bytes.saturating_add(text.len());
+                    if progress_count > MAX_PROGRESS_MESSAGES || progress_bytes > MAX_PROGRESS_BYTES
+                    {
+                        return Err(PluginError::with_stderr(
+                            "Plugin sent too many progress updates",
+                            &stderr_kept,
+                        ));
+                    }
+                    on_progress(update);
+                    deadline = (Instant::now() + timeout).min(hard_deadline);
+                }
+                Ok(ParsedLine::Final(outcome)) => {
+                    let _ = child.try_wait();
+                    return Ok(outcome);
+                }
+                Err(error) => {
+                    return Err(PluginError::with_stderr(format!("{error}"), &stderr_kept));
+                }
+            }
+        }
+        if buf.len() > max_line {
+            return Err(PluginError::with_stderr(
+                format!("Plugin reply exceeded {max_line} bytes"),
+                &stderr_kept,
+            ));
+        }
+        if status.is_some() && stdout.is_none() {
+            if cancel.is_cancelled() {
+                return Err(PluginError::cancelled());
+            }
+            if !buf.is_empty() {
+                let text = String::from_utf8(std::mem::take(&mut buf)).map_err(|_| {
+                    PluginError::with_stderr("Plugin sent non-UTF-8 output", &stderr_kept)
+                })?;
+                if !text.trim().is_empty() {
+                    if let Ok(ParsedLine::Final(outcome)) =
+                        parse_reply_line(&text, expected, out_dir)
+                    {
+                        return Ok(outcome);
+                    }
+                    return Err(PluginError::with_stderr(
+                        "Plugin returned malformed JSON",
+                        &stderr_kept,
+                    ));
+                }
+            }
+            if expected == "done" && status.is_some_and(|s| s.success()) {
+                return Ok(Outcome::Done {
+                    message: None,
+                    copy: None,
+                });
+            }
+            let detail =
+                first_line(&stderr_kept).unwrap_or_else(|| match status.and_then(|s| s.code()) {
+                    Some(code) => format!("Exited with status {code} without replying"),
+                    None => "Stopped without replying".to_owned(),
+                });
+            return Err(PluginError::with_stderr(detail, &stderr_kept));
+        }
+        if cancel.is_cancelled() {
+            return Err(PluginError::cancelled());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(PluginError::with_stderr(
+                format!("Timed out after {} seconds", timeout.as_secs()),
+                &stderr_kept,
+            ));
+        }
+        let wait = (deadline - now).min(POLL_SLICE);
+        let [exit_ready, out_ready, err_ready] = poll_three(
+            [
+                status.is_none().then_some(exited.as_fd()),
+                stdout.as_ref().map(File::as_fd),
+                stderr.as_ref().map(File::as_fd),
+            ],
+            wait,
+        )
+        .map_err(|e| PluginError::with_stderr(format!("Poll failed: {e}"), &stderr_kept))?;
+        if err_ready
+            && let Some(stream) = &mut stderr
+            && !drain_capped(stream, &mut stderr_kept, STDERR_CAP)
+        {
+            stderr = None;
+        }
+        if out_ready && let Some(stream) = &mut stdout {
+            let mut chunk = [0u8; READ_CHUNK];
+            match stream.read(&mut chunk) {
+                Ok(0) => stdout = None,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => stdout = None,
+            }
+        }
+        if exit_ready {
+            status = child.wait().ok();
+        }
+    }
+}
+
+fn gather_script(
+    child: &mut Child,
+    timeout: Duration,
+    cancel: &CancelHandle,
+) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), PluginError> {
+    let exited = pidfd_open(Pid::from_child(child), PidfdFlags::empty())
+        .map_err(|e| PluginError::plain(format!("Could not monitor script: {e}")))?;
+    let mut stdout = child.stdout.take().map(OwnedFd::from).map(File::from);
+    let mut stderr = child.stderr.take().map(OwnedFd::from).map(File::from);
+    let mut out_kept = Vec::new();
+    let mut err_kept = Vec::new();
+    let mut status = None;
+    let deadline = Instant::now() + timeout;
+
+    while status.is_none() || stdout.is_some() || stderr.is_some() {
+        if cancel.is_cancelled() {
+            return Err(PluginError::cancelled());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if status.is_some() {
+                break;
+            }
+            return Err(PluginError::with_stderr(
+                format!("Timed out after {} seconds", timeout.as_secs()),
+                &err_kept,
+            ));
+        }
+        let wait = (deadline - now).min(POLL_SLICE);
+        let [exit_ready, out_ready, err_ready] = poll_three(
+            [
+                status.is_none().then_some(exited.as_fd()),
+                stdout.as_ref().map(File::as_fd),
+                stderr.as_ref().map(File::as_fd),
+            ],
+            wait,
+        )
+        .map_err(|e| PluginError::with_stderr(format!("Poll failed: {e}"), &err_kept))?;
+        if out_ready
+            && let Some(stream) = &mut stdout
+            && !drain_capped(stream, &mut out_kept, SCRIPT_STDOUT_CAP)
+        {
+            stdout = None;
+        }
+        if err_ready
+            && let Some(stream) = &mut stderr
+            && !drain_capped(stream, &mut err_kept, STDERR_CAP)
+        {
+            stderr = None;
+        }
+        if exit_ready {
+            status = child.wait().ok();
+        }
+    }
+    let Some(status) = status else {
+        return Err(PluginError::with_stderr("Script did not finish", &err_kept));
+    };
+    Ok((status, out_kept, err_kept))
+}
+
+fn drain_capped(stream: &mut File, kept: &mut Vec<u8>, cap: usize) -> bool {
+    let mut chunk = [0u8; READ_CHUNK];
+    match stream.read(&mut chunk) {
+        Ok(0) => false,
+        Ok(n) => {
+            let room = cap.saturating_sub(kept.len());
+            if room > 0 {
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => true,
+        Err(_) => false,
+    }
+}
+
+fn first_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .map(|line| sanitize_line(line, 240))
+        .find(|line| !line.is_empty())
+}
+
+fn captured_stderr(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let cleaned = sanitize_multiline(&text, STDERR_LINES, STDERR_CAP);
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn poll_three(
+    sources: [Option<std::os::fd::BorrowedFd<'_>>; 3],
+    wait: Duration,
+) -> std::io::Result<[bool; 3]> {
+    let mut polled: Vec<PollFd> = sources
+        .iter()
+        .flatten()
+        .map(|source| PollFd::from_borrowed_fd(*source, PollFlags::IN))
+        .collect();
+    let wait = Timespec::try_from(wait).map_err(std::io::Error::other)?;
+    match poll(&mut polled, Some(&wait)) {
+        Ok(_) | Err(Errno::INTR) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut results = polled.iter().map(|source| !source.revents().is_empty());
+    Ok(sources.map(|source| source.is_some() && results.next().unwrap_or(false)))
+}
+
+#[cfg_attr(not(test), expect(unsafe_code))]
+fn harden_plugin(command: &mut Command) {
+    let parent = getpid();
+    unsafe {
+        command.pre_exec(move || {
+            let _ = setsid();
+            let cap = |resource, value: u64| {
+                let _ = setrlimit(
+                    resource,
+                    Rlimit {
+                        current: Some(value),
+                        maximum: Some(value),
+                    },
+                );
+            };
+            cap(Resource::Core, 0);
+            cap(Resource::Nofile, PLUGIN_OPEN_FILES);
+            set_parent_process_death_signal(Some(Signal::KILL))?;
+            set_no_new_privs(true)?;
+            if getppid() != Some(parent) {
+                return Err(Errno::SRCH.into());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[repr(C)]
+struct LandlockRulesetAttr {
+    fs: u64,
+    net: u64,
+}
+
+#[repr(C, packed)]
+struct LandlockPathBeneath {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+#[cfg_attr(not(test), expect(unsafe_code))]
+fn harden_previewer(
+    command: &mut Command,
+    plugin_root: PathBuf,
+    input_file: PathBuf,
+    out_dir: PathBuf,
+) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut landlock_paths: Vec<(CString, bool)> = Vec::with_capacity(SYSTEM_RO_PATHS.len() + 3);
+    for ro in SYSTEM_RO_PATHS {
+        if let Ok(cpath) = CString::new(ro.as_bytes()) {
+            landlock_paths.push((cpath, false));
+        }
+    }
+    for (path, writable) in [
+        (&plugin_root, false),
+        (&input_file, false),
+        (&out_dir, true),
+    ] {
+        if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+            landlock_paths.push((cpath, writable));
+        }
+    }
+
+    let parent = getpid();
+    unsafe {
+        command.pre_exec(move || {
+            let _ = setsid();
+            set_parent_process_death_signal(Some(Signal::KILL))?;
+            set_no_new_privs(true)?;
+            apply_preview_landlock(&landlock_paths)?;
+            let cap = |resource, value: u64| {
+                let _ = setrlimit(
+                    resource,
+                    Rlimit {
+                        current: Some(value),
+                        maximum: Some(value),
+                    },
+                );
+            };
+            cap(Resource::Core, 0);
+            cap(Resource::Nofile, PREVIEW_OPEN_FILES);
+            cap(Resource::Cpu, PREVIEW_CPU_SECONDS);
+            cap(Resource::Data, PREVIEW_DATA_BYTES);
+            cap(Resource::Fsize, PREVIEW_FILE_BYTES);
+            let _ = nice(crate::process::NICE);
+            if getppid() != Some(parent) {
+                return Err(Errno::SRCH.into());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg_attr(not(test), expect(unsafe_code))]
+fn apply_preview_landlock(paths: &[(std::ffi::CString, bool)]) -> std::io::Result<()> {
+    let abi = unsafe {
+        libc::syscall(
+            LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<LandlockRulesetAttr>(),
+            0usize,
+            LANDLOCK_VERSION_FLAG,
+        )
+    };
+    if abi < 1 {
+        return Ok(());
+    }
+    let attr = LandlockRulesetAttr {
+        fs: LANDLOCK_FS_RW,
+        net: if abi >= 4 { LANDLOCK_NET_ALL } else { 0 },
+    };
+    let size = if abi >= 4 {
+        size_of::<LandlockRulesetAttr>()
+    } else {
+        size_of::<u64>()
+    };
+    let fd = unsafe { libc::syscall(LANDLOCK_CREATE_RULESET, &attr, size, 0u32) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    for (cpath, writable) in paths {
+        add_landlock_path(ruleset.as_raw_fd(), cpath, *writable);
+    }
+    let restricted = unsafe { libc::syscall(LANDLOCK_RESTRICT_SELF, ruleset.as_raw_fd(), 0u32) };
+    drop(ruleset);
+    if restricted < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), expect(unsafe_code))]
+fn add_landlock_path(ruleset_fd: i32, cpath: &std::ffi::CString, writable: bool) {
+    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let is_dir = unsafe { libc::fstat(owned.as_raw_fd(), st.as_mut_ptr()) == 0 }
+        && (unsafe { st.assume_init().st_mode } & libc::S_IFMT) == libc::S_IFDIR;
+    let access = if writable {
+        LANDLOCK_FS_RW
+    } else if is_dir {
+        LANDLOCK_FS_DIR_READ
+    } else {
+        LANDLOCK_FS_FILE_READ
+    };
+    let rule = LandlockPathBeneath {
+        allowed_access: access,
+        parent_fd: owned.as_raw_fd(),
+    };
+    let _ = unsafe {
+        libc::syscall(
+            LANDLOCK_ADD_RULE,
+            ruleset_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &rule,
+            0u32,
+        )
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::store::{PluginStore, discover_in};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exec(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn script_runner_reports_stdout_toast_copy_and_stderr_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+
+        write_exec(
+            &plugins.join("greet.sh"),
+            "#!/bin/sh\n# tally.output = toast\nprintf 'Count=%s Input=%s\\n' \"$TALLY_COUNT\" \"$TALLY_INPUT\"\n",
+        );
+        write_exec(
+            &plugins.join("copy.sh"),
+            "#!/bin/sh\n# tally.output = copy\nprintf 'copied-value\\n'\n",
+        );
+        write_exec(
+            &plugins.join("fail.sh"),
+            "#!/bin/sh\necho 'line one' >&2\necho 'line two' >&2\nexit 2\n",
+        );
+
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let greet = found.iter().find(|r| r.id == "script.greet").unwrap();
+        let res = run_script(
+            greet,
+            &[PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")],
+            dir.path(),
+            Some("hello"),
+            &CancelHandle::new(),
+        )
+        .unwrap();
+        assert_eq!(res.message.as_deref(), Some("Count=2 Input=hello"));
+
+        let copy = found.iter().find(|r| r.id == "script.copy").unwrap();
+        let copied = run_script(copy, &[], dir.path(), None, &CancelHandle::new()).unwrap();
+        assert_eq!(copied.copy.as_deref(), Some("copied-value"));
+
+        let broken = found.iter().find(|r| r.id == "script.fail").unwrap();
+        let err = run_script(broken, &[], dir.path(), None, &CancelHandle::new()).unwrap_err();
+        assert_eq!(err.message, "line one");
+        assert_eq!(err.detail.as_deref(), Some("line one\nline two"));
+    }
+
+    #[test]
+    fn oneshot_plugin_streams_progress_and_handles_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        let plugin = plugins.join("example.oneshot");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            r#"
+name = "Oneshot Test"
+run = "run.py"
+
+[[actions]]
+id = "work"
+label = "Work"
+
+[[actions]]
+id = "slow"
+label = "Slow"
+"#,
+        )
+        .unwrap();
+        write_exec(
+            &plugin.join("run.py"),
+            r#"#!/usr/bin/env python3
+import json, sys, time
+req = json.loads(sys.stdin.readline())
+if req.get("action") == "work":
+    print(json.dumps({"op": "progress", "done": 1, "total": 2, "message": "step 1"}), flush=True)
+    print(json.dumps({"op": "done", "message": "all done"}), flush=True)
+elif req.get("action") == "slow":
+    time.sleep(30)
+"#,
+        );
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let rec = &found[0];
+
+        let mut progress = Vec::new();
+        let req = Request::Run {
+            action: "work".into(),
+            paths: vec!["/tmp/a".into()],
+            folder: None,
+            settings: Default::default(),
+            input: None,
+        };
+        let out = call(rec, &req, "done", &CancelHandle::new(), &mut |p| {
+            progress.push(p)
+        })
+        .unwrap();
+        assert_eq!(progress.len(), 1);
+        assert_eq!(
+            out,
+            Outcome::Done {
+                message: Some("all done".into()),
+                copy: None
+            }
+        );
+
+        let cancel = CancelHandle::new();
+        let stopper = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            stopper.cancel();
+        });
+        let slow = Request::Run {
+            action: "slow".into(),
+            paths: vec!["/tmp/a".into()],
+            folder: None,
+            settings: Default::default(),
+            input: None,
+        };
+        let started = Instant::now();
+        let err = call(rec, &slow, "done", &cancel, &mut |_| {}).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(err.cancelled);
+    }
+
+    #[test]
+    fn previewer_runs_sandboxed_and_returns_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        let plugin = plugins.join("example.preview");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            r#"
+name = "Hex Preview"
+run = "preview.py"
+
+[preview]
+extensions = ["bin"]
+output = "text"
+"#,
+        )
+        .unwrap();
+        write_exec(
+            &plugin.join("preview.py"),
+            r#"#!/usr/bin/env python3
+import json, sys
+req = json.loads(sys.stdin.readline())
+with open(req["path"], "rb") as f:
+    data = f.read(16)
+print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
+"#,
+        );
+        let sample = dir.path().join("sample.bin");
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&sample, b"\xde\xad\xbe\xef").unwrap();
+        std::fs::write(&secret, b"top-secret").unwrap();
+
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let content = run_preview(
+            &found[0],
+            &sample,
+            400,
+            300,
+            Default::default(),
+            &CancelHandle::new(),
+        )
+        .unwrap();
+        assert_eq!(content, PreviewContent::Text("deadbeef".into()));
+
+        let snoop = plugins.join("example.snoop");
+        std::fs::create_dir_all(&snoop).unwrap();
+        std::fs::write(
+            snoop.join("plugin.toml"),
+            "name = \"Snoop\"\nrun = \"snoop.py\"\n[preview]\nextensions = [\"bin\"]\noutput = \"text\"\n",
+        )
+        .unwrap();
+        write_exec(
+            &snoop.join("snoop.py"),
+            &format!(
+                "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.readline()\ntry:\n    data = open({:?}).read()\n    print(json.dumps({{\"op\": \"preview\", \"text\": data}}), flush=True)\nexcept PermissionError:\n    print(json.dumps({{\"op\": \"preview\", \"text\": \"blocked\"}}), flush=True)\n",
+                secret.display().to_string()
+            ),
+        );
+        let found2 = discover_in(&plugins, &scripts, &PluginStore::default());
+        let snooper = found2.iter().find(|r| r.id == "example.snoop").unwrap();
+        let res = run_preview(
+            snooper,
+            &sample,
+            400,
+            300,
+            Default::default(),
+            &CancelHandle::new(),
+        )
+        .unwrap();
+        assert_eq!(res, PreviewContent::Text("blocked".into()));
+    }
+}

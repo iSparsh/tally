@@ -70,6 +70,7 @@ pub fn keep_field_focused(s: &Ui, tx: &mut rune::Tx) -> bool {
                 | DialogState::ExtractTo { .. }
                 | DialogState::Password { .. }
                 | DialogState::Unlock { .. }
+                | DialogState::PluginInput { .. }
         )
     );
     let strayed = typing && tx.focused() == Some(CLOSE_KEY) && !tx.focus_visible();
@@ -529,10 +530,16 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .build(k, layer);
         }
         DialogState::OpenWith { .. } => open_with(s, cx, layer),
-        DialogState::Scripts {
+        DialogState::PluginInput {
+            input, edit, error, ..
+        } => plugin_input(s, cx, layer, input, edit, error.as_deref()),
+        DialogState::SendTo {
             paths,
-            scripts: found,
-        } => scripts(s, cx, layer, paths, found),
+            loading,
+            targets,
+            errors,
+            ..
+        } => send_to(s, cx, layer, paths, *loading, targets, errors),
         DialogState::Drop { paths, dest } => {
             let content = body().child(body_text(k, summarize(paths))).child(
                 text(format!("to {}", dest.display()))
@@ -1660,66 +1667,120 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-fn scripts(
+fn plugin_input(
+    s: &Ui,
+    cx: &mut Cx<Ui>,
+    layer: &mut Vec<El>,
+    input: &tally_core::plugins::InputDef,
+    edit: &rune::TextEdit,
+    error: Option<&str>,
+) {
+    let k = crate::view::kit_for(s, cx);
+    let field = TextInput::new(edit)
+        .width(None)
+        .label(input.label.clone())
+        .placeholder(input.placeholder.clone())
+        .on_edit(|s: &mut Ui| match &mut s.dialog {
+            Some(DialogState::PluginInput { edit, error, .. }) => {
+                *error = None;
+                edit
+            }
+            _ => stray(&mut s.stray),
+        })
+        .on_submit(|s: &mut Ui, _| crate::plugins::submit_input(s))
+        .build(k)
+        .key(FIELD_KEY)
+        .autofocus();
+    let content = body().child(checked(k, &input.label, error, field));
+    base("plugin-input", &input.title, WIDTH_NARROW)
+        .child(content)
+        .footer(confirm_footer(
+            k,
+            &input.submit,
+            ButtonVariant::Submit,
+            !edit.text.trim().is_empty(),
+            crate::plugins::submit_input,
+        ))
+        .build(k, layer);
+}
+
+fn send_to(
     s: &Ui,
     cx: &mut Cx<Ui>,
     layer: &mut Vec<El>,
     paths: &[PathBuf],
-    scripts: &[tally_core::xdg::Script],
+    loading: bool,
+    targets: &[crate::plugins::SendChoice],
+    errors: &[String],
 ) {
     let k = crate::view::kit_for(s, cx);
-    let content = if scripts.is_empty() {
-        col()
-            .w_full()
-            .h(LIST_MAX_HEIGHT / 2.0)
-            .gap(GAP_TIGHT)
-            .items_center()
-            .justify_center()
-            .child(body_text(k, "No scripts yet"))
-            .child(muted_text(k, "Add executable files to the scripts folder."))
-    } else {
-        let mut rows = col().w_full().gap(2.0);
-        for script in scripts {
-            let paths = paths.to_vec();
-            let script = script.clone();
-            let label = script.name.clone();
-            rows = rows.child(
-                ListRow::new(label.clone())
-                    .key(format!("script-{label}"))
-                    .leading(rune::icon(&lucide::FILE_CODE, APP_ICON - 4.0))
-                    .on_press(move |s: &mut Ui| {
-                        actions::run_custom_script(s, script.clone(), paths.clone());
-                        s.dialog = None;
-                    })
-                    .build(k),
-            );
-        }
-        rows.scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .max_h(LIST_MAX_HEIGHT)
-    };
-    base("scripts", "Scripts", WIDTH_WIDE)
-        .child(content)
-        .footer(
+    let mut content = body();
+    for message in errors {
+        content = content.child(error_callout(k, message));
+    }
+    if loading {
+        content = content.child(
             row()
                 .w_full()
-                .justify_between()
+                .h(84.0)
+                .gap(GAP_TIGHT)
                 .items_center()
-                .child(
-                    Button::new("Open Scripts Folder")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(actions::open_scripts_folder)
-                        .build(k)
-                        .press_scale(crate::view::PRESS_SCALE),
-                )
-                .child(
-                    Button::new("Close")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(close)
-                        .build(k)
-                        .press_scale(crate::view::PRESS_SCALE),
-                ),
-        )
+                .justify_center()
+                .child(rune_kit::Loader::new().size(16.0).build(k))
+                .child(muted_text(k, "Finding destinations…")),
+        );
+    } else if targets.is_empty() {
+        content = content.child(
+            col()
+                .w_full()
+                .h(84.0)
+                .gap(GAP_TIGHT)
+                .items_center()
+                .justify_center()
+                .child(body_text(k, "No destinations available"))
+                .child(muted_text(k, "Make sure the receiving device is ready.")),
+        );
+    } else {
+        let mut rows = col().w_full().gap(2.0);
+        for choice in targets {
+            let plugin_id = choice.plugin_id.clone();
+            let target_id = choice.target.id.clone();
+            let target_label = choice.target.label.clone();
+            let paths = paths.to_vec();
+            let detail = if choice.target.detail.is_empty() {
+                choice.provider_label.clone()
+            } else {
+                format!("{} · {}", choice.provider_label, choice.target.detail)
+            };
+            let mut item = ListRow::new(choice.target.label.clone())
+                .key(format!("send-{}-{}", choice.plugin_id, choice.target.id))
+                .description(detail)
+                .leading(rune::icon(choice.icon, APP_ICON - 6.0));
+            if choice.target.ready {
+                item = item.on_press(move |s: &mut Ui| {
+                    s.dialog = None;
+                    crate::plugins::send_to_target(
+                        s,
+                        plugin_id.clone(),
+                        target_id.clone(),
+                        target_label.clone(),
+                        paths.clone(),
+                    );
+                });
+            } else {
+                item = item.disabled(true);
+            }
+            rows = rows.child(item.build(k));
+        }
+        content = content.child(
+            rows.scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .max_h(LIST_MAX_HEIGHT),
+        );
+    }
+    base("send-to", "Send to", WIDTH_WIDE)
+        .child(content)
+        .footer(footer(vec![cancel_button(k)]))
         .build(k, layer);
 }

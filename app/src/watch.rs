@@ -168,12 +168,16 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let mut folders = Vec::new();
     let mut seen = HashSet::new();
     let settings = tally_core::config::Config::path();
-    let kept = [&bookmarks, &settings];
+    let plugins_state = tally_core::plugins::state_path();
+    let plugins_dir = tally_core::plugins::plugins_dir();
+    let scripts_dir = tally_core::plugins::scripts_dir();
+    let kept = [&bookmarks, &settings, &plugins_state];
     paths.extend(
         kept.into_iter()
             .filter_map(|file| file.parent())
             .map(PathBuf::from),
     );
+    paths.extend(s.services.plugins().watched_dirs());
     let mut add_folder = |id: u64, path: PathBuf, is_recent: bool, loading: bool| {
         if let Some(parent) = path.parent() {
             paths.insert(parent.to_owned());
@@ -225,6 +229,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let mut all = changes.events.is_full();
     let mut pins = false;
     let mut edited = false;
+    let mut plugins_changed = false;
     let mut recents = false;
     let mut moved = Vec::new();
     for result in changes.events.try_iter().take(LIMIT) {
@@ -244,6 +249,9 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             }
             pins |= path == bookmarks;
             edited |= path == settings;
+            plugins_changed |= path == plugins_state
+                || path.starts_with(&plugins_dir)
+                || path.starts_with(&scripts_dir);
             recents |= path == recent;
             if let Some(dir) = path.parent() {
                 if rearm && let Some(outer) = dir.parent() {
@@ -261,6 +269,9 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     }
     if edited || all {
         s.services.reread_config();
+    }
+    if plugins_changed || all {
+        s.services.refresh_plugins();
     }
     let mut late = std::mem::take(&mut changes.late);
     let mut stale = Vec::new();

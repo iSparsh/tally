@@ -38,6 +38,7 @@ mod operations_ui;
 #[path = "../../crates/tally-core/tests/own_home/mod.rs"]
 mod own_home;
 mod palette;
+mod plugins;
 mod portal;
 mod preview;
 mod row_key;
@@ -110,6 +111,24 @@ fn main() {
         }
         if failed {
             std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "plugin")
+        && args.get(pos + 1).map(String::as_str) == Some("validate")
+    {
+        let Some(path) = args.get(pos + 2).map(PathBuf::from) else {
+            eprintln!("missing plugin path");
+            std::process::exit(2);
+        };
+        match tally_core::plugins::validate_path(&path) {
+            Ok(manifest) => {
+                println!("{}: ok ({})", path.display(), manifest.id);
+            }
+            Err(error) => {
+                eprintln!("{}: {error:#}", path.display());
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -347,6 +366,7 @@ fn print_help() {
            tally --apply-window <json>\n\
            tally --ipc-json <json>\n\
            tally config validate [FILE]\n\
+           tally plugin validate <PATH>\n\
            tally --portal-only\n\n\
          FLAGS:\n\
            -n, --new-window   Open PATH in a new window\n\

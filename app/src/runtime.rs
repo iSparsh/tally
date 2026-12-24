@@ -42,6 +42,7 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     }
     s.services.follow_volumes();
     s.services.refresh_places();
+    s.services.refresh_plugins();
     s.services.background(crate::browser::learn_user_dirs);
     if s.chooser_request.is_none() {
         actions::ensure_folder_tree(s);

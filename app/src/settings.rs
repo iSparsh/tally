@@ -6,8 +6,8 @@ use rune::{
     row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, ColorPicker, ControlSize, Hsv, IconButton, IconButtonVariant, Kit,
-    Placement, Popover, ScrollBar, SegmentedControl, ShortcutRecorderState, Slider, Switch,
+    Button, ButtonVariant, Callout, ColorPicker, ControlSize, Hsv, IconButton, IconButtonVariant,
+    Kit, Placement, Popover, ScrollBar, SegmentedControl, ShortcutRecorderState, Slider, Switch,
     TextInput, headless, shortcut_rejection_message,
 };
 
@@ -68,6 +68,12 @@ fn description_style(k: &Kit) -> TextStyle {
     k.ty.ui.lh(18.0)
 }
 
+pub const PLUGINS_TAB: usize = 8;
+#[cfg(test)]
+pub const ADVANCED_TAB: usize = 9;
+const PERMISSIONS_NOTE: &str = "Plugins run with your permissions.";
+const SANDBOX_NOTE: &str = "Previewers run in a restricted sandbox.";
+
 pub struct AccentPick {
     hsv: Hsv,
     hex: TextEdit,
@@ -84,17 +90,49 @@ pub struct SettingsState {
     pub saved_at: HashMap<String, std::time::Instant>,
     pub highlight: Option<(String, std::time::Instant)>,
     pub restore_armed: Option<std::time::Instant>,
+    pub plugin_detail: Option<String>,
+    pub plugin_fields: HashMap<(String, String), TextEdit>,
+    pub remove_armed: Option<(String, std::time::Instant)>,
 }
 
 impl SettingsState {
     pub fn new() -> SettingsState {
-        let config = Services::global().config();
+        let services = Services::global();
+        let config = services.config();
         let mut recorders = HashMap::new();
         for command in actions::COMMANDS {
             recorders.insert(
                 command.id.to_owned(),
                 ShortcutRecorderState::new(effective_shortcut(&config, command)),
             );
+        }
+        let mut plugin_fields = HashMap::new();
+        {
+            let catalog = services.plugins();
+            for action in catalog.all_enabled_actions() {
+                let bound = config
+                    .keybinds
+                    .get(&action.full_id)
+                    .and_then(|list| list.first())
+                    .and_then(|s| s.parse().ok());
+                recorders.insert(action.full_id, ShortcutRecorderState::new(bound));
+            }
+            for record in &catalog.records {
+                let Some(manifest) = &record.manifest else {
+                    continue;
+                };
+                let values = record.settings_for(&catalog.store);
+                for def in &manifest.settings {
+                    if matches!(def.kind, tally_core::plugins::SettingKind::String { .. }) {
+                        let initial = values
+                            .get(&def.key)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        plugin_fields
+                            .insert((record.id.clone(), def.key.clone()), TextEdit::new(initial));
+                    }
+                }
+            }
         }
         SettingsState {
             accent: None,
@@ -107,6 +145,9 @@ impl SettingsState {
             saved_at: HashMap::new(),
             highlight: None,
             restore_armed: None,
+            plugin_detail: None,
+            plugin_fields,
+            remove_armed: None,
         }
     }
 }
@@ -122,6 +163,7 @@ pub const TABS: &[(&str, &str)] = &[
     ("Thumbnails", "Previews and cache"),
     ("File Picker", "Open and save windows"),
     ("Keyboard Shortcuts", "Keys for every command"),
+    ("Plugins", "Scripts and extensions"),
     ("Advanced", "Scripting and logs"),
 ];
 
@@ -134,6 +176,7 @@ pub const TAB_ICONS: &[&rune::Icon] = &[
     &lucide::IMAGE,
     &lucide::FOLDER_OPEN,
     &lucide::KEYBOARD,
+    &lucide::PLUG,
     &lucide::SLIDERS_HORIZONTAL,
 ];
 
@@ -309,10 +352,15 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
             .on_press(move |s: &mut Ui| {
                 if let Some(state) = &mut s.settings {
                     state.tab = index;
+                    state.plugin_detail = None;
+                    state.remove_armed = None;
                     if !state.search.text.is_empty() {
                         state.search.replace_text("");
                         state.search.focused = false;
                     }
+                }
+                if index == PLUGINS_TAB {
+                    s.services.refresh_plugins();
                 }
             })
             .child(rune::icon(TAB_ICONS[index], 16.0).color(if active {
@@ -557,6 +605,7 @@ fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState
         5 => thumbnails(s, k, query),
         6 => chooser(s, k, query),
         7 => keybinds(s, k, query, settings),
+        PLUGINS_TAB => plugins_tab(s, k, query, settings),
         _ => advanced(s, k, query),
     }
 }
@@ -1815,7 +1864,660 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
                 .child(control),
         );
     }
+    let plugin_actions = s.services.plugins().all_enabled_actions();
+    if !plugin_actions.is_empty() {
+        p.section("Plugins");
+        for action in plugin_actions {
+            let Some(recorder) = settings.recorders.get(&action.full_id) else {
+                continue;
+            };
+            let owner = settings.conflict_owner.get(&action.full_id).cloned();
+            let change_id = action.full_id.clone();
+            let access_id = action.full_id.clone();
+            let labels = recorder.keycaps();
+            let face = if recorder.is_recording() && recorder.refused().is_none() {
+                crate::keycaps::listening(
+                    k,
+                    format!("keys-{}", action.full_id),
+                    "Press shortcut",
+                    &labels,
+                )
+            } else if labels.is_empty() {
+                crate::keycaps::placeholder(k, "Off")
+            } else {
+                crate::keycaps::tray(
+                    k,
+                    format!("keys-{}", action.full_id),
+                    crate::keycaps::KeySize::Small,
+                    &labels,
+                )
+            };
+            let visual = row()
+                .key(format!("shortcut-{}", action.full_id))
+                .role("button")
+                .label(action.label.clone())
+                .focus_on_press()
+                .radius(crate::keycaps::tray_radius(k))
+                .cursor(rune::Cursor::Pointer)
+                .focus_ring(1.5, 2.0, k.c.border_focus)
+                .child(face);
+            let recorder_el = headless::ShortcutRecorder::new(
+                format!("shortcut-{}", action.full_id),
+                recorder,
+                visual,
+                move |s: &mut Ui| {
+                    s.settings
+                        .as_mut()
+                        .and_then(|settings| settings.recorders.get_mut(&access_id))
+                        .unwrap_or(&mut s.stray_recorder)
+                },
+            )
+            .label(action.label.clone())
+            .allow_unmodified(true)
+            .on_change(move |s: &mut Ui, next, _tx| assign_shortcut(s, &change_id, next))
+            .build();
+            let saved = settings
+                .saved_at
+                .get(&action.full_id)
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1400));
+            let mut control = row().items_center().gap(4.0).child(recorder_el);
+            if saved {
+                control = control.child(rune::icon(&lucide::CHECK, 16.0).color(k.c.success.fg));
+            }
+            if let Some(rejection) = recorder.rejection() {
+                let copy = match (&owner, recorder.refused()) {
+                    (Some(owner), Some(chord)) => {
+                        format!("{} is used by {}.", chord.keycaps().join(" "), owner)
+                    }
+                    _ => shortcut_rejection_message(rejection, recorder.refused()),
+                };
+                control = control.child(crate::keycaps::rejection_alert(k, copy));
+            }
+            p.custom(
+                &action.label,
+                &action.plugin_name,
+                row()
+                    .w_full()
+                    .min_h(ROW_MIN_H)
+                    .px(ROW_PX)
+                    .py(ROW_PY)
+                    .gap(ROW_GAP)
+                    .items_center()
+                    .child(row_text(k, &action.label, &action.plugin_name))
+                    .child(control),
+            );
+        }
+    }
     p.finish()
+}
+
+fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
+    if query.is_empty()
+        && let Some(id) = settings.plugin_detail.as_deref()
+    {
+        return plugin_detail_page(s, k, settings, id);
+    }
+    let catalog = s.services.plugins();
+    let mut p = Panel::new(k, query);
+
+    p.section("Folder");
+    p.custom(
+        "Plugins folder",
+        PERMISSIONS_NOTE,
+        row()
+            .w_full()
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .gap(ROW_GAP)
+            .items_center()
+            .child(row_text(k, "Plugins folder", PERMISSIONS_NOTE))
+            .child(
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        IconButton::new(&lucide::REFRESH_CW)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .help("Reload plugins")
+                            .on_press(|s: &mut Ui| s.services.refresh_plugins())
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
+                    )
+                    .child(
+                        Button::new("Open Folder")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(crate::plugins::open_plugins_folder)
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
+                    ),
+            ),
+    );
+
+    if catalog.records.is_empty() {
+        p.section("Installed");
+        p.custom(
+            "No plugins yet",
+            "Drop a script or plugin folder into the plugins folder.",
+            col()
+                .w_full()
+                .px(ROW_PX)
+                .py(18.0)
+                .gap(4.0)
+                .items_center()
+                .child(
+                    text("No plugins yet")
+                        .font(title_style(k))
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text("Drop a script or plugin folder into the plugins folder.")
+                        .font(description_style(k))
+                        .color(k.c.text_muted),
+                ),
+        );
+        return p.finish();
+    }
+
+    p.section("Installed");
+    for record in &catalog.records {
+        let error = catalog.row_error(record).map(str::to_owned);
+        let subtitle = error.clone().unwrap_or_else(|| {
+            record
+                .manifest
+                .as_ref()
+                .map(|m| m.description.clone())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| {
+                    if record.source.is_script() {
+                        "Script".to_owned()
+                    } else {
+                        String::new()
+                    }
+                })
+        });
+        let icon = crate::plugins::icon_for(
+            record.manifest.as_ref().and_then(|m| m.icon.as_deref()),
+            record.source.is_script(),
+        );
+        let open_id = record.id.clone();
+        let toggle_id = record.id.clone();
+        let enabled = record.enabled && record.problem.is_none();
+        let disabled_switch = record.problem.is_some();
+        let has_error = error.is_some();
+        let label_col = col()
+            .gap(2.0)
+            .grow(1.0)
+            .min_w(ROW_LABEL_MIN)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut Ui| {
+                if let Some(state) = s.settings.as_mut() {
+                    state.plugin_detail = Some(open_id.clone());
+                    state.remove_armed = None;
+                }
+            })
+            .child(
+                text(record.name.clone())
+                    .font(title_style(k))
+                    .color(k.c.text_base)
+                    .wrap(),
+            )
+            .children((!subtitle.is_empty()).then(|| {
+                text(subtitle.clone())
+                    .font(description_style(k))
+                    .color(if has_error {
+                        k.c.danger.fg
+                    } else {
+                        k.c.text_muted
+                    })
+                    .max_lines(2)
+            }));
+        let switch = Switch::new(enabled)
+            .label(record.name.clone())
+            .hide_label()
+            .disabled(disabled_switch)
+            .on_toggle(move |s: &mut Ui| {
+                s.services.set_plugin_enabled(&toggle_id, !enabled);
+            })
+            .build(k);
+        let chevron_id = record.id.clone();
+        let row_el = row()
+            .key(format!("plugin-row-{}", record.id))
+            .w_full()
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .gap(12.0)
+            .items_center()
+            .child(rune::icon(icon, ROW_ICON).color(if has_error {
+                k.c.danger.icon
+            } else {
+                k.c.icon_muted
+            }))
+            .child(label_col)
+            .child(switch)
+            .child(
+                IconButton::new(&lucide::CHEVRON_RIGHT)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help(format!("Open {}", record.name))
+                    .on_press(move |s: &mut Ui| {
+                        if let Some(state) = s.settings.as_mut() {
+                            state.plugin_detail = Some(chevron_id.clone());
+                            state.remove_armed = None;
+                        }
+                    })
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE),
+            );
+        p.custom(&record.name, &subtitle, row_el);
+    }
+    p.finish()
+}
+
+fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Option<El> {
+    let catalog = s.services.plugins();
+    let Some(record) = catalog.record(id) else {
+        return Some(
+            col().w_full().gap(12.0).child(
+                Button::new("Back to Plugins")
+                    .variant(ButtonVariant::GhostMuted)
+                    .icon(&lucide::CHEVRON_LEFT)
+                    .on_press(|s: &mut Ui| {
+                        if let Some(state) = s.settings.as_mut() {
+                            state.plugin_detail = None;
+                        }
+                    })
+                    .build(k),
+            ),
+        );
+    };
+    let error = catalog.row_error(record).map(str::to_owned);
+    let enabled = record.enabled && record.problem.is_none();
+    let toggle_id = record.id.clone();
+
+    let mut out = col().w_full().gap(12.0);
+    let mut header = row().w_full().items_center().gap(8.0).child(
+        Button::new("Plugins")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .icon(&lucide::CHEVRON_LEFT)
+            .on_press(|s: &mut Ui| {
+                if let Some(state) = s.settings.as_mut() {
+                    state.plugin_detail = None;
+                    state.remove_armed = None;
+                }
+            })
+            .build(k)
+            .press_scale(crate::view::PRESS_SCALE),
+    );
+    header = header.child(el().grow(1.0)).child(
+        Switch::new(enabled)
+            .label(record.name.clone())
+            .hide_label()
+            .disabled(record.problem.is_some())
+            .on_toggle(move |s: &mut Ui| {
+                s.services.set_plugin_enabled(&toggle_id, !enabled);
+            })
+            .build(k),
+    );
+    out = out.child(header);
+
+    let mut summary = col().w_full().px(ROW_PX).gap(4.0).child(
+        text(record.name.clone())
+            .font(k.ty.body_medium)
+            .color(k.c.text_base),
+    );
+    if let Some(manifest) = &record.manifest {
+        let meta_parts: Vec<&str> = [manifest.version.as_str(), manifest.author.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect();
+        if !meta_parts.is_empty() {
+            summary = summary.child(
+                text(meta_parts.join(" · "))
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted),
+            );
+        }
+        if !manifest.description.is_empty() {
+            summary = summary.child(
+                text(manifest.description.clone())
+                    .font(description_style(k))
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        }
+    }
+    out = out.child(summary);
+
+    if let Some(message) = error {
+        out = out.child(Callout::danger().description(message).build(k));
+    }
+
+    let mut p = Panel::new(k, "");
+    if let Some(manifest) = &record.manifest
+        && !manifest.settings.is_empty()
+    {
+        let values = record.settings_for(&catalog.store);
+        p.section("Settings");
+        for def in &manifest.settings {
+            let pid = record.id.clone();
+            let key = def.key.clone();
+            match &def.kind {
+                tally_core::plugins::SettingKind::Bool { default } => {
+                    let current = match values.get(&def.key) {
+                        Some(tally_core::plugins::SettingValue::Bool(v)) => *v,
+                        _ => *default,
+                    };
+                    p.custom(
+                        &def.label,
+                        &def.hint,
+                        row()
+                            .w_full()
+                            .min_h(ROW_MIN_H)
+                            .px(ROW_PX)
+                            .py(ROW_PY)
+                            .gap(ROW_GAP)
+                            .items_center()
+                            .child(row_text(k, &def.label, &def.hint))
+                            .child(
+                                Switch::new(current)
+                                    .label(def.label.clone())
+                                    .hide_label()
+                                    .disabled(!enabled)
+                                    .on_toggle(move |s: &mut Ui| {
+                                        s.services.set_plugin_setting(
+                                            &pid,
+                                            &key,
+                                            tally_core::plugins::SettingValue::Bool(!current),
+                                        );
+                                    })
+                                    .build(k),
+                            ),
+                    );
+                }
+                tally_core::plugins::SettingKind::Int {
+                    min,
+                    max,
+                    step,
+                    default,
+                    unit,
+                } => {
+                    let current = match values.get(&def.key) {
+                        Some(tally_core::plugins::SettingValue::Int(v)) => *v,
+                        _ => *default,
+                    };
+                    let step = *step;
+                    let min_i = *min;
+                    let max_i = *max;
+                    let slider_key = format!("plugin-setting-{}-{}", record.id, def.key);
+                    let display = if unit.is_empty() {
+                        format!("{current}")
+                    } else if unit.starts_with('%') {
+                        format!("{current}{unit}")
+                    } else {
+                        format!("{current} {unit}")
+                    };
+                    p.custom(
+                        &def.label,
+                        &def.hint,
+                        row()
+                            .w_full()
+                            .min_h(ROW_MIN_H)
+                            .px(ROW_PX)
+                            .py(ROW_PY)
+                            .gap(ROW_GAP)
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                row_text(k, &def.label, &def.hint)
+                                    .w(ROW_LABEL_MIN)
+                                    .min_w(ROW_LABEL_MIN),
+                            )
+                            .child(
+                                row()
+                                    .gap(ROW_GAP)
+                                    .grow(1.0)
+                                    .justify_end()
+                                    .items_center()
+                                    .child(
+                                        row().w(64.0).justify_end().child(
+                                            text(display.clone())
+                                                .font(description_style(k).features("'tnum' 1"))
+                                                .color(k.c.text_muted),
+                                        ),
+                                    )
+                                    .child(
+                                        Slider::new(slider_key, current as f32)
+                                            .label(def.label.clone())
+                                            .hide_label()
+                                            .range(min_i as f32..=max_i as f32)
+                                            .width(160.0)
+                                            .value_text(display.clone())
+                                            .disabled(!enabled)
+                                            .on_change(move |s: &mut Ui, val, _| {
+                                                let clamped =
+                                                    tally_core::plugins::manifest::clamp_int(
+                                                        val.round() as i64,
+                                                        min_i,
+                                                        max_i,
+                                                        step,
+                                                    );
+                                                s.services.set_plugin_setting(
+                                                    &pid,
+                                                    &key,
+                                                    tally_core::plugins::SettingValue::Int(clamped),
+                                                );
+                                            })
+                                            .build(k),
+                                    ),
+                            ),
+                    );
+                }
+                tally_core::plugins::SettingKind::String { placeholder, .. } => {
+                    let edit_key = (record.id.clone(), def.key.clone());
+                    let fallback = TextEdit::new(
+                        values
+                            .get(&def.key)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default(),
+                    );
+                    let edit_ref = settings.plugin_fields.get(&edit_key).unwrap_or(&fallback);
+                    let edit_id = edit_key.clone();
+                    let submit_pid = pid.clone();
+                    let submit_key = key.clone();
+                    let blur_pid = pid.clone();
+                    let blur_key = key.clone();
+                    p.field(
+                        &def.label,
+                        &def.hint,
+                        TextInput::new(edit_ref)
+                            .width(None)
+                            .label(def.label.clone())
+                            .placeholder(placeholder.clone())
+                            .disabled(!enabled)
+                            .on_edit(move |s: &mut Ui| {
+                                match s
+                                    .settings
+                                    .as_mut()
+                                    .and_then(|st| st.plugin_fields.get_mut(&edit_id))
+                                {
+                                    Some(field) => field,
+                                    None => stray(&mut s.stray),
+                                }
+                            })
+                            .on_submit(move |s: &mut Ui, _| {
+                                commit_plugin_string(s, &submit_pid, &submit_key)
+                            })
+                            .on_blur(move |s: &mut Ui, _| {
+                                commit_plugin_string(s, &blur_pid, &blur_key)
+                            })
+                            .build(k),
+                    );
+                }
+                tally_core::plugins::SettingKind::Choice { options, default } => {
+                    let current = values
+                        .get(&def.key)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(default);
+                    let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+                    let chosen = options.iter().position(|o| o.value == current);
+                    let opt_values: Vec<String> = options.iter().map(|o| o.value.clone()).collect();
+                    p.choice(
+                        &def.label,
+                        &def.hint,
+                        SegmentedControl::new(&labels, chosen)
+                            .fit()
+                            .on_pick(move |s: &mut Ui, index, _| {
+                                if !enabled {
+                                    return;
+                                }
+                                if let Some(val) = opt_values.get(index) {
+                                    s.services.set_plugin_setting(
+                                        &pid,
+                                        &key,
+                                        tally_core::plugins::SettingValue::String(val.clone()),
+                                    );
+                                }
+                            })
+                            .build(segment_kit(k)),
+                    );
+                }
+            }
+        }
+    }
+
+    p.section("Details");
+    let preview_only = record
+        .manifest
+        .as_ref()
+        .is_some_and(|m| m.preview.is_some() && m.actions.is_empty() && m.send.is_none());
+    let access_lines = record
+        .manifest
+        .as_ref()
+        .map(|m| tally_core::plugins::access_descriptions(&m.access))
+        .unwrap_or_default();
+    let perm_copy = if preview_only {
+        SANDBOX_NOTE.to_owned()
+    } else if access_lines.is_empty() {
+        PERMISSIONS_NOTE.to_owned()
+    } else {
+        format!("{} {}", access_lines.join(" "), PERMISSIONS_NOTE)
+    };
+    p.custom(
+        "Permissions",
+        &perm_copy,
+        row()
+            .w_full()
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .items_center()
+            .child(row_text(k, "Permissions", &perm_copy)),
+    );
+
+    let folder_to_open = record.source.root().to_path_buf();
+    let shown = crate::diagnostics::shown_path(record.source.path());
+    p.action(
+        "Location",
+        &shown,
+        Button::new("Open Folder").on_press(move |s: &mut Ui| {
+            s.dialog = None;
+            s.settings = None;
+            s.add_tabs(
+                [tally_core::location::Location::local(
+                    folder_to_open.clone(),
+                )],
+                true,
+            );
+        }),
+    );
+
+    let armed = settings
+        .remove_armed
+        .as_ref()
+        .is_some_and(|(armed_id, at)| armed_id == &record.id && at.elapsed() < RESTORE_CONFIRM);
+    let remove_id = record.id.clone();
+    let remove_btn = Button::new(if armed { "Confirm remove" } else { "Remove" })
+        .variant(if armed {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Neutral
+        })
+        .on_press(move |s: &mut Ui| remove_plugin_button(s, &remove_id, armed))
+        .build(k)
+        .press_scale(crate::view::PRESS_SCALE);
+    let remove_btn = if armed {
+        remove_btn.no_press_on_return()
+    } else {
+        remove_btn
+    };
+    p.custom(
+        "Remove plugin",
+        "Deletes this plugin and its saved settings.",
+        row()
+            .w_full()
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .gap(ROW_GAP)
+            .items_center()
+            .child(row_text(
+                k,
+                "Remove plugin",
+                "Deletes this plugin and its saved settings.",
+            ))
+            .child(remove_btn),
+    );
+
+    if let Some(panel) = p.finish() {
+        out = out.child(panel);
+    }
+    Some(out)
+}
+
+fn commit_plugin_string(s: &mut Ui, plugin_id: &str, key: &str) {
+    let value = s
+        .settings
+        .as_ref()
+        .and_then(|st| {
+            st.plugin_fields
+                .get(&(plugin_id.to_owned(), key.to_owned()))
+        })
+        .map(|edit| edit.text.clone())
+        .unwrap_or_default();
+    s.services.set_plugin_setting(
+        plugin_id,
+        key,
+        tally_core::plugins::SettingValue::String(value),
+    );
+}
+
+fn remove_plugin_button(s: &mut Ui, id: &str, armed: bool) {
+    if armed {
+        if let Some(state) = s.settings.as_mut() {
+            state.remove_armed = None;
+        }
+        match s.services.remove_plugin(id) {
+            Ok(()) => {
+                if let Some(state) = s.settings.as_mut() {
+                    state.plugin_detail = None;
+                }
+            }
+            Err(error) => {
+                actions::error_toast(
+                    s,
+                    crate::diagnostics::ErrorReport::new(
+                        "Could not remove plugin",
+                        error.to_string(),
+                    ),
+                );
+            }
+        }
+    } else if let Some(state) = s.settings.as_mut() {
+        state.remove_armed = Some((id.to_owned(), std::time::Instant::now()));
+    }
 }
 
 fn advanced(s: &Ui, k: &Kit, query: &str) -> Option<El> {
@@ -2109,6 +2811,16 @@ pub fn command_keycaps(config: &Config, command: &actions::Command) -> Vec<Strin
         .unwrap_or_default()
 }
 
+pub fn id_keycaps(config: &Config, id: &str) -> Vec<String> {
+    config
+        .keybinds
+        .get(id)
+        .and_then(|bindings| bindings.first())
+        .and_then(|value| value.parse::<Shortcut>().ok())
+        .map(|shortcut| shortcut.keycaps())
+        .unwrap_or_default()
+}
+
 fn effective_shortcut(config: &Config, command: &actions::Command) -> Option<Shortcut> {
     match config.keybinds.get(command.id) {
         Some(bindings) => bindings.first().and_then(|value| value.parse().ok()),
@@ -2134,11 +2846,7 @@ fn default_shortcut(command: &actions::Command) -> Option<Shortcut> {
     }
 }
 
-fn assign_shortcut(
-    ui: &mut Ui,
-    id: &'static str,
-    next: Option<&Shortcut>,
-) -> Result<(), ShortcutError> {
+fn assign_shortcut(ui: &mut Ui, id: &str, next: Option<&Shortcut>) -> Result<(), ShortcutError> {
     let next = next.cloned();
     let config = ui.services.config();
     if let Some(shortcut) = &next {
@@ -2155,22 +2863,58 @@ fn assign_shortcut(
                 return Err(ShortcutError::Conflict);
             }
         }
+        let plugin_actions = ui.services.plugins().all_enabled_actions();
+        for action in plugin_actions {
+            if action.full_id == id {
+                continue;
+            }
+            let bound = config
+                .keybinds
+                .get(&action.full_id)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|v| v.parse::<Shortcut>().ok())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if bound.contains(shortcut) {
+                if let Some(state) = ui.settings.as_mut() {
+                    state
+                        .conflict_owner
+                        .insert(id.to_owned(), action.label.clone());
+                }
+                return Err(ShortcutError::Conflict);
+            }
+        }
     }
-    let Some(command) = actions::COMMANDS.iter().find(|command| command.id == id) else {
+    let default = actions::COMMANDS
+        .iter()
+        .find(|command| command.id == id)
+        .and_then(default_shortcut);
+    let is_builtin = actions::COMMANDS.iter().any(|command| command.id == id);
+    let is_plugin = ui
+        .services
+        .plugins()
+        .all_enabled_actions()
+        .iter()
+        .any(|action| action.full_id == id);
+    if !is_builtin && !is_plugin {
         return Err(ShortcutError::InvalidAccelerator(id.to_owned()));
-    };
-    let default = default_shortcut(command);
+    }
+    let owned_id = id.to_owned();
     ui.services.update_config(move |config| match &next {
         None => {
-            config.keybinds.insert(id.to_owned(), Vec::new());
+            if is_builtin {
+                config.keybinds.insert(owned_id, Vec::new());
+            } else {
+                config.keybinds.remove(&owned_id);
+            }
         }
-        Some(shortcut) if Some(shortcut) == default.as_ref() => {
-            config.keybinds.remove(id);
+        Some(shortcut) if is_builtin && Some(shortcut) == default.as_ref() => {
+            config.keybinds.remove(&owned_id);
         }
         Some(shortcut) => {
-            config
-                .keybinds
-                .insert(id.to_owned(), vec![shortcut.to_string()]);
+            config.keybinds.insert(owned_id, vec![shortcut.to_string()]);
         }
     });
     if let Some(state) = ui.settings.as_mut() {
