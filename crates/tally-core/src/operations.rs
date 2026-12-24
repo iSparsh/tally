@@ -2412,6 +2412,20 @@ fn case_alias(from: &Path, to: &Path) -> Result<bool> {
     Ok(true)
 }
 
+#[derive(Debug)]
+pub struct Refused {
+    pub path: PathBuf,
+    reason: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 pub fn batch_rename(pairs: &[(PathBuf, PathBuf)], ctx: &OpContext) -> Result<OpReport> {
     use crate::safe_fs::{random_token, rename_new};
     let complete = || OpReport {
@@ -2433,15 +2447,23 @@ pub fn batch_rename(pairs: &[(PathBuf, PathBuf)], ctx: &OpContext) -> Result<OpR
         bail!("duplicate source name");
     }
     for (from, to) in pairs {
+        let refused = |reason: String| Refused {
+            path: from.clone(),
+            reason,
+        };
         if is_remote(from) || is_remote(to) {
-            bail!("batch renaming requires local files");
+            bail!(refused("batch renaming requires local files".into()));
         }
         if from.parent() != to.parent() || to.file_name().is_none() || !targets.insert(to) {
-            bail!("invalid or duplicate name: {}", to.display());
+            bail!(refused(format!(
+                "invalid or duplicate name: {}",
+                to.display()
+            )));
         }
-        from.symlink_metadata()?;
+        from.symlink_metadata()
+            .map_err(|e| refused(e.to_string()))?;
         if !sources.contains(to) && to.symlink_metadata().is_ok() && !case_alias(from, to)? {
-            bail!("{} already exists", to.display());
+            bail!(refused(format!("{} already exists", to.display())));
         }
     }
     let mut staged = Vec::new();

@@ -67,7 +67,7 @@ pub fn drag_item(paths: &[PathBuf]) -> rune::DragItem {
 
 pub fn copy(s: &mut Ui, cut: bool, tx: &mut Tx) {
     let selected = s.pane().selection.clone();
-    if selected.is_empty() {
+    if selected.is_empty() || (cut && crate::actions::refused_in_archive(s)) {
         return;
     }
     if selected.len() <= COPY_IN_PLACE {

@@ -288,18 +288,21 @@ fn folder_drop(e: El, pane_id: u64, target: PathBuf) -> El {
 
 fn background_drop(e: El, pane_id: u64, current: Option<PathBuf>) -> El {
     let feedback = current.clone();
-    e.on_drop_files(move |s: &mut Ui, files, tx| actions::drop_files(s, pane_id, None, files, tx))
-        .accepts_drag(move |_: &Ui, paths| {
-            let Some(current) = &current else {
-                return true;
-            };
-            !actions::holds_itself(current, paths)
-                && !paths.iter().all(|p| p.parent() == Some(current.as_path()))
-        })
-        .drop_feedback(move |s: &Ui, info| match &feedback {
-            Some(dest) => actions::drop_feedback(s, dest, info),
-            None => DropFeedback::none(),
-        })
+    let target = current.clone();
+    e.on_drop_files(move |s: &mut Ui, files, tx| {
+        actions::drop_files(s, pane_id, target.clone(), files, tx)
+    })
+    .accepts_drag(move |_: &Ui, paths| {
+        let Some(current) = &current else {
+            return true;
+        };
+        !actions::holds_itself(current, paths)
+            && !paths.iter().all(|p| p.parent() == Some(current.as_path()))
+    })
+    .drop_feedback(move |s: &Ui, info| match &feedback {
+        Some(dest) => actions::drop_feedback(s, dest, info),
+        None => DropFeedback::none(),
+    })
 }
 
 fn selection_lit(s: &Ui, focused: bool) -> bool {
@@ -394,15 +397,20 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
             draft_row(s, inline, k, icon_size, height)
         }
     });
-    crate::view::landing(col(), pane)
+    let area = crate::view::landing(col(), pane)
         .key(format!("browser-{pane_id}"))
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(k.c.bg_base)
-        .on_drop_files(move |s: &mut Ui, files, tx| {
+        .fill(k.c.bg_base);
+    let browser = if matches!(pane.layout(), ViewMode::Miller) {
+        area
+    } else {
+        area.on_drop_files(move |s: &mut Ui, files, tx| {
             actions::drop_files(s, pane_id, None, files, tx)
         })
+    };
+    browser
         .child(archive)
         .child(header)
         .child(draft)
@@ -1658,29 +1666,25 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
             if active {
                 pane.show_lines(viewport[1], height);
             }
-            let scroll = background_drop(
-                col()
-                    .key(scroll_key.clone())
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .on_secondary_press(move |s: &mut Ui, point, _| {
-                        actions::context_for(s, pane_id, None, point)
-                    })
-                    .on_wheel(move |s: &mut Ui, ev, _| {
-                        if ev.mods.cmd || ev.mods.ctrl {
-                            actions::zoom(s, wheel_zoom(ev.dy));
-                            true
-                        } else {
-                            false
-                        }
-                    }),
-                pane_id,
-                location.transfer_destination(),
-            );
+            let scroll = col()
+                .key(scroll_key.clone())
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .on_secondary_press(move |s: &mut Ui, point, _| {
+                    actions::context_for(s, pane_id, None, point)
+                })
+                .on_wheel(move |s: &mut Ui, ev, _| {
+                    if ev.mods.cmd || ev.mods.ctrl {
+                        actions::zoom(s, wheel_zoom(ev.dy));
+                        true
+                    } else {
+                        false
+                    }
+                });
             if active {
                 marquee::attach(
                     scroll,
@@ -1700,7 +1704,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
             }
         };
         let last = index + 1 == count;
-        let frame = col()
+        let frame = background_drop(col(), pane_id, location.transfer_destination())
             .key(format!("miller-{}-{index}", pane.id))
             .w(width)
             .h_full()

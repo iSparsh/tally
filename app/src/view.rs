@@ -827,6 +827,7 @@ fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     for entry in s.toasts.entries() {
         let id = entry.id;
         let mut toast = rune_kit::Toast::new(format!("toast-{id}"), entry.options.title.clone())
+            .wrap_title(true)
             .on_hover_change(|s: &mut Ui, hovered, _| {
                 s.toast_hovered = hovered;
                 sync_toast_pause(s);

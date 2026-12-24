@@ -418,7 +418,25 @@ impl Pane {
         }
         self.miller_active = last;
         self.miller_pending = None;
-        self.miller_scroll_end = true;
+        let child = self.miller_wanted().map(Location::local);
+        if let Some(kept) = child.and_then(|child| old.iter().find(|c| c.location == child)) {
+            let id = next_id();
+            self.miller.push(MillerColumn {
+                id,
+                location: kept.location.clone(),
+                entries: kept.entries.clone(),
+                shown: kept.shown.clone(),
+                wanted: None,
+                selection: None,
+                width: kept.width,
+                loading: kept.loading,
+            });
+            requests.push((id, kept.location.clone()));
+        }
+        let places = |columns: &[MillerColumn]| -> Vec<Location> {
+            columns.iter().map(|c| c.location.clone()).collect()
+        };
+        self.miller_scroll_end |= places(&old) != places(&self.miller);
         requests
     }
 

@@ -1649,6 +1649,118 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_dropped_on_a_column_lands_in_that_columns_folder() {
+        let mut f = Fixture::new(&[]);
+        let (middle, last) = (f.path("middle"), f.path("middle/last"));
+        std::fs::create_dir_all(&last).unwrap();
+        std::fs::write(middle.join("near.txt"), "x").unwrap();
+        let top = f.path("");
+        let away = tempfile::tempdir().unwrap();
+        f.set(|s| {
+            s.preview_open = false;
+            s.navigate(Location::local(middle.clone()));
+        });
+        until(&mut f, |s| s.pane().entry(&last).is_some());
+        f.set(|s| {
+            crate::actions::set_view(s, tally_core::config::ViewMode::Miller);
+            s.pane_mut().select_only(last.clone());
+        });
+        let id = f.rt.state.pane().id;
+        let place = |s: &Ui, folder: &std::path::Path| {
+            s.pane().miller.iter().position(|column| {
+                column
+                    .location
+                    .native_path()
+                    .is_some_and(|path| path == folder)
+            })
+        };
+        until(&mut f, |s| {
+            place(s, &last).is_some() && place(s, &top).is_some()
+        });
+        let spot = |f: &mut Fixture, column: usize| {
+            let key = format!("miller-{id}-{column}");
+            let mut last = None;
+            loop {
+                until(f, |s| !s.pane().loading);
+                let found =
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some(key.as_str()))
+                        .map(|e| e.rect);
+                if let Some([x, y, w, h]) = found
+                    && found == last
+                {
+                    return (x + w / 2.0, y + h - 20.0);
+                }
+                last = found;
+            }
+        };
+        for (at, folder) in [&top, &middle, &last].into_iter().enumerate() {
+            let name = format!("{at}.txt");
+            let from = away.path().join(&name);
+            std::fs::write(&from, "x").unwrap();
+            let column = place(&f.rt.state, folder).unwrap();
+            let at = spot(&mut f, column);
+            f.rt.drop_files(vec![from], Some(at));
+            until(&mut f, |s| {
+                folder.join(&name).exists() && !s.services.working()
+            });
+        }
+        let column = place(&f.rt.state, &top).unwrap();
+        let at = spot(&mut f, column);
+        let own = f.path("0.txt");
+        f.rt.drop_files(vec![own.clone()], Some(at));
+        for _ in 0..10 {
+            f.frame();
+        }
+        assert!(!f.rt.state.services.working());
+        assert!(own.exists());
+    }
+
+    #[test]
+    fn tab_stays_in_the_path_field() {
+        crate::isolated_test::run("keys::tests::tab_stays_in_the_path_field", || {
+            let mut f = Fixture::new(&["a.txt"]);
+            let file = f.path("a.txt");
+            f.set(|s| s.pane_mut().select_only(file.clone()));
+            let before = f.rt.state.pane().location.clone();
+            f.press_with(
+                Key::Command('l'),
+                Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            );
+            f.type_text("ab");
+            for key in [Key::Tab, Key::Backspace, Key::Tab, Key::Delete] {
+                f.press(key);
+            }
+            let text = |f: &Fixture| f.rt.state.location_edit.as_ref().map(|e| e.text.clone());
+            assert_eq!(text(&f).as_deref(), Some("a"));
+            assert_eq!(f.rt.state.pane().location, before);
+            assert!(f.rt.state.jobs.is_empty());
+            assert!(file.exists());
+        });
+    }
+
+    #[test]
+    fn a_long_notice_shows_all_of_its_words() {
+        let mut f = Fixture::new(&[]);
+        let words = "Files that replaced others stay where they are";
+        f.set(|s| crate::actions::toast(s, words, None));
+        let line = |f: &Fixture, words: &str| {
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some(words))
+                .map(|e| e.rect[3])
+                .unwrap()
+        };
+        let tall = line(&f, words);
+        f.set(|s| crate::actions::toast(s, "Short", None));
+        assert!(tall > line(&f, "Short") * 1.5);
+    }
+
+    #[test]
     fn one_click_opens_and_ctrl_click_only_chooses() {
         crate::isolated_test::run(
             "keys::tests::one_click_opens_and_ctrl_click_only_chooses",
@@ -1914,7 +2026,7 @@ pub(crate) mod tests {
                     s.toasts
                         .entries()
                         .iter()
-                        .any(|entry| entry.options.title.contains("stay where they are"))
+                        .any(|entry| entry.options.title.contains("stay put"))
                 };
                 assert!(told(&f.rt.state));
                 until(&mut f, |s| !s.services.working());

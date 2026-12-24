@@ -183,6 +183,22 @@ fn rename_cycles_and_dangling_link_collisions_are_lossless() {
 }
 
 #[test]
+fn a_refused_batch_rename_names_the_file_that_clashes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = |name: &str| tmp.path().join(name);
+    for name in ["img_1", "img_2", "pic_2"] {
+        fs::write(path(name), name).unwrap();
+    }
+    let pairs = [1, 2]
+        .map(|n| (path(&format!("img_{n}")), path(&format!("pic_{n}"))))
+        .to_vec();
+    let report = Task::BatchRename { pairs }.perform(&OpContext::default());
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, path("img_2"));
+    assert!(path("img_1").exists() && !path("pic_1").exists());
+}
+
+#[test]
 fn volume_trash_uses_top_directory_and_rejects_escaping_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp

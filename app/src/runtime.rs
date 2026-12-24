@@ -167,14 +167,13 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         if s.location_suggest_query.as_deref() != Some(edit.text.as_str()) {
             let text = edit.text.clone();
             s.location_suggest_query = Some(text.clone());
+            s.location_suggestion = None;
             let asked = text.clone();
             s.services.offload(
                 s.id,
                 move || path_suggestions(&text),
                 move |s, _, (suggestions, first)| {
-                    if s.location_suggest_query.as_ref() == Some(&asked)
-                        && suggestions != s.location_suggestions
-                    {
+                    if s.location_suggest_query.as_ref() == Some(&asked) {
                         s.location_suggestions = suggestions;
                         s.location_suggestion = first;
                     }

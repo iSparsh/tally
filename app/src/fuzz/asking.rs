@@ -3106,7 +3106,9 @@ fn location_suggestions_are_sorted_directories_and_apply_cleanly() {
             for input in LOCATION_INPUTS {
                 set_location_text(&mut app, input);
                 wait_for(&mut app, "suggestions", SETTLE_MS, |app| {
-                    app.rt.state.location_suggest_query.as_deref() == Some(input)
+                    let s = &app.rt.state;
+                    s.location_suggest_query.as_deref() == Some(input)
+                        && s.location_suggestion.as_ref() == s.location_suggestions.first()
                 });
                 for _ in 0..4 {
                     app.tick(FRAMES[1]);

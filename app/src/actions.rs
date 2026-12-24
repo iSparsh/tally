@@ -23,7 +23,7 @@ const FOLDER_TREE_LIMIT: usize = 900;
 const NOTICE_PATHS_SHOWN: usize = 3;
 const PIN_LABEL: &str = "Pin to sidebar";
 const UNPIN_LABEL: &str = "Unpin from sidebar";
-const ARCHIVE_FIXED: &[&str] = &["rename", "trash", "delete"];
+const ARCHIVE_FIXED: &[&str] = &["cut", "rename", "trash", "delete"];
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
 use crate::state::{
     Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive,
@@ -468,7 +468,7 @@ pub fn can_write_into(folder: &Path) -> bool {
     WRITABLE.get(folder).unwrap_or(true)
 }
 
-fn refused_in_archive(ui: &mut Ui) -> bool {
+pub fn refused_in_archive(ui: &mut Ui) -> bool {
     let refused = ui.pane().location.is_archive();
     if refused {
         toast(ui, "Files in an archive can’t be changed", None);
@@ -3225,7 +3225,7 @@ fn step_history(ui: &mut Ui, direction: crate::services::HistoryDirection) {
     match ui.services.submit_history(ui.id, direction) {
         Ok(Some(step)) => {
             if step.partial {
-                toast(ui, "Files that replaced others stay where they are", None);
+                toast(ui, "Files that replaced others stay put", None);
             }
             ui.history_job = Some(step.id);
             let pane = ui.pane_mut();

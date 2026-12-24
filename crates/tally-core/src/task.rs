@@ -277,10 +277,16 @@ impl Task {
     fn run(self, ctx: &OpContext) -> OpReport {
         let failed = |name: &str, path: PathBuf| {
             let name = name.to_owned();
-            move |error: anyhow::Error| OpReport {
-                operation: name,
-                failed: vec![(path, format!("{error:#}"))],
-                ..OpReport::default()
+            move |error: anyhow::Error| {
+                let path = match error.downcast_ref::<operations::Refused>() {
+                    Some(refused) => refused.path.clone(),
+                    None => path,
+                };
+                OpReport {
+                    operation: name,
+                    failed: vec![(path, format!("{error:#}"))],
+                    ..OpReport::default()
+                }
             }
         };
         match self {

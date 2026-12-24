@@ -309,16 +309,20 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                     true
                 }
                 rune::Key::Tab | rune::Key::Right => {
-                    if let Some(suggestion) = s.location_suggestion.clone() {
-                        if let Some(edit) = &mut s.location_edit {
-                            edit.text = suggestion;
-                            edit.anchor = edit.text.len();
-                            edit.focus = edit.text.len();
-                        }
-                        true
-                    } else {
-                        false
+                    let tab = matches!(ev.key, rune::Key::Tab);
+                    let Some(edit) = &mut s.location_edit else {
+                        return false;
+                    };
+                    let at_end = edit.anchor == edit.focus && edit.focus == edit.text.len();
+                    if (tab || at_end)
+                        && let Some(suggestion) = s.location_suggestion.take()
+                    {
+                        edit.text = suggestion;
+                        edit.anchor = edit.text.len();
+                        edit.focus = edit.text.len();
+                        return true;
                     }
+                    tab
                 }
                 _ => false,
             })

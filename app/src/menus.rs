@@ -1005,10 +1005,12 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         }),
                 )
                 .item(
-                    menu_item(k, icons_on, "Create Link").on_select(|s: &mut Ui| {
-                        actions::create_link(s, false);
-                        s.context_menu = None;
-                    }),
+                    menu_item(k, icons_on, "Create Link")
+                        .disabled(!actions::command_allowed(s, "rename"))
+                        .on_select(|s: &mut Ui| {
+                            actions::create_link(s, false);
+                            s.context_menu = None;
+                        }),
                 );
             if let Some(entry) = entry.as_ref() {
                 let executable =
