@@ -404,6 +404,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 .on_select(|s: &mut Ui| {
                     s.search_open = true;
                     s.search_edit.focused = true;
+                    s.focus = FocusArea::Search;
                     s.menus.main_open = false;
                 }),
         )
