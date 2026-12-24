@@ -6,7 +6,6 @@ pub mod config;
 pub mod entry;
 pub mod ipc;
 pub mod journal;
-pub mod leftovers;
 pub mod listing;
 pub mod location;
 pub mod mounts;

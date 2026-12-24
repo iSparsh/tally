@@ -40,11 +40,6 @@ pub(super) fn keep_ledger(submitted: &crossbeam_channel::Receiver<Work>, recorde
         }
         if let Some(file) = written {
             let _ = file.sync_data();
-            std::thread::spawn(|| {
-                if let Err(error) = tally_core::leftovers::watch() {
-                    tracing::warn!("watching over partial files: {error:#}");
-                }
-            });
         }
     }
 }
