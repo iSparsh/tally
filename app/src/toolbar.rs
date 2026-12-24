@@ -6,6 +6,7 @@ use tally_core::config::{ToolbarItem, TypingMode};
 use tally_core::location::Location;
 
 use crate::actions;
+use crate::keys::vim::Hint;
 
 pub const TOOLBAR_HEIGHT: f32 = 40.0;
 const DIVIDER_HEIGHT: f32 = 16.0;
@@ -13,6 +14,7 @@ const BREADCRUMBS_MIN: f32 = 160.0;
 const CRUMB_CHEVRON: f32 = 12.0;
 const STATUS_HEIGHT: f32 = 24.0;
 const STATUS_PAD_X: f32 = 12.0;
+const HINT_GAP: f32 = 4.0;
 const PROGRESS_LINE: f32 = 2.0;
 const PROGRESS_GLOW: f32 = 8.0;
 const PROGRESS_GLOW_ALPHA: f32 = 0.9;
@@ -663,7 +665,7 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
         )
 }
 
-pub fn vim_status_chip(k: &Kit, keys: String) -> El {
+pub fn vim_status_chip(k: &Kit, keys: Vec<Hint>) -> El {
     row()
         .pin(None, None, Some(STATUS_PAD_X), Some(STATUS_PAD_X))
         .h(STATUS_HEIGHT)
@@ -675,13 +677,27 @@ pub fn vim_status_chip(k: &Kit, keys: String) -> El {
         .child(vim_status(k, keys))
 }
 
-fn vim_status(k: &Kit, keys: String) -> El {
-    text(keys)
+fn vim_status(k: &Kit, keys: Vec<Hint>) -> El {
+    let label: Vec<String> = keys
+        .iter()
+        .map(|hint| format!("{} {}", hint.key, hint.does).trim_end().to_owned())
+        .collect();
+    let part = |words: String, color| text(words).font(k.ty.text_xsmall).color(color).truncate();
+    row()
         .key("vim-status")
-        .font(k.ty.text_xsmall)
-        .color(k.c.text_muted)
-        .truncate()
+        .role("status")
+        .label(label.join(", "))
+        .gap(STATUS_PAD_X)
+        .min_w(0.0)
         .shrink()
+        .children(keys.into_iter().map(|hint| {
+            let shown = row().gap(HINT_GAP).child(part(hint.key, k.c.text_base));
+            if hint.does.is_empty() {
+                shown
+            } else {
+                shown.child(part(hint.does.to_owned(), k.c.text_muted))
+            }
+        }))
 }
 
 fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {

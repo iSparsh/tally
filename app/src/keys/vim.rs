@@ -9,7 +9,6 @@ use crate::actions;
 use crate::state::{CursorMove, FocusArea, Pane, Ui};
 
 const MAX_COUNT: usize = 9999;
-const HINT_GAP: &str = "  ";
 const SPACE: &str = "Space";
 
 #[derive(Clone, Copy)]
@@ -439,26 +438,41 @@ fn step_match(s: &mut Ui, delta: isize) {
     place(s, next.rem_euclid(count) as usize);
 }
 
-pub fn status(s: &Ui, pane: &Pane, active: bool) -> Option<String> {
+pub struct Hint {
+    pub key: String,
+    pub does: &'static str,
+}
+
+fn typed(key: impl Into<String>) -> Hint {
+    Hint {
+        key: key.into(),
+        does: "",
+    }
+}
+
+pub fn status(s: &Ui, pane: &Pane, active: bool) -> Option<Vec<Hint>> {
     if !active || !enabled(s) {
         return None;
     }
     let Waiting { count, prefix } = s.vim.waiting;
     let mut parts = Vec::new();
     if selecting_in(s, pane) {
-        parts.push("Visual".to_owned());
+        parts.push(typed("Visual"));
     }
-    parts.extend(count.map(|n| n.to_string()));
+    parts.extend(count.map(|n| typed(n.to_string())));
     if let Some(prefix) = prefix {
-        parts.push(prefix.to_owned());
+        parts.push(typed(prefix));
         let picking = s.chooser.is_some();
         parts.extend(
             followers(prefix)
                 .filter(|(_, b)| b.picker || !picking)
-                .map(|(key, b)| format!("{key} {}", b.hint)),
+                .map(|(key, b)| Hint {
+                    key: key.to_owned(),
+                    does: b.hint,
+                }),
         );
     }
-    (!parts.is_empty()).then(|| parts.join(HINT_GAP))
+    (!parts.is_empty()).then_some(parts)
 }
 
 #[cfg(test)]
@@ -507,7 +521,7 @@ mod tests {
         f.rt.elements()
             .into_iter()
             .find(|e| e.key.as_deref() == Some("vim-status"))
-            .and_then(|e| e.text)
+            .and_then(|e| e.label)
     }
 
     fn selected(f: &Fixture) -> usize {
