@@ -686,9 +686,9 @@ mod tests {
         let id = receive.recv_timeout(Duration::from_secs(1)).unwrap();
         let form = take(id).unwrap();
         f.set(|s| s.dialog = Some(Dialog::RemoteAuth { id, form }));
-        f.assert_return_never_confirms(&format!("remote-auth-{id}"), |s| {
-            matches!(s.dialog, Some(Dialog::RemoteAuth { .. }))
-        });
+        let open = |s: &Ui| matches!(s.dialog, Some(Dialog::RemoteAuth { .. }));
+        f.assert_return_never_answers(open);
+        f.assert_return_never_confirms("Log In Anyway", open);
         f.press(rune::Key::Escape);
         assert!(f.rt.state.dialog.is_none());
         assert!(matches!(worker.join().unwrap(), Reply::Cancel));

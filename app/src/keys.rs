@@ -765,43 +765,42 @@ pub(crate) mod tests {
             self.frame();
         }
 
-        pub fn focused_path(&self) -> Option<String> {
-            self.rt
-                .elements()
-                .into_iter()
-                .find(|e| e.focused)
-                .map(|e| e.path)
-        }
-
         pub fn blur(&mut self) {
             self.rt.update(|_, tx| tx.blur());
             self.frame();
         }
 
-        pub fn assert_return_never_confirms(&mut self, dialog: &str, open: impl Fn(&Ui) -> bool) {
-            self.frame();
-            assert!(open(&self.rt.state), "{dialog} is not showing");
-            self.blur();
-            self.press(Key::Enter);
-            assert!(
-                open(&self.rt.state),
-                "Return with nothing focused confirmed {dialog}"
-            );
-            let mut seen = Vec::new();
+        pub fn focus_button(&mut self, label: &str) {
             for _ in 0..TAB_LIMIT {
                 self.press(Key::Tab);
-                let path = self.focused_path().unwrap_or_default();
-                assert!(path.contains(dialog), "Tab left {dialog} for {path}");
-                self.press(Key::Enter);
-                assert!(open(&self.rt.state), "Return on {path} confirmed {dialog}");
-                if !seen.contains(&path) {
-                    seen.push(path);
+                let at = self.rt.elements().into_iter().find(|e| e.focused);
+                if at.is_some_and(|e| {
+                    [e.label, e.accessible_name, e.text]
+                        .into_iter()
+                        .flatten()
+                        .any(|name| name == label)
+                }) {
+                    return;
                 }
             }
-            assert!(
-                seen.len() >= 2,
-                "{dialog} has too few focus stops: {seen:?}"
-            );
+            panic!("Tab never reached {label}");
+        }
+
+        pub fn assert_return_never_confirms(&mut self, button: &str, open: impl Fn(&Ui) -> bool) {
+            self.frame();
+            assert!(open(&self.rt.state), "the dialog for {button} is missing");
+            self.focus_button(button);
+            self.press(Key::Enter);
+            assert!(open(&self.rt.state), "Return pressed {button}");
+        }
+
+        pub fn assert_return_never_answers(&mut self, open: impl Fn(&Ui) -> bool) {
+            self.frame();
+            self.press(Key::Enter);
+            assert!(open(&self.rt.state), "Return answered as it appeared");
+            self.blur();
+            self.press(Key::Enter);
+            assert!(open(&self.rt.state), "Return answered with nothing focused");
         }
     }
 
@@ -922,12 +921,48 @@ pub(crate) mod tests {
         let mut f = Fixture::new(&["a.txt"]);
         f.press_with(Key::Delete, shift());
         let file = f.path("a.txt");
-        f.assert_return_never_confirms("confirm-delete", |s| {
+        f.assert_return_never_confirms("Delete Permanently", |s| {
             matches!(s.dialog, Some(Dialog::ConfirmDelete { .. })) && file.exists()
         });
         f.press(Key::Escape);
         assert!(f.rt.state.dialog.is_none());
         assert!(file.exists());
+    }
+
+    #[test]
+    fn return_presses_the_focused_dialog_button() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.set(|s| s.dialog = Some(Dialog::Quit));
+        f.focus_button("Cancel");
+        f.press(Key::Enter);
+        assert!(f.rt.state.dialog.is_none());
+        assert!(f.rt.state.leaving.is_none());
+
+        f.set(|s| s.dialog = Some(Dialog::Quit));
+        f.focus_button("Pause and Quit");
+        f.press(Key::Enter);
+        assert!(f.rt.state.dialog.is_none());
+        assert!(matches!(
+            f.rt.state.leaving,
+            Some(crate::state::Leaving::Stopping { .. })
+        ));
+    }
+
+    #[test]
+    fn return_keeps_both_when_that_button_is_focused() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        let (reply, answers) = crossbeam_channel::unbounded();
+        let conflict = conflict(&f);
+        f.set(|s| {
+            s.conflicts.push((1, conflict.clone(), reply, false));
+            s.dialog = Some(Dialog::Conflict {
+                conflict,
+                apply_to_all: false,
+            });
+        });
+        f.focus_button("Keep Both");
+        f.press(Key::Enter);
+        assert!(matches!(answers.try_recv(), Ok(ConflictChoice::KeepBoth)));
     }
 
     #[test]
@@ -941,7 +976,7 @@ pub(crate) mod tests {
             })
         });
         let file = f.path("a.txt");
-        f.assert_return_never_confirms("empty-trash", |s| {
+        f.assert_return_never_confirms("Empty Trash", |s| {
             matches!(s.dialog, Some(Dialog::EmptyTrash { .. })) && file.exists()
         });
         f.press(Key::Escape);
@@ -953,7 +988,7 @@ pub(crate) mod tests {
         let mut f = Fixture::new(&["a.txt"]);
         let file = f.path("a.txt");
         f.set(|s| s.dialog = Some(Dialog::ReplaceSave(vec![file])));
-        f.assert_return_never_confirms("confirm-replace", |s| {
+        f.assert_return_never_confirms("Replace", |s| {
             matches!(s.dialog, Some(Dialog::ReplaceSave(_)))
         });
         f.press(Key::Escape);
@@ -981,9 +1016,9 @@ pub(crate) mod tests {
                 apply_to_all: false,
             });
         });
-        f.assert_return_never_confirms("conflict", |s| {
-            matches!(s.dialog, Some(Dialog::Conflict { .. }))
-        });
+        let open = |s: &Ui| matches!(s.dialog, Some(Dialog::Conflict { .. }));
+        f.assert_return_never_answers(open);
+        f.assert_return_never_confirms("Replace", open);
         assert!(answers.try_recv().is_err(), "Return answered the conflict");
         f.press(Key::Escape);
         assert!(matches!(answers.try_recv(), Ok(ConflictChoice::Skip)));

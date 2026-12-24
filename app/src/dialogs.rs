@@ -61,11 +61,16 @@ fn action_button(
     enabled: bool,
     on_press: impl Fn(&mut Ui) + 'static,
 ) -> El {
-    Button::new(label.to_owned())
+    let button = Button::new(label.to_owned())
         .variant(variant)
         .disabled(!enabled)
         .on_press(on_press)
-        .build(k)
+        .build(k);
+    if matches!(variant, ButtonVariant::Danger) {
+        button.no_press_on_return()
+    } else {
+        button.press_on_return()
+    }
 }
 
 fn footer(buttons: Vec<El>) -> El {
@@ -171,10 +176,24 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+fn interrupts(dialog: &DialogState) -> bool {
+    match dialog {
+        DialogState::Conflict { .. } => true,
+        DialogState::RemoteAuth { form, .. } => form.is_question(),
+        _ => false,
+    }
+}
+
 pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let Some(dialog) = &s.dialog else {
+        if s.settings.is_some() {
+            cx.press_on_return();
+        }
         return;
     };
+    if !interrupts(dialog) {
+        cx.press_on_return();
+    }
     let k = crate::view::kit_for(s, cx);
     match dialog {
         DialogState::BatchRename { .. } => batch_rename(s, cx, layer),
@@ -707,7 +726,8 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
         Button::new("Cancel")
             .variant(ButtonVariant::Neutral)
             .on_press(crate::auth::cancel)
-            .build(k),
+            .build(k)
+            .press_on_return(),
     ];
     if form.is_question() {
         for (index, label) in form.choices().iter().enumerate() {
@@ -719,7 +739,8 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
                 Button::new(label.clone())
                     .variant(ButtonVariant::Neutral)
                     .on_press(move |s: &mut Ui| crate::auth::choose(s, index))
-                    .build(k),
+                    .build(k)
+                    .no_press_on_return(),
             );
         }
     } else {

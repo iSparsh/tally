@@ -378,6 +378,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         }
     })
     .build(k);
+    let restore = if armed {
+        restore.no_press_on_return()
+    } else {
+        restore
+    };
     let header = row()
         .key("settings-header")
         .w_full()
