@@ -1018,8 +1018,11 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         return;
     };
     let content = body()
-        .child(
+        .child(labeled(
+            k,
+            "Find",
             TextInput::new(find)
+                .width(None)
                 .label("Find")
                 .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
@@ -1028,9 +1031,12 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_batch_rename(s))
                 .build(k),
-        )
-        .child(
+        ))
+        .child(labeled(
+            k,
+            "Replace with",
             TextInput::new(replace)
+                .width(None)
                 .label("Replace with")
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::BatchRename { replace, .. }) => replace,
@@ -1038,7 +1044,7 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_batch_rename(s))
                 .build(k),
-        )
+        ))
         .child(
             row()
                 .gap(SECTION_GAP)

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::lucide;
-use rune::{El, Icon, PointerPress, Tx, el};
+use rune::{Align, El, Icon, PointerPress, Side, Tx, el};
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuEntry, MenuItem,
 };
@@ -19,6 +19,8 @@ const MENU_MIN_WIDTH: f32 = 220.0;
 const CONTEXT_MENU_MIN_WIDTH: f32 = 232.0;
 const MENU_PADDING_COMPACT: f32 = 4.0;
 const MENU_PADDING: f32 = 8.0;
+const POINT_SUFFIX: &str = "-point";
+const SURFACE_SUFFIX: &str = "-menu";
 
 #[derive(Default)]
 pub struct Menus {
@@ -481,6 +483,30 @@ fn cancel_removal_item(k: &Kit, icons_on: bool, key: std::path::PathBuf) -> Menu
     })
 }
 
+fn open_at_point(menu: Menu, k: &Kit, layer: &mut Vec<El>) {
+    let start = layer.len();
+    menu.build(k, layer);
+    let Some(point) = layer[start..].iter().find_map(|part| {
+        part.key_ref()?
+            .strip_suffix(POINT_SUFFIX)
+            .map(str::to_owned)
+    }) else {
+        return;
+    };
+    let surface = format!("{point}{SURFACE_SUFFIX}");
+    if let Some(part) = layer[start..]
+        .iter_mut()
+        .find(|part| part.key_ref() == Some(&surface))
+    {
+        *part = std::mem::replace(part, el()).anchored_fit(
+            format!("{point}{POINT_SUFFIX}"),
+            Side::Right,
+            Align::Start,
+            0.0,
+        );
+    }
+}
+
 fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: Location) {
     let icons_on = s.services.config().appearance.context_menu_icons;
     let mut menu = Menu::new("place-menu")
@@ -498,8 +524,8 @@ fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: 
     if let Location::Remote { uri, .. } = &place
         && s.services.removal_waiting(std::path::Path::new(uri))
     {
-        menu.item(cancel_removal_item(k, icons_on, uri.into()))
-            .build(k, layer);
+        let menu = menu.item(cancel_removal_item(k, icons_on, uri.into()));
+        open_at_point(menu, k, layer);
         return;
     }
     let opens: [(&str, OpenAt); 3] = [
@@ -543,7 +569,7 @@ fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: 
                 }),
         );
     }
-    menu.build(k, layer);
+    open_at_point(menu, k, layer);
 }
 
 fn tab_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, tab: usize) {
@@ -612,7 +638,7 @@ fn tab_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, tab: usiz
                 }),
         );
     }
-    menu.build(k, layer);
+    open_at_point(menu, k, layer);
 }
 
 fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: Drive) {
@@ -635,8 +661,8 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
         .map(std::path::Path::new)
         .unwrap_or(&drive.device);
     if s.services.removal_waiting(key) {
-        menu.item(cancel_removal_item(k, icons_on, key.to_owned()))
-            .build(k, layer);
+        let menu = menu.item(cancel_removal_item(k, icons_on, key.to_owned()));
+        open_at_point(menu, k, layer);
         return;
     }
     let open_label = if locked {
@@ -698,7 +724,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
             }),
         );
     }
-    menu.build(k, layer);
+    open_at_point(menu, k, layer);
 }
 
 fn copy_as_items(k: &Kit, icons_on: bool) -> Vec<MenuItem> {
@@ -1230,7 +1256,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 );
         }
     }
-    menu.build(k, layer);
+    open_at_point(menu, k, layer);
 }
 
 #[cfg(test)]
@@ -1436,5 +1462,45 @@ mod tests {
                 assert_eq!(shortcut_label("Return").as_deref(), Some("Return"));
             },
         );
+    }
+
+    #[test]
+    fn a_menu_opened_mid_window_shows_every_row_and_never_leaves_the_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (height, whole) in [(1000.0, true), (700.0, true), (320.0, false)] {
+            let mut ui = Ui::new(Some(Location::local(tmp.path().to_path_buf())), None);
+            ui.window_size = [1280.0, height];
+            ui.last_frame_size = ui.window_size;
+            ui.context_menu = Some(ContextMenuState {
+                point: PointerPress {
+                    x: 700.0,
+                    y: height / 2.0,
+                },
+                target: None,
+                drive: None,
+                place: None,
+                tab: None,
+            });
+            let mut rt = Runtime::new(ui, crate::view::view, (1280.0, height), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(0.1);
+            let elements = rt.elements();
+            let menu = elements
+                .iter()
+                .find(|e| e.role == "menu" && e.path.contains("context-menu"))
+                .expect("menu");
+            let [_, top, _, tall] = menu.rect;
+            assert!(
+                top >= 0.0 && top + tall <= height,
+                "{height}: {:?}",
+                menu.rect
+            );
+            let last = elements
+                .iter()
+                .rfind(|e| e.role == "menuitem" && e.path.contains("context-menu"))
+                .expect("last row");
+            let [_, y, _, h] = last.rect;
+            assert_eq!(y + h <= top + tall, whole, "{height}: {:?}", last.rect);
+        }
     }
 }
