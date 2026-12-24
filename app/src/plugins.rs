@@ -1811,6 +1811,7 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                     tally_core::listing::list(&app.rt.state.pane().location, Default::default());
                 let many_select = many.clone();
                 app.rt.update(move |s, _| {
+                    s.pane_mut().generation += 1;
                     s.pane_mut()
                         .apply_listing(listing, Default::default(), &config);
                     s.pane_mut().selection.clear();
@@ -1841,8 +1842,14 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                     .path()
                     .join(OsString::from_vec(b"bad-\xff-name.txt".to_vec()));
                 fs::write(&bad_file, b"ok").unwrap();
+                let config2 = app.rt.state.services.config();
+                let listing2 =
+                    tally_core::listing::list(&app.rt.state.pane().location, Default::default());
                 let bad_for_select = bad_file.clone();
                 app.rt.update(move |s, _| {
+                    s.pane_mut().generation += 1;
+                    s.pane_mut()
+                        .apply_listing(listing2, Default::default(), &config2);
                     s.pane_mut().select_only(bad_for_select);
                 });
 
