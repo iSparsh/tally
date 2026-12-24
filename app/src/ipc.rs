@@ -1,6 +1,7 @@
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -13,6 +14,8 @@ use crate::services::{AppCommand, Services};
 
 const PING_LIMIT: Duration = Duration::from_secs(1);
 const REPLY_LIMIT: Duration = Duration::from_secs(15);
+const REQUEST_LIMIT: Duration = Duration::from_secs(10);
+const MAX_CONNECTIONS: usize = 64;
 
 static STARTED: OnceLock<()> = OnceLock::new();
 static SOCKET: OnceLock<(u64, u64)> = OnceLock::new();
@@ -53,20 +56,44 @@ pub fn start(services: std::sync::Arc<Services>) {
             if let Some(identity) = identity(&path) {
                 let _ = SOCKET.set(identity);
             }
+            let live = Arc::new(AtomicUsize::new(0));
             for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
+                let Ok(mut stream) = stream else { continue };
+                if live.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                    live.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(REPLY_LIMIT));
+                    let _ = write_line(&mut stream, &Response::err(0, "Tally is busy"));
+                    continue;
+                }
                 let services = services.clone();
-                std::thread::spawn(move || {
-                    let _ = serve(stream, services);
-                });
+                let counted = live.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("tally-ipc-client".into())
+                    .spawn(move || {
+                        struct Slot(Arc<AtomicUsize>);
+                        impl Drop for Slot {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _slot = Slot(counted);
+                        let _ = serve(stream, services);
+                    });
+                if spawned.is_err() {
+                    live.fetch_sub(1, Ordering::AcqRel);
+                }
             }
         })
         .ok();
 }
 
 fn serve(mut stream: UnixStream, services: std::sync::Arc<Services>) -> Result<()> {
-    let request = read_line(&stream)?;
-    let response = dispatch(request, &services);
+    stream.set_read_timeout(Some(REQUEST_LIMIT))?;
+    stream.set_write_timeout(Some(REPLY_LIMIT))?;
+    let response = match read_line(&stream) {
+        Ok(request) => dispatch(request, &services),
+        Err(error) => Response::err(0, format!("invalid request: {error}")),
+    };
     write_line(&mut stream, &response)?;
     Ok(())
 }

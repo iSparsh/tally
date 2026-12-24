@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+const MAX_LINE_BYTES: usize = 1 << 20;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
@@ -95,8 +97,25 @@ pub fn write_line(stream: &mut UnixStream, value: &impl Serialize) -> Result<()>
 
 pub fn read_line(stream: &UnixStream) -> Result<Request> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let end = chunk.iter().position(|byte| *byte == b'\n');
+        let take = end.map_or(chunk.len(), |at| at + 1);
+        if bytes.len() + take > MAX_LINE_BYTES {
+            bail!("request is too large");
+        }
+        bytes.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+        if end.is_some() {
+            break;
+        }
+    }
+    let line =
+        String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("request is not valid text"))?;
     if line.trim().is_empty() {
         bail!("connection closed");
     }
