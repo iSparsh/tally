@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use parking_lot::Mutex;
 use tally_core::background::Desk;
-use tally_core::journal::Plan;
 use tally_core::operations::{Conflict, OpReport};
+use tally_core::task::Task;
 
 use crate::actions::kind_label;
 use crate::operations_ui::{alone_notice, finished_notice, question_notice};
@@ -57,10 +57,10 @@ fn offer(shown: &AtomicU32, title: &str, detail: &str, offers_open: bool) {
 }
 
 impl Desk for Desktop {
-    fn alone(&self, plan: &Plan) {
+    fn alone(&self, task: &Task) {
         let awake = self.awake.clone();
         let shown = self.shown.clone();
-        let (title, detail) = alone_notice(kind_label(plan.kind));
+        let (title, detail) = alone_notice(kind_label(task.kind()));
         std::thread::spawn(move || {
             *awake.lock() = awake::hold().ok();
             offer(&shown, &title, &detail, true)

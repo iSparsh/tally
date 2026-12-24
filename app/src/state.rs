@@ -1203,6 +1203,7 @@ pub enum PendingArchive {
         pane: u64,
         source: PathBuf,
     },
+    Continue(PathBuf),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1239,7 +1240,7 @@ pub struct ToastState {
     pub title: String,
     pub detail: Option<String>,
     pub error: Option<crate::diagnostics::ErrorReport>,
-    pub again: Option<(u64, tally_core::journal::Plan)>,
+    pub again: Option<(u64, crate::services::Operation)>,
 }
 
 #[derive(Default)]

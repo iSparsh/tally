@@ -18,6 +18,7 @@ pub mod safe_fs;
 pub mod search;
 pub mod session;
 pub mod state;
+pub mod task;
 pub mod thumbnails;
 pub mod trash;
 pub mod worker;

@@ -3,16 +3,19 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 
+use super::written;
 use crate::Entry;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteTarget {
+    #[serde(with = "written")]
     pub path: PathBuf,
     identity: Identity,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum Identity {
     Local(u64, u64, Option<SystemTime>),
     Remote(Box<crate::remote::Version>),

@@ -1,13 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use tally_core::archive::{ArchiveFormat, Compression};
 use tally_core::background::{self, Desk};
-use tally_core::journal::{self, Journal, Kind, Plan, Unfinished};
+use tally_core::journal::{self, Journal, Kind, Unfinished};
 use tally_core::operations::{Conflict, ConflictChoice, OpContext, OpReport};
+use tally_core::task::Task;
 
 const WINDOW: &str = "--window";
 const OTHER_DRIVE: &str = "/dev/shm";
@@ -18,6 +20,9 @@ const LIMIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(5);
 const ASKED: &str = "asked";
 const FINISHED: &str = "finished";
+const PACK: &str = "pack";
+const UNPACK: &str = "unpack";
+const ARCHIVE: &str = "bundle.tar.xz";
 
 struct Notes;
 
@@ -28,7 +33,7 @@ impl Notes {
 }
 
 impl Desk for Notes {
-    fn alone(&self, _: &Plan) {}
+    fn alone(&self, _: &Task) {}
 
     fn asked(&self, _: &Conflict) {
         self.write(ASKED);
@@ -76,28 +81,36 @@ impl Place {
         self.here.path().join("state/unfinished")
     }
 
-    fn plan(&self) -> Plan {
-        let items = self.here.path().join("items");
-        Plan {
-            kind: self.kind,
-            items: vec![items.join("album"), items.join("single")],
-            destination: Some(self.there.path().to_owned()),
-        }
+    fn task(&self) -> Task {
+        transfer(self.kind, self.here.path(), self.there.path())
     }
 
     fn window(&self) -> Child {
+        self.window_for(if self.kind == Kind::Move {
+            "move"
+        } else {
+            "copy"
+        })
+    }
+
+    fn window_for(&self, work: &str) -> Child {
         Command::new(std::env::current_exe().unwrap())
             .arg(WINDOW)
-            .arg(if self.kind == Kind::Move {
-                "move"
-            } else {
-                "copy"
-            })
+            .arg(work)
             .arg(self.here.path())
             .arg(self.there.path())
             .env("TALLY_STATE_DIR", self.here.path().join("state"))
             .spawn()
             .unwrap()
+    }
+
+    fn under_way(&self) -> bool {
+        fs::read_dir(self.records())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|record| fs::read_to_string(record.path()).ok())
+            .any(|text| text.contains("\"Started\""))
     }
 
     fn noted(&self, name: &str) -> bool {
@@ -114,6 +127,37 @@ impl Place {
         assert_eq!(fs::read_dir(self.records()).unwrap().count(), 0);
         let left = tree(&self.here.path().join("items"));
         assert_eq!(left.is_empty(), self.kind == Kind::Move);
+    }
+}
+
+fn packing(work: &str, here: &Path, there: &Path) -> Task {
+    let archive = here.join(ARCHIVE);
+    if work == PACK {
+        Task::Compress {
+            sources: vec![here.join("items/album"), here.join("items/single")],
+            dest: archive,
+            format: ArchiveFormat::TarXz,
+            compression: Compression::Fast,
+            password: None,
+        }
+    } else {
+        Task::Extract {
+            archive,
+            members: None,
+            dest: there.join("out"),
+            password: None,
+        }
+    }
+}
+
+fn transfer(kind: Kind, here: &Path, there: &Path) -> Task {
+    let items = here.join("items");
+    let paths = vec![items.join("album"), items.join("single")];
+    let dest = there.to_owned();
+    if kind == Kind::Move {
+        Task::Move { paths, dest }
+    } else {
+        Task::Copy { paths, dest }
     }
 }
 
@@ -139,28 +183,23 @@ fn wait(what: &str, ready: impl Fn() -> bool) {
     }
 }
 
-fn carry(plan: &Plan, journal: Journal, choice: ConflictChoice) -> OpReport {
+fn carry(task: &Task, journal: Journal, choice: ConflictChoice) -> OpReport {
     let mut ctx = OpContext {
         journal: Some(journal),
         conflict: Some(Arc::new(move |_| choice)),
         ..Default::default()
     };
-    background::run(plan, &mut ctx, || ()).unwrap()
+    background::run(task, &mut ctx, || ()).unwrap()
 }
 
 fn window(args: &[String]) {
     let place = |at: usize| PathBuf::from(&args[at]);
-    let items = place(1).join("items");
-    let plan = Plan {
-        kind: if args[0] == "move" {
-            Kind::Move
-        } else {
-            Kind::Copy
-        },
-        items: vec![items.join("album"), items.join("single")],
-        destination: Some(place(2)),
+    let task = match args[0].as_str() {
+        PACK | UNPACK => packing(&args[0], &place(1), &place(2)),
+        "move" => transfer(Kind::Move, &place(1), &place(2)),
+        _ => transfer(Kind::Copy, &place(1), &place(2)),
     };
-    let journal = Journal::begin(&plan).unwrap();
+    let journal = Journal::begin(&task).unwrap();
     let mut ctx = OpContext {
         journal: Some(journal),
         conflict: Some(Arc::new(|_| {
@@ -170,14 +209,14 @@ fn window(args: &[String]) {
         })),
         ..Default::default()
     };
-    background::run(&plan, &mut ctx, || ()).unwrap();
+    background::run(&task, &mut ctx, || ()).unwrap();
 }
 
 fn finishes_without_its_window(kind: Kind, delay: Duration) {
     let place = Place::new(kind);
     let expected = tree(&place.here.path().join("items"));
     let mut window = place.window();
-    wait("the record", || place.records().is_dir());
+    wait("the helper", || place.under_way());
     std::thread::sleep(delay);
     window.kill().unwrap();
     window.wait().unwrap();
@@ -191,7 +230,7 @@ fn moves_to_the_next_window(kind: Kind, delay: Duration) -> bool {
     let place = Place::new(kind);
     let expected = tree(&place.here.path().join("items"));
     let mut window = place.window();
-    wait("the record", || place.records().is_dir());
+    wait("the helper", || place.under_way());
     std::thread::sleep(delay);
     window.kill().unwrap();
     window.wait().unwrap();
@@ -201,10 +240,10 @@ fn moves_to_the_next_window(kind: Kind, delay: Duration) -> bool {
         place.matches(&expected);
         return false;
     };
-    assert!(record.paused);
+    assert!(record.waiting);
     record.tidy().unwrap();
-    let (plan, journal) = record.resume().unwrap();
-    let report = carry(&plan, journal, ConflictChoice::Skip);
+    let (task, journal) = record.resume().unwrap();
+    let report = carry(&task, journal, ConflictChoice::Skip);
     assert!(report.ok(), "{:?}", report.failed);
     assert_eq!(report.copied.len() + report.moved.len(), 2);
     place.matches(&expected);
@@ -214,8 +253,8 @@ fn moves_to_the_next_window(kind: Kind, delay: Duration) -> bool {
 fn survives_losing_its_helper(kind: Kind) {
     let place = Place::new(kind);
     let expected = tree(&place.here.path().join("items"));
-    let plan = place.plan();
-    let journal = Journal::begin_in(&place.records(), &plan).unwrap();
+    let task = place.task();
+    let journal = Journal::begin_in(&place.records(), &task).unwrap();
     let mut ctx = OpContext {
         journal: Some(journal),
         progress: Some(Arc::new(|progress| {
@@ -228,13 +267,13 @@ fn survives_losing_its_helper(kind: Kind) {
         })),
         ..Default::default()
     };
-    let report = background::run(&plan, &mut ctx, || ()).unwrap();
+    let report = background::run(&task, &mut ctx, || ()).unwrap();
     assert!(!report.ok() && !report.failed.is_empty());
     let mut record = place.take_over().pop().unwrap();
-    assert!(!record.paused);
+    assert!(!record.waiting);
     record.tidy().unwrap();
-    let (plan, journal) = record.resume().unwrap();
-    let report = carry(&plan, journal, ConflictChoice::Skip);
+    let (task, journal) = record.resume().unwrap();
+    let report = carry(&task, journal, ConflictChoice::Skip);
     assert!(report.ok(), "{:?}", report.failed);
     place.matches(&expected);
 }
@@ -255,10 +294,10 @@ fn keeps_a_question_for_the_next_window() {
     assert!(!place.noted(FINISHED));
     assert_eq!(fs::read(&single).unwrap(), b"already here");
     let mut record = place.take_over().pop().unwrap();
-    assert!(record.paused);
+    assert!(record.waiting);
     record.tidy().unwrap();
-    let (plan, journal) = record.resume().unwrap();
-    let report = carry(&plan, journal, ConflictChoice::Skip);
+    let (task, journal) = record.resume().unwrap();
+    let report = carry(&task, journal, ConflictChoice::Skip);
     assert!(report.ok());
     assert_eq!((report.skipped, report.copied.len()), (1, 1));
     expected.retain(|(name, _)| name != Path::new("single"));
@@ -268,12 +307,12 @@ fn keeps_a_question_for_the_next_window() {
 
 fn leaves_newer_records_alone() {
     let place = Place::new(Kind::Copy);
-    let journal = Journal::begin_in(&place.records(), &place.plan()).unwrap();
+    let journal = Journal::begin_in(&place.records(), &place.task()).unwrap();
     journal.detached();
     let mut records = fs::read_dir(place.records()).unwrap();
     let path = records.next().unwrap().unwrap().path();
     let text = fs::read_to_string(&path).unwrap();
-    let newer = text.replacen("\"version\":1", "\"version\":9", 1);
+    let newer = text.replacen("\"version\":2", "\"version\":9", 1);
     assert_ne!(text, newer);
     fs::write(&path, &newer).unwrap();
     assert!(place.take_over().is_empty());
@@ -285,9 +324,9 @@ fn leaves_newer_records_alone() {
 fn pauses_when_the_window_asks() {
     let place = Place::new(Kind::Move);
     let expected = tree(&place.here.path().join("items"));
-    let plan = place.plan();
+    let task = place.task();
     let mut ctx = OpContext {
-        journal: Some(Journal::begin_in(&place.records(), &plan).unwrap()),
+        journal: Some(Journal::begin_in(&place.records(), &task).unwrap()),
         ..Default::default()
     };
     let suspended = ctx.suspended.clone();
@@ -295,13 +334,50 @@ fn pauses_when_the_window_asks() {
         suspended.store(true, Ordering::Release);
         tally_core::operations::control_changed();
     }));
-    let report = background::run(&plan, &mut ctx, || ()).unwrap();
+    let report = background::run(&task, &mut ctx, || ()).unwrap();
     assert!(report.suspended && report.failed.is_empty());
     let record = place.take_over().pop().unwrap();
-    assert!(record.paused);
-    let (plan, journal) = record.resume().unwrap();
-    assert!(carry(&plan, journal, ConflictChoice::Skip).ok());
+    assert!(record.waiting);
+    let (task, journal) = record.resume().unwrap();
+    assert!(carry(&task, journal, ConflictChoice::Skip).ok());
     place.matches(&expected);
+}
+
+fn joins_an_archive_still_running(place: &Place, work: &str) {
+    let mut window = place.window_for(work);
+    wait("the helper", || place.under_way());
+    window.kill().unwrap();
+    window.wait().unwrap();
+    wait("a job to join", || {
+        !journal::running_in(&place.records()).is_empty()
+    });
+    assert!(place.take_over().is_empty());
+    let running = journal::running_in(&place.records()).remove(0);
+    let seen = Arc::new(AtomicU64::new(0));
+    let ctx = OpContext {
+        progress: Some(Arc::new({
+            let seen = seen.clone();
+            move |progress| {
+                seen.fetch_max(progress.done_bytes, Ordering::Relaxed);
+            }
+        })),
+        ..Default::default()
+    };
+    let report = background::attach(&running, &ctx, || ()).unwrap();
+    assert!(report.ok(), "{:?}", report.failed);
+    assert!(seen.load(Ordering::Relaxed) > 0);
+    wait("the record to go", || {
+        fs::read_dir(place.records()).unwrap().count() == 0
+    });
+    assert!(!place.noted(FINISHED));
+}
+
+fn packs_and_unpacks_across_windows() {
+    let place = Place::new(Kind::Copy);
+    joins_an_archive_still_running(&place, PACK);
+    joins_an_archive_still_running(&place, UNPACK);
+    let expected = tree(&place.here.path().join("items"));
+    assert!(tree(&place.there.path().join("out")) == expected);
 }
 
 fn main() {
@@ -326,5 +402,6 @@ fn main() {
     assert!(handed_over > 0);
     keeps_a_question_for_the_next_window();
     leaves_newer_records_alone();
+    packs_and_unpacks_across_windows();
     pauses_when_the_window_asks();
 }

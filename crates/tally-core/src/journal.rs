@@ -15,9 +15,11 @@ use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 
+use crate::archive::Saved;
 use crate::location::{file_uri, uri_to_path};
 use crate::operations::{CopyRecord, OpReport, is_remote, written};
 use crate::safe_fs::{create_new_private, ensure_real_dir, random_token, rename_new};
+use crate::task::Task;
 
 pub const STAGE_PREFIX: &str = ".tally";
 pub(crate) const STAGED_ITEM: &str = "item";
@@ -26,7 +28,8 @@ const FOLDER: &str = "unfinished";
 const EXTENSION: &str = "jsonl";
 const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const EMPTY_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const LINE_PREFIX: &str = "tally-task-";
 const MOUNT_ID: u32 = 0x4000;
 const HAND_OVER_LIMIT: Duration = Duration::from_secs(8);
 const KILL_LIMIT: Duration = Duration::from_secs(2);
@@ -37,87 +40,112 @@ pub enum Kind {
     Copy,
     Move,
     Trash,
+    Restore,
     Extract,
     Compress,
     Delete,
+    Create,
     Rename,
     History,
-}
-
-impl Kind {
-    pub fn repeatable(self) -> bool {
-        matches!(self, Self::Copy | Self::Move | Self::Trash)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Plan {
-    pub kind: Kind,
-    #[serde(with = "written")]
-    pub items: Vec<PathBuf>,
-    #[serde(with = "written")]
-    pub destination: Option<PathBuf>,
-}
-
-impl Plan {
-    pub fn pausable(&self) -> bool {
-        matches!(self.kind, Kind::Copy | Kind::Move)
-            && !self
-                .items
-                .iter()
-                .chain(&self.destination)
-                .any(|path| is_remote(path))
-    }
-
-    pub fn left_over(&self, report: &OpReport) -> Option<Plan> {
-        if !self.kind.repeatable() {
-            return None;
-        }
-        let failed: HashSet<&PathBuf> = report.failed.iter().map(|(path, _)| path).collect();
-        let items: Vec<PathBuf> = self
-            .items
-            .iter()
-            .filter(|item| failed.contains(item) || report.untried.contains(item))
-            .cloned()
-            .collect();
-        (!items.is_empty()).then(|| Plan {
-            items,
-            ..self.clone()
-        })
-    }
+    Undo,
+    Redo,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Header {
     #[serde(default)]
     version: u32,
-    kind: Kind,
+    #[serde(default)]
+    task: Option<Task>,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    order: u64,
+    #[serde(default, skip_serializing)]
+    kind: Option<Kind>,
+    #[serde(default, skip_serializing)]
     items: Vec<String>,
+    #[serde(default, skip_serializing)]
     destination: Option<String>,
     boot: String,
     started: u64,
 }
 
+impl Header {
+    fn task(&self) -> Option<Task> {
+        if self.task.is_some() {
+            return self.task.clone();
+        }
+        let paths = self.items.iter().map(|item| decode(item)).collect();
+        let dest = self.destination.as_deref().map(decode);
+        match (self.kind?, dest) {
+            (Kind::Copy, Some(dest)) => Some(Task::Copy { paths, dest }),
+            (Kind::Move, Some(dest)) => Some(Task::Move { paths, dest }),
+            (Kind::Trash, _) => Some(Task::Trash { paths }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 enum Step {
+    Queued,
+    Started,
     Stage(String),
     Parked(String, String),
+    Bound(String, Vec<(String, String)>),
+    Unbound(String),
     Kept(String),
     Done(String),
+    Part {
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<(Option<String>, String)>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole: bool,
+        report: Box<OpReport>,
+    },
+    Making(String, String),
+    Unmade(String),
+    Reached(usize),
+    Packed(String, Box<Saved>),
     Holds {
         stage: String,
         source: String,
         mount: Option<u64>,
     },
     Copied(Box<CopyRecord>),
+    Landing(String, Landing),
     Moved(String, String),
     Paused,
     Detached(i32),
+    Attached,
     Left,
     Resumed(String),
     Flushed,
     Lost,
     Closed,
+}
+
+struct Part {
+    item: PathBuf,
+    change: Option<(Option<PathBuf>, PathBuf)>,
+    whole: bool,
+    report: OpReport,
+    settled: bool,
+}
+
+impl Part {
+    fn stands(&self) -> bool {
+        match &self.change {
+            None => self.settled,
+            Some((from, to)) => from.as_ref().is_none_or(|from| !there(from)) && there(to),
+        }
+    }
+}
+
+fn there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
 }
 
 pub(crate) fn encode(path: &Path) -> String {
@@ -143,11 +171,10 @@ fn mount_of(path: &Path) -> Option<u64> {
     (stat.stx_mask & MOUNT_ID != 0).then_some(stat.stx_mnt_id)
 }
 
-fn now() -> u64 {
+fn now() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
 }
 
 pub fn folder() -> PathBuf {
@@ -160,6 +187,13 @@ pub struct Journal {
     file: Mutex<File>,
     open: Mutex<Leftovers>,
     earlier: Mutex<Earlier>,
+    before: Before,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Before {
+    pub started: bool,
+    pub done: HashSet<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -169,11 +203,25 @@ pub(crate) enum Trust {
     Before(u64),
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Landing {
+    #[serde(with = "written")]
+    pub target: PathBuf,
+    pub inode: u64,
+    pub replaces: bool,
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Earlier {
+    pub landings: HashMap<PathBuf, Landing>,
     partials: HashMap<PathBuf, (PathBuf, Trust)>,
     pub copied: Vec<CopyRecord>,
     pub moved: Vec<(PathBuf, PathBuf)>,
+    pub parts: Vec<(PathBuf, OpReport)>,
+    pub making: HashMap<PathBuf, PathBuf>,
+    pub bound: HashSet<PathBuf>,
+    pub reached: usize,
+    pub packed: Option<(PathBuf, Saved)>,
 }
 
 #[derive(Debug, Default)]
@@ -183,11 +231,11 @@ struct Leftovers {
 }
 
 impl Journal {
-    pub fn begin(plan: &Plan) -> Result<Self> {
-        Self::begin_in(&folder(), plan)
+    pub fn begin(task: &Task) -> Result<Self> {
+        Self::begin_in(&folder(), task)
     }
 
-    pub fn begin_in(folder: &Path, plan: &Plan) -> Result<Self> {
+    pub fn begin_in(folder: &Path, task: &Task) -> Result<Self> {
         ensure_real_dir(folder)?;
         let path = folder.join(format!("{}.{EXTENSION}", random_token()));
         let file = create_new_private(&path)?;
@@ -197,14 +245,19 @@ impl Journal {
             file: Mutex::new(file),
             open: Mutex::default(),
             earlier: Mutex::default(),
+            before: Before::default(),
         };
+        let now = now();
         journal.write(&Header {
             version: VERSION,
-            kind: plan.kind,
-            items: plan.items.iter().map(|path| encode(path)).collect(),
-            destination: plan.destination.as_deref().map(encode),
+            task: Some(task.clone()),
+            locked: task.password().is_some(),
+            order: now.as_nanos() as u64,
+            kind: None,
+            items: Vec::new(),
+            destination: None,
             boot: boot_id(),
-            started: now(),
+            started: now.as_secs(),
         })?;
         Ok(journal)
     }
@@ -216,6 +269,87 @@ impl Journal {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .write_all(&bytes)
+    }
+
+    pub fn queued(&self) -> io::Result<()> {
+        self.write(&Step::Queued)
+    }
+
+    pub(crate) fn start(&self) -> Before {
+        let _ = self.write(&Step::Started);
+        self.before.clone()
+    }
+
+    pub(crate) fn resumed(&self) -> bool {
+        self.before.started
+    }
+
+    pub(crate) fn finished(&self, item: &Path) -> bool {
+        self.before.done.contains(item)
+    }
+
+    pub(crate) fn part(
+        &self,
+        item: &Path,
+        change: Option<(Option<&Path>, &Path)>,
+        report: &OpReport,
+    ) -> io::Result<()> {
+        self.write(&Step::Part {
+            item: encode(item),
+            change: change.map(|(from, to)| (from.map(encode), encode(to))),
+            whole: false,
+            report: Box::new(report.clone()),
+        })
+    }
+
+    pub(crate) fn whole(&self, item: &Path, report: &OpReport) -> io::Result<()> {
+        self.write(&Step::Part {
+            item: encode(item),
+            change: None,
+            whole: true,
+            report: Box::new(report.clone()),
+        })
+    }
+
+    pub(crate) fn making(&self, source: &Path, target: &Path) -> io::Result<()> {
+        self.write(&Step::Making(encode(source), encode(target)))
+    }
+
+    pub(crate) fn unmade(&self, source: &Path) -> io::Result<()> {
+        self.write(&Step::Unmade(encode(source)))
+    }
+
+    pub(crate) fn reached(&self, entries: usize) -> io::Result<()> {
+        self.write(&Step::Reached(entries))
+    }
+
+    pub(crate) fn packed(&self, stage: &Path, saved: &Saved) -> io::Result<()> {
+        self.write(&Step::Packed(encode(stage), Box::new(saved.clone())))
+    }
+
+    pub(crate) fn saved(&self) -> Option<(PathBuf, Saved)> {
+        self.earlier().packed
+    }
+
+    pub(crate) fn bound(&self, item: &Path, landings: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+        let written = landings
+            .iter()
+            .map(|(target, parked)| (encode(target), encode(parked)))
+            .collect();
+        self.write(&Step::Bound(encode(item), written))?;
+        let mut open = self.open();
+        for (target, parked) in landings {
+            open.parked.insert(parked.clone(), target.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn landing(&self, source: &Path, landing: Landing) -> io::Result<()> {
+        self.write(&Step::Landing(encode(source), landing))
+    }
+
+    pub(crate) fn unbound(&self, item: &Path) -> io::Result<()> {
+        self.write(&Step::Unbound(encode(item)))
     }
 
     fn open(&self) -> std::sync::MutexGuard<'_, Leftovers> {
@@ -245,12 +379,20 @@ impl Journal {
     }
 
     pub(crate) fn earlier(&self) -> Earlier {
-        let mut earlier = self.earlier.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut *earlier)
+        self.earlier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn release(&self) {
+        let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = flock(&*file, FlockOperation::Unlock);
     }
 
     pub fn paused(self) {
         let _ = self.write(&Step::Paused);
+        self.release();
     }
 
     pub fn cleared(&self, folder: &Path) {
@@ -292,14 +434,24 @@ impl Journal {
 
     pub fn lost(self) {
         let _ = self.write(&Step::Lost);
+        self.release();
     }
 
     pub fn leave(self) {
         let _ = self.write(&Step::Left);
+        self.release();
     }
 
     pub fn detached(&self) {
         let _ = self.write(&Step::Detached(std::process::id() as i32));
+    }
+
+    pub fn attached(&self) {
+        let _ = self.write(&Step::Attached);
+    }
+
+    pub(crate) fn line(&self) -> String {
+        line_for(&self.path)
     }
 
     pub fn share(&self) -> io::Result<File> {
@@ -309,14 +461,13 @@ impl Journal {
             .try_clone()
     }
 
-    pub fn conclude(self, plan: &Plan, report: &OpReport, away: bool) {
-        let gone = plan
-            .destination
-            .as_deref()
+    pub fn conclude(self, task: &Task, report: &OpReport, away: bool) {
+        let gone = task
+            .destination()
             .is_some_and(|folder| !is_remote(folder) && !folder.is_dir());
         if report.suspended {
             self.paused();
-        } else if report.again.is_some() && gone {
+        } else if !report.failed.is_empty() && gone {
             self.lost();
         } else if report.again.is_some() && away {
             self.leave();
@@ -330,13 +481,62 @@ impl Journal {
 pub struct Unfinished {
     path: PathBuf,
     held: File,
-    pub plan: Plan,
+    pub task: Task,
     pub total: usize,
+    pub left: usize,
     pub closed: bool,
-    pub paused: bool,
+    pub waiting: bool,
+    pub locked: bool,
     open: Leftovers,
     earlier: Earlier,
+    before: Before,
     kept: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Running {
+    pub task: Task,
+    pub line: String,
+}
+
+fn line_for(record: &Path) -> String {
+    let token = record.file_stem().unwrap_or_default().to_string_lossy();
+    format!("{LINE_PREFIX}{token}")
+}
+
+pub fn running() -> Vec<Running> {
+    running_in(&folder())
+}
+
+pub fn running_in(folder: &Path) -> Vec<Running> {
+    let mut found: Vec<_> = records(folder)
+        .filter_map(|path| {
+            let (order, task) = held_open(&path)?;
+            let line = line_for(&path);
+            Some((order, Running { task, line }))
+        })
+        .collect();
+    found.sort_by_key(|(order, _)| *order);
+    found.into_iter().map(|(_, running)| running).collect()
+}
+
+fn held_open(path: &Path) -> Option<(u64, Task)> {
+    let record = crate::safe_fs::open_own(path).ok()?;
+    if flock(&record, FlockOperation::NonBlockingLockExclusive).is_ok() {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let (header, steps, _) = parse(&text)?;
+    let task = header.task().filter(Task::keeps_running)?;
+    (header.version == VERSION && holder(&steps).is_some()).then_some((header.order, task))
+}
+
+fn holder(steps: &[Step]) -> Option<i32> {
+    steps.iter().fold(None, |holder, step| match step {
+        Step::Detached(pid) => Some(*pid),
+        Step::Resumed(_) | Step::Attached => None,
+        _ => holder,
+    })
 }
 
 pub fn unfinished() -> Vec<Unfinished> {
@@ -364,14 +564,11 @@ fn ask_to_pause(path: &Path) -> Option<OwnedFd> {
     let record = crate::safe_fs::open_own(path).ok()?;
     let text = fs::read_to_string(path).ok()?;
     let (header, steps, _) = parse(&text)?;
-    if header.version > VERSION {
+    let stays = header.version == VERSION && header.task().is_some_and(|task| task.keeps_running());
+    if header.version > VERSION || stays {
         return None;
     }
-    let pid = steps.iter().fold(None, |holder, step| match step {
-        Step::Detached(pid) => Some(*pid),
-        Step::Resumed(_) => None,
-        _ => holder,
-    })?;
+    let pid = holder(&steps)?;
     let holder = pidfd_open(Pid::from_raw(pid)?, PidfdFlags::empty()).ok()?;
     if flock(&record, FlockOperation::NonBlockingLockExclusive).is_ok() {
         return None;
@@ -409,18 +606,17 @@ impl Unfinished {
         if flock(&held, FlockOperation::NonBlockingLockExclusive).is_err() {
             return Ok(None);
         }
-        Self::read(path, held, false)
+        Self::read(path, held)
     }
 
     pub fn adopt(held: File) -> Result<Self> {
         let path = fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd()))?;
-        let (_, mut record) =
-            Self::read(path, held, true)?.context("the record could not be read")?;
+        let (_, mut record) = Self::read(path, held)?.context("the record could not be read")?;
         record.tidy()?;
         Ok(record)
     }
 
-    fn read(path: PathBuf, held: File, handed: bool) -> Result<Option<(u64, Self)>> {
+    fn read(path: PathBuf, held: File) -> Result<Option<(u64, Self)>> {
         let age = held.metadata()?.modified()?.elapsed().unwrap_or_default();
         let text = fs::read_to_string(&path)?;
         let Some((header, steps, kept)) = parse(&text) else {
@@ -432,18 +628,21 @@ impl Unfinished {
         if header.version > VERSION {
             return Ok(None);
         }
+        let known = header.task();
         let mut record = Self {
             path,
-            paused: false,
+            waiting: false,
+            locked: header.locked,
             earlier: Earlier::default(),
+            before: Before {
+                started: header.version < VERSION,
+                ..Before::default()
+            },
             kept,
             held,
-            total: header.items.len(),
-            plan: Plan {
-                kind: header.kind,
-                items: header.items.iter().map(|item| decode(item)).collect(),
-                destination: header.destination.as_deref().map(decode),
-            },
+            total: 0,
+            left: 0,
+            task: known.clone().unwrap_or(Task::Trash { paths: Vec::new() }),
             closed: false,
             open: Leftovers::default(),
         };
@@ -455,9 +654,15 @@ impl Unfinished {
         let mut holds = Vec::new();
         let mut made = Vec::new();
         let mut moved = HashSet::new();
-        let untouched = handed && steps.is_empty();
+        let mut parts: Vec<Part> = Vec::new();
         for step in steps {
             match step {
+                Step::Queued | Step::Paused | Step::Detached(_) => record.waiting = true,
+                Step::Started => {
+                    record.waiting = false;
+                    record.before.started = true;
+                }
+                Step::Attached | Step::Left => record.waiting = false,
                 Step::Stage(stage) => {
                     record.open.stages.insert(decode(&stage));
                 }
@@ -470,10 +675,45 @@ impl Unfinished {
                         .parked
                         .insert(decode(&parked), decode(&original));
                 }
+                Step::Bound(item, landings) => {
+                    for (target, parked) in landings {
+                        record.open.parked.insert(decode(&parked), decode(&target));
+                    }
+                    record.earlier.bound.insert(decode(&item));
+                }
+                Step::Unbound(item) => {
+                    record.earlier.bound.remove(&decode(&item));
+                }
                 Step::Done(item) => unsettled.push(decode(&item)),
+                Step::Part {
+                    item,
+                    change,
+                    whole,
+                    report,
+                } => parts.push(Part {
+                    item: decode(&item),
+                    change: change.map(|(from, to)| (from.as_deref().map(decode), decode(&to))),
+                    whole,
+                    report: *report,
+                    settled: false,
+                }),
+                Step::Making(source, target) => {
+                    record
+                        .earlier
+                        .making
+                        .insert(decode(&source), decode(&target));
+                }
+                Step::Unmade(source) => {
+                    record.earlier.making.remove(&decode(&source));
+                }
+                Step::Reached(entries) => record.earlier.reached = entries,
+                Step::Packed(stage, saved) => {
+                    record.earlier.packed = Some((decode(&stage), *saved));
+                }
                 Step::Flushed => {
                     done.extend(unsettled.drain(..));
                     record.earlier.copied.append(&mut made);
+                    parts.iter_mut().for_each(|part| part.settled = true);
                 }
                 Step::Holds {
                     stage,
@@ -481,21 +721,24 @@ impl Unfinished {
                     mount,
                 } => holds.push((decode(&stage), decode(&source), mount, boot.clone())),
                 Step::Copied(copy) => made.push(*copy),
+                Step::Landing(source, landing) => {
+                    record.earlier.landings.insert(decode(&source), landing);
+                }
                 Step::Moved(from, to) => {
                     let pair = (decode(&from), decode(&to));
                     if moved.insert(pair.clone()) {
                         record.earlier.moved.push(pair);
                     }
                 }
-                Step::Paused | Step::Detached(_) => record.paused = true,
-                Step::Left => record.paused = false,
                 Step::Resumed(at) => {
                     if at != boot {
                         unsettled.clear();
                         made.clear();
+                        parts.retain(|part| part.settled || part.change.is_some());
+                        record.earlier.reached = 0;
                     }
                     boot = at;
-                    record.paused = false;
+                    record.waiting = false;
                 }
                 Step::Lost => lost = true,
                 Step::Closed => record.closed = true,
@@ -505,12 +748,19 @@ impl Unfinished {
         if trusted {
             done.extend(unsettled);
             record.earlier.copied.append(&mut made);
+            parts.iter_mut().for_each(|part| part.settled = true);
+        } else {
+            record.earlier.reached = 0;
         }
         record
             .earlier
             .moved
-            .retain(|(from, to)| from.symlink_metadata().is_err() && to.symlink_metadata().is_ok());
-        if matches!(record.plan.kind, Kind::Copy | Kind::Move) {
+            .retain(|(from, to)| !there(from) && there(to));
+        let kind = record.task.kind();
+        if matches!(
+            kind,
+            Kind::Copy | Kind::Move | Kind::Redo | Kind::Undo | Kind::Extract
+        ) {
             for (stage, source, mount, boot) in holds {
                 if record.open.stages.contains(&stage) && resumable(&stage) {
                     let same = !lost && boot == now && mount.is_some() && mount == mount_of(&stage);
@@ -519,21 +769,73 @@ impl Unfinished {
                     } else {
                         Trust::Compare
                     };
-                    record.earlier.partials.insert(source, (stage, trust));
+                    if same || kind != Kind::Extract {
+                        record.earlier.partials.insert(source, (stage, trust));
+                    }
                 }
             }
         }
-        let kept = matches!(record.plan.kind, Kind::Copy);
-        record.plan.items.retain(|item| {
-            untouched
-                || !done.contains(item)
-                    && (kept || is_remote(item) || item.symlink_metadata().is_ok())
-        });
-        if age > RECORD_KEPT && record.clean().is_ok() {
+        if let Some((stage, _)) = &record.earlier.packed
+            && !(record.open.stages.contains(stage) && resumable(stage))
+        {
+            record.earlier.packed = None;
+        }
+        record.settle(parts, &mut done);
+        record.before.done = done;
+        let items = record.task.items();
+        record.total = items.len();
+        let left = record.task.left(&record.before).items();
+        let done = &record.before.done;
+        record.left = left.iter().filter(|item| !done.contains(*item)).count();
+        if (age > RECORD_KEPT || known.is_none()) && record.clean().is_ok() {
             record.forget();
             return Ok(None);
         }
-        Ok(Some((header.started, record)))
+        let order = if header.order > 0 {
+            header.order
+        } else {
+            Duration::from_secs(header.started).as_nanos() as u64
+        };
+        Ok(known.map(|_| (order, record)))
+    }
+
+    fn settle(&mut self, parts: Vec<Part>, done: &mut HashSet<PathBuf>) {
+        let last: HashMap<PathBuf, usize> = parts
+            .iter()
+            .enumerate()
+            .map(|(at, part)| (part.item.clone(), at))
+            .collect();
+        let whole: Vec<PathBuf> = parts
+            .iter()
+            .filter(|part| part.whole && part.stands())
+            .map(|part| part.item.clone())
+            .collect();
+        let trashing = matches!(
+            self.task.kind(),
+            Kind::Trash | Kind::Restore | Kind::Undo | Kind::Redo
+        );
+        for (at, part) in parts.into_iter().enumerate() {
+            if trashing && let Some((from, to)) = &part.change {
+                from.iter()
+                    .chain([to])
+                    .for_each(|path| crate::trash::drop_orphan_info(path));
+            }
+            let covered = whole
+                .iter()
+                .any(|item| part.item != *item && part.item.starts_with(item));
+            if last[&part.item] == at && !covered && part.stands() {
+                done.insert(part.item.clone());
+                self.earlier.parts.push((part.item, part.report));
+            }
+        }
+    }
+
+    pub fn name(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn finished(&self) -> bool {
+        self.closed || (!self.waiting && self.total > 0 && self.left == 0)
     }
 
     pub fn reachable(&self) -> bool {
@@ -542,8 +844,8 @@ impl Unfinished {
             .iter()
             .chain(self.open.parked.keys())
             .filter_map(|path| path.parent())
-            .chain(self.plan.destination.as_deref())
-            .all(|folder| is_remote(folder) || folder.is_dir())
+            .all(Path::is_dir)
+            && self.task.reachable()
     }
 
     pub fn clean(&self) -> Result<()> {
@@ -555,7 +857,9 @@ impl Unfinished {
             .earlier
             .partials
             .values()
-            .map(|(stage, _)| stage.clone())
+            .map(|(stage, _)| stage)
+            .chain(self.earlier.packed.iter().map(|(stage, _)| stage))
+            .cloned()
             .collect();
         let settled = Leftovers {
             stages: self.open.stages.difference(&partials).cloned().collect(),
@@ -565,7 +869,7 @@ impl Unfinished {
         settled.clean()
     }
 
-    pub fn resume(self) -> Result<(Plan, Journal)> {
+    pub fn resume(self) -> Result<(Task, Journal)> {
         let mut file = self.held;
         file.set_len(self.kept)?;
         file.seek(SeekFrom::End(0))?;
@@ -574,9 +878,10 @@ impl Unfinished {
             file: Mutex::new(file),
             open: Mutex::new(self.open),
             earlier: Mutex::new(self.earlier),
+            before: self.before,
         };
         journal.write(&Step::Resumed(boot_id()))?;
-        Ok((self.plan, journal))
+        Ok((self.task, journal))
     }
 
     pub fn dismiss(self) -> Result<()> {
@@ -643,6 +948,18 @@ impl Earlier {
     pub fn partial(&mut self, source: &Path, parent: &Path) -> Option<(PathBuf, Trust)> {
         let (stage, trust) = self.partials.remove(source)?;
         (stage.parent() == Some(parent) && resumable(&stage)).then_some((stage, trust))
+    }
+
+    pub fn under(&mut self, item: &Path) -> OpReport {
+        let mut report = OpReport::default();
+        self.parts.retain(|(path, part)| {
+            let within = path.starts_with(item);
+            if within {
+                report.absorb(part.clone());
+            }
+            !within
+        });
+        report
     }
 
     pub fn stored(&self) -> u64 {

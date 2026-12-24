@@ -576,8 +576,8 @@ pub fn unfinished(s: &Ui, k: &Kit) -> Vec<El> {
         .take(UNFINISHED_SHOWN)
         .enumerate()
         .map(|(index, record)| {
-            let label = actions::kind_label(record.plan.kind);
-            let mut toast = Toast::new(
+            let label = actions::kind_label(record.task.kind());
+            Toast::new(
                 format!("unfinished-{index}"),
                 format!("{label} didn’t finish"),
             )
@@ -587,16 +587,14 @@ pub fn unfinished(s: &Ui, k: &Kit) -> Vec<El> {
                 if index < s.unfinished.len() {
                     actions::dismiss_unfinished(s, index);
                 }
-            });
-            if record.plan.kind.repeatable() {
-                toast = toast.action(k, "Continue", true, move |s: &mut Ui, _| {
-                    if index < s.unfinished.len() {
-                        let record = s.unfinished.remove(index);
-                        actions::resume(s, record);
-                    }
-                });
-            }
-            toast.build(k)
+            })
+            .action(k, "Continue", true, move |s: &mut Ui, _| {
+                if index < s.unfinished.len() {
+                    let record = s.unfinished.remove(index);
+                    actions::resume(s, record);
+                }
+            })
+            .build(k)
         })
         .collect()
 }
@@ -609,17 +607,16 @@ fn name_of(path: &Path) -> String {
 }
 
 fn unfinished_detail(record: &Unfinished) -> String {
-    let left = match record.plan.items.as_slice() {
-        [only] if record.total == 1 => format!("“{}”", name_of(only)),
-        items => format!("{} of {} items left", items.len(), record.total),
+    let left = match record.task.items().as_slice() {
+        [only] => format!("“{}”", name_of(only)),
+        _ => format!("{} of {} items left", record.left, record.total),
     };
-    let folder = record.plan.destination.as_deref().map(name_of);
-    match (record.plan.kind, folder) {
+    let folder = record.task.destination().map(name_of);
+    match (record.task.kind(), folder) {
         (Kind::Copy | Kind::Move, Some(folder)) => format!("{left} for “{folder}”"),
         (Kind::Extract, Some(folder)) => format!("Some files are already in “{folder}”"),
-        (Kind::Compress, _) => "No archive was made".into(),
-        (Kind::Delete, _) => "Some items may still be there".into(),
-        (Kind::Rename, _) => "Some items kept their old names".into(),
+        (Kind::Compress, Some(folder)) => format!("The archive isn’t in “{folder}” yet"),
+        (Kind::Undo | Kind::Redo | Kind::History, _) => "Some items are still to do".into(),
         _ => left,
     }
 }

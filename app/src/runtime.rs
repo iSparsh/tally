@@ -622,10 +622,9 @@ fn handle_event(
         crate::services::Event::FoldersProbed { folders, skipped } => {
             crate::tabs::open_folders(s, folders, skipped)
         }
-        crate::services::Event::Unfinished(record) if record.paused && record.plan.pausable() => {
-            actions::resume(s, record)
-        }
-        crate::services::Event::Unfinished(record) => s.unfinished.push(record),
+        crate::services::Event::Unfinished(record) if record.waiting => actions::resume(s, *record),
+        crate::services::Event::Running(running) => actions::rejoin(s, running),
+        crate::services::Event::Unfinished(record) => s.unfinished.push(*record),
         crate::services::Event::Op { id, event } => match event {
             OpEvent::Adopted { job, answer } => {
                 s.conflict_default = s.conflict_default.or(answer);
@@ -687,6 +686,10 @@ fn handle_event(
                         edit: rune::TextEdit::new(""),
                     });
                 }
+            }
+            OpEvent::Gone => {
+                s.cancelling_jobs.remove(&id);
+                s.jobs.retain(|job| job.id != id);
             }
             OpEvent::Done { report } => {
                 let report = std::sync::Arc::new(*report);
@@ -963,7 +966,7 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 crate::services::Operation::CreateFile {
                     parent,
                     name,
-                    contents: Vec::new(),
+                    contents: Default::default(),
                 }
             };
             let id = s.services.submit_operation(s.id, op);

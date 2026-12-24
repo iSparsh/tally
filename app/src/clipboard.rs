@@ -259,7 +259,7 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                             crate::services::Operation::CreateFile {
                                 parent,
                                 name,
-                                contents: png,
+                                contents: png.into(),
                             },
                         );
                         actions::track_job(s, id, "Paste Image");

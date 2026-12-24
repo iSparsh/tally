@@ -2,7 +2,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::fd::{BorrowedFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Command, Stdio};
@@ -14,10 +15,9 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use serde::{Deserialize, Serialize};
 
-use crate::journal::{Kind, Plan, Unfinished};
-use crate::operations::{
-    self, Conflict, ConflictChoice, OpContext, OpReport, Progress, control_changed,
-};
+use crate::journal::{Running, Unfinished};
+use crate::operations::{Conflict, ConflictChoice, OpContext, OpReport, Progress, control_changed};
+use crate::task::Task;
 use crate::worker;
 
 pub const FLAG: &str = "--file-worker";
@@ -26,7 +26,7 @@ const NEUTRAL_DIR: &str = "/";
 const STOPPED: &str = "Stopped before it finished";
 
 pub trait Desk: Sync {
-    fn alone(&self, plan: &Plan);
+    fn alone(&self, task: &Task);
     fn asked(&self, conflict: &Conflict);
     fn finished(&self, report: &OpReport);
     fn handed_over(&self);
@@ -43,6 +43,7 @@ struct Control {
 enum Ask {
     Control(Control),
     Answer(ConflictChoice),
+    Secret(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -61,14 +62,6 @@ fn send(stream: &UnixStream, message: &impl Serialize) -> Result<()> {
 
 fn locked<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn perform(plan: &Plan, ctx: &OpContext) -> OpReport {
-    let folder = plan.destination.as_deref().unwrap_or(NEUTRAL_DIR.as_ref());
-    match plan.kind {
-        Kind::Move => operations::move_paths(&plan.items, folder, ctx),
-        _ => operations::copy(&plan.items, folder, ctx),
-    }
 }
 
 struct Orders<'a> {
@@ -117,23 +110,9 @@ impl Orders<'_> {
     }
 }
 
-pub fn run(plan: &Plan, ctx: &mut OpContext, started: impl FnOnce()) -> Option<OpReport> {
-    let program = worker::program().filter(|_| plan.pausable())?;
-    let record = ctx.journal.as_ref()?.share().ok()?;
-    let (stream, theirs) = UnixStream::pair().ok()?;
-    let mut child = Command::new(program)
-        .arg(FLAG)
-        .current_dir(NEUTRAL_DIR)
-        .process_group(0)
-        .stdin(OwnedFd::from(theirs))
-        .stdout(record)
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    ctx.journal = None;
-    started();
+fn converse(stream: &UnixStream, ctx: &OpContext) -> Option<OpReport> {
     let orders = Orders {
-        stream: &stream,
+        stream,
         ctx,
         sent: Mutex::default(),
     };
@@ -151,19 +130,59 @@ pub fn run(plan: &Plan, ctx: &mut OpContext, started: impl FnOnce()) -> Option<O
         report
     });
     let _ = stream.shutdown(Shutdown::Both);
+    report
+}
+
+pub fn run(task: &Task, ctx: &mut OpContext, started: impl FnOnce()) -> Option<OpReport> {
+    let program = worker::program()?;
+    let record = ctx.journal.as_ref()?.share().ok()?;
+    let (stream, theirs) = UnixStream::pair().ok()?;
+    let mut child = Command::new(program)
+        .arg(FLAG)
+        .current_dir(NEUTRAL_DIR)
+        .process_group(0)
+        .stdin(OwnedFd::from(theirs))
+        .stdout(record)
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    ctx.journal = None;
+    started();
+    if let Some(password) = task.password() {
+        let _ = send(&stream, &Ask::Secret(password.into()));
+    }
+    let report = converse(&stream, ctx);
     let _ = child.wait();
     Some(report.unwrap_or_else(|| OpReport {
-        operation: format!("{:?}", plan.kind),
+        operation: format!("{:?}", task.kind()),
         failed: vec![(
-            plan.items.first().cloned().unwrap_or_default(),
+            task.items().first().cloned().unwrap_or_default(),
             STOPPED.into(),
         )],
         ..Default::default()
     }))
 }
 
+fn address(line: &str) -> io::Result<SocketAddr> {
+    SocketAddr::from_abstract_name(line)
+}
+
+fn ours(stream: &UnixStream) -> bool {
+    rustix::net::sockopt::socket_peercred(stream)
+        .is_ok_and(|peer| peer.uid == rustix::process::geteuid())
+}
+
+pub fn attach(running: &Running, ctx: &OpContext, started: impl FnOnce()) -> Option<OpReport> {
+    let stream = UnixStream::connect_addr(&address(&running.line).ok()?).ok()?;
+    if !ours(&stream) {
+        return None;
+    }
+    started();
+    converse(&stream, ctx)
+}
+
 struct Line {
-    stream: UnixStream,
+    stream: Mutex<UnixStream>,
     alone: AtomicBool,
     last: Mutex<Option<Instant>>,
     waiting: Mutex<Option<Progress>>,
@@ -172,6 +191,10 @@ struct Line {
 }
 
 impl Line {
+    fn tell(&self, message: &Tell) -> Result<()> {
+        send(&locked(&self.stream), message)
+    }
+
     fn alone(&self) -> bool {
         self.alone.load(Ordering::Acquire)
     }
@@ -187,12 +210,12 @@ impl Line {
         }
         *last = Some(Instant::now());
         *locked(&self.waiting) = None;
-        let _ = send(&self.stream, &Tell::Progress(progress));
+        let _ = self.tell(&Tell::Progress(progress));
     }
 
     fn catch_up(&self) {
         if let Some(progress) = locked(&self.waiting).take() {
-            let _ = send(&self.stream, &Tell::Progress(progress));
+            let _ = self.tell(&Tell::Progress(progress));
         }
     }
 
@@ -203,7 +226,7 @@ impl Line {
         suspend: impl Fn(),
     ) -> ConflictChoice {
         self.catch_up();
-        let _ = send(&self.stream, &Tell::Conflict(conflict.clone()));
+        let _ = self.tell(&Tell::Conflict(conflict.clone()));
         while !ended() {
             if self.alone() {
                 *locked(&self.question) = Some(conflict.clone());
@@ -218,45 +241,95 @@ impl Line {
     }
 }
 
-fn listen(
-    line: &Line,
-    ctx: &OpContext,
-    plan: &Plan,
-    answer: &Sender<Option<ConflictChoice>>,
-    desk: &dyn Desk,
-    over: &AtomicBool,
-) {
-    for text in BufReader::new(&line.stream).lines() {
-        match text.ok().and_then(|text| serde_json::from_str(&text).ok()) {
-            Some(Ask::Control(control)) => {
-                ctx.paused.store(control.paused, Ordering::Release);
-                ctx.cancel.store(control.cancelled, Ordering::Release);
-                if control.suspended {
-                    ctx.suspended.store(true, Ordering::Release);
+struct Listener<'a> {
+    line: &'a Line,
+    ctx: &'a OpContext,
+    task: &'a Task,
+    answer: &'a Sender<Option<ConflictChoice>>,
+    secret: &'a Sender<Option<String>>,
+    desk: &'a dyn Desk,
+    over: &'a AtomicBool,
+}
+
+impl Listener<'_> {
+    fn hear(&self, stream: UnixStream) {
+        for text in BufReader::new(stream).lines() {
+            match text.ok().and_then(|text| serde_json::from_str(&text).ok()) {
+                Some(Ask::Control(control)) => {
+                    self.ctx.paused.store(control.paused, Ordering::Release);
+                    self.ctx.cancel.store(control.cancelled, Ordering::Release);
+                    if control.suspended {
+                        self.ctx.suspended.store(true, Ordering::Release);
+                    }
+                    control_changed();
+                    let _ = self.answer.send(None);
                 }
+                Some(Ask::Answer(choice)) => {
+                    let _ = self.answer.send(Some(choice));
+                }
+                Some(Ask::Secret(secret)) => {
+                    let _ = self.secret.send(Some(secret));
+                }
+                None => break,
+            }
+        }
+        let _ = self.secret.send(None);
+    }
+
+    fn listen(&self, mut stream: UnixStream) {
+        loop {
+            self.hear(stream);
+            if self.over.load(Ordering::Acquire) {
+                return;
+            }
+            let door = self.open_door();
+            if let Some(journal) = &self.ctx.journal {
+                journal.detached();
+            }
+            self.line.alone.store(true, Ordering::Release);
+            if self.ctx.paused() {
+                self.ctx.suspended.store(true, Ordering::Release);
                 control_changed();
-                let _ = answer.send(None);
             }
-            Some(Ask::Answer(choice)) => {
-                let _ = answer.send(Some(choice));
+            let _ = self.answer.send(None);
+            if !self.ctx.halted() {
+                self.desk.alone(self.task);
             }
-            None => break,
+            let Some(next) = door.and_then(|door| self.await_window(&door)) else {
+                return;
+            };
+            stream = next;
         }
     }
-    if over.load(Ordering::Acquire) {
-        return;
+
+    fn open_door(&self) -> Option<UnixListener> {
+        let journal = self.ctx.journal.as_ref()?;
+        if !self.task.keeps_running() {
+            return None;
+        }
+        UnixListener::bind_addr(&address(&journal.line()).ok()?).ok()
     }
-    if let Some(journal) = &ctx.journal {
-        journal.detached();
-    }
-    line.alone.store(true, Ordering::Release);
-    if ctx.paused() {
-        ctx.suspended.store(true, Ordering::Release);
-        control_changed();
-    }
-    let _ = answer.send(None);
-    if !ctx.suspended() && !ctx.cancelled() {
-        desk.alone(plan);
+
+    fn await_window(&self, door: &UnixListener) -> Option<UnixStream> {
+        loop {
+            if self.over.load(Ordering::Acquire) {
+                return None;
+            }
+            let (stream, _) = door.accept().ok()?;
+            if self.over.load(Ordering::Acquire) {
+                return None;
+            }
+            if !ours(&stream) {
+                continue;
+            }
+            *locked(&self.line.stream) = stream.try_clone().ok()?;
+            if let Some(journal) = &self.ctx.journal {
+                journal.attached();
+            }
+            self.line.alone.store(false, Ordering::Release);
+            self.desk.handed_over();
+            return Some(stream);
+        }
     }
 }
 
@@ -298,9 +371,12 @@ fn work(desk: &dyn Desk) -> Result<()> {
     pause_when_told(suspended.clone(), answer.clone())?;
     let stream = UnixStream::from(inherited(libc::STDIN_FILENO)?);
     let record = File::from(inherited(libc::STDOUT_FILENO)?);
-    let (plan, journal) = Unfinished::adopt(record)?.resume()?;
+    let record = Unfinished::adopt(record)?;
+    let needs_secret = record.locked;
+    let (mut task, journal) = record.resume()?;
+    let door = journal.line();
     let line = Arc::new(Line {
-        stream: stream.try_clone()?,
+        stream: Mutex::new(stream.try_clone()?),
         alone: AtomicBool::new(false),
         last: Mutex::default(),
         waiting: Mutex::default(),
@@ -329,25 +405,51 @@ fn work(desk: &dyn Desk) -> Result<()> {
         ..Default::default()
     };
     let over = AtomicBool::new(false);
-    let mut report = std::thread::scope(|scope| {
-        scope.spawn(|| listen(&line, &ctx, &plan, &answer, desk, &over));
-        let report = catch_unwind(AssertUnwindSafe(|| perform(&plan, &ctx)));
+    let (secret, secrets) = unbounded();
+    let described = task.clone();
+    let listener = Listener {
+        line: &line,
+        ctx: &ctx,
+        task: &described,
+        answer: &answer,
+        secret: &secret,
+        desk,
+        over: &over,
+    };
+    let mut unlocked = true;
+    let report = std::thread::scope(|scope| {
+        scope.spawn(|| listener.listen(stream));
+        if needs_secret {
+            let secret = secrets.recv().ok().flatten();
+            unlocked = secret.is_some();
+            task.unlock(secret);
+        }
+        let report = if unlocked {
+            catch_unwind(AssertUnwindSafe(|| task.perform(&ctx)))
+        } else {
+            Ok(OpReport {
+                suspended: true,
+                ..Default::default()
+            })
+        };
         over.store(true, Ordering::Release);
-        let _ = stream.shutdown(Shutdown::Read);
+        let _ = locked(&line.stream).shutdown(Shutdown::Read);
+        if let Ok(door) = address(&door) {
+            let _ = UnixStream::connect_addr(&door);
+        }
         report
     })
     .map_err(|_| anyhow::anyhow!(STOPPED))?;
-    report.again = plan.left_over(&report).map(Box::new);
-    let kept_paused = ctx.paused() && line.alone();
+    let kept_paused = !unlocked || ctx.paused() && line.alone();
     let journal = ctx.journal.take().context("the record is gone")?;
     if report.suspended && kept_paused {
         journal.leave();
     } else {
-        journal.conclude(&plan, &report, line.alone());
+        journal.conclude(&task, &report, line.alone());
     }
     if !line.alone() {
         line.catch_up();
-        if send(&stream, &Tell::Done(Box::new(report.clone()))).is_ok() {
+        if line.tell(&Tell::Done(Box::new(report.clone()))).is_ok() {
             return Ok(());
         }
     }

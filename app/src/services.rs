@@ -8,11 +8,12 @@ mod remembered;
 mod removal;
 mod saver;
 mod session;
+pub(crate) use jobs::Record;
 pub use jobs::{OpControl, Question};
 pub use listings::{ListRequest, Reply, resolve};
 pub use remembered::{DEVICE, FREE_SPACE, IS_FOLDER, WRITABLE};
 pub use removal::Removal;
-use removal::{Removals, Work};
+use removal::{Reach, Removals, Work};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ use fff_search::{
 };
 
 use tally_core::agent::WindowDef;
-use tally_core::archive::{self, ArchiveFormat, Compression};
+use tally_core::archive;
 use tally_core::arrange::{Arrange, Arrangement};
 use tally_core::config::{Config, ThumbnailPolicy, Thumbnails};
 use tally_core::listing::{Entries, ListOptions};
@@ -120,7 +121,8 @@ pub enum Event {
         id: u64,
         event: OpEvent,
     },
-    Unfinished(tally_core::journal::Unfinished),
+    Unfinished(Box<tally_core::journal::Unfinished>),
+    Running(tally_core::journal::Running),
     Mounted {
         pane: u64,
         location: Location,
@@ -196,17 +198,12 @@ pub enum OpEvent {
     Done {
         report: Box<OpReport>,
     },
+    Gone,
     Password {
         archive: PathBuf,
         members: Option<Vec<String>>,
         dest: PathBuf,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HistoryDirection {
-    Undo,
-    Redo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,65 +228,7 @@ impl DriveAction {
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum Operation {
-    Copy {
-        paths: Vec<PathBuf>,
-        dest: PathBuf,
-    },
-    Move {
-        paths: Vec<PathBuf>,
-        dest: PathBuf,
-    },
-    Trash {
-        paths: Vec<PathBuf>,
-    },
-    Restore {
-        entries: Vec<tally_core::Entry>,
-    },
-    Delete {
-        targets: Vec<DeleteTarget>,
-        in_trash: bool,
-    },
-    CreateDir {
-        parent: PathBuf,
-        name: String,
-    },
-    CreateFile {
-        parent: PathBuf,
-        name: String,
-        contents: Vec<u8>,
-    },
-    CreateLink {
-        target: PathBuf,
-        link: PathBuf,
-        hard: bool,
-    },
-    Rename {
-        path: PathBuf,
-        name: String,
-    },
-    BatchRename {
-        pairs: Vec<(PathBuf, PathBuf)>,
-    },
-    Compress {
-        sources: Vec<PathBuf>,
-        dest: PathBuf,
-        format: ArchiveFormat,
-        compression: Compression,
-        password: Option<String>,
-    },
-    Extract {
-        archive: PathBuf,
-        members: Option<Vec<String>>,
-        dest: PathBuf,
-        password: Option<String>,
-    },
-    History {
-        action: HistoryAction,
-        direction: HistoryDirection,
-    },
-}
+pub use tally_core::task::{HistoryDirection, Task as Operation};
 
 #[derive(Default, Debug, Clone)]
 pub struct JobView {
@@ -376,7 +315,7 @@ struct OperationRequest {
     window: u64,
     id: u64,
     operation: Arc<Operation>,
-    journal: Option<tally_core::journal::Journal>,
+    record: Record,
 }
 
 fn stream_search(
@@ -424,6 +363,8 @@ pub struct Services {
     frecency: OnceLock<SharedFrecency>,
     jobs: Sender<Job>,
     operations: Sender<Work>,
+    joined: Mutex<HashSet<String>>,
+    finding: Mutex<()>,
     removals: Mutex<Removals>,
     readers: readers::Readers,
     thumb_pending: Mutex<HashSet<(u64, PathBuf, bool)>>,
@@ -709,7 +650,8 @@ impl Services {
         let (refresh, requests) = crossbeam_channel::bounded(1);
         let (jobs, receive) = unbounded::<Job>();
         let (sizes, size_jobs) = unbounded::<SizeJob>();
-        let (operations, operation_rx) = unbounded::<Work>();
+        let (operations, submitted) = unbounded::<Work>();
+        let (recorded, operation_rx) = unbounded::<Work>();
         let count = if config.advanced.listing_workers > 0 {
             config.advanced.listing_workers.clamp(1, 16)
         } else {
@@ -734,6 +676,8 @@ impl Services {
             frecency: OnceLock::new(),
             jobs,
             operations,
+            joined: Mutex::default(),
+            finding: Mutex::default(),
             removals: Mutex::default(),
             readers: Default::default(),
             thumb_pending: Mutex::new(HashSet::new()),
@@ -785,6 +729,10 @@ impl Services {
             .name("tally-saver".into())
             .spawn(move || worker.run_saver(saves))
             .expect("settings worker");
+        std::thread::Builder::new()
+            .name("tally-ledger".into())
+            .spawn(move || jobs::keep_ledger(&submitted, &recorded))
+            .expect("ledger worker");
         let worker = services.clone();
         std::thread::Builder::new()
             .name("tally-ops".into())
@@ -1588,20 +1536,15 @@ impl Services {
     }
 
     pub fn submit_operation(&self, window: u64, operation: Operation) -> u64 {
-        self.submit_with(window, operation, None)
+        self.submit_with(window, operation, Record::New)
     }
 
-    pub fn submit_with(
-        &self,
-        window: u64,
-        operation: Operation,
-        journal: Option<tally_core::journal::Journal>,
-    ) -> u64 {
+    pub(crate) fn submit_with(&self, window: u64, operation: Operation, record: Record) -> u64 {
         let pending = self.removals.lock();
         let id = next_id();
         if pending.conflicts(&operation) {
             drop(pending);
-            if let Some(journal) = journal {
+            if let Record::Open(journal) = record {
                 journal.leave();
             }
             self.reject_operation(
@@ -1621,12 +1564,12 @@ impl Services {
                 operation.affected_roots(&self.volume_roots.read()),
             ),
         );
-        let result = self.operations.send(Work::Files(OperationRequest {
+        let result = self.operations.send(Work::Files(Box::new(OperationRequest {
             window,
             id,
             operation,
-            journal,
-        }));
+            record,
+        })));
         drop(pending);
         if let Err(crossbeam_channel::SendError(Work::Files(request))) = result {
             self.op_controls.lock().remove(&id);
@@ -1826,13 +1769,7 @@ impl Services {
         }
     }
 
-    fn execute_operation(
-        &self,
-        window: u64,
-        id: u64,
-        operation: Operation,
-        journal: Option<tally_core::journal::Journal>,
-    ) {
+    fn execute_operation(&self, window: u64, id: u64, operation: Operation, record: Record) {
         let control = self
             .op_controls
             .lock()
@@ -1878,23 +1815,27 @@ impl Services {
                 control.answer(&rx)
             })
         };
-        let plan = operation.plan();
+        let (journal, running) = match record {
+            Record::Open(journal) => (Some(*journal), None),
+            Record::Running(running) => (None, Some(running)),
+            Record::New => (None, None),
+        };
         let mut ctx = OpContext {
-            journal: journal.or_else(|| jobs::open_journal(plan.as_ref())),
+            journal,
             cancel: control.cancel.clone(),
             paused: control.paused.clone(),
             suspended: control.suspended.clone(),
             progress: Some(tx_progress),
             conflict: Some(tx_conflict),
         };
-        if !ctx.wait_here() || ctx.suspended() {
+        if running.is_none() && !ctx.wait_here() {
             let report = OpReport {
                 cancelled: ctx.cancelled(),
                 suspended: !ctx.cancelled(),
                 ..Default::default()
             };
-            if let Some((journal, plan)) = ctx.journal.zip(plan) {
-                journal.conclude(&plan, &report, false);
+            if let Some(journal) = ctx.journal {
+                journal.conclude(&operation, &report, false);
             }
             self.restore_history(operation);
             self.finish_operation(window, id, report);
@@ -1904,235 +1845,55 @@ impl Services {
             window,
             id,
             OpEvent::Started {
-                destination: plan.as_ref().and_then(|plan| plan.destination.clone()),
+                destination: operation.destination().map(Path::to_owned),
             },
         );
-        let mut history: Option<HistoryAction> = None;
-        let mut replayed = None;
-        let mut apart = plan.as_ref().and_then(|plan| {
-            tally_core::background::run(plan, &mut ctx, || {
-                control.apart.store(true, Ordering::Release);
-                self.wake_window(window);
-            })
-        });
-        let mut password_prompt: Option<(PathBuf, Option<Vec<String>>, PathBuf)> = None;
-        let mut report = match operation {
-            Operation::Copy { paths, dest } => {
-                let report = apart
-                    .take()
-                    .unwrap_or_else(|| operations::copy(&paths, &dest, &ctx));
-                if !report.copied.is_empty() {
-                    history = Some(HistoryAction::Copy {
-                        copies: report.copy_records(),
-                    });
-                }
-                report
-            }
-            Operation::Move { paths, dest } => {
-                let report = apart
-                    .take()
-                    .unwrap_or_else(|| operations::move_paths(&paths, &dest, &ctx));
-                if !report.moved.is_empty() || !report.emptied.is_empty() {
-                    history = Some(HistoryAction::Move {
-                        pairs: report.moved.clone(),
-                        emptied: report.emptied.clone(),
-                    });
-                }
-                report
-            }
-            Operation::Trash { paths } => {
-                let report = trash::trash_paths(&paths, &ctx);
-                if !report.trashed.is_empty() {
-                    history = Some(HistoryAction::Trash {
-                        items: report.trashed.clone(),
-                    });
-                }
-                report
-            }
-            Operation::Restore { entries } => {
-                let (report, items) = restore_entries(&entries, &ctx);
-                if !items.is_empty() {
-                    history = Some(HistoryAction::Restore { items });
-                }
-                report
-            }
-            Operation::Delete { targets, in_trash } => {
-                if in_trash {
-                    trash::delete_confirmed(&targets, &ctx)
-                } else {
-                    operations::delete_confirmed(&targets, &ctx)
-                }
-            }
-            Operation::CreateDir { parent, name } => match operations::create_dir(&parent, &name) {
-                Ok(path) => {
-                    history = (!operations::is_remote(&path)).then_some(HistoryAction::CreateDir {
-                        paths: vec![path.clone()],
-                    });
-                    OpReport {
-                        operation: "New Folder".into(),
-                        succeeded: 1,
-                        items: 1,
-                        created: vec![path],
-                        ..OpReport::default()
-                    }
-                }
-                Err(e) => OpReport {
-                    operation: "New Folder".into(),
-                    failed: vec![(parent.join(&name), e.to_string())],
-                    ..OpReport::default()
-                },
-            },
-            Operation::CreateFile {
-                parent,
-                name,
-                contents,
-            } => match operations::create_file(&parent, &name, &contents) {
-                Ok(path) => {
-                    history = Some(operations::created_file(path.clone(), contents.into()));
-                    OpReport {
-                        operation: "New File".into(),
-                        succeeded: 1,
-                        items: 1,
-                        created: vec![path],
-                        ..OpReport::default()
-                    }
-                }
-                Err(e) => OpReport {
-                    operation: "New File".into(),
-                    failed: vec![(parent.join(&name), e.to_string())],
-                    ..OpReport::default()
-                },
-            },
-            Operation::CreateLink { target, link, hard } => {
-                match operations::create_link(&target, &link, hard) {
-                    Ok(()) => {
-                        history = Some(HistoryAction::Link {
-                            hard,
-                            links: vec![(link.clone(), target)],
-                        });
-                        OpReport {
-                            operation: "Create Link".into(),
-                            succeeded: 1,
-                            items: 1,
-                            created: vec![link],
-                            ..OpReport::default()
-                        }
-                    }
-                    Err(e) => OpReport {
-                        operation: "Create Link".into(),
-                        failed: vec![(link, e.to_string())],
-                        ..OpReport::default()
-                    },
-                }
-            }
-            Operation::Rename { path, name } => match operations::rename_one(&path, &name) {
-                Ok(new) => {
-                    let undoable = path != new && !operations::is_remote(&path);
-                    history = undoable.then_some(HistoryAction::Move {
-                        pairs: vec![(path.clone(), new.clone())],
-                        emptied: Vec::new(),
-                    });
-                    OpReport {
-                        operation: "Rename".into(),
-                        succeeded: 1,
-                        items: 1,
-                        moved: vec![(path, new)],
-                        ..OpReport::default()
-                    }
-                }
-                Err(e) => OpReport {
-                    operation: "Rename".into(),
-                    failed: vec![(path, e.to_string())],
-                    ..OpReport::default()
-                },
-            },
-            Operation::BatchRename { pairs } => match operations::batch_rename(&pairs, &ctx) {
-                Ok(report) => {
-                    history = Some(HistoryAction::Rename { pairs });
-                    report
-                }
-                Err(e) => OpReport {
-                    operation: "Rename".into(),
-                    failed: vec![(
-                        pairs.first().map(|p| p.0.clone()).unwrap_or_default(),
-                        e.to_string(),
-                    )],
-                    ..Default::default()
-                },
-            },
-            Operation::Compress {
-                sources,
-                dest,
-                format,
-                compression,
-                password,
-            } => archive::create(
-                &sources,
-                &dest,
-                format,
-                compression,
-                password.as_deref(),
-                &ctx,
-            )
-            .unwrap_or_else(|e| OpReport {
-                operation: "Compress".into(),
-                failed: vec![(dest, e.to_string())],
-                ..OpReport::default()
-            }),
-            Operation::Extract {
-                archive,
-                members,
-                dest,
-                password,
-            } => match archive::extract(
-                &archive,
-                members.as_deref(),
-                &dest,
-                password.as_deref(),
-                &ctx,
-            ) {
-                Ok(report) => report,
-                Err(e) => {
-                    let mut partial = archive::interrupted_report(&e).cloned().unwrap_or_default();
-                    if partial.created.is_empty()
-                        && partial.items == 0
-                        && archive::is_password_error(&e)
-                    {
-                        password_prompt = Some((archive.clone(), members.clone(), dest.clone()));
-                    }
-                    partial.operation = "Extract".into();
-                    let message = if partial.items == 0 {
-                        format!("{e:#}")
-                    } else {
-                        format!(
-                            "{e:#}. {} items were already extracted to {}.",
-                            partial.items,
-                            dest.display()
-                        )
-                    };
-                    partial.failed.insert(0, (archive, message));
-                    partial
-                }
-            },
-            Operation::History { action, direction } => {
-                let result = match direction {
-                    HistoryDirection::Undo => action.reverse_with(&ctx),
-                    HistoryDirection::Redo => action.forward(&ctx),
-                };
-                replayed = Some((direction, action));
-                result.unwrap_or_else(|e| OpReport {
-                    operation: "History".into(),
-                    failed: vec![(PathBuf::from("<history>"), e.to_string())],
-                    ..OpReport::default()
-                })
-            }
+        let started = || {
+            control.apart.store(true, Ordering::Release);
+            self.wake_window(window);
         };
-        if let Some(action) = history {
+        let report = match running {
+            Some(running) => {
+                let report = tally_core::background::attach(&running, &ctx, started);
+                self.joined.lock().remove(&running.line);
+                let Some(report) = report else {
+                    self.op_controls.lock().remove(&id);
+                    self.tell(window, id, OpEvent::Gone);
+                    self.find_unfinished();
+                    return;
+                };
+                report
+            }
+            None => tally_core::background::run(&operation, &mut ctx, started)
+                .unwrap_or_else(|| operation.perform(&ctx)),
+        };
+        if let Some(action) = operation.undoable(&report) {
             let mut h = self.history.lock();
             h.undo.push(action);
             h.redo.clear();
         }
-        if let Some((direction, action)) = replayed {
+        if report.locked
+            && let Operation::Extract {
+                archive,
+                members,
+                dest,
+                ..
+            } = &operation
+        {
+            self.tell(
+                window,
+                id,
+                OpEvent::Password {
+                    archive: archive.clone(),
+                    members: members.clone(),
+                    dest: dest.clone(),
+                },
+            );
+        }
+        if let Some(journal) = ctx.journal.take() {
+            journal.conclude(&operation, &report, self.away.load(Ordering::Acquire));
+        }
+        if let Operation::History { action, direction } = operation {
             let undo = direction == HistoryDirection::Undo;
             let (done, retry) = action.reconciled(undo, &report);
             let mut h = self.history.lock();
@@ -2143,24 +1904,6 @@ impl Services {
                 h.undo.extend(done);
                 h.redo.extend(retry);
             }
-        }
-        if let Some((archive, members, dest)) = password_prompt {
-            self.tell(
-                window,
-                id,
-                OpEvent::Password {
-                    archive,
-                    members,
-                    dest,
-                },
-            );
-        }
-        report.again = plan
-            .as_ref()
-            .and_then(|plan| plan.left_over(&report))
-            .map(Box::new);
-        if let Some((journal, plan)) = ctx.journal.take().zip(plan) {
-            journal.conclude(&plan, &report, self.away.load(Ordering::Acquire));
         }
         let stopped = control.apart.load(Ordering::Acquire) && !report.failed.is_empty();
         self.finish_operation(window, id, report);
@@ -2189,47 +1932,6 @@ impl Services {
             },
         );
     }
-}
-
-fn restore_entries(
-    entries: &[tally_core::Entry],
-    ctx: &OpContext,
-) -> (OpReport, Vec<trash::TrashItem>) {
-    let start = Instant::now();
-    let mut report = OpReport {
-        operation: "Restore".into(),
-        ..Default::default()
-    };
-    let mut items = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if !ctx.wait_here() {
-            report.cancelled = true;
-            break;
-        }
-        let result = DeleteTarget::selected(entry)
-            .verify()
-            .and_then(|_| trash::restore_entry(entry));
-        match result {
-            Ok((restored, item)) => {
-                report.succeeded += 1;
-                report.items += 1;
-                report.moved.push((entry.path(), restored.target.clone()));
-                report.created.push(restored.target.clone());
-                report.restored.push(restored);
-                items.push(item);
-            }
-            Err(error) => report.failed.push((entry.path(), format!("{error:#}"))),
-        }
-        ctx.report(Progress {
-            operation: report.operation.clone(),
-            current: entry.path(),
-            done_items: index as u64 + 1,
-            total_items: entries.len() as u64,
-            ..Default::default()
-        });
-    }
-    report.elapsed = start.elapsed();
-    (report, items)
 }
 
 fn enqueue_progress(inbox: &mut VecDeque<Event>, id: u64, progress: Progress) {
@@ -2288,6 +1990,12 @@ mod operation_order;
 mod tests {
     use super::*;
 
+    fn restore(entries: &[tally_core::Entry]) -> Operation {
+        Operation::Restore {
+            items: entries.iter().map(Into::into).collect(),
+        }
+    }
+
     #[test]
     fn restore_rejects_reused_paths_and_honors_cancellation_before_access() {
         let dir = tempfile::tempdir().unwrap();
@@ -2297,11 +2005,11 @@ mod tests {
         std::fs::rename(&file, dir.path().join("old")).unwrap();
         std::fs::write(&file, b"replacement").unwrap();
         let ctx = OpContext::default();
-        let (report, _) = restore_entries(std::slice::from_ref(&entry), &ctx);
+        let report = restore(std::slice::from_ref(&entry)).perform(&ctx);
         assert!(report.failed[0].1.contains("selected item has changed"));
         assert_eq!(std::fs::read(&file).unwrap(), b"replacement");
         ctx.cancel.store(true, Ordering::Release);
-        let (report, _) = restore_entries(&[entry], &ctx);
+        let report = restore(&[entry]).perform(&ctx);
         assert!(report.cancelled && report.failed.is_empty());
     }
 
@@ -2396,7 +2104,11 @@ mod tests {
         std::fs::remove_file(&second.info_path).unwrap();
         let renamed = tally_core::operations::unique_path(&note);
 
-        let (report, items) = restore_entries(&entries, &OpContext::default());
+        let operation = restore(&entries);
+        let report = operation.perform(&OpContext::default());
+        let Some(HistoryAction::Restore { items }) = operation.undoable(&report) else {
+            panic!("nothing to undo");
+        };
 
         assert_eq!(
             report.restored,

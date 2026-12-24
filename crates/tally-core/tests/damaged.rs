@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use tally_core::agent::WindowDef;
 use tally_core::config::Config;
-use tally_core::journal::{self, Journal, Kind, Plan};
+use tally_core::journal::{self, Journal};
 use tally_core::location::Location;
 use tally_core::operations::OpContext;
 use tally_core::session::Session;
 use tally_core::state::State;
+use tally_core::task::Task;
 use tally_core::trash;
 use tear_pbt::prelude::*;
 
@@ -103,10 +104,9 @@ fn a_damaged_record_never_costs_a_file() {
         fs::write(home.join(PARKED), PRECIOUS).unwrap();
         let journal = Journal::begin_in(
             &records,
-            &Plan {
-                kind: Kind::Copy,
-                items: vec![home.join("one"), home.join("two")],
-                destination: Some(home.join("trip")),
+            &Task::Copy {
+                paths: vec![home.join("one"), home.join("two")],
+                dest: home.join("trip"),
             },
         )
         .unwrap();

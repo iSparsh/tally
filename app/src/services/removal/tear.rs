@@ -371,6 +371,8 @@ fn isolated_services() -> Isolated {
         frecency: OnceLock::new(),
         jobs,
         operations,
+        joined: Mutex::default(),
+        finding: Mutex::default(),
         removals: Mutex::default(),
         readers: Default::default(),
         thumb_pending: Mutex::default(),

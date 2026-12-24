@@ -6,6 +6,21 @@ use tally_core::Entry;
 use tally_core::operations::{self, ConflictChoice, HistoryAction, OpContext};
 use tally_core::trash;
 
+fn restore_entry(entry: &tally_core::Entry) -> anyhow::Result<(trash::Restored, trash::TrashItem)> {
+    use tally_core::operations::HistoryAction;
+    let task = tally_core::task::Task::Restore {
+        items: vec![entry.into()],
+    };
+    let mut report = task.perform(&Default::default());
+    if let Some((_, why)) = report.failed.pop() {
+        anyhow::bail!(why);
+    }
+    let Some(HistoryAction::Restore { mut items }) = task.undoable(&report) else {
+        anyhow::bail!("nothing was restored");
+    };
+    Ok((report.restored.remove(0), items.remove(0)))
+}
+
 fn replace() -> OpContext {
     OpContext {
         conflict: Some(Arc::new(|_| ConflictChoice::Replace)),
@@ -91,7 +106,7 @@ fn trash_info_round_trips_raw_bytes_after_reopening() {
         info.contains("Path=/") && info.contains("%FF%20%23%25"),
         "{info}"
     );
-    trash::restore_entry(&Entry::from_path(item.trashed_path, false)).unwrap();
+    restore_entry(&Entry::from_path(item.trashed_path, false)).unwrap();
     assert_eq!(fs::read_link(src).unwrap(), Path::new("missing"));
 }
 
@@ -173,11 +188,11 @@ fn volume_trash_uses_top_directory_and_rejects_escaping_paths() {
             symlink(&folder, tmp.path().join("alias")).unwrap();
         }
         fs::write(&item.info_path, format!("[Trash Info]\nPath={path}\n")).unwrap();
-        assert!(trash::restore_entry(&entry).is_err());
+        assert!(restore_entry(&entry).is_err());
         assert!(item.trashed_path.exists());
     }
     fs::write(&item.info_path, format!("{info}Path=wrong\n")).unwrap();
-    trash::restore_entry(&entry).unwrap();
+    restore_entry(&entry).unwrap();
     assert_eq!(fs::read_to_string(&src).unwrap(), "data");
 }
 

@@ -63,13 +63,21 @@ pub fn main() {
     if let Ok(role) = std::env::var(ROLE) {
         return play(&role);
     }
-    for scenario in ALL {
+    let chosen: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    let wanted = |scenario: &Scenario| {
+        chosen.is_empty() || chosen.iter().any(|name| *name == format!("{scenario:?}"))
+    };
+    for scenario in ALL.into_iter().filter(wanted) {
         let calls = finishes_and_flushes(scenario);
         let expected = finished_tree(scenario);
+        let trash = finished_trash(scenario);
         let killed = AtomicUsize::new(0);
         (0..calls).into_par_iter().for_each(|at| {
             killed.fetch_add(
-                usize::from(survives_a_kill(scenario, at, &expected)),
+                usize::from(survives_a_kill(scenario, at, &expected, &trash)),
                 Ordering::Relaxed,
             );
         });
@@ -99,7 +107,7 @@ fn play(role: &str) {
     }
     let work = scenario.start(&world);
     tracer::wait_for_tracer();
-    let report = work(&world);
+    let report = work();
     tracer::finished();
     let text = if report.ok() {
         OK.to_owned()
@@ -134,6 +142,39 @@ fn finished_tree(scenario: Scenario) -> [Tree; 2] {
     trees(&place.world)
 }
 
+fn finished_trash(scenario: Scenario) -> Tree {
+    let place = Place::new(scenario);
+    tracer::run(place.command(scenario, WORK), Interruption::Nothing).unwrap();
+    trash(&place.world)
+}
+
+fn trash(world: &World) -> Tree {
+    tree(&world.trash())
+        .into_iter()
+        .filter(|(path, _)| !path.to_string_lossy().ends_with("-directorysizes"))
+        .map(|(path, contents)| {
+            let dated = path.extension().is_some_and(|kind| kind == "trashinfo");
+            let kept = if dated {
+                Vec::new()
+            } else if path == Path::new("directorysizes") {
+                without_dates(&contents)
+            } else {
+                contents
+            };
+            (path, kept)
+        })
+        .collect()
+}
+
+fn without_dates(sizes: &[u8]) -> Vec<u8> {
+    String::from_utf8_lossy(sizes)
+        .lines()
+        .flat_map(|line| line.split(' ').enumerate())
+        .filter(|(at, _)| *at != 1)
+        .flat_map(|(_, word)| word.bytes().chain(*b" "))
+        .collect()
+}
+
 fn report(world: &World) -> String {
     fs::read_to_string(world.here.join(REPORT)).unwrap()
 }
@@ -155,7 +196,7 @@ fn whole(scenario: Scenario, world: &World, before: &[Tree; 2], expected: &[Tree
         .collect();
     for (path, contents) in trees(world).iter().flatten() {
         assert!(
-            staged(path) || known.contains(&contents),
+            staged(path) || known.contains(&contents) || contents == scenario::DRAFTED,
             "{scenario:?} left a torn file at {} {when}",
             path.display()
         );
@@ -163,6 +204,9 @@ fn whole(scenario: Scenario, world: &World, before: &[Tree; 2], expected: &[Tree
 }
 
 fn nothing_lost(scenario: Scenario, world: &World, before: &[Tree; 2], when: &str) {
+    if scenario.deletes() {
+        return;
+    }
     let mut found: Vec<Vec<u8>> = trees(world)
         .into_iter()
         .chain([tree(&world.trash())])
@@ -205,7 +249,7 @@ fn nothing_hidden(scenario: Scenario, world: &World, when: &str) {
     }
 }
 
-fn survives_a_kill(scenario: Scenario, at: usize, expected: &[Tree; 2]) -> bool {
+fn survives_a_kill(scenario: Scenario, at: usize, expected: &[Tree; 2], trashed: &Tree) -> bool {
     let place = Place::new(scenario);
     let world = &place.world;
     let before = trees(world);
@@ -224,9 +268,12 @@ fn survives_a_kill(scenario: Scenario, at: usize, expected: &[Tree; 2]) -> bool 
     nothing_lost(scenario, world, &before, &when);
     nothing_hidden(scenario, world, &when);
     assert_eq!(world.unfinished(), 0, "{scenario:?} kept its record {when}");
-    if scenario.replaces() || scenario == Scenario::MoveMerging {
-        assert_eq!(&trees(world), expected, "{scenario:?} {when}");
-    }
+    assert!(
+        &trees(world) == expected && (scenario.replaces() || &trash(world) == trashed),
+        "{scenario:?} ended differently {when}: {:?} {:?}",
+        trees(world).map(|tree| tree.into_keys().collect::<Vec<_>>()),
+        trash(world).keys(),
+    );
     true
 }
 

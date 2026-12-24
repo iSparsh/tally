@@ -229,7 +229,7 @@ impl Trial {
                 });
             }
             OpEvent::Done { .. } | OpEvent::Adopted { .. } => {}
-            OpEvent::Password { .. } => prop_assert!(false, "unexpected-password"),
+            OpEvent::Gone | OpEvent::Password { .. } => prop_assert!(false, "unexpected-password"),
         }
     }
 

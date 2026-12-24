@@ -9,7 +9,7 @@ use tally_core::operations::ConflictChoice;
 use tally_core::search::SearchOptions;
 
 use crate::menus::ContextMenuState;
-use crate::services::{DEVICE, Operation, SearchRequest, WRITABLE};
+use crate::services::{DEVICE, Operation, Record, SearchRequest, WRITABLE};
 
 pub const SPRING_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
 const TOAST_SECONDS: f64 = 5.0;
@@ -408,7 +408,7 @@ pub fn commit_inline_edit(ui: &mut Ui) {
                             Operation::CreateFile {
                                 parent,
                                 name,
-                                contents: Vec::new(),
+                                contents: Default::default(),
                             },
                             "New File",
                         )
@@ -864,16 +864,31 @@ pub fn request_quit(ui: &mut Ui, tx: &mut rune::Tx) {
 }
 
 pub fn resume(ui: &mut Ui, record: tally_core::journal::Unfinished) {
-    match record.resume() {
-        Ok((plan, journal)) => {
-            let label = kind_label(plan.kind);
-            if let Some(operation) = Operation::from_plan(plan) {
-                let id = ui.services.submit_with(ui.id, operation, Some(journal));
-                track_job(ui, id, label);
-            }
+    if record.locked && record.task.password().is_none() {
+        let name = record.name().to_owned();
+        ui.unfinished.push(record);
+        if ui.dialog.is_none() {
+            ui.dialog = Some(Dialog::Password {
+                action: PendingArchive::Continue(name),
+                edit: TextEdit::new(""),
+            });
         }
+        return;
+    }
+    match record.resume() {
+        Ok((task, journal)) => submit_recorded(ui, task, Record::Open(Box::new(journal))),
         Err(error) => tracing::warn!("continuing an operation: {error:#}"),
     }
+}
+
+pub fn rejoin(ui: &mut Ui, running: tally_core::journal::Running) {
+    submit_recorded(ui, running.task.clone(), Record::Running(running));
+}
+
+fn submit_recorded(ui: &mut Ui, task: Operation, record: Record) {
+    let label = kind_label(task.kind());
+    let id = ui.services.submit_with(ui.id, task, record);
+    track_job(ui, id, label);
 }
 
 pub fn dismiss_unfinished(ui: &mut Ui, index: usize) {
@@ -885,12 +900,8 @@ pub fn dismiss_unfinished(ui: &mut Ui, index: usize) {
     });
 }
 
-pub fn run_plan(ui: &mut Ui, plan: tally_core::journal::Plan) {
-    let label = kind_label(plan.kind);
-    if let Some(operation) = Operation::from_plan(plan) {
-        let id = ui.services.submit_operation(ui.id, operation);
-        track_job(ui, id, label);
-    }
+pub fn run_task(ui: &mut Ui, task: Operation) {
+    submit_recorded(ui, task, Record::New);
 }
 
 pub fn kind_label(kind: tally_core::journal::Kind) -> &'static str {
@@ -903,7 +914,10 @@ pub fn kind_label(kind: tally_core::journal::Kind) -> &'static str {
         Kind::Compress => "Compress",
         Kind::Delete => "Delete",
         Kind::Rename => "Rename",
-        Kind::History => "Undo",
+        Kind::Restore => "Restore",
+        Kind::Create => "New item",
+        Kind::History | Kind::Undo => "Undo",
+        Kind::Redo => "Redo",
     }
 }
 
@@ -1013,7 +1027,7 @@ pub fn error_toast(ui: &mut Ui, report: crate::diagnostics::ErrorReport) {
 fn error_toast_again(
     ui: &mut Ui,
     report: crate::diagnostics::ErrorReport,
-    again: Option<(u64, tally_core::journal::Plan)>,
+    again: Option<(u64, Operation)>,
 ) {
     let title = report.title.clone();
     let detail = report.toast_detail();
@@ -1109,9 +1123,9 @@ pub fn error_for_op(ui: &mut Ui, id: u64, label: &str, report: &tally_core::oper
     error_toast_again(ui, diagnostic, again);
 }
 
-pub fn try_again(ui: &mut Ui, id: u64, plan: tally_core::journal::Plan) {
+pub fn try_again(ui: &mut Ui, id: u64, plan: Operation) {
     ui.jobs.retain(|job| job.id != id);
-    run_plan(ui, plan);
+    run_task(ui, plan);
 }
 
 pub fn open_error_details(ui: &mut Ui, toast_id: u64) {
@@ -1624,9 +1638,10 @@ pub fn restore_selection(ui: &mut Ui) {
 
 fn restore_entries(ui: &mut Ui, entries: Vec<tally_core::Entry>) {
     if !entries.is_empty() {
+        let items = entries.iter().map(Into::into).collect();
         let id = ui
             .services
-            .submit_operation(ui.id, Operation::Restore { entries });
+            .submit_operation(ui.id, Operation::Restore { items });
         track_job(ui, id, "Restore");
     }
 }
@@ -1777,6 +1792,18 @@ pub fn confirm_archive_password(ui: &mut Ui) {
             ui.dialog = None;
             let id = ui.services.submit_operation(ui.id, pending);
             track_job(ui, id, "Extract");
+        }
+        PendingArchive::Continue(name) => {
+            let found = ui
+                .unfinished
+                .iter()
+                .position(|record| record.name() == name);
+            ui.dialog = None;
+            if let Some(index) = found {
+                let mut record = ui.unfinished.remove(index);
+                record.task.unlock(Some(password));
+                resume(ui, record);
+            }
         }
         PendingArchive::Browse { pane, source } => {
             let pane_id = *pane;

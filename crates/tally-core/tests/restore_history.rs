@@ -6,6 +6,21 @@ use tally_core::Entry;
 use tally_core::operations::{self, HistoryAction, OpContext};
 use tally_core::trash;
 
+fn restore_entry(entry: &tally_core::Entry) -> anyhow::Result<(trash::Restored, trash::TrashItem)> {
+    use tally_core::operations::HistoryAction;
+    let task = tally_core::task::Task::Restore {
+        items: vec![entry.into()],
+    };
+    let mut report = task.perform(&Default::default());
+    if let Some((_, why)) = report.failed.pop() {
+        anyhow::bail!(why);
+    }
+    let Some(HistoryAction::Restore { mut items }) = task.undoable(&report) else {
+        anyhow::bail!("nothing was restored");
+    };
+    Ok((report.restored.remove(0), items.remove(0)))
+}
+
 const CHILD: &str = "TALLY_RESTORE_FIXTURE";
 
 #[test]
@@ -105,7 +120,7 @@ fn renamed_restore_round_trip() {
     let renamed = operations::unique_path(&note);
 
     let entry = Entry::from_path(trashed.trashed[0].trashed_path.clone(), false);
-    let (restoration, item) = trash::restore_entry(&entry).unwrap();
+    let (restoration, item) = restore_entry(&entry).unwrap();
     assert_eq!(
         restoration,
         trash::Restored {
@@ -252,7 +267,7 @@ fn restored(paths: &[&Path]) -> HistoryAction {
         .iter()
         .map(|item| {
             let entry = Entry::from_path(item.trashed_path.clone(), false);
-            trash::restore_entry(&entry).unwrap().1
+            restore_entry(&entry).unwrap().1
         })
         .collect();
     HistoryAction::Restore { items }

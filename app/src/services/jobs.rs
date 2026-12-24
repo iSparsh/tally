@@ -1,5 +1,5 @@
 use super::*;
-use tally_core::journal::{self, Journal, Kind, Plan};
+use tally_core::journal::{self, Journal, Running};
 
 pub type Question = (u64, Conflict, Sender<ConflictChoice>, bool);
 
@@ -13,6 +13,45 @@ pub struct OpControl {
     pub(super) suspended: Arc<AtomicBool>,
     pub(super) apart: Arc<AtomicBool>,
     stop: (Sender<()>, crossbeam_channel::Receiver<()>),
+}
+
+pub(crate) enum Record {
+    New,
+    Open(Box<Journal>),
+    Running(Running),
+}
+
+pub(super) fn keep_ledger(submitted: &crossbeam_channel::Receiver<Work>, recorded: &Sender<Work>) {
+    for mut work in submitted {
+        let mut written = None;
+        if let Work::Files(request) = &mut work {
+            if matches!(request.record, Record::New) {
+                request.record = open_record(&request.operation);
+            }
+            if let Record::Open(journal) = &request.record {
+                if !request.operation.destroys() {
+                    let _ = journal.queued();
+                }
+                written = journal.share().ok();
+            }
+        }
+        if recorded.send(work).is_err() {
+            return;
+        }
+        if let Some(file) = written {
+            let _ = file.sync_data();
+        }
+    }
+}
+
+fn open_record(operation: &Operation) -> Record {
+    match Journal::begin(operation) {
+        Ok(journal) => Record::Open(Box::new(journal)),
+        Err(error) => {
+            tracing::warn!("keeping a record of this operation: {error:#}");
+            Record::New
+        }
+    }
 }
 
 impl OpControl {
@@ -35,18 +74,7 @@ impl OpControl {
         operations::control_changed();
     }
 
-    fn pausable(&self) -> bool {
-        self.scope
-            .as_ref()
-            .and_then(|operation| operation.plan())
-            .is_some_and(|plan| plan.pausable())
-    }
-
     fn put_down(&self) {
-        if !self.pausable() {
-            self.paused.store(false, Ordering::Release);
-            return self.cancel();
-        }
         self.suspended.store(true, Ordering::Release);
         let _ = self.stop.0.try_send(());
         operations::control_changed();
@@ -75,72 +103,6 @@ impl OpControl {
     }
 }
 
-impl Operation {
-    pub(super) fn plan(&self) -> Option<Plan> {
-        let (kind, items, destination) = match self {
-            Self::Copy { paths, dest } => (Kind::Copy, paths.clone(), Some(dest.clone())),
-            Self::Move { paths, dest } => (Kind::Move, paths.clone(), Some(dest.clone())),
-            Self::Trash { paths } => (Kind::Trash, paths.clone(), None),
-            Self::Extract { archive, dest, .. } => {
-                (Kind::Extract, vec![archive.clone()], Some(dest.clone()))
-            }
-            Self::Compress { sources, dest, .. } => (
-                Kind::Compress,
-                sources.clone(),
-                dest.parent().map(Path::to_owned),
-            ),
-            Self::Delete { targets, .. } => (
-                Kind::Delete,
-                targets.iter().map(|target| target.path.clone()).collect(),
-                None,
-            ),
-            Self::BatchRename { pairs } => (
-                Kind::Rename,
-                pairs.iter().map(|(from, _)| from.clone()).collect(),
-                None,
-            ),
-            Self::History { .. } => (Kind::History, Vec::new(), None),
-            Self::Restore { .. }
-            | Self::CreateDir { .. }
-            | Self::CreateFile { .. }
-            | Self::CreateLink { .. }
-            | Self::Rename { .. } => return None,
-        };
-        Some(Plan {
-            kind,
-            items,
-            destination,
-        })
-    }
-
-    pub fn from_plan(plan: Plan) -> Option<Self> {
-        let Plan {
-            kind,
-            items: paths,
-            destination,
-        } = plan;
-        if paths.is_empty() {
-            return None;
-        }
-        match (kind, destination) {
-            (Kind::Copy, Some(dest)) => Some(Self::Copy { paths, dest }),
-            (Kind::Move, Some(dest)) => Some(Self::Move { paths, dest }),
-            (Kind::Trash, _) => Some(Self::Trash { paths }),
-            _ => None,
-        }
-    }
-}
-
-pub(super) fn open_journal(plan: Option<&Plan>) -> Option<Journal> {
-    match Journal::begin(plan?) {
-        Ok(journal) => Some(journal),
-        Err(error) => {
-            tracing::warn!("keeping a record of this operation: {error:#}");
-            None
-        }
-    }
-}
-
 impl Services {
     pub fn working(&self) -> bool {
         !self.op_controls.lock().is_empty()
@@ -157,10 +119,6 @@ impl Services {
         for control in self.op_controls.lock().values() {
             control.put_down();
         }
-    }
-
-    pub fn all_pausable(&self) -> bool {
-        self.op_controls.lock().values().all(OpControl::pausable)
     }
 
     pub fn all_apart(&self) -> bool {
@@ -235,24 +193,25 @@ impl Services {
     pub fn find_unfinished(&self) {
         let services = self.shared();
         self.background(move || {
+            let _one = services.finding.lock();
+            for running in journal::running() {
+                let Some(window) = services.main_window() else {
+                    return;
+                };
+                if services.joined.lock().insert(running.line.clone()) {
+                    services.push(window, Event::Running(running));
+                }
+            }
             journal::take_over();
             for mut record in journal::unfinished() {
                 if !record.reachable() {
                     continue;
                 }
-                let tidied = if record.plan.pausable() {
-                    record.tidy()
-                } else {
-                    record.clean()
-                };
-                if let Err(error) = tidied {
+                if let Err(error) = record.tidy() {
                     tracing::warn!("{error:#}");
                     continue;
                 }
-                if record.closed
-                    || record.plan.kind == Kind::History
-                    || (record.plan.kind.repeatable() && record.plan.items.is_empty())
-                {
+                if record.finished() {
                     if let Err(error) = record.dismiss() {
                         tracing::warn!("{error:#}");
                     }
@@ -261,7 +220,7 @@ impl Services {
                 let Some(window) = services.main_window() else {
                     return;
                 };
-                services.push(window, Event::Unfinished(record));
+                services.push(window, Event::Unfinished(Box::new(record)));
             }
         });
     }

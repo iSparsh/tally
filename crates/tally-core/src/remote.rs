@@ -16,14 +16,29 @@ const ATTRIBUTES: &str = "standard::name,standard::type,standard::size,standard:
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(120);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(100);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Version {
     filesystem: Option<String>,
     id: Option<String>,
     etag: Option<String>,
+    #[serde(with = "file_type")]
     kind: gio::FileType,
     size: Option<u64>,
     modified: Option<u64>,
+}
+
+mod file_type {
+    use gio::FileType;
+    use gio::glib::translate::{FromGlib, IntoGlib};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(kind: &FileType, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_i32(kind.into_glib())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<FileType, D::Error> {
+        i32::deserialize(from).map(|kind| unsafe { FileType::from_glib(kind) })
+    }
 }
 
 impl Version {

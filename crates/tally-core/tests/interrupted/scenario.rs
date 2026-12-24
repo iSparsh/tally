@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use tally_core::archive::{self, ArchiveFormat, Compression};
-use tally_core::journal::{self, Journal, Kind, Plan};
-use tally_core::operations::{self, ConflictChoice, OpContext, OpReport};
+use tally_core::journal::{self, Journal};
+use tally_core::operations::{ConflictChoice, DeleteTarget, OpContext, OpReport};
+use tally_core::task::{HistoryDirection, Task};
 use tally_core::trash;
 
 pub const SOURCES: &str = "from";
@@ -15,6 +16,9 @@ const STATE: &str = "state";
 const TRASH: &str = "trash";
 const MADE: SystemTime = SystemTime::UNIX_EPOCH;
 const ARCHIVE: &str = "bundle.tar";
+const ZIP: &str = "bundle.zip";
+const DRAFT: &str = "draft";
+pub const DRAFTED: &[u8] = b"a draft";
 const FOLDER: &str = "trip";
 const REPLACED: &str = "note";
 const KEPT: (&str, &str) = ("neighbour", "an unrelated file");
@@ -31,11 +35,27 @@ pub enum Scenario {
     MoveMerging,
     Trash,
     Rename,
+    RenameOne,
     Extract,
+    ExtractZip,
     Compress,
+    CompressZip,
+    Delete,
+    DeleteFromTrash,
+    Restore,
+    NewFolder,
+    NewFile,
+    NewLink,
+    UndoCopy,
+    UndoMove,
+    UndoMoveToAnotherDrive,
+    UndoTrash,
+    RedoTrash,
+    UndoRename,
+    UndoNewFile,
 }
 
-pub const ALL: [Scenario; 9] = [
+pub const ALL: [Scenario; 25] = [
     Scenario::CopyReplacing,
     Scenario::CopyKeepingBoth,
     Scenario::MoveReplacing,
@@ -43,8 +63,24 @@ pub const ALL: [Scenario; 9] = [
     Scenario::MoveMerging,
     Scenario::Trash,
     Scenario::Rename,
+    Scenario::RenameOne,
     Scenario::Extract,
+    Scenario::ExtractZip,
     Scenario::Compress,
+    Scenario::CompressZip,
+    Scenario::Delete,
+    Scenario::DeleteFromTrash,
+    Scenario::Restore,
+    Scenario::NewFolder,
+    Scenario::NewFile,
+    Scenario::NewLink,
+    Scenario::UndoCopy,
+    Scenario::UndoMove,
+    Scenario::UndoMoveToAnotherDrive,
+    Scenario::UndoTrash,
+    Scenario::RedoTrash,
+    Scenario::UndoRename,
+    Scenario::UndoNewFile,
 ];
 
 pub struct World {
@@ -123,20 +159,23 @@ impl World {
                 fs::create_dir(&folder).unwrap();
                 fs::write(folder.join("ticket"), "already here").unwrap();
             }
-            Scenario::Extract => {
-                let report = archive::create(
-                    &self.items(),
-                    &self.here.join(ARCHIVE),
-                    ArchiveFormat::Tar,
-                    Compression::Fast,
-                    None,
-                    &OpContext::default(),
-                )
-                .unwrap();
-                assert!(report.ok());
-            }
-            Scenario::Trash | Scenario::Rename | Scenario::Compress => (),
+            Scenario::Extract => self.pack(ARCHIVE, ArchiveFormat::Tar),
+            Scenario::ExtractZip => self.pack(ZIP, ArchiveFormat::Zip),
+            _ => (),
         }
+    }
+
+    fn pack(&self, name: &str, format: ArchiveFormat) {
+        let report = archive::create(
+            &self.items(),
+            &self.here.join(name),
+            format,
+            Compression::Fast,
+            None,
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert!(report.ok());
     }
 
     fn items(&self) -> Vec<PathBuf> {
@@ -155,7 +194,10 @@ impl Scenario {
     }
 
     pub fn crosses_drives(self) -> bool {
-        self == Self::MoveToAnotherDrive
+        matches!(
+            self,
+            Self::MoveToAnotherDrive | Self::UndoMoveToAnotherDrive
+        )
     }
 
     pub fn writes_before_removing(self) -> bool {
@@ -170,6 +212,10 @@ impl Scenario {
         }
     }
 
+    pub fn deletes(self) -> bool {
+        matches!(self, Self::Delete | Self::DeleteFromTrash)
+    }
+
     pub fn replaces(self) -> bool {
         matches!(
             self,
@@ -177,31 +223,112 @@ impl Scenario {
         )
     }
 
-    fn context(self, world: &World) -> OpContext {
-        let (kind, items, destination) = match self {
-            Self::CopyReplacing | Self::CopyKeepingBoth => {
-                (Kind::Copy, world.items(), Some(world.results()))
-            }
+    fn task(self, world: &World) -> Task {
+        let paths = world.items();
+        let dest = world.results();
+        let [note, photo, trip] = names().map(|name| world.sources().join(name));
+        let rename = Task::BatchRename {
+            pairs: vec![
+                (note.clone(), photo.clone()),
+                (photo, note.clone()),
+                (trip.clone(), trip.with_file_name("journey")),
+            ],
+        };
+        let new_file = Task::CreateFile {
+            parent: world.results(),
+            name: DRAFT.into(),
+            contents: Arc::from(DRAFTED),
+        };
+        let trash = Task::Trash {
+            paths: paths.clone(),
+        };
+        let extract = |name: &str| Task::Extract {
+            archive: world.here.join(name),
+            members: None,
+            dest: world.results(),
+            password: None,
+        };
+        let compress = |name: &str, format| Task::Compress {
+            sources: world.items(),
+            dest: world.results().join(name),
+            format,
+            compression: Compression::Fast,
+            password: None,
+        };
+        let targets = |paths: Vec<PathBuf>| {
+            paths
+                .into_iter()
+                .map(|path| DeleteTarget::local(path).unwrap())
+                .collect()
+        };
+        match self {
+            Self::CopyReplacing | Self::CopyKeepingBoth => Task::Copy { paths, dest },
             Self::MoveReplacing | Self::MoveToAnotherDrive | Self::MoveMerging => {
-                (Kind::Move, world.items(), Some(world.results()))
+                Task::Move { paths, dest }
             }
-            Self::Trash => (Kind::Trash, world.items(), None),
-            Self::Rename => (Kind::Rename, world.items(), None),
-            Self::Extract => (
-                Kind::Extract,
-                vec![world.here.join(ARCHIVE)],
-                Some(world.results()),
-            ),
-            Self::Compress => (Kind::Compress, world.items(), Some(world.results())),
-        };
-        let plan = Plan {
-            kind,
-            items,
-            destination,
-        };
-        OpContext {
-            journal: Some(Journal::begin(&plan).unwrap()),
-            ..self.answers()
+            Self::Trash => trash,
+            Self::Rename => rename,
+            Self::RenameOne => Task::Rename {
+                path: note,
+                name: "letter".into(),
+            },
+            Self::Extract => extract(ARCHIVE),
+            Self::ExtractZip => extract(ZIP),
+            Self::Compress => compress(ARCHIVE, ArchiveFormat::Tar),
+            Self::CompressZip => compress(ZIP, ArchiveFormat::Zip),
+            Self::Delete => Task::Delete {
+                targets: targets(paths),
+                in_trash: false,
+            },
+            Self::DeleteFromTrash => {
+                done(&trash);
+                let trashed = trash::list_items().unwrap().into_iter();
+                let trashed = trashed
+                    .map(|item| item.trashed_path)
+                    .filter(|path| path.starts_with(world.trash()))
+                    .collect();
+                Task::Delete {
+                    targets: targets(trashed),
+                    in_trash: true,
+                }
+            }
+            Self::Restore => {
+                done(&trash);
+                let entries = trash::list_entries().unwrap();
+                Task::Restore {
+                    items: entries
+                        .iter()
+                        .filter(|entry| entry.path().starts_with(world.trash()))
+                        .map(Into::into)
+                        .collect(),
+                }
+            }
+            Self::NewFolder => Task::CreateDir {
+                parent: dest,
+                name: DRAFT.into(),
+            },
+            Self::NewFile => new_file,
+            Self::NewLink => Task::CreateLink {
+                target: note,
+                link: dest.join(DRAFT),
+                hard: false,
+            },
+            Self::UndoCopy => undo(&Task::Copy { paths, dest }),
+            Self::UndoMove | Self::UndoMoveToAnotherDrive => undo(&Task::Move { paths, dest }),
+            Self::UndoTrash => undo(&trash),
+            Self::RedoTrash => {
+                let Task::History { action, .. } = undo(&trash) else {
+                    unreachable!()
+                };
+                let report = action.reverse().unwrap();
+                let (action, _) = action.reconciled(true, &report);
+                Task::History {
+                    action: action.unwrap(),
+                    direction: HistoryDirection::Redo,
+                }
+            }
+            Self::UndoRename => undo(&rename),
+            Self::UndoNewFile => undo(&new_file),
         }
     }
 
@@ -217,80 +344,51 @@ impl Scenario {
         }
     }
 
-    pub fn start(self, world: &World) -> impl FnOnce(&World) -> OpReport {
-        let ctx = self.context(world);
-        move |world| {
-            let report = self.run(world, &ctx);
-            if let Some(journal) = ctx.journal {
-                journal.finish();
-            }
-            report
-        }
-    }
-
-    fn run(self, world: &World, ctx: &OpContext) -> OpReport {
-        let items = world.items();
-        let failed = |error: anyhow::Error| OpReport {
-            failed: vec![(PathBuf::new(), format!("{error:#}"))],
-            ..Default::default()
+    pub fn start(self, world: &World) -> impl FnOnce() -> OpReport {
+        let task = self.task(world);
+        let ctx = OpContext {
+            journal: Some(Journal::begin(&task).unwrap()),
+            ..self.answers()
         };
-        match self {
-            Self::CopyReplacing | Self::CopyKeepingBoth => {
-                operations::copy(&items, &world.results(), ctx)
-            }
-            Self::MoveReplacing | Self::MoveToAnotherDrive | Self::MoveMerging => {
-                operations::move_paths(&items, &world.results(), ctx)
-            }
-            Self::Trash => trash::trash_paths(&items, ctx),
-            Self::Rename => {
-                let [note, photo, trip] = names().map(|name| world.sources().join(name));
-                operations::batch_rename(
-                    &[
-                        (note.clone(), photo.clone()),
-                        (photo, note),
-                        (trip.clone(), trip.with_file_name("journey")),
-                    ],
-                    ctx,
-                )
-                .unwrap_or_else(failed)
-            }
-            Self::Extract => {
-                archive::extract(&world.here.join(ARCHIVE), None, &world.results(), None, ctx)
-                    .unwrap_or_else(failed)
-            }
-            Self::Compress => archive::create(
-                &items,
-                &world.results().join(ARCHIVE),
-                ArchiveFormat::Tar,
-                Compression::Fast,
-                None,
-                ctx,
-            )
-            .unwrap_or_else(failed),
-        }
+        move || carry_out(&task, ctx)
     }
 
     pub fn recover(self) {
         for mut record in journal::unfinished() {
             record.tidy().unwrap();
-            if record.closed {
-                record.forget();
+            if record.finished() {
+                record.dismiss().unwrap();
                 continue;
             }
-            let (plan, journal) = record.resume().unwrap();
+            let (task, journal) = record.resume().unwrap();
             let ctx = OpContext {
                 journal: Some(journal),
                 ..self.answers()
             };
-            let report = match (plan.kind, plan.destination) {
-                (Kind::Copy, Some(folder)) => operations::copy(&plan.items, &folder, &ctx),
-                (Kind::Move, Some(folder)) => operations::move_paths(&plan.items, &folder, &ctx),
-                (Kind::Trash, _) => trash::trash_paths(&plan.items, &ctx),
-                _ => OpReport::default(),
-            };
+            let report = carry_out(&task, ctx);
             assert!(report.failed.is_empty(), "{:?}", report.failed);
-            ctx.journal.unwrap().finish();
         }
+    }
+}
+
+fn carry_out(task: &Task, mut ctx: OpContext) -> OpReport {
+    let report = task.perform(&ctx);
+    if let Some(journal) = ctx.journal.take() {
+        journal.conclude(task, &report, false);
+    }
+    report
+}
+
+fn done(task: &Task) -> OpReport {
+    let report = task.perform(&OpContext::default());
+    assert!(report.ok(), "{:?}", report.failed);
+    report
+}
+
+fn undo(task: &Task) -> Task {
+    Task::History {
+        action: task.undoable(&done(task)).unwrap(),
+        direction: HistoryDirection::Undo,
     }
 }
 

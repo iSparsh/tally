@@ -13,8 +13,11 @@ use percent_encoding::{AsciiSet, CONTROLS, percent_decode, percent_decode_str, p
 use serde::{Deserialize, Serialize};
 
 use crate::entry::Entry;
-use crate::operations::{CopyRecord, DeleteTarget, OpContext, OpReport, Progress, written};
+use crate::journal::Journal;
+use crate::operations::DeleteTarget;
+use crate::operations::{CopyRecord, OpContext, OpReport, Progress, written};
 use crate::safe_fs::{create_new_private, rename_new};
+use crate::task::Restoring;
 
 const FILES_DIR: &str = "files";
 const INFO_DIR: &str = "info";
@@ -313,50 +316,57 @@ fn ensure_volume(root: &Path, volume: &Path, expected: Option<u64>) -> Result<()
     Ok(())
 }
 
+pub(crate) type About<'a> = &'a dyn Fn(&TrashItem) -> io::Result<()>;
+
 pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
-    let mut report = OpReport {
-        operation: "Move to Trash".into(),
-        ..Default::default()
-    };
-    let total = paths.len() as u64;
-    for (done, path) in paths.iter().enumerate() {
+    let mut report = ctx.report_so_far("Move to Trash");
+    let total = report.items + paths.len() as u64;
+    for path in paths {
         if !ctx.wait_here() {
-            report.cancelled = true;
+            ctx.halt(&mut report);
             break;
         }
-        ctx.report(Progress {
-            operation: "Move to Trash".into(),
-            current: path.clone(),
-            done_items: done as u64,
-            total_items: total,
-            ..Progress::default()
-        });
+        report_progress(ctx, "Move to Trash", path, report.items, total);
         if crate::operations::is_remote(path) {
             use gio::prelude::*;
             match crate::operations::gio_file(path).trash(gio::Cancellable::NONE) {
-                Ok(()) => {
-                    report.succeeded += 1;
-                    report.items += 1;
-                    ctx.done(path);
-                }
+                Ok(()) => ctx.part(path, OpReport::one(), &mut report),
                 Err(e) => report.failed.push((path.clone(), e.to_string())),
             }
             continue;
         }
-        match trash_one(path) {
-            Ok(item) => {
-                report.succeeded += 1;
-                report.items += 1;
-                report.trashed.push(item);
-                ctx.done(path);
-            }
+        let part = |item: &TrashItem| OpReport {
+            trashed: vec![item.clone()],
+            ..OpReport::one()
+        };
+        let about =
+            |item: &TrashItem| ctx.expect(path, (Some(path), &item.trashed_path), part(item));
+        match trash_noted(path, &about) {
+            Ok(item) => report.absorb(part(&item)),
             Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
     }
     report
 }
 
+pub(crate) fn drop_orphan_info(trashed: &Path) {
+    let files = trashed
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == FILES_DIR);
+    if files
+        && trashed.symlink_metadata().is_err()
+        && let Ok(info) = find_info_for(trashed)
+    {
+        let _ = fs::remove_file(info);
+    }
+}
+
 pub fn trash_one(path: &Path) -> Result<TrashItem> {
+    trash_noted(path, &|_| Ok(()))
+}
+
+pub(crate) fn trash_noted(path: &Path, about: About) -> Result<TrashItem> {
     let parent = path
         .parent()
         .context("cannot trash a filesystem root")?
@@ -368,7 +378,7 @@ pub fn trash_one(path: &Path) -> Result<TrashItem> {
     );
     let root = ensure_trash_root(&topdir_for(&path))?;
     anyhow::ensure!(!path.starts_with(&root), "this item is already in Trash");
-    trash_one_at(&path, &root)
+    trash_into(&path, &root, about)
 }
 
 fn prepare(root: &Path) -> Result<()> {
@@ -385,6 +395,10 @@ fn prepare(root: &Path) -> Result<()> {
 }
 
 pub fn trash_one_at(path: &Path, root: &Path) -> Result<TrashItem> {
+    trash_into(path, root, &|_| Ok(()))
+}
+
+fn trash_into(path: &Path, root: &Path, about: About) -> Result<TrashItem> {
     let path = std::path::absolute(path)?;
     let meta = path.symlink_metadata()?;
     if root.starts_with(&path) {
@@ -414,6 +428,20 @@ pub fn trash_one_at(path: &Path, root: &Path) -> Result<TrashItem> {
         }
         let info_path = info.join(info_file_name(&name));
         let trashed_path = files.join(&name);
+        if info_path.symlink_metadata().is_ok() {
+            continue;
+        }
+        let item = TrashItem {
+            trashed_path: trashed_path.clone(),
+            info_path: info_path.clone(),
+            original_path: path.clone(),
+            deleted_at: Some(SystemTime::now()),
+            is_dir: meta.is_dir(),
+            size: meta.len(),
+            volume_device: volume_root(root).and_then(|_| root.metadata().ok().map(|m| m.dev())),
+            receipt: None,
+        };
+        about(&item)?;
         let mut file = match create_new_private(&info_path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -429,16 +457,7 @@ pub fn trash_one_at(path: &Path, root: &Path) -> Result<TrashItem> {
             }
             return Err(e.into());
         }
-        return Ok(TrashItem {
-            trashed_path,
-            info_path,
-            original_path: path,
-            deleted_at: Some(SystemTime::now()),
-            is_dir: meta.is_dir(),
-            size: meta.len(),
-            volume_device: volume_root(root).and_then(|_| root.metadata().ok().map(|m| m.dev())),
-            receipt: None,
-        });
+        return Ok(item);
     }
     bail!("no free Trash name")
 }
@@ -450,12 +469,12 @@ pub fn restore(items: &[TrashItem]) -> Result<usize> {
 pub(crate) fn restore_paths(items: &[TrashItem]) -> Result<Vec<PathBuf>> {
     let mut plans = Vec::with_capacity(items.len());
     for item in items {
-        plans.push(plan_restore(item)?);
+        plans.push(plan_restore(&item.trashed_path, item.volume_device)?);
     }
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for plan in &plans {
         match commit_restore(plan) {
-            Ok(target) => moved.push((target, plan.item.trashed_path.clone())),
+            Ok(target) => moved.push((target, plan.trashed.clone())),
             Err(e) => {
                 let mut stuck = Vec::new();
                 for (target, trashed) in moved.iter().rev() {
@@ -477,67 +496,109 @@ pub(crate) fn restore_paths(items: &[TrashItem]) -> Result<Vec<PathBuf>> {
 }
 
 pub fn restore_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
-    let mut report = OpReport {
-        operation: "Undo Move to Trash".into(),
-        ..OpReport::default()
-    };
+    let items = items
+        .iter()
+        .map(|item| (item.trashed_path.as_path(), item.volume_device, None));
+    restore_each("Undo Move to Trash", items, ctx)
+}
+
+pub fn restore_all(items: &[Restoring], ctx: &OpContext) -> OpReport {
+    let items = items.iter().map(|item| {
+        let target = &item.target;
+        (target.path.as_path(), item.volume_device, Some(target))
+    });
+    restore_each("Restore", items, ctx)
+}
+
+fn restore_each<'a>(
+    operation: &str,
+    items: impl ExactSizeIterator<Item = (&'a Path, Option<u64>, Option<&'a DeleteTarget>)>,
+    ctx: &OpContext,
+) -> OpReport {
+    let mut report = ctx.report_so_far(operation);
     let total = items.len() as u64;
-    for item in items {
+    for (trashed, volume, target) in items {
+        if ctx.finished(trashed) {
+            continue;
+        }
         if !ctx.wait_here() {
-            report.cancelled = true;
+            ctx.halt(&mut report);
             break;
         }
-        report_progress(ctx, "Restore", &item.trashed_path, report.items, total);
-        let restored = plan_restore(item).and_then(|plan| {
-            CopyRecord::track(&item.trashed_path, || commit_restore(&plan)).map(|r| (plan, r))
-        });
+        report_progress(ctx, "Restore", trashed, report.items, total);
+        let restored = target
+            .map_or(Ok(()), DeleteTarget::verify)
+            .and_then(|()| plan_restore(trashed, volume))
+            .and_then(|plan| restore_one(&plan, ctx));
         match restored {
-            Ok((plan, receipt)) => {
-                let _ = fs::remove_file(&plan.info_path);
-                let target = receipt.destination.clone();
-                report.receipts.push(receipt);
-                report.succeeded += 1;
-                report.items += 1;
-                report
-                    .moved
-                    .push((item.trashed_path.clone(), target.clone()));
-                report.created.push(target.clone());
-                report.restored.push(Restored {
-                    original: plan.target,
-                    target,
-                });
-            }
-            Err(e) => report
-                .failed
-                .push((item.trashed_path.clone(), format!("{e:#}"))),
+            Ok(part) => report.absorb(part),
+            Err(e) => report.failed.push((trashed.to_owned(), format!("{e:#}"))),
         }
     }
     report
 }
 
+fn restore_one(plan: &RestorePlan, ctx: &OpContext) -> Result<OpReport> {
+    let part = |receipt: &CopyRecord| OpReport {
+        moved: vec![(plan.trashed.clone(), receipt.destination.clone())],
+        created: vec![receipt.destination.clone()],
+        restored: vec![Restored {
+            original: plan.target.clone(),
+            target: receipt.destination.clone(),
+        }],
+        receipts: vec![receipt.clone()],
+        ..OpReport::one()
+    };
+    let receipt = CopyRecord::track(&plan.trashed, |before| {
+        move_restored(&plan.trashed, &plan.target, Some(plan.device), &|target| {
+            let change = (Some(plan.trashed.as_path()), target);
+            ctx.expect(&plan.trashed, change, part(&before.at(target)))
+        })
+    })?;
+    let _ = fs::remove_file(&plan.info_path);
+    Ok(part(&receipt))
+}
+
+pub fn restored_item(item: &Restoring, receipt: &CopyRecord) -> Option<TrashItem> {
+    let trashed_path = item.target.path.clone();
+    let root = trashed_path.parent()?.parent()?;
+    Some(TrashItem {
+        info_path: root
+            .join(INFO_DIR)
+            .join(info_file_name(trashed_path.file_name()?)),
+        original_path: receipt.destination.clone(),
+        deleted_at: None,
+        is_dir: item.is_dir,
+        size: item.size,
+        volume_device: item.volume_device,
+        receipt: Some(receipt.clone()),
+        trashed_path,
+    })
+}
+
 struct RestorePlan {
-    item: TrashItem,
+    trashed: PathBuf,
     info_path: PathBuf,
     target: PathBuf,
     device: u64,
 }
 
-fn plan_restore(item: &TrashItem) -> Result<RestorePlan> {
-    let info_path = find_info_for(&item.trashed_path)?;
+fn plan_restore(trashed: &Path, volume_device: Option<u64>) -> Result<RestorePlan> {
+    let info_path = find_info_for(trashed)?;
     let meta = parse_info(&info_path)?;
     let root = info_path
         .parent()
         .and_then(Path::parent)
         .context("invalid Trash folder")?;
     if let Some(volume) = volume_root(root) {
-        ensure_volume(root, volume, item.volume_device)?;
+        ensure_volume(root, volume, volume_device)?;
     }
     let device = root
         .metadata()
         .context("the Trash on this volume is no longer available")?
         .dev();
     Ok(RestorePlan {
-        item: item.clone(),
+        trashed: trashed.to_owned(),
         info_path,
         target: meta.path,
         device,
@@ -545,47 +606,15 @@ fn plan_restore(item: &TrashItem) -> Result<RestorePlan> {
 }
 
 fn commit_restore(plan: &RestorePlan) -> Result<PathBuf> {
-    move_restored(&plan.item.trashed_path, &plan.target, Some(plan.device))
+    move_restored(&plan.trashed, &plan.target, Some(plan.device), &|_| Ok(()))
 }
 
-pub fn restore_entry(entry: &Entry) -> Result<(Restored, TrashItem)> {
-    let info_path = find_info_for(&entry.path())?;
-    let meta = parse_info(&info_path)?;
-    let root = info_path
-        .parent()
-        .and_then(Path::parent)
-        .context("invalid Trash folder")?;
-    if let Some(volume) = volume_root(root) {
-        ensure_volume(root, volume, (entry.dev != 0).then_some(entry.dev))?;
-    }
-    let device = root
-        .metadata()
-        .context("the Trash on this volume is no longer available")?
-        .dev();
-    let receipt = CopyRecord::track(&entry.path(), || {
-        move_restored(&entry.path(), &meta.path, Some(device))
-    })?;
-    let _ = fs::remove_file(&info_path);
-    let target = receipt.destination.clone();
-    Ok((
-        Restored {
-            original: meta.path,
-            target: target.clone(),
-        },
-        TrashItem {
-            trashed_path: entry.path(),
-            info_path,
-            original_path: target,
-            deleted_at: None,
-            is_dir: entry.is_dir(),
-            size: entry.size,
-            volume_device: (entry.dev != 0).then_some(entry.dev),
-            receipt: Some(receipt),
-        },
-    ))
-}
-
-fn move_restored(trashed: &Path, original: &Path, device: Option<u64>) -> Result<PathBuf> {
+fn move_restored(
+    trashed: &Path,
+    original: &Path,
+    device: Option<u64>,
+    about: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<PathBuf> {
     use rustix::fs::{Mode, OFlags, RenameFlags, fstat, openat, renameat_with};
     use rustix::io::Errno;
 
@@ -610,6 +639,7 @@ fn move_restored(trashed: &Path, original: &Path, device: Option<u64>) -> Result
     for _ in 0..32 {
         let target = crate::operations::unique_path(original);
         let name = target.file_name().context("invalid restore name")?;
+        about(&target)?;
         match renameat_with(
             &source_fd,
             source_name,
@@ -710,29 +740,26 @@ fn delete_checked<T>(
     path_of: impl Fn(&T) -> &PathBuf,
     verify: impl Fn(&T) -> Result<()>,
 ) -> OpReport {
-    let mut report = OpReport {
-        operation: "Delete".into(),
-        ..OpReport::default()
-    };
+    let mut report = ctx.report_so_far("Delete");
     let mounts = removal_mounts();
     let mut sweep =
         Sweep::new(ctx, "Delete", targets.iter().map(|t| path_of(t).as_path())).forced();
+    let resumed = ctx.journal.as_ref().is_some_and(Journal::resumed);
     for target in targets {
         let path = path_of(target);
         if !ctx.wait_here() {
-            report.cancelled = true;
+            ctx.halt(&mut report);
             break;
         }
         sweep.starting(path);
-        match verify(target).and_then(|_| remove_trashed(roots, path, &mounts, &mut sweep)) {
-            Ok(()) => {
-                report.succeeded += 1;
-                report.items += 1;
-            }
-            Err(_) if ctx.cancelled() => {
-                report.cancelled = true;
-                break;
-            }
+        let checked = if resumed && gone(path) {
+            Ok(())
+        } else {
+            verify(target)
+        };
+        match checked.and_then(|_| remove_trashed(roots, path, &mounts, &mut sweep)) {
+            Ok(()) => ctx.part(path, OpReport::one(), &mut report),
+            Err(_) if ctx.halt(&mut report) => break,
             Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
     }
@@ -811,7 +838,7 @@ impl<'a> Sweep<'a> {
         let mut total = 0;
         for path in paths {
             for _ in walkdir::WalkDir::new(path).follow_links(false) {
-                if ctx.cancelled() {
+                if ctx.halted() {
                     break;
                 }
                 total += 1;
@@ -1147,6 +1174,30 @@ fn remove_children(
     }
 }
 
+fn gone(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+fn fresh(entry: &fs::DirEntry) -> bool {
+    entry
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age < ORPHAN_GRACE)
+}
+
+fn drop_stale_sizes(root: &Path) {
+    let suffix = format!("-{DIRECTORY_SIZES}");
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.as_bytes();
+        if name.starts_with(b".") && name.ends_with(suffix.as_bytes()) && !fresh(&entry) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn purge_orphan_infos(root: &Path) -> usize {
     let files = root.join(FILES_DIR);
     let Ok(read) = fs::read_dir(root.join(INFO_DIR)) else {
@@ -1154,13 +1205,7 @@ fn purge_orphan_infos(root: &Path) -> usize {
     };
     let mut removed = 0;
     for entry in read.flatten() {
-        let fresh = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .is_some_and(|age| age < ORPHAN_GRACE);
-        if fresh {
+        if fresh(&entry) {
             continue;
         }
         let file_name = entry.file_name();
@@ -1169,11 +1214,7 @@ fn purge_orphan_infos(root: &Path) -> usize {
             .strip_suffix(INFO_SUFFIX.as_bytes())
             .or_else(|| file_name.strip_suffix(INFO_TEMP_SUFFIX.as_bytes()));
         let Some(stem) = stem else { continue };
-        let missing = matches!(
-            files.join(OsStr::from_bytes(stem)).symlink_metadata(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound
-        );
-        if missing && fs::remove_file(entry.path()).is_ok() {
+        if gone(&files.join(OsStr::from_bytes(stem))) && fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
@@ -1264,6 +1305,7 @@ fn forget_directory_size(root: &Path, name: &OsStr) {
     if kept.len() == text.lines().count() {
         return;
     }
+    drop_stale_sizes(root);
     let body = kept.iter().map(|l| format!("{l}\n")).collect::<String>();
     let _ = crate::safe_fs::write_atomic(&cache, |f| Ok(f.write_all(body.as_bytes())?));
 }
@@ -1736,7 +1778,10 @@ mod tests {
         let item = trash_one_at(&source, &root).unwrap();
         let mut entry = Entry::from_path(item.trashed_path.clone(), false);
         entry.dev = entry.dev.saturating_add(1);
-        assert!(restore_entry(&entry).is_err());
+        let task = crate::task::Task::Restore {
+            items: vec![(&entry).into()],
+        };
+        assert!(!task.perform(&OpContext::default()).ok());
         assert!(item.trashed_path.exists());
     }
 

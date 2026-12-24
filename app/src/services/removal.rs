@@ -109,7 +109,7 @@ fn perform(error: Option<String>, work: impl FnOnce() -> anyhow::Result<()>) -> 
 static REMOVING: Mutex<()> = Mutex::new(());
 
 pub(super) enum Work {
-    Files(OperationRequest),
+    Files(Box<OperationRequest>),
     Remove {
         window: u64,
         id: u64,
@@ -197,8 +197,13 @@ impl Removals {
     }
 }
 
-impl Operation {
-    pub(super) fn affected_roots(&self, roots: &[PathBuf]) -> Arc<[PathBuf]> {
+pub(super) trait Reach {
+    fn affected_roots(&self, roots: &[PathBuf]) -> Arc<[PathBuf]>;
+    fn touches(&self, root: &Path) -> bool;
+}
+
+impl Reach for Operation {
+    fn affected_roots(&self, roots: &[PathBuf]) -> Arc<[PathBuf]> {
         if matches!(self, Self::History { .. }) {
             return Arc::default();
         }
@@ -232,9 +237,9 @@ impl Operation {
             Self::Rename { path, .. } => covered(path),
             Self::BatchRename { pairs } => pairs.iter().any(|(a, b)| covered(a) || covered(b)),
             Self::Extract { archive, dest, .. } => covered(archive) || covered(dest),
-            Self::Restore { entries } => entries
-                .iter()
-                .any(|entry| covered(&entry.path()) || entry.real_path().is_some_and(covered)),
+            Self::Restore { items } => items.iter().any(|item| {
+                covered(&item.target.path) || item.held_at.as_deref().is_some_and(covered)
+            }),
             Self::History { .. } => true,
         }
     }
@@ -302,14 +307,16 @@ impl Services {
 
     pub(super) fn run_work(&self, work: Work) {
         match work {
-            Work::Files(OperationRequest {
-                window,
-                id,
-                operation,
-                journal,
-            }) => {
+            Work::Files(request) => {
+                let OperationRequest {
+                    window,
+                    id,
+                    operation,
+                    record,
+                } = *request;
+
                 if guarded(|| {
-                    self.execute_operation(window, id, Arc::unwrap_or_clone(operation), journal)
+                    self.execute_operation(window, id, Arc::unwrap_or_clone(operation), record)
                 })
                 .is_err()
                 {
