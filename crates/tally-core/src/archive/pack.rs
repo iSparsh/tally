@@ -313,6 +313,25 @@ fn write(
     packer.finish()
 }
 
+pub(super) fn found(root: &Path, entry: walkdir::Result<walkdir::DirEntry>) -> Result<PathBuf> {
+    entry.map(walkdir::DirEntry::into_path).map_err(|error| {
+        let at = error.path().unwrap_or(root).to_owned();
+        refusal(&at, error.into())
+    })
+}
+
+pub(super) fn open(path: &Path) -> Result<File> {
+    File::open(path).map_err(|error| refusal(path, error))
+}
+
+fn refusal(path: &Path, error: io::Error) -> anyhow::Error {
+    if error.kind() != io::ErrorKind::PermissionDenied {
+        return error.into();
+    }
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    anyhow::anyhow!("You don’t have permission to read “{}”", name.display())
+}
+
 impl Packer<'_, '_, '_> {
     fn add_tree(&mut self, root: &Path) -> Result<()> {
         let top = root.file_name().context("source has no name")?;
@@ -324,7 +343,7 @@ impl Packer<'_, '_, '_> {
             if !self.meter.ctx.wait_here() {
                 return self.stop();
             }
-            let source = entry?.into_path();
+            let source = found(root, entry)?;
             let within = source.strip_prefix(root)?;
             let name = if within.as_os_str().is_empty() {
                 PathBuf::from(top)
@@ -443,7 +462,7 @@ impl Packer<'_, '_, '_> {
             return Ok(self.tar()?.append_dir(name, source)?);
         }
         if meta.blocks() * TAR_BLOCK < meta.len() {
-            self.tar()?.append_file(name, &mut File::open(source)?)?;
+            self.tar()?.append_file(name, &mut open(source)?)?;
             self.meter.bytes += meta.len();
             return Ok(());
         }
@@ -454,7 +473,7 @@ impl Packer<'_, '_, '_> {
     }
 
     fn body(&mut self, item: &Item, mut offset: u64) -> Result<()> {
-        let mut file = File::open(&item.source)?;
+        let mut file = open(&item.source)?;
         file.seek(SeekFrom::Start(offset))?;
         let mut buffer = vec![0; BODY_CHUNK];
         while offset < item.meta.len() {
@@ -592,7 +611,7 @@ fn add_to_zip(
         return Ok(zip.add_directory(format!("{name}/"), options)?);
     }
     zip.start_file(&name, options.unix_permissions(item.meta.mode() & 0o777))?;
-    let file = File::open(&item.source)?;
+    let file = open(&item.source)?;
     let mut body = Metered::new(file, item.meta.len(), &item.source, meter);
     io::copy(&mut body, zip)?;
     Ok(())

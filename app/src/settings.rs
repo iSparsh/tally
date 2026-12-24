@@ -27,6 +27,10 @@ const ROW_PY: f32 = 8.0;
 const ROW_MIN_H: f32 = 48.0;
 const ROW_GAP: f32 = 16.0;
 const ROW_LABEL_MIN: f32 = 200.0;
+const NAV_W: f32 = 240.0;
+const NARROW_NAV_W: f32 = 160.0;
+const PAGE_PX: f32 = 32.0;
+const NARROW_PAGE_PX: f32 = 16.0;
 const ACCENT_SWATCH: f32 = 20.0;
 const SETTINGS_HEADER_H: f32 = 48.0;
 const SECTION_GAP: f32 = 24.0;
@@ -205,10 +209,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
     let k = crate::view::kit_for(s, cx);
     FLASH.with(|f| *f.borrow_mut() = settings.highlight.as_ref().map(|(key, _)| key.clone()));
     let query = settings.search.text.trim().to_lowercase();
+    let narrow = s.window_size[0] < crate::view::NARROW_WIDTH;
 
     let mut nav = col()
         .key("settings-nav")
-        .w(240.0)
+        .w(if narrow { NARROW_NAV_W } else { NAV_W })
         .h_full()
         .min_h(0.0)
         .px(8.0)
@@ -343,7 +348,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
             row()
                 .w_full()
                 .justify_center()
-                .px(32.0)
+                .px(if narrow { NARROW_PAGE_PX } else { PAGE_PX })
                 .pt(8.0)
                 .pb(24.0)
                 .child(col().w_full().max_w(720.0).gap(8.0).child(content)),
@@ -425,8 +430,17 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         .gap(8.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .child(text("Settings").font(k.ty.ui).color(k.c.text_muted))
-        .child(text("/").font(k.ty.ui).color(k.c.text_faint))
+        .children(
+            (!narrow)
+                .then(|| {
+                    [
+                        text("Settings").font(k.ty.ui).color(k.c.text_muted),
+                        text("/").font(k.ty.ui).color(k.c.text_faint),
+                    ]
+                })
+                .into_iter()
+                .flatten(),
+        )
         .child(text(page).font(k.ty.ui_medium).color(k.c.text_base))
         .child(el().grow(1.0))
         .child(restore)

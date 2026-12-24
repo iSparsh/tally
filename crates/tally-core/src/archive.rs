@@ -2512,6 +2512,33 @@ mod hostile_tests {
     }
 
     #[test]
+    fn compressing_what_cannot_be_read_names_it_plainly() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sealed = dir.path().join("sealed");
+        fs::create_dir(&sealed).unwrap();
+        fs::write(sealed.join("inside"), "x").unwrap();
+        for (path, open) in [(sealed.join("inside"), 0o644), (sealed.clone(), 0o755)] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            for (name, format) in [("a.zip", ArchiveFormat::Zip), ("a.tar", ArchiveFormat::Tar)] {
+                let error = create(
+                    std::slice::from_ref(&sealed),
+                    &dir.path().join(name),
+                    format,
+                    Compression::Fast,
+                    None,
+                    &Default::default(),
+                )
+                .unwrap_err();
+                let name = path.file_name().unwrap().display();
+                let said = format!("You don’t have permission to read “{name}”");
+                assert_eq!(format!("{error:#}"), said);
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(open)).unwrap();
+        }
+    }
+
+    #[test]
     fn a_blocked_member_is_reported_without_stopping_the_rest() {
         let s = scene("blocked.tar");
         Tarball::new()
