@@ -2799,6 +2799,7 @@ fn undo_copy(record: &CopyRecord, ctx: &OpContext) -> Result<bool> {
 fn undone_copy(record: &CopyRecord, changed: bool) -> OpReport {
     OpReport {
         succeeded: usize::from(changed),
+        items: u64::from(changed),
         completed: vec![(record.destination.clone(), record.source.clone())],
         ..OpReport::default()
     }
@@ -4387,6 +4388,13 @@ mod gio_tests {
         let record = CopyRecord::capture(&src, &missing);
         assert!(!undo_copy(&record, &OpContext::default()).unwrap());
         let copy = root.join("copy");
+        fs::write(&copy, "data").unwrap();
+        let undone = HistoryAction::Copy {
+            copies: vec![CopyRecord::capture(&src, &copy)],
+        }
+        .reverse()
+        .unwrap();
+        assert_eq!((undone.items, copy.exists()), (1, false));
         fs::write(&copy, "data").unwrap();
         let record = CopyRecord::capture(&src, &copy);
         fs::remove_file(&copy).unwrap();

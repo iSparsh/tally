@@ -1524,8 +1524,9 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
     if let Some(error) = &pane.error {
         let location = pane.location.clone();
         let err = error.clone();
-        let display_error =
-            crate::diagnostics::sanitize_text(&crate::diagnostics::folder_problem(error));
+        let display_error = crate::diagnostics::sanitize_text(&crate::diagnostics::folder_problem(
+            &location, error,
+        ));
         return col()
             .w_full()
             .h_full()

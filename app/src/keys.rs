@@ -1317,6 +1317,49 @@ pub(crate) mod tests {
         });
     }
 
+    #[test]
+    fn compress_never_offers_or_accepts_a_taken_name() {
+        let mut f = Fixture::new(&["big.bin", "big.zip", "big (2).zip"]);
+        let source = f.path("big.bin");
+        f.set(|s| {
+            s.pane_mut().select_only(source);
+            crate::actions::compress_dialog(s);
+        });
+        let Some(Dialog::Compress { name, .. }) = &mut f.rt.state.dialog else {
+            panic!("no dialog");
+        };
+        assert_eq!(name.text, "big (3).zip");
+        name.replace_text("big.zip");
+        f.set(crate::actions::confirm_compress);
+        assert!(matches!(
+            &f.rt.state.dialog,
+            Some(Dialog::Compress { error: Some(_), .. })
+        ));
+        assert!(f.rt.state.jobs.is_empty());
+    }
+
+    #[test]
+    fn a_file_dropped_on_the_path_bar_lands_in_that_folder() {
+        let mut f = Fixture::new(&[]);
+        let inner = f.path("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(inner.join("a.txt"), "x").unwrap();
+        f.set(|s| s.navigate(Location::local(inner.clone())));
+        until(&mut f, |s| s.pane().entry(&inner.join("a.txt")).is_some());
+        let crumbs: Vec<_> =
+            f.rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    let key = e.key.as_deref().unwrap_or_default();
+                    key.starts_with("crumb-") && !key.starts_with("crumb-sep")
+                })
+                .collect();
+        let [x, y, w, h] = crumbs[crumbs.len() - 2].rect;
+        f.rt.drop_files(vec![inner.join("a.txt")], Some((x + w / 2.0, y + h / 2.0)));
+        let landed = f.path("a.txt");
+        until(&mut f, |_| landed.exists());
+    }
+
     fn archived(f: &Fixture) -> Location {
         let folder = f.path("Notes");
         std::fs::create_dir(&folder).unwrap();

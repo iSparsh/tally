@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rune::{Cx, DropFeedback, El, Icon, col, el, row};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
@@ -578,32 +578,32 @@ fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
                 row
             }
         }
-        DropTarget::Folder(path) => {
-            let spring = SpringTarget::Folder(path.clone(), DropSite::Sidebar);
-            let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
-            let hover = spring;
-            let path = path.clone();
-            let refuse = path.clone();
-            let feedback = path.clone();
-            let row = row
-                .accepts_drag(move |_: &Ui, paths| {
-                    !paths
-                        .iter()
-                        .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
-                })
-                .on_drop_files(move |s: &mut Ui, files, tx| {
-                    actions::drop_into(s, path.clone(), files, tx)
-                })
-                .on_drop_hover(move |s: &mut Ui, over, tx| {
-                    actions::spring_hover(s, hover.clone(), over, tx)
-                })
-                .drop_feedback(move |s: &Ui, info| actions::drop_feedback(s, &feedback, info));
-            if hot {
-                row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
-            } else {
-                row
-            }
-        }
+        DropTarget::Folder(path) => folder_drop(k, s, row, path.clone(), DropSite::Sidebar),
+    }
+}
+
+pub(crate) fn folder_drop(k: &Kit, s: &Ui, target: El, path: PathBuf, site: DropSite) -> El {
+    let spring = SpringTarget::Folder(path.clone(), site);
+    let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
+    let refuse = path.clone();
+    let feedback = path.clone();
+    let target = target
+        .accepts_drag(move |_: &Ui, paths| {
+            !paths
+                .iter()
+                .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
+        })
+        .on_drop_files(move |s: &mut Ui, files, tx| actions::drop_into(s, path.clone(), files, tx))
+        .on_drop_hover(move |s: &mut Ui, over, tx| {
+            actions::spring_hover(s, spring.clone(), over, tx)
+        })
+        .drop_feedback(move |s: &Ui, info| actions::drop_feedback(s, &feedback, info));
+    if hot {
+        target
+            .fill(crate::shade::drop_target(k))
+            .radius(k.radius.md)
+    } else {
+        target
     }
 }
 

@@ -887,12 +887,26 @@ fn extract_beside(
     );
 }
 
+fn listed_here(pane: &crate::state::Pane, name: &str) -> bool {
+    pane.location
+        .native_path()
+        .is_some_and(|folder| pane.entries.position(&folder.join(name)).is_some())
+}
+
 pub fn compress_dialog(ui: &mut Ui) {
     let paths = selected_paths(ui);
     if paths.is_empty() {
         return;
     }
-    let name = archive::suggested_name(&paths);
+    let pane = ui.pane();
+    let single = match paths.as_slice() {
+        [path] => {
+            let folder = pane.entry(path).is_some_and(|entry| entry.is_dir_like());
+            Some((path.as_path(), folder))
+        }
+        _ => None,
+    };
+    let name = archive::suggested_name(single, |name| listed_here(pane, name));
     ui.dialog = Some(Dialog::Compress {
         name: TextEdit::new(name),
         format: ArchiveFormat::Zip,
@@ -1993,6 +2007,12 @@ pub fn confirm_compress(ui: &mut Ui) {
     } else {
         format!("{name}{suffix}")
     };
+    if listed_here(ui.pane(), &name) {
+        if let Some(Dialog::Compress { error, .. }) = &mut ui.dialog {
+            *error = Some(format!("“{name}” already exists here"));
+        }
+        return;
+    }
     let dest = parent.join(name);
     ui.dialog = None;
     let id = ui.services.submit_operation(

@@ -66,6 +66,7 @@ impl CursorMove {
 pub enum DropSite {
     Pane(u64),
     Sidebar,
+    PathBar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

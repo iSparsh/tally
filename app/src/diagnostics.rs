@@ -10,6 +10,7 @@ use tally_core::operations::OpReport;
 pub const OS_ERROR: &str = " (os error ";
 const GONE: &str = "It is no longer there";
 const FOLDER_GONE: &str = "This folder no longer exists";
+const ARCHIVE_GONE: &str = "This archive no longer exists";
 const CAUSES: &[(Errno, &str)] = &[
     (Errno::NOSPC, "The drive is full"),
     (Errno::DQUOT, "Your storage limit is reached"),
@@ -293,12 +294,16 @@ fn without_code(message: &str) -> String {
     }
 }
 
-pub fn folder_problem(message: &str) -> String {
+pub fn folder_problem(location: &Location, message: &str) -> String {
     let cause = plain_cause(message);
-    if cause.ends_with(GONE) {
-        return FOLDER_GONE.to_owned();
+    if !cause.ends_with(GONE) {
+        return cause;
     }
-    cause
+    if location.is_archive() {
+        ARCHIVE_GONE.to_owned()
+    } else {
+        FOLDER_GONE.to_owned()
+    }
 }
 
 pub fn sanitize_inline(input: &str) -> String {

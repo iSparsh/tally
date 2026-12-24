@@ -23,7 +23,7 @@ const PROGRESS_PERIOD: f64 = 1.6;
 const SCOPE_ICON_SIZE: f32 = 14.0;
 const VIEW_SWITCH_MIN_WIDTH: f32 = 520.0;
 const VIEW_SEGMENT: [f32; 2] = [28.0, 24.0];
-use crate::state::{FocusArea, OperationsAnchor, Ui, stray};
+use crate::state::{DropSite, FocusArea, OperationsAnchor, Ui, stray};
 
 fn view_switch(s: &Ui, k: &Kit) -> El {
     use tally_core::config::ViewMode;
@@ -402,6 +402,7 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
             );
         }
         let last = i == last_crumb;
+        let folder = location.transfer_destination();
         let mut crumb = el()
             .key(format!("crumb-{i}"))
             .h(24.0)
@@ -420,6 +421,9 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
             );
         if last {
             crumb = crate::depth::raised(k, crumb.fill(k.c.pressed));
+        }
+        if let Some(folder) = folder {
+            crumb = crate::sidebar::folder_drop(k, s, crumb, folder, DropSite::PathBar);
         }
         bar = bar.child(crumb);
     }
@@ -603,7 +607,10 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
         }
     }
     if let Some(error) = &pane.error {
-        status.push_str(&format!(" · {}", crate::diagnostics::folder_problem(error)));
+        status.push_str(&format!(
+            " · {}",
+            crate::diagnostics::folder_problem(&pane.location, error)
+        ));
     }
     let free = pane
         .location

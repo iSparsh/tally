@@ -2142,15 +2142,27 @@ fn create_seven(
     }
 }
 
-pub fn suggested_name(paths: &[PathBuf]) -> String {
-    if paths.len() == 1 {
-        let name = paths[0]
-            .file_stem()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Archive".into());
-        return format!("{name}.zip");
+pub fn suggested_name(single: Option<(&Path, bool)>, taken: impl Fn(&str) -> bool) -> String {
+    let stem = single
+        .and_then(|(path, folder)| {
+            if folder {
+                path.file_name()
+            } else {
+                path.file_stem()
+            }
+        })
+        .map_or_else(
+            || "Archive".into(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+    let plain = format!("{stem}.zip");
+    if !taken(&plain) {
+        return plain;
     }
-    "Archive.zip".into()
+    (2..)
+        .map(|number| format!("{stem} ({number}).zip"))
+        .find(|name| !taken(name))
+        .unwrap_or(plain)
 }
 
 fn naive_to_system(dt: chrono::NaiveDateTime) -> SystemTime {
