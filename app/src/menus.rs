@@ -56,6 +56,11 @@ fn close_display(s: &mut Ui) {
     close_display_submenus(s);
 }
 
+fn leave_display(s: &mut Ui, tx: &mut Tx) {
+    close_display(s);
+    crate::keys::back_to_pane(s, tx);
+}
+
 fn command_shortcut(s: &Ui, id: &str) -> Option<String> {
     let config = s.services.config();
     let chord = match config.keybinds.get(id) {
@@ -224,10 +229,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
         .padding(menu_padding(s))
         .inner_border(0.0)
         .min_width(MENU_MIN_WIDTH)
-        .on_close_tx(|s: &mut Ui, tx: &mut Tx| {
-            close_display(s);
-            crate::keys::back_to_pane(s, tx);
-        })
+        .on_close_tx(leave_display)
         .group_label("View");
     for (view, label, id) in [
         (tally_core::config::ViewMode::Grid, "Grid", "grid"),
@@ -268,11 +270,13 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
         } else {
             None
         };
-        let mut item = MenuItem::new(key.label())
-            .checked(checked)
-            .on_select(move |s: &mut Ui| {
-                actions::sort_by(s, key);
-            });
+        let mut item =
+            MenuItem::new(key.label())
+                .checked(checked)
+                .on_select_tx(move |s: &mut Ui, tx| {
+                    actions::sort_by(s, key);
+                    leave_display(s, tx);
+                });
         if let Some(badge) = badge {
             item = item.badge(badge);
         }
@@ -313,8 +317,9 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
         group_entries.push(MenuEntry::item(
             MenuItem::new(key.label())
                 .checked(pane.group == key)
-                .on_select(move |s: &mut Ui| {
+                .on_select_tx(move |s: &mut Ui, tx| {
                     actions::set_group(s, key);
+                    leave_display(s, tx);
                 }),
         ));
     }

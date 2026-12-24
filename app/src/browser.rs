@@ -12,7 +12,7 @@ use rune_kit::{Kit, Spinner, TextInput};
 use rune_theme_opencode::file_icons;
 
 use tally_core::config::{Config, Density, IconTheme, ViewMode};
-use tally_core::entry::{Entry, SortKey, format_size, format_time};
+use tally_core::entry::{Entry, GroupKey, SortKey, format_size, format_time};
 use tally_core::listing::Entries;
 use tally_core::location::Location;
 
@@ -990,6 +990,11 @@ fn pane_scroll(pane: &Pane) -> El {
             .min_h(0.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
+            })
+            .scroll_margin(if pane.group == GroupKey::None {
+                0.0
+            } else {
+                GROUP_HEADER_HEIGHT
             })
             .on_press(move |s: &mut Ui| {
                 s.focus_pane_id(id);

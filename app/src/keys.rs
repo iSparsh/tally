@@ -98,6 +98,9 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.focus = FocusArea::View;
         return true;
     }
+    if s.menus.display_open || s.menus.main_open {
+        return false;
+    }
     if s.operations_open && matches!(&ev.key, Key::Escape) {
         s.operations_open = false;
         s.focus = FocusArea::View;
@@ -1261,6 +1264,68 @@ pub(crate) mod tests {
             seen.push(cursor.file_name().unwrap().to_string_lossy().into_owned());
         }
         assert_eq!(seen, ["a.bin", "b.txt", "c.txt", "a.bin", "Dir1"]);
+    }
+
+    #[test]
+    fn home_in_a_grouped_grid_shows_the_first_heading() {
+        let names: Vec<String> = (0..400).map(|i| format!("{i:03}.txt")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut f = Fixture::new(&names);
+        f.set(|s| {
+            let pane = s.pane_mut();
+            pane.view = tally_core::config::ViewMode::Grid;
+            pane.group = tally_core::entry::GroupKey::Type;
+            pane.rebuild_rows();
+        });
+        for key in [Key::End, Key::Home] {
+            f.press(key);
+            for _ in 0..30 {
+                f.frame();
+            }
+        }
+        let elements = f.rt.elements();
+        let top = |suffix: &str| {
+            let found =
+                |e: &&rune::ElementInfo| e.key.as_deref().is_some_and(|key| key.ends_with(suffix));
+            elements.iter().find(found).unwrap().rect[1]
+        };
+        assert!(top("g0") >= top("-scroll-1-scroll"));
+    }
+
+    #[test]
+    fn picking_a_group_closes_the_menu_and_an_open_menu_keeps_its_keys() {
+        let mut f = Fixture::new(&["a.bin", "b.txt", "c.txt"]);
+        f.set(|s| {
+            s.menus.display_open = true;
+            s.menus.group_sub_open = true;
+        });
+        for _ in 0..30 {
+            f.frame();
+        }
+        let before = f.rt.state.pane().cursor.clone();
+        f.press_with(
+            Key::Down,
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        assert_eq!(f.rt.state.pane().cursor, before);
+        assert_eq!(f.rt.state.pane().selection.len(), 1);
+        let [x, y, w, h] =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.role.starts_with("menuitem") && e.label.as_deref() == Some("Type"))
+                .unwrap()
+                .rect;
+        f.rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        f.rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        f.rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        f.frame();
+        assert_eq!(f.rt.state.pane().group, tally_core::entry::GroupKey::Type);
+        assert!(!f.rt.state.menus.display_open);
+        f.press(Key::Down);
+        assert_ne!(f.rt.state.pane().cursor, before);
     }
 
     #[test]
