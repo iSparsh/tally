@@ -42,7 +42,6 @@ const TITLE_PAD_Y: f32 = 6.0;
 const TITLE_TOP: f32 = 16.0;
 const BAR_LIFT: f32 = 24.0;
 const SCRIM_ALPHA: f32 = 0.82;
-const ARTWORK_PX: u32 = 512;
 const TEXT_MAX_BYTES: usize = 512 * 1024;
 const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -112,7 +111,6 @@ struct Facts {
     page_error: Option<String>,
     page_pending: bool,
     poster: Option<PathBuf>,
-    artwork: Option<PathBuf>,
 }
 
 impl Facts {
@@ -127,7 +125,6 @@ impl Facts {
             page_error: None,
             page_pending: false,
             poster: None,
-            artwork: None,
         }
     }
 }
@@ -474,7 +471,7 @@ fn prepare_facts(
     {
         draw_page(services, path, stamp, page, pdf_px);
     }
-    if kind == Kind::Video && facts.poster.is_none() {
+    if matches!(kind, Kind::Video | Kind::Audio) && facts.poster.is_none() {
         let poster = services.read_still(path, &services.config().thumbnails);
         update_facts(path, stamp, |facts| facts.poster = poster);
     }
@@ -533,22 +530,27 @@ fn show_preview(ui: &mut Ui, entry: Entry, kind: Kind, playable: bool) {
         Kind::Video if playable => {
             ensure_player(ui, &entry, false);
             ensure_media(ui, &entry);
-            if facts_snapshot(&entry).poster.is_none() {
-                ui.services.request_thumbnail(
-                    ui.id,
-                    path,
-                    true,
-                    &config.thumbnails,
-                    (entry.size, entry.modified),
-                );
-            }
+            ensure_still(ui, &entry);
         }
         Kind::Audio if playable => {
             ensure_player(ui, &entry, true);
             ensure_media(ui, &entry);
+            ensure_still(ui, &entry);
         }
         Kind::Image => ensure_media(ui, &entry),
         Kind::Video | Kind::Audio | Kind::Text | Kind::Other => {}
+    }
+}
+
+fn ensure_still(ui: &Ui, entry: &Entry) {
+    if facts_snapshot(entry).poster.is_none() {
+        ui.services.request_thumbnail(
+            ui.id,
+            entry.path(),
+            true,
+            &ui.services.config().thumbnails,
+            (entry.size, entry.modified),
+        );
     }
 }
 
@@ -717,16 +719,11 @@ fn ensure_media(ui: &mut Ui, entry: &Entry) {
         let _settled = settled;
         let probed = crate::services::guarded(|| {
             let info = tally_core::thumbnails::media_info(&path);
-            let audio = is_audio(&path, &info.mime);
             update_facts(&path, stamp, |facts| {
                 facts.info = Some(info);
                 facts.info_pending = false;
             });
             services.wake();
-            if audio && let Some(artwork) = extract_artwork(&path, stamp) {
-                update_facts(&path, stamp, |facts| facts.artwork = Some(artwork));
-                services.wake();
-            }
         });
         if probed.is_err() {
             update_facts(&path, stamp, |facts| {
@@ -1588,7 +1585,7 @@ fn audio_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts) -> El {
         .and_then(|info| info.artist.clone())
         .unwrap_or_else(|| entry.known_type_label().unwrap_or_default());
     let art = facts
-        .artwork
+        .poster
         .as_deref()
         .map(|art| keep_image(s.services.as_ref(), art, AUDIO_ART_PX));
     let art_el = match art {
@@ -1867,57 +1864,6 @@ fn render_pdf_page(path: &Path, stamp: Stamp, page: u32, px: u32) -> Result<Path
         let _ = std::fs::remove_file(&temp);
         Err(format!("Could not render page {number}"))
     }
-}
-
-fn artwork_cache_path(path: &Path, stamp: Stamp) -> PathBuf {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.to_string_lossy().hash(&mut hasher);
-    stamp_hash(stamp).hash(&mut hasher);
-    cache_root()
-        .join("artwork")
-        .join(format!("{:x}.png", hasher.finish()))
-}
-
-fn extract_artwork(path: &Path, stamp: Stamp) -> Option<PathBuf> {
-    let out = artwork_cache_path(path, stamp);
-    if tally_core::safe_fs::is_plain_file(&out) {
-        return Some(out);
-    }
-    let tool = tally_core::xdg::which("ffmpeg")?;
-    tally_core::safe_fs::ensure_real_dir(out.parent()?).ok()?;
-    let temp = tally_core::safe_fs::temp_sibling(&out);
-    let mut command = Command::new(tool);
-    command
-        .args([
-            "-nostdin",
-            "-v",
-            "quiet",
-            "-xerror",
-            "-n",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-i",
-        ])
-        .arg(tally_core::process::file_arg(path))
-        .args([
-            "-an",
-            "-frames:v",
-            "1",
-            "-vf",
-            &format!("scale={ARTWORK_PX}:-2"),
-        ])
-        .arg(&temp);
-    let ran = tally_core::process::run_limited(
-        &mut command,
-        tally_core::process::TOOL_TIMEOUT,
-        TOOL_STDOUT_BYTES,
-    );
-    let produced = ran.is_ok_and(|output| output.status.success())
-        && tally_core::thumbnails::settle(&temp, &out, ARTWORK_PX);
-    if !produced {
-        let _ = std::fs::remove_file(&temp);
-    }
-    produced.then_some(out)
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ const THUMBNAILER_CONFIG_BYTES: usize = 64 * 1024;
 const VIDEO_SEEK: &str = "00:00:01";
 const PROBE_BYTES: &str = "10000000";
 const JPEG_QUALITY: u8 = 90;
+const NO_COVER_DIR: &str = "fail/tally";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const SANDBOX_DIR_PREFIX: &str = ".sandbox";
 const SANDBOX_INPUT: &str = "/tmp/input";
@@ -88,6 +89,13 @@ pub fn cache_path(uri: &str, large: bool) -> PathBuf {
     let digest = md5::compute(uri.as_bytes());
     thumbnails_root()
         .join(if large { "x-large" } else { "large" })
+        .join(format!("{digest:x}.png"))
+}
+
+fn no_cover_path(uri: &str) -> PathBuf {
+    let digest = md5::compute(uri.as_bytes());
+    thumbnails_root()
+        .join(NO_COVER_DIR)
         .join(format!("{digest:x}.png"))
 }
 
@@ -216,6 +224,7 @@ fn eligible_mime(path: &Path, settings: &Thumbnails, local: bool) -> Option<Stri
     }
     let mime = crate::xdg::detect_mime(path);
     let eligible = (mime.starts_with("image/") && meta.len() <= IMAGE_MAX_BYTES)
+        || (is_audio(path, &mime) && meta.len() <= VIDEO_MAX_BYTES)
         || (settings.show_video && mime.starts_with("video/") && meta.len() <= VIDEO_MAX_BYTES)
         || (settings.show_pdf && mime == "application/pdf");
     eligible.then_some(mime)
@@ -267,9 +276,13 @@ pub fn thumbnail_with_settings(
     };
     let source = Source::read(path)?;
     let hit = cache_path(&source.uri, large);
-    let video = mime.starts_with("video/");
+    let audio = is_audio(path, &mime);
+    let video = !audio && mime.starts_with("video/");
     if source.valid(&hit) && !(video && has_film_strip(&hit)) {
         return Ok(Some(hit));
+    }
+    if audio && source.valid(&no_cover_path(&source.uri)) {
+        return Ok(None);
     }
     let size = if large { LARGE } else { NORMAL };
     let out = prepare_output(path, large)?;
@@ -280,7 +293,9 @@ pub fn thumbnail_with_settings(
     if let Some(hit) = installed_thumbnailer(sandbox.as_ref(), path, size, &out, &source)? {
         return Ok(Some(hit));
     }
-    let made = if mime.starts_with("image/") {
+    let made = if audio {
+        generate_cover(sandbox.as_ref(), path, size, &out, &source)?
+    } else if mime.starts_with("image/") {
         generate_image(path, size, &out, &source)?
     } else if mime == "application/pdf" {
         generate_pdf(sandbox.as_ref(), path, size, &out, &source)?
@@ -371,32 +386,66 @@ fn generate_video(
     }
     if let Some(tool) = crate::xdg::which("ffmpeg") {
         for seek in [VIDEO_SEEK, "0"] {
-            attempts.push(ffmpeg_frame_argv(&tool, &input, size, seek));
+            attempts.push(ffmpeg_frame_argv(&tool, &input, size, Some(seek)));
         }
     }
     run_generator(sandbox, out, path, attempts, size, source)
 }
 
-fn ffmpeg_frame_argv(tool: &Path, input: &str, size: u32, seek: &str) -> Vec<String> {
-    vec![
-        tool.to_string_lossy().into_owned(),
-        "-nostdin".into(),
-        "-v".into(),
-        "quiet".into(),
-        "-xerror".into(),
-        "-n".into(),
-        "-protocol_whitelist".into(),
-        "file,pipe".into(),
-        "-ss".into(),
-        seek.into(),
-        "-i".into(),
-        format!("file:{input}"),
+fn ffmpeg_frame_argv(tool: &Path, input: &str, size: u32, seek: Option<&str>) -> Vec<String> {
+    let mut argv = vec![tool.to_string_lossy().into_owned()];
+    argv.extend(
+        [
+            "-nostdin",
+            "-v",
+            "quiet",
+            "-xerror",
+            "-n",
+            "-protocol_whitelist",
+            "file,pipe",
+        ]
+        .map(String::from),
+    );
+    if let Some(seek) = seek {
+        argv.extend(["-ss".into(), seek.into()]);
+    }
+    argv.extend(["-i".into(), format!("file:{input}")]);
+    if seek.is_none() {
+        argv.extend(["-map".into(), "0:v:0".into()]);
+    }
+    argv.extend([
         "-frames:v".into(),
         "1".into(),
         "-vf".into(),
         format!("scale={size}:{size}:force_original_aspect_ratio=decrease"),
         SANDBOX_OUTPUT.into(),
-    ]
+    ]);
+    argv
+}
+
+fn generate_cover(
+    sandbox: Option<&Sandbox>,
+    path: &Path,
+    size: u32,
+    out: &Path,
+    source: &Source,
+) -> Result<bool> {
+    let (Some(sandbox), Some(tool)) = (sandbox, crate::xdg::which("ffmpeg")) else {
+        return Ok(false);
+    };
+    let argv = ffmpeg_frame_argv(&tool, &sandbox_input(path), size, None);
+    let work = sandbox_work(out)?;
+    let ran = sandbox.run(&argv, path, &work);
+    let published = matches!(&ran, Ok(Some(file)) if source.settle(file, out, size, path));
+    let _ = fs::remove_dir_all(&work);
+    if !published && ran.is_ok() {
+        let marker = no_cover_path(&source.uri);
+        if let Some(parent) = marker.parent() {
+            safe_fs::ensure_real_dir(parent)?;
+        }
+        source.write(Rgba::new(1, 1, vec![0; 4], 1)?, &marker, path)?;
+    }
+    Ok(published)
 }
 
 fn generate_pdf(
@@ -921,7 +970,12 @@ fn prune_leftovers(dir: &Path) -> usize {
 pub fn clear_cache() -> Result<usize> {
     let root = thumbnails_root();
     let mut removed = 0;
-    for dir in [root.clone(), root.join("large"), root.join("x-large")] {
+    for dir in [
+        root.clone(),
+        root.join("large"),
+        root.join("x-large"),
+        root.join(NO_COVER_DIR),
+    ] {
         if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             continue;
         }
