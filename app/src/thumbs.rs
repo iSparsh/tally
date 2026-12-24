@@ -15,9 +15,14 @@ pub struct Thumbs {
 impl Thumbs {
     pub fn insert(&mut self, path: PathBuf, image: Option<Image>) {
         let holds = image.is_some();
-        let held = self.images.insert(path.clone(), image).flatten().is_some();
+        let held = self
+            .images
+            .insert(path.clone(), image)
+            .is_some_and(|old| old.is_some());
         if holds && !held {
             self.oldest.push_back(path);
+        } else if !holds && held {
+            self.oldest.retain(|other| other != &path);
         }
         while self.oldest.len() > IMAGES_KEPT {
             if let Some(path) = self.oldest.pop_front() {
