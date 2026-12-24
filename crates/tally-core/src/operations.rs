@@ -1026,6 +1026,11 @@ impl<'a> Transfer<'a> {
                     })
                 };
                 self.check()?;
+                let writes = choice == ConflictChoice::KeepBoth
+                    || choice == ConflictChoice::Replace && !dest.is_dir();
+                if writes && !self.moving {
+                    ensure_room(parent, estimate_work(source, self.ctx).stored)?;
+                }
                 match choice {
                     ConflictChoice::Skip => {
                         let part = OpReport {
