@@ -66,9 +66,8 @@ impl Watched {
     pub fn new(wake: rune::Waker) -> notify::Result<(Self, Events)> {
         let (tx, events) = crossbeam_channel::bounded(LIMIT);
         let watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
-            if !matches!(&e, Ok(event) if matches!(event.kind, EventKind::Access(_)))
-                && tx.try_send(e).is_ok()
-            {
+            if !matches!(&e, Ok(event) if matches!(event.kind, EventKind::Access(_))) {
+                let _ = tx.try_send(e);
                 wake();
             }
         })?;
@@ -173,6 +172,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             dirty.insert(path);
         }
     }
+    all |= changes.events.is_full();
     changes.update(paths, replaced, all);
     if pins || all {
         s.services.refresh_places();
