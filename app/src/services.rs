@@ -1174,7 +1174,11 @@ impl Services {
     }
 
     pub fn request_folder_size(&self, window: u64, pane: u64, path: PathBuf, limit: u64) {
-        if !path.is_absolute() || !self.size_pending.lock().insert((pane, path.clone())) {
+        let closed = self.closed.lock();
+        if closed.contains(&window)
+            || !path.is_absolute()
+            || !self.size_pending.lock().insert((pane, path.clone()))
+        {
             return;
         }
         let left = self.visit(window, pane);
@@ -1185,6 +1189,7 @@ impl Services {
             path,
             limit,
         });
+        drop(closed);
     }
 
     fn visit(&self, window: u64, pane: u64) -> Arc<AtomicBool> {
