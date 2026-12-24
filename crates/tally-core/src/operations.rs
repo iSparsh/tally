@@ -36,7 +36,6 @@ const COMPARE_CHUNK: usize = 1024 * 1024;
 const TRUST_MARGIN: u64 = 2;
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
 const SHOWN_FROM: u64 = 256 << 20;
-const COARSE_TIME: Duration = Duration::from_secs(2);
 const OWNER_ONLY: u32 = 0o700;
 const PERMISSIONS: u32 = 0o777;
 const FOLDER_PERMISSIONS: u32 = 0o1777;
@@ -809,9 +808,7 @@ impl<'a> Transfer<'a> {
             };
             place = match filling.target.symlink_metadata() {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Place::Free),
-                found => self
-                    .standing(source, &meta, &filling.target, found?, trust)?
-                    .filter(|place| !(filling.replaces && matches!(place, Place::Over(_)))),
+                found => self.standing(source, &meta, &filling.target, found?)?,
             };
             if place.is_some() {
                 target.clone_from(&filling.target);
@@ -1189,7 +1186,6 @@ impl<'a> Transfer<'a> {
         meta: &fs::Metadata,
         target: &Path,
         found: fs::Metadata,
-        trust: Trust,
     ) -> Result<Option<Place>> {
         if found.file_type() != meta.file_type() {
             return Ok(None);
@@ -1201,16 +1197,10 @@ impl<'a> Transfer<'a> {
             let same = meta.is_symlink() && fs::read_link(source)? == fs::read_link(target)?;
             return Ok(same.then_some(Place::Whole(found)));
         }
-        let apart = match (meta.modified()?, found.modified()?) {
-            (from, to) if from > to => from.duration_since(to),
-            (from, to) => to.duration_since(from),
-        };
-        let apart = apart.unwrap_or_default();
-        let trusted = apart.is_zero() && matches!(trust, Trust::Before(_));
-        if meta.len() == found.len() && (trusted || self.same_bytes(source, target)?) {
+        if meta.len() == found.len() && self.same_bytes(source, target)? {
             return Ok(Some(Place::Whole(found)));
         }
-        Ok((apart < COARSE_TIME).then_some(Place::Over(found)))
+        Ok(None)
     }
 
     fn same_bytes(&self, path: &Path, copy: &Path) -> Result<bool> {
@@ -1281,11 +1271,11 @@ impl<'a> Transfer<'a> {
         let place = match (place, tree.resumed) {
             (Some(place), _) => place,
             (None, None) => Place::Free,
-            (None, Some(trust)) => match target.symlink_metadata() {
+            (None, Some(_)) => match target.symlink_metadata() {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Place::Free,
                 found => {
                     let found = found?;
-                    let standing = self.standing(source, &meta, &target, found.clone(), trust)?;
+                    let standing = self.standing(source, &meta, &target, found.clone())?;
                     match standing {
                         Some(place) => place,
                         None => match self.clash(source, &mut target, found, tree)? {
