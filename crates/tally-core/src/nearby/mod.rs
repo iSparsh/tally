@@ -4,6 +4,7 @@ pub mod localsend;
 pub mod rclone;
 pub mod tailscale;
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -154,6 +155,32 @@ fn split_stem_ext(name: &str) -> (&str, &str) {
         Some(idx) if idx > 0 && idx + 1 < name.len() => (&name[..idx], &name[idx + 1..]),
         _ => (name, ""),
     }
+}
+
+pub fn unique_wire_name(used: &mut HashSet<String>, raw: &str) -> String {
+    if used.insert(raw.to_string()) {
+        return raw.to_string();
+    }
+    let (prefix, leaf) = match raw.rsplit_once('/') {
+        Some((dir, file)) => (Some(dir), file),
+        None => (None, raw),
+    };
+    let (stem, ext) = split_stem_ext(leaf);
+    for n in 2..=100_000u32 {
+        let leaf_next = if ext.is_empty() {
+            format!("{stem} ({n})")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        let candidate = match prefix {
+            Some(dir) => format!("{dir}/{leaf_next}"),
+            None => leaf_next,
+        };
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    raw.to_string()
 }
 
 pub fn write_stream_atomically<R: Read>(

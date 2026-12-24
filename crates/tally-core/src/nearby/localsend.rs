@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol as SockProtocol, Socket, Type};
 
 use crate::nearby::{
-    TransferProgress, clean_display_text, http, sanitize_relative_path, write_stream_atomically,
+    TransferProgress, clean_display_text, http, sanitize_relative_path, unique_wire_name,
+    write_stream_atomically,
 };
 
 pub const DEFAULT_PORT: u16 = 53317;
@@ -632,6 +633,7 @@ fn collect_send_items(paths: &[PathBuf]) -> Result<Vec<SendItem>, LocalSendError
         return Err(LocalSendError::Message("Nothing selected to send.".into()));
     }
     let mut out = Vec::new();
+    let mut used_names = HashSet::new();
     for path in paths {
         let meta = std::fs::metadata(path).map_err(|e| {
             LocalSendError::Message(format!("Could not read {}: {e}", path.display()))
@@ -644,7 +646,8 @@ fn collect_send_items(paths: &[PathBuf]) -> Result<Vec<SendItem>, LocalSendError
                 LocalSendError::Message(format!("{} has no file name.", path.display()))
             })?;
         if meta.is_file() {
-            out.push(make_send_item(path.clone(), base_name, meta.len()));
+            let wire = unique_wire_name(&mut used_names, &base_name);
+            out.push(make_send_item(path.clone(), wire, meta.len()));
         } else if meta.is_dir() {
             for entry in walkdir::WalkDir::new(path).follow_links(false) {
                 let entry = entry
@@ -661,8 +664,9 @@ fn collect_send_items(paths: &[PathBuf]) -> Result<Vec<SendItem>, LocalSendError
                     rel_name.push('/');
                     rel_name.push_str(&comp.as_os_str().to_string_lossy());
                 }
+                let wire = unique_wire_name(&mut used_names, &rel_name);
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                out.push(make_send_item(entry.into_path(), rel_name, size));
+                out.push(make_send_item(entry.into_path(), wire, size));
             }
         }
     }
@@ -2060,6 +2064,63 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(blocked, LocalSendError::TooManyRequests);
+        rx.stop();
+    }
+
+    #[test]
+    fn localsend_handles_non_utf8_paths_without_wire_name_collision() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let f1 = src.join(OsString::from_vec(b"clip\xff.bin".to_vec()));
+        let f2 = src.join(OsString::from_vec(b"clip\xfe.bin".to_vec()));
+        std::fs::write(&f1, b"alpha-data").unwrap();
+        std::fs::write(&f2, b"beta-data").unwrap();
+
+        let mut rx = loopback_receiver(&dst, None, Protocol::Https);
+        let peer = peer_for(&rx);
+        let events = rx.events().clone();
+        let approve_dest = dst.clone();
+        let approver = std::thread::spawn(move || {
+            let mut saved = None;
+            for ev in events {
+                match ev {
+                    ReceiverEvent::Offer(offer) => {
+                        assert_eq!(offer.files.len(), 2);
+                        assert_ne!(offer.files[0].display_name, offer.files[1].display_name);
+                        offer
+                            .decision
+                            .send(OfferDecision::Accept {
+                                dest_dir: approve_dest.clone(),
+                            })
+                            .unwrap();
+                    }
+                    ReceiverEvent::Completed { saved_files, .. } => {
+                        saved = Some(saved_files);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            saved
+        });
+
+        let cancel = AtomicBool::new(false);
+        send_files(&peer, "Laptop", &[f1, f2], None, &cancel, |_| {}).unwrap();
+        let saved = approver.join().unwrap().unwrap();
+        assert_eq!(saved.len(), 2);
+        let mut contents: Vec<Vec<u8>> = saved.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        contents.sort();
+        assert_eq!(
+            contents,
+            vec![b"alpha-data".to_vec(), b"beta-data".to_vec()]
+        );
         rx.stop();
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::nearby::{
     TransferProgress, clean_display_text, current_username, find_program, http, sanitize_flat_name,
-    write_stream_atomically,
+    unique_wire_name, write_stream_atomically,
 };
 
 const DEFAULT_SOCKETS: [&str; 2] = [
@@ -292,6 +292,7 @@ impl TailscaleClient {
             return Err(TailscaleError::Message("Nothing selected to send.".into()));
         }
         let mut items: Vec<(PathBuf, String, u64)> = Vec::with_capacity(paths.len());
+        let mut used_names = HashSet::with_capacity(paths.len());
         let mut total_bytes = 0u64;
         for path in paths {
             let meta = std::fs::metadata(path).map_err(|e| {
@@ -309,13 +310,14 @@ impl TailscaleClient {
                     path.display()
                 )));
             }
-            let name = path
+            let raw_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|n| !n.is_empty())
                 .ok_or_else(|| {
                     TailscaleError::Message(format!("{} has no file name.", path.display()))
                 })?;
+            let name = unique_wire_name(&mut used_names, &raw_name);
             total_bytes = total_bytes.saturating_add(meta.len());
             items.push((path.clone(), name, meta.len()));
         }
@@ -1000,5 +1002,30 @@ mod tests {
             err.to_string()
                 .contains("Taildrop sends files, not folders")
         );
+    }
+
+    #[test]
+    fn tailscale_send_handles_non_utf8_paths_without_wire_name_collision() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join(OsString::from_vec(b"pic\xff.bin".to_vec()));
+        let f2 = dir.path().join(OsString::from_vec(b"pic\xfe.bin".to_vec()));
+        std::fs::write(&f1, b"first-bytes").unwrap();
+        std::fs::write(&f2, b"second-bytes").unwrap();
+
+        let fake = FakeTailscaled::start(dir.path(), r#"{"BackendState":"Running"}"#);
+        let client = TailscaleClient::with_socket(&fake.socket);
+        let cancel = AtomicBool::new(false);
+        client
+            .send_files("n-phone", &[f1, f2], &cancel, |_| {})
+            .unwrap();
+
+        let uploaded = fake.uploaded.lock().unwrap();
+        assert_eq!(uploaded.len(), 2);
+        assert_ne!(uploaded[0].0, uploaded[1].0);
+        assert_eq!(uploaded[0].1, b"first-bytes");
+        assert_eq!(uploaded[1].1, b"second-bytes");
     }
 }
