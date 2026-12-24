@@ -56,7 +56,7 @@ const PDF_ERROR: &str = "Could not render this page";
 const BINARY_ERROR: &str = "This file looks binary and can't be shown as text";
 const PDF_PAGES_KEPT: usize = 4;
 const FACTS_KEPT: usize = 256;
-const TEXT_MAX_LINES: usize = 512;
+const TEXT_MIN_H: f32 = 160.0;
 const PLAYHEAD_EVERY: Duration = Duration::from_millis(250);
 const VIDEO_MAX_W: f32 = 960.0;
 const AUDIO_ART_PX: f32 = 180.0;
@@ -364,7 +364,6 @@ pub fn on_text(ui: &mut Ui, path: &Path, result: Result<String, String>) {
     glance.content = match result {
         Ok(text) if text_is_binary(&text) => GlanceContent::Error(BINARY_ERROR.into()),
         Ok(text) => GlanceContent::Text {
-            lines: text.lines().count(),
             content: text.into(),
         },
         Err(e) => GlanceContent::Error(e),
@@ -723,15 +722,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
         Kind::Audio => framed(audio_card(s, k, entry, &facts), player_key),
         Kind::Image => image_view(s, k, chrome, glance, &facts, window),
         Kind::Text => match &glance.content {
-            GlanceContent::Text { content, lines } => {
-                framed(text_card(k, content, *lines, window), gallery_key)
-            }
+            GlanceContent::Text { content } => framed(text_card(k, content, window), gallery_key),
             GlanceContent::Error(message) => framed(error_card(k, message.clone()), gallery_key),
             _ => framed(spinner_card(k, "Loading file", 360.0, 200.0), gallery_key),
         },
         Kind::Other => {
             let body = match &glance.content {
-                GlanceContent::Text { content, lines } => text_card(k, content, *lines, window),
+                GlanceContent::Text { content } => text_card(k, content, window),
                 GlanceContent::Error(message) => error_card(k, message.clone()),
                 GlanceContent::Loading => spinner_card(k, "Loading preview", 360.0, 220.0),
                 _ => {
@@ -1443,15 +1440,14 @@ fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
     body
 }
 
-fn text_card(k: &Kit, content: &rune::TextStr, lines: usize, window: [f32; 2]) -> El {
+fn text_card(k: &Kit, content: &rune::TextStr, window: [f32; 2]) -> El {
     let width = (window[0] * 0.72).clamp(360.0, 900.0);
     let max_height = (window[1] * 0.74).clamp(240.0, 700.0);
-    let lines = lines.clamp(1, TEXT_MAX_LINES);
-    let height = ((lines as f32) * 18.0 + 32.0).min(max_height).max(160.0);
     col()
         .key("glance-text-body")
         .w(width)
-        .h(height)
+        .min_h(TEXT_MIN_H)
+        .max_h(max_height)
         .padding(16.0)
         .radius(k.radius.md)
         .fill(k.c.layer_01)

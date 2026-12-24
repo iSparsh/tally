@@ -1570,13 +1570,8 @@ impl Glance {
 
 pub enum GlanceContent {
     Loading,
-    Image {
-        image: Image,
-    },
-    Text {
-        content: rune::TextStr,
-        lines: usize,
-    },
+    Image { image: Image },
+    Text { content: rune::TextStr },
     Video,
     Error(String),
 }

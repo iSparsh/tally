@@ -1563,7 +1563,13 @@ pub(crate) mod tests {
                         .is_some_and(|text| text.starts_with("some words"))
                 })
                 .expect("the text of the file");
+        let card =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("glance-text-body"))
+                .unwrap();
         assert!(shown.rect[3] > 6.0 * 18.0, "{:?}", shown.rect);
+        assert!(card.rect[3] >= shown.rect[3], "{:?}", card.rect);
     }
 
     #[test]
