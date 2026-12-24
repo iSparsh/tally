@@ -98,6 +98,13 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         });
         changed = true;
     }
+    let (surfaced, offer_wake) = crate::nearby::surface_queued_dialogs(s);
+    if surfaced {
+        changed = true;
+    }
+    if let Some(wait) = offer_wake {
+        tx.wake_after(wait);
+    }
     if !sizes.is_empty() {
         if let Some(Dialog::Properties {
             entry, measured, ..

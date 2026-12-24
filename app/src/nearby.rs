@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rune::{
     Anim, Color, Cx, DropFeedback, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row,
@@ -38,6 +38,7 @@ const PAGE_SECTION_GAP: f32 = 20.0;
 const PAGE_ROW_MIN_H: f32 = 48.0;
 const PAGE_ROW_PX: f32 = 12.0;
 const PAGE_ROW_PY: f32 = 8.0;
+const QUEUED_OFFER_TTL: Duration = Duration::from_secs(58);
 
 #[derive(Clone, Debug)]
 pub struct ActiveReceive {
@@ -61,6 +62,8 @@ pub struct NearbyState {
     pub receive_dir: PathBuf,
     pub mount_busy: HashSet<String>,
     pub error: Option<String>,
+    pub pending_pins: VecDeque<(LocalSendPeer, Vec<PathBuf>, bool)>,
+    pub pending_offers: VecDeque<(IncomingOffer, Instant)>,
 }
 
 impl Default for NearbyState {
@@ -77,6 +80,8 @@ impl Default for NearbyState {
             receive_dir: default_receive_dir(),
             mount_busy: HashSet::new(),
             error: None,
+            pending_pins: VecDeque::new(),
+            pending_offers: VecDeque::new(),
         }
     }
 }
@@ -455,6 +460,9 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
         }
         NearbyEvent::ReceiveStopped { reason } => {
             s.nearby.receiver = None;
+            while let Some((offer, _)) = s.nearby.pending_offers.pop_front() {
+                let _ = offer.decision.send(OfferDecision::Decline);
+            }
             if let Some(msg) = reason {
                 s.nearby.error = Some(msg.clone());
                 actions::error_with_location(s, "Stopped receiving files", msg, Some("Receive"));
@@ -462,11 +470,12 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
         }
         NearbyEvent::ReceiveOffer(offer) => {
             if s.dialog.is_some() {
-                let _ = offer.decision.send(OfferDecision::Decline);
+                let sender = offer.sender_alias.clone();
+                s.nearby.pending_offers.push_back((offer, Instant::now()));
                 actions::toast(
                     s,
-                    "Declined incoming transfer while another dialog was open",
-                    None,
+                    "Incoming transfer waiting",
+                    Some(format!("From {sender} — finish the open dialog to respond")),
                 );
                 return;
             }
@@ -506,6 +515,10 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             actions::error_with_location(s, "Transfer failed", reason, Some("Receive"));
         }
         NearbyEvent::LocalSendPinRequired { peer, paths, wrong } => {
+            if s.dialog.is_some() {
+                s.nearby.pending_pins.push_back((peer, paths, wrong));
+                return;
+            }
             let mut edit = TextEdit::new("");
             edit.focused = true;
             s.dialog = Some(Dialog::LocalSendPin {
@@ -570,6 +583,49 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             }
         }
     }
+}
+
+pub fn surface_queued_dialogs(s: &mut Ui) -> (bool, Option<Duration>) {
+    let mut changed = false;
+    let mut kept = VecDeque::with_capacity(s.nearby.pending_offers.len());
+    while let Some((offer, arrived)) = s.nearby.pending_offers.pop_front() {
+        if arrived.elapsed() >= QUEUED_OFFER_TTL {
+            let _ = offer.decision.send(OfferDecision::Decline);
+            changed = true;
+        } else {
+            kept.push_back((offer, arrived));
+        }
+    }
+    s.nearby.pending_offers = kept;
+
+    if s.dialog.is_none() {
+        if let Some((peer, paths, wrong)) = s.nearby.pending_pins.pop_front() {
+            let mut edit = TextEdit::new("");
+            edit.focused = true;
+            s.dialog = Some(Dialog::LocalSendPin {
+                peer,
+                paths,
+                edit,
+                wrong,
+            });
+            changed = true;
+        } else if let Some((offer, _)) = s.nearby.pending_offers.pop_front() {
+            let dest = TextEdit::new(s.nearby.receive_dir.display().to_string());
+            s.dialog = Some(Dialog::IncomingTransfer {
+                offer: Box::new(offer),
+                dest,
+            });
+            changed = true;
+        }
+    }
+
+    let next_wake = s
+        .nearby
+        .pending_offers
+        .iter()
+        .map(|(_, arrived)| QUEUED_OFFER_TTL.saturating_sub(arrived.elapsed()))
+        .min();
+    (changed, next_wake)
 }
 
 fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
@@ -2442,6 +2498,94 @@ mod tests {
                     ui.send_picker.as_ref().unwrap().plugin_errors,
                     vec!["Wormhole: offline"]
                 );
+            },
+        );
+    }
+
+    #[test]
+    fn queued_pin_and_incoming_offer_do_not_clobber_active_dialog() {
+        crate::isolated_test::run(
+            "nearby::tests::queued_pin_and_incoming_offer_do_not_clobber_active_dialog",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                let mut rt = Runtime::new(ui, crate::view::view, SHOT_SIZE, Env::new(true, 1.0));
+                let (_, ls_peers) = sample_peers();
+                let peer = ls_peers[0].clone();
+                let (offer_tx, offer_rx) = crossbeam_channel::bounded(1);
+                let offer = IncomingOffer {
+                    session_id: "sess-q1".into(),
+                    sender_alias: "Work Phone".into(),
+                    sender_model: "Pixel 9".into(),
+                    sender_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+                    files: vec![tally_core::nearby::localsend::IncomingFileMeta {
+                        id: "1".into(),
+                        relative_path: PathBuf::from("photo.jpg"),
+                        display_name: "photo.jpg".into(),
+                        size: 512,
+                    }],
+                    total_bytes: 512,
+                    default_dest: dir.path().to_path_buf(),
+                    decision: offer_tx,
+                };
+
+                rt.update(|s, tx| {
+                    s.dialog = Some(Dialog::ClearRecent);
+                    handle_event(
+                        s,
+                        NearbyEvent::LocalSendPinRequired {
+                            peer: peer.clone(),
+                            paths: vec![dir.path().join("a.txt")],
+                            wrong: false,
+                        },
+                        tx,
+                    );
+                    handle_event(s, NearbyEvent::ReceiveOffer(offer), tx);
+                });
+
+                assert!(matches!(rt.state.dialog, Some(Dialog::ClearRecent)));
+                assert_eq!(rt.state.nearby.pending_pins.len(), 1);
+                assert_eq!(rt.state.nearby.pending_offers.len(), 1);
+                assert!(offer_rx.try_recv().is_err());
+
+                rt.update(|s, _| {
+                    s.dialog = None;
+                    let (changed, _) = surface_queued_dialogs(s);
+                    assert!(changed);
+                });
+                assert!(matches!(rt.state.dialog, Some(Dialog::LocalSendPin { .. })));
+
+                rt.update(|s, _| {
+                    s.dialog = None;
+                    let (changed, _) = surface_queued_dialogs(s);
+                    assert!(changed);
+                });
+                assert!(matches!(
+                    rt.state.dialog,
+                    Some(Dialog::IncomingTransfer { .. })
+                ));
+
+                let (stale_tx, stale_rx) = crossbeam_channel::bounded(1);
+                let stale_offer = IncomingOffer {
+                    session_id: "sess-stale".into(),
+                    sender_alias: "Old Sender".into(),
+                    sender_model: String::new(),
+                    sender_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21)),
+                    files: Vec::new(),
+                    total_bytes: 0,
+                    default_dest: dir.path().to_path_buf(),
+                    decision: stale_tx,
+                };
+                rt.update(|s, _| {
+                    s.dialog = Some(Dialog::ClearRecent);
+                    s.nearby
+                        .pending_offers
+                        .push_back((stale_offer, Instant::now() - Duration::from_secs(60)));
+                    let (changed, _) = surface_queued_dialogs(s);
+                    assert!(changed);
+                });
+                assert!(matches!(stale_rx.try_recv(), Ok(OfferDecision::Decline)));
+                assert!(rt.state.nearby.pending_offers.is_empty());
             },
         );
     }
