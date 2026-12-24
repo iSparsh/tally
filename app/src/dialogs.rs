@@ -1851,8 +1851,12 @@ fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectFor
         })
         .on_change(|s: &mut Ui, _| {
             if let Some(DialogState::ConnectServer(form)) = &mut s.dialog {
-                form.apply_uri_if_pasted();
                 form.error = None;
+            }
+        })
+        .on_blur(|s: &mut Ui, _| {
+            if let Some(DialogState::ConnectServer(form)) = &mut s.dialog {
+                form.apply_address_input();
             }
         })
         .on_submit(|s: &mut Ui, _| crate::nearby::submit_connect_server(s))

@@ -145,6 +145,25 @@ impl ConnectSpec {
         if trimmed.is_empty() {
             return None;
         }
+        if !trimmed.contains("://")
+            && !trimmed.contains('@')
+            && !trimmed.contains('/')
+            && !trimmed.contains(':')
+        {
+            return None;
+        }
+        Self::parse_address_with_default(trimmed, ServerProtocol::Sftp, true)
+    }
+
+    pub fn parse_address_with_default(
+        raw: &str,
+        default_protocol: ServerProtocol,
+        default_tls: bool,
+    ) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
         if let Some((scheme, rest)) = trimmed.split_once("://") {
             let (protocol, use_tls) = match scheme.to_ascii_lowercase().as_str() {
                 "sftp" | "ssh" => (ServerProtocol::Sftp, true),
@@ -195,48 +214,73 @@ impl ConnectSpec {
             });
         }
 
-        if let Some((left, path_part)) = trimmed.split_once(':')
-            && !left.contains('/')
-            && !left.is_empty()
-            && (path_part.is_empty()
-                || path_part.starts_with('/')
-                || path_part.starts_with('~')
-                || !path_part.chars().all(|c| c.is_ascii_digit()))
-        {
-            let (username, host) = match left.rsplit_once('@') {
-                Some((user, host)) => (user.to_string(), host.to_string()),
-                None => (String::new(), left.to_string()),
-            };
-            if !is_valid_host(&host) {
-                return None;
+        let before_slash = trimmed.split('/').next().unwrap_or(trimmed);
+        let (username, remainder) = match before_slash.rfind('@') {
+            Some(at_idx) => {
+                let userinfo = &trimmed[..at_idx];
+                let user = userinfo.split(':').next().unwrap_or("");
+                (user.to_string(), &trimmed[at_idx + 1..])
             }
-            return Some(Self {
-                protocol: ServerProtocol::Sftp,
-                host,
-                port: None,
-                path: path_part.to_string(),
-                username,
-                use_tls: true,
-                use_sshfs: false,
-                display_name: String::new(),
-                save_bookmark: false,
-            });
+            None => (String::new(), trimmed),
+        };
+        if remainder.is_empty() {
+            return None;
         }
 
-        None
+        let (host, port, raw_path) = split_host_port_path(remainder)?;
+        let path = if default_protocol == ServerProtocol::Smb {
+            raw_path.trim_start_matches('/').to_string()
+        } else {
+            raw_path
+        };
+
+        Some(Self {
+            protocol: default_protocol,
+            host,
+            port,
+            path,
+            username,
+            use_tls: default_tls,
+            use_sshfs: false,
+            display_name: String::new(),
+            save_bookmark: false,
+        })
+    }
+
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        let raw = out.host.trim().to_string();
+        if (raw.contains("://") || raw.contains('@') || raw.contains('/') || raw.contains(':'))
+            && let Some(parsed) = Self::parse_address_with_default(&raw, out.protocol, out.use_tls)
+        {
+            out.protocol = parsed.protocol;
+            out.use_tls = parsed.use_tls;
+            out.host = parsed.host;
+            if parsed.port.is_some() {
+                out.port = parsed.port;
+            }
+            if !parsed.username.is_empty() {
+                out.username = parsed.username;
+            }
+            if !parsed.path.is_empty() {
+                out.path = parsed.path;
+            }
+        }
+        out
     }
 
     pub fn to_uri(&self) -> Result<String, String> {
-        let host = self.host.trim();
+        let spec = self.normalized();
+        let host = spec.host.trim();
         if host.is_empty() {
             return Err("Enter a server address.".into());
         }
         if !is_valid_host(host) {
             return Err("Server address contains invalid characters.".into());
         }
-        let scheme = self.protocol.scheme(self.use_tls);
+        let scheme = spec.protocol.scheme(spec.use_tls);
         let mut out = format!("{scheme}://");
-        let user = self.username.trim();
+        let user = spec.username.trim();
         if !user.is_empty() {
             if user.contains(['\r', '\n', '/', '@', ':']) {
                 return Err("Username contains invalid characters.".into());
@@ -251,14 +295,14 @@ impl ConnectSpec {
         } else {
             out.push_str(host);
         }
-        if let Some(port) = self.port
+        if let Some(port) = spec.port
             && port != 0
-            && port != self.protocol.default_port()
+            && port != spec.protocol.default_port()
         {
             out.push(':');
             out.push_str(&port.to_string());
         }
-        let raw_path = self.path.trim();
+        let raw_path = spec.path.trim();
         if raw_path.is_empty() {
             out.push('/');
         } else {
@@ -271,34 +315,36 @@ impl ConnectSpec {
     }
 
     pub fn effective_label(&self) -> String {
-        let custom = clean_display_text(&self.display_name);
+        let spec = self.normalized();
+        let custom = clean_display_text(&spec.display_name);
         if !custom.is_empty() {
             return custom;
         }
-        let host = clean_display_text(&self.host);
-        if self.protocol == ServerProtocol::Smb {
-            let share = self.path.trim().trim_matches('/');
+        let host = clean_display_text(&spec.host);
+        if spec.protocol == ServerProtocol::Smb {
+            let share = spec.path.trim().trim_matches('/');
             if let Some(first) = share.split('/').next().filter(|s| !s.is_empty()) {
                 return format!("{first} on {host}");
             }
         }
         if host.is_empty() {
-            self.protocol.label().to_string()
+            spec.protocol.label().to_string()
         } else {
             host
         }
     }
 
     pub fn sshfs_target(&self) -> Result<String, String> {
-        let host = self.host.trim();
+        let spec = self.normalized();
+        let host = spec.host.trim();
         if host.is_empty() || !is_valid_host(host) {
             return Err("Enter a valid server address.".into());
         }
-        let user = self.username.trim();
+        let user = spec.username.trim();
         if !user.is_empty() && !is_valid_username(user) {
             return Err("Username contains invalid characters.".into());
         }
-        let path = self.path.trim();
+        let path = spec.path.trim();
         if path.chars().any(|c| c.is_control()) {
             return Err("Folder path contains invalid characters.".into());
         }
@@ -309,6 +355,64 @@ impl ConnectSpec {
         };
         Ok(format!("{prefix}:{path}"))
     }
+}
+
+fn split_host_port_path(raw: &str) -> Option<(String, Option<u16>, String)> {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if !is_valid_host(addr) {
+            return None;
+        }
+        if let Some(colon_rest) = after.strip_prefix(':') {
+            if colon_rest.starts_with('/') || colon_rest.starts_with('~') {
+                return Some((addr.to_string(), None, colon_rest.to_string()));
+            }
+            let (port_part, path_part) = match colon_rest.find('/') {
+                Some(idx) => (&colon_rest[..idx], &colon_rest[idx..]),
+                None => (colon_rest, ""),
+            };
+            if let Ok(port) = port_part.parse::<u16>() {
+                return Some((addr.to_string(), Some(port), path_part.to_string()));
+            }
+            return Some((addr.to_string(), None, colon_rest.to_string()));
+        }
+        if after.is_empty() || after.starts_with('/') {
+            return Some((addr.to_string(), None, after.to_string()));
+        }
+        return None;
+    }
+
+    let first_slash = raw.find('/');
+    let before_slash = first_slash.map_or(raw, |idx| &raw[..idx]);
+    if let Some((left, right)) = before_slash.split_once(':') {
+        let is_bare_ipv6 = before_slash.matches(':').count() > 1 && first_slash.is_none();
+        if !is_bare_ipv6 && !left.is_empty() {
+            let after_colon = &raw[left.len() + 1..];
+            if right.is_empty() || after_colon.starts_with('/') || after_colon.starts_with('~') {
+                if !is_valid_host(left) {
+                    return None;
+                }
+                return Some((left.to_string(), None, after_colon.to_string()));
+            }
+            if let Ok(port) = right.parse::<u16>() {
+                if !is_valid_host(left) {
+                    return None;
+                }
+                let path = first_slash.map_or("", |idx| &raw[idx..]);
+                return Some((left.to_string(), Some(port), path.to_string()));
+            }
+            if !right.contains(':') && is_valid_host(left) {
+                return Some((left.to_string(), None, after_colon.to_string()));
+            }
+        }
+    }
+
+    let (hostport, path) = match first_slash {
+        Some(idx) => (&raw[..idx], &raw[idx..]),
+        None => (raw, ""),
+    };
+    let (host, port) = split_host_port(hostport)?;
+    Some((host, port, path.to_string()))
 }
 
 fn split_host_port(hostport: &str) -> Option<(String, Option<u16>)> {
@@ -894,6 +998,36 @@ mod tests {
         assert_eq!(smb.path, "Shared Docs");
         assert_eq!(smb.effective_label(), "Shared Docs on files.local");
         assert_eq!(smb.to_uri().unwrap(), "smb://files.local/Shared%20Docs");
+
+        let ftp_with_pw = ConnectSpec::parse_uri("ftp://bob:hunter2@nowhere.local").unwrap();
+        assert_eq!(ftp_with_pw.protocol, ServerProtocol::Ftp);
+        assert_eq!(ftp_with_pw.username, "bob");
+        assert_eq!(ftp_with_pw.host, "nowhere.local");
+        assert_eq!(ftp_with_pw.path, "");
+        assert_eq!(ftp_with_pw.to_uri().unwrap(), "ftp://bob@nowhere.local/");
+        assert!(!ftp_with_pw.effective_label().contains("hunter2"));
+
+        let smb_slash = ConnectSpec {
+            protocol: ServerProtocol::Smb,
+            host: "nowhere.local/share".into(),
+            ..Default::default()
+        };
+        assert_eq!(smb_slash.to_uri().unwrap(), "smb://nowhere.local/share");
+        assert_eq!(smb_slash.effective_label(), "share on nowhere.local");
+
+        let sftp_slash = ConnectSpec {
+            protocol: ServerProtocol::Sftp,
+            host: "nowhere.local/home/me".into(),
+            ..Default::default()
+        };
+        assert_eq!(sftp_slash.to_uri().unwrap(), "sftp://nowhere.local/home/me");
+
+        let nfs_colon = ConnectSpec {
+            protocol: ServerProtocol::Nfs,
+            host: "nowhere.local:/export".into(),
+            ..Default::default()
+        };
+        assert_eq!(nfs_colon.to_uri().unwrap(), "nfs://nowhere.local/export");
     }
 
     #[test]

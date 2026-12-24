@@ -156,21 +156,33 @@ impl Default for ConnectForm {
 }
 
 impl ConnectForm {
-    pub fn apply_uri_if_pasted(&mut self) {
+    pub fn apply_address_input(&mut self) {
         let raw = self.host.text.trim().to_string();
-        if !raw.contains("://") && !(raw.contains('@') && raw.contains(':')) {
+        if !raw.contains("://") && !raw.contains('@') && !raw.contains('/') && !raw.contains(':') {
             return;
         }
-        let Some(parsed) = ConnectSpec::parse_uri(&raw) else {
+        let Some(parsed) =
+            ConnectSpec::parse_address_with_default(&raw, self.protocol, self.use_tls)
+        else {
             return;
         };
         self.protocol = parsed.protocol;
         self.host.replace_text(&parsed.host);
-        self.port
-            .replace_text(parsed.port.map(|p| p.to_string()).unwrap_or_default());
-        self.path.replace_text(&parsed.path);
-        self.username.replace_text(&parsed.username);
+        if let Some(port) = parsed.port {
+            self.port.replace_text(&port.to_string());
+        } else if raw.contains("://") {
+            self.port.replace_text("");
+        }
+        if !parsed.path.is_empty() {
+            self.path.replace_text(&parsed.path);
+        }
+        if !parsed.username.is_empty() {
+            self.username.replace_text(&parsed.username);
+        }
         self.use_tls = parsed.use_tls;
+        if self.protocol != ServerProtocol::Sftp {
+            self.use_sshfs = false;
+        }
         self.error = None;
     }
 
@@ -383,7 +395,7 @@ pub fn submit_connect_server(s: &mut Ui) {
     let Some(Dialog::ConnectServer(form)) = &mut s.dialog else {
         return;
     };
-    form.apply_uri_if_pasted();
+    form.apply_address_input();
     let spec = match form.to_spec() {
         Ok(spec) => spec,
         Err(err) => {
@@ -2411,7 +2423,7 @@ mod tests {
                         let mut form = ConnectForm::default();
                         form.host
                             .replace_text("sftp://alice@nas.local:2222/srv/media");
-                        form.apply_uri_if_pasted();
+                        form.apply_address_input();
                         assert_eq!(form.protocol, ServerProtocol::Sftp);
                         assert_eq!(form.host.text, "nas.local");
                         assert_eq!(form.port.text, "2222");
@@ -2723,5 +2735,20 @@ mod tests {
                 assert!(!labels.iter().any(|l| l == "Pause" || l == "Resume"));
             },
         );
+    }
+
+    #[test]
+    fn connect_dialog_parses_url_on_submit_without_mangling_typing_or_leaking_password() {
+        let mut form = ConnectForm::default();
+        form.host.replace_text("ftp://bob:hunter2@nowhere.local");
+        form.apply_address_input();
+        assert_eq!(form.protocol, ServerProtocol::Ftp);
+        assert_eq!(form.username.text, "bob");
+        assert_eq!(form.host.text, "nowhere.local");
+        assert_eq!(form.path.text, "");
+        let spec = form.to_spec().unwrap();
+        assert_eq!(spec.to_uri().unwrap(), "ftp://bob@nowhere.local/");
+        assert_eq!(spec.effective_label(), "nowhere.local");
+        assert!(!spec.to_uri().unwrap().contains("hunter2"));
     }
 }

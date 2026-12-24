@@ -165,6 +165,7 @@ pub enum LocalSendError {
     Declined,
     Busy,
     TooManyRequests,
+    NoNetwork,
     Cancelled,
     PortInUse(u16),
     CertificateMismatch,
@@ -178,6 +179,9 @@ impl std::fmt::Display for LocalSendError {
             Self::Declined => f.write_str("The other device declined the transfer."),
             Self::Busy => f.write_str("The other device is busy with another transfer."),
             Self::TooManyRequests => f.write_str("Too many requests. Wait a moment and try again."),
+            Self::NoNetwork => {
+                f.write_str("No network connection. Connect to Wi-Fi or Ethernet to receive files.")
+            }
             Self::Cancelled => f.write_str("Transfer cancelled."),
             Self::PortInUse(port) => write!(
                 f,
@@ -1103,8 +1107,53 @@ pub struct LocalSendReceiver {
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
+pub fn has_non_loopback_network() -> bool {
+    let ipv4 = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let ipv6 = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+    route_table_has_lan(&ipv4, &ipv6)
+}
+
+fn route_table_has_lan(ipv4_routes: &str, ipv6_routes: &str) -> bool {
+    for line in ipv4_routes.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let Some(iface) = fields.next() else {
+            continue;
+        };
+        if iface == "lo" {
+            continue;
+        }
+        let Some(flags_hex) = fields.nth(2) else {
+            continue;
+        };
+        if let Ok(flags) = u32::from_str_radix(flags_hex, 16)
+            && (flags & 1) != 0
+        {
+            return true;
+        }
+    }
+    for line in ipv6_routes.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 10 {
+            let iface = fields[9];
+            let dest = fields[0];
+            if iface != "lo"
+                && !dest.starts_with("fe80")
+                && !dest.starts_with("ff")
+                && let Ok(flags) = u32::from_str_radix(fields[8], 16)
+                && (flags & 1) != 0
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl LocalSendReceiver {
     pub fn start(config: ReceiverConfig) -> Result<Self, LocalSendError> {
+        if config.multicast && config.bind_addr.is_unspecified() && !has_non_loopback_network() {
+            return Err(LocalSendError::NoNetwork);
+        }
         let identity = Identity::generate()?;
         let listener =
             TcpListener::bind(SocketAddr::new(config.bind_addr, config.port)).map_err(|err| {
@@ -2468,5 +2517,18 @@ mod tests {
         assert_eq!(first_head.status, 200);
         assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1);
         rx2.stop();
+    }
+
+    #[test]
+    fn route_table_detects_loopback_only_vs_lan() {
+        let lo_only_v4 = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+                          lo\t0000007F\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n";
+        let lo_only_v6 = "00000000000000000000000000000001 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000000 00000000 00000001 lo\n";
+        assert!(!route_table_has_lan(lo_only_v4, lo_only_v6));
+        assert!(!route_table_has_lan("", ""));
+
+        let with_wifi_v4 = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+                            wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n";
+        assert!(route_table_has_lan(with_wifi_v4, lo_only_v6));
     }
 }
