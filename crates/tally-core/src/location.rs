@@ -26,6 +26,7 @@ pub enum Location {
     Local(PathBuf),
     Trash,
     Recent,
+    Network,
     Remote {
         #[serde(
             serialize_with = "serialize_redacted",
@@ -74,6 +75,9 @@ impl Location {
         if let Some(path) = uri_to_path(uri) {
             return Some(Self::local(path));
         }
+        if matches!(uri, "network:///" | "network://" | "network:") {
+            return Some(Self::Network);
+        }
         let (scheme, _) = uri.split_once("://")?;
         if is_remote_scheme(scheme) {
             let uri = crate::remote::prompt_location(uri);
@@ -102,11 +106,15 @@ impl Location {
         {
             return Location::Recent;
         }
+        if lower == "network:///"
+            || lower == "network://"
+            || lower == "network:"
+            || lower == "network"
+        {
+            return Location::Network;
+        }
         if lower.starts_with("network://") {
-            return Location::Remote {
-                uri: "network:///".into(),
-                label: "Network".into(),
-            };
+            return Location::Network;
         }
         if let Some((scheme, _)) = input.split_once("://")
             && is_remote_scheme(scheme)
@@ -166,6 +174,7 @@ impl Location {
             }
             Location::Trash => "Trash".into(),
             Location::Recent => "Recent".into(),
+            Location::Network => "Network".into(),
             Location::Remote { label, uri } => {
                 if label.is_empty() {
                     remote_label(uri)
@@ -186,6 +195,7 @@ impl Location {
             Location::Local(path) => file_uri(path),
             Location::Trash => "trash:///".into(),
             Location::Recent => "recent:///".into(),
+            Location::Network => "network:///".into(),
             Location::Remote { uri, .. } => crate::remote::prompt_location(uri),
             Location::Archive(a) => {
                 let mut s = format!(
@@ -239,6 +249,10 @@ impl Location {
 
     pub fn is_recent(&self) -> bool {
         matches!(self, Location::Recent)
+    }
+
+    pub fn is_network(&self) -> bool {
+        matches!(self, Location::Network)
     }
 
     pub fn is_archive(&self) -> bool {
@@ -653,6 +667,8 @@ mod tests {
     fn input_parses_virtual_and_local_locations() {
         assert_eq!(Location::from_input("trash:///", None), Location::Trash);
         assert_eq!(Location::from_input("recent:", None), Location::Recent);
+        assert_eq!(Location::from_input("network:///", None), Location::Network);
+        assert_eq!(Location::from_input("network:", None), Location::Network);
         assert_eq!(
             Location::from_input("~/x", None),
             Location::local(dirs::home_dir().unwrap().join("x"))

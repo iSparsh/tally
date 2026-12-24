@@ -71,6 +71,8 @@ pub fn keep_field_focused(s: &Ui, tx: &mut rune::Tx) -> bool {
                 | DialogState::Password { .. }
                 | DialogState::Unlock { .. }
                 | DialogState::PluginInput { .. }
+                | DialogState::LocalSendPin { .. }
+                | DialogState::ConnectServer(_)
         )
     );
     let strayed = typing && tx.focused() == Some(CLOSE_KEY) && !tx.focus_visible();
@@ -229,7 +231,7 @@ fn file_name(path: &Path) -> String {
 
 fn interrupts(dialog: &DialogState) -> bool {
     match dialog {
-        DialogState::Conflict { .. } => true,
+        DialogState::Conflict { .. } | DialogState::IncomingTransfer { .. } => true,
         DialogState::RemoteAuth { form, .. } => form.is_question(),
         _ => false,
     }
@@ -566,6 +568,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             copy_state,
             copy_error,
         } => error_details(k, layer, report, copy_state, copy_error.as_deref()),
+        DialogState::LocalSendPin {
+            peer, edit, wrong, ..
+        } => localsend_pin(k, layer, &peer.alias, edit, *wrong),
+        DialogState::IncomingTransfer { offer, dest } => incoming_transfer(k, layer, offer, dest),
+        DialogState::ConnectServer(form) => connect_server(k, layer, form),
     }
 }
 
@@ -1782,5 +1789,280 @@ fn send_to(
     base("send-to", "Send to", WIDTH_WIDE)
         .child(content)
         .footer(footer(vec![cancel_button(k)]))
+        .build(k, layer);
+}
+
+fn localsend_pin(k: &Kit, layer: &mut Vec<El>, alias: &str, edit: &rune::TextEdit, wrong: bool) {
+    let field = TextInput::new(edit)
+        .width(None)
+        .autofocus()
+        .placeholder("Enter PIN")
+        .on_edit(|s: &mut Ui| match &mut s.dialog {
+            Some(DialogState::LocalSendPin { edit, .. }) => edit,
+            _ => stray(&mut s.stray),
+        })
+        .on_submit(|s: &mut Ui, _| crate::nearby::submit_localsend_pin(s))
+        .build(k)
+        .key(FIELD_KEY);
+    let mut content = body()
+        .child(muted_text(
+            k,
+            format!("{alias} requires a PIN to accept files."),
+        ))
+        .child(labeled(k, "PIN", field));
+    if wrong {
+        content = content.child(error_callout(k, "That PIN was not accepted. Try again."));
+    }
+    base("localsend-pin", "Enter LocalSend PIN", WIDTH_NARROW)
+        .child(content)
+        .footer(confirm_footer(
+            k,
+            "Send",
+            ButtonVariant::Submit,
+            !edit.text.trim().is_empty(),
+            crate::nearby::submit_localsend_pin,
+        ))
+        .build(k, layer);
+}
+
+fn incoming_transfer(
+    k: &Kit,
+    layer: &mut Vec<El>,
+    offer: &tally_core::nearby::localsend::IncomingOffer,
+    dest: &rune::TextEdit,
+) {
+    let sender_detail = if offer.sender_model.is_empty() {
+        format!("From {} ({})", offer.sender_alias, offer.sender_ip)
+    } else {
+        format!(
+            "From {} · {} ({})",
+            offer.sender_alias, offer.sender_model, offer.sender_ip
+        )
+    };
+    let mut files_list = col().w_full().gap(4.0);
+    for file in offer.files.iter().take(6) {
+        files_list = files_list.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(file.display_name.clone())
+                        .font(k.ty.text_small)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(
+                    text(format_size(file.size))
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+    if offer.files.len() > 6 {
+        files_list = files_list.child(muted_text(k, format!("and {} more", offer.files.len() - 6)));
+    }
+    let dest_field = TextInput::new(dest)
+        .width(None)
+        .placeholder("Downloads folder")
+        .on_edit(|s: &mut Ui| match &mut s.dialog {
+            Some(DialogState::IncomingTransfer { dest, .. }) => dest,
+            _ => stray(&mut s.stray),
+        })
+        .build(k);
+    let content = body()
+        .child(body_text(k, sender_detail))
+        .child(muted_text(k, crate::nearby::offer_summary(offer)))
+        .child(
+            col()
+                .w_full()
+                .px(8.0)
+                .py(8.0)
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .child(files_list),
+        )
+        .child(labeled(k, "Save to", dest_field));
+    base("incoming-transfer", "Incoming Files", WIDTH_WIDE)
+        .on_close(crate::nearby::decline_incoming_transfer)
+        .child(content)
+        .footer(footer(vec![
+            Button::new("Decline")
+                .variant(ButtonVariant::Neutral)
+                .on_press(crate::nearby::decline_incoming_transfer)
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
+            action_button(
+                k,
+                "Accept",
+                ButtonVariant::Submit,
+                true,
+                crate::nearby::accept_incoming_transfer,
+            )
+            .no_press_on_return(),
+        ]))
+        .build(k, layer);
+}
+
+fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectForm) {
+    use tally_core::nearby::connect::{ServerProtocol, sshfs_available};
+
+    let labels: Vec<&str> = ServerProtocol::ALL.iter().map(|p| p.label()).collect();
+    let active_idx = ServerProtocol::ALL
+        .iter()
+        .position(|&p| p == form.protocol)
+        .unwrap_or(0);
+    let protocol_picker = SegmentedControl::new(&labels, Some(active_idx))
+        .width(None)
+        .on_pick(|s: &mut Ui, index, _| {
+            if let Some(DialogState::ConnectServer(form)) = &mut s.dialog
+                && let Some(&proto) = ServerProtocol::ALL.get(index)
+            {
+                form.protocol = proto;
+                form.use_tls = matches!(proto, ServerProtocol::WebDav);
+                if proto != ServerProtocol::Sftp {
+                    form.use_sshfs = false;
+                }
+                form.error = None;
+            }
+        })
+        .build(k);
+
+    let host_field = TextInput::new(&form.host)
+        .width(None)
+        .autofocus()
+        .placeholder("server.local or sftp://user@host/path")
+        .on_edit(|s: &mut Ui| match &mut s.dialog {
+            Some(DialogState::ConnectServer(form)) => &mut form.host,
+            _ => stray(&mut s.stray),
+        })
+        .on_change(|s: &mut Ui, _| {
+            if let Some(DialogState::ConnectServer(form)) = &mut s.dialog {
+                form.apply_uri_if_pasted();
+                form.error = None;
+            }
+        })
+        .on_submit(|s: &mut Ui, _| crate::nearby::submit_connect_server(s))
+        .build(k)
+        .key(FIELD_KEY);
+
+    let port_placeholder = form.protocol.default_port().to_string();
+    let port_field = TextInput::new(&form.port)
+        .width(None)
+        .placeholder(port_placeholder)
+        .on_edit(|s: &mut Ui| match &mut s.dialog {
+            Some(DialogState::ConnectServer(form)) => &mut form.port,
+            _ => stray(&mut s.stray),
+        })
+        .on_submit(|s: &mut Ui, _| crate::nearby::submit_connect_server(s))
+        .build(k);
+
+    let path_field = TextInput::new(&form.path)
+        .width(None)
+        .placeholder(form.protocol.path_placeholder())
+        .on_edit(|s: &mut Ui| match &mut s.dialog {
+            Some(DialogState::ConnectServer(form)) => &mut form.path,
+            _ => stray(&mut s.stray),
+        })
+        .on_submit(|s: &mut Ui, _| crate::nearby::submit_connect_server(s))
+        .build(k);
+
+    let user_field = TextInput::new(&form.username)
+        .width(None)
+        .placeholder("Optional")
+        .on_edit(|s: &mut Ui| match &mut s.dialog {
+            Some(DialogState::ConnectServer(form)) => &mut form.username,
+            _ => stray(&mut s.stray),
+        })
+        .on_submit(|s: &mut Ui, _| crate::nearby::submit_connect_server(s))
+        .build(k);
+
+    let name_field = TextInput::new(&form.name)
+        .width(None)
+        .placeholder("Optional")
+        .on_edit(|s: &mut Ui| match &mut s.dialog {
+            Some(DialogState::ConnectServer(form)) => &mut form.name,
+            _ => stray(&mut s.stray),
+        })
+        .on_submit(|s: &mut Ui, _| crate::nearby::submit_connect_server(s))
+        .build(k);
+
+    let mut content = body()
+        .child(labeled(k, "Protocol", protocol_picker))
+        .child(labeled(k, "Address", host_field))
+        .child(
+            row()
+                .w_full()
+                .gap(GAP)
+                .child(labeled(k, form.protocol.path_label(), path_field).grow(1.0))
+                .child(labeled(k, "Port", port_field).w(108.0)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(GAP)
+                .child(labeled(k, "Username", user_field).grow(1.0))
+                .child(labeled(k, "Name", name_field).grow(1.0)),
+        );
+
+    if form.protocol.supports_tls_toggle() {
+        let tls_label = if form.protocol == ServerProtocol::WebDav {
+            "Use HTTPS (davs)"
+        } else {
+            "Use TLS (ftps)"
+        };
+        content = content.child(
+            Checkbox::new(form.use_tls)
+                .label(tls_label)
+                .label_with(checkbox_label(k, tls_label))
+                .on_toggle(|s: &mut Ui| {
+                    if let Some(DialogState::ConnectServer(form)) = &mut s.dialog {
+                        form.use_tls = !form.use_tls;
+                    }
+                })
+                .build(k),
+        );
+    }
+
+    if form.protocol == ServerProtocol::Sftp && sshfs_available() {
+        content = content.child(
+            Checkbox::new(form.use_sshfs)
+                .label("Mount as local folder (sshfs)")
+                .label_with(checkbox_label(k, "Mount as local folder (sshfs)"))
+                .on_toggle(|s: &mut Ui| {
+                    if let Some(DialogState::ConnectServer(form)) = &mut s.dialog {
+                        form.use_sshfs = !form.use_sshfs;
+                    }
+                })
+                .build(k),
+        );
+    }
+
+    content = content.child(
+        Checkbox::new(form.save_bookmark)
+            .label("Save in Sidebar")
+            .label_with(checkbox_label(k, "Save in Sidebar"))
+            .on_toggle(|s: &mut Ui| {
+                if let Some(DialogState::ConnectServer(form)) = &mut s.dialog {
+                    form.save_bookmark = !form.save_bookmark;
+                }
+            })
+            .build(k),
+    );
+
+    if let Some(err) = &form.error {
+        content = content.child(error_callout(k, err));
+    }
+
+    base("connect-server", "Connect to Server", WIDTH_WIDE)
+        .child(content)
+        .footer(confirm_footer(
+            k,
+            "Connect",
+            ButtonVariant::Submit,
+            !form.host.text.trim().is_empty(),
+            crate::nearby::submit_connect_server,
+        ))
         .build(k, layer);
 }

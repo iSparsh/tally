@@ -259,7 +259,7 @@ pub fn folder_location(parent: &Location, entry: &tally_core::entry::Entry) -> O
         return None;
     }
     match parent {
-        Location::Trash => None,
+        Location::Trash | Location::Network => None,
         Location::Archive(_) => parent.child(&entry.name),
         Location::Remote { .. } => Location::from_desktop_uri(entry.path().to_str()?),
         Location::Local(_) | Location::Recent => Some(Location::local(entry.path())),
@@ -571,6 +571,11 @@ pub fn command_allowed(ui: &Ui, id: &str) -> bool {
         return false;
     }
     let pane = ui.pane();
+    if id == "send-to" {
+        return ui.chooser.is_none()
+            && pane.location.native_path().is_some()
+            && !selected_paths(ui).is_empty();
+    }
     if id == "compress" {
         return pane.location.native_path().is_some();
     }
@@ -692,6 +697,10 @@ pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, dest: PathBuf, cut: bool) -
     let id = ui.services.submit_operation(ui.id, op);
     track_job(ui, id, label);
     id
+}
+
+pub fn copy_into(ui: &mut Ui, paths: Vec<PathBuf>, dest: PathBuf) {
+    paste_paths(ui, paths, dest, false);
 }
 
 pub fn refresh(ui: &mut Ui) {
@@ -3205,6 +3214,30 @@ pub const COMMANDS: &[Command] = &[
         shortcut: "Ctrl+Shift+Z",
     },
     Command {
+        id: "send-to",
+        label: "Send To…",
+        category: "File",
+        shortcut: "Ctrl+Shift+S",
+    },
+    Command {
+        id: "network",
+        label: "Network",
+        category: "Go",
+        shortcut: "",
+    },
+    Command {
+        id: "connect-server",
+        label: "Connect to Server…",
+        category: "Go",
+        shortcut: "Ctrl+K",
+    },
+    Command {
+        id: "receive-files",
+        label: "Receive Files",
+        category: "Go",
+        shortcut: "",
+    },
+    Command {
         id: "operations",
         label: "File Operations",
         category: "View",
@@ -3365,6 +3398,10 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         "preview" => toggle_preview(ui),
         "undo" => step_history(ui, crate::services::HistoryDirection::Undo),
         "redo" => step_history(ui, crate::services::HistoryDirection::Redo),
+        "send-to" => crate::nearby::open_send_picker_for_selection(ui),
+        "network" => ui.navigate(Location::Network),
+        "connect-server" => crate::nearby::open_connect_dialog(ui),
+        "receive-files" => crate::nearby::toggle_receive(ui),
         "operations" => ui.operations_open = true,
         "settings" => show_settings(ui, None),
         "shortcuts" => show_settings(ui, Some(7)),

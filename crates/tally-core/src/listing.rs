@@ -278,6 +278,7 @@ pub fn names(location: &Location, opts: ListOptions) -> anyhow::Result<Names> {
         Location::Local(path) => local_names(path, &opts)?,
         Location::Trash => crate::trash::list_entries()?.into(),
         Location::Recent => crate::recent::list_entries()?.into(),
+        Location::Network => Vec::new().into(),
         Location::Archive(archive) => crate::archive::list_folder(archive, opts)?.into(),
         Location::Remote { uri, .. } => {
             let mut entries = crate::remote::list(uri)?;

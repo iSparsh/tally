@@ -1587,6 +1587,17 @@ pub enum Dialog {
         copy_state: rune_kit::CopyButtonState,
         copy_error: Option<String>,
     },
+    LocalSendPin {
+        peer: tally_core::nearby::localsend::LocalSendPeer,
+        paths: Vec<PathBuf>,
+        edit: TextEdit,
+        wrong: bool,
+    },
+    IncomingTransfer {
+        offer: Box<tally_core::nearby::localsend::IncomingOffer>,
+        dest: TextEdit,
+    },
+    ConnectServer(Box<crate::nearby::ConnectForm>),
 }
 
 pub enum PendingArchive {
@@ -1982,6 +1993,8 @@ pub struct Ui {
     pub search_open: bool,
     pub search_scope: TypingMode,
     pub palette: Option<crate::palette::PaletteState>,
+    pub send_picker: Option<crate::nearby::SendPickerState>,
+    pub nearby: crate::nearby::NearbyState,
     pub glance: Option<Glance>,
     pub dialog: Option<Dialog>,
     pub context_menu: Option<crate::menus::ContextMenuState>,
@@ -2027,6 +2040,9 @@ pub struct Ui {
     pub stray_recorder: rune_kit::ShortcutRecorderState,
     pub drives: Vec<Drive>,
     pub remote_mounts: Vec<(String, String)>,
+    pub network_mounts: Vec<tally_core::mounts::NetworkMount>,
+    pub cloud_remotes: Vec<tally_core::nearby::rclone::CloudRemote>,
+    pub dropbox_folders: Vec<tally_core::nearby::rclone::DropboxFolder>,
     pub drive_busy: HashSet<PathBuf>,
     pub remote_busy: HashSet<String>,
     pub bookmarks: Vec<tally_core::xdg::Bookmark>,
@@ -2058,6 +2074,7 @@ fn remember_closed(closed: &mut Vec<Location>, tab: &Tab) {
 impl Ui {
     pub fn modal_open(&self) -> bool {
         self.palette.is_some()
+            || self.send_picker.is_some()
             || self.glance.is_some()
             || self.dialog.is_some()
             || self.settings.is_some()
@@ -2152,6 +2169,8 @@ impl Ui {
             search_open: false,
             search_scope: config.general.typing,
             palette: None,
+            send_picker: None,
+            nearby: crate::nearby::NearbyState::default(),
             glance: None,
             dialog: None,
             context_menu: None,
@@ -2197,6 +2216,9 @@ impl Ui {
             stray_recorder: rune_kit::ShortcutRecorderState::new(None),
             drives: Vec::new(),
             remote_mounts: Vec::new(),
+            network_mounts: Vec::new(),
+            cloud_remotes: Vec::new(),
+            dropbox_folders: Vec::new(),
             drive_busy: HashSet::new(),
             remote_busy: HashSet::new(),
             bookmarks: Vec::new(),
@@ -2490,6 +2512,9 @@ impl Ui {
         }
         let pane_id = self.pane().id;
         self.services.cancel_search(pane_id);
+        if location.is_network() {
+            crate::nearby::refresh(self, false);
+        }
         self.start_pane_listing(pane_id, &config);
         self.update_window_info();
     }
@@ -2755,6 +2780,7 @@ impl Ui {
             || !self.conflicts.is_empty()
             || self.glance.is_some()
             || self.palette.is_some()
+            || self.send_picker.is_some()
             || self.settings.is_some()
             || self.context_menu.is_some()
             || self.operations_open

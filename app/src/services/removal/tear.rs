@@ -398,6 +398,7 @@ fn isolated_services() -> Isolated {
         commands: Mutex::default(),
         plugins: RwLock::default(),
         plugin_cancels: Mutex::default(),
+        nearby: nearby::NearbyServices::default(),
     });
     Isolated {
         services,

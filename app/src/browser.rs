@@ -360,6 +360,9 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     let Some(pane) = s.find_pane(pane_id) else {
         return el();
     };
+    if pane.location.is_network() {
+        return crate::nearby::network_page(s, cx, pane_id);
+    }
     let view = pane.layout();
     if view == ViewMode::Miller {
         return crate::view::landing(col(), pane)

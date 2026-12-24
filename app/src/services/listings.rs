@@ -59,7 +59,7 @@ fn reader_path(location: &Location) -> Option<&Path> {
         Location::Local(path) => Some(path),
         Location::Remote { uri, .. } => Some(Path::new(uri)),
         Location::Archive(archive) => Some(&archive.source),
-        Location::Recent | Location::Trash => None,
+        Location::Recent | Location::Trash | Location::Network => None,
     }
 }
 

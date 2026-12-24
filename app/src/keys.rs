@@ -88,6 +88,13 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => false,
         };
     }
+    if s.send_picker.is_some() {
+        if matches!(&ev.key, Key::Escape) {
+            crate::nearby::close_send_picker(s, tx);
+            return true;
+        }
+        return false;
+    }
     if s.palette.is_some() {
         if matches!(&ev.key, Key::Escape) {
             crate::palette::close(s, tx);
@@ -111,6 +118,11 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 crate::auth::cancel(s);
             } else if matches!(s.dialog, Some(crate::state::Dialog::Conflict { .. })) {
                 actions::cancel_conflict(s);
+            } else if matches!(
+                s.dialog,
+                Some(crate::state::Dialog::IncomingTransfer { .. })
+            ) {
+                crate::nearby::decline_incoming_transfer(s);
             } else {
                 s.dialog = None;
             }

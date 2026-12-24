@@ -649,6 +649,9 @@ fn handle_event(
         crate::services::Event::Places {
             drives,
             remote,
+            network_mounts,
+            cloud_remotes,
+            dropbox_folders,
             bookmarks,
             places,
         } => {
@@ -674,9 +677,13 @@ fn handle_event(
                 }
             }
             s.remote_mounts = remote;
+            s.network_mounts = network_mounts;
+            s.cloud_remotes = cloud_remotes;
+            s.dropbox_folders = dropbox_folders;
             s.bookmarks = bookmarks;
             s.places = places;
         }
+        crate::services::Event::Nearby(event) => crate::nearby::handle_event(s, event, tx),
         crate::services::Event::FolderSize { path, found } => {
             sizes.insert(path, found);
         }
