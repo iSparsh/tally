@@ -989,6 +989,28 @@ impl Services {
         self.dirty.lock().remove(&window)
     }
 
+    #[cfg(test)]
+    pub(crate) fn inbox_open(&self, window: u64) -> bool {
+        self.inboxes.lock().contains_key(&window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self, window: u64) -> bool {
+        self.dirty.lock().contains(&window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_visited(&self, pane: u64) -> bool {
+        self.visits.lock().contains_key(&pane)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_jobs(&self) -> usize {
+        self.thumb_pending.lock().len()
+            + self.size_pending.lock().len()
+            + self.member_pending.lock().len()
+    }
+
     pub fn images(&self) -> &rune::ImageCache {
         self.images.get_or_init(Self::image_waker)
     }

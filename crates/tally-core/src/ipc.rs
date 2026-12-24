@@ -141,4 +141,37 @@ mod tests {
         assert!(back.ok);
         assert_eq!(back.id, 4);
     }
+
+    #[test]
+    fn oversized_and_malformed_requests_are_refused() {
+        let (mut left, right) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let chunk = vec![b'a'; 4096];
+            let total = (1 << 20) + 8192;
+            let mut written = 0;
+            while written < total {
+                let take = chunk.len().min(total - written);
+                if left.write_all(&chunk[..take]).is_err() {
+                    break;
+                }
+                written += take;
+            }
+            let _ = left.shutdown(std::net::Shutdown::Both);
+        });
+        let error = read_line(&right).unwrap_err();
+        drop(right);
+        writer.join().unwrap();
+        assert!(error.to_string().contains("too large"), "{error}");
+
+        let (mut left, right) = UnixStream::pair().unwrap();
+        left.write_all(b"not json\n").unwrap();
+        left.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(read_line(&right).is_err());
+
+        let (mut left, right) = UnixStream::pair().unwrap();
+        left.write_all(b"\xff\n").unwrap();
+        left.shutdown(std::net::Shutdown::Write).unwrap();
+        let error = read_line(&right).unwrap_err();
+        assert!(error.to_string().contains("not valid text"), "{error}");
+    }
 }

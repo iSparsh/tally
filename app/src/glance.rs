@@ -1630,3 +1630,27 @@ fn extract_artwork(path: &Path, stamp: Stamp) -> Option<PathBuf> {
     }
     produced.then_some(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remembered_file_facts_stay_bounded() {
+        let kept = 256;
+        for at in 0..kept * 3 {
+            let stamp = Stamp {
+                size: at as u64,
+                modified: None,
+            };
+            update_facts(
+                Path::new(&format!("/tmp/tally-facts-{at}")),
+                stamp,
+                |facts| {
+                    facts.page_error = Some("kept".into());
+                },
+            );
+        }
+        assert!(facts_map().lock().len() <= kept);
+    }
+}
