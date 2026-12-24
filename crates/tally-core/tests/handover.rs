@@ -105,13 +105,23 @@ impl Place {
             .unwrap()
     }
 
-    fn under_way(&self) -> bool {
+    fn record_texts(&self) -> Vec<String> {
         fs::read_dir(self.records())
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|record| fs::read_to_string(record.path()).ok())
-            .any(|text| text.contains("\"Started\""))
+            .collect()
+    }
+
+    fn under_way(&self) -> bool {
+        let texts = self.record_texts();
+        texts.iter().any(|text| text.contains("\"Started\""))
+    }
+
+    fn on_its_own(&self) -> bool {
+        let texts = self.record_texts();
+        texts.iter().all(|text| text.contains("\"Detached\""))
     }
 
     fn noted(&self, name: &str) -> bool {
@@ -236,7 +246,7 @@ fn moves_to_the_next_window(kind: Kind, delay: Duration) -> bool {
     std::thread::sleep(delay);
     window.kill().unwrap();
     window.wait().unwrap();
-    std::thread::sleep(POLL);
+    wait("the helper to be alone", || place.on_its_own());
     let mut found = place.take_over();
     let Some(mut record) = found.pop() else {
         place.matches(&expected);
