@@ -169,7 +169,7 @@ impl ConnectForm {
         self.protocol = parsed.protocol;
         self.host.replace_text(&parsed.host);
         if let Some(port) = parsed.port {
-            self.port.replace_text(&port.to_string());
+            self.port.replace_text(port.to_string());
         } else if raw.contains("://") {
             self.port.replace_text("");
         }

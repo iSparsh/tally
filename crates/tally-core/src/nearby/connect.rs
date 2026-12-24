@@ -1217,7 +1217,7 @@ mod tests {
         let err = mgr.unmount(&mp1).unwrap_err();
         assert!(err.contains("busy"), "{err}");
         assert!(mgr.is_managed(&mp1));
-        assert!(mgr.children.get(&mp1).is_some());
+        assert!(mgr.children.contains_key(&mp1));
         assert!(
             mgr.children
                 .get_mut(&mp1)
