@@ -923,11 +923,24 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .or_else(|| args.as_str().map(|s| vec![s.to_owned()]))
                 .unwrap_or_default();
             let pane = s.pane_mut();
-            pane.select_paths(paths.iter().map(PathBuf::from));
-            pane.cursor = paths.first().map(PathBuf::from);
+            let visible: Vec<PathBuf> = paths
+                .iter()
+                .map(PathBuf::from)
+                .filter(|path| {
+                    pane.entries.position(path).is_some_and(|index| {
+                        pane.shown.row_of(index).is_some()
+                    })
+                })
+                .collect();
+            pane.selection = crate::selection::Selection::on(&pane.entries);
+            for path in &visible {
+                pane.selection.insert(path.clone());
+            }
+            pane.cursor = visible.first().cloned();
             pane.anchor = pane.cursor.clone();
+            let selected = pane.selection.len();
             s.update_window_info();
-            Ok(serde_json::json!({ "selected": paths.len() }))
+            Ok(serde_json::json!({ "selected": selected }))
         }
         "open" => {
             let path = args

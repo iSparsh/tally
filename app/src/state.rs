@@ -778,11 +778,6 @@ impl Pane {
         }
     }
 
-    pub fn select_paths(&mut self, paths: impl Iterator<Item = PathBuf>) {
-        self.selection = Selection::on(&self.entries);
-        paths.for_each(|path| self.selection.insert(path));
-    }
-
     pub fn reorder(&mut self) {
         if self.entries.len() <= IN_PLACE {
             self.rebuild_rows();
