@@ -410,9 +410,9 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                     actions::show_settings(s, Some(7));
                     s.menus.main_open = false;
                 }),
-        )
-        .separator()
-        .item(
+        );
+    if s.chooser.is_none() {
+        menu = menu.separator().item(
             menu_item(k, icons_on, "Quit Tally")
                 .command_shortcut(s, "quit")
                 .on_select(|s: &mut Ui| {
@@ -420,6 +420,7 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                     s.services.push_command(crate::services::AppCommand::Quit);
                 }),
         );
+    }
     menu.build(k, layer)
 }
 
@@ -527,7 +528,10 @@ fn field_shortcut(id: &str) -> Option<&'static str> {
     })
 }
 
-fn open_items(mut menu: Menu, k: &Kit, icons_on: bool, place: &Location) -> Menu {
+fn open_items(s: &Ui, mut menu: Menu, k: &Kit, icons_on: bool, place: &Location) -> Menu {
+    if s.chooser.is_some() {
+        return menu;
+    }
     let opens: [(&str, OpenAt); 3] = [
         ("Open in New Tab", |s, at| {
             actions::open_in_new_tab(s, at, false)
@@ -571,7 +575,7 @@ fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: 
         s.context_menu = None;
         s.navigate(at.clone());
     }));
-    menu = open_items(menu, k, icons_on, &place);
+    menu = open_items(s, menu, k, icons_on, &place);
     let pinned = place.native_path().map(|p| p.to_path_buf()).filter(|path| {
         s.bookmarks.iter().any(|b| {
             tally_core::xdg::location_for_bookmark(b)
@@ -729,7 +733,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
         })
     });
     if let Some(location) = location {
-        menu = open_items(menu, k, icons_on, &location);
+        menu = open_items(s, menu, k, icons_on, &location);
     }
     if let Some(uri) = drive.root_uri().filter(|_| drive.can_disconnect()) {
         let uri = uri.to_owned();
@@ -933,8 +937,9 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             actions::open_glance(s);
                             s.context_menu = None;
                         }),
-                )
-                .item(
+                );
+            if s.chooser.is_none() {
+                menu = menu.item(
                     menu_item(k, icons_on, "Open With…")
                         .command_shortcut(s, "open-with")
                         .on_select(|s: &mut Ui| {
@@ -942,6 +947,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             s.context_menu = None;
                         }),
                 );
+            }
             if s.chooser.is_none()
                 && let Some(folder) = entry
                     .as_ref()
@@ -1036,7 +1042,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             if let Some(entry) = entry.as_ref() {
                 let executable =
                     !is_dir && entry.link_problem().is_none() && entry.mode & 0o111 != 0;
-                if executable {
+                if executable && s.chooser.is_none() {
                     menu = menu
                         .separator()
                         .item(menu_item(k, icons_on, "Run as Program").on_select({
@@ -1097,7 +1103,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }
                 }));
             }
-            if is_dir && !inside_archive {
+            if is_dir && !inside_archive && s.chooser.is_none() {
                 menu = menu.separator().item(
                     menu_item(k, icons_on, "Open Terminal Here")
                         .command_shortcut(s, "open-terminal")
@@ -1110,7 +1116,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         }),
                 );
             }
-            if s.pane().location.native_path().is_some() {
+            if s.pane().location.native_path().is_some() && s.chooser.is_none() {
                 menu = menu.item(
                     menu_item(k, icons_on, "Scripts…")
                         .command_shortcut(s, "scripts")
@@ -1269,7 +1275,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .separator();
-        if native {
+        if native && s.chooser.is_none() {
             menu = menu.item(
                 menu_item(k, icons_on, "Open Terminal Here")
                     .command_shortcut(s, "open-terminal")
@@ -1282,24 +1288,26 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             );
         }
-        menu = menu
-            .item(
-                menu_item(k, icons_on, "Scripts…")
-                    .command_shortcut(s, "scripts")
-                    .on_select(|s: &mut Ui| {
-                        actions::open_scripts_dialog(s);
-                        s.context_menu = None;
-                    }),
-            )
-            .separator()
-            .item(
-                menu_item(k, icons_on, "Settings")
-                    .command_shortcut(s, "settings")
-                    .on_select(|s: &mut Ui| {
-                        actions::show_settings(s, None);
-                        s.context_menu = None;
-                    }),
-            );
+        if s.chooser.is_none() {
+            menu = menu
+                .item(
+                    menu_item(k, icons_on, "Scripts…")
+                        .command_shortcut(s, "scripts")
+                        .on_select(|s: &mut Ui| {
+                            actions::open_scripts_dialog(s);
+                            s.context_menu = None;
+                        }),
+                )
+                .separator();
+        }
+        menu = menu.item(
+            menu_item(k, icons_on, "Settings")
+                .command_shortcut(s, "settings")
+                .on_select(|s: &mut Ui| {
+                    actions::show_settings(s, None);
+                    s.context_menu = None;
+                }),
+        );
         if s.pane().location.is_trash() && !s.pane().entries.is_empty() {
             menu = menu.item(
                 menu_item(k, icons_on, "Empty Trash")

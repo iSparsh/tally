@@ -3498,7 +3498,11 @@ fn open_chooser_expect(
         app.rt.update(|s, _| s.pane_mut().clear_selection());
         app.tick(FRAMES[1]);
     }
-    let label = if save { "Save" } else { "Open" };
+    let label = match (save, directory) {
+        (true, _) => "Save",
+        (_, true) => "Select",
+        _ => "Open",
+    };
     assert!(
         click_matching(&mut app, "button", label),
         "could not press {label}"

@@ -1929,6 +1929,17 @@ fn normalize_chooser(request: &mut PortalRequest) -> ChooserFilter {
     ChooserFilter::new(request.current_filter.as_ref(), request.directory)
 }
 
+pub fn stem_selected(name: String, folder: bool) -> TextEdit {
+    let stem = match name.rfind('.') {
+        Some(dot) if dot > 0 && !folder => dot,
+        _ => name.len(),
+    };
+    let mut edit = TextEdit::new(name);
+    edit.anchor = 0;
+    edit.focus = stem;
+    edit
+}
+
 pub fn stray(edit: &mut TextEdit) -> &mut TextEdit {
     *edit = TextEdit::default();
     edit
@@ -2102,15 +2113,18 @@ impl Ui {
             active_tab: 0,
             focus: FocusArea::View,
             tab_drops: Default::default(),
-            sidebar_open: !chooser_mode
-                && config.appearance.show_sidebar
+            sidebar_open: config.appearance.show_sidebar
                 && config.appearance.window_width >= crate::view::NARROW_WIDTH,
             sidebar_width: config
                 .appearance
                 .sidebar_width
                 .clamp(crate::view::SIDEBAR_MIN, crate::view::SIDEBAR_MAX),
             scale_seen: 1.0,
-            preview_open: !chooser_mode && config.appearance.show_preview,
+            preview_open: if chooser_mode {
+                config.chooser.show_preview
+            } else {
+                config.appearance.show_preview
+            },
             preview_width: config.appearance.preview_width.clamp(
                 crate::view::PREVIEW_MIN_WIDTH,
                 crate::view::PREVIEW_MAX_WIDTH,
@@ -2142,8 +2156,7 @@ impl Ui {
             closed: false,
             tab_revealed: (0, 1),
             preview_tucked: false,
-            sidebar_tucked: !chooser_mode
-                && config.appearance.show_sidebar
+            sidebar_tucked: config.appearance.show_sidebar
                 && config.appearance.window_width < crate::view::NARROW_WIDTH,
             leaving: None,
             conflict_default: None,
@@ -2206,7 +2219,7 @@ impl Ui {
         let start = chooser_start(&request, &config, last.as_deref());
         let mut request = request;
         let filter = normalize_chooser(&mut request);
-        let mut name = TextEdit::new(request.current_name.clone().unwrap_or_default());
+        let mut name = stem_selected(request.current_name.clone().unwrap_or_default(), false);
         name.focused = true;
         Ui::new(
             Some(start),
@@ -2219,6 +2232,33 @@ impl Ui {
                 name_error: None,
             }),
         )
+    }
+
+    pub fn nothing_to_choose(&self) -> Option<&'static str> {
+        let request = &self.chooser.as_ref()?.request;
+        if request.save {
+            return None;
+        }
+        if request.directory {
+            return Some("No folders here");
+        }
+        let (_, patterns) = request.current_filter.as_ref()?;
+        let anything = patterns
+            .iter()
+            .any(|(_, pattern)| matches!(pattern.as_str(), "*" | "*/*"));
+        (!anything).then_some("No files of this type here")
+    }
+
+    pub fn chooser_ready(&self) -> bool {
+        let Some(chooser) = &self.chooser else {
+            return false;
+        };
+        let request = &chooser.request;
+        if request.save {
+            !request.files.is_empty() || !chooser.name.text.trim().is_empty()
+        } else {
+            request.directory || !self.pane().selection.is_empty()
+        }
     }
 
     pub fn remember_chooser_folder(&mut self) {
@@ -2432,7 +2472,7 @@ impl Ui {
             pane.select_way_back(&left);
         }
         pane.arriving = true;
-        if self.chooser_request.is_none() && self.window_size[0] < crate::view::NARROW_WIDTH {
+        if self.window_size[0] < crate::view::NARROW_WIDTH {
             self.sidebar_open = false;
         }
         let pane_id = self.pane().id;

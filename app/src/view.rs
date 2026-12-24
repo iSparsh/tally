@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use crate::lucide;
 use crate::tabs::TAB_BAR_HEIGHT;
 use rune::{Cx, El, Spring, col, el, row, text};
@@ -36,6 +34,11 @@ const SETTINGS_PANEL: [f32; 2] = [1040.0, 800.0];
 const SETTINGS_MARGIN: f32 = 32.0;
 const SETTINGS_MARGIN_COMPACT: f32 = 8.0;
 pub const CHOOSER_NAME_KEY: &str = "chooser-name";
+pub const CHOOSER_ACCEPT_KEY: &str = "chooser-accept";
+const CHOOSER_PAD: f32 = 12.0;
+const CHOOSER_GAP: f32 = 8.0;
+const CHOOSER_LINE_GAP: f32 = 4.0;
+const CHOOSER_SELECT_WIDTH: f32 = 176.0;
 const PANE_RING_WIDTH: f32 = 2.0;
 const PANE_RING_OFFSET: f32 = -2.0;
 
@@ -76,6 +79,15 @@ pub fn preview_span(s: &Ui) -> f32 {
 
 pub fn tab_bar_shown(s: &Ui) -> bool {
     s.chooser.is_none() && (s.services.config().appearance.always_show_tab_bar || s.tabs.len() > 1)
+}
+
+fn below_toolbar(s: &Ui) -> f32 {
+    let bar = if s.chooser.is_some() || tab_bar_shown(s) {
+        TAB_BAR_HEIGHT
+    } else {
+        0.0
+    };
+    crate::toolbar::TOOLBAR_HEIGHT + bar
 }
 
 pub fn window_close(k: &Kit) -> El {
@@ -208,87 +220,88 @@ fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
     leaked
 }
 
+fn workspace(s: &Ui, cx: &mut Cx<Ui>, k: &Kit) -> El {
+    let narrow = s.window_size[0] < NARROW_WIDTH;
+    let sidebar = if s.sidebar_open && !narrow {
+        Some(crate::sidebar::view(s, cx))
+    } else {
+        None
+    };
+    let panes = tab_panes(s, cx);
+    let preview = if s.preview_open && preview_fits(s) {
+        Some(crate::preview::view(s, cx))
+    } else {
+        None
+    };
+    let content_width = (s.window_size[0]
+        - if sidebar.is_some() {
+            sidebar_span(s)
+        } else {
+            0.0
+        })
+    .max(400.0);
+    let mut inner = panes;
+    if let Some(preview) = preview {
+        let ratio = (1.0 - (preview_span(s) / content_width)).clamp(0.35, 0.92);
+        inner = SplitPane::horizontal(ratio, inner, pane(k, preview))
+            .key("preview-split")
+            .min_second(PREVIEW_MIN_WIDTH)
+            .min_first(CONTENT_MIN_WIDTH)
+            .divider_width(split_gutter())
+            .divider_color(k.c.bg_deep)
+            .on_change(|s: &mut Ui, ratio| {
+                let width = (s.window_size[0] - if s.sidebar_open { sidebar_span(s) } else { 0.0 })
+                    .max(400.0);
+                s.preview_width =
+                    ((1.0 - ratio) * width).clamp(PREVIEW_MIN_WIDTH, PREVIEW_MAX_WIDTH);
+            })
+            .build(k);
+    }
+    let mut row_body = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .pr(edge_gutter())
+        .pl(if sidebar.is_some() {
+            0.0
+        } else {
+            edge_gutter()
+        })
+        .fill(k.c.bg_deep);
+    if let Some(sidebar) = sidebar {
+        let span = s.window_size[0].max(600.0);
+        let ratio = (sidebar_span(s) / span).clamp(0.05, 0.45);
+        row_body = row_body.child(
+            SplitPane::horizontal(ratio, sidebar, inner)
+                .key("sidebar-split")
+                .min_first(SIDEBAR_MIN)
+                .min_second(360.0)
+                .divider_width(1.0)
+                .divider_color(k.c.bg_deep)
+                .on_change(|s: &mut Ui, ratio| {
+                    s.sidebar_width = (ratio * s.window_size[0].max(600.0) * ui_scale().sqrt())
+                        .clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+                })
+                .build(k),
+        );
+    } else {
+        row_body = row_body.child(inner);
+    }
+    row_body
+}
+
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let k = kit_for(s, cx);
     let _config = s.services.config();
     let mut layer: Vec<El> = Vec::new();
     let tab_bar = tab_bar(s, k, &mut layer);
     let toolbar = crate::toolbar::view(s, cx, &mut layer);
-    let content_el = if s.chooser.is_some() {
-        chooser(s, cx, &mut layer)
-    } else {
-        let narrow = s.window_size[0] < NARROW_WIDTH;
-        let sidebar = if s.sidebar_open && !narrow {
-            Some(crate::sidebar::view(s, cx))
-        } else {
-            None
-        };
-        let panes = tab_panes(s, cx);
-        let preview = if s.preview_open && preview_fits(s) {
-            Some(crate::preview::view(s, cx))
-        } else {
-            None
-        };
-        let content_width = (s.window_size[0]
-            - if sidebar.is_some() {
-                sidebar_span(s)
-            } else {
-                0.0
-            })
-        .max(400.0);
-        let mut inner = panes;
-        if let Some(preview) = preview {
-            let ratio = (1.0 - (preview_span(s) / content_width)).clamp(0.35, 0.92);
-            inner = SplitPane::horizontal(ratio, inner, pane(k, preview))
-                .key("preview-split")
-                .min_second(PREVIEW_MIN_WIDTH)
-                .min_first(CONTENT_MIN_WIDTH)
-                .divider_width(split_gutter())
-                .divider_color(k.c.bg_deep)
-                .on_change(|s: &mut Ui, ratio| {
-                    let width = (s.window_size[0]
-                        - if s.sidebar_open { sidebar_span(s) } else { 0.0 })
-                    .max(400.0);
-                    s.preview_width =
-                        ((1.0 - ratio) * width).clamp(PREVIEW_MIN_WIDTH, PREVIEW_MAX_WIDTH);
-                })
-                .build(k);
-        }
-        let mut row_body = row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .pr(edge_gutter())
-            .pl(if sidebar.is_some() {
-                0.0
-            } else {
-                edge_gutter()
-            })
-            .fill(k.c.bg_deep);
-        if let Some(sidebar) = sidebar {
-            let span = s.window_size[0].max(600.0);
-            let ratio = (sidebar_span(s) / span).clamp(0.05, 0.45);
-            row_body = row_body.child(
-                SplitPane::horizontal(ratio, sidebar, inner)
-                    .key("sidebar-split")
-                    .min_first(SIDEBAR_MIN)
-                    .min_second(360.0)
-                    .divider_width(1.0)
-                    .divider_color(k.c.bg_deep)
-                    .on_change(|s: &mut Ui, ratio| {
-                        s.sidebar_width = (ratio * s.window_size[0].max(600.0) * ui_scale().sqrt())
-                            .clamp(SIDEBAR_MIN, SIDEBAR_MAX)
-                    })
-                    .build(k),
-            );
-        } else {
-            row_body = row_body.child(inner);
-        }
-        row_body
-    };
+    let mut content = workspace(s, cx, k);
+    if s.chooser.is_some() {
+        content = chooser(s, k, content, &mut layer);
+    }
 
     let status = el().h(edge_gutter());
-    let content = content_el;
     let body = col()
         .key("tally-root")
         .w_full()
@@ -321,7 +334,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             }
         });
 
-    if s.window_size[0] < NARROW_WIDTH && s.sidebar_open && s.chooser.is_none() {
+    if s.window_size[0] < NARROW_WIDTH && s.sidebar_open {
         layer.push(
             el().key("drawer-scrim")
                 .absolute(0.0, 0.0)
@@ -331,12 +344,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .on_press(|s: &mut Ui| s.sidebar_open = false),
         );
         let sidebar = crate::sidebar::view(s, cx);
-        let drawer_top = crate::toolbar::TOOLBAR_HEIGHT
-            + if tab_bar_shown(s) {
-                TAB_BAR_HEIGHT
-            } else {
-                0.0
-            };
+        let drawer_top = below_toolbar(s);
         layer.push(
             col()
                 .key("drawer")
@@ -348,13 +356,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .child(sidebar),
         );
     }
-    if s.preview_open && !preview_fits(s) && s.chooser.is_none() {
-        let top = crate::toolbar::TOOLBAR_HEIGHT
-            + if tab_bar_shown(s) {
-                TAB_BAR_HEIGHT
-            } else {
-                0.0
-            };
+    if s.preview_open && !preview_fits(s) {
+        let top = below_toolbar(s);
         layer.push(
             el().key("preview-drawer-scrim")
                 .absolute(0.0, top)
@@ -482,7 +485,7 @@ fn settings_overlay(
 }
 
 fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
-    if s.chooser.is_some() {
+    if let Some(chooser) = &s.chooser {
         return el()
             .key("chooser-title")
             .w_full()
@@ -491,7 +494,7 @@ fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             .center_y()
             .fill(k.c.page)
             .child(
-                text(s.pane().location.title())
+                text(chooser.request.title.clone())
                     .font(k.ty.ui_medium)
                     .color(k.c.text_base),
             );
@@ -598,136 +601,166 @@ fn tab_panes(s: &Ui, cx: &mut Cx<Ui>) -> El {
     crate::tabs::panes_area(split)
 }
 
-fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
-    let k = kit_for(s, cx);
-    let Some(chooser) = &s.chooser else {
-        return el();
-    };
-    let browser = tab_panes(s, cx);
-    let saving_files = !chooser.request.files.is_empty();
-    let name_el = if saving_files {
-        col()
+fn chooser_accept_label(request: &crate::services::PortalRequest) -> String {
+    match &request.accept_label {
+        Some(label) => crate::state::mnemonic_label(label),
+        None if request.save => "Save".into(),
+        None if request.directory => "Select".into(),
+        None => "Open".into(),
+    }
+}
+
+fn chooser_name(k: &Kit, chooser: &crate::state::ChooserState) -> El {
+    let files = &chooser.request.files;
+    if !files.is_empty() {
+        let count = match files.len() {
+            1 => "1 file".to_string(),
+            many => format!("{many} files"),
+        };
+        return col()
             .w_full()
-            .gap(4.0)
+            .gap(CHOOSER_LINE_GAP)
+            .child(text(count).font(k.ty.text_small).color(k.c.text_muted))
             .child(
-                text(if chooser.request.files.len() == 1 {
-                    "1 file".to_string()
-                } else {
-                    format!("{} files", chooser.request.files.len())
-                })
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
-            )
-            .child(
-                text(chooser.request.files.join(", "))
+                text(files.join(", "))
                     .font(k.ty.ui)
                     .color(k.c.text_base)
                     .max_lines(2),
-            )
-    } else if chooser.request.save {
-        let error = chooser.name_error.map(|e| e.message());
-        let input = rune_kit::TextInput::new(&chooser.name)
-            .width(None)
-            .label("File name")
-            .invalid(error.is_some())
-            .on_edit(|s: &mut Ui| match s.chooser.as_mut() {
-                Some(owner) => &mut owner.name,
-                None => stray(&mut s.stray),
-            })
-            .on_change(|s: &mut Ui, _| {
-                if let Some(c) = s.chooser.as_mut() {
-                    c.name_changed();
+            );
+    }
+    let error = chooser.name_error.map(|e| e.message());
+    let input = rune_kit::TextInput::new(&chooser.name)
+        .width(None)
+        .label("File name")
+        .invalid(error.is_some())
+        .on_edit(|s: &mut Ui| match s.chooser.as_mut() {
+            Some(owner) => &mut owner.name,
+            None => stray(&mut s.stray),
+        })
+        .on_change(|s: &mut Ui, _| {
+            if let Some(c) = s.chooser.as_mut() {
+                c.name_changed();
+            }
+        })
+        .on_submit(actions::accept_chooser_tx)
+        .build(k)
+        .key(CHOOSER_NAME_KEY);
+    rune_kit::Field::new()
+        .label("File name")
+        .error_opt(error)
+        .control(input)
+        .build(k)
+}
+
+fn chooser_select(
+    k: &Kit,
+    chooser: &crate::state::ChooserState,
+    index: usize,
+    label: String,
+    options: Vec<rune_kit::SelectOption>,
+    current: Option<&str>,
+    layer: &mut Vec<El>,
+) -> El {
+    rune_kit::Select::options(format!("chooser-option-{index}"), options)
+        .appearance(rune_kit::SelectAppearance::Field)
+        .width(CHOOSER_SELECT_WIDTH)
+        .label(label)
+        .current(current)
+        .open(chooser.open_select == Some(index))
+        .on_toggle(move |s: &mut Ui| {
+            if let Some(c) = s.chooser.as_mut() {
+                c.open_select = if c.open_select == Some(index) {
+                    None
+                } else {
+                    Some(index)
                 }
-            })
-            .on_submit(actions::accept_chooser_tx)
-            .build(k)
-            .key(CHOOSER_NAME_KEY);
-        rune_kit::Field::new()
-            .label("File name")
-            .error_opt(error)
-            .control(input)
-            .build(k)
-    } else {
-        el()
-    };
-    let mut select = |index: usize, options: Vec<rune_kit::SelectOption>, current: Option<&str>| {
-        rune_kit::Select::options(format!("chooser-option-{index}"), options)
-            .label(if index == 0 {
-                "File type".to_string()
-            } else {
-                crate::state::mnemonic_label(&chooser.request.choices[index - 1].1)
-            })
-            .current(current)
-            .open(chooser.open_select == Some(index))
-            .on_toggle(move |s: &mut Ui| {
-                if let Some(c) = s.chooser.as_mut() {
-                    c.open_select = if c.open_select == Some(index) {
-                        None
-                    } else {
-                        Some(index)
-                    }
+            }
+        })
+        .on_close(|s: &mut Ui| {
+            if let Some(c) = s.chooser.as_mut() {
+                c.open_select = None
+            }
+        })
+        .on_choose(move |s: &mut Ui, value, _| {
+            let Some(c) = s.chooser.as_mut() else { return };
+            c.open_select = None;
+            if index == 0 {
+                if let Ok(filter) = value.parse() {
+                    actions::choose_file_type(s, filter);
                 }
-            })
-            .on_close(|s: &mut Ui| {
-                if let Some(c) = s.chooser.as_mut() {
-                    c.open_select = None
-                }
-            })
-            .on_choose(move |s: &mut Ui, value, _| {
-                let Some(c) = s.chooser.as_mut() else { return };
-                c.open_select = None;
-                if index == 0 {
-                    let Some(f) = value
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|i| c.request.filters.get(i))
-                    else {
-                        return;
-                    };
-                    c.request.current_filter = Some(f.clone());
-                    c.filter = Arc::new(crate::state::ChooserFilter::new(
-                        Some(f),
-                        c.request.directory,
-                    ));
-                    s.pane_mut().clear_selection();
-                    s.pane_mut().cursor = None;
-                    s.start_listing();
-                } else if let Some(choice) = c.request.choices.get_mut(index - 1) {
-                    choice.3 = value.to_owned();
-                }
-            })
-            .build(k, layer)
-    };
-    let request = &chooser.request;
-    let mut controls = col().w_full().gap(4.0);
-    for (i, (_, label, options, selected)) in request.choices.iter().enumerate() {
-        let options = if options.is_empty() {
-            vec![
-                rune_kit::SelectOption::new("true", "Yes"),
-                rune_kit::SelectOption::new("false", "No"),
-            ]
-        } else {
-            options
+            } else if let Some(choice) = c.request.choices.get_mut(index - 1) {
+                choice.3 = value.to_owned();
+            }
+        })
+        .build(k, layer)
+}
+
+fn chooser_choices(k: &Kit, chooser: &crate::state::ChooserState, layer: &mut Vec<El>) -> Vec<El> {
+    let choices = chooser.request.choices.iter().enumerate();
+    choices
+        .map(|(i, (_, label, options, selected))| {
+            let label = crate::state::mnemonic_label(label);
+            if options.is_empty() {
+                return rune_kit::Checkbox::new(selected == "true")
+                    .label(label.clone())
+                    .label_with(crate::dialogs::checkbox_label(k, label))
+                    .on_toggle(move |s: &mut Ui| {
+                        if let Some(c) = s.chooser.as_mut()
+                            && let Some(choice) = c.request.choices.get_mut(i)
+                        {
+                            choice.3 = (choice.3 != "true").to_string();
+                        }
+                    })
+                    .build(k);
+            }
+            let options = options
                 .iter()
                 .map(|(id, name)| rune_kit::SelectOption::new(id, name))
-                .collect()
-        };
-        controls = controls.child(
+                .collect();
+            row()
+                .gap(CHOOSER_GAP)
+                .items_center()
+                .child(text(label.clone()).font(k.ty.ui).color(k.c.text_muted))
+                .child(chooser_select(
+                    k,
+                    chooser,
+                    i + 1,
+                    label,
+                    options,
+                    Some(selected),
+                    layer,
+                ))
+        })
+        .collect()
+}
+
+fn chooser(s: &Ui, k: &Kit, browser: El, layer: &mut Vec<El>) -> El {
+    let Some(chooser) = &s.chooser else {
+        return browser;
+    };
+    let request = &chooser.request;
+    let mut footer = col()
+        .w_full()
+        .pt(CHOOSER_PAD)
+        .px(CHOOSER_PAD)
+        .pb(CHOOSER_PAD - edge_gutter())
+        .gap(CHOOSER_PAD);
+    if request.save {
+        footer = footer.child(chooser_name(k, chooser));
+    }
+    let choices = chooser_choices(k, chooser, layer);
+    if !choices.is_empty() {
+        footer = footer.child(
             row()
                 .w_full()
-                .px(12.0)
+                .flex_wrap()
+                .gap(CHOOSER_PAD)
                 .items_center()
-                .child(
-                    text(crate::state::mnemonic_label(label))
-                        .font(k.ty.text_xsmall)
-                        .grow(1.0),
-                )
-                .child(select(i + 1, options, Some(selected))),
+                .children(choices),
         );
     }
-    let filters = if request.filters.is_empty() {
-        el()
-    } else {
+    let mut actions_row = row().w_full().gap(CHOOSER_GAP).items_center();
+    if !request.filters.is_empty() {
         let options = request
             .filters
             .iter()
@@ -739,56 +772,42 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             .iter()
             .position(|f| Some(f) == request.current_filter.as_ref())
             .map(|i| i.to_string());
-        select(0, options, current.as_deref())
-    };
-    let footer = row()
-        .w_full()
-        .h(52.0)
-        .px(12.0)
-        .gap(8.0)
-        .items_center()
-        .justify_end()
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
-        .child(filters)
-        .child(el().grow(1.0))
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Neutral)
-                .on_press(|s: &mut Ui| actions::cancel_chooser(s))
-                .build(k)
-                .press_scale(PRESS_SCALE),
-        )
-        .child(
-            Button::new(
-                request
-                    .accept_label
-                    .as_ref()
-                    .map(|s| crate::state::mnemonic_label(s))
-                    .unwrap_or_else(|| {
-                        if request.save {
-                            "Save".into()
-                        } else {
-                            "Open".into()
-                        }
-                    }),
+        actions_row = actions_row.child(chooser_select(
+            k,
+            chooser,
+            0,
+            "File type".into(),
+            options,
+            current.as_deref(),
+            layer,
+        ));
+    }
+    footer = footer.child(
+        actions_row
+            .child(el().grow(1.0))
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|s: &mut Ui| actions::cancel_chooser(s))
+                    .build(k)
+                    .press_scale(PRESS_SCALE),
             )
-            .variant(ButtonVariant::Submit)
-            .on_press(actions::accept_chooser_tx)
-            .build(k)
-            .press_scale(PRESS_SCALE),
-        );
+            .child(
+                Button::new(chooser_accept_label(request))
+                    .variant(ButtonVariant::Submit)
+                    .disabled(!s.chooser_ready())
+                    .on_press(actions::accept_chooser_tx)
+                    .build(k)
+                    .press_scale(PRESS_SCALE)
+                    .key(CHOOSER_ACCEPT_KEY),
+            ),
+    );
     col()
         .key("chooser")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(el().w_full().grow(1.0).min_h(0.0).child(browser))
-        .child(if chooser.request.save {
-            col().w_full().padding(12.0).child(name_el)
-        } else {
-            el()
-        })
-        .child(controls)
+        .child(browser)
         .child(footer)
 }
 

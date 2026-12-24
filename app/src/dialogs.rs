@@ -208,11 +208,11 @@ fn labeled(k: &Kit, label: &str, child: El) -> El {
     checked(k, label, None, child)
 }
 
-fn checkbox_label(
+pub fn checkbox_label(
     k: &Kit,
-    label: &'static str,
+    label: impl Into<String>,
 ) -> impl FnOnce(rune::TextStyle, rune::Color) -> El + 'static {
-    let color = k.c.text_base;
+    let (color, label) = (k.c.text_base, label.into());
     move |style, _| text(label).font(style).color(color)
 }
 

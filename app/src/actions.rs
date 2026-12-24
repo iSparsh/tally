@@ -228,8 +228,24 @@ pub fn click_entry(ui: &mut Ui, pane_id: u64, path: PathBuf, mods: Mods) {
     }
     if config.general.activation == ActivationMode::SingleClick && !choosing {
         open_entry(ui, path, mods);
+    } else {
+        name_from_click(ui, &path);
     }
     ui.update_window_info();
+}
+
+fn name_from_click(ui: &mut Ui, path: &Path) {
+    let name = ui.pane().entry(path).filter(|e| !e.is_dir_like());
+    let Some(name) = name.map(|e| e.name.clone()) else {
+        return;
+    };
+    if let Some(chooser) = ui.chooser.as_mut()
+        && chooser.request.save
+        && chooser.request.files.is_empty()
+    {
+        chooser.name.replace_text(&*name);
+        chooser.name_changed();
+    }
 }
 
 pub fn double_click_entry(ui: &mut Ui, path: PathBuf, mods: Mods) {
@@ -316,6 +332,7 @@ fn open_resolved(ui: &mut Ui, entry: tally_core::Entry) {
         {
             c.name.replace_text(&*entry.name);
             c.name_changed();
+            accept_chooser(ui);
             return;
         }
         ui.pane_mut().select_only(entry.path());
@@ -544,6 +561,9 @@ fn refused_in_trash(ui: &mut Ui) -> bool {
 }
 
 pub fn command_allowed(ui: &Ui, id: &str) -> bool {
+    if ui.chooser.is_some() && browser_command(id) {
+        return false;
+    }
     if TRASH_FIXED.contains(&id) && ui.pane().location.is_trash() {
         return false;
     }
@@ -586,14 +606,7 @@ pub fn start_rename(ui: &mut Ui) {
         return;
     }
     let name = entry.name.clone();
-    let stem_len = if entry.is_dir_like() {
-        name.len()
-    } else {
-        name.rfind('.').filter(|i| *i > 0).unwrap_or(name.len())
-    };
-    let mut edit = TextEdit::new(name);
-    edit.anchor = 0;
-    edit.focus = stem_len;
+    let mut edit = crate::state::stem_selected(name.into(), entry.is_dir_like());
     edit.focused = true;
     let pane = ui.pane().id;
     ui.inline_edit = Some(InlineEdit {
@@ -1743,9 +1756,14 @@ pub fn toggle_sidebar(ui: &mut Ui) {
 
 pub fn toggle_preview(ui: &mut Ui) {
     ui.preview_open = !ui.preview_open;
-    let open = ui.preview_open;
-    ui.services
-        .update_config(|c| c.appearance.show_preview = open);
+    let (open, choosing) = (ui.preview_open, ui.chooser_mode);
+    ui.services.update_config(|c| {
+        if choosing {
+            c.chooser.show_preview = open;
+        } else {
+            c.appearance.show_preview = open;
+        }
+    });
 }
 
 pub fn step_interface_scale(ui: &mut Ui, direction: i32) {
@@ -3273,6 +3291,9 @@ fn browser_command(id: &str) -> bool {
             | "close-pane"
             | "switch-pane"
             | "new-window"
+            | "open-with"
+            | "open-terminal"
+            | "scripts"
     )
 }
 
@@ -3384,6 +3405,7 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         "settings" => show_settings(ui, None),
         "shortcuts" => show_settings(ui, Some(7)),
         "palette" => crate::palette::open(ui),
+        "quit" if ui.chooser.is_some() => cancel_chooser(ui),
         "quit" => ui.services.push_command(crate::services::AppCommand::Quit),
         _ => {}
     }
@@ -3452,6 +3474,24 @@ pub fn cancel_chooser(ui: &mut Ui) {
     }
 }
 
+pub fn choose_file_type(ui: &mut Ui, index: usize) {
+    let Some(chooser) = ui.chooser.as_mut() else {
+        return;
+    };
+    let request = &mut chooser.request;
+    let Some(filter) = request.filters.get(index) else {
+        return;
+    };
+    request.current_filter = Some(filter.clone());
+    chooser.filter = std::sync::Arc::new(crate::state::ChooserFilter::new(
+        Some(filter),
+        request.directory,
+    ));
+    ui.pane_mut().clear_selection();
+    ui.pane_mut().cursor = None;
+    ui.start_listing();
+}
+
 pub fn accept_chooser(ui: &mut Ui) {
     finish_chooser(ui, None)
 }
@@ -3483,6 +3523,7 @@ enum Choice {
     MissingFolder,
     Unavailable,
     Nothing,
+    Enter(PathBuf),
     Save(SavePlan),
     Send(Vec<String>),
 }
@@ -3497,7 +3538,6 @@ struct Choosing {
     current: Location,
     entries: std::sync::Arc<tally_core::listing::Entries>,
     selection: crate::selection::Selection,
-    cursor: Option<PathBuf>,
     confirmed: Option<Vec<PathBuf>>,
 }
 
@@ -3531,13 +3571,15 @@ impl Choosing {
             }
             folders
         } else {
-            let mut files = self.selection.iter().filter(|p| !p.is_dir());
-            if self.multiple {
-                files.map(uri).collect()
-            } else {
-                let file = files.next().or(self.cursor.clone());
-                file.into_iter().filter(|p| !p.is_dir()).map(uri).collect()
+            let mut chosen = self.selection.iter();
+            if let (Some(only), None) = (chosen.next(), chosen.next())
+                && only.is_dir()
+            {
+                return Choice::Enter(only.clone());
             }
+            let limit = if self.multiple { usize::MAX } else { 1 };
+            let files = self.selection.iter().filter(|p| !p.is_dir());
+            files.take(limit).map(uri).collect()
         };
         let available = |uri: &String| {
             tally_core::location::uri_to_path(uri).is_some_and(|path| {
@@ -3579,7 +3621,6 @@ pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&[PathBuf]>) {
         current,
         entries: pane.entries.clone(),
         selection: pane.selection.clone(),
-        cursor: pane.cursor.clone(),
         confirmed: confirmed.map(<[PathBuf]>::to_vec),
     };
     ui.services.offload(
@@ -3601,6 +3642,7 @@ fn conclude_chooser(ui: &mut Ui, choice: Choice) {
         Choice::NoFolder => toast(ui, "Choose a local folder", None),
         Choice::Unavailable => toast(ui, "Choose an available file", None),
         Choice::Nothing => toast(ui, "Choose a file", None),
+        Choice::Enter(folder) => ui.navigate(Location::local(folder)),
         Choice::Send(uris) => send_chooser(ui, uris),
         Choice::Save(plan) => match chooser.follow(plan) {
             crate::state::SaveStep::Stay => {}

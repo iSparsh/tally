@@ -728,7 +728,7 @@ fn list(
         .reveal_selected(reveal)
         .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
     if pane.shown.rows.is_empty() && !pane.loading {
-        return pane_scroll(pane).child(empty_state(pane, k));
+        return pane_scroll(pane).child(empty_state(s, pane, k));
     }
     marquee::attach(
         pane_scroll(pane),
@@ -1152,7 +1152,7 @@ fn grid(
         .reveal_selected(reveal)
         .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
     if pane.shown.rows.is_empty() && !pane.loading {
-        return pane_scroll(pane).child(empty_state(pane, k));
+        return pane_scroll(pane).child(empty_state(s, pane, k));
     }
     marquee::attach(
         pane_scroll(pane),
@@ -1565,7 +1565,7 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
     }
 }
 
-fn empty_state(pane: &Pane, k: &Kit) -> El {
+fn empty_state(s: &Ui, pane: &Pane, k: &Kit) -> El {
     if pane.locked() {
         let pane_id = pane.id;
         return col()
@@ -1634,7 +1634,7 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
     } else if pane.location.is_trash() {
         "Trash is empty"
     } else {
-        "This folder is empty"
+        s.nothing_to_choose().unwrap_or("This folder is empty")
     };
     col()
         .w_full()
@@ -1670,7 +1670,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
         let body = if loading && row_count == 0 {
             reading(k, MILLER_SPINNER_SIZE).grow(1.0)
         } else if active && pane.error.is_some() {
-            empty_state(pane, k).grow(1.0).min_h(0.0).px(LIST_INSET)
+            empty_state(s, pane, k).grow(1.0).min_h(0.0).px(LIST_INSET)
         } else {
             let selected_key = if active {
                 cursor_index(pane).map(|index| RowKey::entry(pane.entries.keys()[index]))

@@ -149,8 +149,20 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if matches!(&ev.key, Key::Escape)
+        && s.sidebar_open
+        && s.window_size[0] < crate::view::NARROW_WIDTH
+    {
+        s.sidebar_open = false;
+        back_to_pane(s, tx);
+        return true;
+    }
+    let inner = s.search_open
+        || !s.dragging.is_empty()
+        || (s.preview_open && !crate::view::preview_fits(s));
     if let Some(c) = s.chooser.as_mut()
         && matches!(&ev.key, Key::Escape)
+        && !inner
     {
         if c.open_select.take().is_some() {
             return true;
@@ -3481,6 +3493,143 @@ pub(crate) mod tests {
         f.press(Key::Escape);
         assert!(f.rt.state.dialog.is_none());
         assert!(f.rt.state.open_with_filter.text.is_empty());
+    }
+
+    fn picker(
+        f: &mut Fixture,
+        extra: serde_json::Value,
+    ) -> crossbeam_channel::Receiver<crate::services::PortalResponse> {
+        let mut request = serde_json::json!({
+            "id": 1,
+            "save": false,
+            "multiple": false,
+            "directory": false,
+            "title": "Open",
+            "current_folder": format!("file://{}", f.dir.path().display()),
+            "current_name": null,
+            "filters": [],
+        });
+        for (name, value) in extra.as_object().unwrap() {
+            request[name] = value.clone();
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let mut ui = Ui::new_chooser(serde_json::from_value(request).unwrap(), tx);
+        ui.window_size = [SIZE.0, SIZE.1];
+        ui.last_frame_size = [SIZE.0, SIZE.1];
+        f.rt = Runtime::new(ui, crate::view::view, SIZE, Env::new(true, 1.0));
+        f.rt.on_key = Some(super::on_key);
+        f.rt.poll = Some(|s: &mut Ui, _, tx: &mut rune::Tx| super::settle_focus(s, tx));
+        until(f, |s| !s.pane().loading);
+        rx
+    }
+
+    #[test]
+    fn a_picker_opens_a_chosen_folder_and_sends_only_a_chosen_file() {
+        crate::isolated_test::run(
+            "keys::tests::a_picker_opens_a_chosen_folder_and_sends_only_a_chosen_file",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let inner = f.path("inner");
+                std::fs::create_dir(&inner).unwrap();
+                std::fs::write(inner.join("b.txt"), "x").unwrap();
+                let rx = picker(&mut f, serde_json::json!({}));
+                f.rt.click(crate::view::CHOOSER_ACCEPT_KEY);
+                for _ in 0..10 {
+                    f.rt.update(|s, tx| {
+                        crate::runtime::poll(s, 0.0, tx);
+                    });
+                    f.frame();
+                }
+                assert!(f.rt.state.toasts.entries().is_empty());
+                let folder = inner.clone();
+                f.set(move |s| s.pane_mut().select_only(folder));
+                f.rt.click(crate::view::CHOOSER_ACCEPT_KEY);
+                until(&mut f, |s| {
+                    s.pane().location.native_path() == Some(inner.as_path()) && !s.pane().loading
+                });
+                assert!(rx.try_recv().is_err());
+                let file = inner.join("b.txt");
+                f.set({
+                    let file = file.clone();
+                    move |s| s.pane_mut().select_only(file)
+                });
+                f.rt.click(crate::view::CHOOSER_ACCEPT_KEY);
+                until(&mut f, |s| s.chooser.is_none());
+                assert_eq!(
+                    rx.try_recv().unwrap().uris,
+                    [tally_core::location::file_uri(&file)]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn escape_in_a_picker_leaves_the_search_before_the_picker() {
+        crate::isolated_test::run(
+            "keys::tests::escape_in_a_picker_leaves_the_search_before_the_picker",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let rx = picker(&mut f, serde_json::json!({}));
+                f.set(|s| crate::actions::run_command(s, "search"));
+                for _ in 0..3 {
+                    if f.rt.state.search_open {
+                        f.press(Key::Escape);
+                    }
+                }
+                assert!(!f.rt.state.search_open);
+                assert!(f.rt.state.chooser.is_some());
+                f.press(Key::Escape);
+                assert!(rx.try_recv().unwrap().cancelled);
+            },
+        );
+    }
+
+    #[test]
+    fn a_save_picker_takes_the_name_of_a_clicked_file_and_asks_before_replacing_it() {
+        crate::isolated_test::run(
+            "keys::tests::a_save_picker_takes_the_name_of_a_clicked_file_and_asks_before_replacing_it",
+            || {
+                let mut f = Fixture::new(&["old.txt"]);
+                let rx = picker(
+                    &mut f,
+                    serde_json::json!({"save": true, "current_name": "draft.txt"}),
+                );
+                f.type_text("new");
+                assert_eq!(f.rt.state.chooser.as_ref().unwrap().name.text, "new.txt");
+                let (pane, old) = (f.rt.state.pane().id, f.path("old.txt"));
+                f.set({
+                    let old = old.clone();
+                    move |s| crate::actions::click_entry(s, pane, old, Mods::default())
+                });
+                assert_eq!(f.rt.state.chooser.as_ref().unwrap().name.text, "old.txt");
+                f.set({
+                    let old = old.clone();
+                    move |s| crate::actions::double_click_entry(s, old, Mods::default())
+                });
+                until(
+                    &mut f,
+                    |s| matches!(&s.dialog, Some(Dialog::ReplaceSave(paths)) if *paths == [old.clone()]),
+                );
+                assert!(rx.try_recv().is_err());
+            },
+        );
+    }
+
+    #[test]
+    fn a_picker_keeps_its_preview_choice_apart_from_the_main_window() {
+        crate::isolated_test::run(
+            "keys::tests::a_picker_keeps_its_preview_choice_apart_from_the_main_window",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let main = f.rt.state.services.config().appearance.show_preview;
+                let _rx = picker(&mut f, serde_json::json!({}));
+                assert!(!f.rt.state.preview_open);
+                f.set(crate::actions::toggle_preview);
+                let _rx = picker(&mut f, serde_json::json!({}));
+                assert!(f.rt.state.preview_open);
+                assert_eq!(f.rt.state.services.config().appearance.show_preview, main);
+            },
+        );
     }
 }
 
