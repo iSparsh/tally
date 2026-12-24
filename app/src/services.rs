@@ -43,7 +43,9 @@ use tally_core::state::State;
 use tally_core::thumbnails::{self, MediaInfo};
 use tally_core::trash;
 
-pub static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+const ID_BASE: u64 = 1 << 50;
+
+pub static NEXT_ID: AtomicU64 = AtomicU64::new(ID_BASE);
 
 pub const PANIC_MESSAGE: &str = "Tally could not read this file safely";
 const FOUND_EVERY: Duration = Duration::from_millis(50);
