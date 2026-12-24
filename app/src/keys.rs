@@ -2887,6 +2887,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pasting_a_path_as_text_goes_to_it() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let inner = f.path("Inner");
+        std::fs::create_dir(&inner).unwrap();
+        let file = inner.join("b c.txt");
+        std::fs::write(&file, "x").unwrap();
+        let outer = f.rt.state.pane().location.clone();
+        let paste = |f: &mut Fixture, text: &str| {
+            let clipboard = rune::clipboard::memory();
+            clipboard.set_text(text);
+            f.rt.use_clipboard(&clipboard);
+            f.press_with(
+                Key::Command('v'),
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            );
+        };
+        for text in ["a.txt", "not a path", "/no/such/place"] {
+            paste(&mut f, text);
+            std::thread::sleep(SETTLE_WAIT);
+            f.rt.update(|s, tx| {
+                crate::runtime::poll(s, 0.0, tx);
+            });
+            f.frame();
+            assert_eq!(f.rt.state.pane().location, outer, "{text}");
+        }
+        paste(&mut f, &tally_core::location::file_uri(&file));
+        until(&mut f, |s| {
+            s.pane().location == Location::local(inner.clone())
+                && s.pane().cursor.as_ref() == Some(&file)
+        });
+        let back = format!("{}\n", f.path("").display());
+        paste(&mut f, &back);
+        until(&mut f, |s| s.pane().location == outer);
+    }
+
+    #[test]
     fn a_file_renamed_in_recent_stays_there() {
         crate::isolated_test::run("keys::tests::a_file_renamed_in_recent_stays_there", || {
             let mut f = Fixture::new(&["a.txt", "b.txt"]);
