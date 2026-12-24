@@ -998,7 +998,15 @@ impl Services {
             .iter()
             .map(|(id, waker)| (*id, waker.clone()))
             .collect();
-        self.dirty.lock().extend(wakers.iter().map(|(id, _)| *id));
+        let closed = self.closed.lock();
+        let mut dirty = self.dirty.lock();
+        for &(id, _) in &wakers {
+            if !closed.contains(&id) {
+                dirty.insert(id);
+            }
+        }
+        drop(dirty);
+        drop(closed);
         for (_, waker) in wakers {
             waker();
         }
@@ -1013,14 +1021,12 @@ impl Services {
                 ..
             }
         );
+        let mut inboxes = self.inboxes.lock();
         if !done && self.closed.lock().contains(&window) {
             return;
         }
-        self.inboxes
-            .lock()
-            .entry(window)
-            .or_default()
-            .push_back(event);
+        inboxes.entry(window).or_default().push_back(event);
+        drop(inboxes);
         self.wake_window(window);
     }
 
