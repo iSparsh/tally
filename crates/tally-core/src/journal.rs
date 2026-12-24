@@ -29,7 +29,9 @@ const FOLDER: &str = "unfinished";
 const EXTENSION: &str = "jsonl";
 const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const EMPTY_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
+const CHECKED: u32 = 4;
+const CHECK_MARK: char = '\t';
 const STARTS_NOTED: u32 = 2;
 const SAVED_AS: &str = "index";
 const LINE_PREFIX: &str = "tally-task-";
@@ -92,6 +94,7 @@ impl Header {
 
 #[derive(Serialize, Deserialize)]
 enum Step {
+    Begun,
     Queued,
     Started,
     Stage(String),
@@ -200,6 +203,7 @@ pub fn folder() -> PathBuf {
 pub struct Journal {
     path: PathBuf,
     file: Mutex<File>,
+    check: Mutex<Option<u32>>,
     open: Mutex<Leftovers>,
     earlier: Mutex<Earlier>,
     before: Before,
@@ -275,12 +279,13 @@ impl Journal {
         let journal = Self {
             path,
             file: Mutex::new(file),
+            check: Mutex::default(),
             open: Mutex::default(),
             earlier: Mutex::default(),
             before: Before::default(),
         };
         let now = now();
-        journal.write(&Header {
+        let header = Header {
             version: VERSION,
             task: Some(task.clone()),
             locked: task.password().is_some(),
@@ -290,17 +295,38 @@ impl Journal {
             destination: None,
             boot: boot_id(),
             started: now.as_secs(),
-        })?;
+        };
+        journal.open_with(&header)?;
         Ok(journal)
     }
 
-    fn write(&self, line: &impl Serialize) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec(line)?;
-        bytes.push(b'\n');
+    fn open_with(&self, header: &Header) -> io::Result<()> {
+        let mut text = serde_json::to_string(header)?;
+        let (line, check) = checked_line(checked(0, &text), &Step::Begun)?;
+        text = format!("{text}\n{line}");
         self.file
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .write_all(&bytes)
+            .write_all(text.as_bytes())?;
+        *self.check.lock().unwrap_or_else(PoisonError::into_inner) = Some(check);
+        Ok(())
+    }
+
+    fn write(&self, step: &Step) -> io::Result<()> {
+        let mut check = self.check.lock().unwrap_or_else(PoisonError::into_inner);
+        let (line, next) = match *check {
+            Some(before) => {
+                let (line, next) = checked_line(before, step)?;
+                (line, Some(next))
+            }
+            None => (serde_json::to_string(step)? + "\n", None),
+        };
+        self.file
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_all(line.as_bytes())?;
+        *check = next;
+        Ok(())
     }
 
     pub fn queued(&self) -> io::Result<()> {
@@ -553,6 +579,7 @@ pub struct Unfinished {
     earlier: Earlier,
     before: Before,
     kept: u64,
+    check: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -597,7 +624,7 @@ fn held_open(path: &Path) -> Option<(u64, Task)> {
         return None;
     }
     let text = fs::read_to_string(path).ok()?;
-    let (header, steps, _) = parse(&text)?;
+    let (header, steps, ..) = parse(&text)?;
     let task = header.task().filter(Task::keeps_running)?;
     (header.version == VERSION && holder(&steps).is_some()).then_some((header.order, task))
 }
@@ -634,7 +661,7 @@ pub fn take_over_in(folder: &Path) {
 fn ask_to_pause(path: &Path) -> Option<OwnedFd> {
     let record = crate::safe_fs::open_own(path).ok()?;
     let text = fs::read_to_string(path).ok()?;
-    let (header, steps, _) = parse(&text)?;
+    let (header, steps, ..) = parse(&text)?;
     let stays = header.version == VERSION && header.task().is_some_and(|task| task.keeps_running());
     if header.version > VERSION || stays {
         return None;
@@ -690,7 +717,7 @@ impl Unfinished {
     fn read(path: PathBuf, held: File) -> Result<Option<(u64, Self)>> {
         let age = held.metadata()?.modified()?.elapsed().unwrap_or_default();
         let text = fs::read_to_string(&path)?;
-        let Some((header, steps, kept)) = parse(&text) else {
+        let Some((header, steps, kept, check)) = parse(&text) else {
             if age > EMPTY_KEPT {
                 fs::remove_file(&path)?;
             }
@@ -710,6 +737,7 @@ impl Unfinished {
                 ..Before::default()
             },
             kept,
+            check,
             held,
             total: 0,
             left: 0,
@@ -730,6 +758,7 @@ impl Unfinished {
         let mut parts: Vec<Part> = Vec::new();
         for step in steps {
             match step {
+                Step::Begun => (),
                 Step::Queued | Step::Paused | Step::Detached(_) => record.waiting = true,
                 Step::Started => {
                     record.waiting = false;
@@ -987,6 +1016,7 @@ impl Unfinished {
         let journal = Journal {
             path: self.path,
             file: Mutex::new(file),
+            check: Mutex::new(self.check),
             open: Mutex::new(self.open),
             earlier: Mutex::new(self.earlier),
             before: self.before,
@@ -1051,21 +1081,49 @@ impl Leftovers {
     }
 }
 
-fn parse(text: &str) -> Option<(Header, Vec<Step>, u64)> {
+fn checked(before: u32, text: &str) -> u32 {
+    let mut hasher = crc32fast::Hasher::new_with_initial(before);
+    hasher.update(text.as_bytes());
+    hasher.finalize()
+}
+
+fn checked_line(before: u32, step: &Step) -> io::Result<(String, u32)> {
+    let text = serde_json::to_string(step)?;
+    let check = checked(before, &text);
+    Ok((format!("{text}{CHECK_MARK}{check:08x}\n"), check))
+}
+
+fn proven(before: u32, line: &str) -> Option<(&str, u32)> {
+    let (text, written) = line.strip_suffix('\n')?.rsplit_once(CHECK_MARK)?;
+    let check = checked(before, text);
+    (written == format!("{check:08x}")).then_some((text, check))
+}
+
+fn parse(text: &str) -> Option<(Header, Vec<Step>, u64, Option<u32>)> {
     let mut lines = text
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'));
     let first = lines.next()?;
-    let header = serde_json::from_str(first).ok()?;
+    let header: Header = serde_json::from_str(first).ok()?;
+    let mut check = (header.version >= CHECKED).then(|| checked(0, first.trim_end_matches('\n')));
     let mut kept = first.len();
-    let steps = lines
+    let steps: Vec<Step> = lines
         .map_while(|line| {
-            let step = serde_json::from_str(line).ok()?;
+            let mut text = line;
+            if let Some(before) = check {
+                let (proven, next) = proven(before, line)?;
+                text = proven;
+                check = Some(next);
+            }
+            let step = serde_json::from_str(text).ok()?;
             kept += line.len();
             Some(step)
         })
         .collect();
-    Some((header, steps, kept as u64))
+    if (CHECKED..=VERSION).contains(&header.version) && steps.is_empty() {
+        return None;
+    }
+    Some((header, steps, kept as u64, check))
 }
 
 fn ours(path: &Path) -> io::Result<Option<fs::Metadata>> {
@@ -1158,13 +1216,15 @@ fn unpark(original: &Path, parked: &Path) -> Result<()> {
     if ours(parked)?.is_none() {
         return Ok(());
     }
-    let result = match rename_new(parked, original) {
+    let failed = || format!("could not give {} its name back", parked.display());
+    let original = parked.with_file_name(original.file_name().with_context(failed)?);
+    let result = match rename_new(parked, &original) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            rename_new(parked, &crate::operations::unique_path(original))
+            rename_new(parked, &crate::operations::unique_path(&original))
         }
         other => other,
     };
-    result.with_context(|| format!("could not give {} its name back", parked.display()))
+    result.with_context(failed)
 }
 
 fn clear_stage(stage: &Path) -> Result<()> {
