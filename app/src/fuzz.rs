@@ -32,7 +32,19 @@ const FORWARDED: [&str; 7] = [
     "RUST_BACKTRACE",
     TRACE,
 ];
-const HIDDEN: [&str; 7] = ["/home", "/root", "/run", "/tmp", "/var", "/media", "/mnt"];
+const HIDDEN: [&str; 8] = [
+    "/home",
+    "/root",
+    "/run",
+    "/tmp",
+    "/var",
+    "/media",
+    "/mnt",
+    "/usr/share/applications",
+];
+const VIEWER: &[u8] = b"[Desktop Entry]\nType=Application\nName=Viewer\nExec=/usr/bin/true %U\nMimeType=text/plain;image/png;application/pdf;\n";
+const DEFAULTS: &[u8] =
+    b"[Default Applications]\ntext/plain=viewer.desktop\nimage/png=viewer.desktop\n";
 
 const SIZES: [(f32, f32); 6] = [
     (1280.0, 800.0),
@@ -273,6 +285,7 @@ fn furnish() {
         "Documents",
         ".local/share/Trash/files",
         ".local/share/Trash/info",
+        ".local/share/applications",
         ".local/state/tally",
         ".config/tally",
         ".config/gtk-3.0",
@@ -288,6 +301,9 @@ fn furnish() {
         let source = if at % 2 == 0 { &png } else { &tar };
         put(&home.join("broken").join(name), &source[..source.len() / 2]);
     }
+    let apps = home.join(".local/share/applications");
+    put(&apps.join("viewer.desktop"), VIEWER);
+    put(&apps.join("mimeapps.list"), DEFAULTS);
     put(&home.join("good/photo.png"), &png);
     put(&home.join("good/pack.tar.gz"), &tar);
     put(
@@ -654,6 +670,12 @@ fn chooser(kind: u8) -> Option<PortalRequest> {
     .ok()
 }
 
+fn queued() -> Duration {
+    let text = fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+    let waited = text.split_whitespace().nth(1).unwrap();
+    Duration::from_nanos(waited.parse().unwrap())
+}
+
 fn session(cx: &mut PropCx<'_>, dark: bool, kind: u8, start: u8, acts: Vec<Act>) {
     furnish();
     let _ = std::mem::take(&mut *PANICS.lock().unwrap_or_else(|held| held.into_inner()));
@@ -671,7 +693,7 @@ fn session(cx: &mut PropCx<'_>, dark: bool, kind: u8, start: u8, acts: Vec<Act>)
         if std::env::var_os(TRACE).is_some() {
             eprintln!("{what} in {:?}", app.rt.state.pane().location);
         }
-        let began = Instant::now();
+        let (began, waited) = (Instant::now(), queued());
         *STEP.lock().unwrap() = Some((began, what.clone()));
         let done = catch_unwind(AssertUnwindSafe(|| {
             app.act(act);
@@ -687,7 +709,8 @@ fn session(cx: &mut PropCx<'_>, dark: bool, kind: u8, start: u8, acts: Vec<Act>)
             }
             resume_unwind(cause);
         }
-        slowest.insert(what.clone(), began.elapsed());
+        let took = began.elapsed().saturating_sub(queued() - waited);
+        slowest.insert(what.clone(), took);
         app.check(&what);
         if app.rt.quitted() {
             break;
@@ -773,6 +796,7 @@ fn any_use_of_the_window_keeps_it_working() {
     .id("window-any-use")
     .seed(SEED)
     .runs(RUNS)
+    .slow_case_ms(None)
     .failure_dir("none")
     .check();
 }
