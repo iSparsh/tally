@@ -570,7 +570,10 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             .width(None)
             .label("File name")
             .invalid(error.is_some())
-            .on_edit(|s: &mut Ui| &mut s.chooser.as_mut().unwrap().name)
+            .on_edit(|s: &mut Ui| match s.chooser.as_mut() {
+                Some(chooser) => &mut chooser.name,
+                None => &mut s.inline_scratch,
+            })
             .on_change(|s: &mut Ui, _| {
                 if let Some(c) = s.chooser.as_mut() {
                     c.name_changed();
