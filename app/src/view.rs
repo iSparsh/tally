@@ -23,9 +23,10 @@ const CONTENT_MIN_WIDTH: f32 = 560.0;
 const PREVIEW_DRAWER_CLOSE_INSET: f32 = 8.0;
 const PREVIEW_DRAWER_CLOSE_SIZE: f32 = 28.0;
 const PREVIEW_DRAWER_WIDTH: f32 = 320.0;
-const PREVIEW_MIN_WIDTH: f32 = 208.0;
-const SIDEBAR_MIN: f32 = 160.0;
-const SIDEBAR_MAX: f32 = 400.0;
+pub(crate) const PREVIEW_MIN_WIDTH: f32 = 208.0;
+pub(crate) const PREVIEW_MAX_WIDTH: f32 = 800.0;
+pub(crate) const SIDEBAR_MIN: f32 = 160.0;
+pub(crate) const SIDEBAR_MAX: f32 = 400.0;
 const SETTINGS_PANEL: [f32; 2] = [1040.0, 800.0];
 const SETTINGS_MARGIN: f32 = 32.0;
 pub const CHOOSER_NAME_KEY: &str = "chooser-name";
@@ -230,7 +231,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     let width = (s.window_size[0]
                         - if s.sidebar_open { sidebar_span(s) } else { 0.0 })
                     .max(400.0);
-                    s.preview_width = ((1.0 - ratio) * width).clamp(PREVIEW_MIN_WIDTH, 800.0);
+                    s.preview_width = ((1.0 - ratio) * width).clamp(PREVIEW_MIN_WIDTH, PREVIEW_MAX_WIDTH);
                 })
                 .build(k);
         }

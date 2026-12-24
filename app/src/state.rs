@@ -1763,10 +1763,16 @@ impl Ui {
             sidebar_open: !chooser_mode
                 && config.appearance.show_sidebar
                 && config.appearance.window_width >= crate::view::NARROW_WIDTH,
-            sidebar_width: config.appearance.sidebar_width,
+            sidebar_width: config.appearance.sidebar_width.clamp(
+                crate::view::SIDEBAR_MIN,
+                crate::view::SIDEBAR_MAX,
+            ),
             scale_seen: 1.0,
             preview_open: !chooser_mode && config.appearance.show_preview,
-            preview_width: config.appearance.preview_width,
+            preview_width: config.appearance.preview_width.clamp(
+                crate::view::PREVIEW_MIN_WIDTH,
+                crate::view::PREVIEW_MAX_WIDTH,
+            ),
             location_edit: None,
             location_suggestions: Vec::new(),
             location_suggestion: None,
@@ -2513,7 +2519,7 @@ impl Ui {
             let mut tab = Tab {
                 panes,
                 active: tab_def.active_pane,
-                split_ratio: tab_def.split.unwrap_or(0.5),
+                split_ratio: tab_def.split.unwrap_or(0.5).clamp(0.2, 0.8),
             };
             tab.active = tab.active.min(tab.panes.len() - 1);
             tabs.push(tab);
@@ -2530,13 +2536,19 @@ impl Ui {
             self.sidebar_open = open;
         }
         if let Some(width) = def.sidebar_width {
-            self.sidebar_width = width;
+            self.sidebar_width = width.clamp(
+                crate::view::SIDEBAR_MIN,
+                crate::view::SIDEBAR_MAX,
+            );
         }
         if let Some(open) = def.show_preview {
             self.preview_open = open;
         }
         if let Some(width) = def.preview_width {
-            self.preview_width = width;
+            self.preview_width = width.clamp(
+                crate::view::PREVIEW_MIN_WIDTH,
+                crate::view::PREVIEW_MAX_WIDTH,
+            );
         }
         self.start_listing();
         self.update_window_info();
