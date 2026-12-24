@@ -92,7 +92,6 @@ pub struct SettingsState {
     pub restore_armed: Option<std::time::Instant>,
     pub plugin_detail: Option<String>,
     pub plugin_fields: HashMap<(String, String), TextEdit>,
-    pub remove_armed: Option<(String, std::time::Instant)>,
 }
 
 impl SettingsState {
@@ -147,7 +146,6 @@ impl SettingsState {
             restore_armed: None,
             plugin_detail: None,
             plugin_fields,
-            remove_armed: None,
         }
     }
 }
@@ -353,7 +351,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                 if let Some(state) = &mut s.settings {
                     state.tab = index;
                     state.plugin_detail = None;
-                    state.remove_armed = None;
                     if !state.search.text.is_empty() {
                         state.search.replace_text("");
                         state.search.focused = false;
@@ -2053,7 +2050,6 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
             .on_press(move |s: &mut Ui| {
                 if let Some(state) = s.settings.as_mut() {
                     state.plugin_detail = Some(open_id.clone());
-                    state.remove_armed = None;
                 }
             })
             .child(
@@ -2104,7 +2100,6 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
                     .on_press(move |s: &mut Ui| {
                         if let Some(state) = s.settings.as_mut() {
                             state.plugin_detail = Some(chevron_id.clone());
-                            state.remove_armed = None;
                         }
                     })
                     .build(k)
@@ -2145,7 +2140,6 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
             .on_press(|s: &mut Ui| {
                 if let Some(state) = s.settings.as_mut() {
                     state.plugin_detail = None;
-                    state.remove_armed = None;
                 }
             })
             .build(k)
@@ -2434,41 +2428,20 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
         }),
     );
 
-    let armed = settings
-        .remove_armed
-        .as_ref()
-        .is_some_and(|(armed_id, at)| armed_id == &record.id && at.elapsed() < RESTORE_CONFIRM);
-    let remove_id = record.id.clone();
-    let remove_btn = Button::new(if armed { "Confirm remove" } else { "Remove" })
-        .variant(if armed {
-            ButtonVariant::Danger
-        } else {
-            ButtonVariant::Neutral
-        })
-        .on_press(move |s: &mut Ui| remove_plugin_button(s, &remove_id, armed))
-        .build(k)
-        .press_scale(crate::view::PRESS_SCALE);
-    let remove_btn = if armed {
-        remove_btn.no_press_on_return()
-    } else {
-        remove_btn
-    };
-    p.custom(
+    let trash_path = record.source.path().to_path_buf();
+    let trash_id = record.id.clone();
+    let trash_name = record.name.clone();
+    p.action(
         "Remove plugin",
-        "Deletes this plugin and its saved settings.",
-        row()
-            .w_full()
-            .min_h(ROW_MIN_H)
-            .px(ROW_PX)
-            .py(ROW_PY)
-            .gap(ROW_GAP)
-            .items_center()
-            .child(row_text(
-                k,
-                "Remove plugin",
-                "Deletes this plugin and its saved settings.",
-            ))
-            .child(remove_btn),
+        "Moves this plugin to Trash. You can undo this.",
+        Button::new("Move to Trash").on_press(move |s: &mut Ui| {
+            s.services.trash_plugin(
+                s.id,
+                trash_path.clone(),
+                trash_id.clone(),
+                trash_name.clone(),
+            );
+        }),
     );
 
     if let Some(panel) = p.finish() {
@@ -2492,32 +2465,6 @@ fn commit_plugin_string(s: &mut Ui, plugin_id: &str, key: &str) {
         key,
         tally_core::plugins::SettingValue::String(value),
     );
-}
-
-fn remove_plugin_button(s: &mut Ui, id: &str, armed: bool) {
-    if armed {
-        if let Some(state) = s.settings.as_mut() {
-            state.remove_armed = None;
-        }
-        match s.services.remove_plugin(id) {
-            Ok(()) => {
-                if let Some(state) = s.settings.as_mut() {
-                    state.plugin_detail = None;
-                }
-            }
-            Err(error) => {
-                actions::error_toast(
-                    s,
-                    crate::diagnostics::ErrorReport::new(
-                        "Could not remove plugin",
-                        error.to_string(),
-                    ),
-                );
-            }
-        }
-    } else if let Some(state) = s.settings.as_mut() {
-        state.remove_armed = Some((id.to_owned(), std::time::Instant::now()));
-    }
 }
 
 fn advanced(s: &Ui, k: &Kit, query: &str) -> Option<El> {

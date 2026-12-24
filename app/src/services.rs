@@ -2011,17 +2011,61 @@ impl Services {
         self.wake();
     }
 
-    pub fn remove_plugin(&self, id: &str) -> anyhow::Result<()> {
-        let snapshot = {
-            let mut catalog = self.plugins.write();
-            tally_core::plugins::remove_plugin(id, &mut catalog.store)?;
-            catalog.runtime_errors.remove(id);
-            catalog.records = tally_core::plugins::discover(&catalog.store);
-            catalog.store.clone()
-        };
-        snapshot.save()?;
-        self.wake();
-        Ok(())
+    pub fn trash_plugin(&self, window: u64, path: PathBuf, id: String, name: String) {
+        let services = self.shared();
+        self.background(
+            move || match tally_core::plugins::trash_plugin_path(&path) {
+                Ok(trashed) => {
+                    services.history.lock().done(
+                        HistoryAction::Trash {
+                            items: vec![trashed],
+                        },
+                        false,
+                    );
+                    let snapshot = {
+                        let mut catalog = services.plugins.write();
+                        catalog.store.remove_plugin(&id);
+                        catalog.runtime_errors.remove(&id);
+                        catalog.records = tally_core::plugins::discover(&catalog.store);
+                        catalog.store.clone()
+                    };
+                    let save_error = snapshot.save().err();
+                    let closed_id = id.clone();
+                    services.push_followup(window, move |ui, _| {
+                        if let Some(state) = ui.settings.as_mut()
+                            && state.plugin_detail.as_deref() == Some(closed_id.as_str())
+                        {
+                            state.plugin_detail = None;
+                        }
+                        crate::actions::toast(ui, &format!("Moved “{name}” to Trash"), None);
+                        if let Some(error) = save_error {
+                            crate::actions::error_toast(
+                                ui,
+                                crate::diagnostics::ErrorReport::new(
+                                    "Could not save plugin settings",
+                                    error.to_string(),
+                                )
+                                .target_path(&tally_core::plugins::state_path()),
+                            );
+                        }
+                    });
+                    services.wake();
+                }
+                Err(error) => {
+                    let target = path.clone();
+                    services.push_followup(window, move |ui, _| {
+                        crate::actions::error_toast(
+                            ui,
+                            crate::diagnostics::ErrorReport::new(
+                                "Could not move plugin to Trash",
+                                error.to_string(),
+                            )
+                            .target_path(&target),
+                        );
+                    });
+                }
+            },
+        );
     }
 
     pub fn record_plugin_error(&self, id: &str, message: String) {

@@ -1623,20 +1623,31 @@ menus = ["file"]
                         .any(|a| a.plugin_id == "image-tools")
                 );
 
-                app.rt
-                    .state
-                    .services
-                    .remove_plugin("notes-export")
-                    .expect("remove disabled plugin");
-                assert!(!plugins_root.join("notes-export").exists());
+                let notes_path = plugins_root.join("notes-export");
+                app.rt.state.services.trash_plugin(
+                    app.rt.state.id,
+                    notes_path.clone(),
+                    "notes-export".into(),
+                    "Notes Export".into(),
+                );
+                assert!(app.poll_until(|s| {
+                    !notes_path.exists() && s.services.plugins().record("notes-export").is_none()
+                }));
                 assert!(
                     app.rt
                         .state
-                        .services
-                        .plugins()
-                        .record("notes-export")
-                        .is_none()
+                        .toasts
+                        .entries()
+                        .iter()
+                        .any(|e| { e.options.title == "Moved “Notes Export” to Trash" })
                 );
+                app.rt.update(|s, _| {
+                    crate::actions::run_command(s, "undo");
+                });
+                assert!(app.poll_until(|_| notes_path.exists()));
+                let trash = tally_core::trash::home_trash();
+                fs::remove_dir(trash.join("files")).expect("trash files empty after undo");
+                fs::remove_dir(trash.join("info")).expect("trash info empty after undo");
                 let _ = &app.dir;
             },
         );

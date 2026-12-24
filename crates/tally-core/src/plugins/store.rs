@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::manifest::{
     MANIFEST_FILE, Manifest, PluginSource, SettingValue, load_folder, load_script,
-    sanitize_id_from_name, valid_id,
+    sanitize_id_from_name,
 };
 
 const MAX_DISCOVERED: usize = 128;
@@ -122,75 +122,46 @@ pub fn discover_in(
     records
 }
 
-pub fn remove_plugin(id: &str, store: &mut PluginStore) -> Result<()> {
-    remove_plugin_in(id, &super::plugins_dir(), &super::scripts_dir(), store)
+pub fn trash_plugin_path(target: &Path) -> Result<crate::trash::TrashItem> {
+    trash_plugin_path_in(target, &super::plugins_dir(), &super::scripts_dir(), None)
 }
 
-pub fn remove_plugin_in(
-    id: &str,
+pub fn trash_plugin_path_in(
+    target: &Path,
     plugins_dir: &Path,
     scripts_dir: &Path,
-    store: &mut PluginStore,
-) -> Result<()> {
-    let mut removed = false;
-    if valid_id(id) && !id.contains(['/', '\\']) {
-        let candidate = plugins_dir.join(id);
-        if let Ok(meta) = fs::symlink_metadata(&candidate) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                fs::remove_file(&candidate)?;
-            } else {
-                crate::safe_fs::remove_whole(&candidate)?;
-            }
-            removed = true;
+    trash_root: Option<&Path>,
+) -> Result<crate::trash::TrashItem> {
+    let Some(parent) = target.parent() else {
+        bail!("plugin path has no parent folder");
+    };
+    let Some(name) = target.file_name() else {
+        bail!("plugin path has no file name");
+    };
+    if name == "." || name == ".." {
+        bail!("invalid plugin path");
+    }
+    let allowed = [plugins_dir, scripts_dir].iter().any(|root| {
+        if parent == *root {
+            return true;
         }
-    }
-    if !removed && let Some(stem) = id.strip_prefix("script.") {
-        for dir in [plugins_dir, scripts_dir] {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let matches_stem = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| sanitize_id_from_name(s) == stem);
-                    if matches_stem
-                        && let Ok(meta) = fs::symlink_metadata(&path)
-                        && !meta.is_dir()
-                    {
-                        fs::remove_file(&path)?;
-                        removed = true;
-                        break;
-                    }
-                }
-            }
-            if removed {
-                break;
-            }
+        match (fs::canonicalize(parent), fs::canonicalize(root)) {
+            (Ok(p), Ok(r)) => p == r,
+            _ => false,
         }
+    });
+    if !allowed {
+        bail!(
+            "{} is not inside the plugins or scripts folder",
+            target.display()
+        );
     }
-    if !removed && let Ok(entries) = fs::read_dir(plugins_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir()
-                && let Ok((manifest, _)) = load_folder(&path)
-                && manifest.id == id
-            {
-                let meta = fs::symlink_metadata(&path)?;
-                if meta.file_type().is_symlink() {
-                    fs::remove_file(&path)?;
-                } else {
-                    crate::safe_fs::remove_whole(&path)?;
-                }
-                removed = true;
-                break;
-            }
-        }
+    let _ = fs::symlink_metadata(target)
+        .with_context(|| format!("missing plugin {}", target.display()))?;
+    match trash_root {
+        Some(root) => crate::trash::trash_one_at(target, root),
+        None => crate::trash::trash_one(target),
     }
-    if !removed {
-        bail!("plugin `{id}` is not installed");
-    }
-    store.remove_plugin(id);
-    Ok(())
 }
 
 fn scan_plugins_dir(
@@ -317,8 +288,15 @@ fn push_script_record(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "script".into());
     match load_script(&path) {
-        Ok(manifest) => {
-            let id = manifest.id.clone();
+        Ok(mut manifest) => {
+            let mut id = manifest.id.clone();
+            if seen_ids.contains(&id) {
+                let disambiguated = format!("script.{}", sanitize_id_from_name(&fallback_name));
+                if !seen_ids.contains(&disambiguated) {
+                    id = disambiguated;
+                    manifest.id = id.clone();
+                }
+            }
             let name = manifest.name.clone();
             let duplicate = !seen_ids.insert(id.clone());
             let enabled = store.is_enabled(&id, true);
@@ -386,9 +364,20 @@ mod tests {
         fs::write(&legacy, "#!/bin/sh\n# tally.name = Copy Hash\necho ok\n").unwrap();
         fs::set_permissions(&legacy, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut store = PluginStore::default();
+        let trash_root = dir.path().join("trash");
+        fs::create_dir_all(trash_root.join("files")).unwrap();
+        fs::create_dir_all(trash_root.join("info")).unwrap();
+
+        let photo_sh = scripts.join("photo.sh");
+        let photo_py = scripts.join("photo.py");
+        fs::write(&photo_sh, "#!/bin/sh\necho sh\n").unwrap();
+        fs::write(&photo_py, "#!/bin/sh\necho py\n").unwrap();
+        fs::set_permissions(&photo_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&photo_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = PluginStore::default();
         let found = discover_in(&plugins, &scripts, &store);
-        assert_eq!(found.len(), 3);
+        assert_eq!(found.len(), 5);
         let hello = found.iter().find(|r| r.id == "example.hello").unwrap();
         assert!(hello.usable());
         let bad = found.iter().find(|r| r.id == "example.broken").unwrap();
@@ -398,9 +387,34 @@ mod tests {
         assert!(script.usable());
         assert!(script.source.is_legacy_script());
 
-        remove_plugin_in("example.hello", &plugins, &scripts, &mut store).unwrap();
+        let sh_rec = found
+            .iter()
+            .find(|r| r.source.path() == photo_sh)
+            .expect("photo.sh record");
+        let py_rec = found
+            .iter()
+            .find(|r| r.source.path() == photo_py)
+            .expect("photo.py record");
+        assert_ne!(sh_rec.id, py_rec.id);
+        assert!(sh_rec.usable());
+        assert!(py_rec.usable());
+
+        let trashed_sh =
+            trash_plugin_path_in(sh_rec.source.path(), &plugins, &scripts, Some(&trash_root))
+                .unwrap();
+        assert!(!photo_sh.exists());
+        assert!(photo_py.exists());
+        assert!(trashed_sh.trashed_path.exists());
+
+        let trashed_folder =
+            trash_plugin_path_in(hello.source.path(), &plugins, &scripts, Some(&trash_root))
+                .unwrap();
         assert!(!good.exists());
-        remove_plugin_in("script.copy-hash", &plugins, &scripts, &mut store).unwrap();
-        assert!(!legacy.exists());
+        assert!(trashed_folder.trashed_path.exists());
+
+        let outside = dir.path().join("keep-me.txt");
+        fs::write(&outside, "important").unwrap();
+        assert!(trash_plugin_path_in(&outside, &plugins, &scripts, Some(&trash_root)).is_err());
+        assert!(outside.exists());
     }
 }
