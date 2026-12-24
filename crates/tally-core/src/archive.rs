@@ -2253,7 +2253,7 @@ fn create_seven(
     let seven = seven_tool().context("7-Zip is needed to create 7z archives")?;
     let mut command = std::process::Command::new(seven);
     command
-        .args(["a", "-y", "-bso0", "-bsp1"])
+        .args(["a", "-y", "-spd", "-bso0", "-bsp1"])
         .arg(match compression {
             Compression::Fast => "-mx=1",
             Compression::Balanced => "-mx=5",
@@ -2375,6 +2375,34 @@ mod seven_tests {
                 fs::read_to_string(out.join("src").join(name)).unwrap(),
                 name
             );
+        }
+    }
+
+    #[test]
+    fn a_name_that_looks_like_a_pattern_packs_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["*", "v?.txt", "v2.txt", "private.txt"] {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+        for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZip] {
+            if format == ArchiveFormat::SevenZip && seven_tool().is_none() {
+                continue;
+            }
+            for (at, name) in ["*", "v?.txt"].into_iter().enumerate() {
+                let archive = dir.path().join(format!("{name}{at}.{}", format.label()));
+                create(
+                    &[dir.path().join(name)],
+                    &archive,
+                    format,
+                    Compression::Fast,
+                    None,
+                    &OpContext::default(),
+                )
+                .unwrap();
+                let catalog = catalog(&archive).unwrap();
+                let packed: Vec<_> = catalog.members.iter().map(|m| m.path.as_str()).collect();
+                assert_eq!(packed, [name], "{format:?}");
+            }
         }
     }
 

@@ -1,3 +1,5 @@
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use rune::{Mods, PointerPress, TextEdit, Tx};
@@ -24,6 +26,7 @@ const NOTICE_PATHS_SHOWN: usize = 3;
 const PIN_LABEL: &str = "Pin to sidebar";
 const UNPIN_LABEL: &str = "Unpin from sidebar";
 const ARCHIVE_FIXED: &[&str] = &["cut", "rename", "trash", "delete"];
+const STRAY_BYTE: u32 = 0x10_FE00;
 const TRASH_FIXED: &[&str] = &[
     "rename",
     "compress",
@@ -2023,6 +2026,27 @@ fn pattern_problem(error: &regex::Error) -> String {
     })
 }
 
+fn readable_name(name: &OsStr) -> String {
+    let mut out = String::new();
+    for chunk in name.as_bytes().utf8_chunks() {
+        out.push_str(chunk.valid());
+        let stray = chunk.invalid().iter();
+        out.extend(stray.filter_map(|byte| char::from_u32(STRAY_BYTE + u32::from(*byte))));
+    }
+    out
+}
+
+fn written_name(name: &str) -> OsString {
+    let mut bytes = Vec::with_capacity(name.len());
+    for letter in name.chars() {
+        match u32::from(letter).checked_sub(STRAY_BYTE) {
+            Some(byte @ 0x80..=0xff) => bytes.push(byte as u8),
+            _ => bytes.extend_from_slice(letter.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    OsString::from_vec(bytes)
+}
+
 fn renamed_pairs(
     paths: impl Iterator<Item = PathBuf>,
     keep_ext: bool,
@@ -2030,7 +2054,7 @@ fn renamed_pairs(
 ) -> Result<Vec<(PathBuf, PathBuf)>, RenameProblem> {
     let mut pairs = Vec::new();
     for path in paths {
-        let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+        let Some(name) = path.file_name().map(readable_name) else {
             continue;
         };
         let split = match name.rfind('.') {
@@ -2039,6 +2063,9 @@ fn renamed_pairs(
         };
         let (stem, ext) = name.split_at(split);
         let new_name = format!("{}{ext}", rename(stem));
+        if new_name == name {
+            continue;
+        }
         let new_name = match tally_core::operations::valid_name(&new_name) {
             Ok(name) => name,
             Err(e) => {
@@ -2050,7 +2077,7 @@ fn renamed_pairs(
         if new_name != name
             && let Some(parent) = path.parent()
         {
-            pairs.push((path.clone(), parent.join(new_name)));
+            pairs.push((path.clone(), parent.join(written_name(&new_name))));
         }
     }
     Ok(pairs)
@@ -3816,6 +3843,28 @@ mod tests {
                 "Move stopped when its window closed".into(),
                 "Cancelled · 1 done · 1 skipped\n/b/x".into()
             )
+        );
+    }
+
+    #[test]
+    fn batch_rename_changes_only_what_matches() {
+        let path = |name: &[u8]| Path::new("/f").join(OsStr::from_bytes(name));
+        let names = [
+            &b"oq \xff\xfe bad.txt"[..],
+            b"kept \xff",
+            b" spaced ",
+            b"oq.txt",
+        ];
+        let pairs = renamed_pairs(names.into_iter().map(path), true, |stem| {
+            stem.replace("oq", "zzz")
+        })
+        .unwrap();
+        assert_eq!(
+            pairs,
+            [
+                (path(names[0]), path(b"zzz \xff\xfe bad.txt")),
+                (path(names[3]), path(b"zzz.txt")),
+            ]
         );
     }
 
