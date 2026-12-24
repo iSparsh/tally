@@ -991,6 +991,7 @@ fn pane_scroll(pane: &Pane) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .scroll_anchor_off_top()
             .scroll_margin(if pane.group == GroupKey::None {
                 0.0
             } else {

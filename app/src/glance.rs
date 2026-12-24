@@ -1077,8 +1077,7 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
         ("Size", size.map(format_size).unwrap_or_default()),
         (
             "Location",
-            entry
-                .path()
+            tally_core::archive::shown_path(&entry.path())
                 .parent()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),

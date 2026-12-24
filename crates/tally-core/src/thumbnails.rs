@@ -768,7 +768,6 @@ fn ffprobe(sandbox: Option<&Sandbox>, path: &Path, info: &mut MediaInfo) {
         tool.to_string_lossy().into_owned(),
         "-v".into(),
         "quiet".into(),
-        "-nostdin".into(),
         "-protocol_whitelist".into(),
         "file,pipe".into(),
         "-probesize".into(),
@@ -958,6 +957,36 @@ mod tests {
         assert!(!Source::read(&path).unwrap().valid(&out));
         assert!(source.write(pixel(), &out, &path).is_err());
         assert!(source.valid(&out));
+    }
+
+    #[test]
+    fn sound_files_report_their_length_and_codec() {
+        let tools = ["bwrap", "ffprobe"].map(crate::xdg::which);
+        if tools.iter().any(Option::is_none) {
+            return;
+        }
+        let rate = 8000u32;
+        let samples = vec![128u8; rate as usize * 2];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&samples);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        fs::write(&path, wav).unwrap();
+        let info = media_info(&path);
+        assert_eq!(info.duration, Some(2.0), "{info:?}");
+        assert!(info.format.is_some());
     }
 
     #[test]

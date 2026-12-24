@@ -833,7 +833,7 @@ pub fn miller_poll(ui: &mut Ui, tx: &mut rune::Tx) -> bool {
 pub fn extract_here(ui: &mut Ui) {
     if let Location::Archive(a) = ui.pane().location.clone() {
         let members = chosen_members(ui, &a);
-        let dest = a.source.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let dest = archive::folder_beside(&a.source);
         let stem = archive::folder_name(&a.source);
         let password = ui.pane().archive_password.clone();
         extract_beside(ui, a.source, members, dest.join(stem), password);
@@ -1405,7 +1405,7 @@ pub fn ensure_folder_tree(ui: &mut Ui) {
     let Some(home) = dirs::home_dir() else { return };
     ui.services.offload(
         ui.id,
-        move || folder_tree(&home),
+        move || folder_tree(&home, &[]),
         |ui, _, tree| {
             ui.folder_tree = tree;
             ui.folder_tree_ready = true;
@@ -1428,11 +1428,21 @@ pub fn refresh_folder_tree(ui: &mut Ui, touched: Vec<PathBuf>) {
     let known = touched
         .iter()
         .any(|path| tree_id(path).is_none_or(|id| ui.folder_tree.contains(&id)));
+    let open: Vec<String> = tree_ids(&ui.folder_tree)
+        .into_iter()
+        .filter(|id| ui.folder_tree.is_expanded(id))
+        .collect();
+    ui.folder_tree_run += 1;
+    let run = ui.folder_tree_run;
     ui.services.offload(
         ui.id,
-        move || (known || touched.iter().any(|path| path.is_dir())).then(|| folder_tree(&home)),
-        |ui, _, tree| {
-            let Some(mut tree) = tree else { return };
+        move || {
+            (known || touched.iter().any(|path| path.is_dir())).then(|| folder_tree(&home, &open))
+        },
+        move |ui, _, tree| {
+            let Some(mut tree) = tree.filter(|_| ui.folder_tree_run == run) else {
+                return;
+            };
             let old = &ui.folder_tree;
             for id in tree_ids(old).iter().filter(|id| old.is_expanded(id)) {
                 if tree.contains(id) {
@@ -1453,26 +1463,41 @@ fn hidden(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
 }
 
-fn folder_tree(home: &Path) -> rune_kit::TreeModel<rune_kit::FileNode<()>> {
-    let mut paths = Vec::new();
-    for entry in walkdir::WalkDir::new(home)
-        .max_depth(FOLDER_TREE_DEPTH)
+fn shown_folders(root: &Path, depth: usize) -> impl Iterator<Item = PathBuf> + use<> {
+    walkdir::WalkDir::new(root)
+        .max_depth(depth)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| entry.depth() == 0 || !hidden(entry.file_name()))
         .flatten()
         .filter(|entry| entry.depth() > 0 && entry.file_type().is_dir())
+        .map(|entry| entry.into_path())
+}
+
+fn folder_tree(home: &Path, open: &[String]) -> rune_kit::TreeModel<rune_kit::FileNode<()>> {
+    let opened: std::collections::BTreeSet<&Path> = open
+        .iter()
+        .flat_map(|id| Path::new(id).ancestors())
+        .filter(|inside| !inside.as_os_str().is_empty())
+        .collect();
+    let paths: std::collections::BTreeSet<PathBuf> = shown_folders(home, FOLDER_TREE_DEPTH)
         .take(FOLDER_TREE_LIMIT)
-    {
-        if let Ok(inside) = entry.path().strip_prefix(home) {
-            paths.push((inside.to_string_lossy().into_owned(), true));
-        }
-    }
+        .chain(
+            opened
+                .iter()
+                .flat_map(|inside| shown_folders(&home.join(inside), 1)),
+        )
+        .collect();
     let mut tree = rune_kit::FileTree::new()
         .compact_folders(false)
-        .build_paths(paths);
+        .build_paths(
+            paths
+                .iter()
+                .filter_map(|path| path.strip_prefix(home).ok())
+                .map(|inside| (inside.to_string_lossy().into_owned(), true)),
+        );
     for id in tree_ids(&tree) {
-        if !tree.has_children(&id) {
+        if !tree.has_children(&id) && shown_folders(&home.join(&id), 1).next().is_none() {
             tree.set_branch(&id, false);
         }
     }
@@ -1929,7 +1954,7 @@ pub fn empty_trash(ui: &mut Ui) {
 pub fn extract_to_dialog(ui: &mut Ui) {
     if let Location::Archive(a) = ui.pane().location.clone() {
         let stem = archive::folder_name(&a.source);
-        let dest = a.source.parent().unwrap_or(Path::new("/")).join(stem);
+        let dest = archive::folder_beside(&a.source).join(stem);
         let members = chosen_members(ui, &a);
         ui.dialog = Some(Dialog::ExtractTo {
             path: TextEdit::new(dest.display().to_string()),

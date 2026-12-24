@@ -132,21 +132,14 @@ fn located_at(location: &Location) -> String {
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default(),
-        Location::Archive(a) => match a.inner.split_last() {
-            Some((_, rest)) => {
-                let mut parent = tally_core::location::display_local(&a.source);
-                if !rest.is_empty() {
-                    parent.push('/');
-                    parent.push_str(&rest.join("/"));
-                }
-                parent
-            }
-            None => a
-                .source
+        Location::Archive(a) => {
+            let mut inside = a.source.clone();
+            inside.extend(&a.inner);
+            tally_core::archive::shown_path(&inside)
                 .parent()
                 .map(tally_core::location::display_local)
-                .unwrap_or_default(),
-        },
+                .unwrap_or_default()
+        }
         Location::Remote { uri, .. } => uri.clone(),
         _ => String::new(),
     }

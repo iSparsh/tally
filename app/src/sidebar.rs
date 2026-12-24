@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use rune::{Cx, DropFeedback, El, Icon, col, el, row};
-use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
+use rune_kit::shell::{Sidebar, SidebarHeader, SidebarRow};
 use rune_kit::{FileNode, Tree, TreeItem};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
 
@@ -13,6 +13,7 @@ use crate::services::{IS_FOLDER, WRITABLE};
 use crate::state::{Dialog, DropSite, SpringTarget, Ui};
 
 const TREE_SHARE: f32 = 0.5;
+const SECTION_GAP: f32 = 2.0;
 const ROW_HEIGHT: f32 = 32.0;
 const DRIVE_ROW_HEIGHT: f32 = 44.0;
 const ICON_SIZE: f32 = 16.0;
@@ -81,25 +82,59 @@ fn tree_height(s: &Ui, k: &Kit) -> f32 {
     room.min(s.folder_tree.visible_len() as f32) * row
 }
 
-fn section(s: &Ui, title: &str, key: &'static str) -> SidebarSection {
-    SidebarSection::new(title)
-        .key(key)
-        .collapsed(s.collapsed_sections.contains(key))
-        .on_toggle(move |s: &mut Ui, _| {
-            if !s.collapsed_sections.remove(key) {
-                s.collapsed_sections.insert(key);
-            }
-        })
+struct Section {
+    title: &'static str,
+    key: &'static str,
+    rows: Vec<El>,
 }
 
-fn spring_section(s: &Ui, key: &'static str, section: SidebarSection, k: &Kit) -> El {
-    let el = section.build(k);
-    if !s.collapsed_sections.contains(key) {
-        return el;
+impl Section {
+    fn new(title: &'static str, key: &'static str) -> Self {
+        Self {
+            title,
+            key,
+            rows: Vec::new(),
+        }
     }
-    el.on_drop_hover_within(move |s: &mut Ui, over, tx| {
-        actions::spring_hover(s, SpringTarget::Section(key), over, tx)
-    })
+
+    fn row(mut self, row: El) -> Self {
+        self.rows.push(row);
+        self
+    }
+
+    fn build(self, s: &Ui, k: &Kit) -> El {
+        let key = self.key;
+        let collapsed = s.collapsed_sections.contains(key);
+        let header = SidebarHeader::new(self.title)
+            .collapsed(collapsed)
+            .on_toggle(move |s: &mut Ui, _| {
+                if !s.collapsed_sections.remove(key) {
+                    s.collapsed_sections.insert(key);
+                }
+            })
+            .build(k);
+        let section = col()
+            .key(key)
+            .role("group")
+            .label(self.title)
+            .w_full()
+            .gap(SECTION_GAP)
+            .motion(k.motion.disclosure)
+            .child(
+                col()
+                    .key("section-top")
+                    .w_full()
+                    .fill(k.c.bg_deep)
+                    .sticky_top(0.0)
+                    .child(header),
+            );
+        if !collapsed {
+            return section.children(self.rows);
+        }
+        section.on_drop_hover_within(move |s: &mut Ui, over, tx| {
+            actions::spring_hover(s, SpringTarget::Section(key), over, tx)
+        })
+    }
 }
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
@@ -112,7 +147,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .header_padding(4.0, 6.0)
         .row_gap(1.0);
 
-    let mut places = section(s, "Places", "places");
+    let mut places = Section::new("Places", "places");
     let current = &s.pane().location;
     let home = Location::home();
     if config.appearance.show_recent {
@@ -158,7 +193,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         current,
         ROW_HEIGHT,
     ));
-    sidebar = sidebar.child(spring_section(s, "places", places, k));
+    sidebar = sidebar.child(places.build(s, k));
 
     if config.appearance.sidebar_tree && s.folder_tree_ready {
         let kit = k.clone();
@@ -176,18 +211,23 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             s.navigate(Location::local(crate::actions::tree_path(id)));
             tx.blur();
         })
+        .on_toggle(|s: &mut Ui, id, open, _| {
+            if open && !s.folder_tree.has_children(id) {
+                actions::refresh_folder_tree(s, vec![actions::tree_path(id)]);
+            }
+        })
         .on_menu(|s: &mut Ui, id, point, _| {
             actions::place_context(s, Location::local(crate::actions::tree_path(id)), point)
         })
         .build(s, k)
         .h(tree_height(s, k))
         .w_full();
-        let section = section(s, "Folders", "folders").row(tree_el);
-        sidebar = sidebar.child(spring_section(s, "folders", section, k));
+        let section = Section::new("Folders", "folders").row(tree_el);
+        sidebar = sidebar.child(section.build(s, k));
     }
 
     if !s.bookmarks.is_empty() {
-        let mut pins = section(s, "Pinned", "pins");
+        let mut pins = Section::new("Pinned", "pins");
         for bookmark in &s.bookmarks {
             let location = tally_core::xdg::location_for_bookmark(bookmark);
             pins = pins.row(nav_row_selected(
@@ -200,7 +240,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 ROW_HEIGHT,
             ));
         }
-        sidebar = sidebar.child(spring_section(s, "pins", pins, k));
+        sidebar = sidebar.child(pins.build(s, k));
     }
 
     let listed: Vec<&Drive> = s
@@ -209,15 +249,15 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .filter(|d| d.mountpoint.as_deref() != Some(std::path::Path::new("/")))
         .collect();
     if config.appearance.show_drives && !listed.is_empty() {
-        let mut drives = section(s, "Drives", "drives");
+        let mut drives = Section::new("Drives", "drives");
         for drive in listed {
             drives = drives.row(drive_row(k, s, drive, current));
         }
-        sidebar = sidebar.child(spring_section(s, "drives", drives, k));
+        sidebar = sidebar.child(drives.build(s, k));
     }
 
     if config.appearance.show_network {
-        let mut remote = section(s, "Remote", "remote");
+        let mut remote = Section::new("Remote", "remote");
         remote = remote.row(nav_row_selected(
             k,
             s,
@@ -274,7 +314,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     .key(format!("mount-{uri}")),
             );
         }
-        sidebar = sidebar.child(spring_section(s, "remote", remote, k));
+        sidebar = sidebar.child(remote.build(s, k));
     }
 
     if let Some(indicator) = crate::operations_ui::sidebar_indicator(s, k) {

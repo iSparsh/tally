@@ -254,6 +254,9 @@ impl Location {
             Location::Local(path) => path.parent().map(|p| Location::local(p.to_path_buf())),
             Location::Archive(a) => {
                 if a.inner.is_empty() {
+                    if let Some(outer) = crate::archive::opened_from(&a.source) {
+                        return Some(Location::Archive(outer));
+                    }
                     a.source.parent().map(|p| Location::local(p.to_path_buf()))
                 } else {
                     let mut inner = a.inner.clone();
@@ -302,7 +305,18 @@ impl Location {
         match self {
             Location::Local(path) => local_breadcrumbs(path),
             Location::Archive(a) => {
-                let mut out = local_breadcrumbs(&a.source);
+                let mut out = match crate::archive::opened_from(&a.source) {
+                    Some(outer) => {
+                        let top = Location::Archive(ArchiveLocation {
+                            source: a.source.clone(),
+                            inner: Vec::new(),
+                        });
+                        let mut out = Location::Archive(outer).breadcrumbs();
+                        out.push((top.title(), top));
+                        out
+                    }
+                    None => local_breadcrumbs(&a.source),
+                };
                 let mut current = a.inner.clone();
                 let mut chain = Vec::new();
                 while !current.is_empty() {

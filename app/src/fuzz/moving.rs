@@ -1170,6 +1170,95 @@ fn sidebar_folder_tree_picks_up_a_new_folder_from_disk() {
 }
 
 #[test]
+fn sidebar_folder_tree_opens_folders_at_any_depth() {
+    if !sealed("fuzz::moving::sidebar_folder_tree_opens_folders_at_any_depth") {
+        return;
+    }
+    let _ = TESTER.set(std::thread::current().id());
+    std::panic::set_hook(Box::new(record_panic));
+    watch_for_deadlock();
+    furnish();
+    let names = ["chain", "links", "only", "deeper", "deepest"];
+    let paths: Vec<_> = names
+        .iter()
+        .scan(home().to_path_buf(), |path, name| {
+            path.push(name);
+            Some(path.clone())
+        })
+        .collect();
+    std::fs::create_dir_all(paths.last().unwrap()).unwrap();
+    let mut app = open_with("~", |config| config.appearance.sidebar_tree = true);
+    pump_until(&mut app, "folder tree", |app| {
+        app.rt.state.folder_tree_ready
+    });
+    for (name, path) in names.iter().zip(&paths) {
+        let id = crate::actions::tree_id(path).unwrap();
+        pump_until(&mut app, "the next folder down", |app| {
+            app.rt.state.folder_tree.contains(&id)
+        });
+        app.frame(FRAMES[1]);
+        let row = app
+            .rt
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.label.as_deref() == Some(name)
+                    && element.rect[0] + element.rect[2] < SIDEBAR_EDGE
+            })
+            .unwrap_or_else(|| panic!("{name} has no row"));
+        assert_eq!(
+            app.rt.state.folder_tree.is_branch(&id),
+            path != paths.last().unwrap()
+        );
+        app.rt.click(&row.path);
+        app.frame(FRAMES[1]);
+    }
+}
+
+#[test]
+fn a_folder_sorted_by_size_opens_at_its_top() {
+    if !sealed("fuzz::moving::a_folder_sorted_by_size_opens_at_its_top") {
+        return;
+    }
+    let _ = TESTER.set(std::thread::current().id());
+    std::panic::set_hook(Box::new(record_panic));
+    watch_for_deadlock();
+    furnish();
+    let sized = home().join("sized");
+    let folders = 80;
+    for n in 0..folders {
+        std::fs::create_dir_all(sized.join(format!("d{n:03}"))).unwrap();
+    }
+    let mut app = open_with("~", |config| {
+        config.views.view_mode = tally_core::config::ViewMode::List;
+        config.views.sort_by = tally_core::entry::SortKey::Size;
+        config.views.sort_descending = true;
+        config.views.calculate_folder_sizes = false;
+        config.appearance.reduce_animations = true;
+    });
+    app.rt
+        .update(|s, _| s.navigate(Location::local(sized.clone())));
+    pump_until(&mut app, "the sized folder", |app| {
+        let pane = app.rt.state.pane();
+        pane.entries.len() == folders && !pane.loading && !pane.filling()
+    });
+    for n in 0..folders {
+        let s = &app.rt.state;
+        s.services.push(
+            s.id,
+            crate::services::Event::FolderSize {
+                path: sized.join(format!("d{n:03}")),
+                size: Some(9),
+                items: Some(9),
+            },
+        );
+        app.frame(FRAMES[1]);
+    }
+    let scroll = format!("{}-scroll", app.rt.state.pane().scroll_key_for());
+    assert_eq!(app.rt.scroll_offset_f64(&scroll), Some((0.0, 0.0)));
+}
+
+#[test]
 fn restoring_a_window_drops_stale_inline_edits() {
     let Some(mut app) = enter_probe("fuzz::moving::restoring_a_window_drops_stale_inline_edits")
     else {

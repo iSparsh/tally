@@ -1808,7 +1808,46 @@ pub fn interrupted_report(error: &anyhow::Error) -> Option<&OpReport> {
 #[derive(Default)]
 struct TempArea {
     root: Option<PathBuf>,
-    depths: HashMap<PathBuf, u32>,
+    opened: HashMap<PathBuf, ArchiveLocation>,
+}
+
+impl TempArea {
+    fn depth(&self, source: &Path) -> u32 {
+        std::iter::successors(self.opened.get(source), |outer| {
+            self.opened.get(&outer.source)
+        })
+        .count() as u32
+    }
+}
+
+pub fn opened_from(source: &Path) -> Option<ArchiveLocation> {
+    let area = temp_area().lock().unwrap_or_else(PoisonError::into_inner);
+    area.opened.get(source).cloned()
+}
+
+pub fn shown_path(path: &Path) -> PathBuf {
+    let area = temp_area().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut shown = path.to_path_buf();
+    while let Some((source, outer)) = shown
+        .ancestors()
+        .find_map(|source| area.opened.get_key_value(source))
+    {
+        let mut path = outer.source.clone();
+        path.extend(&outer.inner);
+        path.extend(source.file_name());
+        path.extend(shown.strip_prefix(source).ok());
+        shown = path;
+    }
+    shown
+}
+
+pub fn folder_beside(source: &Path) -> PathBuf {
+    let area = temp_area().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut source = source;
+    while let Some(outer) = area.opened.get(source) {
+        source = &outer.source;
+    }
+    source.parent().unwrap_or(Path::new("/")).to_path_buf()
 }
 
 static TEMP: OnceLock<Mutex<TempArea>> = OnceLock::new();
@@ -1836,7 +1875,7 @@ fn temp_root(area: &mut TempArea) -> Result<PathBuf> {
 
 pub fn cleanup_temp() {
     let mut area = temp_area().lock().unwrap_or_else(PoisonError::into_inner);
-    area.depths.clear();
+    area.opened.clear();
     if let Some(root) = area.root.take() {
         let _ = fs::remove_dir_all(root);
     }
@@ -1854,17 +1893,14 @@ pub fn extract_member_to_temp(
         bail!("that member is a folder");
     }
     let relative = safe_relative(&member.path)?;
-    let (dir, depth) = {
+    let dir = {
         let mut area = temp_area().lock().unwrap_or_else(PoisonError::into_inner);
-        let depth = area.depths.get(&location.source).copied().unwrap_or(0) + 1;
+        let depth = area.depth(&location.source) + 1;
         if depth > NESTED_ARCHIVE_DEPTH {
             bail!("these archives are nested too deeply to open");
         }
         let root = temp_root(&mut area)?;
-        (
-            crate::safe_fs::create_private_dir(&root, TEMP_MEMBER_PREFIX)?,
-            depth,
-        )
+        crate::safe_fs::create_private_dir(&root, TEMP_MEMBER_PREFIX)?
     };
     let limits = ExtractLimits {
         bytes: TEMP_MEMBER_MAX_BYTES,
@@ -1889,8 +1925,8 @@ pub fn extract_member_to_temp(
     temp_area()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .depths
-        .insert(dest.clone(), depth);
+        .opened
+        .insert(dest.clone(), location.clone());
     Ok(dest)
 }
 
@@ -3030,6 +3066,22 @@ mod hostile_tests {
         };
         let path = extract_member_to_temp(&location, "a.txt", None).unwrap();
         assert!(path.exists());
+        let nested = crate::Location::Archive(ArchiveLocation {
+            source: path.clone(),
+            inner: Vec::new(),
+        });
+        let outer = crate::Location::Archive(location.clone());
+        assert_eq!(nested.parent(), Some(outer.clone()));
+        let crumbs = nested.breadcrumbs();
+        assert_eq!(crumbs.last().unwrap(), &("a.txt".into(), nested));
+        assert_eq!(crumbs[..crumbs.len() - 1], outer.breadcrumbs());
+        assert_eq!(folder_beside(&path), s.archive.parent().unwrap());
+        let mut shown = s.archive.clone();
+        shown.extend(&location.inner);
+        assert_eq!(
+            shown_path(&path.join("deep/b.txt")),
+            shown.join("a.txt/deep/b.txt")
+        );
         cleanup_temp();
         assert!(!path.exists());
     }

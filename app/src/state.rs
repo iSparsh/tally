@@ -1785,6 +1785,7 @@ pub struct Ui {
     pub places: Arc<Vec<(String, PathBuf)>>,
     pub folder_tree: TreeModel<FileNode<()>>,
     pub folder_tree_ready: bool,
+    pub folder_tree_run: u64,
     pub open_with_apps: Vec<tally_core::xdg::AppEntry>,
     pub open_with_default: Option<String>,
     pub open_with_filter: TextEdit,
@@ -1946,6 +1947,7 @@ impl Ui {
             places: Default::default(),
             folder_tree: rune_kit::FileTree::new().build(Vec::<(String, ())>::new()),
             folder_tree_ready: false,
+            folder_tree_run: 0,
             open_with_apps: Vec::new(),
             open_with_default: None,
             open_with_filter: TextEdit::new(""),
@@ -2193,6 +2195,11 @@ impl Ui {
             return;
         }
         let location = pane.location.clone();
+        if let Location::Archive(archive) = &location
+            && tally_core::archive::opened_from(&archive.source).is_some()
+        {
+            return;
+        }
         let limit = self.services.config().advanced.recent_locations;
         self.services
             .state

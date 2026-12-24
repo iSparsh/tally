@@ -141,8 +141,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let location = if pane.location.is_remote() {
         pane.location.uri()
     } else {
-        entry
-            .path()
+        tally_core::archive::shown_path(&entry.path())
             .parent()
             .map(|p| p.display().to_string())
             .unwrap_or_default()
