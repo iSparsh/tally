@@ -184,19 +184,39 @@ fn update_facts(path: &Path, stamp: Stamp, f: impl FnOnce(&mut Facts)) {
 pub fn request_preview(ui: &mut Ui) {
     let Some(glance) = &ui.glance else { return };
     let entry = glance.entry.clone();
+    let path = entry.path().to_path_buf();
     ui.services.offload(
         ui.id,
         move || {
-            entry.read_details();
-            let mime = tally_core::xdg::detect_mime(&entry.path());
-            (entry, mime)
+            let computed = crate::services::guarded(move || {
+                entry.read_details();
+                let mime = tally_core::xdg::detect_mime(&entry.path());
+                (entry, mime)
+            });
+            (path, computed)
         },
-        |ui, _, (entry, mime)| {
-            if let Some(glance) = &mut ui.glance
-                && glance.entry.path() == entry.path()
+        |ui, _, (path, computed)| {
+            if !ui
+                .glance
+                .as_ref()
+                .is_some_and(|glance| glance.entry.path() == path.as_path())
             {
-                glance.entry = entry.clone();
-                show_preview(ui, entry, &mime);
+                return;
+            }
+            match computed {
+                Ok((entry, mime)) => {
+                    if let Some(glance) = &mut ui.glance {
+                        glance.entry = entry.clone();
+                    }
+                    show_preview(ui, entry, &mime);
+                }
+                Err(error) => {
+                    if let Some(glance) = &mut ui.glance
+                        && matches!(glance.content, GlanceContent::Loading)
+                    {
+                        glance.content = GlanceContent::Error(error);
+                    }
+                }
             }
         },
     );
