@@ -165,8 +165,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let mut all = changes.events.is_full();
     let mut pins = false;
     let mut recents = false;
-    let mut tree_changed = false;
-    let home = dirs::home_dir();
+    let mut moved = Vec::new();
     for result in changes.events.try_iter().take(LIMIT) {
         let Ok(event) = result else {
             all = true;
@@ -183,12 +182,8 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             if rearm && paths.contains(&path) {
                 replaced.insert(path.clone());
             }
-            if rearm
-                && s.folder_tree_ready
-                && home.as_ref().is_some_and(|home| path.starts_with(home))
-                && (s.folder_tree.contains(&crate::actions::tree_id(&path)) || path.is_dir())
-            {
-                tree_changed = true;
+            if rearm && s.folder_tree_ready {
+                moved.push(path.clone());
             }
             pins |= path == bookmarks;
             recents |= path == recent;
@@ -219,9 +214,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             stale.push(id);
         }
     }
-    if tree_changed {
-        crate::actions::refresh_folder_tree(s);
-    }
+    crate::actions::refresh_folder_tree(s, moved);
     let config = s.services.config();
     for id in &stale {
         s.start_pane_listing(*id, &config);

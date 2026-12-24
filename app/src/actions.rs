@@ -1189,7 +1189,6 @@ pub fn run_search(ui: &mut Ui) {
         pane.query = query.clone();
         pane.filter = (!query.is_empty()).then_some(query);
         pane.clear_search_state();
-        pane.retain_filter();
         if interrupted {
             ui.start_pane_listing(pane_id, &ui.services.config());
         }
@@ -1303,34 +1302,44 @@ pub fn ensure_folder_tree(ui: &mut Ui) {
     );
 }
 
-pub fn refresh_folder_tree(ui: &mut Ui) {
+pub fn refresh_folder_tree(ui: &mut Ui, touched: Vec<PathBuf>) {
     if !ui.folder_tree_ready || !ui.services.config().appearance.sidebar_tree {
         return;
     }
     let Some(home) = dirs::home_dir() else { return };
-    let old = &ui.folder_tree;
-    let expanded: Vec<String> = tree_ids(old)
+    let touched: Vec<PathBuf> = touched
         .into_iter()
-        .filter(|id| old.is_expanded(id))
+        .filter(|path| path.starts_with(&home))
         .collect();
-    let selected: Vec<String> = old.selected().map(str::to_owned).collect();
-    let cursor = old.cursor().map(str::to_owned);
-    let current = ui.pane().location.native_path().map(tree_id);
+    if touched.is_empty() {
+        return;
+    }
+    let known = touched
+        .iter()
+        .any(|path| ui.folder_tree.contains(&tree_id(path)));
     ui.services.offload(
         ui.id,
-        move || folder_tree(&home),
-        move |ui, _, mut tree| {
-            for id in &expanded {
+        move || (known || touched.iter().any(|path| path.is_dir())).then(|| folder_tree(&home)),
+        |ui, _, tree| {
+            let Some(mut tree) = tree else { return };
+            let old = &ui.folder_tree;
+            for id in tree_ids(old).iter().filter(|id| old.is_expanded(id)) {
                 if tree.contains(id) {
                     tree.set_expanded(id, true);
                 }
             }
+            let current = ui.pane().location.native_path().map(tree_id);
             if let Some(current) = &current
                 && tree.contains(current)
             {
                 tree.expand_to(current);
             }
-            if let Some(id) = cursor.or_else(|| selected.first().cloned()).or(current)
+            let selected = old
+                .cursor()
+                .or_else(|| old.selected().next())
+                .map(str::to_owned)
+                .or(current);
+            if let Some(id) = selected
                 && tree.contains(&id)
             {
                 tree.select(&id);

@@ -25,6 +25,8 @@ const PREVIEW_DRAWER_CLOSE_SIZE: f32 = 28.0;
 const PREVIEW_DRAWER_WIDTH: f32 = 320.0;
 pub(crate) const PREVIEW_MIN_WIDTH: f32 = 208.0;
 pub(crate) const PREVIEW_MAX_WIDTH: f32 = 800.0;
+pub(crate) const SPLIT_MIN: f32 = 0.2;
+pub(crate) const SPLIT_MAX: f32 = 0.8;
 pub(crate) const SIDEBAR_MIN: f32 = 160.0;
 pub(crate) const SIDEBAR_MAX: f32 = 400.0;
 const SETTINGS_PANEL: [f32; 2] = [1040.0, 800.0];
@@ -536,7 +538,7 @@ fn tab_panes(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .handle_size(SPLIT_HANDLE)
         .divider_color(k.c.bg_deep)
         .active_color(k.c.border_focus)
-        .on_change(|s: &mut Ui, ratio| s.tab_mut().split_ratio = ratio.clamp(0.2, 0.8))
+        .on_change(|s: &mut Ui, ratio| s.tab_mut().split_ratio = ratio.clamp(SPLIT_MIN, SPLIT_MAX))
         .build(k);
     crate::tabs::panes_area(split)
 }

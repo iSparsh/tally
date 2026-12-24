@@ -799,65 +799,43 @@ impl Pane {
         discard(std::mem::replace(&mut self.shown, Arc::new(shown)));
         self.stale = false;
         self.arranging = None;
-        self.retain_visible(|_| true);
+        self.retain_shown();
         self.sync_column();
     }
 
-    fn retain_visible(&mut self, visible: impl Fn(&Entry) -> bool) {
-        let ordered: Vec<usize> = self
-            .shown
-            .order
-            .iter()
-            .copied()
-            .filter(|&index| self.entries.get(index).is_some_and(&visible))
-            .collect();
-        let allowed: HashSet<usize> = ordered.iter().copied().collect();
-        let mut next = Selection::on(&self.entries);
-        if !self.selection.is_empty() {
-            let previous = std::mem::replace(&mut self.selection, Selection::on(&self.entries));
-            if previous.based_on(&self.entries) {
-                for index in previous.indices() {
-                    if allowed.contains(&index) {
-                        next.mark(index);
-                    }
-                }
-            } else {
-                for path in previous.iter() {
-                    if let Some(index) = self.entries.position(&path)
-                        && allowed.contains(&index)
-                    {
-                        next.mark(index);
-                    }
-                }
-            }
-            if previous.len() > IN_PLACE {
-                discard(previous);
-            }
+    pub fn is_shown(&self, path: &Path) -> bool {
+        self.entries
+            .position(path)
+            .is_some_and(|index| self.shown.row_of(index).is_some())
+    }
+
+    fn retain_shown(&mut self) {
+        if self.selection.len() <= IN_PLACE {
+            self.selection.rebase(&self.entries);
+            self.selection.drop_missing();
         }
-        self.selection = next;
-        let in_visible = |pane: &Pane, path: &PathBuf| {
-            pane.entries
-                .position(path)
-                .is_some_and(|index| allowed.contains(&index))
-        };
-        let cursor_hidden = self
+        if self.selection.based_on(&self.entries) {
+            let hidden: Vec<usize> = self
+                .selection
+                .indices()
+                .filter(|&index| self.shown.row_of(index).is_none())
+                .collect();
+            hidden
+                .into_iter()
+                .for_each(|index| self.selection.unmark(index));
+        }
+        if self
             .cursor
             .as_ref()
-            .is_some_and(|path| !in_visible(self, path));
-        if cursor_hidden {
-            let replacement = ordered
-                .iter()
-                .filter_map(|&index| self.entries.get(index))
-                .map(Entry::path)
-                .find(|path| self.selection.contains(path))
-                .or_else(|| {
-                    ordered
-                        .first()
-                        .and_then(|&index| self.entries.get(index))
-                        .map(Entry::path)
-                });
-            self.cursor = replacement.clone();
-            self.anchor = replacement;
+            .is_some_and(|path| !self.is_shown(path))
+        {
+            self.cursor = self
+                .selection
+                .indices()
+                .min_by_key(|&index| self.shown.row_of(index))
+                .map(|index| self.entries[index].path())
+                .or_else(|| self.first_path());
+            self.anchor = self.cursor.clone();
             if self.selection.is_empty()
                 && let Some(cursor) = self.cursor.clone()
             {
@@ -866,22 +844,10 @@ impl Pane {
         } else if self
             .anchor
             .as_ref()
-            .is_some_and(|path| !in_visible(self, path))
+            .is_some_and(|path| !self.is_shown(path))
         {
             self.anchor = self.cursor.clone();
         }
-    }
-
-    fn retain_shown(&mut self) {
-        self.retain_visible(|_| true);
-    }
-
-    pub fn retain_filter(&mut self) {
-        let Some(filter) = self.filter.clone() else {
-            return;
-        };
-        let needle = filter.to_lowercase();
-        self.retain_visible(|entry| entry.name.to_lowercase().contains(&needle));
     }
 
     #[cfg(test)]
@@ -2177,6 +2143,7 @@ impl Ui {
                             pane.settling = None;
                             if pane.selection.revision() == revision {
                                 discard(std::mem::replace(&mut pane.selection, selection));
+                                pane.retain_shown();
                             }
                         }
                     },
@@ -2529,7 +2496,10 @@ impl Ui {
             let mut tab = Tab {
                 panes,
                 active: tab_def.active_pane,
-                split_ratio: tab_def.split.unwrap_or(0.5).clamp(0.2, 0.8),
+                split_ratio: tab_def
+                    .split
+                    .unwrap_or(0.5)
+                    .clamp(crate::view::SPLIT_MIN, crate::view::SPLIT_MAX),
             };
             tab.active = tab.active.min(tab.panes.len() - 1);
             tabs.push(tab);

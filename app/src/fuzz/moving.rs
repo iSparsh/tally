@@ -13,6 +13,8 @@ use tally_core::state::State;
 use super::*;
 use crate::state::{DropSite, SpringTarget, Ui};
 
+const LARGE: usize = 3000;
+
 fn ctrl() -> Mods {
     Mods {
         ctrl: true,
@@ -92,13 +94,6 @@ fn probe_folder() {
     }
 }
 
-fn moving_panic(info: &std::panic::PanicHookInfo<'_>) {
-    if info.to_string().contains(PAINT_CHECK) {
-        std::process::exit(0);
-    }
-    record_panic(info);
-}
-
 static SEAL: Mutex<()> = Mutex::new(());
 
 fn sealed(name: &str) -> bool {
@@ -111,7 +106,7 @@ fn enter_probe(name: &str) -> Option<App> {
         return None;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(moving_panic));
+    std::panic::set_hook(Box::new(record_panic));
     watch_for_deadlock();
     furnish();
     probe_folder();
@@ -273,7 +268,7 @@ fn check_moving(app: &App, act: &str) {
             "{act}: tab {tab_index} split ratio is not finite"
         );
         prop_assert!(
-            (0.2..=0.8).contains(&tab.split_ratio),
+            (crate::view::SPLIT_MIN..=crate::view::SPLIT_MAX).contains(&tab.split_ratio),
             "{act}: tab {tab_index} split ratio {} is outside its usable range",
             tab.split_ratio
         );
@@ -408,12 +403,13 @@ fn check_moving(app: &App, act: &str) {
         );
     }
     prop_assert!(
-        (160.0..=400.0).contains(&ui.sidebar_width),
+        (crate::view::SIDEBAR_MIN..=crate::view::SIDEBAR_MAX).contains(&ui.sidebar_width),
         "{act}: sidebar width {} is outside its usable range",
         ui.sidebar_width
     );
     prop_assert!(
-        (208.0..=800.0).contains(&ui.preview_width),
+        (crate::view::PREVIEW_MIN_WIDTH..=crate::view::PREVIEW_MAX_WIDTH)
+            .contains(&ui.preview_width),
         "{act}: preview width {} is outside its usable range",
         ui.preview_width
     );
@@ -433,7 +429,7 @@ fn moving_session(cx: &mut PropCx<'_>, dark: bool, kind: u8, start: u8, acts: Ve
     check_moving(&app, "start");
     for (at, act) in acts.iter().enumerate() {
         let what = format!("step {at} {act:?}");
-        let began = Instant::now();
+        let (began, waited) = (Instant::now(), queued());
         *STEP.lock().unwrap() = Some((began, what.clone()));
         let done = catch_unwind(AssertUnwindSafe(|| {
             moving_act(&mut app, act);
@@ -442,18 +438,10 @@ fn moving_session(cx: &mut PropCx<'_>, dark: bool, kind: u8, start: u8, acts: Ve
         }));
         *STEP.lock().unwrap() = None;
         if let Err(cause) = done {
-            let text = cause.downcast_ref::<String>();
-            if text.is_some_and(|text| text.contains(PAINT_CHECK)) {
-                cx.collect("stopped by the paint check");
-                return;
-            }
             resume_unwind(cause);
         }
-        prop_assert!(
-            began.elapsed() < SLOWEST_STEP,
-            "too slow: {what} took {:?}",
-            began.elapsed()
-        );
+        let took = began.elapsed().saturating_sub(queued() - waited);
+        prop_assert!(took < SLOWEST_STEP, "too slow: {what} took {took:?}");
         check_moving(&app, &what);
         if app.rt.quitted() {
             break;
@@ -500,6 +488,34 @@ fn filtering_keeps_selection_and_cursor_on_shown_items() {
     if let Some(cursor) = &app.rt.state.pane().cursor {
         assert!(shown.contains(cursor), "cursor hidden: {cursor:?}");
     }
+}
+
+#[test]
+fn filtering_a_large_folder_keeps_selection_on_shown_items() {
+    let Some(mut app) =
+        enter_probe("fuzz::moving::filtering_a_large_folder_keeps_selection_on_shown_items")
+    else {
+        return;
+    };
+    let folder = home().join("large");
+    std::fs::create_dir_all(&folder).unwrap();
+    for index in 0..LARGE {
+        put(&folder.join(format!("{index:05}.txt")), b"");
+    }
+    let settled = |app: &App| {
+        let pane = app.rt.state.pane();
+        !pane.loading && !pane.filling() && pane.shown.follows(&pane.how())
+    };
+    app.rt.state.navigate(Location::local(folder));
+    pump_until(&mut app, "large listing", settled);
+    press(&mut app, Key::Command('a'), ctrl());
+    assert_eq!(app.rt.state.pane().selection.len(), LARGE);
+    app.rt.state.search_edit.replace_text("0001");
+    crate::actions::set_search_scope(&mut app.rt.state, tally_core::config::TypingMode::Filter);
+    pump_until(&mut app, "large filter", settled);
+    let (selected, shown) = selected_and_shown(&app, 0);
+    assert!(!shown.is_empty() && shown.len() < LARGE);
+    assert_eq!(selected, shown);
 }
 
 #[test]
@@ -644,9 +660,17 @@ fn restoring_an_extreme_split_keeps_it_usable() {
             && app.rt.state.tab().panes.iter().all(|pane| !pane.loading)
     });
     let ratio = app.rt.state.tab().split_ratio;
-    assert!((0.2..=0.8).contains(&ratio), "split ratio {ratio}");
-    assert!((160.0..=400.0).contains(&app.rt.state.sidebar_width));
-    assert!((208.0..=800.0).contains(&app.rt.state.preview_width));
+    assert!(
+        (crate::view::SPLIT_MIN..=crate::view::SPLIT_MAX).contains(&ratio),
+        "split ratio {ratio}"
+    );
+    assert!(
+        (crate::view::SIDEBAR_MIN..=crate::view::SIDEBAR_MAX).contains(&app.rt.state.sidebar_width)
+    );
+    assert!(
+        (crate::view::PREVIEW_MIN_WIDTH..=crate::view::PREVIEW_MAX_WIDTH)
+            .contains(&app.rt.state.preview_width)
+    );
     for element in app.rt.elements() {
         if element.role == "option" {
             assert!(element.rect[2] > 0.0 && element.rect[3] > 0.0);
@@ -711,7 +735,7 @@ fn accept_then_click_in_a_save_chooser_does_not_panic() {
         return;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(moving_panic));
+    std::panic::set_hook(Box::new(record_panic));
     watch_for_deadlock();
     furnish();
     reset_services();
@@ -798,7 +822,7 @@ fn sidebar_places_and_bookmarks_navigate_and_select_the_file() {
         return;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(moving_panic));
+    std::panic::set_hook(Box::new(record_panic));
     watch_for_deadlock();
     furnish();
     let mut app = open_at("~");
@@ -1107,7 +1131,7 @@ fn sidebar_folder_tree_picks_up_a_new_folder_from_disk() {
         return;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(moving_panic));
+    std::panic::set_hook(Box::new(record_panic));
     watch_for_deadlock();
     furnish();
     let tree = home().join("tree");
@@ -1195,7 +1219,7 @@ fn filter_field_follows_the_active_split_pane() {
         return;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(moving_panic));
+    std::panic::set_hook(Box::new(record_panic));
     watch_for_deadlock();
     furnish();
     probe_folder();
@@ -1258,7 +1282,7 @@ fn moving_around_the_window_keeps_state_consistent() {
         return;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(moving_panic));
+    std::panic::set_hook(Box::new(record_panic));
     watch_for_deadlock();
     property(
         (
@@ -1270,7 +1294,6 @@ fn moving_around_the_window_keeps_state_consistent() {
         |cx, (dark, kind, start, acts)| moving_session(cx, dark, kind, start, acts),
     )
     .id("moving-window-consistent")
-    .seed(SEED)
     .runs(12)
     .failure_dir("none")
     .check();

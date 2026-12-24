@@ -923,14 +923,14 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .or_else(|| args.as_str().map(|s| vec![s.to_owned()]))
                 .unwrap_or_default();
             let pane = s.pane_mut();
+            if pane.loading && pane.search.is_none() {
+                pane.pending_selection = paths.iter().map(PathBuf::from).collect();
+                return Ok(serde_json::json!({ "selected": paths.len() }));
+            }
             let visible: Vec<PathBuf> = paths
                 .iter()
                 .map(PathBuf::from)
-                .filter(|path| {
-                    pane.entries
-                        .position(path)
-                        .is_some_and(|index| pane.shown.row_of(index).is_some())
-                })
+                .filter(|path| pane.is_shown(path))
                 .collect();
             pane.selection = crate::selection::Selection::on(&pane.entries);
             for path in &visible {

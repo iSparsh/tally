@@ -21,7 +21,6 @@ use crate::state::Ui;
 
 mod moving;
 
-const PAINT_CHECK: &str = "clean span ";
 const SEALED: &str = "TALLY_FUZZ_SEALED";
 const TRACE: &str = "TALLY_FUZZ_TRACE";
 const CELL: &str = "/tmp/cell";
@@ -703,11 +702,6 @@ fn session(cx: &mut PropCx<'_>, dark: bool, kind: u8, start: u8, acts: Vec<Act>)
         }));
         *STEP.lock().unwrap() = None;
         if let Err(cause) = done {
-            let text = cause.downcast_ref::<String>();
-            if text.is_some_and(|text| text.contains(PAINT_CHECK)) {
-                cx.collect("stopped by the paint check");
-                return;
-            }
             resume_unwind(cause);
         }
         let took = began.elapsed().saturating_sub(queued() - waited);
