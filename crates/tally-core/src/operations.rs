@@ -3160,11 +3160,27 @@ impl HistoryAction {
                 ctx,
                 |path| Ok(fs::remove_dir(path)?),
             )),
-            HistoryAction::CreateFile { paths, .. } => Ok(unmake_each(
+            HistoryAction::CreateFile {
+                paths,
+                contents,
+                made,
+            } => Ok(unmake_each(
                 "Undo Create",
                 paths.iter().rev(),
                 ctx,
                 |path| {
+                    match fs::symlink_metadata(path) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                        Err(e) => return Err(e.into()),
+                        Ok(meta) => {
+                            anyhow::ensure!(meta.is_file(), "the file has changed");
+                            anyhow::ensure!(
+                                meta.modified().ok() == Some(*made)
+                                    && fs::read(path)? == contents.as_ref(),
+                                "the file has changed"
+                            );
+                        }
+                    }
                     let about = |item: &TrashItem| {
                         ctx.expect(path, (Some(path), &item.trashed_path), OpReport::one())
                     };
