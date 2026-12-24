@@ -731,7 +731,10 @@ mod rich {
             }
             for round in 0..2 {
                 for index in (0..history.len()).rev() {
-                    history[index] = replay(history[index].clone(), true, "undo");
+                    let before = history[index].clone();
+                    let done = replay(before.clone(), true, "undo");
+                    HistoryAction::follow_trash(&mut history[..index], &before, &done, true);
+                    history[index] = done;
                     same(
                         &root,
                         &states[index],
@@ -739,7 +742,12 @@ mod rich {
                     );
                 }
                 for index in 0..history.len() {
-                    history[index] = replay(history[index].clone(), false, "redo");
+                    let before = history[index].clone();
+                    let done = replay(before.clone(), false, "redo");
+                    history[index + 1..].reverse();
+                    HistoryAction::follow_trash(&mut history[index + 1..], &before, &done, false);
+                    history[index + 1..].reverse();
+                    history[index] = done;
                     same(
                         &root,
                         &states[index + 1],

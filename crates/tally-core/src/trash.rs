@@ -558,7 +558,7 @@ pub fn restore_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
         trashed: trashed.as_path(),
         volume: item.volume_device,
         verify: None,
-        wanted: Some(&item.original_path),
+        wanted: Some(item),
     });
     restore_each("Undo Move to Trash", items, ctx)
 }
@@ -567,7 +567,7 @@ struct Job<'a> {
     trashed: &'a Path,
     volume: Option<u64>,
     verify: Option<&'a DeleteTarget>,
-    wanted: Option<&'a Path>,
+    wanted: Option<&'a TrashItem>,
 }
 
 fn resolve_trashed(item: &TrashItem) -> PathBuf {
@@ -654,11 +654,19 @@ fn restore_each<'a>(
             .verify
             .map_or(Ok(()), DeleteTarget::verify)
             .and_then(|()| plan_restore(trashed, job.volume))
-            .map(|mut plan| {
+            .and_then(|mut plan| {
                 if let Some(wanted) = job.wanted {
-                    plan.target = wanted.to_owned();
+                    let known = wanted
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.same_object(trashed));
+                    anyhow::ensure!(
+                        known || plan.target == wanted.original_path,
+                        "another item has taken its place in the Trash"
+                    );
+                    plan.target.clone_from(&wanted.original_path);
                 }
-                plan
+                Ok(plan)
             })
             .and_then(|plan| restore_one(&plan, ctx));
         match restored {

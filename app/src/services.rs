@@ -2189,8 +2189,13 @@ impl Services {
         }
         if let Operation::History { action, direction } = operation {
             let undo = direction == HistoryDirection::Undo;
+            let before = action.clone();
             let (done, retry) = action.reconciled(undo, &report);
             let mut h = self.history.lock();
+            if let Some(done) = &done {
+                let waiting = if undo { &mut h.undo } else { &mut h.redo };
+                HistoryAction::follow_trash(waiting, &before, done, undo);
+            }
             if undo {
                 h.redo.extend(done);
                 h.undo.extend(retry);

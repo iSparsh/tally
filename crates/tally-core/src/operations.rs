@@ -568,6 +568,13 @@ impl CopyRecord {
         })
     }
 
+    fn same_file(&self, other: &Self) -> bool {
+        match (&self.witness, &other.witness) {
+            (Some(a), Some(b)) => (a.device, a.inode) == (b.device, b.inode),
+            _ => true,
+        }
+    }
+
     pub(crate) fn at(&self, destination: &Path) -> Self {
         Self {
             destination: destination.to_path_buf(),
@@ -2967,6 +2974,43 @@ impl HistoryAction {
             HistoryAction::CreateDir { .. } => "Create Folder",
             HistoryAction::CreateFile { .. } => "Create File",
             HistoryAction::Link { .. } => "Create Link",
+        }
+    }
+
+    pub fn follow_trash(waiting: &mut [Self], before: &Self, done: &Self, undo: bool) {
+        let (old, new) = match (before, done) {
+            (Self::Restore { items: old }, Self::Restore { items: new }) if undo => (old, new),
+            (Self::Trash { items: old }, Self::Trash { items: new }) if !undo => (old, new),
+            _ => return,
+        };
+        for new in new {
+            let Some(old) = old
+                .iter()
+                .find(|old| old.original_path == new.original_path)
+            else {
+                continue;
+            };
+            let next = waiting
+                .iter_mut()
+                .rev()
+                .filter_map(|action| match action {
+                    Self::Trash { items } if undo => Some(items),
+                    Self::Restore { items } if !undo => Some(items),
+                    _ => None,
+                })
+                .flatten()
+                .find(|item| {
+                    let same = match (&item.receipt, &old.receipt) {
+                        (Some(a), Some(b)) => a.same_file(b),
+                        _ => true,
+                    };
+                    same && item.trashed_path == old.trashed_path
+                });
+            if let Some(next) = next {
+                next.trashed_path.clone_from(&new.trashed_path);
+                next.info_path.clone_from(&new.info_path);
+                next.receipt.clone_from(&new.receipt);
+            }
         }
     }
 
