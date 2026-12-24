@@ -2756,6 +2756,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_missing_trash_offers_to_delete_only_what_stayed() {
+        crate::isolated_test::run(
+            "keys::tests::a_missing_trash_offers_to_delete_only_what_stayed",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                let (moved, stayed) = (f.path("a.txt"), f.path("b.txt"));
+                let report = tally_core::operations::OpReport {
+                    failed: vec![(stayed.clone(), "no Trash".into())],
+                    no_trash: vec![
+                        tally_core::operations::DeleteTarget::local(stayed.clone()).unwrap(),
+                    ],
+                    ..Default::default()
+                };
+                f.set(|s| assert!(crate::actions::offer_delete(s, &report)));
+                until(&mut f, |s| s.dialog.is_some());
+                f.assert_return_never_confirms("Delete Permanently", |s| {
+                    matches!(s.dialog, Some(Dialog::ConfirmDelete { .. })) && stayed.exists()
+                });
+                f.set(crate::actions::confirm_delete);
+                until(&mut f, |s| !s.services.working());
+                assert!(!stayed.exists() && moved.exists());
+            },
+        );
+    }
+
+    #[test]
     fn a_file_renamed_in_recent_stays_there() {
         crate::isolated_test::run("keys::tests::a_file_renamed_in_recent_stays_there", || {
             let mut f = Fixture::new(&["a.txt", "b.txt"]);

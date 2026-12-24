@@ -89,6 +89,16 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         handle_event(s, event, tx, &mut sizes);
     }
     if s.dialog.is_none()
+        && let Some(targets) = s.untrashable.pop_front()
+    {
+        s.dialog = Some(Dialog::ConfirmDelete {
+            targets,
+            in_trash: false,
+            no_trash: true,
+        });
+        changed = true;
+    }
+    if s.dialog.is_none()
         && let Some((action, wrong)) = s.locked.pop_front()
     {
         s.dialog = Some(Dialog::Password {
@@ -778,7 +788,8 @@ fn handle_event(
                         pane.renamed.clear();
                     }
                 }
-                if failed {
+                let offered = actions::offer_delete(s, &report);
+                if failed && !offered {
                     actions::error_for_op(s, id, &label, &report);
                 }
                 actions::history_done(s, id, !failed && !report.cancelled);

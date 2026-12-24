@@ -698,11 +698,26 @@ fn ask_to_delete(ui: &mut Ui) {
     if !targets.is_empty() {
         let in_trash = pane.location.is_trash();
         if ui.services.config().general.confirm_permanent_deletion {
-            ui.dialog = Some(Dialog::ConfirmDelete { targets, in_trash });
+            ui.dialog = Some(Dialog::ConfirmDelete {
+                targets,
+                in_trash,
+                no_trash: false,
+            });
         } else {
             delete_for_good(ui, targets, in_trash);
         }
     }
+}
+
+pub fn offer_delete(ui: &mut Ui, report: &tally_core::operations::OpReport) -> bool {
+    if report.cancelled || report.no_trash.is_empty() {
+        return false;
+    }
+    ui.untrashable.push_back(report.no_trash.clone());
+    report
+        .failed
+        .iter()
+        .all(|(path, _)| report.no_trash.iter().any(|item| item.path == *path))
 }
 
 pub fn copy_selection_tx(ui: &mut Ui, cut: bool, tx: &mut Tx) {
@@ -1984,7 +1999,10 @@ pub fn confirm_delete(ui: &mut Ui) {
     if !matches!(ui.dialog, Some(Dialog::ConfirmDelete { .. })) {
         return;
     }
-    if let Some(Dialog::ConfirmDelete { targets, in_trash }) = ui.dialog.take() {
+    if let Some(Dialog::ConfirmDelete {
+        targets, in_trash, ..
+    }) = ui.dialog.take()
+    {
         delete_for_good(ui, targets, in_trash);
     }
 }

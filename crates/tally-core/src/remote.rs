@@ -69,15 +69,18 @@ impl Version {
         }
     }
 
-    pub(crate) fn verify(&self, path: &std::path::Path) -> Result<()> {
-        let file = crate::operations::gio_file(path);
-        let info = file.query_info(
+    pub(crate) fn of(path: &std::path::Path) -> Result<Self> {
+        let info = crate::operations::gio_file(path).query_info(
             ATTRIBUTES,
             gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
             gio::Cancellable::NONE,
         )?;
+        Ok(Self::from_info(&info))
+    }
+
+    pub(crate) fn verify(&self, path: &std::path::Path) -> Result<()> {
         anyhow::ensure!(
-            self == &Self::from_info(&info),
+            self == &Self::of(path)?,
             "The remote item changed. Refresh the folder and try again."
         );
         Ok(())

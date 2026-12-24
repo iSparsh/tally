@@ -40,6 +40,17 @@ impl DeleteTarget {
         })
     }
 
+    pub(crate) fn found(path: PathBuf) -> Result<Self> {
+        if !super::is_remote(&path) {
+            return Self::local(path);
+        }
+        let version = crate::remote::Version::of(&path)?;
+        Ok(Self {
+            path,
+            identity: Identity::Remote(Box::new(version)),
+        })
+    }
+
     pub fn verify(&self) -> Result<()> {
         match &self.identity {
             Identity::Remote(version) => version.verify(&self.path)?,

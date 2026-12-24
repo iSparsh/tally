@@ -704,6 +704,8 @@ pub struct OpReport {
     pub begun: Vec<(PathBuf, PathBuf)>,
     #[serde(with = "written", skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<(PathBuf, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub no_trash: Vec<DeleteTarget>,
     #[serde(with = "written", skip_serializing_if = "Vec::is_empty")]
     pub created: Vec<PathBuf>,
     #[serde(with = "written", skip_serializing_if = "Vec::is_empty")]
@@ -746,6 +748,7 @@ impl OpReport {
         self.items += part.items;
         self.bytes += part.bytes;
         self.failed.extend(part.failed);
+        self.no_trash.extend(part.no_trash);
         self.created.extend(part.created);
         self.completed.extend(part.completed);
         self.moved.extend(part.moved);

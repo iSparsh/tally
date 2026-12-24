@@ -247,17 +247,22 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let k = crate::view::kit_for(s, cx);
     match dialog {
         DialogState::BatchRename { .. } => batch_rename(s, cx, layer),
-        DialogState::ConfirmDelete { targets, .. } => {
+        DialogState::ConfirmDelete {
+            targets, no_trash, ..
+        } => {
             let summary = match targets.as_slice() {
                 [only] => file_name(&only.path),
                 many => format!("{} items", many.len()),
             };
             base("confirm-delete", "Delete Permanently", WIDTH_NARROW)
-                .child(
-                    body()
-                        .child(body_text(k, summary))
-                        .child(muted_text(k, "This can't be undone.")),
-                )
+                .child(body().child(body_text(k, summary)).child(muted_text(
+                    k,
+                    if *no_trash {
+                        "There is no Trash here. This can't be undone."
+                    } else {
+                        "This can't be undone."
+                    },
+                )))
                 .footer(confirm_footer(
                     k,
                     "Delete Permanently",

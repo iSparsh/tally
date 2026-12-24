@@ -1548,6 +1548,7 @@ pub enum Dialog {
     ConfirmDelete {
         targets: Vec<tally_core::operations::DeleteTarget>,
         in_trash: bool,
+        no_trash: bool,
     },
     EmptyTrash {
         targets: Vec<tally_core::operations::DeleteTarget>,
@@ -2067,6 +2068,7 @@ pub struct Ui {
     pub conflicts: Vec<crate::services::Question>,
     pub unfinished: Vec<tally_core::journal::Unfinished>,
     pub locked: std::collections::VecDeque<(PendingArchive, bool)>,
+    pub untrashable: std::collections::VecDeque<Vec<tally_core::operations::DeleteTarget>>,
     pub away: bool,
     pub closed: bool,
     pub tab_revealed: (usize, usize),
@@ -2246,6 +2248,7 @@ impl Ui {
             conflicts: Vec::new(),
             unfinished: Vec::new(),
             locked: Default::default(),
+            untrashable: Default::default(),
             away: false,
             closed: false,
             tab_revealed: (0, 1),
