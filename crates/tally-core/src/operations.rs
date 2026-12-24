@@ -615,6 +615,7 @@ struct Tree {
     staying: Vec<PathBuf>,
     resumed: Option<Trust>,
     exact: bool,
+    unclean: bool,
 }
 
 enum Place {
@@ -982,7 +983,7 @@ impl<'a> Transfer<'a> {
                 let _ = fs::remove_dir(folder);
             }
             if meta.is_dir() && !replace && !exact {
-                self.keep_finished(source, &target);
+                self.keep_finished(source, &target, tree.unclean);
             }
             return Err(e);
         }
@@ -993,7 +994,11 @@ impl<'a> Transfer<'a> {
         }
         let mut receipt = None;
         if !self.moving && !replace {
-            let copy = CopyRecord::capture(source, &target);
+            let copy = if tree.unclean {
+                CopyRecord::unverified(source.into(), target.clone())
+            } else {
+                CopyRecord::capture(source, &target)
+            };
             self.ctx.note(|journal| journal.copied(&copy))?;
             receipt = Some(copy);
         }
@@ -1006,10 +1011,14 @@ impl<'a> Transfer<'a> {
         self.total_items = self.report.items.saturating_add(work.items);
     }
 
-    fn keep_finished(&mut self, source: &Path, target: &Path) {
+    fn keep_finished(&mut self, source: &Path, target: &Path, unclean: bool) {
         let filled = fs::read_dir(target).is_ok_and(|mut inside| inside.next().is_some());
         if filled {
-            let copy = CopyRecord::capture(source, target);
+            let copy = if unclean {
+                CopyRecord::unverified(source.into(), target.into())
+            } else {
+                CopyRecord::capture(source, target)
+            };
             self.report.copied.push((source.into(), target.into()));
             self.report.receipts.push(copy);
             self.report.created.push(target.into());
@@ -1244,6 +1253,7 @@ impl<'a> Transfer<'a> {
                 };
                 self.ctx.part(source, part, &mut self.report);
                 tree.staying.push(source.into());
+                tree.unclean = true;
                 Ok(None)
             }
             ConflictChoice::Replace if !found.is_dir() && !source.is_dir() => {
@@ -1251,6 +1261,7 @@ impl<'a> Transfer<'a> {
             }
             ConflictChoice::KeepBoth => {
                 *target = unique_target(target, source.is_dir());
+                tree.unclean = true;
                 Ok(Some(Place::Free))
             }
             _ => bail!("cannot replace {}", target.display()),
@@ -1351,9 +1362,19 @@ impl<'a> Transfer<'a> {
             crate::safe_fs::make_writable(target)?;
         }
         tree.open.push(target.to_owned());
+        let mut names = HashSet::new();
         for child in fs::read_dir(source)? {
             let child = child?;
-            self.copy_new(&child.path(), &target.join(child.file_name()), tree, None)?;
+            let name = child.file_name();
+            names.insert(name.clone());
+            self.copy_new(&child.path(), &target.join(&name), tree, None)?;
+        }
+        if let Ok(entries) = fs::read_dir(target)
+            && entries
+                .flatten()
+                .any(|entry| !names.contains(&entry.file_name()))
+        {
+            tree.unclean = true;
         }
         tree.ancestors.remove(&(meta.dev(), meta.ino()));
         let original = fs::File::options()
