@@ -1758,6 +1758,84 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn arrows_choose_a_suggestion_in_the_path_field() {
+        let mut f = Fixture::new(&[]);
+        for name in ["alpha one", "alpha_two", "beta"] {
+            std::fs::create_dir(f.path(name)).unwrap();
+        }
+        let typed = f.path("al").display().to_string();
+        f.press_with(
+            Key::Command('l'),
+            Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        f.set(|s| s.location_edit.as_mut().unwrap().replace_text(&typed));
+        until(&mut f, |s| s.location_suggestion.is_some());
+        assert_eq!(f.rt.state.location_suggestions.len(), 2);
+        f.press(Key::Down);
+        f.press(Key::Down);
+        f.press(Key::Enter);
+        let wanted = Location::local(f.path("alpha_two"));
+        assert!(f.rt.state.location_edit.is_none());
+        assert_eq!(f.rt.state.pane().location, wanted);
+    }
+
+    #[test]
+    fn arrows_walk_the_sidebar_and_return_opens() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let before = f.rt.state.pane().location.clone();
+        let focused = |f: &Fixture| {
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.label)
+        };
+        for _ in 0..40 {
+            f.press(Key::Tab);
+            if focused(&f).as_deref() == Some("Recent") {
+                break;
+            }
+        }
+        let mut walked = Vec::new();
+        for _ in 0..3 {
+            f.press(Key::Down);
+            walked.extend(focused(&f));
+        }
+        assert_eq!(walked.first().map(String::as_str), Some("Home"));
+        walked.dedup();
+        assert_eq!(walked.len(), 3);
+        assert_eq!(f.rt.state.pane().location, before);
+        f.press(Key::Up);
+        f.press(Key::Up);
+        f.press(Key::Enter);
+        assert_eq!(f.rt.state.pane().location, Location::home());
+    }
+
+    #[test]
+    fn leaving_for_a_deleted_column_says_it_is_gone() {
+        let mut f = Fixture::new(&[]);
+        let (gone, deep) = (f.path("gone"), f.path("gone/deep"));
+        std::fs::create_dir_all(&deep).unwrap();
+        f.set(|s| {
+            crate::actions::set_view(s, tally_core::config::ViewMode::Miller);
+            s.navigate(Location::local(deep.clone()));
+        });
+        until(&mut f, |s| {
+            !s.pane().loading && s.pane().miller.iter().all(|c| !c.loading)
+        });
+        std::fs::remove_dir_all(&gone).unwrap();
+        f.set(crate::actions::refresh);
+        until(&mut f, |s| {
+            s.pane().error.is_some() && s.pane().miller.iter().all(|c| !c.loading)
+        });
+        f.press(Key::Left);
+        assert_eq!(f.rt.state.pane().location, Location::local(gone));
+        assert!(f.rt.state.pane().error.is_some());
+    }
+
+    #[test]
     fn tab_stays_in_the_path_field() {
         crate::isolated_test::run("keys::tests::tab_stays_in_the_path_field", || {
             let mut f = Fixture::new(&["a.txt"]);

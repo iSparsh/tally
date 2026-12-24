@@ -100,6 +100,7 @@ pub struct MillerColumn {
     pub selection: Option<PathBuf>,
     pub width: f32,
     pub loading: bool,
+    pub error: Option<String>,
 }
 
 impl MillerColumn {
@@ -357,6 +358,7 @@ impl Pane {
             selection,
             width: config.views.miller_column_width,
             loading: self.loading,
+            error: self.error.clone(),
         }
     }
 
@@ -413,6 +415,7 @@ impl Pane {
                 selection: locations[index + 1].native_path().map(Path::to_path_buf),
                 width: config.views.miller_column_width,
                 loading: kept.is_none(),
+                error: kept.and_then(|c| c.error.clone()),
             });
             requests.push((id, location.clone()));
         }
@@ -430,6 +433,7 @@ impl Pane {
                 selection: None,
                 width: kept.width,
                 loading: kept.loading,
+                error: kept.error.clone(),
             });
             requests.push((id, kept.location.clone()));
         }
@@ -478,6 +482,7 @@ impl Pane {
             selection: None,
             width: config.views.miller_column_width,
             loading: true,
+            error: None,
         });
         self.miller_scroll_end = true;
         Some((id, location))
@@ -492,8 +497,9 @@ impl Pane {
         let (entries, shown) = (column.entries.clone(), column.shown.clone());
         self.wanted = column.wanted.clone();
         self.loading = column.loading;
+        let column_error = column.error.clone();
         self.history_replace_current();
-        self.error = None;
+        self.error = column_error;
         self.replace_entries(entries, shown);
         self.clear_selection();
         if !self.shown.follows(&self.how()) {
@@ -577,10 +583,12 @@ impl Pane {
         column.show(entries.clone(), shown.clone());
         column.wanted = reply.wanted.clone();
         column.loading = false;
+        column.error = listing.error.clone();
         if position != self.miller_active || column.location != self.location {
             return;
         }
         self.wanted = reply.wanted;
+        self.error = listing.error;
         self.replace_entries(entries, shown);
         self.loading = false;
         if !self.shown.follows(&self.how()) {
@@ -1866,6 +1874,7 @@ pub struct Ui {
     pub location_edit: Option<TextEdit>,
     pub location_suggestions: Vec<String>,
     pub location_suggestion: Option<String>,
+    pub location_highlight: Option<usize>,
     pub location_suggest_query: Option<String>,
     pub search_edit: TextEdit,
     pub search_pane: Option<u64>,
@@ -2031,6 +2040,7 @@ impl Ui {
             location_edit: None,
             location_suggestions: Vec::new(),
             location_suggestion: None,
+            location_highlight: None,
             location_suggest_query: None,
             search_edit: TextEdit::new(""),
             search_pane: None,

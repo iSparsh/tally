@@ -991,6 +991,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             s.context_menu = None;
                         }),
                 );
+            let inside_archive = s.pane().location.is_archive();
             for item in copy_as_items(k, icons_on) {
                 menu = menu.item(item);
             }
@@ -1034,7 +1035,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         }));
                 }
             }
-            if is_archive || s.pane().location.is_archive() {
+            if is_archive || inside_archive {
                 menu = menu
                     .item(
                         menu_item(k, icons_on, "Extract Here")
@@ -1062,7 +1063,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         }),
                 );
             }
-            if is_dir {
+            if is_dir && !inside_archive {
                 let label = if actions::is_pinned(s, &path) {
                     "Unpin from Sidebar"
                 } else {
@@ -1076,7 +1077,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }
                 }));
             }
-            if is_dir {
+            if is_dir && !inside_archive {
                 menu = menu.separator().item(
                     menu_item(k, icons_on, "Open Terminal Here")
                         .command_shortcut(s, "open-terminal")

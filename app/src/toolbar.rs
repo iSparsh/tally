@@ -241,6 +241,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             .width(420.0)
             .max_height(260.0)
             .items(items)
+            .active(s.location_highlight)
             .on_choose(|s: &mut Ui, id, _| {
                 if let Some(edit) = &mut s.location_edit {
                     edit.text = id.trim_end_matches('/').to_string();
@@ -300,8 +301,26 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                 Some(edit) => edit,
                 None => stray(&mut s.stray),
             })
-            .on_submit(|s: &mut Ui, tx| commit_location(s, tx))
+            .on_submit(|s: &mut Ui, tx| {
+                if let Some(chosen) = highlighted_location(s)
+                    && let Some(edit) = &mut s.location_edit
+                {
+                    edit.text = chosen;
+                }
+                commit_location(s, tx)
+            })
             .on_key(|s: &mut Ui, ev, tx| match &ev.key {
+                rune::Key::Down | rune::Key::Up if !s.location_suggestions.is_empty() => {
+                    let count = s.location_suggestions.len();
+                    let down = matches!(ev.key, rune::Key::Down);
+                    s.location_highlight = Some(match s.location_highlight {
+                        Some(at) if down => (at + 1) % count,
+                        Some(at) => (at + count - 1) % count,
+                        None if down => 0,
+                        None => count - 1,
+                    });
+                    true
+                }
                 rune::Key::Escape => {
                     s.location_edit = None;
                     s.focus = FocusArea::View;
@@ -310,12 +329,14 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                 }
                 rune::Key::Tab | rune::Key::Right => {
                     let tab = matches!(ev.key, rune::Key::Tab);
+                    let highlighted = highlighted_location(s);
                     let Some(edit) = &mut s.location_edit else {
                         return false;
                     };
                     let at_end = edit.anchor == edit.focus && edit.focus == edit.text.len();
                     if (tab || at_end)
-                        && let Some(suggestion) = s.location_suggestion.take()
+                        && let Some(suggestion) =
+                            highlighted.or_else(|| s.location_suggestion.take())
                     {
                         edit.text = suggestion;
                         edit.anchor = edit.text.len();
@@ -525,6 +546,10 @@ fn search_field(s: &Ui, k: &Kit) -> El {
     } else {
         field.w(280.0).min_w(200.0)
     }
+}
+
+fn highlighted_location(s: &Ui) -> Option<String> {
+    s.location_suggestions.get(s.location_highlight?).cloned()
 }
 
 fn start_edit_location(s: &mut Ui) {

@@ -10,6 +10,7 @@ use crate::services::{AppCommand, OpEvent, PortalRequest, PortalResponse};
 use crate::state::{Dialog, StatusNote, Ui};
 
 pub const STATUS_NOTE_TTL: Duration = Duration::from_secs(4);
+const SUGGESTION_LIMIT: usize = 8;
 const CHOOSER_START_POLL: Duration = Duration::from_millis(100);
 const CHOOSER_START_POLLS: usize = 100;
 
@@ -168,12 +169,16 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
             let text = edit.text.clone();
             s.location_suggest_query = Some(text.clone());
             s.location_suggestion = None;
+            s.location_highlight = None;
             let asked = text.clone();
             s.services.offload(
                 s.id,
                 move || path_suggestions(&text),
                 move |s, _, (suggestions, first)| {
                     if s.location_suggest_query.as_ref() == Some(&asked) {
+                        if suggestions != s.location_suggestions {
+                            s.location_highlight = None;
+                        }
                         s.location_suggestions = suggestions;
                         s.location_suggestion = first;
                     }
@@ -185,6 +190,7 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         if !s.location_suggestions.is_empty() {
             s.location_suggestions.clear();
             s.location_suggestion = None;
+            s.location_highlight = None;
         }
     }
     changed |= crate::glance::poll(s, tx);
@@ -1279,23 +1285,22 @@ pub fn path_suggestions(input: &str) -> (Vec<String>, Option<String>) {
         return (Vec::new(), None);
     };
     let prefix_lower = prefix.to_lowercase();
-    let mut out: Vec<String> = read
+    let mut named: Vec<PathBuf> = read
         .flatten()
-        .filter_map(|entry| {
+        .filter(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.to_lowercase().starts_with(&prefix_lower)
-                || (name.starts_with('.') && !prefix.starts_with('.'))
-            {
-                return None;
-            }
-            if !entry.path().is_dir() {
-                return None;
-            }
-            Some(format!("{}/", entry.path().display()))
+            name.to_lowercase().starts_with(&prefix_lower)
+                && (!name.starts_with('.') || prefix.starts_with('.'))
         })
-        .take(8)
+        .map(|entry| entry.path())
         .collect();
-    out.sort();
+    named.sort();
+    let out: Vec<String> = named
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .take(SUGGESTION_LIMIT)
+        .map(|path| format!("{}/", path.display()))
+        .collect();
     let first = out.first().cloned();
     (out, first)
 }

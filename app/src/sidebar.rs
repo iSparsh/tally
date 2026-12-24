@@ -12,6 +12,7 @@ use crate::actions;
 use crate::services::{IS_FOLDER, WRITABLE};
 use crate::state::{Dialog, DropSite, SpringTarget, Ui};
 
+const RING_WIDTH: f32 = 2.0;
 const TREE_SHARE: f32 = 0.5;
 const SECTION_GAP: f32 = 2.0;
 const ROW_HEIGHT: f32 = 32.0;
@@ -305,8 +306,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             }
             let tip = remote_tooltip(uri, waiting, working, active_transfer);
             remote = remote.row(
-                remote_row
-                    .build(k)
+                arrow_stop(k, remote_row.build(k))
                     .help(tip)
                     .on_secondary_press(move |s: &mut Ui, point, _| {
                         actions::place_context(s, menu.clone(), point)
@@ -606,8 +606,12 @@ enum DropTarget {
     Folder(std::path::PathBuf),
 }
 
+fn arrow_stop(k: &Kit, row: El) -> El {
+    k.focus_ring(row.no_focus_follows(), RING_WIDTH, -RING_WIDTH)
+}
+
 fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
-    let row = crate::browser::no_autoscroll(row);
+    let row = arrow_stop(k, crate::browser::no_autoscroll(row));
     match &target {
         DropTarget::None => row,
         DropTarget::Trash => {
