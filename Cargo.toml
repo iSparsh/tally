@@ -92,6 +92,17 @@ opt-level = 2
 [profile.dev.package.fff-search]
 debug-assertions = false
 
+[profile.test.package."*"]
+debug = false
+opt-level = 2
+debug-assertions = false
+
+[profile.test.package.glib]
+debug-assertions = true
+
+[profile.test.package.gio]
+debug-assertions = true
+
 [profile.fuzz]
 inherits = "dev"
 debug-assertions = false
