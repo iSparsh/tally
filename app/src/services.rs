@@ -58,6 +58,8 @@ const PALETTE_INDEX_WAIT: Duration = Duration::from_secs(8);
 const PALETTE_INDEX_POLL: Duration = Duration::from_millis(150);
 const PALETTE_INDEX_LIMIT: usize = 200;
 
+type MemberKey = (u64, PathBuf, Vec<String>, String);
+
 #[derive(Debug)]
 pub enum Event {
     Listed {
@@ -388,7 +390,7 @@ pub struct Services {
     visits: Mutex<HashMap<u64, Visit>>,
     newest: newest::Newest,
     palettes_opened: AtomicU64,
-    member_pending: Mutex<HashSet<(u64, PathBuf, Vec<String>, String)>>,
+    member_pending: Mutex<HashSet<MemberKey>>,
     closed: Mutex<HashSet<u64>>,
     searches: Mutex<HashMap<u64, (u64, SearchControl)>>,
     palette_searches: Mutex<HashMap<u64, SearchControl>>,
