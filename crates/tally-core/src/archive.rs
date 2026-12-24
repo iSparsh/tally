@@ -51,6 +51,7 @@ const FILE_MODE_KEEP: u32 = 0o755;
 const FILE_MODE_FLOOR: u32 = 0o600;
 const FOLDER_IN_WAY: &str = "a folder is in the way";
 const DEFAULT_FILE_MODE: u32 = 0o644;
+const DEFAULT_FOLDER_MODE: u32 = 0o755;
 const S_IFMT: u32 = 0o170000;
 const S_IFLNK: u32 = 0o120000;
 
@@ -835,6 +836,7 @@ struct Extractor<'a> {
     report: OpReport,
     written: std::collections::HashSet<PathBuf>,
     links: Vec<(PathBuf, PathBuf)>,
+    folders: Vec<(PathBuf, u32, Option<SystemTime>)>,
     at: usize,
     reached: usize,
     noted: (usize, u64),
@@ -872,6 +874,7 @@ impl<'a> Extractor<'a> {
             },
             written: Default::default(),
             links: Vec::new(),
+            folders: Vec::new(),
             at: 0,
             reached: ctx.earlier().reached,
             noted: (0, 0),
@@ -898,9 +901,17 @@ impl<'a> Extractor<'a> {
             .push((self.dest.join(relative), reason.to_string()));
     }
 
-    fn directory(&mut self, relative: &Path) -> Result<()> {
+    fn directory(
+        &mut self,
+        relative: &Path,
+        meta: Option<(u32, Option<SystemTime>)>,
+    ) -> Result<()> {
         let fd = open_relative_dir(&self.dest_fd, relative)?;
         drop(fd);
+        if let Some((mode, modified)) = meta {
+            self.folders.retain(|(path, ..)| path != relative);
+            self.folders.push((relative.to_owned(), mode, modified));
+        }
         Ok(())
     }
 
@@ -1091,6 +1102,25 @@ impl<'a> Extractor<'a> {
                 self.fail(&relative, "the link points outside the folder");
             }
         }
+        if !self.report.suspended {
+            use std::os::unix::fs::PermissionsExt;
+            self.folders
+                .sort_by_key(|(relative, ..)| std::cmp::Reverse(relative.components().count()));
+            for (relative, mode, modified) in std::mem::take(&mut self.folders) {
+                let applied = (|| -> Result<()> {
+                    let fd = open_relative_dir(&self.dest_fd, &relative)?;
+                    let file = fs::File::from(fd);
+                    file.set_permissions(fs::Permissions::from_mode(mode))?;
+                    if let Some(time) = modified {
+                        let _ = file.set_modified(time);
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = applied {
+                    self.fail(&relative, e);
+                }
+            }
+        }
         self.report.succeeded = self.report.items as usize;
         self.report
     }
@@ -1104,6 +1134,24 @@ fn selected_set(
         Some(members) => members.iter().cloned().collect(),
         None => catalog.members.iter().map(|m| m.path.clone()).collect(),
     }
+}
+
+fn zip_system_time(time: zip::DateTime) -> Option<SystemTime> {
+    use chrono::{Local, TimeZone};
+    let date = chrono::NaiveDate::from_ymd_opt(
+        i32::from(time.year()),
+        u32::from(time.month()),
+        u32::from(time.day()),
+    )?;
+    let naive = date.and_hms_opt(
+        u32::from(time.hour()),
+        u32::from(time.minute()),
+        u32::from(time.second()),
+    )?;
+    Local
+        .from_local_datetime(&naive)
+        .single()
+        .map(SystemTime::from)
 }
 
 fn extract_zip(
@@ -1141,8 +1189,16 @@ fn extract_zip(
             continue;
         }
         x.budget.take_entry()?;
+        let modified = entry.last_modified().and_then(zip_system_time);
         if entry.is_dir() {
-            if let Err(e) = x.directory(&relative) {
+            let meta = Some((
+                entry
+                    .unix_mode()
+                    .map(|mode| (mode & FILE_MODE_KEEP) | (mode & 0o1000) | 0o500)
+                    .unwrap_or(DEFAULT_FOLDER_MODE),
+                modified,
+            ));
+            if let Err(e) = x.directory(&relative, meta) {
                 x.fail(&relative, e);
             }
             continue;
@@ -1160,7 +1216,7 @@ fn extract_zip(
         let cap = limits.allowance(entry.compressed_size());
         let meta = FileMeta {
             mode,
-            modified: None,
+            modified,
             size: Some(entry.size()),
         };
         if let EntryOutcome::Cancelled = x.file(&relative, &mut entry, meta, cap)? {
@@ -1202,7 +1258,11 @@ fn extract_tar(
         }
         x.budget.take_entry()?;
         let kind = entry.header().entry_type();
-        let mode = entry.header().mode().unwrap_or(DEFAULT_FILE_MODE);
+        let mode = entry.header().mode().unwrap_or(if kind.is_dir() {
+            DEFAULT_FOLDER_MODE
+        } else {
+            DEFAULT_FILE_MODE
+        });
         let modified = entry
             .header()
             .mtime()
@@ -1210,7 +1270,8 @@ fn extract_tar(
             .filter(|t| *t > 0)
             .and_then(|t| system_time_from_unix(t as i64));
         if kind.is_dir() || raw.ends_with('/') {
-            if let Err(e) = x.directory(&relative) {
+            let meta = Some(((mode & FILE_MODE_KEEP) | (mode & 0o1000) | 0o500, modified));
+            if let Err(e) = x.directory(&relative, meta) {
                 x.fail(&relative, e);
             }
         } else if kind.is_file() || kind.is_contiguous() {

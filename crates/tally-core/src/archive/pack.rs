@@ -588,6 +588,7 @@ fn add_to_zip(
         return Ok(zip.add_symlink(&name, target.to_string_lossy(), options)?);
     }
     if item.meta.is_dir() {
+        let options = options.unix_permissions(item.meta.mode() & 0o777);
         return Ok(zip.add_directory(format!("{name}/"), options)?);
     }
     zip.start_file(&name, options.unix_permissions(item.meta.mode() & 0o777))?;
