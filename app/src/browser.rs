@@ -1463,9 +1463,26 @@ pub(crate) fn entry_icon(s: &Ui, entry: &Entry, size: f32, tile: bool) -> El {
 pub fn items_label(items: u64) -> String {
     match items {
         0 => "Empty".into(),
-        1 => "1 item".into(),
-        n => format!("{n} items"),
+        1 if !counting_stopped(items) => "1 item".into(),
+        n => format!("{} items", items_count(n)),
     }
+}
+
+pub fn items_count(items: u64) -> String {
+    format!("{items}{}", or_more(items))
+}
+
+pub fn folder_size_label(size: u64, items: Option<u64>) -> String {
+    format!("{}{}", format_size(size), items.map_or("", or_more))
+}
+
+fn or_more(items: u64) -> &'static str {
+    if counting_stopped(items) { "+" } else { "" }
+}
+
+fn counting_stopped(items: u64) -> bool {
+    let config = crate::services::Services::global().config();
+    items > 0 && items == config.views.folder_size_limit
 }
 
 pub fn detail_value(entry: &Entry, key: SortKey) -> String {
@@ -1519,10 +1536,7 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default(),
-        SortKey::Items => entry
-            .folder_items()
-            .map(|n| n.to_string())
-            .unwrap_or_default(),
+        SortKey::Items => entry.folder_items().map(items_count).unwrap_or_default(),
     }
 }
 

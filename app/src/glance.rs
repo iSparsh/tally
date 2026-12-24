@@ -20,7 +20,6 @@ use rune_kit::{
 };
 
 use tally_core::Entry;
-use tally_core::entry::format_size;
 use tally_core::location::{ArchiveLocation, Location};
 use tally_core::thumbnails::MediaInfo;
 
@@ -1037,7 +1036,7 @@ fn items_label(items: u64) -> String {
     } else if items == 1 {
         "1 item".into()
     } else {
-        format!("{items} items")
+        format!("{} items", crate::browser::items_count(items))
     }
 }
 
@@ -1076,7 +1075,11 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
         .border(1.0, k.c.border_muted)
         .child(header);
     for (label, value) in [
-        ("Size", size.map(format_size).unwrap_or_default()),
+        (
+            "Size",
+            size.map(|size| crate::browser::folder_size_label(size, items))
+                .unwrap_or_default(),
+        ),
         (
             "Location",
             tally_core::archive::shown_path(&entry.path())

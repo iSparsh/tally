@@ -900,7 +900,10 @@ fn properties(
     let mut general = list().item(
         "Size",
         if entry.is_dir_like() {
-            entry.folder_size().map(format_size).unwrap_or_else(pending)
+            entry
+                .folder_size()
+                .map(|size| crate::browser::folder_size_label(size, entry.folder_items()))
+                .unwrap_or_else(pending)
         } else {
             format_size(entry.size)
         },
@@ -910,7 +913,7 @@ fn properties(
             "Items",
             entry
                 .folder_items()
-                .map(|n| n.to_string())
+                .map(crate::browser::items_count)
                 .unwrap_or_else(pending),
         );
     }

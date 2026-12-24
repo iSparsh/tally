@@ -552,7 +552,17 @@ enum Noise {
 
 fn apply_noise(app: &mut App, noise: &Noise, inline: bool) {
     match noise {
-        Noise::Type(at) => feed_text(app, *at, 0),
+        Noise::Type(at) => {
+            let on_button = app
+                .rt
+                .elements()
+                .iter()
+                .any(|e| e.focused && e.role == "button");
+            let presses = text_at(*at).contains(char::is_whitespace);
+            if !(on_button && presses) {
+                feed_text(app, *at, 0);
+            }
+        }
         Noise::Paste(at) => feed_text(app, *at, 1),
         Noise::Compose(at) => feed_text(app, *at, 2),
         Noise::Key(at) => {

@@ -163,7 +163,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             summary.push(crate::browser::items_label(items));
         }
         if let Some(size) = size.filter(|size| *size > 0) {
-            summary.push(format_size(size));
+            summary.push(crate::browser::folder_size_label(size, items));
         }
         let mut facts = Vec::new();
         push_fact(
