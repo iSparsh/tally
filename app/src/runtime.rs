@@ -826,7 +826,12 @@ fn handle_event(
                 }
                 crate::arrivals::select(s, id, &report);
                 actions::refresh_after_job(s, &report.moved);
-                actions::refresh_around(s, &report);
+                let origin = s
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .and_then(|j| j.origin.clone());
+                actions::refresh_around(s, &report, origin.as_ref());
             }
         },
     }

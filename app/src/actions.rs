@@ -840,8 +840,12 @@ pub fn refresh_after_job(ui: &mut Ui, moved: &[(PathBuf, PathBuf)]) {
     ui.services.refresh_places();
 }
 
-pub fn refresh_around(ui: &mut Ui, report: &tally_core::operations::OpReport) {
-    let changed: std::collections::HashSet<&Path> = report
+pub fn refresh_around(
+    ui: &mut Ui,
+    report: &tally_core::operations::OpReport,
+    started_in: Option<&Location>,
+) {
+    let touched: Vec<&Path> = report
         .created
         .iter()
         .map(PathBuf::as_path)
@@ -857,8 +861,21 @@ pub fn refresh_around(ui: &mut Ui, report: &tally_core::operations::OpReport) {
                 .iter()
                 .map(|item| item.original_path.as_path()),
         )
+        .chain(report.failed.iter().map(|(path, _)| path.as_path()))
+        .collect();
+    let above: std::collections::HashSet<&Path> = touched
+        .iter()
         .filter_map(|path| path.parent()?.parent())
         .collect();
+    let holding: std::collections::HashSet<&Path> =
+        touched.iter().filter_map(|path| path.parent()).collect();
+    let networked = |location: &Location| {
+        location.is_remote()
+            && (started_in.is_some_and(|folder| folder.same_folder(location))
+                || location
+                    .transfer_destination()
+                    .is_some_and(|path| holding.contains(path.as_path())))
+    };
     let shown = ui.pane().id;
     let panes: Vec<u64> = ui
         .tabs
@@ -866,9 +883,11 @@ pub fn refresh_around(ui: &mut Ui, report: &tally_core::operations::OpReport) {
         .flat_map(|tab| &tab.panes)
         .filter(|pane| pane.id != shown && pane.search.is_none() && !pane.loading)
         .filter(|pane| {
-            pane.location
-                .native_path()
-                .is_some_and(|path| changed.contains(path))
+            networked(&pane.location)
+                || pane
+                    .location
+                    .native_path()
+                    .is_some_and(|path| above.contains(path))
         })
         .map(|pane| pane.id)
         .collect();
@@ -4091,6 +4110,34 @@ mod tests {
             assert_eq!(toolbar_new_folder_enabled(folder), writable, "{folder:?}");
         }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn every_pane_on_a_network_folder_is_listed_again_after_work_there() {
+        let folder =
+            |name: &str| Location::from_input(&format!("sftp://host.invalid/{name}"), None);
+        for (created, started_in) in [(Some("d/new"), None), (None, Some("d"))] {
+            let mut ui = Ui::new(Some(folder("elsewhere")), None);
+            ui.add_tab(folder("d"));
+            ui.add_tab(folder("other"));
+            for pane in ui.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+                pane.loading = false;
+            }
+            let report = OpReport {
+                created: created
+                    .map(|name| PathBuf::from(format!("sftp://host.invalid/{name}")))
+                    .into_iter()
+                    .collect(),
+                ..OpReport::default()
+            };
+            refresh_around(&mut ui, &report, started_in.map(folder).as_ref());
+            let listing: Vec<bool> = ui
+                .tabs
+                .iter()
+                .map(|tab| tab.active_pane().loading)
+                .collect();
+            assert_eq!(listing, [false, true, false]);
+        }
     }
 
     #[test]
