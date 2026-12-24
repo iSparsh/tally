@@ -249,6 +249,18 @@ impl Location {
         matches!(self, Location::Remote { .. })
     }
 
+    pub fn on_disk(&self) -> Option<PathBuf> {
+        match self {
+            Location::Local(path) => Some(path.clone()),
+            Location::Archive(archive) => {
+                let mut path = archive.source.clone();
+                path.extend(&archive.inner);
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
     pub fn parent(&self) -> Option<Location> {
         match self {
             Location::Local(path) => path.parent().map(|p| Location::local(p.to_path_buf())),

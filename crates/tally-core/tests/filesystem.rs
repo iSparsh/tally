@@ -199,6 +199,65 @@ fn a_refused_batch_rename_names_the_file_that_clashes() {
 }
 
 #[test]
+fn files_taken_out_of_trash_get_their_own_names_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Trash");
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let trashed: Vec<_> = ["one", "two", "three"]
+        .into_iter()
+        .map(|folder| {
+            let file = tmp.path().join(folder).join("memo.txt");
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            fs::write(&file, folder).unwrap();
+            trash::trash_one_at(&file, &root).unwrap().trashed_path
+        })
+        .collect();
+    let copied = operations::copy(&trashed[1..2], &out, &OpContext::default());
+    assert!(copied.ok(), "{copied:?}");
+    let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+    assert_eq!(read("memo.txt"), "two");
+    fs::remove_file(out.join("memo.txt")).unwrap();
+    let moved = operations::move_paths(&trashed, &out, &OpContext::default());
+    assert!(moved.ok(), "{moved:?}");
+    assert_eq!(read("memo.txt"), "one");
+    assert_eq!(read("memo (2).txt"), "two");
+    assert_eq!(read("memo (3).txt"), "three");
+}
+
+#[test]
+fn a_copy_replaced_within_its_own_job_is_left_out_of_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let files: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|folder| {
+            let file = tmp.path().join(folder).join("same.txt");
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            fs::write(&file, folder).unwrap();
+            file
+        })
+        .collect();
+    for moving in [false, true] {
+        let ctx = OpContext {
+            conflict: Some(Arc::new(|_| ConflictChoice::Replace)),
+            ..OpContext::default()
+        };
+        let report = if moving {
+            operations::move_paths(&files, &out, &ctx)
+        } else {
+            operations::copy(&files, &out, &ctx)
+        };
+        assert!(report.ok(), "{report:?}");
+        assert!(report.copied.is_empty() && report.receipts.is_empty());
+        assert!(report.moved.iter().all(|(from, _)| *from != files[0]));
+        assert_eq!(fs::read_to_string(out.join("same.txt")).unwrap(), "b");
+        fs::remove_file(out.join("same.txt")).unwrap();
+    }
+}
+
+#[test]
 fn volume_trash_uses_top_directory_and_rejects_escaping_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp

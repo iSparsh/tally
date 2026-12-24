@@ -627,6 +627,17 @@ impl Pane {
         }
     }
 
+    fn select_way_back(&mut self, left: &Location) {
+        let (Some(here), Some(there)) = (self.location.on_disk(), left.on_disk()) else {
+            return;
+        };
+        if let Ok(rest) = there.strip_prefix(&here)
+            && let Some(first) = rest.components().next()
+        {
+            self.pending_selection = vec![here.join(first)];
+        }
+    }
+
     fn enter_location(&mut self, location: Location) {
         let keep_password = matches!(
             (&self.location, &location),
@@ -2331,9 +2342,14 @@ impl Ui {
         self.search_edit.replace_text("");
         self.search_edit.focused = false;
         self.focus = FocusArea::View;
+        let picking = self.chooser_mode;
         let pane = self.pane_mut();
+        let left = pane.location.clone();
         pane.history_push(location.clone());
         pane.enter_location(location.clone());
+        if !picking {
+            pane.select_way_back(&left);
+        }
         pane.arriving = true;
         if self.chooser_request.is_none() && self.window_size[0] < crate::view::NARROW_WIDTH {
             self.sidebar_open = false;
@@ -2376,8 +2392,12 @@ impl Ui {
 
     fn history_go(&mut self, forward: bool) {
         self.inline_edit = None;
+        let left = self.pane().location.clone();
         if !self.pane_mut().history_step(forward, |_| true) {
             return;
+        }
+        if !self.chooser_mode {
+            self.pane_mut().select_way_back(&left);
         }
         self.pane_mut().stepping = Some(Stepping { forward });
         self.search_open = false;

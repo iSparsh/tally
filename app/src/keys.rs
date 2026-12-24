@@ -1842,6 +1842,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn going_up_or_back_selects_the_folder_just_left() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let top = f.path("");
+        let (inner, deep) = (f.path("zeta"), f.path("zeta/deep"));
+        std::fs::create_dir(f.path("alpha")).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        for up in [true, false] {
+            for (from, wanted) in [(&inner, &inner), (&deep, &inner)] {
+                f.set(|s| s.navigate(Location::local(top.clone())));
+                until(&mut f, |s| !s.pane().loading);
+                f.set(|s| s.navigate(Location::local(from.clone())));
+                until(&mut f, |s| !s.pane().loading);
+                if up {
+                    while f.rt.state.pane().location != Location::local(top.clone()) {
+                        f.press(Key::Backspace);
+                        until(&mut f, |s| !s.pane().loading);
+                    }
+                } else {
+                    f.set(|s| s.go_back());
+                    until(&mut f, |s| !s.pane().loading);
+                }
+                let pane = f.rt.state.pane();
+                assert_eq!(pane.cursor.as_ref(), Some(wanted));
+                assert_eq!(
+                    pane.selection.iter().collect::<Vec<_>>(),
+                    std::slice::from_ref(wanted)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_in_trash_can_be_renamed() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.set(|s| {
+            s.pane_mut().location = Location::Trash;
+            s.pane_mut().select_all();
+        });
+        for select in [2, 1] {
+            f.press(Key::Function(2));
+            assert_eq!(f.rt.state.pane().selection.len(), select);
+            assert!(f.rt.state.dialog.is_none() && f.rt.state.inline_edit.is_none());
+            assert!(!crate::actions::command_allowed(&f.rt.state, "rename"));
+            let one = f.path("a.txt");
+            f.set(|s| s.pane_mut().select_only(one));
+        }
+    }
+
+    #[test]
+    fn the_palette_keeps_its_highlight_in_view() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.set(crate::palette::open);
+        for _ in 0..30 {
+            f.press(Key::Down);
+        }
+        for _ in 0..20 {
+            f.frame();
+        }
+        let find = |key: &str| {
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap()
+        };
+        let list = find("palette-list");
+        let row = find("palette-row-30");
+        assert!(row[1] >= list[1] && row[1] + row[3] <= list[1] + list[3]);
+    }
+
+    #[test]
     fn tab_stays_in_the_path_field() {
         crate::isolated_test::run("keys::tests::tab_stays_in_the_path_field", || {
             let mut f = Fixture::new(&["a.txt"]);

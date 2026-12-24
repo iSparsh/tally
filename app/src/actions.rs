@@ -476,7 +476,18 @@ pub fn refused_in_archive(ui: &mut Ui) -> bool {
     refused
 }
 
+fn refused_in_trash(ui: &mut Ui) -> bool {
+    let refused = ui.pane().location.is_trash();
+    if refused {
+        toast(ui, "Files in Trash can’t be renamed", None);
+    }
+    refused
+}
+
 pub fn command_allowed(ui: &Ui, id: &str) -> bool {
+    if id == "rename" && ui.pane().location.is_trash() {
+        return false;
+    }
     if ARCHIVE_FIXED.contains(&id) && ui.pane().location.is_archive() {
         return false;
     }
@@ -495,7 +506,7 @@ pub fn command_allowed(ui: &Ui, id: &str) -> bool {
 }
 
 pub fn start_rename(ui: &mut Ui) {
-    if refused_in_archive(ui) || !command_allowed(ui, "rename") {
+    if refused_in_archive(ui) || refused_in_trash(ui) || !command_allowed(ui, "rename") {
         return;
     }
     let Some(entry) = ui.pane().cursor_entry().cloned() else {

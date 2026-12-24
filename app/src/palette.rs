@@ -15,6 +15,7 @@ use crate::state::{Ui, stray};
 /// File matches listed under the command sections.
 pub const FILE_LIMIT: usize = 6;
 pub const STREAM_LIMIT: usize = FILE_LIMIT * 8;
+const LIST_KEY: &str = "palette-list";
 const MATCH_LIMIT: usize = 40;
 const LOOSE_MATCH: u8 = 4;
 const SETTING_LIMIT: usize = 8;
@@ -880,7 +881,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             .unwrap_or_default();
         let path = entry.path();
         let file_row = row()
-            .key(format!("palette-file-{}", entry.path().display()))
+            .key(file_key(entry))
             .w_full()
             .h(ROW_HEIGHT)
             .px(8.0)
@@ -938,7 +939,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .child(head)
         .child(el().w_full().h(1.0).fill(k.c.border_muted))
         .child(
-            list.key("palette-list")
+            list.key(LIST_KEY)
                 .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k).always_visible()),
         )
         .child(footer(
@@ -1017,6 +1018,27 @@ fn total(s: &Ui) -> usize {
     matches(s, &palette.edit.text, palette.mode).len() + files(palette).len()
 }
 
+fn file_key(entry: &tally_core::Entry) -> String {
+    format!("palette-file-{}", entry.path().display())
+}
+
+fn show_selected(s: &Ui, tx: &mut Tx) {
+    let Some(palette) = &s.palette else { return };
+    let at = palette.selected;
+    if at == 0 {
+        return tx.scroll_to_y(LIST_KEY, 0.0);
+    }
+    let commands = matches(s, &palette.edit.text, palette.mode).len();
+    let key = match at.checked_sub(commands) {
+        None => format!("palette-row-{at}"),
+        Some(place) => match files(palette).get(place) {
+            Some(entry) => file_key(entry),
+            None => return,
+        },
+    };
+    tx.scroll_into_view_in(LIST_KEY, key);
+}
+
 fn palette_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let count = if ev.key == Key::Down { total(s) } else { 0 };
     let Some(palette) = s.palette.as_mut() else {
@@ -1025,10 +1047,12 @@ fn palette_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Down => {
             palette.selected = (palette.selected + 1).min(count.saturating_sub(1));
+            show_selected(s, tx);
             true
         }
         Key::Up => {
             palette.selected = palette.selected.saturating_sub(1);
+            show_selected(s, tx);
             true
         }
         Key::Escape => {

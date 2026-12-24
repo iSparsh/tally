@@ -895,6 +895,14 @@ fn create_parent_chain(path: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+pub fn name_before(trashed: &Path) -> Option<OsString> {
+    if trashed.parent()?.file_name()? != FILES_DIR {
+        return None;
+    }
+    let meta = parse_info(&find_info_for(trashed).ok()?).ok()?;
+    meta.path.file_name().map(ToOwned::to_owned)
+}
+
 pub fn find_info_for(trashed: &Path) -> Result<PathBuf> {
     let parent = trashed
         .parent()

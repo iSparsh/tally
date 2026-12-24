@@ -834,6 +834,10 @@ struct Transfer<'a> {
     finished_items: u64,
 }
 
+fn arriving_name(source: &Path) -> Option<std::ffi::OsString> {
+    trash::name_before(source).or_else(|| source.file_name().map(ToOwned::to_owned))
+}
+
 fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext) -> OpReport {
     if paths.iter().any(|p| is_remote(p)) || is_remote(destination) {
         return gio_transfer(paths, destination, moving, ctx);
@@ -857,8 +861,7 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
             job.total_items = job.total_items.saturating_add(work.items);
             let held = job.earlier.stored(path);
             if held > 0
-                || path
-                    .file_name()
+                || arriving_name(path)
                     .is_some_and(|name| destination.join(name).symlink_metadata().is_err())
             {
                 stored = stored.saturating_add(work.stored.saturating_sub(held));
@@ -872,14 +875,20 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
             return job.report;
         }
     }
+    let mut taken = HashSet::new();
     for (index, source) in paths.iter().enumerate() {
-        let Some(name) = source.file_name() else {
+        let Some(name) = arriving_name(source) else {
             job.report
                 .failed
                 .push((source.clone(), "has no file name".into()));
             continue;
         };
-        if let Err(e) = job.item(source, &destination.join(name), true, false) {
+        let mut wanted = destination.join(&name);
+        if source.file_name() != Some(&name) {
+            wanted = unused_path(&wanted, |path| taken.contains(path));
+        }
+        taken.insert(wanted.clone());
+        if let Err(e) = job.item(source, &wanted, true, false) {
             if ctx.halt(&mut job.report) {
                 break;
             }
@@ -1365,6 +1374,9 @@ impl<'a> Transfer<'a> {
             self.report.completed.push((source.into(), target.clone()));
         }
         if replace {
+            self.report.copied.retain(|(_, to)| *to != target);
+            self.report.moved.retain(|(_, to)| *to != target);
+            self.report.receipts.retain(|r| r.destination != target);
             self.report.replaced += 1;
             if !self.moving {
                 self.report.created.push(target.clone());
@@ -3497,6 +3509,7 @@ fn gio_transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpCon
         let skipped = job.report.skipped;
         let result = file
             .basename()
+            .map(|name| trash::name_before(source).map_or(name, PathBuf::from))
             .context("missing file name")
             .and_then(|name| named::child(&folder, name))
             .and_then(|target| job.gio_item(&file, &target, 0, false, true));
