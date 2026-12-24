@@ -471,6 +471,10 @@ pub struct Emptied {
     #[serde(with = "written")]
     path: PathBuf,
     mode: u32,
+    #[serde(default)]
+    modified: Option<std::time::SystemTime>,
+    #[serde(default)]
+    attributes: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -874,10 +878,11 @@ impl<'a> Transfer<'a> {
                                 "the source changed during the merge"
                             );
                             let mut part = OpReport {
-                                emptied: vec![Emptied {
-                                    path: source.into(),
-                                    mode: meta.mode() & 0o7777,
-                                }],
+                                emptied: vec![Emptied::capture(
+                                    source,
+                                    meta.mode() & 0o7777,
+                                    meta.modified().ok(),
+                                )?],
                                 ..Default::default()
                             };
                             if top {
@@ -1671,17 +1676,16 @@ fn verify_published(original: &Original) -> Result<()> {
     Ok(())
 }
 
-fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result<()> {
-    use rustix::fs::{
-        XattrFlags, fgetxattr, fgetxattr_query, flistxattr, flistxattr_query, fsetxattr,
-    };
+fn read_attributes(source: &fs::File) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use rustix::fs::{fgetxattr, fgetxattr_query, flistxattr, flistxattr_query};
     let len = match flistxattr_query(source) {
-        Ok(0) | Err(rustix::io::Errno::NOTSUP) => return Ok(()),
+        Ok(0) | Err(rustix::io::Errno::NOTSUP) => return Ok(Vec::new()),
         Ok(n) => n,
         Err(e) => return Err(e.into()),
     };
     let mut names = vec![0; len];
     let used = flistxattr(source, &mut names[..])?;
+    let mut attributes = Vec::new();
     for name in names[..used].split(|b| *b == 0) {
         let acl = matches!(
             name,
@@ -1696,7 +1700,24 @@ fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result
             count <= data.len(),
             "file attributes changed during transfer"
         );
-        match fsetxattr(target, name, &data[..count], XattrFlags::empty()) {
+        data.truncate(count);
+        attributes.push((name.to_vec(), data));
+    }
+    Ok(attributes)
+}
+
+fn write_attributes(
+    target: &fs::File,
+    attributes: &[(Vec<u8>, Vec<u8>)],
+    moving: bool,
+) -> Result<()> {
+    use rustix::fs::{XattrFlags, fsetxattr};
+    for (name, data) in attributes {
+        let acl = matches!(
+            name.as_slice(),
+            b"system.posix_acl_access" | b"system.posix_acl_default"
+        );
+        match fsetxattr(target, name.as_slice(), data, XattrFlags::empty()) {
             Ok(()) => (),
             Err(rustix::io::Errno::NOTSUP) if !moving && !acl => (),
             Err(e) => {
@@ -1707,6 +1728,11 @@ fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result
         }
     }
     Ok(())
+}
+
+fn copy_attributes(source: &fs::File, target: &fs::File, moving: bool) -> Result<()> {
+    let attributes = read_attributes(source)?;
+    write_attributes(target, &attributes, moving)
 }
 
 fn same_contents(path: &Path, copy: &Path) -> Result<bool> {
@@ -2461,13 +2487,49 @@ pub enum HistoryAction {
 }
 
 impl Emptied {
-    fn restore(&self) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        match fs::create_dir(&self.path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-            made => made?,
+    fn capture(path: &Path, mode: u32, modified: Option<std::time::SystemTime>) -> Result<Self> {
+        let folder = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let attributes = read_attributes(&folder)?;
+        Ok(Self {
+            path: path.into(),
+            mode,
+            modified,
+            attributes,
+        })
+    }
+
+    fn create(&self) -> Result<()> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.is_dir() => return Ok(()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "the folder is in the way",
+                )
+                .into());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode))
+        fs::create_dir(&self.path)?;
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.path)?;
+        write_attributes(&folder, &self.attributes, false)?;
+        folder.set_permissions(fs::Permissions::from_mode(self.mode))?;
+        if let Some(time) = self.modified {
+            let _ = folder.set_modified(time);
+        }
+        Ok(())
     }
 }
 
@@ -2869,9 +2931,15 @@ impl HistoryAction {
             }
             HistoryAction::Move { pairs, emptied } => {
                 for folder in emptied.iter().rev() {
-                    folder.restore()?;
+                    folder.create()?;
                 }
-                replay(pairs.iter().rev().map(|(a, b)| (b, a)), true, ctx)
+                let report = replay(pairs.iter().rev().map(|(a, b)| (b, a)), true, ctx)?;
+                if report.ok() {
+                    for folder in emptied {
+                        folder.finish()?;
+                    }
+                }
+                Ok(report)
             }
             HistoryAction::Trash { items } => Ok(trash::restore_items(items, ctx)),
             HistoryAction::Restore { items } => Ok(OpReport {
