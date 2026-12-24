@@ -2358,7 +2358,11 @@ fn create_seven(
     }
 }
 
-pub fn suggested_name(single: Option<(&Path, bool)>, taken: impl Fn(&str) -> bool) -> String {
+pub fn suggested_name(
+    single: Option<(&Path, bool)>,
+    format: ArchiveFormat,
+    taken: impl Fn(&str) -> bool,
+) -> String {
     let stem = single
         .and_then(|(path, folder)| {
             if folder {
@@ -2371,12 +2375,13 @@ pub fn suggested_name(single: Option<(&Path, bool)>, taken: impl Fn(&str) -> boo
             || "Archive".into(),
             |name| name.to_string_lossy().into_owned(),
         );
-    let plain = format!("{stem}.zip");
+    let extension = format.label().to_ascii_lowercase();
+    let plain = format!("{stem}.{extension}");
     if !taken(&plain) {
         return plain;
     }
     (2..)
-        .map(|number| format!("{stem} ({number}).zip"))
+        .map(|number| format!("{stem} ({number}).{extension}"))
         .find(|name| !taken(name))
         .unwrap_or(plain)
 }

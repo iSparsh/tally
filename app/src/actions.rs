@@ -1191,11 +1191,13 @@ pub fn compress_dialog(ui: &mut Ui) {
         }
         _ => None,
     };
-    let name = archive::suggested_name(single, |name| listed_here(pane, name));
+    let last = ui.services.state.lock().compression;
+    let (format, compression) = last.unwrap_or((ArchiveFormat::Zip, Compression::Balanced));
+    let name = archive::suggested_name(single, format, |name| listed_here(pane, name));
     ui.dialog = Some(Dialog::Compress {
         name: TextEdit::new(name),
-        format: ArchiveFormat::Zip,
-        compression: Compression::Balanced,
+        format,
+        compression,
         password: TextEdit::new(""),
         sources: paths,
         error: None,
@@ -2472,6 +2474,8 @@ pub fn confirm_compress(ui: &mut Ui) {
     }
     let dest = parent.join(name);
     ui.dialog = None;
+    ui.services.state.lock().compression = Some((format, compression));
+    ui.services.save_state();
     let id = ui.services.submit_operation(
         ui.id,
         Operation::Compress {

@@ -2364,6 +2364,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn compress_starts_from_the_format_and_level_used_last() {
+        crate::isolated_test::run(
+            "keys::tests::compress_starts_from_the_format_and_level_used_last",
+            || {
+                use tally_core::archive::{ArchiveFormat, Compression};
+                let mut f = Fixture::new(&["a.txt"]);
+                let source = f.path("a.txt");
+                f.set(|s| {
+                    s.pane_mut().select_only(source.clone());
+                    crate::actions::compress_dialog(s);
+                    let Some(Dialog::Compress {
+                        name,
+                        format,
+                        compression,
+                        ..
+                    }) = &mut s.dialog
+                    else {
+                        panic!("no dialog");
+                    };
+                    (*format, *compression) = (ArchiveFormat::TarGz, Compression::Maximum);
+                    name.replace_text("first");
+                    crate::actions::confirm_compress(s);
+                });
+                until(&mut f, |s| !s.services.working() && !s.pane().loading);
+                f.set(|s| {
+                    s.pane_mut().select_only(source);
+                    crate::actions::compress_dialog(s);
+                });
+                assert!(matches!(
+                    &f.rt.state.dialog,
+                    Some(Dialog::Compress {
+                        name,
+                        format: ArchiveFormat::TarGz,
+                        compression: Compression::Maximum,
+                        ..
+                    }) if name.text == "a.tar.gz"
+                ));
+            },
+        );
+    }
+
+    #[test]
     fn compress_never_offers_or_accepts_a_taken_name() {
         let mut f = Fixture::new(&["big.bin", "big.zip", "big (2).zip"]);
         let source = f.path("big.bin");
