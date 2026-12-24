@@ -2931,6 +2931,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_zip_under_an_unusual_name_opens_as_an_archive() {
+        let mut f = Fixture::new(&[]);
+        let package = f.path("package.xdc");
+        let plain = f.path("a.txt");
+        std::fs::write(&plain, "inside").unwrap();
+        tally_core::archive::create(
+            std::slice::from_ref(&plain),
+            &package,
+            tally_core::archive::ArchiveFormat::Zip,
+            tally_core::archive::Compression::Fast,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        f.set(|s| s.reload_current());
+        until(&mut f, |s| s.pane().entry(&package).is_some());
+        f.set(|s| s.pane_mut().select_only(package.clone()));
+        f.press(Key::Enter);
+        until(&mut f, |s| {
+            s.pane().location.is_archive() && !s.pane().loading && s.pane().entries.len() == 1
+        });
+    }
+
+    #[test]
     fn a_file_renamed_in_recent_stays_there() {
         crate::isolated_test::run("keys::tests::a_file_renamed_in_recent_stays_there", || {
             let mut f = Fixture::new(&["a.txt", "b.txt"]);

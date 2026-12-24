@@ -419,23 +419,37 @@ pub fn open_extracted(ui: &mut Ui, result: Result<PathBuf, String>) {
 }
 
 fn open_file(ui: &mut Ui, path: &Path) {
-    let remember = ui.services.config().general.remember_recent;
+    let config = ui.services.config();
+    let remember = config.general.remember_recent;
+    let browse = config.general.browse_archives;
     let services = ui.services.clone();
     let path = path.to_path_buf();
     let target = path.clone();
+    let pane = ui.pane().id;
+    let location = ui.pane().location.clone();
     ui.services.offload(
         ui.id,
         move || {
+            if browse && archive::recognise(&target).is_some() {
+                return Ok(true);
+            }
             tally_core::xdg::open_default(&target).map_err(|e| ("Could not open", "Open", e))?;
             services.track_open(&target);
             if remember && archive::opened_from(&target).is_none() {
                 tally_core::recent::add(&target)
                     .map_err(|e| ("Could not update recent files", "Recent", e))?;
             }
-            Ok(())
+            Ok(false)
         },
-        move |ui, _, opened: Result<(), (&str, &str, anyhow::Error)>| {
-            if let Err((title, operation, e)) = opened {
+        move |ui, _, opened: Result<bool, (&str, &str, anyhow::Error)>| match opened {
+            Ok(true) if ui.pane().id == pane && ui.pane().location == location => {
+                ui.navigate(Location::Archive(ArchiveLocation {
+                    source: path,
+                    inner: Vec::new(),
+                }));
+            }
+            Ok(_) => {}
+            Err((title, operation, e)) => {
                 error_for_path(ui, title, &path, e.to_string(), Some(operation));
             }
         },

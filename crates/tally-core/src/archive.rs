@@ -49,6 +49,14 @@ const NOTED_ENTRIES: usize = 64;
 const NOTED_BYTES: u64 = 16 << 20;
 const COPY_CHUNK: usize = 64 * 1024;
 const MAX_LINK_HOPS: u32 = 40;
+const SIGNATURE_REACH: u64 = 262;
+const SIGNATURES: [(usize, &[u8], ArchiveFormat); 5] = [
+    (0, b"PK\x03\x04", ArchiveFormat::Zip),
+    (0, b"PK\x05\x06", ArchiveFormat::Zip),
+    (0, b"7z\xbc\xaf\x27\x1c", ArchiveFormat::SevenZip),
+    (0, b"Rar!\x1a\x07", ArchiveFormat::Rar),
+    (257, b"ustar", ArchiveFormat::Tar),
+];
 const LINK_TARGET_MAX: u64 = 4096;
 const FILE_MODE_KEEP: u32 = 0o755;
 const FILE_MODE_FLOOR: u32 = 0o600;
@@ -143,9 +151,45 @@ struct Kept {
 
 type CatalogCache = HashMap<PathBuf, Kept>;
 
+static RECOGNISED: OnceLock<Mutex<HashMap<PathBuf, ArchiveFormat>>> = OnceLock::new();
 static CACHE: OnceLock<Mutex<CatalogCache>> = OnceLock::new();
 
 pub fn format_for(path: &Path) -> Option<ArchiveFormat> {
+    named_format(path).or_else(|| recognised().get(path).copied())
+}
+
+fn recognised() -> std::sync::MutexGuard<'static, HashMap<PathBuf, ArchiveFormat>> {
+    RECOGNISED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn recognise(path: &Path) -> Option<ArchiveFormat> {
+    if let Some(format) = named_format(path) {
+        return Some(format);
+    }
+    if crate::xdg::filename_mime(path).is_some() || !path.is_file() {
+        return None;
+    }
+    let mut head = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(SIGNATURE_REACH)
+        .read_to_end(&mut head)
+        .ok()?;
+    let found = SIGNATURES
+        .iter()
+        .find(|(at, bytes, _)| head.get(*at..).is_some_and(|rest| rest.starts_with(bytes)))
+        .map(|&(_, _, format)| format);
+    match found {
+        Some(format) => recognised().insert(path.to_path_buf(), format),
+        None => recognised().remove(path),
+    };
+    found
+}
+
+fn named_format(path: &Path) -> Option<ArchiveFormat> {
     let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
     Some(if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         ArchiveFormat::TarGz
@@ -229,7 +273,7 @@ fn read_catalog(
     modified: Option<SystemTime>,
     password: Option<&str>,
 ) -> Result<Catalog> {
-    let format = format_for(path).context("not an archive")?;
+    let format = recognise(path).context("not an archive")?;
     let compressed_size = path.metadata().map(|m| m.len()).unwrap_or(0);
     let members = match format {
         ArchiveFormat::Zip
