@@ -960,7 +960,10 @@ pub struct IncomingFileMeta {
 
 #[derive(Clone, Debug)]
 pub enum OfferDecision {
-    Accept { dest_dir: PathBuf },
+    Accept {
+        dest_dir: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
     Decline,
 }
 
@@ -998,6 +1001,7 @@ pub enum ReceiverEvent {
     Failed {
         session_id: String,
         reason: String,
+        cancelled: bool,
     },
     Stopped {
         reason: StopReason,
@@ -1016,6 +1020,7 @@ struct ActiveSession {
     session_id: String,
     sender_alias: String,
     dest_dir: PathBuf,
+    cancel: Arc<AtomicBool>,
     pending_approval: bool,
     total_bytes: u64,
     done_bytes: u64,
@@ -1119,6 +1124,11 @@ impl LocalSendReceiver {
 
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
+        if let Ok(guard) = self.shared.session.lock()
+            && let Some(session) = guard.as_ref()
+        {
+            session.cancel.store(true, Ordering::Release);
+        }
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
@@ -1296,10 +1306,13 @@ fn handle_receiver_connection(stream: TcpStream, ip: IpAddr, shared: Arc<Receive
                 && let Ok(mut guard) = shared.session.lock()
                 && guard.as_ref().is_some_and(|s| s.session_id == *session_id)
             {
-                *guard = None;
+                if let Some(session) = guard.take() {
+                    session.cancel.store(true, Ordering::Release);
+                }
                 let _ = shared.events.send(ReceiverEvent::Failed {
                     session_id: session_id.clone(),
                     reason: "The sender cancelled the transfer.".into(),
+                    cancelled: true,
                 });
             }
             let _ = http::write_empty_response(reader.get_mut(), 200);
@@ -1414,6 +1427,7 @@ fn handle_prepare_upload(
             session_id: session_id.clone(),
             sender_alias: sender_alias.clone(),
             dest_dir: shared.dest_dir.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
             pending_approval: true,
             total_bytes,
             done_bytes: 0,
@@ -1458,7 +1472,7 @@ fn handle_prepare_upload(
             clear_session(shared, &session_id);
             let _ = http::write_empty_response(reader.get_mut(), 403);
         }
-        OfferDecision::Accept { dest_dir } => {
+        OfferDecision::Accept { dest_dir, cancel } => {
             let still_active = {
                 let Ok(mut guard) = shared.session.lock() else {
                     let _ = http::write_empty_response(reader.get_mut(), 500);
@@ -1466,6 +1480,7 @@ fn handle_prepare_upload(
                 };
                 if let Some(session) = guard.as_mut().filter(|s| s.session_id == session_id) {
                     session.dest_dir = dest_dir;
+                    session.cancel = cancel;
                     session.pending_approval = false;
                     true
                 } else {
@@ -1503,6 +1518,7 @@ fn handle_upload(
 
     let (
         dest_dir,
+        session_cancel,
         relative_path,
         display_name,
         expected_size,
@@ -1522,6 +1538,17 @@ fn handle_upload(
             let _ = http::write_empty_response(reader.get_mut(), 403);
             return;
         };
+        if session.cancel.load(Ordering::Acquire) {
+            drop(guard);
+            clear_session(shared, session_id);
+            let _ = shared.events.send(ReceiverEvent::Failed {
+                session_id: session_id.clone(),
+                reason: "Transfer cancelled.".into(),
+                cancelled: true,
+            });
+            let _ = http::write_empty_response(reader.get_mut(), 403);
+            return;
+        }
         let Some(file) = session.files.get(file_id) else {
             let _ = http::write_empty_response(reader.get_mut(), 403);
             return;
@@ -1532,6 +1559,7 @@ fn handle_upload(
         }
         (
             session.dest_dir.clone(),
+            session.cancel.clone(),
             file.relative_path.clone(),
             file.display_name.clone(),
             file.size,
@@ -1549,6 +1577,7 @@ fn handle_upload(
         let _ = shared.events.send(ReceiverEvent::Failed {
             session_id: session_id.clone(),
             reason: format!("{display_name} did not match its declared size."),
+            cancelled: false,
         });
         let _ = http::write_empty_response(reader.get_mut(), 422);
         return;
@@ -1560,7 +1589,7 @@ fn handle_upload(
         &relative_path,
         &mut body_reader,
         Some(expected_size),
-        &shared.stop,
+        &session_cancel,
         |written| {
             let _ = shared.events.send(ReceiverEvent::Progress {
                 session_id: session_id.clone(),
@@ -1580,11 +1609,20 @@ fn handle_upload(
         Ok(ok) => ok,
         Err(err) => {
             clear_session(shared, session_id);
+            let was_cancelled =
+                session_cancel.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire);
             let _ = shared.events.send(ReceiverEvent::Failed {
                 session_id: session_id.clone(),
-                reason: format!("Could not receive {display_name}: {err}"),
+                reason: if was_cancelled {
+                    "Transfer cancelled.".into()
+                } else {
+                    format!("Could not receive {display_name}: {err}")
+                },
+                cancelled: was_cancelled,
             });
-            let status = if err.kind() == io::ErrorKind::InvalidData {
+            let status = if was_cancelled {
+                403
+            } else if err.kind() == io::ErrorKind::InvalidData {
                 422
             } else {
                 500
@@ -1600,6 +1638,7 @@ fn handle_upload(
         let _ = shared.events.send(ReceiverEvent::Failed {
             session_id: session_id.clone(),
             reason: format!("{display_name} ended before all bytes arrived."),
+            cancelled: false,
         });
         let _ = http::write_empty_response(reader.get_mut(), 422);
         return;
@@ -1736,6 +1775,7 @@ mod tests {
                             .decision
                             .send(OfferDecision::Accept {
                                 dest_dir: approve_dest.clone(),
+                                cancel: Arc::new(AtomicBool::new(false)),
                             })
                             .unwrap();
                     }
@@ -1888,6 +1928,7 @@ mod tests {
                         .decision
                         .send(OfferDecision::Accept {
                             dest_dir: dst_accept.clone(),
+                            cancel: Arc::new(AtomicBool::new(false)),
                         })
                         .unwrap();
                     break;
@@ -1962,6 +2003,7 @@ mod tests {
                         .decision
                         .send(OfferDecision::Accept {
                             dest_dir: dst_accept2.clone(),
+                            cancel: Arc::new(AtomicBool::new(false)),
                         })
                         .unwrap();
                     break;
@@ -2098,6 +2140,7 @@ mod tests {
                             .decision
                             .send(OfferDecision::Accept {
                                 dest_dir: approve_dest.clone(),
+                                cancel: Arc::new(AtomicBool::new(false)),
                             })
                             .unwrap();
                     }
@@ -2121,6 +2164,56 @@ mod tests {
             contents,
             vec![b"alpha-data".to_vec(), b"beta-data".to_vec()]
         );
+        rx.stop();
+    }
+
+    #[test]
+    fn cancelling_accepted_receive_aborts_upload_and_leaves_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big.bin");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(&src, vec![0xABu8; 256 * 1024]).unwrap();
+
+        let mut rx = loopback_receiver(&dst, None, Protocol::Https);
+        let peer = peer_for(&rx);
+        let rx_cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_progress = rx_cancel.clone();
+        let events = rx.events().clone();
+        let approve_dest = dst.clone();
+        let approver = std::thread::spawn(move || {
+            let mut saw_cancelled = false;
+            for ev in events {
+                match ev {
+                    ReceiverEvent::Offer(offer) => {
+                        offer
+                            .decision
+                            .send(OfferDecision::Accept {
+                                dest_dir: approve_dest.clone(),
+                                cancel: cancel_on_progress.clone(),
+                            })
+                            .unwrap();
+                    }
+                    ReceiverEvent::Progress { .. } => {
+                        cancel_on_progress.store(true, Ordering::Release);
+                    }
+                    ReceiverEvent::Failed { cancelled, .. } => {
+                        saw_cancelled = cancelled;
+                        break;
+                    }
+                    ReceiverEvent::Completed { .. } => break,
+                    _ => {}
+                }
+            }
+            saw_cancelled
+        });
+
+        let send_cancel = AtomicBool::new(false);
+        let send_res = send_files(&peer, "Sender", &[src], None, &send_cancel, |_| {});
+        let saw_cancelled = approver.join().unwrap();
+        assert!(send_res.is_err());
+        assert!(saw_cancelled);
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0);
         rx.stop();
     }
 }

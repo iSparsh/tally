@@ -12,8 +12,8 @@ use tally_core::nearby::connect::{
 };
 use tally_core::nearby::localsend::{
     DEFAULT_PORT, DEFAULT_RECEIVE_DURATION, IncomingOffer, LocalSendError, LocalSendPeer,
-    LocalSendReceiver, Protocol, ReceiverConfig, ReceiverEvent, discover_on_lan, generate_pin,
-    send_files,
+    LocalSendReceiver, OfferDecision, Protocol, ReceiverConfig, ReceiverEvent, discover_on_lan,
+    generate_pin, send_files,
 };
 use tally_core::nearby::rclone::{CloudRemote, RcloneClient};
 use tally_core::nearby::tailscale::{
@@ -84,6 +84,7 @@ pub struct NearbyServices {
     managed_mounts: Mutex<ManagedMounts>,
     mount_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     receiver: Mutex<Option<LocalSendReceiver>>,
+    receive_jobs: Mutex<HashMap<String, (u64, String, usize)>>,
     localsend_cache: Mutex<Option<(Instant, Vec<LocalSendPeer>)>>,
     localsend_scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
@@ -553,6 +554,29 @@ impl Services {
         });
     }
 
+    pub fn accept_localsend_offer(
+        self: &Arc<Self>,
+        window: u64,
+        offer: IncomingOffer,
+        dest_dir: PathBuf,
+    ) {
+        let label = format!("Receive from {}", offer.sender_alias);
+        let items: Vec<PathBuf> = offer
+            .files
+            .iter()
+            .map(|f| PathBuf::from(&f.display_name))
+            .collect();
+        let (id, cancel) =
+            self.begin_nearby_job(window, label.clone(), Some(dest_dir.clone()), items);
+        self.nearby
+            .receive_jobs
+            .lock()
+            .insert(offer.session_id.clone(), (id, label, 0));
+        let _ = offer
+            .decision
+            .send(OfferDecision::Accept { dest_dir, cancel });
+    }
+
     pub fn start_localsend_receive(
         self: &Arc<Self>,
         window: u64,
@@ -613,6 +637,7 @@ impl Services {
                     let _ = std::thread::Builder::new()
                         .name("tally-localsend-events".into())
                         .spawn(move || {
+                            let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
                             for event in events {
                                 match event {
                                     ReceiverEvent::Offer(offer) => {
@@ -621,17 +646,57 @@ impl Services {
                                             Event::Nearby(NearbyEvent::ReceiveOffer(offer)),
                                         );
                                     }
-                                    ReceiverEvent::Progress { progress, .. } => {
+                                    ReceiverEvent::Progress {
+                                        session_id,
+                                        progress,
+                                    } => {
+                                        if let Some((job_id, label, done)) = forward_svc
+                                            .nearby
+                                            .receive_jobs
+                                            .lock()
+                                            .get_mut(&session_id)
+                                        {
+                                            *done = progress.done_items as usize;
+                                            if last_tick.elapsed() >= PROGRESS_THROTTLE
+                                                || progress.done_bytes == progress.total_bytes
+                                            {
+                                                last_tick = Instant::now();
+                                                forward_svc.push(
+                                                    window,
+                                                    Event::Op {
+                                                        id: *job_id,
+                                                        event: OpEvent::Progress(to_op_progress(
+                                                            label, &progress,
+                                                        )),
+                                                    },
+                                                );
+                                            }
+                                        }
                                         forward_svc.push(
                                             window,
                                             Event::Nearby(NearbyEvent::ReceiveProgress(progress)),
                                         );
                                     }
                                     ReceiverEvent::Completed {
+                                        session_id,
                                         sender_alias,
                                         saved_files,
-                                        ..
                                     } => {
+                                        if let Some((job_id, label, _)) = forward_svc
+                                            .nearby
+                                            .receive_jobs
+                                            .lock()
+                                            .remove(&session_id)
+                                        {
+                                            forward_svc.finish_nearby_job(
+                                                window,
+                                                job_id,
+                                                label,
+                                                saved_files.len(),
+                                                Vec::new(),
+                                                false,
+                                            );
+                                        }
                                         forward_svc.push(
                                             window,
                                             Event::Nearby(NearbyEvent::ReceiveCompleted {
@@ -640,13 +705,48 @@ impl Services {
                                             }),
                                         );
                                     }
-                                    ReceiverEvent::Failed { reason, .. } => {
-                                        forward_svc.push(
-                                            window,
-                                            Event::Nearby(NearbyEvent::ReceiveFailed { reason }),
-                                        );
+                                    ReceiverEvent::Failed {
+                                        session_id,
+                                        reason,
+                                        cancelled,
+                                    } => {
+                                        if let Some((job_id, label, done)) = forward_svc
+                                            .nearby
+                                            .receive_jobs
+                                            .lock()
+                                            .remove(&session_id)
+                                        {
+                                            let failed = if cancelled {
+                                                Vec::new()
+                                            } else {
+                                                vec![(PathBuf::from(&label), reason.clone())]
+                                            };
+                                            forward_svc.finish_nearby_job(
+                                                window, job_id, label, done, failed, cancelled,
+                                            );
+                                        }
+                                        if !cancelled {
+                                            forward_svc.push(
+                                                window,
+                                                Event::Nearby(NearbyEvent::ReceiveFailed {
+                                                    reason,
+                                                }),
+                                            );
+                                        }
                                     }
                                     ReceiverEvent::Stopped { reason } => {
+                                        for (_, (job_id, label, done)) in
+                                            forward_svc.nearby.receive_jobs.lock().drain()
+                                        {
+                                            forward_svc.finish_nearby_job(
+                                                window,
+                                                job_id,
+                                                label,
+                                                done,
+                                                Vec::new(),
+                                                true,
+                                            );
+                                        }
                                         let msg = match reason {
                                             tally_core::nearby::localsend::StopReason::Manual => {
                                                 None

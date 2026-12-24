@@ -350,7 +350,7 @@ pub fn accept_incoming_transfer(s: &mut Ui) {
         dest_dir
     };
     s.nearby.receive_dir = dest_dir.clone();
-    let _ = offer.decision.send(OfferDecision::Accept { dest_dir });
+    s.services.accept_localsend_offer(s.id, *offer, dest_dir);
 }
 
 pub fn decline_incoming_transfer(s: &mut Ui) {
