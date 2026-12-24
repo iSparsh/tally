@@ -3013,6 +3013,7 @@ source = "git+https://github.com/anomalyco/rune?rev=60692252b953373ac66b13225505
 dependencies = [
  "rune-core",
  "rune-deflate",
+ "rune-font",
 ]
 
 [[package]]

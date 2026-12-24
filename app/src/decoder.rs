@@ -22,6 +22,7 @@ const PLAIN_CODEC_MAGIC: &[&[u8]] = &[
     b"#?RADIANCE",
     b"#?RGBE",
 ];
+const SVG_FALLBACK_FONT: &str = "Inter";
 const BOM: char = '\u{feff}';
 const STREAM_OVER: u64 = 64 << 20;
 const MIN_DELAY_MS: u32 = 20;
@@ -86,14 +87,22 @@ fn needs_image_crate(bytes: &[u8]) -> bool {
         .any(|magic| bytes.starts_with(magic))
 }
 
+fn draw_svg(bytes: &[u8], max_px: u32) -> Result<Rgba> {
+    let options = rune_theme_opencode::FONTS.iter().fold(
+        rune::image::SvgRasterOptions::new(max_px).fallback_family(SVG_FALLBACK_FONT),
+        |options, &font| options.font_bytes(font),
+    );
+    let (width, height, pixels) =
+        rune::image::svg_rgba_with_options(bytes, &options).map_err(|e| anyhow!("{e}"))?;
+    Rgba::new(width, height, pixels, max_px)
+}
+
 pub fn decode(bytes: &[u8], max_px: u32, animate: bool) -> Result<Rgba> {
     if needs_image_crate(bytes) {
         return decode_builtin(bytes, max_px, animate);
     }
     if looks_like_svg(bytes) {
-        let (width, height, pixels) =
-            rune::image::svg_rgba(bytes, max_px).map_err(|e| anyhow!("{e}"))?;
-        return Rgba::new(width, height, pixels, max_px);
+        return draw_svg(bytes, max_px);
     }
     if animate
         && may_move(bytes)
@@ -235,5 +244,19 @@ mod tests {
         image.wait().unwrap();
         assert_eq!(image.frame_count(), 2);
         assert_eq!(image.frame_ends().unwrap(), [0.08, 0.16]);
+    }
+
+    #[test]
+    fn words_in_drawings_are_drawn() {
+        let svg = |family: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><text x="4" y="30" font-size="28" font-family="{family}" fill="#000">Hello</text></svg>"##
+            )
+        };
+        for family in ["sans-serif", "Arial", "No Such Face", "monospace"] {
+            let drawn = decode(svg(family).as_bytes(), 120, false).unwrap();
+            let inked = drawn.pixels.chunks(4).filter(|px| px[3] > 128).count();
+            assert!(inked > 100, "{family}: {inked}");
+        }
     }
 }

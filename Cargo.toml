@@ -43,6 +43,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1
     "retained-paint",
     "svg",
     "svg-raster",
+    "svg-text",
     "text-edit",
     "text-full",
     "text-selection",
