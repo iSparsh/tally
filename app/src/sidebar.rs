@@ -561,7 +561,7 @@ fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
                     s.trash_hovered = false;
                     actions::drop_to_trash(s, files);
                 })
-                .drop_feedback(|_: &Ui, _| DropFeedback::new(Some(rune::DragOperation::Move)));
+                .drop_feedback(|_: &Ui, _| DropFeedback::move_files().accepts(actions::DROPS));
             if s.trash_hovered {
                 row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
             } else {
@@ -582,7 +582,7 @@ fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
                         .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
                 })
                 .on_drop_files(move |s: &mut Ui, files, tx| {
-                    actions::drop_into(s, path.clone(), files, tx.drag_mods())
+                    actions::drop_into(s, path.clone(), files, tx)
                 })
                 .on_drop_hover(move |s: &mut Ui, over, tx| {
                     actions::spring_hover(s, hover.clone(), over, tx)

@@ -241,7 +241,7 @@ fn folder_drop(e: El, pane_id: u64, target: PathBuf) -> El {
     let hover = target.clone();
     let feedback = target.clone();
     e.on_drop_files(move |s: &mut Ui, files, tx| {
-        actions::drop_files(s, pane_id, Some(target.clone()), files, tx.drag_mods())
+        actions::drop_files(s, pane_id, Some(target.clone()), files, tx)
     })
     .accepts_drag(move |_: &Ui, paths| {
         !paths
@@ -261,19 +261,17 @@ fn folder_drop(e: El, pane_id: u64, target: PathBuf) -> El {
 
 fn background_drop(e: El, pane_id: u64, current: Option<PathBuf>) -> El {
     let feedback = current.clone();
-    e.on_drop_files(move |s: &mut Ui, files, tx| {
-        actions::drop_files(s, pane_id, None, files, tx.drag_mods())
-    })
-    .accepts_drag(move |_: &Ui, paths| {
-        let Some(current) = &current else {
-            return true;
-        };
-        !paths.iter().all(|p| p.parent() == Some(current.as_path()))
-    })
-    .drop_feedback(move |s: &Ui, info| match &feedback {
-        Some(dest) => actions::drop_feedback(s, dest, info),
-        None => DropFeedback::none(),
-    })
+    e.on_drop_files(move |s: &mut Ui, files, tx| actions::drop_files(s, pane_id, None, files, tx))
+        .accepts_drag(move |_: &Ui, paths| {
+            let Some(current) = &current else {
+                return true;
+            };
+            !paths.iter().all(|p| p.parent() == Some(current.as_path()))
+        })
+        .drop_feedback(move |s: &Ui, info| match &feedback {
+            Some(dest) => actions::drop_feedback(s, dest, info),
+            None => DropFeedback::none(),
+        })
 }
 
 fn selection_lit(s: &Ui, focused: bool) -> bool {
@@ -376,7 +374,7 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         .min_h(0.0)
         .fill(k.c.bg_base)
         .on_drop_files(move |s: &mut Ui, files, tx| {
-            actions::drop_files(s, pane_id, None, files, tx.drag_mods())
+            actions::drop_files(s, pane_id, None, files, tx)
         })
         .child(archive)
         .child(header)

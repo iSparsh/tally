@@ -13,6 +13,8 @@ use crate::menus::ContextMenuState;
 use crate::services::{DEVICE, Operation, Record, SearchRequest, WRITABLE};
 
 pub const SPRING_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
+pub const DROPS: rune::DragOperations =
+    rune::DragOperations::COPY.union(rune::DragOperations::MOVE);
 const TOAST_SECONDS: f64 = 5.0;
 const ERROR_TOAST_SECONDS: f64 = 10.0;
 const TOAST_LIMIT: usize = 4;
@@ -1951,13 +1953,7 @@ fn droppable(dest: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn drop_files(
-    ui: &mut Ui,
-    pane_id: u64,
-    target: Option<PathBuf>,
-    files: &[PathBuf],
-    mods: Mods,
-) {
+pub fn drop_files(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, files: &[PathBuf], tx: &Tx) {
     let Some(pane) = ui.find_pane(pane_id) else {
         return;
     };
@@ -1966,23 +1962,32 @@ pub fn drop_files(
         toast(ui, "Drops need a folder", None);
         return;
     };
-    drop_into(ui, dest, files, mods);
+    drop_into(ui, dest, files, tx);
 }
 
-pub fn drop_operation(
+fn held_operation(mods: Mods) -> Option<rune::DragOperation> {
+    use rune::DragOperation;
+    match (mods.ctrl, mods.shift) {
+        (true, true) => Some(DragOperation::Link),
+        (true, false) => Some(DragOperation::Copy),
+        (false, true) => Some(DragOperation::Move),
+        (false, false) => None,
+    }
+}
+
+fn asked_operation(
     ui: &Ui,
     dest: &Path,
     files: &[PathBuf],
-    mods: Mods,
+    tx: &Tx,
 ) -> Option<rune::DragOperation> {
+    let offered = usual_operation(ui, dest, files).unwrap_or(rune::DragOperation::Copy);
+    held_operation(tx.drag_mods()).or(tx.drop_operation().filter(|chosen| *chosen != offered))
+}
+
+fn usual_operation(ui: &Ui, dest: &Path, files: &[PathBuf]) -> Option<rune::DragOperation> {
     use rune::DragOperation;
     use tally_core::config::DropAction;
-    match (mods.ctrl, mods.shift) {
-        (true, true) => return Some(DragOperation::Link),
-        (true, false) => return Some(DragOperation::Copy),
-        (false, true) => return Some(DragOperation::Move),
-        _ => {}
-    }
     match ui.services.config().general.drop_action {
         DropAction::Auto => {
             let same = same_filesystem(files, dest, |path| DEVICE.get(path));
@@ -2002,20 +2007,26 @@ pub fn drop_feedback(ui: &Ui, dest: &Path, info: &rune::DropInfo) -> rune::DropF
     if !can_write_into(dest) {
         return rune::DropFeedback::none();
     }
-    match drop_operation(ui, dest, info.paths(), info.mods()) {
-        Some(op) => rune::DropFeedback::from(op),
-        None => rune::DropFeedback::from(rune::DragOperation::Copy),
-    }
+    let operation = held_operation(info.mods())
+        .or_else(|| usual_operation(ui, dest, info.paths()))
+        .unwrap_or(rune::DragOperation::Copy);
+    rune::DropFeedback::from(operation).accepts(DROPS | operation.into())
 }
 
-pub fn drop_into(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], mods: Mods) {
+pub fn drop_into(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], tx: &Tx) {
+    let asked = asked_operation(ui, &dest, files, tx);
+    place_files(ui, dest, files, asked);
+}
+
+fn place_files(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], asked: Option<rune::DragOperation>) {
     use rune::DragOperation;
     let files = droppable(&dest, files);
     if files.is_empty() || !can_write_into(&dest) {
         return;
     }
-    let chosen = mods.ctrl || mods.shift;
-    if !chosen && ui.services.config().general.drop_action == tally_core::config::DropAction::Auto {
+    if asked.is_none()
+        && ui.services.config().general.drop_action == tally_core::config::DropAction::Auto
+    {
         ui.services.offload(
             ui.id,
             move || {
@@ -2031,7 +2042,7 @@ pub fn drop_into(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], mods: Mods) {
         );
         return;
     }
-    let Some(kind) = drop_operation(ui, &dest, &files, mods) else {
+    let Some(kind) = asked.or_else(|| usual_operation(ui, &dest, &files)) else {
         ui.dialog = Some(Dialog::Drop { paths: files, dest });
         return;
     };
@@ -3000,6 +3011,12 @@ pub fn spring_hover(s: &mut Ui, target: SpringTarget, over: bool, tx: &mut Tx) {
     let current = s.spring.as_ref().map(|(t, _)| t);
     if over {
         if current != Some(&target) {
+            if let SpringTarget::Folder(path, _) = &target {
+                let path = path.clone();
+                s.services.background(move || {
+                    DEVICE.learn(&path);
+                });
+            }
             s.spring = Some((target, std::time::Instant::now()));
             tx.wake_after(SPRING_DELAY);
         }
@@ -3144,12 +3161,7 @@ mod tests {
                 assert_eq!(ui.inline_edit.is_some(), writable, "{folder:?}");
             }
             ui.inline_edit = None;
-            drop_into(
-                &mut ui,
-                folder.clone(),
-                std::slice::from_ref(&loose),
-                Mods::default(),
-            );
+            place_files(&mut ui, folder.clone(), std::slice::from_ref(&loose), None);
             let mut rt = rune::Runtime::new(
                 ui,
                 crate::view::view,
