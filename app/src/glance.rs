@@ -1057,12 +1057,16 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
         )
         .child(
             col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
                 .gap(2.0)
                 .child(
                     text(entry.name.clone())
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
-                        .max_lines(1),
+                        .w_full()
+                        .truncate_middle(),
                 )
                 .child(text(sub).font(k.ty.text_small).color(k.c.text_muted)),
         );

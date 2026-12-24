@@ -1137,7 +1137,13 @@ pub fn trim_jobs(jobs: &mut Vec<crate::services::JobView>) {
 pub fn toast(ui: &mut Ui, title: &str, detail: Option<String>) {
     let title = crate::diagnostics::sanitize_toast_text(title);
     let detail = detail
-        .map(|value| crate::diagnostics::sanitize_toast_text(&value))
+        .map(|value| {
+            let lines: Vec<String> = value
+                .lines()
+                .map(crate::diagnostics::sanitize_toast_text)
+                .collect();
+            lines.join("\n")
+        })
         .filter(|value| !value.is_empty());
     push_toast(
         ui,
