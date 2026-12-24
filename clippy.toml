@@ -1,0 +1,13 @@
+disallowed-methods = [
+    { path = "gio::prelude::FileExt::child", replacement = "crate::named::child" },
+    { path = "gio::prelude::FileExt::resolve_relative_path", replacement = "crate::named::child" },
+    { path = "gio::FileInfo::name", replacement = "crate::named::name" },
+    { path = "gio::FileInfo::display_name", replacement = "crate::named::name" },
+    { path = "gio::prelude::MountOperationExt::connect_ask_password", reason = "crashes when the text is missing" },
+    { path = "glib::BookmarkFile::title", reason = "crashes when it is missing" },
+    { path = "glib::BookmarkFile::description", reason = "crashes when it is missing" },
+    { path = "glib::BookmarkFile::mime_type", reason = "crashes when it is missing" },
+    { path = "glib::BookmarkFile::added_date_time", reason = "crashes when it is missing" },
+    { path = "glib::BookmarkFile::modified_date_time", reason = "crashes when it is missing" },
+    { path = "glib::BookmarkFile::visited_date_time", reason = "crashes when it is missing" },
+]

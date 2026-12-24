@@ -9,6 +9,7 @@ pub mod journal;
 pub mod listing;
 pub mod location;
 pub mod mounts;
+mod named;
 pub mod operations;
 pub mod order;
 pub mod process;

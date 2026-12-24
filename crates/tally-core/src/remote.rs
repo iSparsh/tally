@@ -131,13 +131,13 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
     };
     let mut out = Vec::new();
     while let Some(info) = children.next_file(Some(cancel))? {
-        if !info.has_attribute("standard::name") {
+        let Some(name) = crate::named::name(&info) else {
             continue;
-        }
+        };
         let child = children.child(&info);
         let mut entry = Entry::unlisted(PathBuf::from(child.uri().as_str()));
         entry.remote_version = Some(Box::new(Version::from_info(&info)));
-        entry.rename(info.name().as_os_str());
+        entry.rename(name.as_os_str());
         entry.kind = match info.file_type() {
             gio::FileType::Directory => EntryKind::Dir,
             gio::FileType::SymbolicLink => EntryKind::Symlink,

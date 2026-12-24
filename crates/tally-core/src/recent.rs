@@ -221,9 +221,12 @@ mod tests {
         let (book, _) = load(&path).unwrap();
         book.has_application(remote, "Editor").unwrap();
         book.has_group(remote, "notes").unwrap();
+        let written = String::from_utf8(book.to_data().unwrap().to_vec()).unwrap();
+        let kept = parse(&written).unwrap();
+        let kept = kept.iter().find(|item| item.href == remote).unwrap();
         assert_eq!(
-            book.visited_date_time(remote).unwrap().to_unix(),
-            1735689600
+            kept.visited,
+            crate::entry::system_time_from_unix(1735689600)
         );
         book.has_application(&file_uri(&local), APP).unwrap();
     }

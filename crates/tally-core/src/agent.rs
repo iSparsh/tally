@@ -71,8 +71,14 @@ impl WindowDef {
                 });
             }
             tab.active_pane = tab.active_pane.min(tab.panes.len() - 1);
+            tab.split = tab.split.filter(|split| split.is_finite());
         }
         self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        self.size = self
+            .size
+            .filter(|size| size.iter().all(|side| side.is_finite()));
+        self.sidebar_width = self.sidebar_width.filter(|width| width.is_finite());
+        self.preview_width = self.preview_width.filter(|width| width.is_finite());
         self
     }
 }

@@ -8,6 +8,8 @@ mod depth;
 mod diagnostics;
 mod dialogs;
 mod drag_card;
+#[cfg(test)]
+mod fuzz;
 mod glance;
 mod ipc;
 #[cfg(test)]

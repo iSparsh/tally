@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::entry::format_size;
 use crate::journal::{Claim, Earlier, Journal, Landing, Trust};
+use crate::named;
 use crate::trash::{self, TrashItem};
 use draft::{Draft, Spot};
 use flush::{SteadyWriter, Unflushed};
@@ -3108,7 +3109,8 @@ fn gio_transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpCon
         let result = file
             .basename()
             .context("missing file name")
-            .and_then(|name| job.gio_item(&file, &folder.child(name), 0, false, true));
+            .and_then(|name| named::child(&folder, name))
+            .and_then(|target| job.gio_item(&file, &target, 0, false, true));
         match result {
             Ok(()) => {
                 if job.report.skipped == skipped {
@@ -3255,7 +3257,8 @@ impl Transfer<'_> {
         };
         let mut number = 1;
         loop {
-            let part = folder.child(draft::part_name(name.as_os_str(), number));
+            let part = named::child(&folder, draft::part_name(name.as_os_str(), number))
+                .map_err(|e| failed(e.to_string()))?;
             if !part.query_exists(gio::Cancellable::NONE) {
                 self.ctx
                     .note(|journal| journal.partial(&gio_path(&part), &gio_path(file), Claim::Name))
@@ -3463,10 +3466,8 @@ impl Transfer<'_> {
                 ConflictChoice::KeepBoth => {
                     number += 1;
                     let name = wanted.basename().context("missing destination name")?;
-                    target = wanted
-                        .parent()
-                        .context("missing destination folder")?
-                        .child(duplicate_name(&name, directory, number));
+                    let folder = wanted.parent().context("missing destination folder")?;
+                    target = named::child(&folder, duplicate_name(&name, directory, number))?;
                 }
                 ConflictChoice::Merge if both_dirs => {
                     anyhow::ensure!(
@@ -3603,15 +3604,16 @@ impl Transfer<'_> {
         let children = file.enumerate_children("standard::name", flags, gio::Cancellable::NONE)?;
         while let Some(info) = children.next_file(gio::Cancellable::NONE)? {
             self.check()?;
-            anyhow::ensure!(info.has_attribute("standard::name"), "invalid folder entry");
-            let name = info.name();
-            anyhow::ensure!(
-                name.file_name() == Some(name.as_os_str()),
-                "invalid folder entry"
-            );
+            let name = named::name(&info).context("invalid folder entry")?;
             let child = children.child(&info);
-            self.gio_item(&child, &target.child(name), depth + 1, exact, record)
-                .with_context(|| gio_path(&child).display().to_string())?;
+            self.gio_item(
+                &child,
+                &named::child(target, name)?,
+                depth + 1,
+                exact,
+                record,
+            )
+            .with_context(|| gio_path(&child).display().to_string())?;
         }
         if let (_, Some(error)) = children.close(gio::Cancellable::NONE) {
             return Err(error.into());
