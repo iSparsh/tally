@@ -43,6 +43,7 @@ const REMOTE: Glyph = Glyph(
     &["folder-remote-symbolic", "network-server-symbolic"],
     &crate::lucide::SERVER,
 );
+const CLOUD: Glyph = Glyph(&["folder-remote-symbolic"], &crate::lucide::CLOUD);
 const EJECT_NAMES: &[&str] = &["media-eject-symbolic"];
 
 fn with_glyph(row: SidebarRow, s: &Ui, k: &Kit, glyph: Glyph) -> SidebarRow {
@@ -266,16 +267,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     }
 
     if config.appearance.show_network {
-        let mut remote = Section::new("Remote", "remote");
+        let mut remote = Section::new("Network", "remote");
         remote = remote.row(nav_row_selected(
             k,
             s,
             "Network",
             NETWORK,
-            &Location::Remote {
-                uri: "network:///".into(),
-                label: "Network".into(),
-            },
+            &Location::Network,
             current,
             ROW_HEIGHT,
         ));
@@ -321,6 +319,127 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     })
                     .key(format!("mount-{uri}")),
             );
+        }
+        for mount in &s.network_mounts {
+            if s.services.is_managed_mount(&mount.mountpoint) {
+                continue;
+            }
+            let loc = Location::local(mount.mountpoint.clone());
+            let selected = current.same_folder(&loc);
+            let menu = loc.clone();
+            let busy = s
+                .nearby
+                .mount_busy
+                .contains(&mount.mountpoint.display().to_string());
+            let mut mount_row = SidebarRow::new(&mount.label).selected(selected).on_select(
+                move |s: &mut Ui, tx| {
+                    s.navigate(loc.clone());
+                    tx.blur();
+                },
+            );
+            if busy {
+                mount_row = with_centered_glyph(mount_row, s, k, REMOTE, selected)
+                    .height(DRIVE_ROW_HEIGHT)
+                    .subtitle("Disconnecting…")
+                    .subtitle_color(k.c.text_muted)
+                    .trailing(removal_loader(
+                        k,
+                        "Disconnecting",
+                        "Disconnecting mount…",
+                        false,
+                    ));
+            } else {
+                mount_row = with_glyph(mount_row, s, k, REMOTE).height(ROW_HEIGHT);
+                if mount.is_fuse {
+                    let disc_path = mount.mountpoint.clone();
+                    let disc_label = mount.label.clone();
+                    let btn = IconButton::new(&crate::lucide::UNPLUG)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .help("Disconnect")
+                        .on_press(move |s: &mut Ui| {
+                            crate::nearby::disconnect_network_mount(
+                                s,
+                                disc_path.clone(),
+                                disc_label.clone(),
+                            );
+                        })
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE);
+                    mount_row = mount_row.trailing(row().child(btn));
+                }
+            }
+            remote = remote.row(
+                arrow_stop(k, mount_row.build(k))
+                    .help(format!("{} ({})", mount.source, mount.fstype))
+                    .on_secondary_press(move |s: &mut Ui, point, _| {
+                        actions::place_context(s, menu.clone(), point)
+                    })
+                    .key(format!("netmount-{}", mount.mountpoint.display())),
+            );
+        }
+        for cloud in &s.cloud_remotes {
+            let mounted = s.services.managed_mount_path(&cloud.name);
+            let selected = mounted
+                .as_ref()
+                .is_some_and(|p| current.same_folder(&Location::local(p.clone())));
+            let key = format!("cloud:{}", cloud.name);
+            let busy = s.nearby.mount_busy.contains(&key);
+            let open_cloud = cloud.clone();
+            let mut cloud_row =
+                SidebarRow::new(&cloud.name)
+                    .selected(selected)
+                    .on_select(move |s: &mut Ui, tx| {
+                        crate::nearby::open_cloud_remote(s, open_cloud.clone());
+                        tx.blur();
+                    });
+            if busy {
+                cloud_row = with_centered_glyph(cloud_row, s, k, CLOUD, selected)
+                    .height(DRIVE_ROW_HEIGHT)
+                    .subtitle("Connecting…")
+                    .subtitle_color(k.c.text_muted)
+                    .trailing(removal_loader(
+                        k,
+                        "Connecting",
+                        "Mounting online drive…",
+                        false,
+                    ));
+            } else {
+                cloud_row = with_glyph(cloud_row, s, k, CLOUD).height(ROW_HEIGHT);
+                if let Some(mp) = mounted {
+                    let disc_label = cloud.name.clone();
+                    let btn = IconButton::new(&crate::lucide::UNPLUG)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .help("Disconnect")
+                        .on_press(move |s: &mut Ui| {
+                            crate::nearby::disconnect_network_mount(
+                                s,
+                                mp.clone(),
+                                disc_label.clone(),
+                            );
+                        })
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE);
+                    cloud_row = cloud_row.trailing(row().child(btn));
+                }
+            }
+            remote = remote.row(
+                arrow_stop(k, cloud_row.build(k))
+                    .help(cloud.provider_label.clone())
+                    .key(format!("cloud-{}", cloud.name)),
+            );
+        }
+        for dropbox in &s.dropbox_folders {
+            remote = remote.row(nav_row_selected(
+                k,
+                s,
+                &dropbox.label,
+                CLOUD,
+                &Location::local(dropbox.path.clone()),
+                current,
+                ROW_HEIGHT,
+            ));
         }
         sidebar = sidebar.child(remote.build(s, k));
     }

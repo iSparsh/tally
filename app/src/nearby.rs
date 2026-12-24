@@ -2,12 +2,16 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{
-    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar,
-    Spinner, TextInput, headless,
+use rune::{
+    Anim, Color, Cx, DropFeedback, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row,
+    text,
 };
-use tally_core::location::Location;
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, Checkbox, ControlSize, Divider,
+    IconButton, IconButtonVariant, Kit, Progress, ScrollBar, Spinner, Switch, TextInput, headless,
+};
+use tally_core::entry::format_size;
+use tally_core::location::{Location, display_local};
 use tally_core::nearby::connect::{ConnectSpec, ServerProtocol};
 use tally_core::nearby::localsend::{IncomingOffer, LocalSendPeer, OfferDecision};
 use tally_core::nearby::rclone::CloudRemote;
@@ -27,6 +31,13 @@ const PICKER_ROW_HEIGHT: f32 = 36.0;
 const PICKER_ICON_SIZE: f32 = 16.0;
 const PICKER_LIST_KEY: &str = "send-picker-list";
 const PICKER_INPUT_KEY: &str = "send-picker-input";
+const PAGE_MAX_WIDTH: f32 = 820.0;
+const PAGE_PAD_X: f32 = 28.0;
+const PAGE_PAD_Y: f32 = 20.0;
+const PAGE_SECTION_GAP: f32 = 20.0;
+const PAGE_ROW_MIN_H: f32 = 48.0;
+const PAGE_ROW_PX: f32 = 12.0;
+const PAGE_ROW_PY: f32 = 8.0;
 
 #[derive(Clone, Debug)]
 pub struct ActiveReceive {
@@ -133,7 +144,7 @@ impl ConnectForm {
         self.protocol = parsed.protocol;
         self.host.replace_text(&parsed.host);
         self.port
-            .replace_text(&parsed.port.map(|p| p.to_string()).unwrap_or_default());
+            .replace_text(parsed.port.map(|p| p.to_string()).unwrap_or_default());
         self.path.replace_text(&parsed.path);
         self.username.replace_text(&parsed.username);
         self.use_tls = parsed.use_tls;
@@ -958,7 +969,7 @@ fn tailscale_picker_hint(k: &Kit, state: &TailscaleState, loaded: bool) -> Optio
                     .build(k),
             )
         }
-        TailscaleState::SignedOut { .. } => Some(
+        TailscaleState::SignedOut => Some(
             Callout::warning()
                 .title("Tailscale is signed out")
                 .description("Run `tailscale up` in a terminal to see your devices.")
@@ -1070,5 +1081,774 @@ pub fn open_folder_for_path(s: &mut Ui, path: &Path) {
         s.navigate(Location::local(path.to_path_buf()));
     } else if let Some(parent) = path.parent() {
         s.navigate(Location::local(parent.to_path_buf()));
+    }
+}
+
+pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
+    let k = crate::view::kit_for(s, cx);
+    let scanning = s.nearby.tailscale_loading || s.nearby.localsend_scanning;
+    let receiving = s.nearby.receiver.is_some();
+
+    let refresh_control = if scanning {
+        el().size(28.0, 28.0)
+            .center()
+            .child(Spinner::new().size(14.0).build(k))
+    } else {
+        IconButton::new(&lucide::REFRESH_CW)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Refresh devices and servers")
+            .on_press(|s: &mut Ui| refresh(s, true))
+            .build(k)
+            .press_scale(crate::view::PRESS_SCALE)
+    };
+
+    let receive_toggle = row()
+        .gap(8.0)
+        .items_center()
+        .help("Listen for LocalSend transfers on this network")
+        .child(
+            text("Receive Files")
+                .font(k.ty.ui_compact)
+                .color(k.c.text_base),
+        )
+        .child(
+            Switch::new(receiving)
+                .label("Receive Files")
+                .hide_label()
+                .on_toggle(toggle_receive)
+                .build(k),
+        );
+
+    let connect_btn = Button::new("Connect to Server…")
+        .variant(ButtonVariant::Submit)
+        .icon(&lucide::PLUG)
+        .help("Connect to SFTP, SMB, WebDAV, FTP, or NFS (Ctrl+K)")
+        .on_press(open_connect_dialog)
+        .build(k)
+        .press_scale(crate::view::PRESS_SCALE);
+
+    let header = row()
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text("Network")
+                        .font(rune::TextStyle {
+                            size: 18.0,
+                            line_height: 24.0,
+                            ..k.ty.ui_medium
+                        })
+                        .color(k.c.text_base),
+                )
+                .children(scanning.then(|| {
+                    text("Looking for nearby devices…")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                })),
+        )
+        .child(receive_toggle)
+        .child(refresh_control)
+        .child(connect_btn);
+
+    let mut content = col()
+        .w_full()
+        .max_w(PAGE_MAX_WIDTH)
+        .gap(PAGE_SECTION_GAP)
+        .child(header);
+
+    if let Some(err) = &s.nearby.error {
+        content = content.child(
+            Callout::danger()
+                .title("Network")
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text(err.clone())
+                                .font(k.ty.text_small)
+                                .color(k.c.text_base)
+                                .wrap_anywhere()
+                                .grow(1.0),
+                        )
+                        .child(
+                            IconButton::new(&lucide::X)
+                                .variant(IconButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Small)
+                                .help("Dismiss")
+                                .on_press(|s: &mut Ui| s.nearby.error = None)
+                                .build(k),
+                        ),
+                )
+                .build(k),
+        );
+    }
+
+    if let Some(rx) = &s.nearby.receiver {
+        content = content.child(active_receive_strip(s, k, rx));
+    }
+
+    if !s.nearby.waiting_files.is_empty() {
+        content = content.child(waiting_files_section(s, k));
+    }
+
+    content = content.child(devices_section(s, k));
+
+    if !s.cloud_remotes.is_empty() || !s.dropbox_folders.is_empty() {
+        content = content.child(online_drives_section(s, k));
+    }
+
+    content = content.child(servers_section(s, k));
+
+    col()
+        .key(format!("network-page-{pane_id}"))
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .px(PAGE_PAD_X)
+        .py(PAGE_PAD_Y)
+        .items_center()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k))
+        .child(content)
+}
+
+fn active_receive_strip(s: &Ui, k: &Kit, rx: &ActiveReceive) -> El {
+    let dest = rx.dest_dir.clone();
+    let remaining = format_remaining(rx.expires_at);
+    let subtitle = format!(
+        "Port {} · Saves to {} · Stops in {}",
+        rx.port,
+        display_local(&rx.dest_dir),
+        remaining
+    );
+    let mut top = row()
+        .w_full()
+        .gap(12.0)
+        .items_center()
+        .child(icon(&lucide::WIFI, 18.0).color(k.c.icon_base))
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text(format!("Receiving as {}", rx.alias))
+                                .font(k.ty.body_medium)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .children(
+                            rx.pin
+                                .as_ref()
+                                .map(|pin| Badge::new(format!("PIN {pin}")).build(k)),
+                        ),
+                )
+                .child(
+                    text(subtitle)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            Checkbox::new(s.nearby.receive_require_pin)
+                .label("Require PIN")
+                .on_toggle(|s: &mut Ui| {
+                    s.nearby.receive_require_pin = !s.nearby.receive_require_pin;
+                    let dest = s.nearby.receive_dir.clone();
+                    let pin = s.nearby.receive_require_pin;
+                    s.services.start_localsend_receive(s.id, dest, pin);
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Open Folder")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut Ui| open_folder_for_path(s, &dest))
+                .build(k),
+        )
+        .child(
+            Button::new("Stop")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut Ui| s.services.stop_localsend_receive(s.id))
+                .build(k),
+        );
+
+    let mut strip = col()
+        .key("network-receive-strip")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted);
+    top = top.min_w(0.0);
+    strip = strip.child(top);
+
+    if let Some(progress) = &rx.progress {
+        let ratio = if progress.total_bytes > 0 {
+            (progress.done_bytes as f32 / progress.total_bytes as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let detail = format!(
+            "{} · {} of {}",
+            progress.current,
+            format_size(progress.done_bytes),
+            format_size(progress.total_bytes),
+        );
+        strip = strip
+            .child(
+                text(detail)
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .truncate(),
+            )
+            .child(Progress::new(Some(ratio)).build(k));
+    }
+
+    strip
+}
+
+fn waiting_files_section(s: &Ui, k: &Kit) -> El {
+    let mut rows = Vec::new();
+    for file in &s.nearby.waiting_files {
+        let save_file = file.clone();
+        let discard_name = file.name.clone();
+        let dest_dir = s.nearby.receive_dir.clone();
+        rows.push(network_row(
+            k,
+            format!("waiting-{}", file.name),
+            &lucide::INBOX,
+            &file.name,
+            format!("Taildrop · {}", format_size(file.size)),
+            false,
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    Button::new("Save to Downloads")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut Ui| {
+                            s.services.save_taildrop_file(
+                                s.id,
+                                save_file.clone(),
+                                dest_dir.clone(),
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("Discard")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut Ui| {
+                            s.services.discard_taildrop_file(s.id, discard_name.clone());
+                        })
+                        .build(k),
+                ),
+        ));
+    }
+    page_section(k, "Waiting Files", rows)
+}
+
+fn devices_section(s: &Ui, k: &Kit) -> El {
+    let mut section = col().w_full().gap(8.0).child(
+        text("Devices")
+            .font(k.ty.body_medium)
+            .color(k.c.text_base)
+            .px(4.0),
+    );
+
+    if let Some(status_banner) =
+        tailscale_page_banner(k, &s.nearby.tailscale, s.nearby.tailscale_loaded)
+    {
+        section = section.child(status_banner);
+    }
+
+    let mut rows = Vec::new();
+    if let TailscaleState::Ready { peers, .. } = &s.nearby.tailscale {
+        let mut sorted: Vec<&TailscalePeer> = peers.iter().collect();
+        sorted.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+        });
+        for peer in sorted {
+            let subtitle = if peer.online {
+                format!("Tailscale · {}", os_label(&peer.os))
+            } else {
+                format!("Tailscale · {} · Asleep", os_label(&peer.os))
+            };
+            let trailing = if !peer.online {
+                Badge::new("Asleep").variant(BadgeVariant::Subtle).build(k)
+            } else if matches!(
+                peer.os.to_ascii_lowercase().as_str(),
+                "linux" | "macos" | "windows"
+            ) && !peer.host.is_empty()
+            {
+                let uri = format!("sftp://{}/", peer.host);
+                let label = peer.label.clone();
+                Button::new("Open SFTP")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut Ui| {
+                        s.navigate(Location::Remote {
+                            uri: uri.clone(),
+                            label: label.clone(),
+                        });
+                    })
+                    .build(k)
+            } else {
+                el()
+            };
+            let mut item = network_row(
+                k,
+                format!("ts-peer-{}", peer.id),
+                device_icon(&peer.os),
+                &peer.label,
+                subtitle,
+                !peer.online,
+                trailing,
+            );
+            if peer.online {
+                let drop_peer = peer.clone();
+                item = item
+                    .help(format!(
+                        "Drop files here to send to {} via Taildrop",
+                        peer.label
+                    ))
+                    .drop_feedback(|_: &Ui, info| {
+                        if info.paths().is_empty() {
+                            DropFeedback::none()
+                        } else {
+                            DropFeedback::from(rune::DragOperation::Copy)
+                                .accepts(rune::DragOperations::COPY)
+                        }
+                    })
+                    .on_drop_files(move |s: &mut Ui, paths, _| {
+                        let files: Vec<PathBuf> = paths.to_vec();
+                        if files.iter().any(|p| p.is_dir()) {
+                            actions::error_with_location(
+                                s,
+                                "Taildrop sends files only",
+                                "Compress the folder first, or send it with LocalSend.",
+                                Some("Taildrop"),
+                            );
+                        } else if !files.is_empty() {
+                            s.services.send_taildrop(s.id, drop_peer.clone(), files);
+                        }
+                    });
+            }
+            rows.push(item);
+        }
+    }
+
+    for peer in &s.nearby.localsend_peers {
+        let subtitle = if peer.device_model.is_empty() {
+            format!("LocalSend · {}", peer.address)
+        } else {
+            format!("LocalSend · {} · {}", peer.device_model, peer.address)
+        };
+        let icon_glyph = if peer.device_type.eq_ignore_ascii_case("mobile") {
+            &lucide::SMARTPHONE
+        } else {
+            &lucide::WIFI
+        };
+        let drop_peer = peer.clone();
+        let item = network_row(
+            k,
+            format!("ls-peer-{}", peer.fingerprint),
+            icon_glyph,
+            &peer.alias,
+            subtitle,
+            false,
+            Badge::new("LocalSend")
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        )
+        .help(format!(
+            "Drop files or folders here to send to {}",
+            peer.alias
+        ))
+        .drop_feedback(|_: &Ui, info| {
+            if info.paths().is_empty() {
+                DropFeedback::none()
+            } else {
+                DropFeedback::from(rune::DragOperation::Copy).accepts(rune::DragOperations::COPY)
+            }
+        })
+        .on_drop_files(move |s: &mut Ui, paths, _| {
+            let files: Vec<PathBuf> = paths.to_vec();
+            if !files.is_empty() {
+                s.services
+                    .send_localsend(s.id, drop_peer.clone(), files, None);
+            }
+        });
+        rows.push(item);
+    }
+
+    if rows.is_empty() {
+        let empty_text = match &s.nearby.tailscale {
+            TailscaleState::NotInstalled => {
+                "Install Tailscale for Taildrop, or open LocalSend on another device on this network."
+            }
+            _ => {
+                "No devices nearby right now. Open LocalSend on another device or wake a Tailscale device."
+            }
+        };
+        section = section.child(
+            text(empty_text)
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .px(4.0),
+        );
+    } else {
+        section = section.child(flat_list_surface(k, rows));
+    }
+
+    section
+}
+
+fn online_drives_section(s: &Ui, k: &Kit) -> El {
+    let mut rows = Vec::new();
+    for remote in &s.cloud_remotes {
+        let mounted = s.services.managed_mount_path(&remote.name);
+        let key = format!("cloud:{}", remote.name);
+        let busy = s.nearby.mount_busy.contains(&key);
+        let subtitle = if busy {
+            format!("{} · Connecting…", remote.provider_label)
+        } else if mounted.is_some() {
+            format!("{} · Connected", remote.provider_label)
+        } else {
+            remote.provider_label.clone()
+        };
+        let open_remote = remote.clone();
+        let trailing = if busy {
+            el().size(24.0, 24.0)
+                .center()
+                .child(Spinner::new().size(14.0).build(k))
+        } else if let Some(mp) = mounted.clone() {
+            let open_mp = mp.clone();
+            let disc_label = remote.name.clone();
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    Button::new("Open")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut Ui| s.navigate(Location::local(open_mp.clone())))
+                        .build(k),
+                )
+                .child(
+                    Button::new("Disconnect")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut Ui| {
+                            disconnect_network_mount(s, mp.clone(), disc_label.clone())
+                        })
+                        .build(k),
+                )
+        } else {
+            let btn_remote = remote.clone();
+            Button::new("Open")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut Ui| open_cloud_remote(s, btn_remote.clone()))
+                .build(k)
+        };
+        rows.push(
+            network_row(
+                k,
+                format!("cloud-{}", remote.name),
+                &lucide::CLOUD,
+                &remote.name,
+                subtitle,
+                false,
+                trailing,
+            )
+            .on_press(move |s: &mut Ui| open_cloud_remote(s, open_remote.clone())),
+        );
+    }
+
+    for folder in &s.dropbox_folders {
+        let path = folder.path.clone();
+        let open_path = folder.path.clone();
+        rows.push(
+            network_row(
+                k,
+                format!("dropbox-{}", folder.label),
+                &lucide::CLOUD,
+                &folder.label,
+                display_local(&folder.path),
+                false,
+                Button::new("Open")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut Ui| s.navigate(Location::local(open_path.clone())))
+                    .build(k),
+            )
+            .on_press(move |s: &mut Ui| s.navigate(Location::local(path.clone()))),
+        );
+    }
+
+    page_section(k, "Online Drives", rows)
+}
+
+fn servers_section(s: &Ui, k: &Kit) -> El {
+    let mut rows = Vec::new();
+
+    for (name, uri) in &s.remote_mounts {
+        let loc = Location::Remote {
+            uri: uri.clone(),
+            label: name.clone(),
+        };
+        let open_loc = loc.clone();
+        let disc_uri = uri.clone();
+        rows.push(
+            network_row(
+                k,
+                format!("gvfs-{}", uri),
+                &lucide::SERVER,
+                name,
+                crate::diagnostics::sanitize_text(uri),
+                false,
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        Button::new("Open")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut Ui| s.navigate(open_loc.clone()))
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("Disconnect")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut Ui| {
+                                crate::sidebar::disconnect(s, disc_uri.clone())
+                            })
+                            .build(k),
+                    ),
+            )
+            .on_press(move |s: &mut Ui| s.navigate(loc.clone())),
+        );
+    }
+
+    for mount in &s.network_mounts {
+        if s.services.is_managed_mount(&mount.mountpoint) {
+            continue;
+        }
+        let open_mp = mount.mountpoint.clone();
+        let click_mp = mount.mountpoint.clone();
+        let disc_mp = mount.mountpoint.clone();
+        let disc_label = mount.label.clone();
+        let subtitle = format!("{} · {}", mount.fstype, mount.source);
+        let mut trailing = row().gap(8.0).items_center().child(
+            Button::new("Open")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut Ui| s.navigate(Location::local(open_mp.clone())))
+                .build(k),
+        );
+        if mount.is_fuse {
+            trailing = trailing.child(
+                Button::new("Disconnect")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut Ui| {
+                        disconnect_network_mount(s, disc_mp.clone(), disc_label.clone())
+                    })
+                    .build(k),
+            );
+        }
+        rows.push(
+            network_row(
+                k,
+                format!("netmount-{}", mount.mountpoint.display()),
+                &lucide::SERVER,
+                &mount.label,
+                subtitle,
+                false,
+                trailing,
+            )
+            .on_press(move |s: &mut Ui| s.navigate(Location::local(click_mp.clone()))),
+        );
+    }
+
+    for bookmark in &s.bookmarks {
+        let loc = tally_core::xdg::location_for_bookmark(bookmark);
+        let Location::Remote { uri, label } = loc else {
+            continue;
+        };
+        if s.remote_mounts.iter().any(|(_, mounted)| mounted == &uri) {
+            continue;
+        }
+        let open_loc = Location::Remote {
+            uri: uri.clone(),
+            label: label.clone(),
+        };
+        let click_loc = open_loc.clone();
+        rows.push(
+            network_row(
+                k,
+                format!("saved-server-{uri}"),
+                &lucide::SERVER,
+                &bookmark.label,
+                crate::diagnostics::sanitize_text(&uri),
+                false,
+                Button::new("Connect")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut Ui| s.navigate(open_loc.clone()))
+                    .build(k),
+            )
+            .on_press(move |s: &mut Ui| s.navigate(click_loc.clone())),
+        );
+    }
+
+    if rows.is_empty() {
+        return col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                text("Servers")
+                    .font(k.ty.body_medium)
+                    .color(k.c.text_base)
+                    .px(4.0),
+            )
+            .child(
+                text("No servers connected. Use Connect to Server to open SFTP, SMB, WebDAV, FTP, or NFS.")
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted)
+                    .px(4.0),
+            );
+    }
+
+    page_section(k, "Servers", rows)
+}
+
+fn page_section(k: &Kit, title: &str, rows: Vec<El>) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            text(title.to_owned())
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .px(4.0),
+        )
+        .child(flat_list_surface(k, rows))
+}
+
+fn flat_list_surface(k: &Kit, rows: Vec<El>) -> El {
+    let mut list = col()
+        .w_full()
+        .radius(k.radius.lg)
+        .clip_rounded(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted);
+    for (idx, item) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            list = list.child(Divider::horizontal().build(k));
+        }
+        list = list.child(item);
+    }
+    list
+}
+
+fn network_row(
+    k: &Kit,
+    key: String,
+    glyph: &'static rune::Icon,
+    title: &str,
+    subtitle: String,
+    muted: bool,
+    trailing: El,
+) -> El {
+    let icon_color = if muted {
+        k.c.icon_faint
+    } else {
+        k.c.icon_muted
+    };
+    let title_color = if muted { k.c.text_muted } else { k.c.text_base };
+    k.interactive(
+        row()
+            .key(key)
+            .w_full()
+            .min_h(PAGE_ROW_MIN_H)
+            .px(PAGE_ROW_PX)
+            .py(PAGE_ROW_PY)
+            .gap(12.0)
+            .items_center()
+            .hover_group()
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .child(icon(glyph, 16.0).color(icon_color))
+            .child(
+                col()
+                    .gap(2.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(title.to_owned())
+                            .font(k.ty.ui_compact)
+                            .color(title_color)
+                            .truncate(),
+                    )
+                    .child(
+                        text(subtitle)
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_faint)
+                            .truncate(),
+                    ),
+            )
+            .child(trailing),
+    )
+}
+
+fn tailscale_page_banner(k: &Kit, state: &TailscaleState, loaded: bool) -> Option<El> {
+    if !loaded {
+        return None;
+    }
+    match state {
+        TailscaleState::Ready {
+            taildrop_enabled: false,
+            ..
+        } => Some(
+            Callout::warning()
+                .title("Taildrop is disabled for your tailnet")
+                .description(
+                    "Turn on Taildrop in your Tailscale admin console to send and receive files.",
+                )
+                .build(k),
+        ),
+        TailscaleState::Error(msg) => Some(
+            Callout::danger()
+                .title("Could not reach Tailscale")
+                .description(msg.clone())
+                .build(k),
+        ),
+        other => tailscale_picker_hint(k, other, true),
     }
 }
