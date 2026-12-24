@@ -1092,6 +1092,28 @@ impl Services {
         .detach();
     }
 
+    pub fn newest_offload<T: Send + 'static>(
+        &self,
+        window: u64,
+        lane: newest::Lane,
+        work: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut crate::state::Ui, &mut rune::Tx, T) + Send + 'static,
+    ) {
+        let services = self.shared();
+        self.newest(window, lane, move || {
+            if services.closed.lock().contains(&window) {
+                return;
+            }
+            let follow: Box<Follow> = match guarded(work) {
+                Ok(done) => Box::new(move |ui, tx| then(ui, tx, done)),
+                Err(error) => Box::new(move |ui, _| {
+                    crate::actions::error_with_location(ui, "Something went wrong", error, None)
+                }),
+            };
+            services.push(window, Event::Then(Followup(follow)));
+        });
+    }
+
     pub fn background(&self, work: impl FnOnce() + Send + 'static) {
         blocking::unblock(move || {
             let _ = guarded(work);

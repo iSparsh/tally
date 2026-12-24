@@ -424,13 +424,31 @@ fn ensure_player(ui: &mut Ui, entry: &Entry, audio: bool) {
     } else {
         Player::file(entry.path())
     };
-    player.set_looping(false);
     let (services, window) = (ui.services.clone(), ui.id);
     player.set_waker(Arc::new(move || services.wake_window(window)));
-    if !audio {
-        player.set_muted(true);
-    }
-    glance.player = Some(player);
+    let path = entry.path();
+    ui.services.newest_offload(
+        ui.id,
+        Lane::Player,
+        move || {
+            if audio {
+                let _ = player.state();
+            }
+            player.set_looping(false);
+            if !audio {
+                player.set_muted(true);
+            }
+            player
+        },
+        move |ui, _, player| {
+            if let Some(glance) = &mut ui.glance
+                && glance.entry.path() == path
+                && glance.player.is_none()
+            {
+                glance.player = Some(player);
+            }
+        },
+    );
 }
 
 struct Settle<F: Fn(&mut Facts)> {
