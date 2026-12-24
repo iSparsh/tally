@@ -19,7 +19,7 @@ use rune_kit::{
 use tally_core::Entry;
 use tally_core::entry::Measured;
 use tally_core::location::{ArchiveLocation, Location};
-use tally_core::thumbnails::MediaInfo;
+use tally_core::thumbnails::{MediaInfo, is_audio};
 
 use crate::actions;
 use crate::services::newest::Lane;
@@ -76,9 +76,6 @@ const IMAGE_EXT: &[&str] = &[
 ];
 const VIDEO_EXT: &[&str] = &[
     "mp4", "mov", "m4v", "mkv", "webm", "avi", "mpg", "mpeg", "wmv", "flv", "3gp",
-];
-const AUDIO_EXT: &[&str] = &[
-    "mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "ogg", "opus", "oga", "wma",
 ];
 const TEXT_EXT: &[&str] = &[
     "txt", "md", "markdown", "json", "toml", "yaml", "yml", "xml", "html", "htm", "css", "js",
@@ -720,7 +717,7 @@ fn ensure_media(ui: &mut Ui, entry: &Entry) {
         let _settled = settled;
         let probed = crate::services::guarded(|| {
             let info = tally_core::thumbnails::media_info(&path);
-            let audio = is_audio(&info, &path);
+            let audio = is_audio(&path, &info.mime);
             update_facts(&path, stamp, |facts| {
                 facts.info = Some(info);
                 facts.info_pending = false;
@@ -1772,11 +1769,11 @@ fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
     if mime == "application/pdf" {
         return Kind::Pdf;
     }
+    if is_audio(Path::new(&*entry.name), mime) {
+        return Kind::Audio;
+    }
     if mime.starts_with("video/") {
         return Kind::Video;
-    }
-    if mime.starts_with("audio/") {
-        return Kind::Audio;
     }
     if mime.starts_with("image/") {
         return Kind::Image;
@@ -1790,8 +1787,6 @@ fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
         Kind::Pdf
     } else if VIDEO_EXT.contains(&ext.as_str()) {
         Kind::Video
-    } else if AUDIO_EXT.contains(&ext.as_str()) {
-        Kind::Audio
     } else if IMAGE_EXT.contains(&ext.as_str()) {
         Kind::Image
     } else if mime.starts_with("text/")
@@ -1802,18 +1797,6 @@ fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
     } else {
         Kind::Other
     }
-}
-
-fn is_audio(info: &MediaInfo, path: &Path) -> bool {
-    if info.mime.starts_with("audio/") {
-        return true;
-    }
-    let ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    AUDIO_EXT.contains(&ext.as_str())
 }
 
 fn cache_root() -> PathBuf {
@@ -1940,6 +1923,21 @@ fn extract_artwork(path: &Path, stamp: Stamp) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_files_named_like_video_still_open_as_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, mime) in [
+            ("talk.weba", "video/webm"),
+            ("part.mp2", "video/mpeg"),
+            ("book.M4B", "application/octet-stream"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let entry = Entry::from_path(&path, true);
+            assert!(kind_of(&entry, Some(mime)) == Kind::Audio, "{name}");
+        }
+    }
 
     #[test]
     fn remembered_file_facts_stay_bounded() {

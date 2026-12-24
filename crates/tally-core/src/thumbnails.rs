@@ -60,6 +60,11 @@ const SANDBOX_READ_ONLY: &[&str] = &[
 const SANDBOX_PROGRAMS: &[&str] = &["bwrap", "/usr/bin/bwrap", "/bin/bwrap"];
 const INPUT_EXT_MAX: usize = 8;
 const STALE_AFTER: Duration = Duration::from_secs(3600);
+const AUDIO_EXT: &[&str] = &[
+    "aac", "ac3", "aif", "aifc", "aiff", "amr", "ape", "au", "awb", "dsf", "dts", "eac3", "flac",
+    "m4a", "m4b", "mka", "mp2", "mp3", "mp4a", "mpc", "mpga", "mpp", "oga", "ogg", "opus", "rf64",
+    "snd", "spx", "tta", "voc", "wav", "weba", "wma", "wv",
+];
 
 #[derive(Clone, Debug, Default)]
 pub struct MediaInfo {
@@ -174,6 +179,18 @@ fn open_cache_file(path: &Path) -> Result<fs::File> {
 fn thumbnail_info(path: &Path) -> Result<png::Info<'static>> {
     let decoder = png::Decoder::new(std::io::BufReader::new(open_cache_file(path)?));
     Ok(decoder.read_info()?.info().clone())
+}
+
+pub fn is_audio(path: &Path, mime: &str) -> bool {
+    mime.starts_with("audio/")
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                AUDIO_EXT
+                    .iter()
+                    .any(|known| ext.eq_ignore_ascii_case(known))
+            })
 }
 
 fn has_film_strip(cache: &Path) -> bool {
@@ -751,7 +768,7 @@ pub fn media_info(path: &Path) -> MediaInfo {
     } else if mime == "application/pdf" {
         info.pages = pdf_pages(Sandbox::detect().as_ref(), path);
         info.format = Some("PDF".into());
-    } else if mime.starts_with("video/") || mime.starts_with("audio/") {
+    } else if mime.starts_with("video/") || is_audio(path, &mime) {
         ffprobe(Sandbox::detect().as_ref(), path, &mut info);
     }
     info

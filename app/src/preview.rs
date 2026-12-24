@@ -239,7 +239,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     .join(" · ");
     let mut rows = Vec::new();
     if let Some(info) = info {
-        let audio = info.mime.starts_with("audio/");
+        let audio = tally_core::thumbnails::is_audio(&entry.path(), &info.mime);
         if !audio {
             push_fact(
                 &mut rows,
