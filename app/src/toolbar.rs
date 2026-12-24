@@ -321,7 +321,8 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                 }
                 _ => false,
             })
-            .build(k);
+            .build(k)
+            .focus_return(crate::state::pane_focus_key(s.pane().id));
         return el()
             .key("location-edit")
             .grow(1.0)

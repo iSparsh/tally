@@ -869,6 +869,7 @@ fn inline_input(inline: &InlineEdit, k: &Kit, height: f32) -> El {
             }
         })
         .build(k)
+        .focus_return(crate::state::pane_focus_key(inline.pane))
 }
 
 fn draft_entry(inline: &InlineEdit) -> Entry {
