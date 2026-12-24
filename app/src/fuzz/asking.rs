@@ -2352,7 +2352,24 @@ fn inline_confirm_sequence(cx: &mut PropCx<'_>, dark: bool, kind: InlineKind, na
         .iter()
         .map(|entry| entry.id)
         .collect();
+    let trimmed = name.trim();
+    let target_rel = PathBuf::from(trimmed);
+    let target_exists = before_disk.0.contains_key(&target_rel);
+    let valid = !trimmed.is_empty()
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.contains('/')
+        && !trimmed.contains('\0')
+        && trimmed.len() <= 255;
     press(&mut app, Key::Enter, Mods::default());
+    let refused =
+        !trimmed.is_empty() && !valid || target_exists && !matches!(kind, InlineKind::Rename);
+    if refused {
+        app.tick(FRAMES[1]);
+        let kept = app.rt.state.inline_edit.as_ref();
+        assert_eq!(kept.map(|inline| &*inline.edit.text), Some(&*name));
+        press(&mut app, Key::Escape, Mods::default());
+    }
     wait_for(&mut app, "inline editor to close", SETTLE_MS, |app| {
         app.rt.state.inline_edit.is_none()
     });
@@ -2364,17 +2381,8 @@ fn inline_confirm_sequence(cx: &mut PropCx<'_>, dark: bool, kind: InlineKind, na
         "focus did not return to the pane after inline confirm {:?}",
         kind
     );
-    let trimmed = name.trim();
     let original = "a.txt";
-    let target_rel = PathBuf::from(trimmed);
-    let target_exists = before_disk.0.contains_key(&target_rel);
     let noop = trimmed.is_empty() || (matches!(kind, InlineKind::Rename) && trimmed == original);
-    let valid = !trimmed.is_empty()
-        && trimmed != "."
-        && trimmed != ".."
-        && !trimmed.contains('/')
-        && !trimmed.contains('\0')
-        && trimmed.len() <= 255;
     let fails =
         valid && target_exists && !(matches!(kind, InlineKind::Rename) && trimmed == original);
     cx.collect(match kind {

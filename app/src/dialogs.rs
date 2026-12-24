@@ -1475,11 +1475,12 @@ fn launch_app(s: &mut Ui, app: &AppEntry) {
         move || (tally_core::xdg::launch_app(&app, &paths), app, paths),
         |s, _, (launched, app, paths)| {
             let Err(e) = launched else { return };
-            let mut report = crate::diagnostics::ErrorReport::new("Could not open", e.to_string())
+            let cause = crate::diagnostics::root_cause(&e);
+            let mut report = crate::diagnostics::ErrorReport::new("Could not open", cause.clone())
                 .operation(format!("Open with {}", app.name))
                 .location(&s.pane().location);
             for path in &paths {
-                report.push_item(Some(path), e.to_string());
+                report.push_item(Some(path), cause.clone());
             }
             actions::error_toast(s, report);
         },

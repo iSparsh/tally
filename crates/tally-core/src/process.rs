@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::process::{
@@ -175,6 +175,19 @@ impl Drop for Watched {
     }
 }
 
+fn refused(command: &Command, error: std::io::Error) -> anyhow::Error {
+    let program = Path::new(command.get_program());
+    let placed = command.get_current_dir().is_none_or(Path::is_dir);
+    match Errno::from_io_error(&error) {
+        Some(Errno::NOENT) if placed && program.is_absolute() && program.exists() => {
+            anyhow!("The program that runs it isn’t installed")
+        }
+        Some(Errno::NOENT) if placed => anyhow!("{} isn’t installed", program.display()),
+        Some(Errno::NOEXEC) => anyhow!("It isn’t a program this computer can run"),
+        _ => error.into(),
+    }
+}
+
 pub fn spawn_detached(command: &mut Command) -> Result<()> {
     command
         .stdin(Stdio::null())
@@ -189,7 +202,7 @@ pub fn spawn_detached(command: &mut Command) -> Result<()> {
             }
         })
         .context("the program could not be tracked")?;
-    let child = command.spawn().context("the program could not start")?;
+    let child = command.spawn().map_err(|error| refused(command, error))?;
     if let Err(error) = sender.send(child) {
         let mut child = error.0;
         let _ = child.wait();
@@ -505,6 +518,30 @@ mod tests {
         let output = run_with(&mut command, &limits, Duration::from_secs(5), 1024).unwrap();
         assert!(!output.status.success());
         assert!(std::fs::metadata(&target).unwrap().len() <= 1024);
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let cause = |program: &Path| {
+            let error = spawn_detached(&mut Command::new(program)).unwrap_err();
+            error.root_cause().to_string()
+        };
+        let script = dir.path().join("script");
+        for (text, reason) in [
+            (
+                "#!/no/such/shell\n",
+                "The program that runs it isn’t installed",
+            ),
+            ("words\n", "It isn’t a program this computer can run"),
+        ] {
+            std::fs::write(&script, text).unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            std::fs::set_permissions(&script, mode).unwrap();
+            assert_eq!(cause(&script), reason);
+        }
+        let missing = Path::new("no-such-program");
+        assert_eq!(cause(missing), "no-such-program isn’t installed");
     }
 
     #[test]

@@ -1249,7 +1249,7 @@ impl Services {
                 tally_core::worker::decode_animation(&path, px)
                     .and_then(crate::decoder::shown)
                     .map(|shown| shown.image(services.images()))
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| crate::glance::picture_problem(&path, &e.to_string()))
             })
             .and_then(|result| result);
             services.push(window, Event::Picture { path, result });

@@ -36,6 +36,7 @@ struct Probe {
     info: MediaInfo,
     resolved: Option<PathBuf>,
     error: Option<String>,
+    dangling: bool,
 }
 
 static CACHE: OnceLock<Mutex<HashMap<PathBuf, Probe>>> = OnceLock::new();
@@ -111,10 +112,15 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .or_else(|| probe.as_ref().and_then(|probe| probe.error.clone()))
     {
         let (title, detail) = match entry.link_target() {
-            Some(target) if entry.link_state == LinkState::Missing => (
-                "This link is broken",
-                format!("{} is no longer there", target.display()),
-            ),
+            Some(target)
+                if entry.link_state == LinkState::Missing
+                    || probe.as_ref().is_some_and(|probe| probe.dangling) =>
+            {
+                (
+                    "This link is broken",
+                    format!("{} is no longer there", target.display()),
+                )
+            }
             _ => (
                 "Can't read this item",
                 crate::diagnostics::plain_cause(&error),
@@ -357,13 +363,19 @@ fn probe_for(s: &Ui, entry: &Entry) -> Option<Probe> {
                 .filter(|p| p.symlink_metadata().is_ok())
                 .map_or_else(|| entry.path(), Path::to_path_buf);
             let resolved = std::fs::canonicalize(&path).ok();
-            let error = std::fs::metadata(&path).err().map(|e| e.to_string());
+            let error = std::fs::metadata(&path).err();
+            let dangling = error
+                .as_ref()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && path.is_symlink();
+            let error = error.map(|e| e.to_string());
             let info = tally_core::thumbnails::media_info(&path);
             Probe {
                 stamp,
                 info,
                 resolved,
                 error,
+                dangling,
             }
         });
         let probe = probed.unwrap_or_else(|message| Probe {
@@ -371,6 +383,7 @@ fn probe_for(s: &Ui, entry: &Entry) -> Option<Probe> {
             info: MediaInfo::default(),
             resolved: None,
             error: Some(message),
+            dangling: false,
         });
         let mut kept = cache().lock();
         if kept.len() >= PROBES_KEPT {

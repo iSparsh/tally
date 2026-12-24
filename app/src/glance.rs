@@ -53,6 +53,8 @@ const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_STDOUT_BYTES: usize = 64 * 1024;
 const NO_PREVIEW: &str = "No preview is available for this file";
 const PDF_ERROR: &str = "Could not render this page";
+const PICTURE_ERROR: &str = "This picture can’t be shown";
+const EMPTY_ERROR: &str = "This file is empty";
 const BINARY_ERROR: &str = "This file looks binary and can't be shown as text";
 const PDF_PAGES_KEPT: usize = 4;
 const FACTS_KEPT: usize = 256;
@@ -401,16 +403,9 @@ pub fn on_thumbnail(
                 update_facts(path, stamp, |facts| facts.poster = Some(cached));
             }
         }
-        Ok(None) => {
+        Ok(None) | Err(_) => {
             if matches!(kind, Kind::Other) && matches!(glance.content, GlanceContent::Loading) {
                 glance.content = GlanceContent::Error(NO_PREVIEW.into());
-            }
-        }
-        Err(e) => {
-            if matches!(kind, Kind::Image | Kind::Other)
-                && matches!(glance.content, GlanceContent::Loading)
-            {
-                glance.content = GlanceContent::Error(e.clone());
             }
         }
     }
@@ -443,6 +438,16 @@ fn prepare_image(ui: &mut Ui, entry: &Entry) {
     if loading {
         let px = preview_px(ui.window_size).round() as u32;
         ui.services.request_picture(ui.id, entry.path(), px);
+    }
+}
+
+pub fn picture_problem(path: &Path, error: &str) -> String {
+    if error.contains(crate::diagnostics::OS_ERROR) {
+        crate::diagnostics::plain_cause(error)
+    } else if std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0) {
+        EMPTY_ERROR.into()
+    } else {
+        PICTURE_ERROR.into()
     }
 }
 
@@ -784,8 +789,8 @@ fn image_view(
         GlanceContent::Error(message) => return framed(error_card(k, message.clone())),
         _ => return framed(spinner_card(k, "Loading image", 360.0, 220.0)),
     };
-    if let Some(error) = image.error() {
-        return framed(error_card(k, error.to_string()));
+    if image.error().is_some() {
+        return framed(error_card(k, PICTURE_ERROR.into()));
     }
     let shown = if image.is_ready() {
         image
@@ -1128,7 +1133,7 @@ fn pdf_card(k: &Kit, facts: &Facts, window: [f32; 2], thumb: Option<&rune::Image
     let [width, height] = pdf_box(window);
     let shown = match facts.page_handle.as_ref() {
         Some(image) if image.error().is_some() => {
-            return error_card(k, image.error().map(|e| e.to_string()).unwrap_or_default());
+            return error_card(k, PDF_ERROR.into());
         }
         Some(image) if image.is_ready() => Some(image),
         _ => thumb,

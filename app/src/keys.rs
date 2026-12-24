@@ -2987,6 +2987,113 @@ pub(crate) mod tests {
         assert_eq!(f.rt.state.pane().selected_totals().size_label(), "15 B");
     }
 
+    fn says(f: &Fixture, words: &str) -> bool {
+        let shown = |e: rune::ElementInfo| e.text.is_some_and(|text| text.contains(words));
+        f.rt.elements().into_iter().any(shown)
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_used_stays_in_the_box_to_be_fixed() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        let old = f.path("a.txt");
+        f.set(|s| s.pane_mut().select_only(old.clone()));
+        f.press(Key::Function(2));
+        let long = "x".repeat(300);
+        for (name, reason) in [
+            ("a/b", "can’t contain"),
+            ("..", "can’t be used"),
+            (long.as_str(), "too long"),
+        ] {
+            f.set(|s| s.inline_edit.as_mut().unwrap().edit.replace_text(name));
+            f.press(Key::Enter);
+            assert_eq!(f.rt.state.inline_edit.as_ref().unwrap().edit.text, name);
+            assert!(says(&f, reason), "{reason}");
+        }
+        f.set(|s| s.inline_edit.as_mut().unwrap().edit.replace_text("c"));
+        f.type_text("d");
+        f.press(Key::Enter);
+        until(&mut f, |s| s.pane().entry(&old).is_none());
+        assert!(f.path("cd").exists());
+    }
+
+    #[test]
+    fn a_folded_sidebar_section_is_folded_in_the_next_window() {
+        crate::isolated_test::run(
+            "keys::tests::a_folded_sidebar_section_is_folded_in_the_next_window",
+            || {
+                let folded = |f: &Fixture| !says(f, "File System");
+                let toggle = |f: &mut Fixture| {
+                    let header = |e: &rune::ElementInfo| {
+                        e.key.as_deref() == Some("section-header")
+                            && e.label.as_deref() == Some("Places")
+                    };
+                    let path = f.rt.elements().into_iter().find(header).unwrap().path;
+                    f.rt.click(&path);
+                };
+                let mut f = Fixture::new(&["a.txt"]);
+                assert!(!folded(&f));
+                toggle(&mut f);
+                f.frame();
+                assert!(folded(&f));
+                drop(f);
+                let mut f = Fixture::new(&["a.txt"]);
+                assert!(folded(&f));
+                toggle(&mut f);
+                f.frame();
+                assert!(!folded(&f));
+            },
+        );
+    }
+
+    #[test]
+    fn a_link_to_nothing_reads_as_broken_when_links_are_not_followed() {
+        crate::isolated_test::run(
+            "keys::tests::a_link_to_nothing_reads_as_broken_when_links_are_not_followed",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                f.set(|s| {
+                    s.services
+                        .update_config(|c| c.advanced.follow_symlinks = false)
+                });
+                let link = f.path("link");
+                std::os::unix::fs::symlink("/no/such/place", &link).unwrap();
+                f.set(Ui::reload_current);
+                until(&mut f, |s| s.pane().entry(&link).is_some());
+                f.set(|s| s.pane_mut().select_only(link.clone()));
+                for _ in 0..SETTLE_TRIES {
+                    if says(&f, "This link is broken") {
+                        break;
+                    }
+                    std::thread::sleep(SETTLE_WAIT);
+                    f.set(|s| s.pane_mut().select_only(link.clone()));
+                }
+                assert!(says(&f, "This link is broken"));
+            },
+        );
+    }
+
+    #[test]
+    fn quick_look_says_plainly_that_a_picture_is_damaged_or_empty() {
+        let mut f = Fixture::new(&["a.png", "b.png"]);
+        std::fs::write(f.path("b.png"), "").unwrap();
+        for (name, words) in [
+            ("a.png", "This picture can’t be shown"),
+            ("b.png", "This file is empty"),
+        ] {
+            let file = f.path(name);
+            f.set(|s| s.pane_mut().select_only(file.clone()));
+            f.set(crate::actions::open_glance);
+            until(&mut f, |s| {
+                s.glance.as_ref().is_some_and(|glance| {
+                    matches!(glance.content, crate::state::GlanceContent::Error(_))
+                })
+            });
+            f.frame();
+            assert!(says(&f, words), "{name}");
+            f.press(Key::Escape);
+        }
+    }
+
     fn row_visible(f: &Fixture, key: &str) -> bool {
         let list =
             f.rt.elements()

@@ -1918,7 +1918,6 @@ pub struct Ui {
     pub active_tab: usize,
     pub focus: FocusArea,
     pub sidebar_open: bool,
-    pub collapsed_sections: std::collections::HashSet<&'static str>,
     pub sidebar_width: f32,
     pub scale_seen: f32,
     pub preview_open: bool,
@@ -2075,7 +2074,6 @@ impl Ui {
             tabs,
             active_tab: 0,
             focus: FocusArea::View,
-            collapsed_sections: Default::default(),
             tab_drops: Default::default(),
             sidebar_open: !chooser_mode
                 && config.appearance.show_sidebar

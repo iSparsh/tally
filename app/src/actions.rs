@@ -94,7 +94,8 @@ fn attempt(
     let path = path.to_path_buf();
     ui.services.offload(ui.id, work, move |ui, _, done| {
         if let Err(e) = done {
-            error_for_path(ui, title, &path, e.to_string(), Some(operation));
+            let cause = crate::diagnostics::root_cause(&e);
+            error_for_path(ui, title, &path, cause, Some(operation));
         }
     });
 }
@@ -436,93 +437,86 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
     });
 }
 
-enum NameProblem {
-    Invalid,
-    Exists,
+fn name_problem(ui: &Ui, inline: &InlineEdit) -> Option<String> {
+    let name = inline.edit.text.trim();
+    if let InlineKind::Rename(target) = &inline.kind
+        && target
+            .file_name()
+            .is_some_and(|old| old.to_string_lossy() == name)
+    {
+        return None;
+    }
+    if name.is_empty() {
+        return None;
+    }
+    if let Err(problem) = tally_core::operations::valid_name(name) {
+        return Some(problem.to_string());
+    }
+    let pane = ui.find_pane(inline.pane)?;
+    let parent = pane.location.native_path()?;
+    let taken = !matches!(inline.kind, InlineKind::Rename(_))
+        && pane.entries.position(&parent.join(name)).is_some();
+    taken.then(|| format!("“{name}” already exists here"))
 }
 
-fn name_problem(taken: impl Fn(&str) -> bool, name: &str) -> Option<NameProblem> {
-    if name.is_empty()
-        || name.contains('/')
-        || name.contains('\0')
-        || name == "."
-        || name == ".."
-        || name.len() > tally_core::operations::NAME_MAX_BYTES
-    {
-        return Some(NameProblem::Invalid);
+pub fn submit_inline_edit(ui: &mut Ui) {
+    let problem = ui
+        .inline_edit
+        .as_ref()
+        .and_then(|inline| name_problem(ui, inline));
+    match problem {
+        Some(problem) => toast(ui, &problem, None),
+        None => commit_inline_edit(ui),
     }
-    if taken(name) {
-        return Some(NameProblem::Exists);
-    }
-    None
 }
 
 pub fn commit_inline_edit(ui: &mut Ui) {
     let Some(inline) = ui.inline_edit.take() else {
         return;
     };
+    if let Some(problem) = name_problem(ui, &inline) {
+        return toast(ui, &problem, None);
+    }
+    let name = inline.edit.text.trim().to_string();
     let Some(pane) = ui.find_pane(inline.pane) else {
         return;
     };
-    let location = pane.location.clone();
-    let name = inline.edit.text.trim().to_string();
-    match inline.kind {
-        InlineKind::Rename(target) => {
-            let original = target
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if name == original || name.is_empty() {
-                return;
-            }
-            match name_problem(|_| false, &name) {
-                Some(NameProblem::Exists) => {
-                    toast(ui, &format!("“{name}” already exists here"), None)
-                }
-                Some(NameProblem::Invalid) => toast(ui, "That name can’t be used", None),
-                None => {
-                    let to = target.with_file_name(&name);
-                    ui.pane_mut().renamed.push(Renamed::new(target.clone(), to));
-                    let id = ui
-                        .services
-                        .submit_operation(ui.id, Operation::Rename { path: target, name });
-                    track_job(ui, id, "Rename");
-                }
-            }
-        }
-        kind => {
-            let Some(parent) = location.native_path().map(Path::to_path_buf) else {
-                return;
-            };
-            if name.is_empty() {
-                return;
-            }
-            let taken = |name: &str| pane.entries.position(&parent.join(name)).is_some();
-            match name_problem(taken, &name) {
-                Some(NameProblem::Exists) => {
-                    toast(ui, &format!("“{name}” already exists here"), None)
-                }
-                Some(NameProblem::Invalid) => toast(ui, "That name can’t be used", None),
-                None => {
-                    ui.pending_select = Some(parent.join(&name));
-                    let (op, label) = if matches!(kind, InlineKind::NewFolder) {
-                        (Operation::CreateDir { parent, name }, "New Folder")
-                    } else {
-                        (
-                            Operation::CreateFile {
-                                parent,
-                                name,
-                                contents: Default::default(),
-                            },
-                            "New File",
-                        )
-                    };
-                    let id = ui.services.submit_operation(ui.id, op);
-                    track_job(ui, id, label);
-                }
-            }
-        }
+    let parent = pane.location.native_path().map(Path::to_path_buf);
+    if name.is_empty() {
+        return;
     }
+    let (operation, label) = match (inline.kind, parent) {
+        (InlineKind::Rename(path), _) => {
+            if path
+                .file_name()
+                .is_some_and(|old| old.to_string_lossy() == name)
+            {
+                return;
+            }
+            let to = path.with_file_name(&name);
+            ui.pane_mut().renamed.push(Renamed::new(path.clone(), to));
+            (Operation::Rename { path, name }, "Rename")
+        }
+        (_, None) => return,
+        (InlineKind::NewFolder, Some(parent)) => {
+            ui.pending_select = Some(parent.join(&name));
+            (Operation::CreateDir { parent, name }, "New Folder")
+        }
+        (InlineKind::NewFile, Some(parent)) => {
+            ui.pending_select = Some(parent.join(&name));
+            let contents = Default::default();
+            (
+                Operation::CreateFile {
+                    parent,
+                    name,
+                    contents,
+                },
+                "New File",
+            )
+        }
+    };
+    let id = ui.services.submit_operation(ui.id, operation);
+    track_job(ui, id, label);
 }
 
 pub fn cancel_inline_edit(ui: &mut Ui) {
@@ -3639,7 +3633,12 @@ pub fn open_in_new_tab(ui: &mut Ui, location: Location, background: bool) {
 pub fn spring_hover(s: &mut Ui, target: SpringTarget, over: bool, tx: &mut Tx) {
     if over
         && let SpringTarget::Section(key) = &target
-        && !s.collapsed_sections.contains(key)
+        && !s
+            .services
+            .config()
+            .appearance
+            .collapsed_sections
+            .contains(*key)
     {
         return;
     }
@@ -3690,7 +3689,9 @@ pub fn spring_poll(s: &mut Ui, tx: &mut Tx) -> bool {
             }
         }
         SpringTarget::Section(id) => {
-            s.collapsed_sections.remove(id);
+            s.services.update_config(move |c| {
+                c.appearance.collapsed_sections.remove(id);
+            });
         }
     }
     true

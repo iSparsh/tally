@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -143,6 +143,7 @@ pub struct Appearance {
     pub window_width: f32,
     pub window_height: f32,
     pub sidebar_tree: bool,
+    pub collapsed_sections: BTreeSet<String>,
     pub show_drives: bool,
     pub show_network: bool,
     pub show_recent: bool,
@@ -180,6 +181,7 @@ impl Default for Appearance {
             window_width: 1180.0,
             window_height: 760.0,
             sidebar_tree: false,
+            collapsed_sections: BTreeSet::new(),
             show_drives: true,
             show_network: true,
             show_recent: true,

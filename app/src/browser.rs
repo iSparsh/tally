@@ -914,7 +914,7 @@ fn inline_input(inline: &InlineEdit, k: &Kit, height: f32) -> El {
             Some(inline) => &mut inline.edit,
             None => stray(&mut s.stray),
         })
-        .on_submit(|s: &mut Ui, _| actions::commit_inline_edit(s))
+        .on_submit(|s: &mut Ui, _| actions::submit_inline_edit(s))
         .on_focus_change(|s: &mut Ui, focused, _| {
             if !focused {
                 actions::commit_inline_edit(s);

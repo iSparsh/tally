@@ -105,13 +105,21 @@ impl Section {
 
     fn build(self, s: &Ui, k: &Kit) -> El {
         let key = self.key;
-        let collapsed = s.collapsed_sections.contains(key);
+        let collapsed = s
+            .services
+            .config()
+            .appearance
+            .collapsed_sections
+            .contains(key);
         let header = SidebarHeader::new(self.title)
             .collapsed(collapsed)
             .on_toggle(move |s: &mut Ui, _| {
-                if !s.collapsed_sections.remove(key) {
-                    s.collapsed_sections.insert(key);
-                }
+                s.services.update_config(move |c| {
+                    let folded = &mut c.appearance.collapsed_sections;
+                    if !folded.remove(key) {
+                        folded.insert(key.into());
+                    }
+                });
             })
             .build(k);
         let section = col()

@@ -263,6 +263,10 @@ fn item_name(path: &Path) -> String {
     format!("“{}”", sanitize_path_str(&name))
 }
 
+pub fn root_cause(error: &anyhow::Error) -> String {
+    plain_cause(&error.root_cause().to_string())
+}
+
 pub fn plain_cause(message: &str) -> String {
     sentence_case(without_code(message))
 }
