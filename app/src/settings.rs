@@ -1818,6 +1818,7 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             .key(format!("shortcut-{}", command.id))
             .role("button")
             .label(command.label)
+            .focus_on_press()
             .radius(crate::keycaps::tray_radius(k))
             .cursor(rune::Cursor::Pointer)
             .focus_ring(1.5, 2.0, k.c.border_focus)
