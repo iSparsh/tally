@@ -196,7 +196,7 @@ impl Trial {
         };
         prop_assert!(!finished, "silent-after-done: {event:?}");
         prop_assert!(
-            earlier,
+            earlier || self.jobs[index].cancelled && event.is_none(),
             "queue-order: job {id} spoke before earlier jobs finished"
         );
         let own = self.jobs[index].window;

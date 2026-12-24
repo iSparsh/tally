@@ -260,7 +260,7 @@ fn item_name(path: &Path) -> String {
     format!("“{}”", sanitize_path_str(&name))
 }
 
-fn plain_cause(message: &str) -> String {
+pub fn plain_cause(message: &str) -> String {
     let Some((before, after)) = message.rsplit_once(OS_ERROR) else {
         return message.to_owned();
     };

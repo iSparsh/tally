@@ -76,7 +76,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             } else if matches!(s.dialog, Some(crate::state::Dialog::RemoteAuth { .. })) {
                 crate::auth::cancel(s);
             } else if matches!(s.dialog, Some(crate::state::Dialog::Conflict { .. })) {
-                actions::resolve_conflict(s, tally_core::operations::ConflictChoice::Skip);
+                actions::cancel_conflict(s);
             } else {
                 s.dialog = None;
             }
@@ -335,7 +335,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                             actions::new_window(s, folder);
                         }
                     }
-                } else if matches!(s.pane().view, ViewMode::Miller)
+                } else if matches!(s.pane().layout(), ViewMode::Miller)
                     && s.pane().entry(&path).is_some_and(|e| e.is_dir_like())
                 {
                     actions::miller_right(s);
@@ -387,10 +387,10 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Left => {
-            if s.focus == FocusArea::View && matches!(s.pane().view, ViewMode::Miller) {
+            if s.focus == FocusArea::View && matches!(s.pane().layout(), ViewMode::Miller) {
                 actions::miller_left(s);
                 true
-            } else if s.focus == FocusArea::View && matches!(s.pane().view, ViewMode::Grid) {
+            } else if s.focus == FocusArea::View && matches!(s.pane().layout(), ViewMode::Grid) {
                 s.pane_mut().move_cursor(-1, CursorMove::from_mods(mods));
                 true
             } else {
@@ -398,9 +398,9 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         Key::Right => {
-            if matches!(s.pane().view, ViewMode::Miller) {
+            if matches!(s.pane().layout(), ViewMode::Miller) {
                 actions::miller_right(s)
-            } else if s.focus == FocusArea::View && matches!(s.pane().view, ViewMode::Grid) {
+            } else if s.focus == FocusArea::View && matches!(s.pane().layout(), ViewMode::Grid) {
                 s.pane_mut().move_cursor(1, CursorMove::from_mods(mods));
                 true
             } else {
@@ -436,12 +436,12 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::PageDown => {
-            let step = grid_step(s) * 10;
+            let step = page_step(s);
             s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
             true
         }
         Key::PageUp => {
-            let step = grid_step(s) * 10;
+            let step = page_step(s);
             s.pane_mut().move_cursor(-step, CursorMove::from_mods(mods));
             true
         }
@@ -618,8 +618,16 @@ fn typeahead(s: &mut Ui, text: &str) {
     }
 }
 
+fn page_step(s: &Ui) -> isize {
+    let lines = s
+        .pane()
+        .page_lines
+        .load(std::sync::atomic::Ordering::Relaxed);
+    grid_step(s) * lines.saturating_sub(1).max(1) as isize
+}
+
 fn grid_step(s: &Ui) -> isize {
-    if s.pane().view == ViewMode::Grid {
+    if s.pane().layout() == ViewMode::Grid {
         let drawn = s
             .pane()
             .grid_columns
@@ -1018,7 +1026,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn return_never_replaces_on_conflict_and_escape_skips() {
+    fn return_never_replaces_on_conflict_and_escape_cancels() {
         let mut f = Fixture::new(&["a.txt", "b.txt"]);
         let (reply, answers) = crossbeam_channel::unbounded();
         let conflict = conflict(&f);
@@ -1034,9 +1042,41 @@ pub(crate) mod tests {
         f.assert_return_never_confirms("Replace", open);
         assert!(answers.try_recv().is_err(), "Return answered the conflict");
         f.press(Key::Escape);
-        assert!(matches!(answers.try_recv(), Ok(ConflictChoice::Skip)));
+        assert!(answers.try_recv().is_err(), "Escape answered the conflict");
+        assert!(f.rt.state.cancelling_jobs.contains(&1));
         assert!(f.rt.state.dialog.is_none());
         assert!(f.rt.state.conflicts.is_empty());
+    }
+
+    #[test]
+    fn page_keys_move_by_what_is_on_screen() {
+        let names: Vec<String> = (0..200).map(|i| format!("{i:03}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut f = Fixture::new(&names);
+        f.set(|s| {
+            let id = s.pane().id;
+            s.focus = crate::state::FocusArea::View;
+            s.find_pane_mut(id).unwrap().view = tally_core::config::ViewMode::List;
+        });
+        f.press(Key::Home);
+        let shown =
+            f.rt.elements()
+                .into_iter()
+                .filter(|e| e.role == "option" && e.visible[3] >= e.rect[3] - 0.5)
+                .count();
+        let place = |f: &Fixture| {
+            let cursor = f.rt.state.pane().cursor.clone().unwrap();
+            f.rt.state.pane().visible_place(&cursor).unwrap()
+        };
+        let start = place(&f);
+        f.press(Key::PageDown);
+        let moved = place(&f) - start;
+        assert!(
+            moved.abs_diff(shown) <= 2,
+            "{moved} rows, {shown} on screen"
+        );
+        f.press(Key::PageUp);
+        assert_eq!(place(&f), start);
     }
 
     #[test]
@@ -1061,7 +1101,8 @@ pub(crate) mod tests {
         assert_eq!(f.rt.state.pane().cursor, Some(f.path("a.txt")));
         assert!(answers.try_recv().is_err());
         f.press(Key::Escape);
-        assert!(matches!(answers.try_recv(), Ok(ConflictChoice::Skip)));
+        assert!(answers.try_recv().is_err(), "Escape answered the conflict");
+        assert!(f.rt.state.cancelling_jobs.contains(&1));
         assert!(f.rt.state.dialog.is_none());
     }
 

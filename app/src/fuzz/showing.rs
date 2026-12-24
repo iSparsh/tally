@@ -400,6 +400,11 @@ fn work_property() {
         services.push(
             window,
             Event::Member {
+                location: tally_core::location::ArchiveLocation {
+                    source: PathBuf::from("/pack.zip"),
+                    inner: Vec::new(),
+                },
+                name: "a.txt".into(),
                 result: Err("late".into()),
             },
         );
@@ -494,7 +499,7 @@ fn archive_property() {
         loop {
             for (at, id) in [first, second].into_iter().enumerate() {
                 for event in services.drain(id) {
-                    if let Event::Member { result } = event {
+                    if let Event::Member { result, .. } = event {
                         prop_assert!(answers[at].is_none(), "one window got two answers");
                         answers[at] = Some(result);
                     }

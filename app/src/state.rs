@@ -183,6 +183,7 @@ pub struct Pane {
     pub miller_active: usize,
     pub miller_pending: Option<(PathBuf, Instant)>,
     pub grid_columns: AtomicUsize,
+    pub page_lines: AtomicUsize,
 }
 
 impl Pane {
@@ -227,6 +228,7 @@ impl Pane {
             miller_active: 0,
             miller_pending: None,
             grid_columns: AtomicUsize::new(0),
+            page_lines: AtomicUsize::new(0),
         };
         pane.rebuild_rows();
         pane
@@ -277,6 +279,7 @@ impl Pane {
             miller_active: self.miller_active,
             miller_pending: None,
             grid_columns: AtomicUsize::new(0),
+            page_lines: AtomicUsize::new(0),
         }
     }
 
@@ -335,6 +338,20 @@ impl Pane {
             selection,
             width: config.views.miller_column_width,
             loading: self.loading,
+        }
+    }
+
+    pub fn show_lines(&self, height: f32, line: f32) {
+        let lines = (height / line.max(1.0)).floor().max(0.0) as usize;
+        self.page_lines
+            .store(lines, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn layout(&self) -> ViewMode {
+        if self.view == ViewMode::Miller && self.search.is_some() {
+            ViewMode::List
+        } else {
+            self.view
         }
     }
 
@@ -812,7 +829,7 @@ impl Pane {
             .is_some_and(|index| self.shown.row_of(index).is_some())
     }
 
-    fn retain_shown(&mut self) {
+    pub fn retain_shown(&mut self) {
         if self.selection.len() <= IN_PLACE {
             self.selection.rebase(&self.entries);
             self.selection.drop_missing();
@@ -1209,6 +1226,7 @@ pub enum Dialog {
     Password {
         action: PendingArchive,
         edit: TextEdit,
+        wrong: bool,
     },
     RemoteAuth {
         id: u64,
@@ -1271,6 +1289,10 @@ pub enum PendingArchive {
     Browse {
         pane: u64,
         source: PathBuf,
+    },
+    Open {
+        location: tally_core::location::ArchiveLocation,
+        name: String,
     },
     Continue(PathBuf),
 }
@@ -1619,6 +1641,8 @@ pub struct Ui {
     pub unfinished: Vec<tally_core::journal::Unfinished>,
     pub away: bool,
     pub closed: bool,
+    pub tab_revealed: (usize, usize),
+    pub sidebar_tucked: bool,
     pub leaving: Option<Leaving>,
     pub conflict_default: Option<ConflictChoice>,
     pub overlay_was_open: bool,
@@ -1774,6 +1798,10 @@ impl Ui {
             unfinished: Vec::new(),
             away: false,
             closed: false,
+            tab_revealed: (0, 1),
+            sidebar_tucked: !chooser_mode
+                && config.appearance.show_sidebar
+                && config.appearance.window_width < crate::view::NARROW_WIDTH,
             leaving: None,
             conflict_default: None,
             overlay_was_open: false,
@@ -2410,7 +2438,7 @@ impl Ui {
         let mut def = WindowDef {
             tabs: Vec::new(),
             active_tab: self.active_tab,
-            show_sidebar: Some(self.sidebar_open),
+            show_sidebar: Some(self.sidebar_open || self.sidebar_tucked),
             sidebar_width: Some(self.sidebar_width),
             show_preview: Some(self.preview_open),
             preview_width: Some(self.preview_width),

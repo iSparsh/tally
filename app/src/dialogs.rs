@@ -166,6 +166,14 @@ fn labeled(k: &Kit, label: &str, child: El) -> El {
         .child(child)
 }
 
+fn checkbox_label(
+    k: &Kit,
+    label: &'static str,
+) -> impl FnOnce(rune::TextStyle, rune::Color) -> El + 'static {
+    let color = k.c.text_base;
+    move |style, _| text(label).font(style).color(color)
+}
+
 fn error_callout(k: &Kit, message: &str) -> El {
     Callout::danger().description(message.to_owned()).build(k)
 }
@@ -251,7 +259,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             conflict,
             apply_to_all,
         } => conflict_dialog(s, cx, layer, conflict, *apply_to_all),
-        DialogState::Password { edit, .. } => {
+        DialogState::Password { edit, wrong, .. } => {
             let input = TextInput::new(edit)
                 .secure()
                 .label("Archive password")
@@ -264,7 +272,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .on_submit(|s: &mut Ui, _| actions::confirm_archive_password(s))
                 .build(k);
             base("archive-password", "Archive Password", WIDTH_NARROW)
-                .child(body().child(input))
+                .child(
+                    body().child(
+                        rune_kit::Field::new()
+                            .error_opt(wrong.then_some("Wrong password"))
+                            .control(input)
+                            .build(k),
+                    ),
+                )
                 .footer(confirm_footer(
                     k,
                     "Unlock",
@@ -787,17 +802,6 @@ fn summarize(paths: &[PathBuf]) -> String {
     }
 }
 
-fn entry_icon(entry: &tally_core::Entry, size: f32) -> El {
-    let icon = if entry.is_dir_like() {
-        file_icons::folder(&entry.name, false)
-    } else if entry.is_symlink() {
-        file_icons::file("link")
-    } else {
-        file_icons::file(&entry.name)
-    };
-    rune::icon(icon, size)
-}
-
 fn divider(k: &Kit) -> El {
     el().w_full().h(1.0).fill(k.c.border_muted)
 }
@@ -826,7 +830,7 @@ fn properties(
         .w_full()
         .gap(GAP)
         .items_center()
-        .child(entry_icon(entry, HEADER_ICON))
+        .child(crate::browser::entry_icon(s, entry, HEADER_ICON, false))
         .child(
             col()
                 .grow(1.0)
@@ -941,14 +945,11 @@ fn conflict_dialog(
                 .w_full()
                 .gap(GAP)
                 .items_center()
-                .child(rune::icon(
-                    if conflict.is_dir {
-                        file_icons::folder(&source, false)
-                    } else {
-                        file_icons::file(&source)
-                    },
-                    HEADER_ICON,
-                ))
+                .child(if conflict.is_dir {
+                    crate::browser::folder_icon(s, &conflict.destination, HEADER_ICON)
+                } else {
+                    rune::icon(file_icons::file(&source), HEADER_ICON)
+                })
                 .child(
                     col()
                         .grow(1.0)
@@ -970,6 +971,7 @@ fn conflict_dialog(
         .child(
             Checkbox::new(apply_all)
                 .label("Do this for all conflicts")
+                .label_with(checkbox_label(k, "Do this for all conflicts"))
                 .on_toggle(|s: &mut Ui| {
                     if let Some(DialogState::Conflict { apply_to_all, .. }) = &mut s.dialog {
                         *apply_to_all = !*apply_to_all;
@@ -989,6 +991,13 @@ fn conflict_dialog(
     base("conflict", title, WIDTH_WIDE)
         .child(content)
         .footer(footer(vec![
+            action_button(
+                k,
+                "Cancel",
+                ButtonVariant::Ghost,
+                true,
+                actions::cancel_conflict,
+            ),
             action_button(k, "Skip", ButtonVariant::Neutral, true, |s: &mut Ui| {
                 actions::resolve_conflict(s, ConflictChoice::Skip)
             }),
@@ -1002,7 +1011,7 @@ fn conflict_dialog(
             primary,
         ]))
         .click_outside(false)
-        .on_close(|s: &mut Ui| actions::resolve_conflict(s, ConflictChoice::Skip))
+        .on_close(actions::cancel_conflict)
         .build(k, layer);
 }
 
@@ -1051,6 +1060,7 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .child(
                     Checkbox::new(*regex)
                         .label("Regular expression")
+                        .label_with(checkbox_label(k, "Regular expression"))
                         .on_toggle(|s: &mut Ui| {
                             if let Some(DialogState::BatchRename { regex, .. }) = &mut s.dialog {
                                 *regex = !*regex;
@@ -1061,6 +1071,7 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .child(
                     Checkbox::new(*keep_ext)
                         .label("Keep extensions")
+                        .label_with(checkbox_label(k, "Keep extensions"))
                         .on_toggle(|s: &mut Ui| {
                             if let Some(DialogState::BatchRename { keep_ext, .. }) = &mut s.dialog {
                                 *keep_ext = !*keep_ext;

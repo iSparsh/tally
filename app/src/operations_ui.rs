@@ -267,10 +267,7 @@ pub fn compact_status(phase: JobPhase) -> String {
     match phase {
         JobPhase::Cancelling => "Cancelling…".into(),
         JobPhase::Finishing => "Finishing…".into(),
-        JobPhase::Paused {
-            percent: Some(pct), ..
-        } => format!("Paused · {pct}%"),
-        JobPhase::Paused { percent: None, .. } => "Paused".into(),
+        JobPhase::Paused { .. } => "Paused".into(),
         JobPhase::Running { percent, .. } => format!("{percent}%"),
         JobPhase::Queued => "Queued".into(),
         JobPhase::Preparing => "Preparing…".into(),
@@ -794,7 +791,7 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             let mut callout = Callout::danger().hide_icon();
             if !diagnostic.summary.is_empty() && diagnostic.summary != diagnostic.title {
                 callout = callout.child(
-                    text(diagnostic.summary.clone())
+                    text(crate::diagnostics::plain_cause(&diagnostic.summary))
                         .font(k.ty.text_small)
                         .color(k.c.text_base)
                         .wrap_anywhere()

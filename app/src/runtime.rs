@@ -54,6 +54,7 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     };
     crate::auth::reconcile(s.id, shown);
     let mut changed = s.services.take_dirty(s.id);
+    crate::tabs::reveal_active(s, tx);
     if s.window_size != s.last_frame_size {
         s.last_frame_size = s.window_size;
         changed = true;
@@ -266,6 +267,9 @@ fn handle_event(
                             source: a.source.clone(),
                         },
                         edit: rune::TextEdit::new(""),
+                        wrong: s
+                            .find_pane(pane)
+                            .is_some_and(|p| p.archive_password.is_some()),
                     });
                 }
                 if s.find_pane(pane).is_some_and(|p| {
@@ -441,7 +445,24 @@ fn handle_event(
                 *slot = Some(info);
             }
         }
-        crate::services::Event::Member { result } => actions::open_extracted(s, result),
+        crate::services::Event::Member {
+            location,
+            name,
+            result,
+        } => match result {
+            Err(error) if s.dialog.is_none() && error.to_ascii_lowercase().contains("password") => {
+                let wrong = matches!(
+                    &s.pane().location,
+                    Location::Archive(a) if a.source == location.source
+                ) && s.pane().archive_password.is_some();
+                s.dialog = Some(Dialog::Password {
+                    action: crate::state::PendingArchive::Open { location, name },
+                    edit: rune::TextEdit::new(""),
+                    wrong,
+                });
+            }
+            result => actions::open_extracted(s, result),
+        },
         crate::services::Event::Mounted {
             pane,
             location,
@@ -693,6 +714,7 @@ fn handle_event(
                 archive,
                 members,
                 dest,
+                wrong,
             } => {
                 if s.dialog.is_none() {
                     s.dialog = Some(Dialog::Password {
@@ -702,6 +724,7 @@ fn handle_event(
                             dest,
                         },
                         edit: rune::TextEdit::new(""),
+                        wrong,
                     });
                 }
             }
@@ -713,7 +736,11 @@ fn handle_event(
                 let report = std::sync::Arc::new(*report);
                 crate::clipboard::finished(id, &report, tx);
                 s.cancelling_jobs.remove(&id);
-                let failed = !report.failed.is_empty();
+                let asking = report.locked && matches!(s.dialog, Some(Dialog::Password { .. }));
+                if asking {
+                    s.jobs.retain(|job| job.id != id);
+                }
+                let failed = !report.failed.is_empty() && !asking;
                 s.conflict_default = None;
                 s.drop_questions(id);
                 let mut label = if report.operation.is_empty() {

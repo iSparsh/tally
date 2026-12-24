@@ -119,6 +119,8 @@ pub enum Event {
         info: MediaInfo,
     },
     Member {
+        location: ArchiveLocation,
+        name: String,
         result: Result<PathBuf, String>,
     },
     Op {
@@ -207,6 +209,7 @@ pub enum OpEvent {
         archive: PathBuf,
         members: Option<Vec<String>>,
         dest: PathBuf,
+        wrong: bool,
     },
 }
 
@@ -1730,14 +1733,14 @@ impl Services {
             return id;
         }
         let operation = Arc::new(operation);
-        self.op_controls.lock().insert(
-            id,
-            OpControl::new(
-                window,
-                Some(operation.clone()),
-                operation.affected_roots(&self.volume_roots.read()),
-            ),
+        let control = OpControl::new(
+            window,
+            Some(operation.clone()),
+            operation.affected_roots(&self.volume_roots.read()),
         );
+        let rejoined = matches!(record, Record::Running(_));
+        control.begun.store(rejoined, Ordering::Release);
+        self.op_controls.lock().insert(id, control);
         let result = self.operations.send(Work::Files(Box::new(OperationRequest {
             window,
             id,
@@ -1785,9 +1788,27 @@ impl Services {
     }
 
     pub fn cancel_operation(&self, id: u64) {
-        if let Some(control) = self.op_controls.lock().get(&id) {
-            control.cancel();
+        let Some(control) = self.op_controls.lock().get(&id).cloned() else {
+            return;
+        };
+        control.cancel();
+        if control.begun.swap(true, Ordering::AcqRel) {
+            return;
         }
+        if let Some(operation) = &control.scope {
+            self.restore_history((**operation).clone());
+        }
+        let report = OpReport {
+            cancelled: true,
+            ..Default::default()
+        };
+        self.tell(
+            control.window,
+            id,
+            OpEvent::Done {
+                report: Box::new(report),
+            },
+        );
     }
 
     pub fn pause_operation(&self, id: u64, paused: bool) {
@@ -1926,11 +1947,18 @@ impl Services {
                 .and_then(|result| result);
                 self.member_pending.lock().remove(&(
                     job.window,
-                    job.location.source,
-                    job.location.inner,
-                    job.name,
+                    job.location.source.clone(),
+                    job.location.inner.clone(),
+                    job.name.clone(),
                 ));
-                self.push(job.window, Event::Member { result });
+                self.push(
+                    job.window,
+                    Event::Member {
+                        location: job.location,
+                        name: job.name,
+                        result,
+                    },
+                );
             }
             Job::Folders {
                 window,
@@ -1951,6 +1979,8 @@ impl Services {
             .get(&id)
             .cloned()
             .unwrap_or_else(|| OpControl::new(window, None, Arc::default()));
+        let settled =
+            !matches!(record, Record::Running(_)) && control.begun.swap(true, Ordering::AcqRel);
         let services = self.shared();
         let tx_progress = {
             let services = services.clone();
@@ -2013,8 +2043,13 @@ impl Services {
             if let Some(journal) = ctx.journal {
                 journal.conclude(&operation, &report, false);
             }
-            self.restore_history(operation);
-            self.finish_operation(window, id, report);
+            if settled {
+                self.op_controls.lock().remove(&id);
+                self.wake_window(control.window);
+            } else {
+                self.restore_history(operation);
+                self.finish_operation(window, id, report);
+            }
             return;
         }
         self.tell(
@@ -2053,7 +2088,7 @@ impl Services {
                 archive,
                 members,
                 dest,
-                ..
+                password,
             } = &operation
         {
             self.tell(
@@ -2063,6 +2098,7 @@ impl Services {
                     archive: archive.clone(),
                     members: members.clone(),
                     dest: dest.clone(),
+                    wrong: password.is_some(),
                 },
             );
         }
@@ -2143,14 +2179,15 @@ fn available_parallelism() -> usize {
 fn folder_size(path: &Path, limit: u64, cancel: &AtomicBool) -> (Option<u64>, Option<u64>) {
     let mut total = 0u64;
     let mut items = 0u64;
-    for entry in walkdir::WalkDir::new(path)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-    {
+    for entry in walkdir::WalkDir::new(path).follow_links(false) {
         if cancel.load(Ordering::Acquire) {
             return (None, None);
         }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.path() == Some(path) => return (None, None),
+            Err(_) => continue,
+        };
         if entry.path() == path {
             continue;
         }
@@ -2336,6 +2373,63 @@ mod tests {
         let control = OpControl::new(1, None, Arc::default());
         control.cancel();
         assert_eq!(control.answer(&receiver), ConflictChoice::Skip);
+    }
+
+    #[test]
+    fn a_queued_job_is_cancelled_while_the_one_ahead_is_paused() {
+        crate::isolated_test::run(
+            "services::tests::a_queued_job_is_cancelled_while_the_one_ahead_is_paused",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+                std::fs::create_dir_all(&from).unwrap();
+                std::fs::create_dir_all(&to).unwrap();
+                std::fs::write(from.join("a"), "a").unwrap();
+                std::fs::write(from.join("b"), "b").unwrap();
+                let ui = crate::state::Ui::new(None, None);
+                let services = ui.services.clone();
+                let copy = |name: &str| Operation::Copy {
+                    paths: vec![from.join(name)],
+                    dest: to.clone(),
+                };
+                let ahead = services.submit_operation(ui.id, copy("a"));
+                services.pause_operation(ahead, true);
+                let queued = services.submit_operation(ui.id, copy("b"));
+                services.cancel_operation(queued);
+                let ended = |id: u64| {
+                    let limit = Instant::now() + Duration::from_secs(10);
+                    let mut reports = Vec::new();
+                    while Instant::now() < limit && reports.is_empty() {
+                        for event in services.drain(ui.id) {
+                            if let Event::Op {
+                                id: job,
+                                event: OpEvent::Done { report },
+                            } = event
+                                && job == id
+                            {
+                                reports.push(report);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    reports
+                };
+                let reports = ended(queued);
+                assert!(reports[0].cancelled);
+                services.pause_operation(ahead, false);
+                let limit = Instant::now() + Duration::from_secs(10);
+                while services.working() && Instant::now() < limit {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(!services.working());
+                assert!(to.join("a").exists());
+                assert!(!to.join("b").exists());
+                let again = services.drain(ui.id).into_iter().any(|event| {
+                    matches!(event, Event::Op { id, event: OpEvent::Done { .. } } if id == queued)
+                });
+                assert!(!again, "the cancelled job reported twice");
+            },
+        );
     }
 
     #[test]

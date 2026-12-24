@@ -772,23 +772,10 @@ pub fn miller_poll(ui: &mut Ui, tx: &mut rune::Tx) -> bool {
 
 pub fn extract_here(ui: &mut Ui) {
     if let Location::Archive(a) = ui.pane().location.clone() {
-        let members: Vec<String> = if ui.pane().selection.is_empty() {
-            Vec::new()
-        } else {
-            ui.pane()
-                .selection
-                .iter()
-                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .collect()
-        };
+        let members = chosen_members(ui, &a);
         let dest = a.source.parent().unwrap_or(Path::new("/")).to_path_buf();
-        let stem = a
-            .source
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Extracted".into());
+        let stem = archive::folder_name(&a.source);
         let password = ui.pane().archive_password.clone();
-        let members = (!members.is_empty()).then_some(members);
         extract_beside(ui, a.source, members, dest.join(stem), password);
         return;
     }
@@ -797,12 +784,22 @@ pub fn extract_here(ui: &mut Ui) {
             continue;
         }
         let dest = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Extracted".into());
+        let stem = archive::folder_name(&path);
         extract_beside(ui, path, None, dest.join(stem), None);
     }
+}
+
+fn chosen_members(ui: &Ui, archive: &ArchiveLocation) -> Option<Vec<String>> {
+    let members: Vec<String> = ui
+        .pane()
+        .selection
+        .iter()
+        .filter_map(|path| {
+            let inside = path.strip_prefix(&archive.source).ok()?;
+            Some(inside.to_string_lossy().into_owned())
+        })
+        .collect();
+    (!members.is_empty()).then_some(members)
 }
 
 fn extract_beside(
@@ -882,6 +879,7 @@ pub fn resume(ui: &mut Ui, record: tally_core::journal::Unfinished) {
             ui.dialog = Some(Dialog::Password {
                 action: PendingArchive::Continue(name),
                 edit: TextEdit::new(""),
+                wrong: false,
             });
         }
         return;
@@ -926,6 +924,13 @@ pub fn kind_label(kind: tally_core::journal::Kind) -> &'static str {
         Kind::History | Kind::Undo => "Undo",
         Kind::Redo => "Redo",
     }
+}
+
+pub fn cancel_conflict(ui: &mut Ui) {
+    if let Some(job) = ui.conflicts.first().map(|(job, ..)| *job) {
+        cancel_job(ui, job);
+    }
+    ui.dialog = None;
 }
 
 pub fn cancel_job(ui: &mut Ui, id: u64) {
@@ -1390,6 +1395,9 @@ fn folder_tree(home: &Path) -> rune_kit::TreeModel<rune_kit::FileNode<()>> {
 
 pub fn toggle_sidebar(ui: &mut Ui) {
     ui.sidebar_open = !ui.sidebar_open;
+    if ui.window_size[0] < crate::view::NARROW_WIDTH {
+        return;
+    }
     let open = ui.sidebar_open;
     ui.services
         .update_config(|c| c.appearance.show_sidebar = open);
@@ -1757,22 +1765,13 @@ pub fn empty_trash(ui: &mut Ui) {
 
 pub fn extract_to_dialog(ui: &mut Ui) {
     if let Location::Archive(a) = ui.pane().location.clone() {
-        let stem = a
-            .source
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Extracted".into());
+        let stem = archive::folder_name(&a.source);
         let dest = a.source.parent().unwrap_or(Path::new("/")).join(stem);
-        let members: Vec<String> = ui
-            .pane()
-            .selection
-            .iter()
-            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .collect();
+        let members = chosen_members(ui, &a);
         ui.dialog = Some(Dialog::ExtractTo {
             path: TextEdit::new(dest.display().to_string()),
             archive: a.source,
-            members: (!members.is_empty()).then_some(members),
+            members,
         });
         return;
     }
@@ -1780,10 +1779,7 @@ pub fn extract_to_dialog(ui: &mut Ui) {
     let Some(path) = paths.first().cloned() else {
         return;
     };
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Extracted".into());
+    let stem = archive::folder_name(&path);
     let dest = path.parent().unwrap_or(Path::new("/")).join(stem);
     ui.dialog = Some(Dialog::ExtractTo {
         path: TextEdit::new(dest.display().to_string()),
@@ -1870,7 +1866,7 @@ pub fn confirm_compress(ui: &mut Ui) {
 }
 
 pub fn confirm_archive_password(ui: &mut Ui) {
-    let Some(Dialog::Password { action, edit }) = &ui.dialog else {
+    let Some(Dialog::Password { action, edit, .. }) = &ui.dialog else {
         return;
     };
     let password = edit.text.clone();
@@ -1901,6 +1897,17 @@ pub fn confirm_archive_password(ui: &mut Ui) {
                 record.task.unlock(Some(password));
                 resume(ui, record);
             }
+        }
+        PendingArchive::Open { location, name } => {
+            let (location, name) = (location.clone(), name.clone());
+            ui.dialog = None;
+            for pane in ui.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+                if matches!(&pane.location, Location::Archive(a) if a.source == location.source) {
+                    pane.archive_password = Some(password.clone());
+                }
+            }
+            ui.services
+                .request_member(ui.id, location, name, Some(password));
         }
         PendingArchive::Browse { pane, source } => {
             let pane_id = *pane;

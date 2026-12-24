@@ -485,6 +485,7 @@ fn open_kind(app: &mut App, kind: OpenKind) {
                         dest: dest.clone(),
                     },
                     edit: rune::TextEdit::new(""),
+                    wrong: false,
                 });
             });
             app.tick(FRAMES[1]);
@@ -3804,6 +3805,7 @@ fn password_dialog_applies_only_on_confirm() {
                             source: archive.clone(),
                         },
                         edit: rune::TextEdit::new(""),
+                        wrong: false,
                     });
                 });
                 app.tick(FRAMES[1]);

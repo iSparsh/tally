@@ -12,6 +12,7 @@ pub struct OpControl {
     pub paused: Arc<AtomicBool>,
     pub(super) suspended: Arc<AtomicBool>,
     pub(super) apart: Arc<AtomicBool>,
+    pub(super) begun: Arc<AtomicBool>,
     stop: (Sender<()>, crossbeam_channel::Receiver<()>),
 }
 
@@ -69,6 +70,7 @@ impl OpControl {
             paused: Arc::default(),
             suspended: Arc::default(),
             apart: Arc::default(),
+            begun: Arc::default(),
             stop: crossbeam_channel::bounded(1),
         }
     }
