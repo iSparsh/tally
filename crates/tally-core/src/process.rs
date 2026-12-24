@@ -32,6 +32,7 @@ const NEUTRAL_DIR: &str = "/";
 const LAUNCHER: &str = "tally-launch";
 const LARGE_BLOCK: libc::c_int = 128 * 1024;
 
+#[cfg_attr(not(test), expect(unsafe_code))]
 pub fn return_large_blocks() {
     unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, LARGE_BLOCK) };
 }
@@ -82,6 +83,7 @@ fn restrict(limits: &Limits, parent: Pid) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), expect(unsafe_code))]
 pub fn harden(command: &mut Command, limits: &Limits) {
     let path = std::env::var_os("PATH").unwrap_or_else(|| DEFAULT_PATH.into());
     command

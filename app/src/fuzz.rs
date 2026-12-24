@@ -57,7 +57,6 @@ const SIZES: [(f32, f32); 6] = [
 const RUNS: usize = 24;
 const MAX_ACTS: usize = 40;
 const MANY_FILES: usize = 600;
-const SEED: u64 = 0x7a11_f022;
 const SLOWEST_STEP: Duration = Duration::from_secs(5);
 const DEADLOCK: Duration = Duration::from_secs(40);
 const FRAMES: [f64; 4] = [0.0, 1.0 / 60.0, 0.25, 2.0];
@@ -750,6 +749,8 @@ fn seal(name: &str) -> bool {
     set(&mut command, "PATH", OsStr::new("/usr/bin:/bin"));
     set(&mut command, "XDG_RUNTIME_DIR", OsStr::new("/tmp/run"));
     set(&mut command, "GIO_USE_VFS", OsStr::new("local"));
+    set(&mut command, "GST_PLUGIN_SYSTEM_PATH_1_0", OsStr::new(""));
+    set(&mut command, "GST_REGISTRY", OsStr::new("/tmp/run/gst"));
     set(&mut command, "DBUS_SESSION_BUS_ADDRESS", OsStr::new(""));
     for name in FORWARDED {
         if let Some(value) = std::env::var_os(name) {
@@ -770,7 +771,7 @@ fn seal(name: &str) -> bool {
             println!("{}", String::from_utf8_lossy(&text));
             assert!(output.status.success(), "{name}: {}", output.status);
         }
-        Err(error) => eprintln!("skipped, bwrap did not start: {error}"),
+        Err(error) => panic!("the sandbox did not start: {error}"),
     }
     false
 }
@@ -794,7 +795,6 @@ fn any_use_of_the_window_keeps_it_working() {
         |cx, (dark, kind, start, acts)| session(cx, dark, kind, start, acts),
     )
     .id("window-any-use")
-    .seed(SEED)
     .runs(RUNS)
     .slow_case_ms(None)
     .failure_dir("none")

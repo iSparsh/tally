@@ -333,6 +333,7 @@ impl Listener<'_> {
     }
 }
 
+#[cfg_attr(not(test), expect(unsafe_code))]
 fn pause_when_told(suspended: Arc<AtomicBool>, wake: Sender<Option<ConflictChoice>>) -> Result<()> {
     let signals = unsafe {
         let mut signals = std::mem::zeroed();

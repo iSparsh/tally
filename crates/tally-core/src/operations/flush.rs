@@ -151,6 +151,7 @@ impl SteadyWriter {
     }
 }
 
+#[cfg_attr(not(test), expect(unsafe_code))]
 fn push_out(file: &File, start: u64, end: u64, flags: libc::c_uint) -> io::Result<()> {
     if end <= start {
         return Ok(());

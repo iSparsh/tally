@@ -300,6 +300,7 @@ struct RulesetAttr {
     scoped: u64,
 }
 
+#[cfg_attr(not(test), expect(unsafe_code))]
 pub fn lockdown() -> Result<bool> {
     rustix::thread::set_no_new_privs(true)?;
     let abi = unsafe {
