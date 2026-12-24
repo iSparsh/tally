@@ -74,6 +74,8 @@ pub struct Conflict {
     pub top_level: bool,
 }
 
+pub const PASSED_KEPT: usize = 64;
+
 pub type ProgressFn = Arc<dyn Fn(Progress) + Send + Sync>;
 pub type ConflictFn = Arc<dyn Fn(&Conflict) -> ConflictChoice + Send + Sync>;
 
@@ -87,6 +89,23 @@ pub struct Progress {
     pub done_bytes: u64,
     pub total_bytes: u64,
     pub paused: bool,
+    #[serde(default, with = "written", skip_serializing_if = "Vec::is_empty")]
+    pub passed: Vec<PathBuf>,
+}
+
+impl Progress {
+    pub fn after(mut self, earlier: Progress) -> Self {
+        let mut passed = earlier.passed;
+        if earlier.current != self.current && !earlier.current.as_os_str().is_empty() {
+            passed.push(earlier.current);
+        }
+        passed.append(&mut self.passed);
+        if passed.len() > PASSED_KEPT {
+            passed.drain(..passed.len() - PASSED_KEPT);
+        }
+        self.passed = passed;
+        self
+    }
 }
 
 pub struct OpContext {

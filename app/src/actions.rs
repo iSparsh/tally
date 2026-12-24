@@ -1152,18 +1152,10 @@ pub fn track_job(ui: &mut Ui, id: u64, label: &str) {
         queued: true,
         id,
         label: label.to_string(),
-        progress: Default::default(),
         running: true,
-        paused: false,
         started: Some(std::time::Instant::now()),
-        ended: None,
-        heard: None,
-        pace: None,
-        destination: None,
-        report: None,
         origin: Some(ui.pane().location.clone()),
-        seen: false,
-        diagnostic: None,
+        ..Default::default()
     });
     trim_jobs(&mut ui.jobs);
 }

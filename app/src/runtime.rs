@@ -691,18 +691,18 @@ fn handle_event(
                 s.jobs.push(*job);
                 actions::trim_jobs(&mut s.jobs);
             }
-            OpEvent::Started { destination } => {
+            OpEvent::Started { items, destination } => {
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
                     job.queued = false;
+                    job.items = items.len();
+                    job.first = items.into_iter().next();
                     job.destination = destination;
                     job.heard = Some(std::time::Instant::now());
                 }
             }
             OpEvent::Progress(progress) => {
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
-                    crate::operations_ui::Pace::follow(&mut job.pace, &progress);
-                    job.progress = progress;
-                    job.heard = Some(std::time::Instant::now());
+                    job.follow(progress);
                 }
             }
             OpEvent::Conflict { conflict, reply } => {

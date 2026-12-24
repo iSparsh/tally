@@ -988,7 +988,7 @@ impl<'a> Extractor<'a> {
             total_items: self.total_items,
             done_bytes: self.report.bytes.saturating_add(more),
             total_bytes: self.total_bytes,
-            paused: false,
+            ..Default::default()
         });
     }
 
@@ -2194,7 +2194,7 @@ impl<'a> Meter<'a> {
             total_items: self.total_items,
             done_bytes: self.bytes,
             total_bytes: self.total_bytes,
-            paused: false,
+            ..Default::default()
         });
     }
 

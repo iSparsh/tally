@@ -204,12 +204,17 @@ impl Line {
             return;
         }
         let mut last = locked(&self.last);
+        let mut waiting = locked(&self.waiting);
+        let progress = match waiting.take() {
+            Some(earlier) => progress.after(earlier),
+            None => progress,
+        };
         if last.is_some_and(|at| at.elapsed() < PROGRESS_EVERY) {
-            *locked(&self.waiting) = Some(progress);
+            *waiting = Some(progress);
             return;
         }
         *last = Some(Instant::now());
-        *locked(&self.waiting) = None;
+        drop(waiting);
         let _ = self.tell(&Tell::Progress(progress));
     }
 

@@ -1006,7 +1006,7 @@ mod ui_feedback_tests {
                 total_items: 1,
                 done_bytes: 50_000_000,
                 total_bytes: 100_000_000,
-                paused: false,
+                ..Default::default()
             },
             running: true,
             paused: false,
@@ -1058,7 +1058,7 @@ mod ui_feedback_tests {
                 total_items: 2,
                 done_bytes: 100,
                 total_bytes: 200,
-                paused: false,
+                ..Default::default()
             },
             running: true,
             paused: false,

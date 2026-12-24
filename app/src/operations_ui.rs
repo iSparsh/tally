@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rune::{Cursor, El, Icon, ScrollSpec, col, row, text};
@@ -36,6 +37,12 @@ const PACE_EVERY: Duration = Duration::from_millis(500);
 const PACE_WEIGHT: f64 = 0.3;
 const PACE_SAMPLES: u32 = 4;
 const STALLED_AFTER: Duration = Duration::from_secs(8);
+const TRAIL_KEPT: usize = 100;
+const TRAIL_HEIGHT: f32 = 132.0;
+const TRAIL_ROW: f32 = 22.0;
+const TRAIL_FADE: f32 = 20.0;
+const TRAIL_ICON: f32 = 12.0;
+const FACT_LABEL: f32 = 48.0;
 const TITLE: &str = "File Operations";
 const SEE_PROGRESS: &str = "Open Tally to see progress";
 const UNFINISHED_SHOWN: usize = 2;
@@ -79,6 +86,11 @@ impl Pace {
         last.samples = last.samples.saturating_add(1);
     }
 
+    fn speed(&self) -> Option<String> {
+        (self.samples >= PACE_SAMPLES && self.rate >= 1.0)
+            .then(|| format!("{}/s", format_size(self.rate as u64)))
+    }
+
     fn left(&self, progress: &tally_core::operations::Progress) -> Option<String> {
         if self.samples < PACE_SAMPLES || self.rate < 1.0 {
             return None;
@@ -94,6 +106,26 @@ impl Pace {
 }
 
 impl JobView {
+    pub fn follow(&mut self, mut progress: tally_core::operations::Progress) {
+        Pace::follow(&mut self.pace, &progress);
+        for path in std::mem::take(&mut progress.passed) {
+            self.pass(path);
+        }
+        self.pass(progress.current.clone());
+        self.progress = progress;
+        self.heard = Some(Instant::now());
+    }
+
+    fn pass(&mut self, path: PathBuf) {
+        if path.file_name().is_none() || self.trail.back() == Some(&path) {
+            return;
+        }
+        if self.trail.len() >= TRAIL_KEPT {
+            self.trail.pop_front();
+        }
+        self.trail.push_back(path);
+    }
+
     pub fn shown(&self) -> bool {
         let long = self
             .started
@@ -307,6 +339,177 @@ fn active_verb(label: &str) -> String {
         "Empty Trash" => "Emptying Trash".into(),
         other => other.to_string(),
     }
+}
+
+fn job_title(job: &JobView, phase: JobPhase) -> String {
+    let subject = match (&job.first, job.items) {
+        (Some(only), 1) => format!("“{}”", shown_name(only)),
+        (Some(_), many) if many > 1 => format!("{many} items"),
+        _ => return job.label.clone(),
+    };
+    let tense = |now: &str, done: &str, asked: &str| match phase {
+        JobPhase::Completed => done.to_owned(),
+        JobPhase::Failed { .. } | JobPhase::Cancelled | JobPhase::Queued => asked.to_owned(),
+        _ => now.to_owned(),
+    };
+    match job.label.as_str() {
+        "Copy" => format!("{} {subject}", tense("Copying", "Copied", "Copy")),
+        "Move" => format!("{} {subject}", tense("Moving", "Moved", "Move")),
+        "Extract" => format!("{} {subject}", tense("Extracting", "Extracted", "Extract")),
+        "Compress" => format!(
+            "{} {subject}",
+            tense("Compressing", "Compressed", "Compress")
+        ),
+        "Delete" => format!("{} {subject}", tense("Deleting", "Deleted", "Delete")),
+        "Restore" => format!("{} {subject}", tense("Restoring", "Restored", "Restore")),
+        "Rename" | "Batch Rename" => {
+            format!("{} {subject}", tense("Renaming", "Renamed", "Rename"))
+        }
+        "Move to Trash" | "Trash" => {
+            format!("{} {subject} to Trash", tense("Moving", "Moved", "Move"))
+        }
+        label => label.to_owned(),
+    }
+}
+
+fn job_opened(s: &Ui, job: &JobView) -> bool {
+    job.opened
+        .unwrap_or_else(|| job.running && s.jobs.iter().filter(|job| job.running).count() == 1)
+}
+
+fn span(time: Duration) -> String {
+    match time.as_secs() {
+        0 => "Less than a second".into(),
+        seconds @ 1..60 => format!("{seconds} s"),
+        seconds @ 60..3600 => format!("{} min {} s", seconds / 60, seconds % 60),
+        seconds => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
+fn job_facts(job: &JobView) -> Vec<(&'static str, String)> {
+    let mut facts = Vec::new();
+    let home = tally_core::location::Location::home();
+    let place = |path: &Path| match home.native_path().map(|home| path.strip_prefix(home)) {
+        Some(Ok(rest)) if rest.as_os_str().is_empty() => "Home".to_owned(),
+        Some(Ok(rest)) => format!("~/{}", rest.display()),
+        _ => path.display().to_string(),
+    };
+    if let Some(from) = job.first.as_deref().and_then(Path::parent) {
+        facts.push(("From", place(from)));
+    }
+    if let Some(to) = &job.destination {
+        facts.push(("To", place(to)));
+    }
+    let (p, report) = (&job.progress, job.report.as_ref());
+    let files = report.map_or(p.done_items, |report| report.items);
+    let bytes = report.map_or(p.done_bytes, |report| report.bytes);
+    let mut done = Vec::new();
+    if job.running && p.total_items > 0 {
+        done.push(format!("{files} of {} items", p.total_items));
+    } else if files > 0 {
+        let noun = if files == 1 { "item" } else { "items" };
+        done.push(format!("{files} {noun}"));
+    }
+    if bytes > 0 {
+        done.push(format_size(bytes));
+    }
+    if !done.is_empty() {
+        facts.push(("Done", done.join(" · ")));
+    }
+    if let Some(speed) = job
+        .pace
+        .as_ref()
+        .filter(|_| job.running && !job.paused)
+        .and_then(Pace::speed)
+    {
+        facts.push(("Speed", speed));
+    }
+    if let Some(started) = job.started {
+        let time = job.ended.unwrap_or_else(Instant::now) - started;
+        facts.push(("Time", span(time)));
+    }
+    facts
+}
+
+fn trail_row(k: &Kit, job: &JobView, path: &Path, last: bool) -> El {
+    let failed = job
+        .report
+        .as_ref()
+        .is_some_and(|report| report.failed.iter().any(|(at, _)| at == path));
+    let stopped = last && job.report.as_ref().is_some_and(|report| report.cancelled);
+    let current = last && job.running;
+    let (icon, color) = if failed {
+        (&lucide::X, k.c.danger.icon)
+    } else if stopped {
+        (&lucide::X, k.c.icon_muted)
+    } else if current {
+        (&lucide::ARROW_RIGHT, k.c.icon_base)
+    } else {
+        (&lucide::CHECK, k.c.icon_faint)
+    };
+    row()
+        .role("listitem")
+        .w_full()
+        .h(TRAIL_ROW)
+        .gap(ICON_GAP)
+        .items_center()
+        .child(rune::icon(icon, TRAIL_ICON).color(color))
+        .child(
+            text(shown_name(path))
+                .font(k.ty.text_xsmall)
+                .color(if current {
+                    k.c.text_base
+                } else if failed {
+                    k.c.danger.fg
+                } else {
+                    k.c.text_muted
+                })
+                .truncate_middle()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
+fn job_details(k: &Kit, job: &JobView) -> El {
+    let mut details = col().w_full().gap(OPERATIONS_GAP).pt(JOB_ROW_GAP);
+    if !job.trail.is_empty() {
+        let last = job.trail.len() - 1;
+        let rows = job.trail.iter().enumerate();
+        details = details.child(
+            col()
+                .key(format!("operation-files-{}", job.id))
+                .role("list")
+                .label("Files")
+                .w_full()
+                .max_h(TRAIL_HEIGHT)
+                .scroll(ScrollSpec::stick_bottom())
+                .scroll_edge_fade(TRAIL_FADE)
+                .children(rows.map(|(at, path)| trail_row(k, job, path, at == last))),
+        );
+    }
+    let mut facts = col().w_full().gap(JOB_ROW_GAP);
+    for (label, value) in job_facts(job) {
+        facts = facts.child(
+            row()
+                .w_full()
+                .gap(OPERATIONS_GAP)
+                .child(
+                    text(label)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_faint)
+                        .w(FACT_LABEL),
+                )
+                .child(
+                    text(value.clone())
+                        .font(k.ty.text_xsmall.features("'tnum' 1"))
+                        .color(k.c.text_muted)
+                        .truncate_middle()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+    details.child(facts)
 }
 
 fn job_icon(label: &str) -> &'static Icon {
@@ -679,6 +882,8 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         let paused = job.paused;
         let cancelling = s.cancelling_jobs.contains(&id);
         let phase = job_phase(job, cancelling);
+        let title = job_title(job, phase);
+        let opened = job_opened(s, job);
         let summary = job_summary(job, phase);
         let bar_value = progress_bar_value(phase);
         let failed = matches!(phase, JobPhase::Failed { .. });
@@ -690,6 +895,25 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             .gap(JOB_ROW_GAP)
             .child(
                 row()
+                    .key(format!("operation-title-{id}"))
+                    .role("button")
+                    .label(if opened {
+                        "Hide Details"
+                    } else {
+                        "Show Details"
+                    })
+                    .focusable(true)
+                    .press_on_return()
+                    .on_press(move |s: &mut Ui| {
+                        let opened = !s
+                            .jobs
+                            .iter()
+                            .find(|job| job.id == id)
+                            .is_some_and(|job| job_opened(s, job));
+                        if let Some(job) = s.jobs.iter_mut().find(|job| job.id == id) {
+                            job.opened = Some(opened);
+                        }
+                    })
                     .w_full()
                     .gap(OPERATIONS_GAP)
                     .justify_between()
@@ -709,15 +933,34 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                                 }),
                             )
                             .child(
-                                text(job.label.clone())
+                                text(title)
                                     .font(k.ty.text_small_medium)
                                     .color(k.c.text_base)
-                                    .truncate()
+                                    .truncate_middle()
                                     .shrink()
                                     .min_w(0.0),
                             ),
                     )
-                    .child(phase_status(k, phase, summary.clone())),
+                    .child(phase_status(
+                        k,
+                        phase,
+                        if running {
+                            compact_status(phase)
+                        } else {
+                            summary.clone()
+                        },
+                    ))
+                    .child(
+                        rune::icon(
+                            if opened {
+                                &lucide::CHEVRON_DOWN
+                            } else {
+                                &lucide::CHEVRON_RIGHT
+                            },
+                            ICON_SIZE,
+                        )
+                        .color(k.c.icon_muted),
+                    ),
             );
         if running {
             item = item.child(
@@ -727,15 +970,20 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     .label(job.label.clone()),
             );
         }
-        if running && let Some(current) = current_item_name(job) {
+        if running && let Some(detail) = progress_detail(job, phase) {
             item = item.child(
-                text(current)
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_faint)
+                text(detail)
+                    .font(k.ty.text_xsmall.features("'tnum' 1"))
+                    .color(k.c.text_muted)
                     .truncate_middle()
                     .w_full()
                     .min_w(0.0),
             );
+        }
+        if opened {
+            item = item.child(job_details(k, job));
+        } else if running && let Some(current) = job.trail.back() {
+            item = item.child(trail_row(k, job, current, true));
         }
         if running {
             let controls = row()
@@ -826,7 +1074,6 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use tally_core::operations::{OpReport, Progress as OpProgress};
 
     fn running_job(
@@ -845,12 +1092,26 @@ mod tests {
                 total_items,
                 done_bytes,
                 total_bytes,
-                paused: false,
+                ..Default::default()
             },
             running: true,
             paused: false,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn files_passed_between_two_updates_still_reach_the_list() {
+        let at = |name: &str| OpProgress {
+            current: PathBuf::from("/from").join(name),
+            ..Default::default()
+        };
+        let mut job = running_job(0, 10, 0, 4);
+        job.follow(at("a"));
+        job.follow(at("d").after(at("c").after(at("b").after(at("b")))));
+        job.follow(at("d"));
+        let names: Vec<_> = job.trail.iter().map(|path| shown_name(path)).collect();
+        assert_eq!(names, ["a", "b", "c", "d"]);
     }
 
     #[test]

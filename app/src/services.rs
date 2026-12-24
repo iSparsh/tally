@@ -186,6 +186,7 @@ pub enum OpEvent {
         answer: Option<ConflictChoice>,
     },
     Started {
+        items: Vec<PathBuf>,
         destination: Option<PathBuf>,
     },
     Progress(Progress),
@@ -242,6 +243,10 @@ pub struct JobView {
     pub ended: Option<Instant>,
     pub heard: Option<Instant>,
     pub pace: Option<crate::operations_ui::Pace>,
+    pub first: Option<PathBuf>,
+    pub items: usize,
+    pub trail: VecDeque<PathBuf>,
+    pub opened: Option<bool>,
     pub destination: Option<PathBuf>,
     pub report: Option<Arc<OpReport>>,
     pub origin: Option<Location>,
@@ -2172,6 +2177,7 @@ impl Services {
             window,
             id,
             OpEvent::Started {
+                items: operation.items(),
                 destination: operation.destination().map(Path::to_owned),
             },
         );
@@ -2295,7 +2301,7 @@ fn enqueue_progress(inbox: &mut VecDeque<Event>, id: u64, progress: Progress) {
     }) = inbox.back_mut()
         && *job == id
     {
-        *previous = progress;
+        *previous = progress.after(std::mem::take(previous));
         return;
     }
     inbox.push_back(Event::Op {
