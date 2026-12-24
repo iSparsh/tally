@@ -11,11 +11,6 @@ use crate::state::{FocusArea, Ui, pane_focus_key};
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const STEP: f64 = 0.05;
 const FILES_PER_PANE: usize = 4;
-const ROUTING_SEED: u64 = 0x7a11_2001;
-const FOCUS_F6_SEED: u64 = 0x7a11_2002;
-const FOCUS_TAB_SEED: u64 = 0x7a11_2003;
-const FOCUS_MENU_SEED: u64 = 0x7a11_2004;
-const FOCUS_DISPLAY_MENU_SEED: u64 = 0x7a11_2005;
 const RUNS: usize = 48;
 const MAX_STEPS: usize = 10;
 
@@ -630,7 +625,6 @@ fn pbt_pane_tab_and_context_menu_routing_isolates_navigation() {
                 |cx, (dark, steps)| routing_sequence(cx, dark, steps, false),
             )
             .id("keys-focus-routing-navigation-isolation")
-            .seed(ROUTING_SEED)
             .runs(RUNS)
             .failure_dir("none")
             .check();
@@ -697,7 +691,6 @@ fn pbt_f6_moves_rendered_focus_to_the_active_split_pane() {
                 |cx, (dark, steps)| routing_sequence(cx, dark, steps, true),
             )
             .id("keys-f6-rendered-focus-split-pane")
-            .seed(FOCUS_F6_SEED)
             .runs(RUNS)
             .failure_dir("none")
             .check();
@@ -722,7 +715,6 @@ fn pbt_ctrl_tab_moves_rendered_focus_to_the_active_tab_pane() {
                 |cx, (dark, steps)| routing_sequence(cx, dark, steps, true),
             )
             .id("keys-ctrl-tab-rendered-focus")
-            .seed(FOCUS_TAB_SEED)
             .runs(RUNS)
             .failure_dir("none")
             .check();
@@ -743,7 +735,6 @@ fn pbt_escape_from_menus_returns_rendered_focus_to_intended_pane() {
                 |cx, (dark, steps)| menu_escape_sequence(cx, dark, steps),
             )
             .id("keys-menu-escape-rendered-focus")
-            .seed(FOCUS_MENU_SEED)
             .runs(RUNS)
             .failure_dir("none")
             .check();
@@ -767,7 +758,6 @@ fn pbt_escape_from_display_menu_returns_rendered_focus_to_intended_pane() {
                 |cx, (dark, steps)| menu_escape_sequence(cx, dark, steps),
             )
             .id("keys-display-menu-escape-rendered-focus")
-            .seed(FOCUS_DISPLAY_MENU_SEED)
             .runs(RUNS)
             .failure_dir("none")
             .check();

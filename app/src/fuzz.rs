@@ -19,6 +19,7 @@ use tear_pbt::prelude::*;
 use crate::services::{AppCommand, PortalRequest};
 use crate::state::Ui;
 
+mod journey;
 mod moving;
 
 const SEALED: &str = "TALLY_FUZZ_SEALED";
@@ -130,8 +131,8 @@ const PLACES: [&str; 20] = [
     "~/deep/a/b/c/d/e/f",
     "~/missing",
     "~/odd/plain.txt",
-    "~/good/pack.zip",
-    "archive://~/good/pack.zip!inner",
+    "~/good/pack.tar.gz",
+    "archive:///tmp/cell/home/good/pack.tar.gz!inner",
     "sftp://nobody:secret@offline.invalid/x",
     "smb://",
     "file:///%00",

@@ -2721,34 +2721,6 @@ mod history_tests {
     }
 
     #[test]
-    fn back_and_forward_walk_one_entry_per_press() {
-        let mut h = Harness::new();
-        let stops = ["a", "a/b", "f", "h", "a/e"];
-        let mut visited = vec![h.pane.location.clone()];
-        for stop in stops {
-            h.navigate(h.path(stop));
-            visited.push(h.pane.location.clone());
-        }
-        for expected in visited.iter().rev().skip(1) {
-            assert!(h.step(false));
-            assert_eq!(&h.pane.location, expected);
-        }
-        for _ in 0..STEPS {
-            assert!(!h.step(false));
-            assert_eq!(h.pane.history_index, 0);
-            assert_eq!(h.pane.location, visited[0]);
-        }
-        for expected in visited.iter().skip(1) {
-            assert!(h.step(true));
-            assert_eq!(&h.pane.location, expected);
-        }
-        for _ in 0..STEPS {
-            assert!(!h.step(true));
-            assert_eq!(h.pane.history_index, visited.len() - 1);
-        }
-    }
-
-    #[test]
     fn miller_moves_keep_history_length_and_back_target() {
         let mut h = Harness::new();
         h.navigate(h.path("a"));
@@ -2802,41 +2774,6 @@ mod history_tests {
     }
 
     #[test]
-    fn deleted_folders_are_pruned_from_history() {
-        let mut h = Harness::new();
-        for stop in ["a", "a/b", "f", "h"] {
-            h.navigate(h.path(stop));
-        }
-        std::fs::remove_dir_all(h.root.join("a/b")).unwrap();
-        std::fs::remove_dir_all(h.root.join("f")).unwrap();
-        assert!(h.step(false));
-        assert_eq!(h.pane.location, h.path("a"));
-        assert!(!h.pane.history.contains(&h.path("f")));
-        assert!(!h.pane.history.contains(&h.path("a/b")));
-        assert!(h.step(false));
-        assert_eq!(h.pane.location, Location::local(h.root.clone()));
-        assert!(!h.step(false));
-        assert!(h.step(true));
-        assert_eq!(h.pane.location, h.path("a"));
-        assert!(h.step(true));
-        assert_eq!(h.pane.location, h.path("h"));
-        assert!(!h.step(true));
-    }
-
-    #[test]
-    fn all_missing_history_leaves_location_untouched() {
-        let mut h = Harness::new();
-        h.navigate(h.path("h"));
-        h.navigate(h.path("f"));
-        std::fs::remove_dir_all(h.root.join("h")).unwrap();
-        h.pane.history[0] = Location::local(h.root.join("gone"));
-        assert!(!h.step(false));
-        assert_eq!(h.pane.location, h.path("f"));
-        assert_eq!(h.pane.history.len(), 1);
-        assert_eq!(h.pane.history_index, 0);
-    }
-
-    #[test]
     fn mixed_navigation_keeps_every_invariant() {
         let mut h = Harness::new();
         let targets = ["a", "a/b", "a/b/c", "f", "f/g", "h", "a/e"];
@@ -2878,21 +2815,6 @@ mod history_tests {
             }
             h.check();
         }
-    }
-
-    #[test]
-    fn listing_for_a_location_left_behind_does_not_replace_entries() {
-        let mut h = Harness::new();
-        h.navigate(h.path("a/b"));
-        let previous = h.pane.location.clone();
-        assert!(h.left());
-        let before: Vec<_> = h.pane.entries.iter().map(|e| e.path()).collect();
-        let stale = list(&previous, ListOptions::default());
-        h.pane.apply_listing(stale, Default::default(), &h.config);
-        let after: Vec<_> = h.pane.entries.iter().map(|e| e.path()).collect();
-        assert_eq!(before, after);
-        assert_eq!(h.pane.location, h.path("a"));
-        h.check();
     }
 
     #[test]

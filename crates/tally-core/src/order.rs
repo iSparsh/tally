@@ -323,7 +323,6 @@ mod tests {
         use tear_pbt::prelude::*;
 
         const RUNS: usize = 500;
-        const SEED: u64 = 0x7a11_5005;
 
         let name = gens::frequency([
             (
@@ -345,7 +344,6 @@ mod tests {
             prop_assert_eq!(by_key, natural_cmp(&a, &b), "{a:?} {b:?}");
         })
         .id("fuzz-order-natural-key-agrees")
-        .seed(SEED)
         .runs(RUNS)
         .failure_dir("none")
         .check();

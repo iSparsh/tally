@@ -25,17 +25,6 @@ use tear_pbt::prelude::*;
 
 const FAST_RUNS: usize = 300;
 const IO_RUNS: usize = 120;
-const SEED_LOCATION_URI: u64 = 0x7a11_3001;
-const SEED_LOCATION_INPUT: u64 = 0x7a11_3002;
-const SEED_CONFIG: u64 = 0x7a11_3003;
-const SEED_STATE: u64 = 0x7a11_3004;
-const SEED_SESSION: u64 = 0x7a11_3005;
-const SEED_WINDOW_DEF: u64 = 0x7a11_3006;
-const SEED_IPC: u64 = 0x7a11_3007;
-const SEED_BOOKMARKS: u64 = 0x7a11_3008;
-const SEED_SCRIPTS: u64 = 0x7a11_3009;
-const SEED_JOURNAL: u64 = 0x7a11_300a;
-const SEED_TRASH_ROUNDTRIP: u64 = 0x7a11_300b;
 const MAX_UNIX_NAME: usize = 255;
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 const SECRET_CANARY: &str = "CANARY_SECRET_991";
@@ -415,7 +404,6 @@ fn file_uri_and_uri_to_path_round_trip_for_arbitrary_unix_paths() {
         }
     })
     .id("fuzz-location-file-uri-roundtrip")
-    .seed(SEED_LOCATION_URI)
     .runs(FAST_RUNS)
     .failure_dir("none")
     .check();
@@ -457,7 +445,6 @@ fn location_from_input_and_desktop_uri_never_panic_or_leak_passwords() {
         prop_assert_eq!(round, archive);
     })
     .id("fuzz-location-from-input")
-    .seed(SEED_LOCATION_INPUT)
     .runs(FAST_RUNS)
     .failure_dir("none")
     .check();
@@ -501,7 +488,6 @@ fn config_loading_handles_damaged_extreme_and_arbitrary_toml() {
         }
     })
     .id("fuzz-config-load-and-save")
-    .seed(SEED_CONFIG)
     .runs(IO_RUNS)
     .failure_dir("none")
     .check();
@@ -544,7 +530,6 @@ fn state_loading_handles_damaged_extreme_and_arbitrary_toml() {
         let _ = State::load_from(&out);
     })
     .id("fuzz-state-load-and-save")
-    .seed(SEED_STATE)
     .runs(IO_RUNS)
     .failure_dir("none")
     .check();
@@ -589,7 +574,6 @@ fn session_handles_damaged_and_arbitrary_json_and_round_trips() {
         prop_assert!(!back.crashed());
     })
     .id("fuzz-session-take-and-roundtrip")
-    .seed(SEED_SESSION)
     .runs(IO_RUNS)
     .failure_dir("none")
     .check();
@@ -640,7 +624,6 @@ fn window_def_normalized_and_agent_parsers_are_total() {
         },
     )
     .id("fuzz-agent-window-def")
-    .seed(SEED_WINDOW_DEF)
     .runs(FAST_RUNS)
     .failure_dir("none")
     .check();
@@ -706,7 +689,6 @@ fn ipc_messages_handle_arbitrary_bytes_and_round_trip() {
         },
     )
     .id("fuzz-ipc-messages")
-    .seed(SEED_IPC)
     .runs(IO_RUNS)
     .failure_dir("none")
     .check();
@@ -764,7 +746,6 @@ fn xdg_bookmarks_handle_damaged_inputs_and_round_trip() {
         }
     })
     .id("fuzz-xdg-bookmarks")
-    .seed(SEED_BOOKMARKS)
     .runs(IO_RUNS)
     .failure_dir("none")
     .check();
@@ -827,7 +808,6 @@ fn xdg_scripts_filters_entries_safely() {
         let _ = fs::remove_dir_all(&scripts_dir);
     })
     .id("fuzz-xdg-scripts")
-    .seed(SEED_SCRIPTS)
     .runs(40)
     .failure_dir("none")
     .check();
@@ -889,7 +869,6 @@ fn journal_reads_damaged_and_arbitrary_records_without_panic() {
         }
     })
     .id("fuzz-journal-records")
-    .seed(SEED_JOURNAL)
     .runs(IO_RUNS)
     .failure_dir("none")
     .check();
@@ -935,7 +914,6 @@ fn trash_round_trips_arbitrary_unix_filenames() {
         },
     )
     .id("fuzz-trash-unix-filename-roundtrip")
-    .seed(SEED_TRASH_ROUNDTRIP)
     .runs(IO_RUNS)
     .failure_dir("none")
     .check();
@@ -972,7 +950,6 @@ fn state_round_trips_valid_entries_without_passwords() {
         prop_assert_eq!(loaded.recent_visits, state.recent_visits);
     })
     .id("fuzz-state-valid-roundtrip")
-    .seed(SEED_STATE ^ 1)
     .runs(IO_RUNS)
     .failure_dir("none")
     .check();

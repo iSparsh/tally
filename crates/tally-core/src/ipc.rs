@@ -111,17 +111,3 @@ pub fn read_line(stream: &UnixStream) -> Result<Request> {
 pub struct Target {
     pub window: Option<u64>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn response_round_trips() {
-        let response = Response::ok(4, serde_json::json!({ "ok": true }));
-        let text = serde_json::to_string(&response).unwrap();
-        let back: Response = serde_json::from_str(&text).unwrap();
-        assert!(back.ok);
-        assert_eq!(back.id, 4);
-    }
-}

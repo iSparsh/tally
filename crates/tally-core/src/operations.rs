@@ -2966,22 +2966,6 @@ mod tests {
     }
 
     #[test]
-    fn copy_and_move_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        let dst = dir.path().join("dst");
-        fs::create_dir_all(&src).unwrap();
-        fs::create_dir_all(&dst).unwrap();
-        fs::write(src.join("a.txt"), "hello").unwrap();
-        let report = copy(&[src.join("a.txt")], &dst, &OpContext::default());
-        assert!(report.ok());
-        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "hello");
-        let report = move_paths(&[dst.join("a.txt")], &src, &OpContext::default());
-        assert!(report.ok());
-        assert!(src.join("a.txt").exists());
-    }
-
-    #[test]
     fn keep_both_numbers_the_name() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("a");

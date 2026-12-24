@@ -273,7 +273,6 @@ mod tests {
         use tear_pbt::prelude::*;
 
         const RUNS: usize = 300;
-        const SEED: u64 = 0x7a11_5002;
 
         let line_gen = gens::tuple((
             gens::u64_range(0..=1024),
@@ -328,7 +327,6 @@ mod tests {
             let _ = a.removed(&b);
         })
         .id("fuzz-mountinfo-parse")
-        .seed(SEED)
         .runs(RUNS)
         .failure_dir("none")
         .check();

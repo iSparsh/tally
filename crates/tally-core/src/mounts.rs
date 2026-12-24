@@ -898,28 +898,6 @@ mod device_tests {
         };
         assert_eq!(snapshot(9).removed(&snapshot(10)), vec![path]);
     }
-
-    #[test]
-    #[ignore]
-    fn inspect_live_devices() {
-        let bus = Connection::system().unwrap();
-        let mut checked = 0;
-        for d in Volumes::watch().snapshot().drives().unwrap() {
-            eprintln!("{} {:?} {:?}", d.name, d.device, d.mountpoint);
-            if d.mountpoint.is_none() {
-                continue;
-            }
-            let scan = safety::scan(&d).expect("removal snapshot matches live drive");
-            assert_eq!(scan.selected.physical, d.physical.as_str());
-            let path = block(&bus, &d).unwrap();
-            let proxy = Proxy::new(&bus, UDISKS, &path, FILESYSTEM).unwrap();
-            let mounts: Vec<Vec<u8>> = proxy.get_property("MountPoints").unwrap();
-            assert!(mounts.iter().any(|m| m.strip_suffix(&[0])
-                == Some(d.mountpoint.as_ref().unwrap().as_os_str().as_bytes())));
-            checked += 1;
-        }
-        assert!(checked > 0);
-    }
 }
 
 #[cfg(test)]

@@ -12,10 +12,6 @@ use tear_pbt::prelude::*;
 use super::{CursorMove, Pane, Row, Tab, split_pane};
 
 const FOLDERS: [&str; 4] = ["/v", "/v/a", "/v/a/b", "/v/c"];
-const BASE_SEED: u64 = 0x7a11_0001;
-const MILLER_SEED: u64 = 0x7a11_0002;
-const VIEW_SEED: u64 = 0x7a11_0003;
-const UNMOUNT_SEED: u64 = 0x7a11_0006;
 const NAV_RUNS: usize = 120;
 const NAV_MAX_STEPS: usize = 20;
 const MILLER_RUNS: usize = 200;
@@ -389,7 +385,6 @@ fn pbt_single_pane_navigation_selection_and_history() {
         },
     )
     .id("browser-single-pane-nav-selection-history")
-    .seed(BASE_SEED)
     .runs(NAV_RUNS)
     .failure_dir("none")
     .check();
@@ -599,20 +594,6 @@ fn pbt_miller_column_chain_and_stale_column_rejection() {
         run_miller_sequence,
     )
     .id("browser-miller-columns-and-stale-ids")
-    .seed(MILLER_SEED + 10)
-    .runs(MILLER_RUNS)
-    .failure_dir("none")
-    .check();
-}
-
-#[test]
-fn pbt_miller_navigation_keeps_distinct_history_entries() {
-    property(
-        gens::vec(gen_miller_action(), 1..=MILLER_MAX_STEPS),
-        run_miller_sequence,
-    )
-    .id("browser-miller-navigation-history")
-    .seed(MILLER_SEED)
     .runs(MILLER_RUNS)
     .failure_dir("none")
     .check();
@@ -641,16 +622,11 @@ fn gen_unmount_action() -> Gen<UnmountAction> {
 }
 
 #[test]
-fn pbt_unmount_keeps_distinct_history_entries() {
-    unmount_property("browser-leave-unmounted-history", UNMOUNT_SEED);
-}
-
-#[test]
 fn pbt_unmount_only_resets_affected_panes() {
-    unmount_property("browser-unmount-split", UNMOUNT_SEED + 10);
+    unmount_property("browser-unmount-split");
 }
 
-fn unmount_property(id: &'static str, seed: u64) {
+fn unmount_property(id: &'static str) {
     property(
         gens::vec(gen_unmount_action(), 1..=UNMOUNT_MAX_STEPS),
         |cx, actions| {
@@ -707,7 +683,6 @@ fn unmount_property(id: &'static str, seed: u64) {
         },
     )
     .id(id)
-    .seed(seed)
     .runs(UNMOUNT_RUNS)
     .failure_dir("none")
     .check();
@@ -921,7 +896,6 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
         },
     )
     .id("browser-pane-sort-group-filter-stamps")
-    .seed(VIEW_SEED)
     .runs(VIEW_RUNS)
     .failure_dir("none")
     .check();

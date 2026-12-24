@@ -463,7 +463,6 @@ mod tests {
         use tear_pbt::prelude::*;
 
         const RUNS: usize = 300;
-        const SEED: u64 = 0x7a11_5004;
 
         let valid = Rgba::animated(2, 2, vec![7; 32], vec![20, 40], 16)
             .unwrap()
@@ -488,7 +487,6 @@ mod tests {
             }
         })
         .id("fuzz-worker-rgba-wire-decode")
-        .seed(SEED)
         .runs(RUNS)
         .failure_dir("none")
         .check();

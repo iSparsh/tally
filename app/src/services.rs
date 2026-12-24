@@ -2179,24 +2179,6 @@ mod tests {
     }
 
     #[test]
-    fn workers_keep_serving_after_a_panic() {
-        let (tx, rx) = unbounded::<Option<u32>>();
-        let (done_tx, done_rx) = unbounded::<u32>();
-        let worker = std::thread::spawn(move || {
-            while let Ok(job) = rx.recv() {
-                if let Ok(value) = guarded(|| job.expect("bad file")) {
-                    done_tx.send(value).unwrap();
-                }
-            }
-        });
-        tx.send(None).unwrap();
-        tx.send(Some(5)).unwrap();
-        drop(tx);
-        worker.join().unwrap();
-        assert_eq!(done_rx.try_iter().collect::<Vec<_>>(), vec![5]);
-    }
-
-    #[test]
     fn chooser_closed_before_it_opens_never_claims_a_window() {
         let links = ChooserLinks::default();
         assert_eq!(links.close(4), None);

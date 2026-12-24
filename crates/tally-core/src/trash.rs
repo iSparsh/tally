@@ -2097,7 +2097,6 @@ mod tests {
         use tear_pbt::prelude::*;
 
         const RUNS: usize = 200;
-        const SEED: u64 = 0x7a11_5003;
 
         let info_structured = gens::tuple((
             gens::bool(),
@@ -2172,7 +2171,6 @@ mod tests {
             sizes.save(&present);
         })
         .id("fuzz-trash-info-and-directorysizes")
-        .seed(SEED)
         .runs(RUNS)
         .failure_dir("none")
         .check();

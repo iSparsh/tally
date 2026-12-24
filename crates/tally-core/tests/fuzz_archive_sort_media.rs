@@ -30,12 +30,6 @@ use tear_pbt::prelude::*;
 const ARCHIVE_RUNS: usize = 100;
 const SORT_RUNS: usize = 250;
 const MEDIA_RUNS: usize = 150;
-const SEED_ARCHIVE_MUTATED: u64 = 0x7a11_4001;
-const SEED_ARCHIVE_ADVERSARIAL: u64 = 0x7a11_4002;
-const SEED_SORT_TOTAL: u64 = 0x7a11_4003;
-const SEED_ARRANGE: u64 = 0x7a11_4004;
-const SEED_MEDIA_DECODE: u64 = 0x7a11_4005;
-const SEED_THUMBNAIL_HELPERS: u64 = 0x7a11_4006;
 const CANARY: &[u8] = b"DO_NOT_TOUCH_CANARY";
 
 const STREAM_FORMATS: [(ArchiveFormat, &str); 6] = [
@@ -450,7 +444,6 @@ fn damaged_and_arbitrary_archives_never_panic_or_escape_destination() {
         },
     )
     .id("fuzz-archive-damaged-and-arbitrary")
-    .seed(SEED_ARCHIVE_MUTATED)
     .runs(ARCHIVE_RUNS)
     .failure_dir("none")
     .check();
@@ -498,7 +491,6 @@ fn adversarial_archives_never_write_outside_destination() {
         },
     )
     .id("fuzz-archive-adversarial-containment")
-    .seed(SEED_ARCHIVE_ADVERSARIAL)
     .runs(ARCHIVE_RUNS)
     .failure_dir("none")
     .check();
@@ -729,7 +721,6 @@ fn entry_comparators_and_order_form_a_total_order() {
         },
     )
     .id("fuzz-entry-order-total-order")
-    .seed(SEED_SORT_TOTAL)
     .runs(SORT_RUNS)
     .failure_dir("none")
     .check();
@@ -803,7 +794,6 @@ fn arrange_grouping_and_formatting_handle_extreme_entries() {
         },
     )
     .id("fuzz-arrange-and-format-extreme")
-    .seed(SEED_ARRANGE)
     .runs(SORT_RUNS)
     .failure_dir("none")
     .check();
@@ -890,7 +880,6 @@ fn damaged_and_arbitrary_images_never_panic_or_exceed_bounds() {
         },
     )
     .id("fuzz-worker-and-thumbnails-images")
-    .seed(SEED_MEDIA_DECODE)
     .runs(MEDIA_RUNS)
     .failure_dir("none")
     .check();
@@ -932,7 +921,6 @@ fn rgba_constructor_and_thumbnail_helpers_reject_invalid_inputs() {
         },
     )
     .id("fuzz-rgba-and-thumbnail-helpers")
-    .seed(SEED_THUMBNAIL_HELPERS)
     .runs(SORT_RUNS)
     .failure_dir("none")
     .check();

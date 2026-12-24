@@ -364,7 +364,6 @@ mod tests {
         use tear_pbt::prelude::*;
 
         const RUNS: usize = 250;
-        const SEED: u64 = 0x7a11_5001;
         const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <xbel version="1.0" xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks" xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info">
   <bookmark href="file:///tmp/one" added="2025-01-01T00:00:00Z" modified="2025-01-01T00:00:00Z" visited="2025-01-01T00:00:00Z">
@@ -466,7 +465,6 @@ mod tests {
             }
         })
         .id("fuzz-recent-parse-and-update")
-        .seed(SEED)
         .runs(RUNS)
         .failure_dir("none")
         .check();
