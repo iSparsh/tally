@@ -9,6 +9,8 @@ use tally_core::search::{SearchControl, SearchEvent};
 use crate::services::Event;
 use crate::state::Ui;
 
+const STEP: f64 = 0.05;
+
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const CHILD: &str = "TALLY_SEARCH_TEST_ROOT";
 const FOLDER: [&str; 3] = ["alpha.txt", "beta.txt", "sub"];
@@ -79,7 +81,6 @@ fn poll(s: &mut Ui, _: f64, tx: &mut Tx) -> bool {
 
 struct Browser {
     rt: Runtime<Ui>,
-    now: f64,
 }
 
 impl Browser {
@@ -90,14 +91,13 @@ impl Browser {
         let mut rt = Runtime::new(ui, crate::view::view, SIZE, Env::new(dark, 1.0));
         rt.on_key = Some(crate::keys::on_key);
         rt.poll = Some(poll);
-        let mut browser = Self { rt, now: 0.0 };
+        let mut browser = Self { rt };
         browser.wait(|s| !s.pane().loading);
         browser
     }
 
     fn frame(&mut self) {
-        self.now += 0.05;
-        self.rt.frame(self.now);
+        self.rt.frame(STEP);
     }
 
     fn wait(&mut self, mut ready: impl FnMut(&Ui) -> bool) {
@@ -177,7 +177,7 @@ impl Browser {
             .rt
             .elements()
             .into_iter()
-            .filter(|e| e.role == "option")
+            .filter(|e| !e.exiting && e.role == "option")
             .filter_map(|e| e.label)
             .collect();
         labels.sort();

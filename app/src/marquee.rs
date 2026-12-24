@@ -691,33 +691,31 @@ mod runtime_tests {
             .expect("cursor in listing")
     }
 
-    fn hold(rt: &mut Runtime<Ui>, mut now: f64, secs: f64) -> f64 {
-        let end = now + secs;
-        while now < end {
-            now += FRAME;
-            rt.frame(now);
+    fn hold(rt: &mut Runtime<Ui>, secs: f64) {
+        for _ in 0..(secs / FRAME).ceil() as usize {
+            rt.frame(FRAME);
         }
-        now
     }
 
-    fn drag_past_bottom(rt: &mut Runtime<Ui>) -> ([f32; 4], f64) {
+    fn drag_past_bottom(rt: &mut Runtime<Ui>) -> [f32; 4] {
         let [x, y, w, h] = viewport(rt);
         rt.pointer_move(x + 6.0, y + 6.0);
         rt.pointer_down(x + 6.0, y + 6.0);
-        rt.frame(2.0 * FRAME);
+        rt.frame(FRAME);
         rt.pointer_move(x + 40.0, y + 60.0);
-        rt.frame(3.0 * FRAME);
+        rt.frame(FRAME);
         rt.pointer_move(x + w / 2.0, y + h / 2.0);
-        rt.frame(4.0 * FRAME);
+        rt.frame(FRAME);
         let before = rt.state.pane().selection.len();
-        let now = hold(rt, 4.0 * FRAME, 0.5);
+        hold(rt, 0.5);
         assert_eq!(
             rt.state.pane().selection.len(),
             before,
             "the centre of the view never scrolls"
         );
         rt.pointer_move(x + w / 2.0, y + h + 40.0);
-        ([x, y, w, h], hold(rt, now, 2.0))
+        hold(rt, 2.0);
+        [x, y, w, h]
     }
 
     #[test]
@@ -726,10 +724,10 @@ mod runtime_tests {
         let mut rt = runtime(&dir, ViewMode::List);
         rt.poll = Some(crate::runtime::poll);
         rt.update(|s, _| s.reload_current());
-        let mut now = settle(&mut rt, FRAME);
+        settle(&mut rt);
         let [x, y, w, h] = viewport(&rt);
         rt.wheel(x + w / 2.0, y + h / 2.0, -400.0);
-        now = hold(&mut rt, now, 0.5);
+        hold(&mut rt, 0.5);
         let names = |rt: &Runtime<Ui>| -> Vec<_> {
             rt.elements()
                 .into_iter()
@@ -740,12 +738,12 @@ mod runtime_tests {
         let before = names(&rt);
         assert!(!before.is_empty());
         rt.update(|s, _| s.reload_current());
-        now = settle(&mut rt, now);
-        hold(&mut rt, now, 0.5);
+        settle(&mut rt);
+        hold(&mut rt, 0.5);
         assert_eq!(names(&rt), before);
     }
 
-    fn settle(rt: &mut Runtime<Ui>, mut now: f64) -> f64 {
+    fn settle(rt: &mut Runtime<Ui>) {
         let deadline = std::time::Instant::now() + LISTING_WAIT;
         while rt.state.pane().loading {
             assert!(
@@ -753,10 +751,8 @@ mod runtime_tests {
                 "listing never arrived"
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
-            now += FRAME;
-            rt.frame(now);
+            rt.frame(FRAME);
         }
-        now
     }
 
     #[test]
@@ -770,7 +766,7 @@ mod runtime_tests {
             let rows = (h / (grid.tile_h + super::GRID_ROW_GAP)).ceil() as usize + 1;
             rows * grid.columns
         };
-        let ([x, y, w, h], now) = drag_past_bottom(&mut rt);
+        let [x, y, w, h] = drag_past_bottom(&mut rt);
         let pane = rt.state.pane();
         assert!(
             pane.selection.len() > shown,
@@ -780,7 +776,7 @@ mod runtime_tests {
         assert_eq!(position(&rt, &pane.anchor.clone()), 0);
         assert!(position(&rt, &pane.cursor.clone()) > shown);
         rt.pointer_up(x + w / 2.0, y + h + 40.0);
-        rt.frame(now + FRAME);
+        rt.frame(FRAME);
         assert!(rt.state.marquee.is_none());
         assert!(rt.state.pane().selection.len() > shown);
     }
@@ -794,13 +790,13 @@ mod runtime_tests {
             .clone();
         rt.state.pane_mut().select_only(first.clone());
         let base = rt.state.pane().selection.clone();
-        let (_, now) = drag_past_bottom(&mut rt);
+        drag_past_bottom(&mut rt);
         assert!(rt.state.pane().selection.len() > 1);
         rt.key(KeyEvent {
             key: Key::Escape,
             mods: Mods::default(),
         });
-        rt.frame(now + FRAME);
+        rt.frame(FRAME);
         assert!(rt.state.marquee.is_none());
         assert_eq!(rt.state.pane().selection, base);
         assert_eq!(rt.state.pane().cursor.as_ref(), Some(&first));

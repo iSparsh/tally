@@ -25,7 +25,6 @@ struct PaneSnap {
 struct FocusHarness {
     rt: Runtime<Ui>,
     _dir: tempfile::TempDir,
-    now: f64,
 }
 
 impl FocusHarness {
@@ -75,11 +74,7 @@ impl FocusHarness {
         rt.on_key = Some(super::on_key);
         rt.poll = Some(|s: &mut Ui, _, tx: &mut rune::Tx| super::settle_focus(s, tx));
 
-        let mut harness = Self {
-            rt,
-            _dir: dir,
-            now: 0.0,
-        };
+        let mut harness = Self { rt, _dir: dir };
         harness.frame();
         harness.rt.update(move |s, tx| {
             s.focus = FocusArea::View;
@@ -90,10 +85,9 @@ impl FocusHarness {
     }
 
     fn frame(&mut self) {
-        self.now += STEP;
-        self.rt.frame(self.now);
-        self.now += STEP;
-        self.rt.frame(self.now);
+        self.rt.frame(STEP);
+        self.rt.settle_all();
+        self.rt.frame(STEP);
     }
 
     fn press(&mut self, key: Key, mods: Mods) {
