@@ -211,7 +211,9 @@ fn window_app(dark: bool) -> App {
     let mut app = build_app(dark, ui);
     wait_for(&mut app, "the work folder", SETTLE_MS, |app| {
         let pane = app.rt.state.pane();
-        !pane.loading && pane.entries.position(&work().join("a.txt")).is_some()
+        !app.rt.state.places.is_empty()
+            && !pane.loading
+            && pane.entries.position(&work().join("a.txt")).is_some()
     });
     focus_pane(&mut app);
     app
