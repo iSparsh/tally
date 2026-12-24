@@ -1818,7 +1818,7 @@ fn incoming_transfer(
 }
 
 fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectForm) {
-    use tally_core::nearby::connect::{ServerProtocol, sshfs_available};
+    use tally_core::nearby::connect::ServerProtocol;
 
     let labels: Vec<&str> = ServerProtocol::ALL.iter().map(|p| p.label()).collect();
     let active_idx = ServerProtocol::ALL
@@ -1937,7 +1937,7 @@ fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectFor
         );
     }
 
-    if form.protocol == ServerProtocol::Sftp && sshfs_available() {
+    if form.protocol == ServerProtocol::Sftp && form.sshfs_available {
         content = content.child(
             Checkbox::new(form.use_sshfs)
                 .label("Mount as local folder (sshfs)")

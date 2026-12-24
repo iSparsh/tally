@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rune::{
@@ -126,6 +126,7 @@ pub struct ConnectForm {
     pub name: TextEdit,
     pub use_tls: bool,
     pub use_sshfs: bool,
+    pub sshfs_available: bool,
     pub save_bookmark: bool,
     pub error: Option<String>,
 }
@@ -143,6 +144,7 @@ impl Default for ConnectForm {
             name: TextEdit::new(""),
             use_tls: true,
             use_sshfs: false,
+            sshfs_available: false,
             save_bookmark: false,
             error: None,
         }
@@ -311,6 +313,15 @@ pub fn open_connect_dialog(s: &mut Ui) {
     s.send_picker = None;
     s.palette = None;
     s.dialog = Some(Dialog::ConnectServer(Box::default()));
+    s.services.offload(
+        s.id,
+        tally_core::nearby::connect::sshfs_available,
+        |s, _, available| {
+            if let Some(Dialog::ConnectServer(form)) = &mut s.dialog {
+                form.sshfs_available = available;
+            }
+        },
+    );
 }
 
 pub fn toggle_receive(s: &mut Ui) {
@@ -390,15 +401,18 @@ pub fn submit_connect_server(s: &mut Ui) {
     if save {
         let save_uri = uri.clone();
         let save_label = label.clone();
-        let _ = tally_core::xdg::edit_bookmarks(|bookmarks| {
-            if !bookmarks.iter().any(|b| b.uri == save_uri) {
-                bookmarks.push(tally_core::xdg::Bookmark {
-                    uri: save_uri,
-                    label: save_label,
-                });
-            }
+        let svc = s.services.clone();
+        s.services.background(move || {
+            let _ = tally_core::xdg::edit_bookmarks(|bookmarks| {
+                if !bookmarks.iter().any(|b| b.uri == save_uri) {
+                    bookmarks.push(tally_core::xdg::Bookmark {
+                        uri: save_uri,
+                        label: save_label,
+                    });
+                }
+            });
+            svc.refresh_places();
         });
-        s.services.refresh_places();
     }
     s.dialog = None;
     s.navigate(Location::Remote { uri, label });
@@ -822,15 +836,6 @@ fn dispatch_send(s: &mut Ui, tx: &mut Tx, sources: Vec<PathBuf>, target: SendTar
                         "{} is offline on Tailscale. Wake it up and try again.",
                         peer.label
                     ),
-                    Some("Taildrop"),
-                );
-                return;
-            }
-            if sources.iter().any(|p| p.is_dir()) {
-                actions::error_with_location(
-                    s,
-                    "Taildrop sends files only",
-                    "Compress the folder first, or send it with LocalSend.",
                     Some("Taildrop"),
                 );
                 return;
@@ -1310,14 +1315,6 @@ pub fn offer_summary(offer: &IncomingOffer) -> String {
     }
 }
 
-pub fn open_folder_for_path(s: &mut Ui, path: &Path) {
-    if path.is_dir() {
-        s.navigate(Location::local(path.to_path_buf()));
-    } else if let Some(parent) = path.parent() {
-        s.navigate(Location::local(parent.to_path_buf()));
-    }
-}
-
 pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
     let k = crate::view::kit_for(s, cx);
     let scanning = s.nearby.tailscale_loading || s.nearby.localsend_scanning;
@@ -1528,7 +1525,7 @@ fn active_receive_strip(s: &Ui, k: &Kit, rx: &ActiveReceive) -> El {
             Button::new("Open Folder")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut Ui| open_folder_for_path(s, &dest))
+                .on_press(move |s: &mut Ui| s.navigate(Location::local(dest.clone())))
                 .build(k),
         )
         .child(
@@ -1695,14 +1692,7 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
                     })
                     .on_drop_files(move |s: &mut Ui, paths, _| {
                         let files: Vec<PathBuf> = paths.to_vec();
-                        if files.iter().any(|p| p.is_dir()) {
-                            actions::error_with_location(
-                                s,
-                                "Taildrop sends files only",
-                                "Compress the folder first, or send it with LocalSend.",
-                                Some("Taildrop"),
-                            );
-                        } else if !files.is_empty() {
+                        if !files.is_empty() {
                             s.services.send_taildrop(s.id, drop_peer.clone(), files);
                         }
                     });

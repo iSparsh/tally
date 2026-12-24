@@ -984,4 +984,21 @@ mod tests {
         *fake.status_body.lock().unwrap() = (200, r#"{"BackendState":"NeedsLogin"}"#.into());
         assert_eq!(client.status(), TailscaleState::SignedOut);
     }
+
+    #[test]
+    fn tailscale_send_rejects_folder_on_worker_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("album");
+        std::fs::create_dir(&folder).unwrap();
+        let fake = FakeTailscaled::start(dir.path(), r#"{"BackendState":"Running"}"#);
+        let client = TailscaleClient::with_socket(&fake.socket);
+        let cancel = AtomicBool::new(false);
+        let err = client
+            .send_files("n-phone", &[folder], &cancel, |_| {})
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Taildrop sends files, not folders")
+        );
+    }
 }
