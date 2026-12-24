@@ -27,6 +27,7 @@ pub const IMAGE_MAX_BYTES: u64 = 256 << 20;
 pub const VIDEO_MAX_BYTES: u64 = 16 << 30;
 pub const THUMBNAIL_MAX_BYTES: u64 = 16 << 20;
 pub const THUMBNAILER_TIMEOUT: Duration = Duration::from_secs(15);
+const WHOLE_FRAME: &str = "Tally::WholeFrame";
 const TOOL_STDOUT_BYTES: usize = 64 * 1024;
 const THUMBNAILER_CONFIG_BYTES: usize = 64 * 1024;
 const VIDEO_SEEK: &str = "00:00:01";
@@ -135,6 +136,7 @@ impl Source {
                 ("Tally::Nsec", self.nanos.to_string()),
                 ("Tally::Inode", self.inode.to_string()),
                 ("Software", "Tally".to_string()),
+                (WHOLE_FRAME, "1".to_string()),
             ] {
                 encoder.add_text_chunk(key.into(), value)?;
             }
@@ -171,6 +173,17 @@ fn open_cache_file(path: &Path) -> Result<fs::File> {
 fn thumbnail_info(path: &Path) -> Result<png::Info<'static>> {
     let decoder = png::Decoder::new(std::io::BufReader::new(open_cache_file(path)?));
     Ok(decoder.read_info()?.info().clone())
+}
+
+fn has_film_strip(cache: &Path) -> bool {
+    thumbnail_info(cache).is_ok_and(|info| {
+        let has = |key: &str| {
+            info.uncompressed_latin1_text
+                .iter()
+                .any(|t| t.keyword == key)
+        };
+        has("Tally::Inode") && !has(WHOLE_FRAME)
+    })
 }
 
 fn eligible_mime(path: &Path, settings: &Thumbnails, local: bool) -> Option<String> {
@@ -237,7 +250,7 @@ pub fn thumbnail_with_settings(
     };
     let source = Source::read(path)?;
     let hit = cache_path(&source.uri, large);
-    if source.valid(&hit) {
+    if source.valid(&hit) && !(mime.starts_with("video/") && has_film_strip(&hit)) {
         return Ok(Some(hit));
     }
     let size = if large { LARGE } else { NORMAL };
@@ -1426,7 +1439,7 @@ mod tests {
         let (width, height) = image::image_dimensions(&out).unwrap();
         assert_eq!(width.max(height), NORMAL);
         assert!(height > width);
-        assert!(source.valid(&out));
+        assert!(source.valid(&out) && !has_film_strip(&out));
         assert_no_leftovers(dir.path());
     }
 

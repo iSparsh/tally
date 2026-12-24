@@ -575,7 +575,7 @@ fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("settings-search", true);
         return true;
     }
-    if ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd {
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd || tx.text_focused() {
         return false;
     }
     let Key::Text(t) = &ev.key else { return false };
@@ -3142,7 +3142,7 @@ fn accent_control(s: &Ui, k: &Kit, settings: &SettingsState) -> El {
     let shown = settings
         .accent
         .as_ref()
-        .map_or_else(|| crate::view::accent_fill(s, k.dark), |a| a.hsv.to_color());
+        .map_or_else(|| saved_accent(s, k.dark), |a| a.hsv.to_color());
     let button = Button::new("Custom")
         .variant(ButtonVariant::Neutral)
         .icon(&lucide::PALETTE)
@@ -3160,7 +3160,7 @@ fn accent_control(s: &Ui, k: &Kit, settings: &SettingsState) -> El {
                 .size(ACCENT_SWATCH, ACCENT_SWATCH)
                 .radius(ACCENT_SWATCH / 2.0)
                 .fill(shown)
-                .border(1.0, k.c.border_muted)
+                .border(1.0, k.c.border_base)
                 .a11y_hidden(),
         )
         .child(
@@ -3178,8 +3178,18 @@ pub fn close(s: &mut Ui) {
     }
 }
 
+fn saved_accent(s: &Ui, dark: bool) -> rune::Color {
+    let config = s.services.config();
+    let picked = config
+        .appearance
+        .accent
+        .as_deref()
+        .and_then(rune::color::hex);
+    picked.unwrap_or_else(|| crate::view::accent_fill(s, dark))
+}
+
 fn toggle_accent(s: &mut Ui, dark: bool) {
-    let current = crate::view::accent_fill(s, dark);
+    let current = saved_accent(s, dark);
     let Some(state) = s.settings.as_mut() else {
         return;
     };

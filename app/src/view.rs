@@ -274,7 +274,11 @@ fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
             return base_kit(dark);
         };
         (
-            standing_out(picked, paper, FILL_CONTRAST),
+            standing_out(
+                standing_out(picked, paper, FILL_CONTRAST),
+                custom.c.layer_04,
+                FILL_CONTRAST,
+            ),
             standing_out(picked, paper, INK_CONTRAST),
             standing_out(picked, paper, FOCUS_CONTRAST),
         )

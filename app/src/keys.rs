@@ -1198,6 +1198,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn narrow_windows_show_the_folder_and_the_whole_path_box() {
+        crate::isolated_test::run(
+            "keys::tests::narrow_windows_show_the_folder_and_the_whole_path_box",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                std::fs::create_dir(f.path("inside")).unwrap();
+                f.rt.set_viewport((400.0, 600.0), 1.0);
+                f.set(|s| {
+                    s.window_size = [400.0, 600.0];
+                    s.sidebar_open = false;
+                    s.preview_open = false;
+                    s.services
+                        .update_config(|c| c.views.miller_column_width = 640.0);
+                    crate::actions::refresh(s);
+                });
+                until(&mut f, |s| s.pane().entries.len() == 2);
+                let inside = f.path("inside");
+                f.set(move |s| {
+                    s.pane_mut().select_only(inside);
+                    crate::actions::set_view(s, tally_core::config::ViewMode::Miller);
+                });
+                until(&mut f, |s| {
+                    s.pane().miller.len() == s.pane().miller_active + 2
+                });
+                for _ in 0..20 {
+                    f.rt.update(|s, tx| {
+                        crate::runtime::poll(s, 0.0, tx);
+                    });
+                    f.frame();
+                }
+                let find = |f: &Fixture, key: &str| {
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("no {key}"))
+                        .rect
+                };
+                let pane = f.rt.state.pane();
+                let key = format!("miller-{}-{}", pane.id, pane.miller_active);
+                let column = find(&f, &key);
+                assert!(
+                    (0.0..20.0).contains(&column[0]) && column[2] <= 400.0,
+                    "{column:?}"
+                );
+                f.set(|s| {
+                    s.location_edit = Some(rune::TextEdit::new("/holiday/".repeat(20)));
+                    let id = crate::services::next_id();
+                    crate::actions::track_job(s, id, "Copy");
+                });
+                f.frame();
+                let field = find(&f, "location-field");
+                let preview =
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.label.as_deref() == Some("Show Preview"))
+                        .expect("the preview button")
+                        .rect;
+                assert!(
+                    field[0] + field[2] <= preview[0] - 24.0,
+                    "{field:?} {preview:?}"
+                );
+                assert!(preview[0] + preview[2] <= 400.0, "{preview:?}");
+            },
+        );
+    }
+
+    #[test]
+    fn return_in_a_picker_for_several_files_sends_them_all() {
+        crate::isolated_test::run(
+            "keys::tests::return_in_a_picker_for_several_files_sends_them_all",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+                let answer = picker(&mut f, serde_json::json!({ "multiple": true }));
+                until(&mut f, |s| s.pane().entries.len() == 3);
+                f.set(|s| s.pane_mut().select_all());
+                f.press(Key::Enter);
+                until(&mut f, |s| s.chooser.is_none());
+                assert_eq!(answer.recv().unwrap().uris.len(), 3);
+            },
+        );
+    }
+
+    #[test]
     fn a_custom_accent_is_picked_beside_its_button_and_reset() {
         crate::isolated_test::run(
             "keys::tests::a_custom_accent_is_picked_beside_its_button_and_reset",
@@ -1242,6 +1325,21 @@ pub(crate) mod tests {
                         .is_some_and(|s| s.accent.is_none())
                 );
                 press(&mut f, "Custom");
+                let hex = accent(&f).unwrap();
+                let field =
+                    f.rt.elements()
+                        .into_iter()
+                        .filter(|e| e.path.contains("accent"))
+                        .find(|e| e.text.as_deref() == Some(hex.as_str()))
+                        .expect("a box with the colour's code")
+                        .rect;
+                let (x, y) = (field[0] + field[2] / 2.0, field[1] + field[3] / 2.0);
+                f.rt.pointer_move(x, y);
+                f.rt.pointer_down(x, y);
+                f.rt.pointer_up(x, y);
+                f.frame();
+                f.type_text("1");
+                assert!(f.rt.state.settings.as_ref().unwrap().search.text.is_empty());
                 press(&mut f, "Use Default");
                 assert_eq!(accent(&f), None);
             },

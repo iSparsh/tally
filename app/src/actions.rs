@@ -137,6 +137,7 @@ pub fn set_view(ui: &mut Ui, view: ViewMode) {
         let config = ui.services.config();
         let id = ui.pane().id;
         ui.start_miller(id, &config);
+        ui.pane_mut().miller_reveal = true;
     }
     persist_view(ui);
     ui.update_window_info();
@@ -335,7 +336,15 @@ fn open_resolved(ui: &mut Ui, entry: tally_core::Entry) {
             accept_chooser(ui);
             return;
         }
-        ui.pane_mut().select_only(entry.path());
+        let path = entry.path();
+        let several = ui
+            .chooser
+            .as_ref()
+            .is_some_and(|c| c.request.multiple && !c.request.directory)
+            && ui.pane().selection.contains(&path);
+        if !several {
+            ui.pane_mut().select_only(path);
+        }
         accept_chooser(ui);
         return;
     }
@@ -910,7 +919,7 @@ pub fn miller_poll(ui: &mut Ui, tx: &mut rune::Tx) -> bool {
                     .miller
                     .iter()
                     .take(pane.miller_active)
-                    .map(|column| column.width)
+                    .map(|column| pane.miller_width(column.width))
                     .sum();
                 tx.scroll_to_x(format!("miller-{}-scroll", pane.id), before);
                 changed = true;

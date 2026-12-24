@@ -28,7 +28,7 @@ const ROW_HEIGHT_COMFORTABLE: f32 = 36.0;
 const ROW_ICON_PADDING: f32 = 8.0;
 pub(crate) const GROUP_HEADER_HEIGHT: f32 = 32.0;
 const COLUMN_HEADER_HEIGHT: f32 = 28.0;
-const MILLER_MIN_WIDTH: f32 = 180.0;
+pub const MILLER_MIN_WIDTH: f32 = 180.0;
 const MILLER_MAX_WIDTH: f32 = 640.0;
 const NAME_MIN_WIDTH: f32 = 180.0;
 const COLUMN_MIN_WIDTH: f32 = 48.0;
@@ -1675,14 +1675,15 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
     let count = pane.miller.len().max(1);
     let active_index = pane.miller_active.min(count - 1);
     let marqueeing = s.marquee.as_ref().is_some_and(|m| m.active_in(pane.id));
+    if let Some([room, _]) = cx.layout_size(&format!("miller-{}-scroll", pane.id)) {
+        pane.miller_room.store(room as usize, Ordering::Relaxed);
+    }
     let mut columns = row().w_full().h_full().min_h(0.0);
     let mut before = None;
     for index in 0..count {
         let column = pane.miller.get(index);
         let active = index == active_index;
-        let width = column
-            .map_or(config.views.miller_column_width, |c| c.width)
-            .max(MILLER_MIN_WIDTH);
+        let width = pane.miller_width(column.map_or(config.views.miller_column_width, |c| c.width));
         let location = column.map_or_else(|| pane.location.clone(), |c| c.location.clone());
         let row_count = miller_len(pane, index, active);
         let loading = if active {
@@ -1820,8 +1821,8 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                 .children(before.map(|before| {
                     miller_grip(index - 1, before)
                         .key("column-edge")
-                        .absolute(0.0, 0.0)
-                        .w(LIST_INSET)
+                        .absolute(-LIST_INSET, 0.0)
+                        .w(2.0 * LIST_INSET)
                 })),
         );
         before = Some(width);

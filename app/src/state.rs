@@ -201,10 +201,16 @@ pub struct Pane {
     pub miller_active: usize,
     pub miller_pending: Option<(PathBuf, Instant)>,
     pub grid_columns: AtomicUsize,
+    pub miller_room: AtomicUsize,
     pub page_lines: AtomicUsize,
 }
 
 impl Pane {
+    pub fn miller_width(&self, wanted: f32) -> f32 {
+        let room = self.miller_room.load(std::sync::atomic::Ordering::Relaxed) as f32;
+        wanted.min(room).max(crate::browser::MILLER_MIN_WIDTH)
+    }
+
     pub fn new(id: u64, location: Location, config: &Config) -> Pane {
         let mut pane = Pane {
             id,
@@ -248,6 +254,7 @@ impl Pane {
             miller_active: 0,
             miller_pending: None,
             grid_columns: AtomicUsize::new(0),
+            miller_room: AtomicUsize::new(usize::MAX),
             page_lines: AtomicUsize::new(0),
         };
         pane.rebuild_rows();
@@ -301,6 +308,7 @@ impl Pane {
             miller_active: self.miller_active,
             miller_pending: None,
             grid_columns: AtomicUsize::new(0),
+            miller_room: AtomicUsize::new(usize::MAX),
             page_lines: AtomicUsize::new(0),
         }
     }
