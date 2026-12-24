@@ -614,6 +614,13 @@ fn typeahead(s: &mut Ui, text: &str) {
 
 fn grid_step(s: &Ui) -> isize {
     if s.pane().view == ViewMode::Grid {
+        let drawn = s
+            .pane()
+            .grid_columns
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if drawn > 0 {
+            return drawn as isize;
+        }
         let width = s.window_size[0]
             - if s.sidebar_open {
                 crate::view::sidebar_span(s)

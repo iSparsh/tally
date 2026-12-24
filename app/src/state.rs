@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
@@ -185,6 +186,7 @@ pub struct Pane {
     pub miller_scroll_end: bool,
     pub miller_active: usize,
     pub miller_pending: Option<(PathBuf, Instant)>,
+    pub grid_columns: AtomicUsize,
 }
 
 impl Pane {
@@ -227,6 +229,7 @@ impl Pane {
             miller_scroll_end: false,
             miller_active: 0,
             miller_pending: None,
+            grid_columns: AtomicUsize::new(0),
         };
         pane.rebuild_rows();
         pane
@@ -275,6 +278,7 @@ impl Pane {
             miller_scroll_end: self.miller_scroll_end,
             miller_active: self.miller_active,
             miller_pending: None,
+            grid_columns: AtomicUsize::new(0),
         }
     }
 
