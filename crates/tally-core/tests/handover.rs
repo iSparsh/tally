@@ -37,6 +37,8 @@ impl Desk for Notes {
     fn finished(&self, _: &OpReport) {
         self.write(FINISHED);
     }
+
+    fn handed_over(&self) {}
 }
 
 fn state() -> PathBuf {

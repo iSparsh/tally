@@ -49,10 +49,7 @@ impl Services {
     }
 
     pub fn close_notice(&self) {
-        let id = self.notice.swap(0, Ordering::AcqRel);
-        if id != 0 {
-            close(id);
-        }
+        close(self.notice.swap(0, Ordering::AcqRel));
     }
 
     fn announce(&self, notice: Notice) {
@@ -72,7 +69,10 @@ impl Services {
     }
 }
 
-fn close(id: u32) {
+pub fn close(id: u32) {
+    if id == 0 {
+        return;
+    }
     let closed = Connection::session().and_then(|bus| {
         Proxy::new(&bus, NAME, PATH, NAME)?.call::<_, _, ()>("CloseNotification", &id)
     });

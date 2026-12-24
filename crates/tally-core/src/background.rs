@@ -29,6 +29,7 @@ pub trait Desk: Sync {
     fn alone(&self, plan: &Plan);
     fn asked(&self, conflict: &Conflict);
     fn finished(&self, report: &OpReport);
+    fn handed_over(&self);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,7 +355,7 @@ fn work(desk: &dyn Desk) -> Result<()> {
     match question {
         Some(conflict) => desk.asked(&conflict),
         None if !report.suspended => desk.finished(&report),
-        None => (),
+        None => desk.handed_over(),
     }
     Ok(())
 }

@@ -936,7 +936,7 @@ impl Services {
             .op_controls
             .lock()
             .values()
-            .filter(|op| op.window == window)
+            .filter(|op| op.window == window && !op.apart.load(Ordering::Acquire))
         {
             control.cancel();
         }
