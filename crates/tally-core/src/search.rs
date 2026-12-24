@@ -83,7 +83,7 @@ impl Scan<'_> {
         }
         let mut entry = Entry::from_path(path, self.opts.list.follow_links);
         entry.hidden = name.starts_with('.');
-        entry.set_score(score as u64);
+        entry.set_score(score);
         self.batch.push(entry);
         self.found += 1;
         if self.batch.len() >= 128 {
@@ -296,10 +296,7 @@ pub fn fuzzy_score(name: &str, query: &str) -> Option<u32> {
 
 pub fn sort_hits(entries: &mut [Entry]) {
     entries.sort_by(|a, b| {
-        let score = b
-            .folder_items()
-            .unwrap_or(0)
-            .cmp(&a.folder_items().unwrap_or(0));
+        let score = b.score().cmp(&a.score());
         if score == std::cmp::Ordering::Equal {
             crate::entry::natural_cmp(&a.name, &b.name)
         } else {

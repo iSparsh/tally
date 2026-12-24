@@ -457,7 +457,7 @@ impl Default for Columns {
             show_items: false,
             name_width: 0.0,
             type_width: 140.0,
-            size_width: 96.0,
+            size_width: 112.0,
             modified_width: 132.0,
             accessed_width: 156.0,
             created_width: 156.0,

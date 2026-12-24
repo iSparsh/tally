@@ -1575,7 +1575,7 @@ impl Services {
                 continue;
             }
             let entry = tally_core::entry::Entry::from_path(&path, opts.list.follow_links);
-            entry.set_score((total - rank) as u64 * 1000);
+            entry.set_score((total - rank) as u32);
             entries.push(entry);
         }
         if cancel.load(Ordering::Relaxed) {

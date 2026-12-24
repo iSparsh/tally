@@ -1482,8 +1482,7 @@ fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
     if mime.starts_with("image/") {
         return Kind::Image;
     }
-    let ext = entry
-        .path()
+    let ext = Path::new(&*entry.name)
         .extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase)

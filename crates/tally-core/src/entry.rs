@@ -5,7 +5,7 @@ use std::fs::Metadata;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
 use std::time::SystemTime;
 
@@ -58,6 +58,15 @@ const UNCOUNTED: u64 = u64::MAX;
 #[derive(Debug)]
 struct Count(AtomicU64);
 
+#[derive(Debug, Default)]
+struct Score(AtomicU32);
+
+impl Clone for Score {
+    fn clone(&self) -> Self {
+        Self(AtomicU32::new(self.0.load(AtomicOrdering::Relaxed)))
+    }
+}
+
 impl Default for Count {
     fn default() -> Self {
         Self(AtomicU64::new(UNCOUNTED))
@@ -91,6 +100,7 @@ pub struct Entry {
     mime: OnceLock<Option<&'static Mime>>,
     folder_size: Count,
     folder_items: Count,
+    score: Score,
     pub kind: EntryKind,
     pub link_state: LinkState,
     pub hidden: bool,
@@ -207,6 +217,7 @@ impl Entry {
             mime: OnceLock::new(),
             folder_size: Count::default(),
             folder_items: Count::default(),
+            score: Score::default(),
             kind: EntryKind::Other,
             link_state: LinkState::Unchecked,
             hidden: false,
@@ -401,7 +412,7 @@ impl Entry {
                 if self.is_dir_like() {
                     return Some(Mime::of(FOLDER_MIME));
                 }
-                crate::xdg::filename_mime(Path::new(self.leaf())).map(|mime| Mime::of(&mime))
+                crate::xdg::filename_mime(Path::new(&*self.name)).map(|mime| Mime::of(&mime))
             })
             .map(|mime| mime.name.as_str())
     }
@@ -434,8 +445,12 @@ impl Entry {
         self.folder_items.set(items);
     }
 
-    pub fn set_score(&self, score: u64) {
-        self.folder_items.set(Some(score));
+    pub fn score(&self) -> u32 {
+        self.score.0.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn set_score(&self, score: u32) {
+        self.score.0.store(score, AtomicOrdering::Relaxed);
     }
 
     pub fn measured_size(&self) -> u64 {
@@ -557,7 +572,7 @@ fn plain_label(entry: &Entry) -> Option<String> {
 }
 
 fn extension_label(entry: &Entry) -> String {
-    let ext = Path::new(entry.leaf())
+    let ext = Path::new(&*entry.name)
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_uppercase())
         .unwrap_or_default();
