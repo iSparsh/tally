@@ -2812,6 +2812,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn clicking_an_address_suggestion_goes_there_and_tab_only_completes() {
+        let mut f = Fixture::new(&[]);
+        std::fs::create_dir(f.path("Inner")).unwrap();
+        let typed = f.path("In").display().to_string();
+        let wanted = format!("{}/", f.path("Inner").display());
+        let outer = f.rt.state.pane().location.title();
+        let ask = |f: &mut Fixture| {
+            let ctrl = Mods {
+                ctrl: true,
+                ..Mods::default()
+            };
+            f.press_with(Key::Command('l'), ctrl);
+            f.set(|s| s.location_edit.as_mut().unwrap().replace_text(&typed));
+            until(f, |s| s.location_suggestions.contains(&wanted));
+        };
+        ask(&mut f);
+        f.press(Key::Tab);
+        assert_eq!(f.rt.state.location_edit.as_ref().unwrap().text, wanted);
+        assert_eq!(f.rt.state.pane().location.title(), outer);
+        f.press(Key::Escape);
+        ask(&mut f);
+        let item =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(wanted.as_str()))
+                .expect("the suggestion is listed");
+        let _ = f.rt.try_click(&item.path);
+        f.frame();
+        assert!(f.rt.state.location_edit.is_none());
+        assert_eq!(f.rt.state.pane().location.title(), "Inner");
+    }
+
+    #[test]
     fn a_file_renamed_in_recent_stays_there() {
         crate::isolated_test::run("keys::tests::a_file_renamed_in_recent_stays_there", || {
             let mut f = Fixture::new(&["a.txt", "b.txt"]);
