@@ -3603,6 +3603,7 @@ impl Transfer<'_> {
         let children = file.enumerate_children("standard::name", flags, gio::Cancellable::NONE)?;
         while let Some(info) = children.next_file(gio::Cancellable::NONE)? {
             self.check()?;
+            anyhow::ensure!(info.has_attribute("standard::name"), "invalid folder entry");
             let name = info.name();
             anyhow::ensure!(
                 name.file_name() == Some(name.as_os_str()),

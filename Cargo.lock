@@ -3151,6 +3151,7 @@ dependencies = [
  "percent-encoding",
  "png",
  "rayon",
+ "roxmltree 0.21.2",
  "rustix",
  "serde",
  "serde_ignored",

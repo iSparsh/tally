@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
-use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use rustix::process::{
+    Pid, PidfdFlags, Resource, Rlimit, Signal, getpid, getppid, kill_process_group, nice,
+    pidfd_open, set_parent_process_death_signal, setrlimit, setsid,
+};
+use rustix::thread::set_no_new_privs;
 
 pub const CPU_SECONDS: u64 = 10;
 pub const DATA_BYTES: u64 = 1 << 30;
@@ -53,15 +57,29 @@ impl Default for Limits {
     }
 }
 
-macro_rules! set_limit {
-    ($resource:expr, $value:expr) => {{
-        let value = $value as libc::rlim_t;
-        let limit = libc::rlimit {
-            rlim_cur: value,
-            rlim_max: value,
-        };
-        libc::setrlimit($resource, &limit);
-    }};
+fn restrict(limits: &Limits, parent: Pid) -> std::io::Result<()> {
+    let cap = |resource, value: Option<u64>| {
+        if let Some(value) = value {
+            let limit = Rlimit {
+                current: Some(value),
+                maximum: Some(value),
+            };
+            let _ = setrlimit(resource, limit);
+        }
+    };
+    let _ = setsid();
+    cap(Resource::Cpu, limits.cpu_seconds);
+    cap(Resource::Data, limits.data_bytes);
+    cap(Resource::Fsize, limits.file_bytes);
+    cap(Resource::Core, Some(0));
+    cap(Resource::Nofile, Some(limits.open_files));
+    set_parent_process_death_signal(Some(Signal::KILL))?;
+    set_no_new_privs(true)?;
+    let _ = nice(limits.nice);
+    if getppid() != Some(parent) {
+        return Err(rustix::io::Errno::SRCH.into());
+    }
+    Ok(())
 }
 
 pub fn harden(command: &mut Command, limits: &Limits) {
@@ -73,50 +91,21 @@ pub fn harden(command: &mut Command, limits: &Limits) {
         .env("LANG", LOCALE)
         .stdin(Stdio::null());
     let limits = *limits;
-    let parent = unsafe { libc::getpid() };
-    unsafe {
-        command.pre_exec(move || {
-            libc::setsid();
-            if let Some(v) = limits.cpu_seconds {
-                set_limit!(libc::RLIMIT_CPU, v);
-            }
-            if let Some(v) = limits.data_bytes {
-                set_limit!(libc::RLIMIT_DATA, v);
-            }
-            if let Some(v) = limits.file_bytes {
-                set_limit!(libc::RLIMIT_FSIZE, v);
-            }
-            set_limit!(libc::RLIMIT_CORE, 0);
-            set_limit!(libc::RLIMIT_NOFILE, limits.open_files);
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
-            libc::prctl(
-                libc::PR_SET_NO_NEW_PRIVS,
-                1 as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-            );
-            libc::nice(limits.nice);
-            if libc::getppid() != parent {
-                libc::_exit(1);
-            }
-            Ok(())
-        });
-    }
+    let parent = getpid();
+    unsafe { command.pre_exec(move || restrict(&limits, parent)) };
+}
+
+fn signal_group(child: &Child, signal: Signal) {
+    let _ = kill_process_group(Pid::from_child(child), signal);
 }
 
 pub fn kill_group(child: &mut Child) {
-    unsafe {
-        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-    }
+    signal_group(child, Signal::KILL);
     let _ = child.kill();
 }
 
 pub fn hold_group(child: &Child, held: bool) {
-    let signal = if held { libc::SIGSTOP } else { libc::SIGCONT };
-    unsafe {
-        libc::kill(-(child.id() as libc::pid_t), signal);
-    }
+    signal_group(child, if held { Signal::STOP } else { Signal::CONT });
 }
 
 pub struct Watched {

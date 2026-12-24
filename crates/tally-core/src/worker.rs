@@ -297,11 +297,7 @@ struct RulesetAttr {
 }
 
 pub fn lockdown() -> Result<bool> {
-    unsafe {
-        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-            bail!(std::io::Error::last_os_error());
-        }
-    }
+    rustix::thread::set_no_new_privs(true)?;
     let abi = unsafe {
         libc::syscall(
             SYS_CREATE_RULESET,

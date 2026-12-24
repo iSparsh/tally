@@ -29,15 +29,27 @@ pub(crate) struct Version {
 
 mod file_type {
     use gio::FileType;
-    use gio::glib::translate::{FromGlib, IntoGlib};
+    use gio::glib::translate::IntoGlib;
     use serde::{Deserialize, Deserializer, Serializer};
+
+    const KINDS: [FileType; 7] = [
+        FileType::Unknown,
+        FileType::Regular,
+        FileType::Directory,
+        FileType::SymbolicLink,
+        FileType::Special,
+        FileType::Shortcut,
+        FileType::Mountable,
+    ];
 
     pub fn serialize<S: Serializer>(kind: &FileType, to: S) -> Result<S::Ok, S::Error> {
         to.serialize_i32(kind.into_glib())
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<FileType, D::Error> {
-        i32::deserialize(from).map(|kind| unsafe { FileType::from_glib(kind) })
+        let written = i32::deserialize(from)?;
+        let known = KINDS.into_iter().find(|kind| kind.into_glib() == written);
+        Ok(known.unwrap_or(FileType::Unknown))
     }
 }
 
@@ -119,6 +131,9 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
     };
     let mut out = Vec::new();
     while let Some(info) = children.next_file(Some(cancel))? {
+        if !info.has_attribute("standard::name") {
+            continue;
+        }
         let child = children.child(&info);
         let mut entry = Entry::unlisted(PathBuf::from(child.uri().as_str()));
         entry.remote_version = Some(Box::new(Version::from_info(&info)));
@@ -263,19 +278,26 @@ fn attach_with(
         agent,
     });
     let password = state.clone();
-    op.connect_ask_password(move |op, message, user, domain, flags| {
+    op.connect_local("ask-password", false, move |args| {
+        let op = args[0].get::<gio::MountOperation>().ok()?;
         op.stop_signal_emission_by_name("ask-password");
+        let text = |at: usize| args[at].get::<Option<String>>().ok().flatten();
+        let Ok(flags) = args[4].get::<gio::AskPasswordFlags>() else {
+            op.reply(gio::MountOperationResult::Aborted);
+            return None;
+        };
         AuthState::ask(
             &password,
-            op,
+            &op,
             prompt::Request::Password(prompt::Password {
                 location: password.location.clone(),
-                message: message.to_owned(),
-                user: user.to_owned(),
-                domain: domain.to_owned(),
+                message: text(1).unwrap_or_default(),
+                user: text(2).unwrap_or_default(),
+                domain: text(3).unwrap_or_default(),
                 flags: flags_from_gio(flags),
             }),
         );
+        None
     });
     let question = state.clone();
     op.connect_local("ask-question", false, move |args| {

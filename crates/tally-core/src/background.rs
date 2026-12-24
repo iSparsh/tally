@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -352,12 +352,19 @@ fn pause_when_told(suspended: Arc<AtomicBool>, wake: Sender<Option<ConflictChoic
     Ok(())
 }
 
-fn inherited(number: i32) -> io::Result<OwnedFd> {
-    let quiet = File::options().read(true).write(true).open("/dev/null")?;
-    let given = unsafe { BorrowedFd::borrow_raw(number) }.try_clone_to_owned()?;
-    if unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&quiet), number) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+fn quiet() -> io::Result<File> {
+    File::options().read(true).write(true).open("/dev/null")
+}
+
+fn inherited_input() -> io::Result<OwnedFd> {
+    let given = io::stdin().as_fd().try_clone_to_owned()?;
+    rustix::stdio::dup2_stdin(quiet()?)?;
+    Ok(given)
+}
+
+fn inherited_output() -> io::Result<OwnedFd> {
+    let given = io::stdout().as_fd().try_clone_to_owned()?;
+    rustix::stdio::dup2_stdout(quiet()?)?;
     Ok(given)
 }
 
@@ -369,8 +376,8 @@ fn work(desk: &dyn Desk) -> Result<()> {
     let (answer, answers) = unbounded();
     let suspended = Arc::<AtomicBool>::default();
     pause_when_told(suspended.clone(), answer.clone())?;
-    let stream = UnixStream::from(inherited(libc::STDIN_FILENO)?);
-    let record = File::from(inherited(libc::STDOUT_FILENO)?);
+    let stream = UnixStream::from(inherited_input()?);
+    let record = File::from(inherited_output()?);
     let record = Unfinished::adopt(record)?;
     let needs_secret = record.locked;
     let (mut task, journal) = record.resume()?;

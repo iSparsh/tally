@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const APP: &str = "Tally";
+const MIME_SPACE: &str = "http://www.freedesktop.org/standards/shared-mime-info";
 
 struct RecentItem {
     href: String,
@@ -34,24 +35,44 @@ fn load(path: &Path) -> Result<(BookmarkFile, Option<gio::glib::GString>)> {
 }
 
 fn list_items() -> Result<Vec<RecentItem>> {
-    let (book, _) = load(&xbel_path())?;
-    Ok(book
-        .uris()
-        .into_iter()
-        .map(|uri| RecentItem {
-            href: uri.to_string(),
-            title: book.title(Some(&uri)).ok().map(|t| t.to_string()),
-            visited: book
-                .visited_date_time(&uri)
-                .ok()
-                .map(|d| d.to_unix())
-                .and_then(crate::entry::system_time_from_unix),
-            modified: book
-                .modified_date_time(&uri)
-                .ok()
-                .map(|d| d.to_unix())
-                .and_then(crate::entry::system_time_from_unix),
-            mime: book.mime_type(&uri).ok().map(|m| m.to_string()),
+    match std::fs::read_to_string(xbel_path()) {
+        Ok(text) => parse(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn parse(text: &str) -> Result<Vec<RecentItem>> {
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let document = roxmltree::Document::parse_with_options(text, options)?;
+    let root = document.root_element();
+    ensure!(root.has_tag_name("xbel"), "invalid recent files list");
+    Ok(root
+        .children()
+        .filter(|node| node.has_tag_name("bookmark"))
+        .filter_map(|node| {
+            let date = |name| {
+                let written = chrono::DateTime::parse_from_rfc3339(node.attribute(name)?).ok()?;
+                crate::entry::system_time_from_unix(written.timestamp())
+            };
+            Some(RecentItem {
+                href: node.attribute("href")?.to_owned(),
+                title: node
+                    .children()
+                    .find(|child| child.has_tag_name("title"))
+                    .and_then(|title| title.text())
+                    .map(str::to_owned),
+                visited: date("visited"),
+                modified: date("modified"),
+                mime: node
+                    .descendants()
+                    .find(|child| child.has_tag_name((MIME_SPACE, "mime-type")))
+                    .and_then(|mime| mime.attribute("type"))
+                    .map(str::to_owned),
+            })
         })
         .collect())
 }
@@ -205,6 +226,32 @@ mod tests {
             1735689600
         );
         book.has_application(&file_uri(&local), APP).unwrap();
+    }
+
+    #[test]
+    fn entries_with_missing_details_are_still_listed() {
+        let items = parse(
+            r#"<xbel version="1.0" xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info">
+            <bookmark href="file:///bare"/>
+            <bookmark href="file:///empty" visited="" modified="never"><title/><info><metadata owner="a"/></info></bookmark>
+            <bookmark/>
+            <bookmark href="file:///full" visited="2026-12-12T13:36:32.403621Z"><title>A &amp; B</title><info><metadata><mime:mime-type type="image/jpeg"/></metadata></info></bookmark>
+            </xbel>"#,
+        )
+        .unwrap();
+        let names: Vec<_> = items.iter().map(|item| item.href.as_str()).collect();
+        assert_eq!(names, ["file:///bare", "file:///empty", "file:///full"]);
+        assert!(
+            items[..2].iter().all(|item| {
+                item.title.is_none() && item.visited.is_none() && item.mime.is_none()
+            })
+        );
+        assert_eq!(items[2].title.as_deref(), Some("A & B"));
+        assert_eq!(items[2].mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(
+            items[2].visited,
+            crate::entry::system_time_from_unix(1797082592)
+        );
     }
 
     #[test]
