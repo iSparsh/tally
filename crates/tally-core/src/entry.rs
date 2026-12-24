@@ -5,7 +5,7 @@ use std::fs::Metadata;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
 use std::time::SystemTime;
 
@@ -55,6 +55,32 @@ static UNREAD: Details = Details {
 const FOLDER_MIME: &str = "inode/directory";
 const UNCOUNTED: u64 = u64::MAX;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Measured {
+    pub size: Option<u64>,
+    pub items: Option<u64>,
+    pub partial: bool,
+}
+
+impl Measured {
+    pub fn whole(size: u64, items: u64) -> Self {
+        Self {
+            size: Some(size),
+            items: Some(items),
+            partial: false,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Flag(AtomicBool);
+
+impl Clone for Flag {
+    fn clone(&self) -> Self {
+        Self(AtomicBool::new(self.0.load(AtomicOrdering::Relaxed)))
+    }
+}
+
 #[derive(Debug)]
 struct Count(AtomicU64);
 
@@ -100,6 +126,7 @@ pub struct Entry {
     mime: OnceLock<Option<&'static Mime>>,
     folder_size: Count,
     folder_items: Count,
+    folder_partial: Flag,
     score: Score,
     pub kind: EntryKind,
     pub link_state: LinkState,
@@ -217,6 +244,7 @@ impl Entry {
             mime: OnceLock::new(),
             folder_size: Count::default(),
             folder_items: Count::default(),
+            folder_partial: Flag::default(),
             score: Score::default(),
             kind: EntryKind::Other,
             link_state: LinkState::Unchecked,
@@ -451,9 +479,20 @@ impl Entry {
         self.folder_items.get()
     }
 
-    pub fn set_folder(&self, size: Option<u64>, items: Option<u64>) {
-        self.folder_size.set(size);
-        self.folder_items.set(items);
+    pub fn folder(&self) -> Measured {
+        Measured {
+            size: self.folder_size(),
+            items: self.folder_items(),
+            partial: self.folder_partial.0.load(AtomicOrdering::Relaxed),
+        }
+    }
+
+    pub fn set_folder(&self, found: Measured) {
+        self.folder_size.set(found.size);
+        self.folder_items.set(found.items);
+        self.folder_partial
+            .0
+            .store(found.partial, AtomicOrdering::Relaxed);
     }
 
     pub fn score(&self) -> u32 {
@@ -843,9 +882,7 @@ pub fn compare(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
         SortKey::Owner => natural_cmp(&a.owner(), &b.owner()),
         SortKey::Group => natural_cmp(&a.group(), &b.group()),
         SortKey::Permissions => natural_cmp(&a.permissions(), &b.permissions()),
-        SortKey::Location => {
-            natural_cmp(&a.place().to_string_lossy(), &b.place().to_string_lossy())
-        }
+        SortKey::Location => compare_places(a, b),
         SortKey::Items => a
             .folder_items()
             .unwrap_or(0)
@@ -858,6 +895,15 @@ pub fn compare(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
     } else {
         ord
     }
+}
+
+pub(crate) fn compare_places(a: &Entry, b: &Entry) -> Ordering {
+    let (a, b) = (a.place(), b.place());
+    let folder = |path: &Path| path.parent().map(|p| p.to_string_lossy().into_owned());
+    natural_cmp(
+        &folder(&a).unwrap_or_default(),
+        &folder(&b).unwrap_or_default(),
+    )
 }
 
 fn cmp_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Ordering {

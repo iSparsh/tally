@@ -306,8 +306,8 @@ fn write(
         index: None,
         links: HashMap::new(),
     };
-    for source in sources {
-        packer.add_tree(source)?;
+    for (source, top) in sources.iter().zip(super::top_names(sources)) {
+        packer.add_tree(source, &top)?;
     }
     anyhow::ensure!(packer.skip.is_none(), "the folder changed");
     packer.finish()
@@ -333,8 +333,8 @@ fn refusal(path: &Path, error: io::Error) -> anyhow::Error {
 }
 
 impl Packer<'_, '_, '_> {
-    fn add_tree(&mut self, root: &Path) -> Result<()> {
-        let top = root.file_name().context("source has no name")?;
+    fn add_tree(&mut self, root: &Path, top: &Path) -> Result<()> {
+        anyhow::ensure!(!top.as_os_str().is_empty(), "source has no name");
         let walk = walkdir::WalkDir::new(root)
             .follow_links(false)
             .follow_root_links(false)
@@ -346,9 +346,9 @@ impl Packer<'_, '_, '_> {
             let source = found(root, entry)?;
             let within = source.strip_prefix(root)?;
             let name = if within.as_os_str().is_empty() {
-                PathBuf::from(top)
+                top.to_path_buf()
             } else {
-                Path::new(top).join(within)
+                top.join(within)
             };
             let Some(from) = self.next(&name)? else {
                 continue;

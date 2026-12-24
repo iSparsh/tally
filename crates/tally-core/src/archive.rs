@@ -556,7 +556,7 @@ pub fn list_folder(location: &ArchiveLocation, opts: ListOptions) -> Result<Vec<
     }
     for (name, (size, held)) in inside {
         if let Some(entry) = entries.get(name) {
-            entry.set_folder(Some(size), Some(held.len() as u64));
+            entry.set_folder(crate::entry::Measured::whole(size, held.len() as u64));
         }
     }
     let mut out: Vec<Entry> = entries.into_values().collect();
@@ -2247,6 +2247,62 @@ fn percent_printed(output: &[u8]) -> Option<u64> {
         .filter(|percent| *percent <= 100)
 }
 
+fn top_names(sources: &[PathBuf]) -> Vec<PathBuf> {
+    let own: Vec<PathBuf> = sources
+        .iter()
+        .map(|source| PathBuf::from(source.file_name().unwrap_or_default()))
+        .collect();
+    let mut taken: HashSet<PathBuf> = own.iter().cloned().collect();
+    let mut placed = HashSet::new();
+    own.into_iter()
+        .zip(sources)
+        .map(|(name, source)| {
+            if placed.insert(name.clone()) {
+                return name;
+            }
+            let folder = source.is_dir() && !source.is_symlink();
+            let free = crate::operations::unused(&name, folder, |name| taken.contains(name));
+            taken.insert(free.clone());
+            free
+        })
+        .collect()
+}
+
+struct Links(PathBuf);
+
+impl Links {
+    fn new() -> Result<Self> {
+        let prefix = format!("{TEMP_PREFIX}-{}", std::process::id());
+        let folder = crate::safe_fs::create_private_dir(&temp_base(), &prefix)?;
+        Ok(Self(folder))
+    }
+}
+
+impl Drop for Links {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn renamed_beside(sources: &[PathBuf]) -> Result<(Option<Links>, Vec<PathBuf>)> {
+    let mut links = None;
+    let mut given = Vec::with_capacity(sources.len());
+    for (source, name) in sources.iter().zip(top_names(sources)) {
+        if source.file_name() == Some(name.as_os_str()) {
+            given.push(source.clone());
+            continue;
+        }
+        let folder = match &mut links {
+            Some(folder) => folder,
+            none => none.insert(Links::new()?),
+        };
+        let link = folder.0.join(name);
+        std::os::unix::fs::symlink(std::path::absolute(source)?, &link)?;
+        given.push(link);
+    }
+    Ok((links, given))
+}
+
 fn create_seven(
     sources: &[PathBuf],
     output: &Path,
@@ -2255,6 +2311,7 @@ fn create_seven(
     meter: &mut Meter,
 ) -> Result<()> {
     let seven = seven_tool().context("7-Zip is needed to create 7z archives")?;
+    let (_links, sources) = renamed_beside(sources)?;
     let mut command = std::process::Command::new(seven);
     command
         .args(["a", "-y", "-spd", "-bso0", "-bsp1"])
@@ -2271,7 +2328,7 @@ fn create_seven(
         .args(["-t7z", "--"])
         .arg(crate::process::path_arg(output))
         .current_dir("/");
-    for source in sources {
+    for source in &sources {
         command.arg(crate::process::path_arg(source));
     }
     command
@@ -2353,6 +2410,59 @@ mod tests {
         let out = dir.path().join("out");
         extract(&zip_path, None, &out, None, &OpContext::default()).unwrap();
         assert_eq!(fs::read_to_string(out.join("src/a.txt")).unwrap(), "alpha");
+    }
+}
+
+#[cfg(test)]
+mod clash_tests {
+    use super::*;
+
+    #[test]
+    fn sources_with_the_same_name_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sources = Vec::new();
+        for (parent, name) in [
+            ("a", "note.txt"),
+            ("b", "note.txt"),
+            ("c", "note (2).txt"),
+            ("a", "v1.2"),
+            ("b", "v1.2"),
+        ] {
+            let path = dir.path().join(parent).join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if name.ends_with(".txt") {
+                fs::write(&path, parent).unwrap();
+            } else {
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join("inside"), parent).unwrap();
+            }
+            sources.push(path);
+        }
+        for (name, format) in [
+            ("t.zip", ArchiveFormat::Zip),
+            ("t.tar.gz", ArchiveFormat::TarGz),
+            ("t.7z", ArchiveFormat::SevenZip),
+        ] {
+            if format == ArchiveFormat::SevenZip && seven_tool().is_none() {
+                continue;
+            }
+            let made = dir.path().join(name);
+            let ctx = OpContext::default();
+            let report = create(&sources, &made, format, Compression::Fast, None, &ctx);
+            assert!(report.unwrap().ok(), "{name}");
+            let out = dir.path().join(format!("{name}-out"));
+            extract(&made, None, &out, None, &OpContext::default()).unwrap();
+            for (path, held) in [
+                ("note.txt", "a"),
+                ("note (3).txt", "b"),
+                ("note (2).txt", "c"),
+                ("v1.2/inside", "a"),
+                ("v1.2 (2)/inside", "b"),
+            ] {
+                let found = fs::read_to_string(out.join(path)).unwrap_or_default();
+                assert_eq!(found, held, "{name} {path}");
+            }
+        }
     }
 }
 

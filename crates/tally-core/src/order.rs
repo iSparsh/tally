@@ -4,7 +4,9 @@ use std::time::SystemTime;
 
 use rayon::prelude::*;
 
-use crate::entry::{Entry, Sort, SortKey, chain_end, compare_names, natural_cmp, split_extension};
+use crate::entry::{
+    Entry, Sort, SortKey, chain_end, compare_names, compare_places, natural_cmp, split_extension,
+};
 use crate::listing::PARALLEL_FROM;
 
 const END: u8 = 0;
@@ -175,7 +177,11 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
             }
         };
         let name = match sort.key {
-            SortKey::Location => natural_key(&entry.place().to_string_lossy()),
+            SortKey::Location => {
+                let place = entry.place();
+                let folder = place.parent().map(|folder| folder.to_string_lossy());
+                natural_key(&folder.unwrap_or_default())
+            }
             _ => natural_key(&entry.name),
         };
         Key {
@@ -193,15 +199,11 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
                 .then_with(|| a.name.cmp(&b.name))
                 .then_with(|| {
                     let (a, b) = (&entries[a.index as usize], &entries[b.index as usize]);
-                    match sort.key {
-                        SortKey::Location => a
-                            .place()
-                            .as_os_str()
-                            .as_encoded_bytes()
-                            .cmp(b.place().as_os_str().as_encoded_bytes())
-                            .then_with(|| compare_names(a, b)),
-                        _ => compare_names(a, b),
-                    }
+                    let place = match sort.key {
+                        SortKey::Location => compare_places(a, b),
+                        _ => Ordering::Equal,
+                    };
+                    place.then_with(|| compare_names(a, b))
                 });
             if sort.descending { ord.reverse() } else { ord }
         })
@@ -221,7 +223,7 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entry::compare;
+    use crate::entry::{Measured, compare};
     use std::time::Duration;
 
     const PIECES: [&str; 22] = [
@@ -297,7 +299,10 @@ mod tests {
                     entry.accessed = time;
                     entry.uid = random.below(3) as u32;
                     entry.mode = random.below(8) as u32;
-                    entry.set_folder(Some(random.below(9) as u64), Some(random.below(9) as u64));
+                    entry.set_folder(Measured::whole(
+                        random.below(9) as u64,
+                        random.below(9) as u64,
+                    ));
                     entry
                 })
                 .collect();
@@ -343,6 +348,28 @@ mod tests {
             ..Sort::default()
         };
         assert_eq!(order(&entries, vec![0, 1], sort), [1, 0]);
+    }
+
+    #[test]
+    fn location_keeps_the_items_of_one_folder_together() {
+        let entries = ["/z/k.txt", "/z/m/a.txt", "/z/z.txt"].map(|place| {
+            let mut entry = Entry::from_archive(
+                std::path::Path::new("/t"),
+                &[],
+                place.rsplit('/').next().unwrap().into(),
+                false,
+                0,
+                None,
+                0,
+            );
+            entry.set_real_path(Some(place.into()));
+            entry
+        });
+        let sort = Sort {
+            key: SortKey::Location,
+            ..Sort::default()
+        };
+        assert_eq!(order(&entries, vec![0, 1, 2], sort), [0, 2, 1]);
     }
 
     #[test]

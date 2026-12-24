@@ -11,7 +11,7 @@ use rune::{
 use rune_kit::{Kit, Spinner, TextInput};
 use rune_theme_opencode::file_icons;
 
-use tally_core::config::{Config, Density, IconTheme, ViewMode};
+use tally_core::config::{Config, DateFormat, Density, IconTheme, TimeFormat, ViewMode};
 use tally_core::entry::{Entry, GroupKey, Sort, SortKey, format_size, format_time};
 use tally_core::listing::Entries;
 use tally_core::location::Location;
@@ -30,6 +30,8 @@ pub(crate) const GROUP_HEADER_HEIGHT: f32 = 32.0;
 const COLUMN_HEADER_HEIGHT: f32 = 28.0;
 const MILLER_MIN_WIDTH: f32 = 180.0;
 const NAME_MIN_WIDTH: f32 = 180.0;
+const COLUMN_MIN_WIDTH: f32 = 48.0;
+const LONG_DATE_WIDTH: f32 = 156.0;
 const LOCATION_MIN_WIDTH: f32 = 140.0;
 const NAME_MAX_WIDTH: f32 = 720.0;
 const BANNER_HEIGHT: f32 = 36.0;
@@ -370,7 +372,7 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
         .unwrap_or(FALLBACK_VIEWPORT);
     let columns = if view == ViewMode::List {
-        fitted_columns(&config, viewport[0], shows_location(pane))
+        fitted_columns(&config, viewport[0], pane.shows_location())
     } else {
         Vec::new()
     };
@@ -415,6 +417,21 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         .child(body)
 }
 
+fn column_width(config: &Config, key: SortKey) -> f32 {
+    let dated = matches!(
+        key,
+        SortKey::Modified | SortKey::Accessed | SortKey::Created
+    );
+    let long =
+        config.views.date_format == DateFormat::Iso && config.views.time_format == TimeFormat::H12;
+    let least = if dated && long {
+        LONG_DATE_WIDTH
+    } else {
+        COLUMN_MIN_WIDTH
+    };
+    config.columns.width(key).max(least)
+}
+
 fn fitted_columns(config: &Config, width: f32, located: bool) -> Vec<SortKey> {
     let place = if located {
         LOCATION_MIN_WIDTH + ROW_GAP
@@ -437,7 +454,7 @@ fn fitted_columns(config: &Config, width: f32, located: bool) -> Vec<SortKey> {
     });
     let mut kept = Vec::new();
     for key in ranked {
-        let column = config.columns.width(key).max(48.0) + ROW_GAP;
+        let column = column_width(config, key) + ROW_GAP;
         if column > available {
             continue;
         }
@@ -461,11 +478,11 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room:
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .fill(k.c.bg_base);
     let name = header_cell(pane.id, "Name", SortKey::Name, pane.sorting(), k, true);
-    let located = shows_location(pane);
+    let located = pane.shows_location();
     let spare = columns
         .iter()
         .fold(room - (ROW_PAD_X + LIST_INSET) * 2.0, |spare, key| {
-            spare - config.columns.width(*key).max(48.0) - ROW_GAP
+            spare - column_width(config, *key) - ROW_GAP
         });
     let flexes = move |spare: f32| {
         let name = if located {
@@ -477,7 +494,7 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room:
     };
     header = header.child(name.key("name").max_w(NAME_MAX_WIDTH));
     for key in columns.iter().copied() {
-        let width = config.columns.width(key).max(48.0);
+        let width = column_width(config, key);
         let cell = el()
             .key(format!("column-{key:?}"))
             .w(width)
@@ -534,10 +551,6 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room:
         );
     }
     header
-}
-
-fn shows_location(pane: &Pane) -> bool {
-    pane.search.is_some() || pane.location.is_recent() || pane.location.is_trash()
 }
 
 pub fn column_label(pane: &Pane, key: SortKey) -> &'static str {
@@ -836,7 +849,7 @@ fn list_row(
         ),
         None => item.child(name_text(entry, k, config).shrink()),
     };
-    let located = shows_location(pane);
+    let located = pane.shows_location();
     let name_cell = row()
         .key("name")
         .grow(1.0)
@@ -846,7 +859,7 @@ fn list_row(
         .child(no_autoscroll(item));
     r = r.child(name_cell);
     for key in columns.iter().copied() {
-        let width = config.columns.width(key).max(48.0);
+        let width = column_width(config, key);
         r = r.child(
             row()
                 .key(format!("column-{key:?}"))
@@ -1468,36 +1481,26 @@ pub(crate) fn entry_icon(s: &Ui, entry: &Entry, size: f32, tile: bool) -> El {
     rune::icon(builtin_icon(entry), size)
 }
 
-pub fn items_label(items: u64) -> String {
+pub fn items_label(items: u64, partial: bool) -> String {
     match items {
-        0 => "Empty".into(),
-        1 if !counting_stopped(items) => "1 item".into(),
-        n => format!("{} items", items_count(n)),
+        0 if !partial => "Empty".into(),
+        1 if !partial => "1 item".into(),
+        n => format!("{} items", items_count(n, partial)),
     }
 }
 
-pub fn items_count(items: u64) -> String {
-    if !counting_stopped(items) {
-        return items.to_string();
-    }
+pub fn items_count(items: u64, partial: bool) -> String {
     match items {
+        n if !partial => n.to_string(),
+        0 => "0+".into(),
         n if n % MILLION == 0 => format!("{}M+", n / MILLION),
         n if n % THOUSAND == 0 => format!("{}k+", n / THOUSAND),
         n => format!("{n}+"),
     }
 }
 
-pub fn folder_size_label(size: u64, items: Option<u64>) -> String {
-    format!("{}{}", format_size(size), items.map_or("", or_more))
-}
-
-fn or_more(items: u64) -> &'static str {
-    if counting_stopped(items) { "+" } else { "" }
-}
-
-pub fn counting_stopped(items: u64) -> bool {
-    let config = crate::services::Services::global().config();
-    items > 0 && items == config.views.folder_size_limit
+pub fn size_label(size: u64, partial: bool) -> String {
+    format!("{}{}", format_size(size), if partial { "+" } else { "" })
 }
 
 pub fn detail_value(entry: &Entry, key: SortKey) -> String {
@@ -1513,7 +1516,9 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
         SortKey::Type => entry.known_type_label().unwrap_or_default(),
         SortKey::Size => {
             if entry.is_dir_like() {
-                entry.folder_items().map(items_label).unwrap_or_default()
+                let found = entry.folder();
+                let label = |items| items_label(items, found.partial);
+                found.items.map(label).unwrap_or_default()
             } else {
                 format_size(entry.size)
             }
@@ -1550,7 +1555,11 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default(),
-        SortKey::Items => entry.folder_items().map(items_count).unwrap_or_default(),
+        SortKey::Items => {
+            let found = entry.folder();
+            let count = |items| items_count(items, found.partial);
+            found.items.map(count).unwrap_or_default()
+        }
     }
 }
 

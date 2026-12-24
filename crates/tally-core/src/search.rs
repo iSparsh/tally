@@ -90,6 +90,10 @@ impl Scan<'_> {
             return false;
         }
         if name.to_lowercase().contains(self.query) {
+            if self.found == self.opts.max_results {
+                self.capped = true;
+                return true;
+            }
             self.found += 1;
         } else if self.loose < self.opts.max_results {
             self.loose += 1;
@@ -104,9 +108,7 @@ impl Scan<'_> {
         if self.batch.len() >= 128 {
             self.flush();
         }
-        let full = self.found >= self.opts.max_results;
-        self.capped |= full;
-        full
+        false
     }
 
     fn flush(&mut self) {
@@ -430,6 +432,32 @@ mod integration_tests {
         assert_eq!(names.len(), 4);
         assert!(!whole);
         assert!(names.iter().any(|name| name == "lock"));
+    }
+
+    #[test]
+    fn a_search_that_finds_exactly_its_limit_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        for (files, cut) in [(3, false), (4, true)] {
+            for n in 0..files {
+                std::fs::write(dir.path().join(format!("lock-{n}")), "a").unwrap();
+            }
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let opts = SearchOptions {
+                max_results: 3,
+                ..SearchOptions::default()
+            };
+            let control = SearchControl::default();
+            run(dir.path().into(), "lock".into(), opts, control, tx);
+            let mut found = 0;
+            for event in rx {
+                match event {
+                    SearchEvent::Batch(entries) => found += entries.len(),
+                    SearchEvent::Done { capped, .. } => assert_eq!(capped, cut),
+                    _ => {}
+                }
+            }
+            assert_eq!(found, 3);
+        }
     }
 
     #[test]

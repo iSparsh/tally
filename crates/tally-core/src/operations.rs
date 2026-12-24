@@ -2635,7 +2635,7 @@ pub fn unused_path(wanted: &Path, used: impl Fn(&Path) -> bool) -> PathBuf {
     unused(wanted, false, used)
 }
 
-fn unused(wanted: &Path, directory: bool, used: impl Fn(&Path) -> bool) -> PathBuf {
+pub(crate) fn unused(wanted: &Path, directory: bool, used: impl Fn(&Path) -> bool) -> PathBuf {
     if !used(wanted) {
         return wanted.to_path_buf();
     }

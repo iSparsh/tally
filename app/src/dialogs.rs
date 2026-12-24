@@ -301,6 +301,19 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 ))
                 .build(k, layer);
         }
+        DialogState::ClearRecent => base("clear-recent", "Clear Recent", WIDTH_NARROW)
+            .child(body().child(body_text(
+                k,
+                "This clears the recent list for all apps. Your files stay where they are.",
+            )))
+            .footer(confirm_footer(
+                k,
+                "Clear Recent",
+                ButtonVariant::Danger,
+                true,
+                actions::confirm_clear_recent,
+            ))
+            .build(k, layer),
         DialogState::Properties {
             entry,
             info,
@@ -311,7 +324,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             conflict,
             apply_to_all,
         } => conflict_dialog(s, cx, layer, conflict, *apply_to_all),
-        DialogState::Password { edit, wrong, .. } => {
+        DialogState::Password {
+            edit,
+            wrong,
+            action,
+        } => {
             let input = TextInput::new(edit)
                 .secure()
                 .label("Archive password")
@@ -325,6 +342,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .build(k)
                 .key(FIELD_KEY);
             base("archive-password", "Archive Password", WIDTH_NARROW)
+                .description(file_name(action.archive()))
                 .child(
                     body().child(
                         rune_kit::Field::new()
@@ -906,7 +924,7 @@ fn properties(
         if entry.is_dir_like() {
             entry
                 .folder_size()
-                .map(|size| crate::browser::folder_size_label(size, entry.folder_items()))
+                .map(|size| crate::browser::size_label(size, entry.folder().partial))
                 .unwrap_or_else(pending)
         } else {
             format_size(entry.size)
@@ -917,7 +935,7 @@ fn properties(
             "Items",
             entry
                 .folder_items()
-                .map(crate::browser::items_count)
+                .map(|items| crate::browser::items_count(items, entry.folder().partial))
                 .unwrap_or_else(pending),
         );
     }

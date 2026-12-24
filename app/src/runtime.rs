@@ -87,23 +87,33 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         changed = true;
         handle_event(s, event, tx, &mut sizes);
     }
+    if s.dialog.is_none()
+        && let Some((action, wrong)) = s.locked.pop_front()
+    {
+        s.dialog = Some(Dialog::Password {
+            action,
+            edit: rune::TextEdit::new(""),
+            wrong,
+        });
+        changed = true;
+    }
     if !sizes.is_empty() {
         if let Some(Dialog::Properties {
             entry, measured, ..
         }) = &mut s.dialog
-            && let Some(&(size, items)) = sizes.get(&entry.path())
+            && let Some(&found) = sizes.get(&entry.path())
         {
-            entry.set_folder(size, items);
+            entry.set_folder(found);
             *measured = true;
         }
         for pane in s.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
             let mut updated = false;
-            for (path, &(size, items)) in &sizes {
+            for (path, &found) in &sizes {
                 if let Some(entry) = pane.entries.find(path) {
                     if entry.archive_index().is_none() {
-                        entry.set_folder(size, items);
+                        entry.set_folder(found);
                     }
-                    pane.folder_sizes.insert(path.clone(), (size, items));
+                    pane.folder_sizes.insert(path.clone(), found);
                     updated = true;
                 }
             }
@@ -249,7 +259,7 @@ fn handle_event(
     s: &mut Ui,
     event: crate::services::Event,
     tx: &mut Tx,
-    sizes: &mut std::collections::HashMap<PathBuf, (Option<u64>, Option<u64>)>,
+    sizes: &mut std::collections::HashMap<PathBuf, tally_core::entry::Measured>,
 ) {
     match event {
         crate::services::Event::Listed {
@@ -672,8 +682,8 @@ fn handle_event(
             s.bookmarks = bookmarks;
             s.places = places;
         }
-        crate::services::Event::FolderSize { path, size, items } => {
-            sizes.insert(path, (size, items));
+        crate::services::Event::FolderSize { path, found } => {
+            sizes.insert(path, found);
         }
         crate::services::Event::FoldersProbed { folders, skipped } => {
             crate::tabs::open_folders(s, folders, skipped)
@@ -728,18 +738,13 @@ fn handle_event(
                 dest,
                 wrong,
             } => {
-                if s.dialog.is_none() {
-                    s.dialog = Some(Dialog::Password {
-                        action: crate::state::PendingArchive::Extract {
-                            archive,
-                            members,
-                            named,
-                            dest,
-                        },
-                        edit: rune::TextEdit::new(""),
-                        wrong,
-                    });
-                }
+                let action = crate::state::PendingArchive::Extract {
+                    archive,
+                    members,
+                    named,
+                    dest,
+                };
+                s.locked.push_back((action, wrong));
             }
             OpEvent::Gone => {
                 s.cancelling_jobs.remove(&id);
@@ -749,7 +754,7 @@ fn handle_event(
                 let report = std::sync::Arc::new(*report);
                 crate::clipboard::finished(id, &report, tx);
                 s.cancelling_jobs.remove(&id);
-                let asking = report.locked && matches!(s.dialog, Some(Dialog::Password { .. }));
+                let asking = report.locked;
                 if asking {
                     s.jobs.retain(|job| job.id != id);
                 }

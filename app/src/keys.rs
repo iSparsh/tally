@@ -1669,71 +1669,76 @@ pub(crate) mod tests {
 
     #[test]
     fn a_file_dropped_on_a_column_lands_in_that_columns_folder() {
-        let mut f = Fixture::new(&[]);
-        let (middle, last) = (f.path("middle"), f.path("middle/last"));
-        std::fs::create_dir_all(&last).unwrap();
-        std::fs::write(middle.join("near.txt"), "x").unwrap();
-        let top = f.path("");
-        let away = tempfile::tempdir().unwrap();
-        f.set(|s| {
-            s.preview_open = false;
-            s.navigate(Location::local(middle.clone()));
-        });
-        until(&mut f, |s| s.pane().entry(&last).is_some());
-        f.set(|s| {
-            crate::actions::set_view(s, tally_core::config::ViewMode::Miller);
-            s.pane_mut().select_only(last.clone());
-        });
-        let id = f.rt.state.pane().id;
-        let place = |s: &Ui, folder: &std::path::Path| {
-            s.pane().miller.iter().position(|column| {
-                column
-                    .location
-                    .native_path()
-                    .is_some_and(|path| path == folder)
-            })
-        };
-        until(&mut f, |s| {
-            place(s, &last).is_some() && place(s, &top).is_some()
-        });
-        let spot = |f: &mut Fixture, column: usize| {
-            let key = format!("miller-{id}-{column}");
-            let mut last = None;
-            loop {
-                until(f, |s| !s.pane().loading);
-                let found =
-                    f.rt.elements()
-                        .into_iter()
-                        .find(|e| e.key.as_deref() == Some(key.as_str()))
-                        .map(|e| e.rect);
-                if let Some([x, y, w, h]) = found
-                    && found == last
-                {
-                    return (x + w / 2.0, y + h - 20.0);
+        crate::isolated_test::run(
+            "keys::tests::a_file_dropped_on_a_column_lands_in_that_columns_folder",
+            || {
+                let mut f = Fixture::new(&[]);
+                let (middle, last) = (f.path("middle"), f.path("middle/last"));
+                std::fs::create_dir_all(&last).unwrap();
+                std::fs::write(middle.join("near.txt"), "x").unwrap();
+                let top = f.path("");
+                let away = tempfile::tempdir().unwrap();
+                f.set(|s| {
+                    s.preview_open = false;
+                    s.navigate(Location::local(middle.clone()));
+                });
+                until(&mut f, |s| s.pane().entry(&last).is_some());
+                f.set(|s| {
+                    crate::actions::set_view(s, tally_core::config::ViewMode::Miller);
+                    s.pane_mut().select_only(last.clone());
+                });
+                let id = f.rt.state.pane().id;
+                let place = |s: &Ui, folder: &std::path::Path| {
+                    s.pane().miller.iter().position(|column| {
+                        column
+                            .location
+                            .native_path()
+                            .is_some_and(|path| path == folder)
+                    })
+                };
+                until(&mut f, |s| {
+                    place(s, &last).is_some() && place(s, &top).is_some()
+                });
+                let spot = |f: &mut Fixture, column: usize| {
+                    let key = format!("miller-{id}-{column}");
+                    let mut last = None;
+                    loop {
+                        until(f, |s| !s.pane().loading);
+                        let found =
+                            f.rt.elements()
+                                .into_iter()
+                                .find(|e| e.key.as_deref() == Some(key.as_str()))
+                                .map(|e| e.rect);
+                        if let Some([x, y, w, h]) = found
+                            && found == last
+                        {
+                            return (x + w / 2.0, y + h - 20.0);
+                        }
+                        last = found;
+                    }
+                };
+                for (at, folder) in [&top, &middle, &last].into_iter().enumerate() {
+                    let name = format!("{at}.txt");
+                    let from = away.path().join(&name);
+                    std::fs::write(&from, "x").unwrap();
+                    let column = place(&f.rt.state, folder).unwrap();
+                    let at = spot(&mut f, column);
+                    f.rt.drop_files(vec![from], Some(at));
+                    until(&mut f, |s| {
+                        folder.join(&name).exists() && !s.services.working()
+                    });
                 }
-                last = found;
-            }
-        };
-        for (at, folder) in [&top, &middle, &last].into_iter().enumerate() {
-            let name = format!("{at}.txt");
-            let from = away.path().join(&name);
-            std::fs::write(&from, "x").unwrap();
-            let column = place(&f.rt.state, folder).unwrap();
-            let at = spot(&mut f, column);
-            f.rt.drop_files(vec![from], Some(at));
-            until(&mut f, |s| {
-                folder.join(&name).exists() && !s.services.working()
-            });
-        }
-        let column = place(&f.rt.state, &top).unwrap();
-        let at = spot(&mut f, column);
-        let own = f.path("0.txt");
-        f.rt.drop_files(vec![own.clone()], Some(at));
-        for _ in 0..10 {
-            f.frame();
-        }
-        assert!(!f.rt.state.services.working());
-        assert!(own.exists());
+                let column = place(&f.rt.state, &top).unwrap();
+                let at = spot(&mut f, column);
+                let own = f.path("0.txt");
+                f.rt.drop_files(vec![own.clone()], Some(at));
+                for _ in 0..10 {
+                    f.frame();
+                }
+                assert!(!f.rt.state.services.working());
+                assert!(own.exists());
+            },
+        );
     }
 
     #[test]
@@ -2129,6 +2134,134 @@ pub(crate) mod tests {
             f.frame();
         }
         assert_eq!(top(&f).as_deref(), Some("d00"));
+    }
+
+    fn pack(sources: &[PathBuf], to: PathBuf) {
+        use tally_core::archive::{ArchiveFormat, Compression, create, format_for};
+        let format = format_for(&to).unwrap_or(ArchiveFormat::Zip);
+        let ctx = tally_core::operations::OpContext::default();
+        let report = create(sources, &to, format, Compression::Fast, None, &ctx).unwrap();
+        assert!(report.ok());
+    }
+
+    #[test]
+    fn archives_with_the_same_stem_extract_into_their_own_folders() {
+        crate::isolated_test::run(
+            "keys::tests::archives_with_the_same_stem_extract_into_their_own_folders",
+            || {
+                let mut f = Fixture::new(&["other"]);
+                let made = tempfile::tempdir().unwrap();
+                for (name, held) in [("same.zip", "one"), ("same.tar", "two")] {
+                    let note = made.path().join("note.txt");
+                    std::fs::write(&note, held).unwrap();
+                    pack(&[note], f.path(name));
+                }
+                f.set(|s| s.reload_current());
+                until(&mut f, |s| s.pane().entries.len() == 3);
+                f.set(|s| {
+                    let all = ["same.zip", "same.tar"];
+                    let folder = s.pane().location.native_path().unwrap().to_owned();
+                    s.pane_mut().selection = all.iter().map(|n| folder.join(n)).collect();
+                    crate::actions::extract_here(s);
+                    crate::actions::extract_here(s);
+                });
+                until(&mut f, |s| {
+                    s.jobs.len() == 4 && s.jobs.iter().all(|job| job.report.is_some())
+                });
+                let mut held: Vec<_> = ["same", "same (2)", "same (3)", "same (4)"]
+                    .iter()
+                    .map(|name| {
+                        std::fs::read_to_string(f.path(name).join("note.txt")).unwrap_or_default()
+                    })
+                    .collect();
+                held.sort();
+                assert_eq!(held, ["one", "one", "two", "two"]);
+            },
+        );
+    }
+
+    #[test]
+    fn every_locked_archive_asks_for_its_own_password() {
+        crate::isolated_test::run(
+            "keys::tests::every_locked_archive_asks_for_its_own_password",
+            || {
+                let mut f = Fixture::new(&["other"]);
+                for name in ["one.zip", "two.zip"] {
+                    pack(&[f.path("other")], f.path(name));
+                    let mut bytes = std::fs::read(f.path(name)).unwrap();
+                    for (mark, flags) in [(b"PK\x03\x04", 6), (b"PK\x01\x02", 8)] {
+                        let at = bytes.windows(4).position(|w| w == mark).unwrap();
+                        bytes[at + flags] |= 1;
+                    }
+                    std::fs::write(f.path(name), bytes).unwrap();
+                }
+                f.set(|s| s.reload_current());
+                until(&mut f, |s| s.pane().entries.len() == 3);
+                f.set(|s| {
+                    let folder = s.pane().location.native_path().unwrap().to_owned();
+                    let all = ["one.zip", "two.zip"];
+                    s.pane_mut().selection = all.iter().map(|n| folder.join(n)).collect();
+                    crate::actions::extract_here(s);
+                });
+                let mut asked = Vec::new();
+                for _ in 0..2 {
+                    until(&mut f, |s| {
+                        matches!(s.dialog, Some(Dialog::Password { .. }))
+                    });
+                    f.set(|s| {
+                        if let Some(Dialog::Password { action, .. }) = s.dialog.take() {
+                            asked.push(action.archive().file_name().unwrap().to_owned());
+                        }
+                    });
+                }
+                asked.sort();
+                assert_eq!(asked, ["one.zip", "two.zip"]);
+            },
+        );
+    }
+
+    #[test]
+    fn folders_leave_the_recent_list_and_clearing_it_asks_first() {
+        crate::isolated_test::run(
+            "keys::tests::folders_leave_the_recent_list_and_clearing_it_asks_first",
+            || {
+                let mut f = Fixture::new(&[]);
+                let folders = ["one", "two", "three"].map(|name| f.path(name));
+                for folder in &folders {
+                    std::fs::create_dir(folder).unwrap();
+                }
+                let file = f.path("one").join("note.txt");
+                std::fs::write(&file, "x").unwrap();
+                tally_core::recent::add(&file).unwrap();
+                f.set(|s| {
+                    for folder in &folders {
+                        let place = tally_core::location::Location::local(folder.clone());
+                        s.services.state.lock().remember_location(&place, 10);
+                    }
+                    s.navigate(tally_core::location::Location::Recent);
+                });
+                let listed = |s: &Ui| {
+                    let shown = s.pane().visible_entries();
+                    shown.map(|e| e.name.to_string()).collect::<Vec<_>>()
+                };
+                until(&mut f, |s| listed(s).len() >= 4);
+                let gone = f.path("two");
+                f.set(|s| {
+                    s.pane_mut().selection = [gone].into_iter().collect();
+                    crate::actions::remove_recent(s);
+                });
+                until(&mut f, |s| {
+                    let names = listed(s);
+                    !names.contains(&"two".into()) && names.contains(&"one".into())
+                });
+                f.set(|s| s.dialog = Some(Dialog::ClearRecent));
+                f.frame();
+                assert!(listed(&f.rt.state).contains(&"note.txt".into()));
+                f.set(crate::actions::confirm_clear_recent);
+                until(&mut f, |s| listed(s).is_empty() && !s.pane().loading);
+                assert!(file.exists());
+            },
+        );
     }
 
     #[test]
@@ -2977,7 +3110,7 @@ pub(crate) mod tests {
         f.set(|s| s.pane_mut().select_all());
         assert_eq!(f.rt.state.pane().selected_totals().size_label(), "10 B+");
         for entry in f.rt.state.pane().entries.iter() {
-            entry.set_folder(Some(5), Some(1));
+            entry.set_folder(tally_core::entry::Measured::whole(5, 1));
         }
         f.set(|s| {
             let paths = s.pane().selection.iter().collect::<Vec<_>>();
@@ -3092,6 +3225,46 @@ pub(crate) mod tests {
             assert!(says(&f, words), "{name}");
             f.press(Key::Escape);
         }
+    }
+
+    #[test]
+    fn a_location_sort_stays_with_the_view_that_shows_locations() {
+        crate::isolated_test::run(
+            "keys::tests::a_location_sort_stays_with_the_view_that_shows_locations",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                let here = f.rt.state.pane().location.clone();
+                let usual = f.rt.state.pane().sort;
+                let location = tally_core::entry::SortKey::Location;
+                f.set(|s| s.navigate(Location::Recent));
+                f.set(|s| crate::actions::sort_by(s, location));
+                f.set(|s| crate::actions::sort_by(s, location));
+                f.set(|s| s.navigate(here));
+                assert_eq!(f.rt.state.pane().sort, usual);
+                f.set(|s| s.navigate(Location::Recent));
+                assert!(f.rt.state.pane().sorted_by(location));
+                assert!(f.rt.state.pane().sort.descending);
+            },
+        );
+    }
+
+    #[test]
+    fn a_folder_holding_an_unreadable_one_shows_its_size_as_a_minimum() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = Fixture::new(&[]);
+        let shut = f.path("outer/shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::write(f.path("outer/a.txt"), "abc").unwrap();
+        std::fs::set_permissions(&shut, PermissionsExt::from_mode(0o000)).unwrap();
+        f.set(Ui::reload_current);
+        until(&mut f, |s| s.pane().entries.len() == 1);
+        let outer = f.path("outer");
+        f.set(|s| s.pane_mut().select_only(outer.clone()));
+        f.set(|s| crate::actions::open_properties(s, outer.clone()));
+        until(&mut f, |s| s.pane().selected_totals().size > 0);
+        std::fs::set_permissions(&shut, PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(f.rt.state.pane().selected_totals().size_label(), "3 B+");
+        assert!(says(&f, "2+"));
     }
 
     fn row_visible(f: &Fixture, key: &str) -> bool {

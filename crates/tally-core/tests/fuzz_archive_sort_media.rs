@@ -16,7 +16,7 @@ use tally_core::archive::{self, ArchiveFormat};
 use tally_core::arrange::{Arrange, Row};
 use tally_core::config::{DateFormat, TimeFormat};
 use tally_core::entry::{
-    self, Entry, EntryKind, GroupKey, LinkState, Sort, SortKey, date_group, format_size,
+    self, Entry, EntryKind, GroupKey, LinkState, Measured, Sort, SortKey, date_group, format_size,
     format_time, natural_cmp, relative_time, system_time_from_unix,
 };
 use tally_core::listing::{Entries, ListOptions};
@@ -637,7 +637,11 @@ fn build_entry(spec: &EntrySpec, index: usize) -> Entry {
     entry.uid = spec.uid;
     entry.gid = spec.gid;
     entry.hidden = spec.hidden;
-    entry.set_folder(spec.folder_size, spec.folder_items);
+    entry.set_folder(Measured {
+        size: spec.folder_size,
+        items: spec.folder_items,
+        partial: false,
+    });
     entry
 }
 

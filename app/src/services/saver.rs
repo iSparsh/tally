@@ -52,7 +52,10 @@ impl Services {
         self.update_config_silent(f);
         self.save_config();
         let now = self.config.read().clone();
-        if before.thumbnails != now.thumbnails || before.views != now.views {
+        if before.thumbnails != now.thumbnails
+            || before.views != now.views
+            || before.appearance != now.appearance
+        {
             self.wake();
         }
     }
@@ -102,8 +105,12 @@ impl Services {
         let mut checked = self.saver.checked.lock();
         if checked.elapsed() >= CHECK_EVERY {
             *checked = Instant::now();
-            let _ = self.saver.queue.send(Save::Reload);
+            self.reread_config();
         }
+    }
+
+    pub fn reread_config(&self) {
+        let _ = self.saver.queue.send(Save::Reload);
     }
 
     pub(super) fn run_saver(&self, requests: Receiver<Save>) {

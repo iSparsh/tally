@@ -187,6 +187,14 @@ impl Task {
         }
     }
 
+    pub fn archive(&self) -> Option<&Path> {
+        match self {
+            Self::Compress { dest, .. } => Some(dest),
+            Self::Extract { archive, .. } => Some(archive),
+            _ => None,
+        }
+    }
+
     pub fn unlock(&mut self, secret: Option<String>) {
         if let Self::Compress { password, .. } | Self::Extract { password, .. } = self {
             *password = secret;

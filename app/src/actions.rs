@@ -948,7 +948,13 @@ fn extract_opened(ui: &mut Ui, a: ArchiveLocation, members: Option<Vec<String>>)
     let dest = archive::folder_beside(&a.source);
     let stem = archive::folder_name(&a.source);
     let password = ui.pane().archive_password.clone();
-    extract_beside(ui, a.source, members, dest.join(stem), password);
+    let wanted = Unpacking {
+        archive: a.source,
+        members,
+        dest: dest.join(stem),
+        password,
+    };
+    extract_beside(ui, vec![wanted]);
 }
 
 pub fn extract_here(ui: &mut Ui) {
@@ -957,14 +963,17 @@ pub fn extract_here(ui: &mut Ui) {
         extract_opened(ui, a, members);
         return;
     }
-    for path in selected_paths(ui) {
-        if archive::format_for(&path).is_none() {
-            continue;
-        }
-        let dest = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-        let stem = archive::folder_name(&path);
-        extract_beside(ui, path, None, dest.join(stem), None);
-    }
+    let wanted = selected_paths(ui)
+        .into_iter()
+        .filter(|path| archive::format_for(path).is_some())
+        .map(|path| Unpacking {
+            dest: path.with_file_name(archive::folder_name(&path)),
+            archive: path,
+            members: None,
+            password: None,
+        })
+        .collect();
+    extract_beside(ui, wanted);
 }
 
 fn chosen_members(ui: &Ui, archive: &ArchiveLocation) -> Option<Vec<String>> {
@@ -980,28 +989,44 @@ fn chosen_members(ui: &Ui, archive: &ArchiveLocation) -> Option<Vec<String>> {
     (!members.is_empty()).then_some(members)
 }
 
-fn extract_beside(
-    ui: &mut Ui,
+struct Unpacking {
     archive: PathBuf,
     members: Option<Vec<String>>,
-    wanted: PathBuf,
+    dest: PathBuf,
     password: Option<String>,
-) {
+}
+
+fn extract_beside(ui: &mut Ui, mut wanted: Vec<Unpacking>) {
+    let services = ui.services.clone();
     ui.services.offload(
         ui.id,
-        move || tally_core::operations::unique_path(&wanted),
-        move |ui, _, dest| {
-            let id = ui.services.submit_operation(
-                ui.id,
-                Operation::Extract {
+        move || {
+            for unpacking in &mut wanted {
+                unpacking.dest = services.claim_folder(&unpacking.dest);
+            }
+            wanted
+        },
+        |ui, _, found| {
+            for unpacking in found {
+                let Unpacking {
                     archive,
                     members,
-                    named: Vec::new(),
                     dest,
                     password,
-                },
-            );
-            track_job(ui, id, "Extract");
+                } = unpacking;
+                let id = ui.services.submit_operation(
+                    ui.id,
+                    Operation::Extract {
+                        archive,
+                        members,
+                        named: Vec::new(),
+                        dest: dest.clone(),
+                        password,
+                    },
+                );
+                ui.services.release_folder(&dest);
+                track_job(ui, id, "Extract");
+            }
         },
     );
 }
@@ -1153,14 +1178,13 @@ pub fn request_quit(ui: &mut Ui, tx: &mut rune::Tx) {
 pub fn resume(ui: &mut Ui, record: tally_core::journal::Unfinished) {
     if record.locked && record.task.password().is_none() {
         let name = record.name().to_owned();
+        let archive = record.task.archive().unwrap_or(&name).to_owned();
         ui.unfinished.push(record);
-        if ui.dialog.is_none() {
-            ui.dialog = Some(Dialog::Password {
-                action: PendingArchive::Continue(name),
-                edit: TextEdit::new(""),
-                wrong: false,
-            });
-        }
+        let action = PendingArchive::Continue {
+            record: name,
+            archive,
+        };
+        ui.locked.push_back((action, false));
         return;
     }
     match record.resume() {
@@ -2342,7 +2366,13 @@ pub fn confirm_extract_to(ui: &mut Ui) {
         _ => None,
     };
     ui.dialog = None;
-    extract_beside(ui, archive, members, dest, password);
+    let wanted = Unpacking {
+        archive,
+        members,
+        dest,
+        password,
+    };
+    extract_beside(ui, vec![wanted]);
 }
 
 pub fn confirm_compress(ui: &mut Ui) {
@@ -2425,6 +2455,21 @@ pub fn confirm_archive_password(ui: &mut Ui) {
             members,
             named,
             dest,
+        } if named.is_empty() => {
+            let wanted = Unpacking {
+                archive: archive.clone(),
+                members: members.clone(),
+                dest: dest.clone(),
+                password: Some(password),
+            };
+            ui.dialog = None;
+            extract_beside(ui, vec![wanted]);
+        }
+        PendingArchive::Extract {
+            archive,
+            members,
+            named,
+            dest,
         } => {
             let pending = Operation::Extract {
                 archive: archive.clone(),
@@ -2437,7 +2482,7 @@ pub fn confirm_archive_password(ui: &mut Ui) {
             let id = ui.services.submit_operation(ui.id, pending);
             track_job(ui, id, "Extract");
         }
-        PendingArchive::Continue(name) => {
+        PendingArchive::Continue { record: name, .. } => {
             let found = ui
                 .unfinished
                 .iter()
@@ -2731,10 +2776,15 @@ fn change_recent(
     ui: &mut Ui,
     title: &'static str,
     work: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    forget: impl FnOnce(&mut tally_core::state::State) + Send + 'static,
 ) {
     ui.services.offload(ui.id, work, move |ui, _, done| {
-        if let Err(e) = done {
-            error_with_location(ui, title, e.to_string(), Some("Recent"));
+        match done {
+            Ok(()) => {
+                forget(&mut ui.services.state.lock());
+                ui.services.save_state();
+            }
+            Err(e) => error_with_location(ui, title, e.to_string(), Some("Recent")),
         }
         ui.start_listing();
     });
@@ -2742,16 +2792,25 @@ fn change_recent(
 
 pub fn remove_recent(ui: &mut Ui) {
     let paths = selected_paths(ui);
-    change_recent(ui, "Could not update recent files", move || {
-        tally_core::recent::remove(&paths)
-    });
+    let folders = paths.clone();
+    change_recent(
+        ui,
+        "Could not update recent files",
+        move || tally_core::recent::remove(&paths),
+        move |state| state.forget_folders(&folders),
+    );
 }
 
-pub fn clear_recent(ui: &mut Ui) {
+pub fn confirm_clear_recent(ui: &mut Ui) {
+    if !matches!(ui.dialog, Some(Dialog::ClearRecent)) {
+        return;
+    }
+    ui.dialog = None;
     change_recent(
         ui,
         "Could not clear recent files",
         tally_core::recent::clear,
+        tally_core::state::State::forget_all_folders,
     );
 }
 

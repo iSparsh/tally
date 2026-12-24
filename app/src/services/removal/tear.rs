@@ -387,6 +387,7 @@ fn isolated_services() -> Isolated {
         palette_searches: Mutex::default(),
         palette_indexes: Mutex::default(),
         op_controls: Mutex::default(),
+        claimed: Default::default(),
         away: AtomicBool::new(false),
         notice: Default::default(),
         awake: Default::default(),

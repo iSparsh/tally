@@ -12,7 +12,7 @@ use tally_core::archive::{ArchiveFormat, Compression};
 pub use tally_core::arrange::Row;
 use tally_core::arrange::{Arrange, Arrangement};
 use tally_core::config::{ChooserStart, Config, TypingMode, ViewMode};
-use tally_core::entry::{Entry, GroupKey, Sort, SortKey};
+use tally_core::entry::{Entry, GroupKey, Measured, Sort, SortKey};
 use tally_core::listing::{Entries, ListOptions, Listing};
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
@@ -160,8 +160,7 @@ pub struct Totals {
 
 impl Totals {
     pub fn size_label(&self) -> String {
-        let more = if self.partial { "+" } else { "" };
-        format!("{}{more}", tally_core::entry::format_size(self.size))
+        crate::browser::size_label(self.size, self.partial)
     }
 }
 
@@ -199,7 +198,7 @@ pub struct Pane {
     pub search_backup: Option<(Arc<Entries>, Arc<Arrangement>)>,
     pub miller: Vec<MillerColumn>,
     pub thumbnails: Thumbs,
-    pub folder_sizes: HashMap<PathBuf, (Option<u64>, Option<u64>)>,
+    pub folder_sizes: HashMap<PathBuf, Measured>,
     pub pending_selection: Vec<PathBuf>,
     pub renamed: Vec<Renamed>,
     pub archive_password: Option<String>,
@@ -726,6 +725,10 @@ impl Pane {
         })
     }
 
+    pub fn shows_location(&self) -> bool {
+        self.search.is_some() || self.location.is_recent() || self.location.is_trash()
+    }
+
     pub fn sorted_by(&self, key: SortKey) -> bool {
         self.sorting().is_some_and(|sort| sort.key == key)
     }
@@ -764,9 +767,9 @@ impl Pane {
         };
         self.thumbnails.retain(|path, shown| shown && same(path));
         self.folder_sizes.retain(|path, _| same(path));
-        for (path, (size, items)) in &self.folder_sizes {
+        for (path, found) in &self.folder_sizes {
             if let Some(entry) = entries.find(path) {
-                entry.set_folder(*size, *items);
+                entry.set_folder(*found);
             }
         }
     }
@@ -1161,11 +1164,8 @@ impl Pane {
             totals.count += 1;
             totals.folders += usize::from(entry.is_dir_like());
             totals.unmeasured += usize::from(self.unmeasured(entry));
-            totals.partial |= entry.is_dir_like()
-                && (entry.folder_size().is_none()
-                    || entry
-                        .folder_items()
-                        .is_some_and(crate::browser::counting_stopped));
+            totals.partial |=
+                entry.is_dir_like() && (entry.folder_size().is_none() || entry.folder().partial);
             totals.size += entry.measured_size();
         }
         *known = Some((key, totals));
@@ -1521,6 +1521,7 @@ pub enum Dialog {
         measured: bool,
     },
     SelectionProperties,
+    ClearRecent,
     Conflict {
         conflict: Conflict,
         apply_to_all: bool,
@@ -1597,7 +1598,20 @@ pub enum PendingArchive {
         location: tally_core::location::ArchiveLocation,
         name: String,
     },
-    Continue(PathBuf),
+    Continue {
+        record: PathBuf,
+        archive: PathBuf,
+    },
+}
+
+impl PendingArchive {
+    pub fn archive(&self) -> &Path {
+        match self {
+            Self::Extract { archive, .. } | Self::Continue { archive, .. } => archive,
+            Self::Browse { source, .. } => source,
+            Self::Open { location, .. } => &location.source,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1945,6 +1959,7 @@ pub struct Ui {
     pub jobs_shown: Vec<(bool, bool)>,
     pub conflicts: Vec<crate::services::Question>,
     pub unfinished: Vec<tally_core::journal::Unfinished>,
+    pub locked: std::collections::VecDeque<(PendingArchive, bool)>,
     pub away: bool,
     pub closed: bool,
     pub tab_revealed: (usize, usize),
@@ -2110,6 +2125,7 @@ impl Ui {
             jobs_shown: Vec::new(),
             conflicts: Vec::new(),
             unfinished: Vec::new(),
+            locked: Default::default(),
             away: false,
             closed: false,
             tab_revealed: (0, 1),
@@ -2286,6 +2302,11 @@ impl Ui {
             pane.sort.descending = view.descending;
             pane.group = view.group_by;
             pane.show_hidden = view.show_hidden;
+        } else if pane.visited.as_ref() != Some(&pane.location)
+            && pane.sort.key == SortKey::Location
+            && !pane.shows_location()
+        {
+            pane.sort = config.sort();
         }
         self.request_listing(pane_id, config);
     }
@@ -3127,7 +3148,9 @@ mod history_tests {
     fn listing_preserves_counts_only_for_the_same_directory() {
         let mut h = Harness::new();
         let path = h.root.join("a");
-        h.pane.folder_sizes.insert(path.clone(), (Some(1), Some(3)));
+        h.pane
+            .folder_sizes
+            .insert(path.clone(), Measured::whole(1, 3));
         h.reload();
         assert_eq!(
             h.pane
@@ -3158,7 +3181,7 @@ mod history_tests {
         };
         h.reload();
         for (name, items) in [("few", 4), ("many", 9), ("none", 0)] {
-            let known = (Some(items), Some(items));
+            let known = Measured::whole(items, items);
             h.pane.folder_sizes.insert(h.root.join(name), known);
         }
         let listing = list(&h.pane.location, ListOptions::default());

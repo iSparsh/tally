@@ -8,7 +8,7 @@ use rune::{Cx, El, ScrollSpec, col, el, row, text};
 use rune_kit::Kit;
 
 use tally_core::Entry;
-use tally_core::entry::{LinkState, format_size, format_time};
+use tally_core::entry::{LinkState, Measured, format_size, format_time};
 use tally_core::thumbnails::MediaInfo;
 
 use crate::services::newest::Lane;
@@ -146,8 +146,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
 
     if entry.is_dir_like() {
         let known = pane.folder_sizes.get(&entry.path()).copied();
-        let size = entry.folder_size().or(known.and_then(|(size, _)| size));
-        let items = entry.folder_items().or(known.and_then(|(_, items)| items));
+        let Measured {
+            size,
+            items,
+            partial,
+        } = folder_facts(pane, &entry);
         if local && known.is_none() && (size.is_none() || items.is_none()) {
             s.services.request_folder_size(
                 s.id,
@@ -158,10 +161,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         }
         let mut summary = vec!["Folder".to_owned()];
         if let Some(items) = items {
-            summary.push(crate::browser::items_label(items));
+            summary.push(crate::browser::items_label(items, partial));
         }
         if let Some(size) = size.filter(|size| *size > 0) {
-            summary.push(crate::browser::folder_size_label(size, items));
+            summary.push(crate::browser::size_label(size, partial));
         }
         let mut facts = Vec::new();
         push_fact(
@@ -328,6 +331,17 @@ struct Asked(PathBuf);
 impl Drop for Asked {
     fn drop(&mut self) {
         pending().lock().remove(&self.0);
+    }
+}
+
+pub fn folder_facts(pane: &Pane, entry: &Entry) -> Measured {
+    let held = entry.folder();
+    let known = pane.folder_sizes.get(&entry.path()).copied();
+    let known = known.unwrap_or_default();
+    Measured {
+        size: held.size.or(known.size),
+        items: held.items.or(known.items),
+        partial: held.partial || known.partial,
     }
 }
 

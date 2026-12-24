@@ -745,8 +745,10 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
             let mut inode_epoch = 0u64;
             pane.apply_listing(synthetic_listing(&loc), Default::default(), &config);
             let tracked_dir = PathBuf::from("/v/a");
-            pane.folder_sizes
-                .insert(tracked_dir.clone(), (Some(100), Some(3)));
+            pane.folder_sizes.insert(
+                tracked_dir.clone(),
+                tally_core::entry::Measured::whole(100, 3),
+            );
             assert_pane_invariants(&pane, 0);
 
             for (step_idx, action) in actions.into_iter().enumerate() {
@@ -847,8 +849,10 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
                             prop_assert!(pane.folder_sizes.contains_key(&tracked_dir));
                         }
                         if !pane.folder_sizes.contains_key(&tracked_dir) {
-                            pane.folder_sizes
-                                .insert(tracked_dir.clone(), (Some(100), Some(3)));
+                            pane.folder_sizes.insert(
+                                tracked_dir.clone(),
+                                tally_core::entry::Measured::whole(100, 3),
+                            );
                         }
                     }
                     ViewStateAction::ApplyPendingSelection(pick) => {

@@ -370,6 +370,7 @@ enum OpenKind {
     DeleteConfirm,
     OpenWith,
     EmptyTrash,
+    ClearRecent,
     ErrorDetails,
     Scripts,
     Drop,
@@ -439,6 +440,10 @@ fn open_kind(app: &mut App, kind: OpenKind) {
                     size: 12,
                 });
             });
+            app.tick(FRAMES[1]);
+        }
+        OpenKind::ClearRecent => {
+            app.rt.update(|s, _| s.dialog = Some(Dialog::ClearRecent));
             app.tick(FRAMES[1]);
         }
         OpenKind::ErrorDetails => {
@@ -528,6 +533,7 @@ fn opened_kind(app: &App, kind: OpenKind) -> bool {
         OpenKind::DeleteConfirm => matches!(s.dialog, Some(Dialog::ConfirmDelete { .. })),
         OpenKind::OpenWith => matches!(s.dialog, Some(Dialog::OpenWith { .. })),
         OpenKind::EmptyTrash => matches!(s.dialog, Some(Dialog::EmptyTrash { .. })),
+        OpenKind::ClearRecent => matches!(s.dialog, Some(Dialog::ClearRecent)),
         OpenKind::ErrorDetails => matches!(s.dialog, Some(Dialog::ErrorDetails { .. })),
         OpenKind::Scripts => matches!(s.dialog, Some(Dialog::Scripts { .. })),
         OpenKind::Drop => matches!(s.dialog, Some(Dialog::Drop { .. })),

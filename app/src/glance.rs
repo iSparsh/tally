@@ -20,6 +20,7 @@ use rune_kit::{
 };
 
 use tally_core::Entry;
+use tally_core::entry::Measured;
 use tally_core::location::{ArchiveLocation, Location};
 use tally_core::thumbnails::MediaInfo;
 
@@ -1030,28 +1031,23 @@ fn player_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-fn folder_facts(s: &Ui, entry: &Entry) -> (Option<u64>, Option<u64>) {
-    let known = s.pane().folder_sizes.get(&entry.path()).copied();
-    let size = entry.folder_size().or(known.and_then(|(size, _)| size));
-    let items = entry.folder_items().or(known.and_then(|(_, items)| items));
-    (size, items)
-}
-
-fn items_label(items: u64) -> String {
-    if items == 0 {
+fn items_label(items: u64, partial: bool) -> String {
+    if items == 0 && !partial {
         "Empty folder".into()
-    } else if items == 1 {
-        "1 item".into()
     } else {
-        format!("{} items", crate::browser::items_count(items))
+        crate::browser::items_label(items, partial)
     }
 }
 
 fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
-    let (size, items) = folder_facts(s, entry);
+    let Measured {
+        size,
+        items,
+        partial,
+    } = crate::preview::folder_facts(s.pane(), entry);
     let config = crate::services::Services::global().config();
     let sub = match items {
-        Some(items) => items_label(items),
+        Some(items) => items_label(items, partial),
         None => "Calculating size".into(),
     };
     let header = row()
@@ -1089,7 +1085,7 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
     for (label, value) in [
         (
             "Size",
-            size.map(|size| crate::browser::folder_size_label(size, items))
+            size.map(|size| crate::browser::size_label(size, partial))
                 .unwrap_or_default(),
         ),
         (place, folder),

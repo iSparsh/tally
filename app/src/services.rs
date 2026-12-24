@@ -33,6 +33,7 @@ use tally_core::agent::WindowDef;
 use tally_core::archive;
 use tally_core::arrange::{Arrange, Arrangement};
 use tally_core::config::{Config, ThumbnailPolicy, Thumbnails};
+use tally_core::entry::Measured;
 use tally_core::listing::{Entries, ListOptions};
 use tally_core::location::{ArchiveLocation, Location};
 use tally_core::operations::{
@@ -103,8 +104,7 @@ pub enum Event {
     },
     FolderSize {
         path: PathBuf,
-        size: Option<u64>,
-        items: Option<u64>,
+        found: Measured,
     },
     Text {
         path: PathBuf,
@@ -400,6 +400,7 @@ pub struct Services {
     palette_searches: Mutex<HashMap<u64, SearchControl>>,
     palette_indexes: Mutex<Vec<(PathBuf, SharedFilePicker)>>,
     op_controls: Mutex<HashMap<u64, OpControl>>,
+    claimed: Mutex<HashSet<PathBuf>>,
     pub away: AtomicBool,
     notice: AtomicU32,
     awake: Mutex<awake::Awake>,
@@ -772,6 +773,7 @@ impl Services {
             palette_searches: Mutex::new(HashMap::new()),
             palette_indexes: Mutex::new(Vec::new()),
             op_controls: Mutex::new(HashMap::new()),
+            claimed: Default::default(),
             away: AtomicBool::new(false),
             notice: AtomicU32::new(0),
             awake: Mutex::default(),
@@ -1332,20 +1334,19 @@ impl Services {
             self.readers
                 .enter(&job.path, Some(job.left.clone()))
                 .and_then(|_lease| guarded(|| folder_size(&job.path, job.limit, &job.left)))
-                .unwrap_or((None, None))
+                .unwrap_or_default()
         });
         self.size_pending
             .lock()
             .remove(&(job.pane, job.path.clone()));
-        if let Some((size, items)) = measured
+        if let Some(found) = measured
             && !job.left.load(Ordering::Relaxed)
         {
             self.push(
                 job.window,
                 Event::FolderSize {
                     path: job.path,
-                    size,
-                    items,
+                    found,
                 },
             );
         }
@@ -1909,6 +1910,28 @@ impl Services {
         );
     }
 
+    pub fn claim_folder(&self, wanted: &Path) -> PathBuf {
+        let mut claimed = self.claimed.lock();
+        let free = operations::unused_path(wanted, |path| {
+            claimed.contains(path) || self.extracting_to(path) || path.symlink_metadata().is_ok()
+        });
+        claimed.insert(free.clone());
+        free
+    }
+
+    pub fn release_folder(&self, folder: &Path) {
+        self.claimed.lock().remove(folder);
+    }
+
+    fn extracting_to(&self, folder: &Path) -> bool {
+        self.op_controls.lock().values().any(|control| {
+            matches!(
+                control.scope.as_deref(),
+                Some(Operation::Extract { dest, named, .. }) if named.is_empty() && dest == folder
+            )
+        })
+    }
+
     pub fn pause_operation(&self, id: u64, paused: bool) {
         if let Some(control) = self.op_controls.lock().get(&id) {
             control.paused.store(paused, Ordering::Relaxed);
@@ -2321,17 +2344,21 @@ fn available_parallelism() -> usize {
         .unwrap_or(2)
 }
 
-fn folder_size(path: &Path, limit: u64, cancel: &AtomicBool) -> (Option<u64>, Option<u64>) {
+fn folder_size(path: &Path, limit: u64, cancel: &AtomicBool) -> Measured {
+    let mut partial = false;
     let mut total = 0u64;
     let mut items = 0u64;
     for entry in walkdir::WalkDir::new(path).follow_links(false) {
         if cancel.load(Ordering::Acquire) {
-            return (None, None);
+            return Measured::default();
         }
         let entry = match entry {
             Ok(entry) => entry,
-            Err(error) if error.path() == Some(path) => return (None, None),
-            Err(_) => continue,
+            Err(error) if error.path() == Some(path) => return Measured::default(),
+            Err(_) => {
+                partial = true;
+                continue;
+            }
         };
         if entry.path() == path {
             continue;
@@ -2343,10 +2370,14 @@ fn folder_size(path: &Path, limit: u64, cancel: &AtomicBool) -> (Option<u64>, Op
             total += meta.len();
         }
         if limit > 0 && items >= limit {
-            return (Some(total), Some(items));
+            partial = true;
+            break;
         }
     }
-    (Some(total), Some(items))
+    Measured {
+        partial,
+        ..Measured::whole(total, items)
+    }
 }
 
 #[cfg(test)]

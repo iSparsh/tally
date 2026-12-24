@@ -1290,7 +1290,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         if s.pane().location.is_recent() {
             menu = menu.item(
                 menu_item(k, icons_on, "Clear Recent…").on_select(|s: &mut Ui| {
-                    actions::clear_recent(s);
+                    s.dialog = Some(crate::state::Dialog::ClearRecent);
                     s.context_menu = None;
                 }),
             );

@@ -1313,8 +1313,7 @@ fn a_folder_sorted_by_size_opens_at_its_top() {
             s.id,
             crate::services::Event::FolderSize {
                 path: sized.join(format!("d{n:03}")),
-                size: Some(9),
-                items: Some(9),
+                found: tally_core::entry::Measured::whole(9, 9),
             },
         );
         app.frame(FRAMES[1]);

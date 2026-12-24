@@ -167,9 +167,13 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let mut outer = HashSet::new();
     let mut folders = Vec::new();
     let mut seen = HashSet::new();
-    if let Some(parent) = bookmarks.parent() {
-        paths.insert(parent.to_owned());
-    }
+    let settings = tally_core::config::Config::path();
+    let kept = [&bookmarks, &settings];
+    paths.extend(
+        kept.into_iter()
+            .filter_map(|file| file.parent())
+            .map(PathBuf::from),
+    );
     let mut add_folder = |id: u64, path: PathBuf, is_recent: bool, loading: bool| {
         if let Some(parent) = path.parent() {
             paths.insert(parent.to_owned());
@@ -220,6 +224,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let mut replaced = HashSet::new();
     let mut all = changes.events.is_full();
     let mut pins = false;
+    let mut edited = false;
     let mut recents = false;
     let mut moved = Vec::new();
     for result in changes.events.try_iter().take(LIMIT) {
@@ -238,6 +243,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
                 moved.push(path.clone());
             }
             pins |= path == bookmarks;
+            edited |= path == settings;
             recents |= path == recent;
             if let Some(dir) = path.parent() {
                 if rearm && let Some(outer) = dir.parent() {
@@ -252,6 +258,9 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     changes.update(paths, outer, replaced.clone(), all);
     if pins || all {
         s.services.refresh_places();
+    }
+    if edited || all {
+        s.services.reread_config();
     }
     let mut late = std::mem::take(&mut changes.late);
     let mut stale = Vec::new();

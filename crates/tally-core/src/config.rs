@@ -121,7 +121,7 @@ pub enum DropAction {
     Move,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
     pub color_scheme: ColorScheme,

@@ -386,8 +386,7 @@ fn work_property() {
             window,
             Event::FolderSize {
                 path: home().join("good/folder"),
-                size: Some(1),
-                items: Some(1),
+                found: tally_core::entry::Measured::whole(1, 1),
             },
         );
         services.push(
