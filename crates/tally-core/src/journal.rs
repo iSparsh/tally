@@ -33,7 +33,7 @@ const LINE_PREFIX: &str = "tally-task-";
 const MOUNT_ID: u32 = 0x4000;
 const HAND_OVER_LIMIT: Duration = Duration::from_secs(8);
 const KILL_LIMIT: Duration = Duration::from_secs(2);
-const RECORD_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+pub(crate) const RECORD_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
