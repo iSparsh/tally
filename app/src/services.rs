@@ -2078,6 +2078,49 @@ impl Services {
         self.wake();
     }
 
+    pub fn reset_plugin_settings(
+        &self,
+        plugin_id: &str,
+    ) -> Option<std::collections::BTreeMap<String, tally_core::plugins::SettingValue>> {
+        let previous = {
+            let mut catalog = self.plugins.write();
+            if catalog.store.broken {
+                return None;
+            }
+            let prev = catalog.store.settings.remove(plugin_id)?;
+            if prev.is_empty() {
+                return None;
+            }
+            self.plugins_gen.fetch_add(1, Ordering::AcqRel);
+            prev
+        };
+        self.save_plugins_store_async();
+        self.wake();
+        Some(previous)
+    }
+
+    pub fn restore_plugin_settings(
+        &self,
+        plugin_id: &str,
+        values: std::collections::BTreeMap<String, tally_core::plugins::SettingValue>,
+    ) {
+        {
+            let mut catalog = self.plugins.write();
+            if catalog.store.broken {
+                return;
+            }
+            let clamped = catalog
+                .record(plugin_id)
+                .and_then(|r| r.manifest.as_ref())
+                .map(|m| m.clamped_settings(Some(&values)))
+                .unwrap_or(values);
+            catalog.store.settings.insert(plugin_id.to_owned(), clamped);
+            self.plugins_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        self.save_plugins_store_async();
+        self.wake();
+    }
+
     pub fn trash_plugin(&self, window: u64, path: PathBuf, id: String, name: String) {
         let services = self.shared();
         self.background(

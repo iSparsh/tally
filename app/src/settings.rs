@@ -92,6 +92,10 @@ pub struct SettingsState {
     pub restore_armed: Option<std::time::Instant>,
     pub plugin_detail: Option<String>,
     pub plugin_fields: HashMap<(String, String), TextEdit>,
+    pub plugin_settings_undo: Option<(
+        String,
+        std::collections::BTreeMap<String, tally_core::plugins::SettingValue>,
+    )>,
 }
 
 impl SettingsState {
@@ -146,6 +150,7 @@ impl SettingsState {
             restore_armed: None,
             plugin_detail: None,
             plugin_fields,
+            plugin_settings_undo: None,
         }
     }
 }
@@ -351,6 +356,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                 if let Some(state) = &mut s.settings {
                     state.tab = index;
                     state.plugin_detail = None;
+                    state.plugin_settings_undo = None;
                     if !state.search.text.is_empty() {
                         state.search.replace_text("");
                         state.search.focused = false;
@@ -446,35 +452,88 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
     } else {
         "Search"
     };
-    let armed = settings
-        .restore_armed
-        .is_some_and(|at| at.elapsed() < RESTORE_CONFIRM);
-    let restore = Button::new(if armed {
-        "Restore all settings"
+    let on_plugins_tab = query.is_empty() && settings.tab == PLUGINS_TAB;
+    let armed = !on_plugins_tab
+        && settings
+            .restore_armed
+            .is_some_and(|at| at.elapsed() < RESTORE_CONFIRM);
+    let restore: Option<El> = if on_plugins_tab {
+        settings.plugin_detail.as_deref().and_then(|pid| {
+            let catalog = s.services.plugins();
+            let has_settings = !catalog.store.broken
+                && catalog
+                    .record(pid)
+                    .and_then(|r| r.manifest.as_ref())
+                    .is_some_and(|m| !m.settings.is_empty());
+            drop(catalog);
+            if !has_settings {
+                return None;
+            }
+            let pid_owned = pid.to_owned();
+            let can_undo = settings
+                .plugin_settings_undo
+                .as_ref()
+                .is_some_and(|(id, _)| id == pid);
+            let label = if can_undo { "Undo" } else { "Restore defaults" };
+            let btn = if compact {
+                IconButton::new(&lucide::ROTATE_CCW)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .help(label)
+                    .on_press(move |s: &mut Ui| {
+                        if can_undo {
+                            undo_plugin_defaults(s, &pid_owned);
+                        } else {
+                            restore_plugin_defaults(s, &pid_owned);
+                        }
+                    })
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE)
+            } else {
+                Button::new(label)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .icon(&lucide::ROTATE_CCW)
+                    .on_press(move |s: &mut Ui| {
+                        if can_undo {
+                            undo_plugin_defaults(s, &pid_owned);
+                        } else {
+                            restore_plugin_defaults(s, &pid_owned);
+                        }
+                    })
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE)
+            };
+            Some(btn)
+        })
     } else {
-        "Restore defaults"
-    })
-    .variant(if armed {
-        ButtonVariant::Danger
-    } else {
-        ButtonVariant::GhostMuted
-    })
-    .control_size(ControlSize::Small)
-    .icon(&lucide::ROTATE_CCW)
-    .on_press(move |s: &mut Ui| restore_defaults(s, armed))
-    .build(k)
-    .press_scale(crate::view::PRESS_SCALE);
-    let restore = if armed {
-        restore.no_press_on_return()
-    } else if compact {
-        IconButton::new(&lucide::ROTATE_CCW)
-            .variant(IconButtonVariant::GhostMuted)
-            .help("Restore defaults")
-            .on_press(move |s: &mut Ui| restore_defaults(s, armed))
-            .build(k)
-            .press_scale(crate::view::PRESS_SCALE)
-    } else {
-        restore
+        let btn = Button::new(if armed {
+            "Restore all settings"
+        } else {
+            "Restore defaults"
+        })
+        .variant(if armed {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::GhostMuted
+        })
+        .control_size(ControlSize::Small)
+        .icon(&lucide::ROTATE_CCW)
+        .on_press(move |s: &mut Ui| restore_defaults(s, armed))
+        .build(k)
+        .press_scale(crate::view::PRESS_SCALE);
+        let btn = if armed {
+            btn.no_press_on_return()
+        } else if compact {
+            IconButton::new(&lucide::ROTATE_CCW)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Restore defaults")
+                .on_press(move |s: &mut Ui| restore_defaults(s, armed))
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
+        } else {
+            btn
+        };
+        Some(btn)
     };
     let header = row()
         .key("settings-header")
@@ -502,7 +561,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                 .filter(|_| !armed)
                 .unwrap_or_else(|| el().grow(1.0)),
         )
-        .child(restore)
+        .children(restore)
         .child(
             IconButton::new(&lucide::X)
                 .variant(IconButtonVariant::GhostMuted)
@@ -559,6 +618,45 @@ fn restore_defaults(s: &mut Ui, armed: bool) {
         actions::ensure_folder_tree(s);
     } else {
         state.restore_armed = Some(std::time::Instant::now());
+    }
+}
+
+fn restore_plugin_defaults(s: &mut Ui, plugin_id: &str) {
+    let previous = s.services.reset_plugin_settings(plugin_id);
+    if let Some(state) = s.settings.as_mut() {
+        state.plugin_fields.retain(|(id, _), _| id != plugin_id);
+        state.plugin_settings_undo = previous.map(|prev| (plugin_id.to_owned(), prev));
+    }
+}
+
+fn undo_plugin_defaults(s: &mut Ui, plugin_id: &str) {
+    let saved = s.settings.as_mut().and_then(|state| {
+        if state
+            .plugin_settings_undo
+            .as_ref()
+            .is_some_and(|(id, _)| id == plugin_id)
+        {
+            state.plugin_settings_undo.take().map(|(_, values)| values)
+        } else {
+            None
+        }
+    });
+    if let Some(values) = saved {
+        s.services.restore_plugin_settings(plugin_id, values);
+        if let Some(state) = s.settings.as_mut() {
+            state.plugin_fields.retain(|(id, _), _| id != plugin_id);
+        }
+    }
+}
+
+fn clear_plugin_undo(s: &mut Ui, plugin_id: &str) {
+    if let Some(state) = s.settings.as_mut()
+        && state
+            .plugin_settings_undo
+            .as_ref()
+            .is_some_and(|(id, _)| id == plugin_id)
+    {
+        state.plugin_settings_undo = None;
     }
 }
 
@@ -2052,6 +2150,7 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
             .on_press(move |s: &mut Ui| {
                 if let Some(state) = s.settings.as_mut() {
                     state.plugin_detail = Some(open_id.clone());
+                    state.plugin_settings_undo = None;
                 }
             })
             .child(
@@ -2102,6 +2201,7 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
                     .on_press(move |s: &mut Ui| {
                         if let Some(state) = s.settings.as_mut() {
                             state.plugin_detail = Some(chevron_id.clone());
+                            state.plugin_settings_undo = None;
                         }
                     })
                     .build(k)
@@ -2154,6 +2254,7 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
             .on_press(|s: &mut Ui| {
                 if let Some(state) = s.settings.as_mut() {
                     state.plugin_detail = None;
+                    state.plugin_settings_undo = None;
                 }
             })
             .build(k)
@@ -2235,6 +2336,7 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
                                     .hide_label()
                                     .disabled(!enabled)
                                     .on_toggle(move |s: &mut Ui| {
+                                        clear_plugin_undo(s, &pid);
                                         s.services.set_plugin_setting(
                                             &pid,
                                             &key,
@@ -2312,6 +2414,7 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
                                                         max_i,
                                                         step,
                                                     );
+                                                clear_plugin_undo(s, &pid);
                                                 s.services.set_plugin_setting(
                                                     &pid,
                                                     &key,
@@ -2379,6 +2482,7 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
                                     return;
                                 }
                                 if let Some(val) = opt_values.get(index) {
+                                    clear_plugin_undo(s, &pid);
                                     s.services.set_plugin_setting(
                                         &pid,
                                         &key,
@@ -2467,6 +2571,7 @@ fn commit_plugin_string(s: &mut Ui, plugin_id: &str, key: &str) {
     let Some(value) = edited.map(|edit| edit.text.clone()) else {
         return;
     };
+    clear_plugin_undo(s, plugin_id);
     s.services.set_plugin_setting(
         plugin_id,
         key,

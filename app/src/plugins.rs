@@ -1987,4 +1987,112 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
             },
         );
     }
+
+    #[test]
+    fn restore_defaults_on_plugin_page_resets_only_that_plugin_with_undo() {
+        crate::isolated_test::run(
+            "plugins::tests::restore_defaults_on_plugin_page_resets_only_that_plugin_with_undo",
+            || {
+                install_fixture_plugins();
+                let mut app = TestApp::new(true);
+
+                app.rt.state.services.update_config(|c| {
+                    c.general.terminal_command = "kitty".into();
+                });
+                app.rt.state.services.set_plugin_setting(
+                    "image-tools",
+                    "quality",
+                    SettingValue::Int(40),
+                );
+                app.rt.state.services.set_plugin_setting(
+                    "image-tools",
+                    "suffix",
+                    SettingValue::String("-custom".into()),
+                );
+
+                app.rt.update(|s, _| {
+                    let mut st = crate::settings::SettingsState::new();
+                    st.tab = crate::settings::PLUGINS_TAB;
+                    s.settings = Some(st);
+                });
+                app.frame();
+
+                let list_has_restore =
+                    app.rt.elements().into_iter().any(|e| {
+                        e.role == "button" && e.label.as_deref() == Some("Restore defaults")
+                    });
+                assert!(
+                    !list_has_restore,
+                    "Plugins list page should hide Restore defaults"
+                );
+
+                app.rt.update(|s, _| {
+                    if let Some(st) = s.settings.as_mut() {
+                        st.plugin_detail = Some("image-tools".into());
+                    }
+                });
+                app.frame();
+
+                let restore_path = app
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.role == "button" && e.label.as_deref() == Some("Restore defaults"))
+                    .expect("plugin detail Restore defaults button")
+                    .path;
+                app.rt.click(&restore_path);
+                app.frame();
+
+                assert_eq!(
+                    app.rt.state.services.config().general.terminal_command,
+                    "kitty",
+                    "Tally app settings must stay untouched"
+                );
+                {
+                    let catalog = app.rt.state.services.plugins();
+                    let record = catalog.record("image-tools").unwrap();
+                    let values = record.settings_for(&catalog.store);
+                    assert_eq!(values.get("quality"), Some(&SettingValue::Int(85)));
+                    assert_eq!(
+                        values.get("suffix"),
+                        Some(&SettingValue::String("-web".into()))
+                    );
+                }
+                let suffix_shown = app.rt.elements().into_iter().any(|e| {
+                    e.label.as_deref() == Some("Filename suffix")
+                        && e.text.as_deref() == Some("-web")
+                });
+                assert!(suffix_shown, "text box should show default suffix at once");
+
+                let undo_path = app
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.role == "button" && e.label.as_deref() == Some("Undo"))
+                    .expect("Undo button after restoring plugin defaults")
+                    .path;
+                app.rt.click(&undo_path);
+                app.frame();
+
+                {
+                    let catalog = app.rt.state.services.plugins();
+                    let record = catalog.record("image-tools").unwrap();
+                    let values = record.settings_for(&catalog.store);
+                    assert_eq!(values.get("quality"), Some(&SettingValue::Int(40)));
+                    assert_eq!(
+                        values.get("suffix"),
+                        Some(&SettingValue::String("-custom".into()))
+                    );
+                }
+                let custom_shown = app.rt.elements().into_iter().any(|e| {
+                    e.label.as_deref() == Some("Filename suffix")
+                        && e.text.as_deref() == Some("-custom")
+                });
+                assert!(
+                    custom_shown,
+                    "text box should restore custom suffix on Undo"
+                );
+            },
+        );
+    }
 }
