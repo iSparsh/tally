@@ -178,6 +178,7 @@ pub struct Pane {
     pub pending_selection: Vec<PathBuf>,
     pub archive_password: Option<String>,
     pub query: String,
+    pub auto_select: bool,
     pub miller_scroll_end: bool,
     pub miller_active: usize,
     pub miller_pending: Option<(PathBuf, Instant)>,
@@ -221,6 +222,7 @@ impl Pane {
             pending_selection: Vec::new(),
             archive_password: None,
             query: String::new(),
+            auto_select: true,
             miller_scroll_end: false,
             miller_active: 0,
             miller_pending: None,
@@ -270,6 +272,7 @@ impl Pane {
             } else {
                 String::new()
             },
+            auto_select: self.auto_select,
             miller_scroll_end: self.miller_scroll_end,
             miller_active: self.miller_active,
             miller_pending: None,
@@ -710,13 +713,15 @@ impl Pane {
             self.anchor = self.cursor.clone();
             self.pending_selection.clear();
         }
-        if self.cursor.is_none() {
-            self.cursor = self.first_path();
-        }
-        if self.selection.is_empty()
-            && let Some(cursor) = self.cursor.clone()
-        {
-            self.selection.insert(cursor);
+        if self.auto_select {
+            if self.cursor.is_none() {
+                self.cursor = self.first_path();
+            }
+            if self.selection.is_empty()
+                && let Some(cursor) = self.cursor.clone()
+            {
+                self.selection.insert(cursor);
+            }
         }
         self.retain_shown();
         if self.view == ViewMode::Miller {
@@ -1680,6 +1685,7 @@ impl Ui {
             pane.sort.key = config.chooser.sort_by;
             pane.sort.descending = config.chooser.sort_descending;
             pane.show_hidden = config.chooser.show_hidden;
+            pane.auto_select = false;
         }
         let mut ui = Ui::with_tabs(id, services, &config, chooser, vec![Tab::new(pane)]);
         ui.start_listing();
@@ -2278,6 +2284,14 @@ impl Ui {
             || self.settings.is_some()
             || self.context_menu.is_some()
             || self.operations_open
+    }
+
+    pub fn drop_questions(&mut self, job: u64) {
+        let asking = self.conflicts.first().is_some_and(|(id, ..)| *id == job);
+        self.conflicts.retain(|(id, ..)| *id != job);
+        if asking && matches!(self.dialog, Some(Dialog::Conflict { .. })) {
+            self.dialog = None;
+        }
     }
 
     pub fn surface_conflict(&mut self) {

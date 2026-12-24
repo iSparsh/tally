@@ -860,15 +860,17 @@ fn inline_input(inline: &InlineEdit, k: &Kit, height: f32) -> El {
                 actions::commit_inline_edit(s);
             }
         })
-        .on_key(|s: &mut Ui, ev, _| {
+        .on_key(|s: &mut Ui, ev, tx| {
             if matches!(&ev.key, rune::Key::Escape) {
                 actions::cancel_inline_edit(s);
+                crate::keys::back_to_pane(s, tx);
                 true
             } else {
                 false
             }
         })
         .build(k)
+        .focus_return(crate::state::pane_focus_key(inline.pane))
 }
 
 fn draft_entry(inline: &InlineEdit) -> Entry {

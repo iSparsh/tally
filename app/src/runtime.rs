@@ -685,14 +685,8 @@ fn handle_event(
                         s.services.call_back(s.id, title, detail);
                     }
                     let apply = false;
-                    s.conflicts
-                        .push((id, conflict.clone(), reply.clone(), apply));
-                    if s.dialog.is_none() {
-                        s.dialog = Some(Dialog::Conflict {
-                            conflict,
-                            apply_to_all: false,
-                        });
-                    }
+                    s.conflicts.push((id, conflict, reply, apply));
+                    s.surface_conflict();
                 }
             }
             OpEvent::Password {
@@ -721,10 +715,7 @@ fn handle_event(
                 s.cancelling_jobs.remove(&id);
                 let failed = !report.failed.is_empty();
                 s.conflict_default = None;
-                s.conflicts.retain(|(job, ..)| *job != id);
-                if s.conflicts.is_empty() && matches!(s.dialog, Some(Dialog::Conflict { .. })) {
-                    s.dialog = None;
-                }
+                s.drop_questions(id);
                 let mut label = if report.operation.is_empty() {
                     "File operation".to_string()
                 } else {

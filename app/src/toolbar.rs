@@ -299,11 +299,12 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                 Some(edit) => edit,
                 None => stray(&mut s.stray),
             })
-            .on_submit(|s: &mut Ui, _| commit_location(s))
-            .on_key(|s: &mut Ui, ev, _| match &ev.key {
+            .on_submit(|s: &mut Ui, tx| commit_location(s, tx))
+            .on_key(|s: &mut Ui, ev, tx| match &ev.key {
                 rune::Key::Escape => {
                     s.location_edit = None;
                     s.focus = FocusArea::View;
+                    crate::keys::back_to_pane(s, tx);
                     true
                 }
                 rune::Key::Tab | rune::Key::Right => {
@@ -320,7 +321,8 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
                 }
                 _ => false,
             })
-            .build(k);
+            .build(k)
+            .focus_return(crate::state::pane_focus_key(s.pane().id));
         return el()
             .key("location-edit")
             .grow(1.0)
@@ -512,17 +514,19 @@ fn start_edit_location(s: &mut Ui) {
     s.focus = FocusArea::Location;
 }
 
-fn commit_location(s: &mut Ui) {
+fn commit_location(s: &mut Ui, tx: &mut rune::Tx) {
     let Some(edit) = s.location_edit.take() else {
         return;
     };
     let input = edit.text.trim().to_string();
     if input.is_empty() {
+        crate::keys::back_to_pane(s, tx);
         return;
     }
     let location = Location::from_input(&input, s.pane().location.native_path());
     s.navigate(location);
     s.focus = FocusArea::View;
+    crate::keys::back_to_pane(s, tx);
 }
 
 pub fn status_wanted(s: &Ui, pane: &crate::state::Pane, active: bool) -> bool {

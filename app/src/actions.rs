@@ -380,14 +380,14 @@ pub fn commit_inline_edit(ui: &mut Ui) {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if name == original {
+            if name == original || name.is_empty() {
                 return;
             }
             match name_problem(|_| false, &name) {
                 Some(NameProblem::Exists) => {
                     toast(ui, &format!("“{name}” already exists here"), None)
                 }
-                Some(NameProblem::Invalid) => {}
+                Some(NameProblem::Invalid) => toast(ui, "That name can’t be used", None),
                 None => {
                     let id = ui
                         .services
@@ -400,12 +400,15 @@ pub fn commit_inline_edit(ui: &mut Ui) {
             let Some(parent) = location.native_path().map(Path::to_path_buf) else {
                 return;
             };
+            if name.is_empty() {
+                return;
+            }
             let taken = |name: &str| pane.entries.position(&parent.join(name)).is_some();
             match name_problem(taken, &name) {
                 Some(NameProblem::Exists) => {
                     toast(ui, &format!("“{name}” already exists here"), None)
                 }
-                Some(NameProblem::Invalid) => {}
+                Some(NameProblem::Invalid) => toast(ui, "That name can’t be used", None),
                 None => {
                     ui.pending_select = Some(parent.join(&name));
                     let (op, label) = if matches!(kind, InlineKind::NewFolder) {
@@ -926,7 +929,7 @@ pub fn kind_label(kind: tally_core::journal::Kind) -> &'static str {
 
 pub fn cancel_job(ui: &mut Ui, id: u64) {
     ui.cancelling_jobs.insert(id);
-    ui.conflicts.retain(|(job, ..)| *job != id);
+    ui.drop_questions(id);
     ui.services.cancel_operation(id);
 }
 
@@ -1624,9 +1627,10 @@ fn renamed_pairs(
         };
         let (stem, ext) = name.split_at(split);
         let new_name = format!("{}{ext}", rename(stem));
-        if let Err(e) = tally_core::operations::valid_name(&new_name) {
-            return Err(("Invalid file name", Some(path.clone()), e.to_string()));
-        }
+        let new_name = match tally_core::operations::valid_name(&new_name) {
+            Ok(name) => name,
+            Err(e) => return Err(("Invalid file name", Some(path.clone()), e.to_string())),
+        };
         if new_name != name
             && let Some(parent) = path.parent()
         {
@@ -1787,7 +1791,16 @@ pub fn confirm_extract_to(ui: &mut Ui) {
     else {
         return;
     };
-    let dest = PathBuf::from(path.text.trim());
+    let input = path.text.trim().to_string();
+    if input.is_empty() {
+        toast(ui, "Extract needs a folder", None);
+        return;
+    }
+    let location = Location::from_input(&input, ui.pane().location.native_path());
+    let Some(dest) = location.native_path().map(Path::to_path_buf) else {
+        toast(ui, "Extract needs a local folder", None);
+        return;
+    };
     let archive = archive.clone();
     let members = members.clone();
     let password = match &ui.pane().location {
@@ -1795,9 +1808,6 @@ pub fn confirm_extract_to(ui: &mut Ui) {
         _ => None,
     };
     ui.dialog = None;
-    if dest.as_os_str().is_empty() {
-        return;
-    }
     extract_beside(ui, archive, members, dest, password);
 }
 
@@ -2225,11 +2235,25 @@ pub fn resolve_conflict(ui: &mut Ui, choice: ConflictChoice) {
         Some(Dialog::Conflict { apply_to_all, .. }) => *apply_to_all,
         _ => false,
     };
+    let fits = |conflict: &tally_core::operations::Conflict| match choice {
+        ConflictChoice::Merge => conflict.is_dir,
+        ConflictChoice::Replace => !conflict.is_dir,
+        _ => true,
+    };
     if apply {
         ui.conflict_default = Some(choice);
-    }
-    for (_, _, reply, _) in ui.conflicts.drain(..) {
-        let _ = reply.send(choice);
+        let mut kept = Vec::new();
+        for item in ui.conflicts.drain(..) {
+            if fits(&item.1) {
+                let _ = item.2.send(choice);
+            } else {
+                kept.push(item);
+            }
+        }
+        ui.conflicts = kept;
+    } else if !ui.conflicts.is_empty() {
+        let item = ui.conflicts.remove(0);
+        let _ = item.2.send(choice);
     }
     ui.dialog = None;
 }

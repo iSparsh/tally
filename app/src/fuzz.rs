@@ -66,6 +66,8 @@ const FRAMES: [f64; 4] = [0.0, 1.0 / 60.0, 0.25, 2.0];
 const WAITS: [u64; 4] = [1, 5, 20, 80];
 const SIDEBAR_EDGE: f32 = 260.0;
 
+mod asking;
+
 const NAMES: [&[u8]; 18] = [
     b"plain.txt",
     b"-rf",

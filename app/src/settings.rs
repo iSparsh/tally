@@ -376,6 +376,35 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
             state.restore_armed = None;
             s.services
                 .update_config(|c| *c = tally_core::config::Config::default());
+            let config = s.services.config();
+            if let Some(state) = s.settings.as_mut() {
+                state.conflict_owner.clear();
+                state.saved_at.clear();
+                for command in actions::COMMANDS {
+                    if let Some(recorder) = state.recorders.get_mut(command.id) {
+                        recorder.finish_change(effective_shortcut(&config, command), Ok(()));
+                    }
+                }
+            }
+            s.sidebar_open =
+                config.appearance.show_sidebar && s.window_size[0] >= crate::view::NARROW_WIDTH;
+            s.preview_open = config.appearance.show_preview && crate::view::preview_fits(s);
+            s.sidebar_width = config.appearance.sidebar_width;
+            s.preview_width = config.appearance.preview_width;
+            s.folder_tree_ready = false;
+            actions::ensure_folder_tree(s);
+            let mut hidden_changed = false;
+            for tab in &mut s.tabs {
+                for pane in &mut tab.panes {
+                    if pane.show_hidden != config.views.show_hidden {
+                        pane.show_hidden = config.views.show_hidden;
+                        hidden_changed = true;
+                    }
+                }
+            }
+            if hidden_changed {
+                s.start_listing();
+            }
         } else {
             state.restore_armed = Some(std::time::Instant::now());
         }
@@ -1824,6 +1853,7 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             .key(format!("shortcut-{}", command.id))
             .role("button")
             .label(command.label)
+            .focus_on_press()
             .radius(crate::keycaps::tray_radius(k))
             .cursor(rune::Cursor::Pointer)
             .focus_ring(1.5, 2.0, k.c.border_focus)
@@ -2240,6 +2270,16 @@ fn effective_shortcut(config: &Config, command: &actions::Command) -> Option<Sho
     }
 }
 
+fn command_chords(config: &Config, command: &actions::Command) -> Vec<Shortcut> {
+    match config.keybinds.get(command.id) {
+        Some(bindings) => bindings
+            .iter()
+            .filter_map(|value| value.parse().ok())
+            .collect(),
+        None => default_shortcut(command).into_iter().collect(),
+    }
+}
+
 fn default_shortcut(command: &actions::Command) -> Option<Shortcut> {
     if command.shortcut.is_empty() {
         None
@@ -2260,7 +2300,7 @@ fn assign_shortcut(
             if command.id == id {
                 continue;
             }
-            if effective_shortcut(&config, command).as_ref() == Some(shortcut) {
+            if command_chords(&config, command).contains(shortcut) {
                 if let Some(state) = ui.settings.as_mut() {
                     state
                         .conflict_owner
