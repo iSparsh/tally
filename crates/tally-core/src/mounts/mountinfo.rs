@@ -267,4 +267,70 @@ mod tests {
         assert!(old.removed(&new).is_empty());
         assert!(new.removed(&old).is_empty());
     }
+
+    #[test]
+    fn mountinfo_parser_handles_damaged_and_arbitrary_bytes() {
+        use tear_pbt::prelude::*;
+
+        const RUNS: usize = 300;
+        const SEED: u64 = 0x7a11_5002;
+
+        let line_gen = gens::tuple((
+            gens::u64_range(0..=1024),
+            gens::u64_range(0..=1024),
+            gens::u32_range(0..=255),
+            gens::u32_range(0..=255),
+            gens::bytes_len(0..=24),
+            gens::bytes_len(0..=24),
+            gens::bool(),
+        ))
+        .map(|(id, parent, maj, min, mp, src, has_sep)| {
+            let mut out = format!("{id} {parent} {maj}:{min} / ").into_bytes();
+            out.extend(mp.into_iter().filter(|&b| b != b'\n' && b != b' '));
+            if has_sep {
+                out.extend_from_slice(b" rw shared:1 - ext4 ");
+            } else {
+                out.extend_from_slice(b" rw ");
+            }
+            out.extend(src.into_iter().filter(|&b| b != b'\n' && b != b' '));
+            out.extend_from_slice(b" rw\n");
+            out
+        });
+
+        let payload = gens::frequency([
+            (4, gens::vec(line_gen, 0..=8).map(|lines| lines.concat())),
+            (
+                3,
+                gens::tuple((gens::usize_range(0..=SAMPLE.len()), gens::bytes_len(0..=64))).map(
+                    |(cut, patch)| {
+                        let mut bytes = SAMPLE.to_vec();
+                        bytes.truncate(cut.min(bytes.len()));
+                        bytes.extend_from_slice(&patch);
+                        bytes
+                    },
+                ),
+            ),
+            (3, gens::bytes_len(0..=256)),
+        ]);
+
+        property((payload.clone(), payload), |_, (first, second)| {
+            let a = MountTable::parse(&first);
+            let b = MountTable::parse(&second);
+            for pair in a.records().windows(2) {
+                prop_assert!(pair[0].id <= pair[1].id);
+            }
+            for rec in a.records() {
+                let _ = a.unique_at(&rec.mountpoint);
+                let _ = a.contains_mount(&rec.mountpoint);
+                let _ = a.under(&rec.mountpoint);
+                let _ = a.for_device(&rec.source, None, rec.number());
+            }
+            let _ = a.removed(&b);
+        })
+        .id("fuzz-mountinfo-parse")
+        .seed(SEED)
+        .runs(RUNS)
+        .failure_dir("none")
+        .check();
+    }
 }

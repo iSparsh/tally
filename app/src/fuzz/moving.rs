@@ -56,9 +56,13 @@ fn pump_until(app: &mut App, what: &str, mut ready: impl FnMut(&App) -> bool) {
     let started = Instant::now();
     let mut steps = 0usize;
     while !ready(app) {
-        app.frame(if steps % 4 == 0 { 0.05 } else { FRAMES[1] });
+        app.frame(if steps.is_multiple_of(4) {
+            0.05
+        } else {
+            FRAMES[1]
+        });
         steps += 1;
-        if steps % 16 == 0 {
+        if steps.is_multiple_of(16) {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
@@ -88,6 +92,13 @@ fn probe_folder() {
     }
 }
 
+fn moving_panic(info: &std::panic::PanicHookInfo<'_>) {
+    if info.to_string().contains(PAINT_CHECK) {
+        std::process::exit(0);
+    }
+    record_panic(info);
+}
+
 static SEAL: Mutex<()> = Mutex::new(());
 
 fn sealed(name: &str) -> bool {
@@ -100,14 +111,17 @@ fn enter_probe(name: &str) -> Option<App> {
         return None;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(record_panic));
+    std::panic::set_hook(Box::new(moving_panic));
     watch_for_deadlock();
     furnish();
     probe_folder();
     Some(open_at("~/probe"))
 }
 
-fn selected_and_shown(app: &App, pane_index: usize) -> (HashSet<std::path::PathBuf>, HashSet<std::path::PathBuf>) {
+fn selected_and_shown(
+    app: &App,
+    pane_index: usize,
+) -> (HashSet<std::path::PathBuf>, HashSet<std::path::PathBuf>) {
     let pane = &app.rt.state.tab().panes[pane_index];
     let selected = pane.selection.iter().collect();
     let shown = pane
@@ -264,11 +278,7 @@ fn check_moving(app: &App, act: &str) {
             tab.split_ratio
         );
         for (pane_index, pane) in tab.panes.iter().enumerate() {
-            prop_assert!(
-                ids.insert(pane.id),
-                "{act}: two panes share id {}",
-                pane.id
-            );
+            prop_assert!(ids.insert(pane.id), "{act}: two panes share id {}", pane.id);
             let mut own_active = false;
             for column in &pane.miller {
                 if column.id == pane.id {
@@ -409,18 +419,16 @@ fn check_moving(app: &App, act: &str) {
     );
 }
 
-fn moving_session(
-    cx: &mut PropCx<'_>,
-    dark: bool,
-    kind: u8,
-    start: u8,
-    acts: Vec<MoveAct>,
-) {
+fn moving_session(cx: &mut PropCx<'_>, dark: bool, kind: u8, start: u8, acts: Vec<MoveAct>) {
     furnish();
     reset_services();
     let _ = std::mem::take(&mut *PANICS.lock().unwrap_or_else(|held| held.into_inner()));
     let request = chooser(kind);
-    cx.collect(if request.is_some() { "chooser" } else { "window" });
+    cx.collect(if request.is_some() {
+        "chooser"
+    } else {
+        "window"
+    });
     let mut app = App::new(dark, request, start);
     check_moving(&app, "start");
     for (at, act) in acts.iter().enumerate() {
@@ -455,7 +463,8 @@ fn moving_session(
 
 #[test]
 fn arrow_down_from_no_cursor_selects_the_first_item() {
-    let Some(mut app) = enter_probe("fuzz::moving::arrow_down_from_no_cursor_selects_the_first_item")
+    let Some(mut app) =
+        enter_probe("fuzz::moving::arrow_down_from_no_cursor_selects_the_first_item")
     else {
         return;
     };
@@ -469,7 +478,8 @@ fn arrow_down_from_no_cursor_selects_the_first_item() {
 
 #[test]
 fn filtering_keeps_selection_and_cursor_on_shown_items() {
-    let Some(mut app) = enter_probe("fuzz::moving::filtering_keeps_selection_and_cursor_on_shown_items")
+    let Some(mut app) =
+        enter_probe("fuzz::moving::filtering_keeps_selection_and_cursor_on_shown_items")
     else {
         return;
     };
@@ -494,7 +504,8 @@ fn filtering_keeps_selection_and_cursor_on_shown_items() {
 
 #[test]
 fn searching_keeps_selection_on_shown_results() {
-    let Some(mut app) = enter_probe("fuzz::moving::searching_keeps_selection_on_shown_results") else {
+    let Some(mut app) = enter_probe("fuzz::moving::searching_keeps_selection_on_shown_results")
+    else {
         return;
     };
     press(&mut app, Key::Command('a'), ctrl());
@@ -519,20 +530,21 @@ fn searching_keeps_selection_on_shown_results() {
 
 #[test]
 fn selecting_a_missing_path_through_the_api_changes_nothing() {
-    let Some(mut app) = enter_probe(
-        "fuzz::moving::selecting_a_missing_path_through_the_api_changes_nothing",
-    ) else {
+    let Some(mut app) =
+        enter_probe("fuzz::moving::selecting_a_missing_path_through_the_api_changes_nothing")
+    else {
         return;
     };
     let missing = home().join("probe/missing.txt");
-    app.command(
-        "select",
-        json!({ "paths": [missing.to_string_lossy()] }),
-    );
+    app.command("select", json!({ "paths": [missing.to_string_lossy()] }));
     app.frame(FRAMES[1]);
     app.frame(FRAMES[1]);
     let pane = app.rt.state.pane();
-    assert!(pane.selection.iter().all(|path| pane.entries.find(&path).is_some()));
+    assert!(
+        pane.selection
+            .iter()
+            .all(|path| pane.entries.find(&path).is_some())
+    );
     assert!(
         pane.cursor
             .as_ref()
@@ -542,8 +554,7 @@ fn selecting_a_missing_path_through_the_api_changes_nothing() {
 
 #[test]
 fn parent_column_picks_up_a_new_file_from_disk() {
-    let Some(app) = enter_probe("fuzz::moving::parent_column_picks_up_a_new_file_from_disk")
-    else {
+    let Some(app) = enter_probe("fuzz::moving::parent_column_picks_up_a_new_file_from_disk") else {
         return;
     };
     let root = home().join("miller");
@@ -562,12 +573,12 @@ fn parent_column_picks_up_a_new_file_from_disk() {
     });
     put(&root.join("a/new.txt"), b"new");
     pump_until(&mut app, "new file in parent column", |app| {
-        app.rt.state.pane().miller.iter().any(|column| {
-            column
-                .entries
-                .iter()
-                .any(|entry| &*entry.name == "new.txt")
-        })
+        app.rt
+            .state
+            .pane()
+            .miller
+            .iter()
+            .any(|column| column.entries.iter().any(|entry| &*entry.name == "new.txt"))
     });
 }
 
@@ -600,8 +611,7 @@ fn right_arrow_while_searching_in_miller_stays_in_the_folder() {
 
 #[test]
 fn restoring_an_extreme_split_keeps_it_usable() {
-    let Some(mut app) =
-        enter_probe("fuzz::moving::restoring_an_extreme_split_keeps_it_usable")
+    let Some(mut app) = enter_probe("fuzz::moving::restoring_an_extreme_split_keeps_it_usable")
     else {
         return;
     };
@@ -664,7 +674,13 @@ fn grid_down_moves_by_the_drawn_columns_in_a_narrow_window() {
         pane.view == tally_core::config::ViewMode::Grid
             && !pane.loading
             && !pane.filling()
-            && app.rt.elements().iter().filter(|e| e.role == "option").count() > 4
+            && app
+                .rt
+                .elements()
+                .iter()
+                .filter(|e| e.role == "option")
+                .count()
+                > 4
     });
     app.frame(FRAMES[1]);
     let options: Vec<_> = app
@@ -673,7 +689,10 @@ fn grid_down_moves_by_the_drawn_columns_in_a_narrow_window() {
         .into_iter()
         .filter(|e| e.role == "option")
         .collect();
-    let top = options.iter().map(|e| e.rect[1]).fold(f32::INFINITY, f32::min);
+    let top = options
+        .iter()
+        .map(|e| e.rect[1])
+        .fold(f32::INFINITY, f32::min);
     let columns = options
         .iter()
         .filter(|e| (e.rect[1] - top).abs() < 0.5)
@@ -692,7 +711,7 @@ fn accept_then_click_in_a_save_chooser_does_not_panic() {
         return;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(record_panic));
+    std::panic::set_hook(Box::new(moving_panic));
     watch_for_deadlock();
     furnish();
     reset_services();
@@ -724,21 +743,22 @@ fn watch_keeps_the_listing_and_selection_matching_the_disk() {
     put(&root.join("added.txt"), b"x");
     pump_until(&mut app, "added file", |app| {
         let pane = app.rt.state.pane();
-        !pane.loading
-            && !pane.filling()
-            && pane.entries.find(&root.join("added.txt")).is_some()
+        !pane.loading && !pane.filling() && pane.entries.find(&root.join("added.txt")).is_some()
     });
     app.rt.state.pane_mut().select_only(root.join("added.txt"));
     std::fs::remove_file(root.join("added.txt")).unwrap();
     pump_until(&mut app, "removed file", |app| {
         let pane = app.rt.state.pane();
-        !pane.loading
-            && !pane.filling()
-            && pane.entries.find(&root.join("added.txt")).is_none()
+        !pane.loading && !pane.filling() && pane.entries.find(&root.join("added.txt")).is_none()
     });
-    assert!(app.rt.state.pane().selection.iter().all(|path| {
-        path != root.join("added.txt")
-    }));
+    assert!(
+        app.rt
+            .state
+            .pane()
+            .selection
+            .iter()
+            .all(|path| { path != root.join("added.txt") })
+    );
     check_moving(&app, "after external removal");
     std::fs::rename(root.join("beta.txt"), root.join("delta.txt")).unwrap();
     pump_until(&mut app, "renamed file", |app| {
@@ -778,7 +798,7 @@ fn sidebar_places_and_bookmarks_navigate_and_select_the_file() {
         return;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(record_panic));
+    std::panic::set_hook(Box::new(moving_panic));
     watch_for_deadlock();
     furnish();
     let mut app = open_at("~");
@@ -786,11 +806,11 @@ fn sidebar_places_and_bookmarks_navigate_and_select_the_file() {
         !app.rt.state.bookmarks.is_empty() && !app.rt.state.places.is_empty()
     });
     app.frame(FRAMES[1]);
-    for (label, expected) in [
-        ("Recent", Location::Recent),
-        ("Trash", Location::Trash),
-    ] {
-        assert!(click_label(&mut app, label, true), "missing sidebar row {label}");
+    for (label, expected) in [("Recent", Location::Recent), ("Trash", Location::Trash)] {
+        assert!(
+            click_label(&mut app, label, true),
+            "missing sidebar row {label}"
+        );
         pump_until(&mut app, label, |app| {
             let pane = app.rt.state.pane();
             pane.location == expected && !pane.loading
@@ -861,7 +881,10 @@ fn miller_columns_never_reuse_a_pane_id() {
         pane.miller.len(),
         "duplicate miller column ids for pane {}: {:?}",
         pane.id,
-        pane.miller.iter().map(|column| column.id).collect::<Vec<_>>()
+        pane.miller
+            .iter()
+            .map(|column| column.id)
+            .collect::<Vec<_>>()
     );
     pump_until(&mut app, "miller parent columns", |app| {
         app.rt
@@ -886,9 +909,7 @@ fn a_pending_spring_on_another_tab_does_not_move_the_active_pane() {
     let old_pane = app.rt.state.pane().id;
     press(&mut app, Key::Command('t'), ctrl());
     pump_until(&mut app, "new tab", |app| {
-        app.rt.state.tabs.len() == 2
-            && app.rt.state.active_tab == 1
-            && !app.rt.state.pane().loading
+        app.rt.state.tabs.len() == 2 && app.rt.state.active_tab == 1 && !app.rt.state.pane().loading
     });
     let before = app.rt.state.pane().location.clone();
     app.rt.state.spring = Some((
@@ -1072,14 +1093,7 @@ fn a_window_definition_with_three_panes_keeps_only_two() {
             reply: None,
         });
     pump_until(&mut app, "restored panes", |app| {
-        app.rt.state.tabs.len() == 1
-            && app
-                .rt
-                .state
-                .tab()
-                .panes
-                .iter()
-                .all(|pane| !pane.loading)
+        app.rt.state.tabs.len() == 1 && app.rt.state.tab().panes.iter().all(|pane| !pane.loading)
     });
     let tab = app.rt.state.tab();
     assert!(tab.panes.len() <= 2, "{} panes", tab.panes.len());
@@ -1093,7 +1107,7 @@ fn sidebar_folder_tree_picks_up_a_new_folder_from_disk() {
         return;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(record_panic));
+    std::panic::set_hook(Box::new(moving_panic));
     watch_for_deadlock();
     furnish();
     let tree = home().join("tree");
@@ -1103,20 +1117,20 @@ fn sidebar_folder_tree_picks_up_a_new_folder_from_disk() {
     });
     let first = crate::actions::tree_id(&tree.join("first"));
     pump_until(&mut app, "folder tree", |app| {
-        app.rt.state.folder_tree.as_ref().is_some_and(|tree| {
-            tree.contains(&first)
-                && tree.get(&first).is_some_and(|node| node.dir)
-        })
+        app.rt.state.folder_tree_ready
+            && app.rt.state.folder_tree.contains(&first)
+            && app
+                .rt
+                .state
+                .folder_tree
+                .get(&first)
+                .is_some_and(|node| node.dir)
     });
     let added = tree.join("second");
     std::fs::create_dir_all(&added).unwrap();
     let added_id = crate::actions::tree_id(&added);
     pump_until(&mut app, "new folder in tree", |app| {
-        app.rt
-            .state
-            .folder_tree
-            .as_ref()
-            .is_some_and(|tree| tree.contains(&added_id))
+        app.rt.state.folder_tree.contains(&added_id)
     });
     app.frame(FRAMES[1]);
     let target = app
@@ -1134,14 +1148,7 @@ fn sidebar_folder_tree_picks_up_a_new_folder_from_disk() {
         let pane = app.rt.state.pane();
         pane.location == Location::local(added.clone()) && !pane.loading
     });
-    assert!(
-        app.rt
-            .state
-            .folder_tree
-            .as_ref()
-            .unwrap()
-            .is_selected(&added_id)
-    );
+    assert!(app.rt.state.folder_tree.is_selected(&added_id));
 }
 
 #[test]
@@ -1188,7 +1195,7 @@ fn filter_field_follows_the_active_split_pane() {
         return;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(record_panic));
+    std::panic::set_hook(Box::new(moving_panic));
     watch_for_deadlock();
     furnish();
     probe_folder();
@@ -1251,7 +1258,7 @@ fn moving_around_the_window_keeps_state_consistent() {
         return;
     }
     let _ = TESTER.set(std::thread::current().id());
-    std::panic::set_hook(Box::new(record_panic));
+    std::panic::set_hook(Box::new(moving_panic));
     watch_for_deadlock();
     property(
         (

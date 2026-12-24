@@ -10,7 +10,7 @@ use tally_core::search::SearchOptions;
 
 use crate::actions::{self, COMMANDS};
 use crate::settings::SettingItem;
-use crate::state::Ui;
+use crate::state::{Ui, stray};
 
 /// File matches listed under the command sections.
 pub const FILE_LIMIT: usize = 6;
@@ -745,7 +745,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         });
     }
     let input = field
-        .on_edit(|s: &mut Ui| &mut s.palette.as_mut().unwrap().edit)
+        .on_edit(|s: &mut Ui| match s.palette.as_mut() {
+            Some(owner) => &mut owner.edit,
+            None => stray(&mut s.stray),
+        })
         .on_change(|s: &mut Ui, _| query_changed(s))
         .on_submit(|s: &mut Ui, tx: &mut Tx| run_selected(s, tx))
         .on_key(|s: &mut Ui, ev, tx: &mut Tx| palette_key(s, ev, tx))

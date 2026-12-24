@@ -290,8 +290,8 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 actions::go_home(s);
                 return true;
             }
-            Key::Text(t) if t.chars().next().is_some_and(|c| c.is_ascii_digit()) => {
-                let n = t.chars().next().unwrap().to_digit(10).unwrap_or(0) as usize;
+            Key::Text(t) if let Some(n) = t.chars().next().and_then(|c| c.to_digit(10)) => {
+                let n = n as usize;
                 if n >= 1 && n <= s.tabs.len() {
                     s.active_tab = n - 1;
                     s.update_window_info();
@@ -899,7 +899,7 @@ pub(crate) mod tests {
         assert!(f.rt.state.context_menu.is_none());
         assert_pane_ring(&f, "closing the context menu");
         f.press(Key::Down);
-        assert_eq!(f.rt.state.pane().cursor, Some(f.path("b.txt")));
+        assert_eq!(f.rt.state.pane().cursor, Some(f.path("a.txt")));
     }
 
     #[test]

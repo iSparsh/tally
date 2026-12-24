@@ -21,7 +21,7 @@ use crate::drag_card::{self, CardStyle};
 use crate::marquee;
 use crate::row_key::RowKey;
 use crate::selection::Selection;
-use crate::state::{DropSite, InlineEdit, InlineKind, Pane, Row, SpringTarget, Ui};
+use crate::state::{DropSite, InlineEdit, InlineKind, Pane, Row, SpringTarget, Ui, stray};
 
 const ROW_HEIGHT_COMPACT: f32 = 28.0;
 const ROW_HEIGHT_COMFORTABLE: f32 = 36.0;
@@ -616,7 +616,9 @@ fn list(
                 emit(list_row_key(s.find_pane(key_prefix), i).as_str());
             },
             move |s: &Ui, i| {
-                let pane = s.find_pane(key_prefix).expect("pane");
+                let Some(pane) = s.find_pane(key_prefix) else {
+                    return el();
+                };
                 match pane.shown.rows.get(i) {
                     Some(Row::Group(label)) => group_header(label, k),
                     Some(Row::Entry(index)) => {
@@ -850,7 +852,7 @@ fn inline_input(inline: &InlineEdit, k: &Kit, height: f32) -> El {
         .autofocus()
         .on_edit(|s: &mut Ui| match &mut s.inline_edit {
             Some(inline) => &mut inline.edit,
-            None => &mut s.inline_scratch,
+            None => stray(&mut s.stray),
         })
         .on_submit(|s: &mut Ui, _| actions::commit_inline_edit(s))
         .on_focus_change(|s: &mut Ui, focused, _| {
@@ -1025,7 +1027,9 @@ fn grid(
                 emit(key.as_str());
             },
             move |s: &Ui, index| {
-                let pane = s.find_pane(key_prefix).expect("pane");
+                let Some(pane) = s.find_pane(key_prefix) else {
+                    return el();
+                };
                 match source.get(index) {
                     Some(GridRow::Group(header)) => match &pane.shown.rows[header] {
                         Row::Group(label) => {

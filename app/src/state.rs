@@ -809,17 +809,12 @@ impl Pane {
             .order
             .iter()
             .copied()
-            .filter(|&index| {
-                self.entries
-                    .get(index)
-                    .is_some_and(|entry| visible(entry))
-            })
+            .filter(|&index| self.entries.get(index).is_some_and(&visible))
             .collect();
         let allowed: HashSet<usize> = ordered.iter().copied().collect();
         let mut next = Selection::on(&self.entries);
-        if self.selection.len() > 0 {
-            let previous =
-                std::mem::replace(&mut self.selection, Selection::on(&self.entries));
+        if !self.selection.is_empty() {
+            let previous = std::mem::replace(&mut self.selection, Selection::on(&self.entries));
             if previous.based_on(&self.entries) {
                 for index in previous.indices() {
                     if allowed.contains(&index) {
@@ -1612,6 +1607,11 @@ fn normalize_chooser(request: &mut PortalRequest) -> ChooserFilter {
     ChooserFilter::new(request.current_filter.as_ref(), request.directory)
 }
 
+pub fn stray(edit: &mut TextEdit) -> &mut TextEdit {
+    *edit = TextEdit::default();
+    edit
+}
+
 pub struct Ui {
     pub changes: Option<crate::watch::Changes>,
     pub thumbnail_settings: tally_core::config::Thumbnails,
@@ -1668,14 +1668,17 @@ pub struct Ui {
     pub title_override: Option<String>,
     pub pending_select: Option<PathBuf>,
     pub inline_edit: Option<InlineEdit>,
-    pub inline_scratch: TextEdit,
+    pub stray: TextEdit,
+    pub stray_zoom: ImageZoom,
+    pub stray_recorder: rune_kit::ShortcutRecorderState,
     pub drives: Vec<Drive>,
     pub remote_mounts: Vec<(String, String)>,
     pub drive_busy: HashSet<PathBuf>,
     pub remote_busy: HashSet<String>,
     pub bookmarks: Vec<tally_core::xdg::Bookmark>,
     pub places: Arc<Vec<(String, PathBuf)>>,
-    pub folder_tree: Option<TreeModel<FileNode<()>>>,
+    pub folder_tree: TreeModel<FileNode<()>>,
+    pub folder_tree_ready: bool,
     pub open_with_apps: Vec<tally_core::xdg::AppEntry>,
     pub open_with_default: Option<String>,
     pub open_with_filter: TextEdit,
@@ -1767,10 +1770,10 @@ impl Ui {
             sidebar_open: !chooser_mode
                 && config.appearance.show_sidebar
                 && config.appearance.window_width >= crate::view::NARROW_WIDTH,
-            sidebar_width: config.appearance.sidebar_width.clamp(
-                crate::view::SIDEBAR_MIN,
-                crate::view::SIDEBAR_MAX,
-            ),
+            sidebar_width: config
+                .appearance
+                .sidebar_width
+                .clamp(crate::view::SIDEBAR_MIN, crate::view::SIDEBAR_MAX),
             scale_seen: 1.0,
             preview_open: !chooser_mode && config.appearance.show_preview,
             preview_width: config.appearance.preview_width.clamp(
@@ -1818,14 +1821,17 @@ impl Ui {
             title_override: None,
             pending_select: None,
             inline_edit: None,
-            inline_scratch: TextEdit::default(),
+            stray: TextEdit::default(),
+            stray_zoom: ImageZoom::new(),
+            stray_recorder: rune_kit::ShortcutRecorderState::new(None),
             drives: Vec::new(),
             remote_mounts: Vec::new(),
             drive_busy: HashSet::new(),
             remote_busy: HashSet::new(),
             bookmarks: Vec::new(),
             places: Default::default(),
-            folder_tree: None,
+            folder_tree: rune_kit::FileTree::new().build(Vec::<(String, ())>::new()),
+            folder_tree_ready: false,
             open_with_apps: Vec::new(),
             open_with_default: None,
             open_with_filter: TextEdit::new(""),
@@ -2551,10 +2557,7 @@ impl Ui {
             self.sidebar_open = open;
         }
         if let Some(width) = def.sidebar_width {
-            self.sidebar_width = width.clamp(
-                crate::view::SIDEBAR_MIN,
-                crate::view::SIDEBAR_MAX,
-            );
+            self.sidebar_width = width.clamp(crate::view::SIDEBAR_MIN, crate::view::SIDEBAR_MAX);
         }
         if let Some(open) = def.show_preview {
             self.preview_open = open;

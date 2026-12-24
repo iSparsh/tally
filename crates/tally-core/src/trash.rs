@@ -2091,4 +2091,90 @@ mod tests {
             "keep"
         );
     }
+
+    #[test]
+    fn trashinfo_and_directorysizes_handle_damaged_and_arbitrary_bytes() {
+        use tear_pbt::prelude::*;
+
+        const RUNS: usize = 200;
+        const SEED: u64 = 0x7a11_5003;
+
+        let info_structured = gens::tuple((
+            gens::bool(),
+            gens::bool(),
+            gens::bytes_len(0..=48),
+            gens::string().max_len(32),
+        ))
+        .map(|(header, absolute, path_bytes, date)| {
+            let mut out = Vec::new();
+            if header {
+                out.extend_from_slice(b"[Trash Info]\n");
+            }
+            out.extend_from_slice(b"Path=");
+            if absolute {
+                out.extend_from_slice(b"/tmp/");
+                for &b in &path_bytes {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+                        out.push(b);
+                    } else if b != 0 && b != b'\n' && b != b'\r' {
+                        out.extend_from_slice(format!("%{b:02X}").as_bytes());
+                    }
+                }
+            } else {
+                out.extend_from_slice(&path_bytes);
+            }
+            out.extend_from_slice(b"\nDeletionDate=");
+            out.extend_from_slice(date.as_bytes());
+            out.push(b'\n');
+            out
+        });
+        let info_gen = gens::frequency([(4, info_structured), (3, gens::bytes_len(0..=256))]);
+
+        let sizes_structured = gens::vec(
+            gens::tuple((
+                gens::string().max_len(12),
+                gens::string().max_len(12),
+                gens::string().max_len(24),
+            )),
+            0..=8,
+        )
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(a, b, c)| format!("{a} {b} {c}\n"))
+                .collect::<String>()
+                .into_bytes()
+        });
+        let sizes_gen = gens::frequency([(4, sizes_structured), (3, gens::bytes_len(0..=256))]);
+
+        property((info_gen, sizes_gen), |_, (info_bytes, sizes_bytes)| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("Trash");
+            fs::create_dir_all(root.join(FILES_DIR)).unwrap();
+            fs::create_dir_all(root.join(INFO_DIR)).unwrap();
+            let info_path = root.join(INFO_DIR).join("item.trashinfo");
+            fs::write(&info_path, &info_bytes).unwrap();
+            if let Ok(meta) = parse_info(&info_path) {
+                prop_assert!(meta.path.is_absolute());
+                prop_assert!(!meta.path.as_os_str().as_bytes().contains(&0));
+                prop_assert!(meta.path.components().all(|c| c != Component::ParentDir));
+            }
+            if let Ok(text) = std::str::from_utf8(&info_bytes) {
+                let _ = parse_local_time(text);
+            }
+
+            fs::write(root.join(DIRECTORY_SIZES), &sizes_bytes).unwrap();
+            let mut sizes = DirectorySizes::open(&root);
+            let folder = root.join(FILES_DIR).join("dir");
+            fs::create_dir(&folder).unwrap();
+            let _ = sizes.size_of(&folder, &info_path);
+            let mut present = HashSet::new();
+            present.insert(OsString::from("dir"));
+            sizes.save(&present);
+        })
+        .id("fuzz-trash-info-and-directorysizes")
+        .seed(SEED)
+        .runs(RUNS)
+        .failure_dir("none")
+        .check();
+    }
 }

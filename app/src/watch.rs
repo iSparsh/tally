@@ -132,16 +132,14 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
         }
         let path = match &pane.location {
             Location::Local(p) => p.clone(),
-            Location::Recent => recent.parent().unwrap().to_owned(),
+            Location::Recent => match recent.parent() {
+                Some(folder) => folder.to_owned(),
+                None => continue,
+            },
             Location::Trash => trash.clone(),
             _ => continue,
         };
-        add_folder(
-            pane.id,
-            path,
-            pane.location.is_recent(),
-            pane.loading,
-        );
+        add_folder(pane.id, path, pane.location.is_recent(), pane.loading);
         if pane.view == tally_core::config::ViewMode::Miller {
             for column in &pane.miller {
                 if let Some(path) = column.location.native_path() {
@@ -186,10 +184,9 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
                 replaced.insert(path.clone());
             }
             if rearm
+                && s.folder_tree_ready
                 && home.as_ref().is_some_and(|home| path.starts_with(home))
-                && s.folder_tree.as_ref().is_some_and(|tree| {
-                    tree.contains(&crate::actions::tree_id(&path)) || path.is_dir()
-                })
+                && (s.folder_tree.contains(&crate::actions::tree_id(&path)) || path.is_dir())
             {
                 tree_changed = true;
             }

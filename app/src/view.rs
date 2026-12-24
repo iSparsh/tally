@@ -10,7 +10,7 @@ use rune_theme_opencode::kit;
 use tally_core::config::ColorScheme;
 
 use crate::actions;
-use crate::state::{Pane, Ui};
+use crate::state::{Pane, Ui, stray};
 
 pub const ANIMATION_SPEED: f32 = 4.0;
 const SPLIT_GUTTER: f32 = 8.0;
@@ -132,6 +132,7 @@ pub fn base_kit(dark: bool) -> &'static Kit {
         k.glyph = lucide_glyphs();
         k.popover_escape = true;
         if !dark {
+            #[expect(clippy::unwrap_used)]
             let c = |hex: &str| rune::color::hex(hex).unwrap();
             k.c.bg_deep = c(LIGHT_BG_DEEP);
             k.c.bg_base = c(LIGHT_BG_BASE);
@@ -167,12 +168,12 @@ fn lucide_glyphs() -> rune_kit::Glyphs {
 
 fn accent_kit(accent: &str, dark: bool) -> &'static Kit {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, OnceLock, PoisonError};
     static CACHE: OnceLock<Mutex<HashMap<(bool, String), &'static Kit>>> = OnceLock::new();
     let mut cache = CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .unwrap();
+        .unwrap_or_else(PoisonError::into_inner);
     if let Some(kit) = cache.get(&(dark, accent.to_string())) {
         return kit;
     }
@@ -231,7 +232,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     let width = (s.window_size[0]
                         - if s.sidebar_open { sidebar_span(s) } else { 0.0 })
                     .max(400.0);
-                    s.preview_width = ((1.0 - ratio) * width).clamp(PREVIEW_MIN_WIDTH, PREVIEW_MAX_WIDTH);
+                    s.preview_width =
+                        ((1.0 - ratio) * width).clamp(PREVIEW_MIN_WIDTH, PREVIEW_MAX_WIDTH);
                 })
                 .build(k);
         }
@@ -572,8 +574,8 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             .label("File name")
             .invalid(error.is_some())
             .on_edit(|s: &mut Ui| match s.chooser.as_mut() {
-                Some(chooser) => &mut chooser.name,
-                None => &mut s.inline_scratch,
+                Some(owner) => &mut owner.name,
+                None => stray(&mut s.stray),
             })
             .on_change(|s: &mut Ui, _| {
                 if let Some(c) = s.chooser.as_mut() {

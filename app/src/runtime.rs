@@ -927,9 +927,9 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .iter()
                 .map(PathBuf::from)
                 .filter(|path| {
-                    pane.entries.position(path).is_some_and(|index| {
-                        pane.shown.row_of(index).is_some()
-                    })
+                    pane.entries
+                        .position(path)
+                        .is_some_and(|index| pane.shown.row_of(index).is_some())
                 })
                 .collect();
             pane.selection = crate::selection::Selection::on(&pane.entries);
