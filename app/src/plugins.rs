@@ -50,12 +50,6 @@ impl PluginCatalog {
             .or_else(|| self.runtime_errors.get(&record.id).map(String::as_str))
     }
 
-    pub fn has_send_plugins(&self) -> bool {
-        self.records
-            .iter()
-            .any(|r| r.usable() && r.manifest.as_ref().is_some_and(|m| m.send.is_some()))
-    }
-
     pub fn has_any_enabled_actions(&self) -> bool {
         self.records
             .iter()
@@ -633,13 +627,9 @@ fn start_action_job(
         .ok();
 }
 
-pub fn open_send_dialog(ui: &mut Ui) {
+pub fn fetch_send_targets(ui: &mut Ui, generation: u64) -> bool {
     if ui.chooser.is_some() {
-        return;
-    }
-    let paths = selection_paths_for_menu(ui);
-    if paths.is_empty() {
-        return;
+        return false;
     }
     let catalog = ui.services.plugins();
     let providers: Vec<(PluginRecord, String, &'static Icon, Map<String, Value>)> = catalog
@@ -656,16 +646,8 @@ pub fn open_send_dialog(ui: &mut Ui) {
         .collect();
     drop(catalog);
     if providers.is_empty() {
-        return;
+        return false;
     }
-    let generation = crate::services::next_id();
-    ui.dialog = Some(Dialog::SendTo {
-        generation,
-        paths,
-        loading: true,
-        targets: Vec::new(),
-        errors: Vec::new(),
-    });
     let services = ui.services.clone();
     let worker_services = services.clone();
     let window = ui.id;
@@ -705,21 +687,10 @@ pub fn open_send_dialog(ui: &mut Ui) {
             }
         }
         services.push_followup(window, move |ui, _| {
-            if let Some(Dialog::SendTo {
-                generation: open_gen,
-                loading,
-                targets,
-                errors: dialog_errors,
-                ..
-            }) = &mut ui.dialog
-                && *open_gen == generation
-            {
-                *loading = false;
-                *targets = choices;
-                *dialog_errors = errors;
-            }
+            crate::nearby::receive_plugin_send_targets(ui, generation, choices, errors);
         });
     });
+    true
 }
 
 pub fn send_to_target(
@@ -1405,14 +1376,20 @@ menus = ["file"]
 
                 app.press(Key::Function(10), shift());
                 assert!(app.rt.state.context_menu.is_some());
-                let menu_labels: Vec<String> = app
+                let menu_items: Vec<String> = app
                     .rt
                     .elements()
                     .into_iter()
-                    .filter_map(|e| e.label.or(e.text))
+                    .filter_map(|e| e.label)
                     .collect();
-                assert!(menu_labels.iter().any(|l| l == "Plugins…"));
-                assert!(menu_labels.iter().any(|l| l == "Send to…"));
+                assert!(menu_items.iter().any(|l| l == "Plugins…"));
+                assert_eq!(
+                    menu_items
+                        .iter()
+                        .filter(|l| l.eq_ignore_ascii_case("Send To…"))
+                        .count(),
+                    1
+                );
                 app.press(Key::Escape, Mods::default());
 
                 app.rt.update(|s, _| {
@@ -1519,20 +1496,16 @@ menus = ["file"]
                 assert!(resize_toast.options.title.contains("quality=90"));
                 assert!(resize_toast.options.title.contains("format=png"));
 
-                app.rt.update(|s, _| open_send_dialog(s));
+                app.rt
+                    .update(|s, _| crate::nearby::open_send_picker_for_selection(s));
                 assert!(app.poll_until(|s| {
-                    matches!(
-                        &s.dialog,
-                        Some(Dialog::SendTo {
-                            loading: false,
-                            targets,
-                            ..
-                        }) if targets.len() == 2
-                    )
+                    s.send_picker
+                        .as_ref()
+                        .is_some_and(|p| !p.plugin_loading && p.plugin_targets.len() == 2)
                 }));
                 let send_paths = vec![app.photo.clone()];
                 app.rt.update(move |s, _| {
-                    s.dialog = None;
+                    s.send_picker = None;
                     send_to_target(
                         s,
                         "quick-share".into(),
@@ -1649,16 +1622,16 @@ menus = ["file"]
 
                     app.rt.update(|s, _| {
                         s.settings = None;
-                        open_send_dialog(s);
+                        crate::nearby::open_send_picker_for_selection(s);
                     });
                     assert!(app.poll_until(|s| {
-                        matches!(&s.dialog, Some(Dialog::SendTo { loading: false, .. }))
+                        s.send_picker.as_ref().is_some_and(|p| !p.plugin_loading)
                     }));
                     let sig = app.capture_and_maybe_save(&format!("send_to_dialog_{theme}"));
                     pair_sigs.entry("send_to").or_default().push(sig);
 
                     app.rt.update(|s, _| {
-                        s.dialog = None;
+                        s.send_picker = None;
                         invoke_by_full_id(s, "image-tools:resize");
                     });
                     assert!(matches!(

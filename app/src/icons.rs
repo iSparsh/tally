@@ -28,7 +28,6 @@ pub fn action(label: &str) -> Option<&'static Icon> {
         "Open Terminal Here" => &lucide::SQUARE_TERMINAL,
         "Scripts…" => &lucide::FILE_CODE,
         "Plugins…" | "Manage Plugins" => &lucide::PLUG,
-        "Send to…" => &lucide::SQUARE_ARROW_OUT_UP_RIGHT,
         "Compress…" => &lucide::ARCHIVE,
         "Extract Here" | "Extract All Here" => &lucide::ARCHIVE_RESTORE,
         "Extract To…" | "Extract All To…" => &lucide::FOLDER_OUTPUT,

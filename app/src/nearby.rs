@@ -82,11 +82,15 @@ impl Default for NearbyState {
 }
 
 pub struct SendPickerState {
+    pub generation: u64,
     pub sources: Vec<PathBuf>,
     pub edit: TextEdit,
     pub selected_key: Option<String>,
     pub seen_categories: Vec<&'static str>,
     pub seen_keys: Vec<String>,
+    pub plugin_loading: bool,
+    pub plugin_targets: Vec<crate::plugins::SendChoice>,
+    pub plugin_errors: Vec<String>,
 }
 
 impl SendPickerState {
@@ -94,11 +98,15 @@ impl SendPickerState {
         let mut edit = TextEdit::new("");
         edit.focused = true;
         Self {
+            generation: crate::services::next_id(),
             sources,
             edit,
             selected_key: None,
             seen_categories: Vec::new(),
             seen_keys: Vec::new(),
+            plugin_loading: false,
+            plugin_targets: Vec::new(),
+            plugin_errors: Vec::new(),
         }
     }
 }
@@ -193,6 +201,12 @@ enum SendTarget {
     CloudRemote(CloudRemote),
     DropboxFolder(PathBuf),
     ServerMount(PathBuf),
+    Plugin {
+        plugin_id: String,
+        target_id: String,
+        label: String,
+        ready: bool,
+    },
 }
 
 struct PickerItem {
@@ -218,9 +232,31 @@ pub fn open_send_picker(s: &mut Ui, sources: Vec<PathBuf>) {
     }
     s.context_menu = None;
     s.palette = None;
-    s.send_picker = Some(SendPickerState::new(sources));
+    let picker = SendPickerState::new(sources);
+    let generation = picker.generation;
+    s.send_picker = Some(picker);
+    let loading_plugins = crate::plugins::fetch_send_targets(s, generation);
+    if let Some(p) = s.send_picker.as_mut() {
+        p.plugin_loading = loading_plugins;
+    }
     sync_send_picker(s);
     refresh(s, false);
+}
+
+pub fn receive_plugin_send_targets(
+    s: &mut Ui,
+    generation: u64,
+    targets: Vec<crate::plugins::SendChoice>,
+    errors: Vec<String>,
+) {
+    if let Some(picker) = s.send_picker.as_mut()
+        && picker.generation == generation
+    {
+        picker.plugin_loading = false;
+        picker.plugin_targets = targets;
+        picker.plugin_errors = errors;
+        sync_send_picker(s);
+    }
 }
 
 fn sync_send_picker(s: &mut Ui) {
@@ -662,6 +698,41 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
         }
     }
 
+    if let Some(picker) = s.send_picker.as_ref() {
+        for choice in &picker.plugin_targets {
+            let detail = if choice.target.detail.is_empty() {
+                if choice.target.ready {
+                    choice.provider_label.clone()
+                } else {
+                    format!("{} · Unavailable", choice.provider_label)
+                }
+            } else if choice.target.ready {
+                format!("{} · {}", choice.provider_label, choice.target.detail)
+            } else {
+                format!(
+                    "{} · {} · Unavailable",
+                    choice.provider_label, choice.target.detail
+                )
+            };
+            if matches_query(&choice.target.label, &detail) {
+                out.push(PickerItem {
+                    key: format!("plugin:{}:{}", choice.plugin_id, choice.target.id),
+                    category: "Plugins",
+                    label: choice.target.label.clone(),
+                    detail,
+                    icon: choice.icon,
+                    muted: !choice.target.ready,
+                    target: SendTarget::Plugin {
+                        plugin_id: choice.plugin_id.clone(),
+                        target_id: choice.target.id.clone(),
+                        label: choice.target.label.clone(),
+                        ready: choice.target.ready,
+                    },
+                });
+            }
+        }
+    }
+
     if let Some(picker) = s.send_picker.as_ref()
         && !picker.seen_keys.is_empty()
     {
@@ -725,6 +796,23 @@ fn dispatch_send(s: &mut Ui, tx: &mut Tx, sources: Vec<PathBuf>, target: SendTar
         }
         SendTarget::ServerMount(dest) => {
             actions::copy_into(s, sources, dest);
+        }
+        SendTarget::Plugin {
+            plugin_id,
+            target_id,
+            label,
+            ready,
+        } => {
+            if !ready {
+                actions::error_with_location(
+                    s,
+                    "Destination unavailable",
+                    format!("{label} is not ready to receive files."),
+                    Some("Send"),
+                );
+                return;
+            }
+            crate::plugins::send_to_target(s, plugin_id, target_id, label, sources);
         }
     }
 }
@@ -837,7 +925,8 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
         .build(k)
         .key(PICKER_INPUT_KEY);
 
-    let scanning = s.nearby.tailscale_loading || s.nearby.localsend_scanning;
+    let scanning =
+        s.nearby.tailscale_loading || s.nearby.localsend_scanning || picker.plugin_loading;
     let refresh_btn = if scanning {
         el().size(28.0, 28.0)
             .center()
@@ -927,6 +1016,12 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
                     .truncate(),
             );
         list = list.child(row_el);
+    }
+
+    for err in &picker.plugin_errors {
+        list = list
+            .child(el().h(4.0))
+            .child(Callout::warning().description(err.clone()).build(k));
     }
 
     if let Some(hint) = tailscale_picker_hint(k, &s.nearby.tailscale, s.nearby.tailscale_loaded) {
@@ -2319,6 +2414,33 @@ mod tests {
                         .as_ref()
                         .and_then(|p| p.selected_key.as_deref()),
                     Some("cloud:Google Drive")
+                );
+
+                let generation = ui.send_picker.as_ref().unwrap().generation;
+                receive_plugin_send_targets(
+                    &mut ui,
+                    generation,
+                    vec![crate::plugins::SendChoice {
+                        plugin_id: "flux".into(),
+                        provider_label: "Flux".into(),
+                        target: tally_core::plugins::SendTarget {
+                            id: "studio".into(),
+                            label: "Studio Box".into(),
+                            detail: "LAN".into(),
+                            icon: None,
+                            ready: true,
+                        },
+                        icon: &lucide::PLUG,
+                    }],
+                    vec!["Wormhole: offline".into()],
+                );
+                let with_plugins = picker_items(&ui, "studio");
+                assert_eq!(with_plugins.len(), 1);
+                assert_eq!(with_plugins[0].category, "Plugins");
+                assert_eq!(with_plugins[0].key, "plugin:flux:studio");
+                assert_eq!(
+                    ui.send_picker.as_ref().unwrap().plugin_errors,
+                    vec!["Wormhole: offline"]
                 );
             },
         );

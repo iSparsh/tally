@@ -535,13 +535,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::PluginInput {
             input, edit, error, ..
         } => plugin_input(s, cx, layer, input, edit, error.as_deref()),
-        DialogState::SendTo {
-            paths,
-            loading,
-            targets,
-            errors,
-            ..
-        } => send_to(s, cx, layer, paths, *loading, targets, errors),
         DialogState::Drop { paths, dest } => {
             let content = body().child(body_text(k, summarize(paths))).child(
                 text(format!("to {}", dest.display()))
@@ -1708,87 +1701,6 @@ fn plugin_input(
             !edit.text.trim().is_empty(),
             crate::plugins::submit_input,
         ))
-        .build(k, layer);
-}
-
-fn send_to(
-    s: &Ui,
-    cx: &mut Cx<Ui>,
-    layer: &mut Vec<El>,
-    paths: &[PathBuf],
-    loading: bool,
-    targets: &[crate::plugins::SendChoice],
-    errors: &[String],
-) {
-    let k = crate::view::kit_for(s, cx);
-    let mut content = body();
-    for message in errors {
-        content = content.child(error_callout(k, message));
-    }
-    if loading {
-        content = content.child(
-            row()
-                .w_full()
-                .h(84.0)
-                .gap(GAP_TIGHT)
-                .items_center()
-                .justify_center()
-                .child(rune_kit::Loader::new().size(16.0).build(k))
-                .child(muted_text(k, "Finding destinations…")),
-        );
-    } else if targets.is_empty() {
-        content = content.child(
-            col()
-                .w_full()
-                .h(84.0)
-                .gap(GAP_TIGHT)
-                .items_center()
-                .justify_center()
-                .child(body_text(k, "No destinations available"))
-                .child(muted_text(k, "Make sure the receiving device is ready.")),
-        );
-    } else {
-        let mut rows = col().w_full().gap(2.0);
-        for choice in targets {
-            let plugin_id = choice.plugin_id.clone();
-            let target_id = choice.target.id.clone();
-            let target_label = choice.target.label.clone();
-            let paths = paths.to_vec();
-            let detail = if choice.target.detail.is_empty() {
-                choice.provider_label.clone()
-            } else {
-                format!("{} · {}", choice.provider_label, choice.target.detail)
-            };
-            let mut item = ListRow::new(choice.target.label.clone())
-                .key(format!("send-{}-{}", choice.plugin_id, choice.target.id))
-                .description(detail)
-                .leading(rune::icon(choice.icon, APP_ICON - 6.0));
-            if choice.target.ready {
-                item = item.on_press(move |s: &mut Ui| {
-                    s.dialog = None;
-                    crate::plugins::send_to_target(
-                        s,
-                        plugin_id.clone(),
-                        target_id.clone(),
-                        target_label.clone(),
-                        paths.clone(),
-                    );
-                });
-            } else {
-                item = item.disabled(true);
-            }
-            rows = rows.child(item.build(k));
-        }
-        content = content.child(
-            rows.scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .max_h(LIST_MAX_HEIGHT),
-        );
-    }
-    base("send-to", "Send to", WIDTH_WIDE)
-        .child(content)
-        .footer(footer(vec![cancel_button(k)]))
         .build(k, layer);
 }
 

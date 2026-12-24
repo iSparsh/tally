@@ -1571,13 +1571,6 @@ pub enum Dialog {
         surface: tally_core::plugins::MenuSurface,
         error: Option<String>,
     },
-    SendTo {
-        generation: u64,
-        paths: Vec<PathBuf>,
-        loading: bool,
-        targets: Vec<crate::plugins::SendChoice>,
-        errors: Vec<String>,
-    },
     Drop {
         paths: Vec<PathBuf>,
         dest: PathBuf,

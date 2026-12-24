@@ -1136,8 +1136,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     s,
                     tally_core::plugins::MenuSurface::File,
                 );
-                let has_send = s.services.plugins().has_send_plugins();
-                if !matched.is_empty() || has_send {
+                if !matched.is_empty() {
                     menu = menu.separator();
                     for action in matched.iter().take(crate::plugins::INLINE_MENU_LIMIT) {
                         let plugin_id = action.plugin_id.clone();
@@ -1163,14 +1162,6 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             |s: &mut Ui| {
                                 s.context_menu = None;
                                 crate::palette::open_plugins(s);
-                            },
-                        ));
-                    }
-                    if has_send {
-                        menu = menu.item(menu_item(k, icons_on, "Send to…").on_select(
-                            |s: &mut Ui| {
-                                s.context_menu = None;
-                                crate::plugins::open_send_dialog(s);
                             },
                         ));
                     }
