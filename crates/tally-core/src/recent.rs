@@ -42,12 +42,32 @@ fn list_items() -> Result<Vec<RecentItem>> {
     }
 }
 
+fn xml_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let valid = |c: char| {
+        matches!(
+            c,
+            '\u{9}'
+                | '\u{A}'
+                | '\u{D}'
+                | '\u{20}'..='\u{D7FF}'
+                | '\u{E000}'..='\u{FFFD}'
+                | '\u{10000}'..='\u{10FFFF}'
+        )
+    };
+    if text.chars().all(valid) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.chars().filter(|&c| valid(c)).collect())
+    }
+}
+
 fn parse(text: &str) -> Result<Vec<RecentItem>> {
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         ..Default::default()
     };
-    let document = roxmltree::Document::parse_with_options(text, options)?;
+    let cleaned = xml_text(text);
+    let document = roxmltree::Document::parse_with_options(&cleaned, options)?;
     let root = document.root_element();
     ensure!(root.has_tag_name("xbel"), "invalid recent files list");
     Ok(root
@@ -164,7 +184,9 @@ fn register(book: &mut BookmarkFile, path: &Path) {
         book.set_mime_type(&uri, &crate::xdg::detect_mime(path));
     }
     book.add_application(&uri, Some(APP), Some("tally %u"));
-    book.set_visited_date_time(&uri, &gio::glib::DateTime::now_utc().unwrap());
+    if let Ok(now) = gio::glib::DateTime::now_utc() {
+        book.set_visited_date_time(&uri, &now);
+    }
 }
 
 pub fn add(path: &Path) -> Result<()> {
@@ -258,6 +280,14 @@ mod tests {
     }
 
     #[test]
+    fn parse_handles_non_xml_characters_written_by_glib() {
+        let text = "<xbel version=\"1.0\"><bookmark href=\"file:///tmp/a\"><title>\u{fffe}Hi</title></bookmark></xbel>";
+        let items = parse(text).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title.as_deref(), Some("Hi"));
+    }
+
+    #[test]
     fn folders_join_recent_entries_once_and_only_when_they_are_folders() {
         let dir = tempfile::tempdir().unwrap();
         let listed = dir.path().join("listed");
@@ -327,5 +357,118 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn parse_and_update_handle_missing_fields_and_arbitrary_bytes() {
+        use tear_pbt::prelude::*;
+
+        const RUNS: usize = 250;
+        const SEED: u64 = 0x7a11_5001;
+        const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbel version="1.0" xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks" xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info">
+  <bookmark href="file:///tmp/one" added="2025-01-01T00:00:00Z" modified="2025-01-01T00:00:00Z" visited="2025-01-01T00:00:00Z">
+    <title>One</title>
+    <info>
+      <metadata owner="http://freedesktop.org">
+        <mime:mime-type type="text/plain"/>
+        <bookmark:applications>
+          <bookmark:application name="Editor" exec="&apos;editor %u&apos;" modified="2025-01-01T00:00:00Z" count="1"/>
+        </bookmark:applications>
+      </metadata>
+    </info>
+  </bookmark>
+</xbel>"#;
+
+        let xbel_fields = gens::tuple((
+            gens::bool(),
+            gens::bool(),
+            gens::bool(),
+            gens::bool(),
+            gens::bool(),
+            gens::string().max_len(24),
+            gens::string().max_len(24),
+        ))
+        .map(
+                |(has_href, has_title, has_visited, has_mime, has_apps, title, visited)| {
+                    let href = if has_href {
+                        r#" href="file:///tmp/a""#
+                    } else {
+                        ""
+                    };
+                    let vis = if has_visited {
+                        format!(r#" visited="{}""#, visited.replace(['"', '<', '&'], ""))
+                    } else {
+                        String::new()
+                    };
+                    let title_el = if has_title {
+                        format!(
+                            "<title>{}</title>",
+                            title.replace(['<', '>', '&'], "")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let mime_el = if has_mime {
+                        r#"<mime:mime-type type="text/plain"/>"#
+                    } else {
+                        ""
+                    };
+                    let apps_el = if has_apps {
+                        r#"<bookmark:applications><bookmark:application name="App" exec="app %u" count="1"/></bookmark:applications>"#
+                    } else {
+                        ""
+                    };
+                    format!(
+                        r#"<xbel version="1.0" xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks" xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info"><bookmark{href}{vis}>{title_el}<info><metadata owner="http://freedesktop.org">{mime_el}{apps_el}</metadata></info></bookmark></xbel>"#
+                    )
+                    .into_bytes()
+                },
+            );
+
+        let mutated = gens::tuple((gens::usize_range(0..=SAMPLE.len()), gens::bytes_len(0..=64)))
+            .map(|(at, patch)| {
+                let mut bytes = SAMPLE.as_bytes().to_vec();
+                let at = at.min(bytes.len());
+                bytes.truncate(at);
+                bytes.extend_from_slice(&patch);
+                bytes
+            });
+
+        let input = gens::frequency([
+            (4, xbel_fields),
+            (3, mutated),
+            (3, gens::bytes_len(0..=256)),
+        ]);
+
+        property(input, |_, bytes| {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let _ = parse(text);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("recently-used.xbel");
+            std::fs::write(&path, &bytes).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let target = dir.path().join("added.txt");
+            let outcome = update(&path, |book| {
+                register(book, &target);
+                Ok(())
+            });
+            match outcome {
+                Ok(()) => {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let items = parse(&text).unwrap();
+                    prop_assert!(items.iter().any(|item| item.href == file_uri(&target)));
+                }
+                Err(_) => {
+                    prop_assert_eq!(std::fs::read(&path).unwrap(), before);
+                }
+            }
+        })
+        .id("fuzz-recent-parse-and-update")
+        .seed(SEED)
+        .runs(RUNS)
+        .failure_dir("none")
+        .check();
     }
 }

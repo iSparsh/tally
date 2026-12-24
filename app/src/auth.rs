@@ -9,7 +9,7 @@ use rune::TextEdit;
 use tally_core::remote::prompt::{self, Cancel, Reply, Request, Save};
 
 use crate::services::{Event, Services};
-use crate::state::{Dialog, Ui};
+use crate::state::{Dialog, Ui, stray};
 
 const TIMEOUT: Duration = Duration::from_secs(100);
 const POLL: Duration = Duration::from_millis(500);
@@ -434,21 +434,21 @@ pub fn choose(s: &mut Ui, index: usize) {
 pub fn user_mut(s: &mut Ui) -> &mut TextEdit {
     match s.dialog.as_mut() {
         Some(Dialog::RemoteAuth { form, .. }) => &mut form.user,
-        _ => unreachable!(),
+        _ => stray(&mut s.stray),
     }
 }
 
 pub fn domain_mut(s: &mut Ui) -> &mut TextEdit {
     match s.dialog.as_mut() {
         Some(Dialog::RemoteAuth { form, .. }) => &mut form.domain,
-        _ => unreachable!(),
+        _ => stray(&mut s.stray),
     }
 }
 
 pub fn password_mut(s: &mut Ui) -> &mut TextEdit {
     match s.dialog.as_mut() {
         Some(Dialog::RemoteAuth { form, .. }) => &mut form.password,
-        _ => unreachable!(),
+        _ => stray(&mut s.stray),
     }
 }
 

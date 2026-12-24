@@ -24,7 +24,15 @@ impl Removal {
 
     fn run(self, error: Option<String>) -> Event {
         match self {
-            Self::Check(drive) if error.is_none() => {
+            Self::Check(drive) => {
+                if let Some(reason) = error {
+                    return Event::DriveDone {
+                        device: drive.device,
+                        name: drive.name,
+                        action: DriveAction::Eject,
+                        result: Err(reason),
+                    };
+                }
                 if let Err(reason) = guarded(|| drive.plan(mounts::Removal::Eject))
                     .and_then(|plan| plan.map_err(|e| e.to_string()))
                 {
@@ -41,12 +49,6 @@ impl Removal {
                 let result = perform(error, || tally_core::remote::unmount(&uri));
                 Event::DisconnectDone { uri, result }
             }
-            Self::Check(drive) => Event::DriveDone {
-                device: drive.device,
-                name: drive.name,
-                action: DriveAction::Eject,
-                result: Err(error.unwrap()),
-            },
             Self::Drive(drive, action) => {
                 let result = perform(error, || {
                     match action {

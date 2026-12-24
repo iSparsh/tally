@@ -89,6 +89,9 @@ regex = "1"
 debug = false
 opt-level = 2
 
+[profile.dev.package.fff-search]
+debug-assertions = false
+
 [profile.fuzz]
 inherits = "dev"
 debug-assertions = false

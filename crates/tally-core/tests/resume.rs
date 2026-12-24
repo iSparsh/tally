@@ -1,4 +1,5 @@
 mod own_home;
+mod record;
 
 use std::fs;
 use std::os::unix::fs::{FileExt, PermissionsExt};
@@ -106,20 +107,20 @@ fn pausing_after(bytes: u64, task: &Task, records: &Path) -> OpContext {
     }
 }
 
-fn rewrite(records: &Path, change: impl Fn(String) -> String) {
+fn rewrite(records: &Path, change: impl Fn(&mut Vec<String>)) {
     for record in fs::read_dir(records).unwrap() {
         let path = record.unwrap().path();
-        let text = fs::read_to_string(&path).unwrap();
-        fs::write(&path, change(text)).unwrap();
+        let mut lines = record::lines(&fs::read_to_string(&path).unwrap());
+        change(&mut lines);
+        fs::write(&path, record::checked(&lines)).unwrap();
     }
 }
 
 fn as_if_the_source_were_old(records: &Path) {
-    rewrite(records, |text| {
-        let (header, steps) = text.split_once('\n').unwrap();
-        let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+    rewrite(records, |lines| {
+        let mut header: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
         header["started"] = (header["started"].as_u64().unwrap() + AGE).into();
-        format!("{header}\n{steps}")
+        lines[0] = header.to_string();
     });
 }
 
@@ -147,7 +148,11 @@ fn meddle(how: Meddling, source: &Path, folder: &Path, records: &Path) {
         Meddling::Reboot => {
             let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
             let boot = serde_json::to_string(&boot).unwrap();
-            rewrite(records, |text| text.replace(&boot, "\"another\""));
+            rewrite(records, |lines| {
+                for line in lines {
+                    *line = line.replace(&boot, "\"another\"");
+                }
+            });
         }
         Meddling::Truncate(amount) => {
             if let Some(staged) = staged {

@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const MAX_LINE_BYTES: usize = 1 << 20;
+const MESSAGE_LIMIT: u64 = 64 << 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -105,7 +105,7 @@ pub fn read_line(stream: &UnixStream) -> Result<Request> {
         }
         let end = chunk.iter().position(|byte| *byte == b'\n');
         let take = end.map_or(chunk.len(), |at| at + 1);
-        if bytes.len() + take > MAX_LINE_BYTES {
+        if bytes.len() + take > MESSAGE_LIMIT as usize {
             bail!("request is too large");
         }
         bytes.extend_from_slice(&chunk[..take]);
@@ -147,7 +147,7 @@ mod tests {
         let (mut left, right) = UnixStream::pair().unwrap();
         let writer = std::thread::spawn(move || {
             let chunk = vec![b'a'; 4096];
-            let total = (1 << 20) + 8192;
+            let total = (MESSAGE_LIMIT as usize) + 8192;
             let mut written = 0;
             while written < total {
                 let take = chunk.len().min(total - written);

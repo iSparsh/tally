@@ -751,7 +751,10 @@ fn image_view(
         .key("glance-image")
         .pixels_fit(shown.pixels(), SurfaceFit::Fit);
     Preview::new(
-        |s: &mut Ui| &mut s.glance.as_mut().unwrap().zoom,
+        |s: &mut Ui| match s.glance.as_mut() {
+            Some(glance) => &mut glance.zoom,
+            None => &mut s.stray_zoom,
+        },
         size,
         body,
     )

@@ -63,11 +63,15 @@ impl Rgba {
     ) -> Result<Rgba> {
         let fits = (1..=max_px).contains(&width) && (1..=max_px).contains(&height);
         let frames = delays_ms.len().max(1) as u64;
-        let frame_bytes = u64::from(width) * u64::from(height) * 4;
-        let total = frame_bytes * frames;
+        let total = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))
+            .and_then(|frame| frame.checked_mul(frames));
         let within = delays_ms.len() <= ANIMATION_MAX_FRAMES
-            && (frames == 1 || total <= ANIMATION_MAX_BYTES as u64);
-        if !fits || !within || pixels.len() as u64 != total {
+            && total.is_some_and(|total| {
+                (frames == 1 || total <= ANIMATION_MAX_BYTES as u64) && pixels.len() as u64 == total
+            });
+        if !fits || !within {
             bail!("the decoded image has the wrong size");
         }
         Ok(Rgba {
@@ -296,6 +300,7 @@ struct RulesetAttr {
     scoped: u64,
 }
 
+#[cfg_attr(not(test), expect(unsafe_code))]
 pub fn lockdown() -> Result<bool> {
     rustix::thread::set_no_new_privs(true)?;
     let abi = unsafe {
@@ -408,6 +413,8 @@ mod tests {
         let mut lying = Rgba::new(1, 1, vec![0; 4], 4).unwrap().encode();
         lying[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Rgba::decode(lying, 4).is_err());
+        assert!(Rgba::animated(u32::MAX, u32::MAX, Vec::new(), Vec::new(), 0).is_err());
+        assert!(Rgba::animated(u32::MAX, u32::MAX, Vec::new(), Vec::new(), u32::MAX).is_err());
     }
 
     #[test]
@@ -449,5 +456,41 @@ mod tests {
         let input = File::open(png(dir.path(), 4, 4)).unwrap();
         let error = run_program(&helper, Job::Size, input).unwrap_err();
         assert_eq!(error.to_string(), "/");
+    }
+
+    #[test]
+    fn rgba_wire_decode_handles_arbitrary_and_mutated_bytes() {
+        use tear_pbt::prelude::*;
+
+        const RUNS: usize = 300;
+        const SEED: u64 = 0x7a11_5004;
+
+        let valid = Rgba::animated(2, 2, vec![7; 32], vec![20, 40], 16)
+            .unwrap()
+            .encode();
+        let mutated = gens::tuple((gens::usize_range(0..=valid.len()), gens::bytes_len(0..=32)))
+            .map(move |(cut, patch)| {
+                let mut bytes = valid.clone();
+                bytes.truncate(cut.min(bytes.len()));
+                bytes.extend_from_slice(&patch);
+                bytes
+            });
+        let payload = gens::frequency([(3, mutated), (3, gens::bytes_len(0..=256))]);
+        let max_px = gens::constant_from([0u32, 1, 16, 256, u32::MAX]);
+
+        property((payload, max_px), |_, (bytes, max_px)| {
+            if let Ok(rgba) = Rgba::decode(bytes, max_px) {
+                prop_assert!(rgba.width >= 1 && rgba.width <= max_px);
+                prop_assert!(rgba.height >= 1 && rgba.height <= max_px);
+                prop_assert_eq!(rgba.pixels.len(), rgba.frame_bytes() * rgba.frame_count());
+                let again = Rgba::decode(rgba.clone().encode(), max_px).unwrap();
+                prop_assert_eq!(again, rgba);
+            }
+        })
+        .id("fuzz-worker-rgba-wire-decode")
+        .seed(SEED)
+        .runs(RUNS)
+        .failure_dir("none")
+        .check();
     }
 }

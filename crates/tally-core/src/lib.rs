@@ -1,3 +1,16 @@
+#![cfg_attr(not(test), deny(unsafe_code))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::unreachable,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 pub mod agent;
 pub mod archive;
 pub mod arrange;

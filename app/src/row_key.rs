@@ -30,11 +30,13 @@ impl RowKey {
 
     pub fn indexed(kind: char, index: usize) -> Self {
         let mut row = Self::EMPTY;
+        #[expect(clippy::expect_used)]
         write!(row, "{kind}{index}").expect("an index fits a row key");
         row
     }
 
     pub fn as_str(&self) -> &str {
+        #[expect(clippy::expect_used)]
         std::str::from_utf8(&self.bytes[..self.len]).expect("row keys are text")
     }
 }

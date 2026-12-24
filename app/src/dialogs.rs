@@ -14,7 +14,7 @@ use tally_core::operations::ConflictChoice;
 use tally_core::xdg::AppEntry;
 
 use crate::actions;
-use crate::state::{Dialog as DialogState, Ui};
+use crate::state::{Dialog as DialogState, Ui, stray};
 
 const WIDTH_NARROW: f32 = 400.0;
 const WIDTH_WIDE: f32 = 520.0;
@@ -259,7 +259,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::Password { edit, .. }) => edit,
-                    _ => unreachable!(),
+                    _ => stray(&mut s.stray),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_archive_password(s))
                 .build(k);
@@ -1025,7 +1025,7 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .autofocus()
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::BatchRename { find, .. }) => find,
-                    _ => unreachable!(),
+                    _ => stray(&mut s.stray),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_batch_rename(s))
                 .build(k),
@@ -1035,7 +1035,7 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .label("Replace with")
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::BatchRename { replace, .. }) => replace,
-                    _ => unreachable!(),
+                    _ => stray(&mut s.stray),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_batch_rename(s))
                 .build(k),
@@ -1113,7 +1113,7 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .select_all_on_focus(true)
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::Compress { name, .. }) => name,
-                    _ => unreachable!(),
+                    _ => stray(&mut s.stray),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_compress(s))
                 .build(k),
@@ -1179,7 +1179,7 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .placeholder("Password (optional)")
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::Compress { password, .. }) => password,
-                    _ => unreachable!(),
+                    _ => stray(&mut s.stray),
                 })
                 .on_submit(|s: &mut Ui, _| actions::confirm_compress(s))
                 .build(k),
@@ -1216,7 +1216,7 @@ fn extract_to(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         .select_all_on_focus(true)
         .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
             Some(DialogState::ExtractTo { path, .. }) => path,
-            _ => unreachable!(),
+            _ => stray(&mut s.stray),
         })
         .on_submit(|s: &mut Ui, _| actions::confirm_extract_to(s))
         .build(k);
@@ -1247,7 +1247,7 @@ fn unlock(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             .invalid(error.is_some())
             .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                 Some(DialogState::Unlock { edit, .. }) => edit,
-                _ => unreachable!(),
+                _ => stray(&mut s.stray),
             })
             .on_submit(|s: &mut Ui, _| actions::confirm_unlock(s))
             .build(k),

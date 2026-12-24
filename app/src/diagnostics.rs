@@ -359,6 +359,7 @@ struct Patterns {
     run_user: Regex,
 }
 
+#[expect(clippy::unwrap_used)]
 fn patterns() -> &'static Patterns {
     static PATTERNS: OnceLock<Patterns> = OnceLock::new();
     PATTERNS.get_or_init(|| Patterns {

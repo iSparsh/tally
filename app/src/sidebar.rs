@@ -153,12 +153,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     ));
     sidebar = sidebar.child(spring_section(s, "places", places, k));
 
-    if config.appearance.sidebar_tree
-        && let Some(_tree) = &s.folder_tree
-    {
+    if config.appearance.sidebar_tree && s.folder_tree_ready {
         let tree_el = Tree::new(
-            |s: &Ui| s.folder_tree.as_ref().expect("tree"),
-            |s: &mut Ui| s.folder_tree.as_mut().expect("tree"),
+            |s: &Ui| &s.folder_tree,
+            |s: &mut Ui| &mut s.folder_tree,
             |n: &FileNode<()>| n.label(),
         )
         .row(TreeItem::file)
