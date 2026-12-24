@@ -19,6 +19,8 @@ use tear_pbt::prelude::*;
 use crate::services::{AppCommand, PortalRequest};
 use crate::state::Ui;
 
+mod moving;
+
 const PAINT_CHECK: &str = "clean span ";
 const SEALED: &str = "TALLY_FUZZ_SEALED";
 const TRACE: &str = "TALLY_FUZZ_TRACE";
