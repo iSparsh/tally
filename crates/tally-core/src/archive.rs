@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -513,8 +514,12 @@ pub fn find_member<'a>(catalog: &'a Catalog, inner: &[String], name: &str) -> Op
 }
 
 fn safe_relative(name: &str) -> Result<PathBuf> {
+    safe_relative_path(Path::new(name))
+}
+
+fn safe_relative_path(path: &Path) -> Result<PathBuf> {
     let mut out = PathBuf::new();
-    for component in Path::new(name).components() {
+    for component in path.components() {
         match component {
             Component::Normal(p) => out.push(p),
             Component::CurDir => {}
@@ -1022,8 +1027,8 @@ impl<'a> Extractor<'a> {
         self.links.push((relative, target));
     }
 
-    fn hardlink(&mut self, relative: &Path, target: &str) -> Result<()> {
-        let source_relative = safe_relative(target)?;
+    fn hardlink(&mut self, relative: &Path, target: &Path) -> Result<()> {
+        let source_relative = safe_relative_path(target)?;
         if !self.written.contains(&source_relative) {
             bail!("the archive links to a file it does not contain");
         }
@@ -1148,7 +1153,7 @@ fn extract_zip(
             (&mut entry)
                 .take(LINK_TARGET_MAX)
                 .read_to_end(&mut target)?;
-            let target = PathBuf::from(String::from_utf8_lossy(&target).into_owned());
+            let target = PathBuf::from(std::ffi::OsString::from_vec(target));
             x.symlink(relative, target);
             continue;
         }
@@ -1186,11 +1191,12 @@ fn extract_tar(
             break;
         }
         let mut entry = entry?;
-        let raw = entry.path()?.to_string_lossy().into_owned();
+        let raw_path = entry.path()?.into_owned();
+        let raw = raw_path.to_string_lossy();
         if !selected.contains(&normalize_member(&raw)) {
             continue;
         }
-        let relative = safe_relative(&raw)?;
+        let relative = safe_relative_path(&raw_path)?;
         if relative.as_os_str().is_empty() {
             continue;
         }
@@ -1222,7 +1228,7 @@ fn extract_tar(
                 None => x.fail(&relative, "the link has no target"),
             }
         } else if kind.is_hard_link() {
-            let target = entry.link_name()?.map(|t| t.to_string_lossy().into_owned());
+            let target = entry.link_name()?.map(|t| t.into_owned());
             let linked = match target {
                 Some(target) => x.hardlink(&relative, &target),
                 None => Err(anyhow::anyhow!("the link has no target")),
