@@ -622,6 +622,9 @@ fn handle_event(
         crate::services::Event::FoldersProbed { folders, skipped } => {
             crate::tabs::open_folders(s, folders, skipped)
         }
+        crate::services::Event::Unfinished(record) if record.paused && record.plan.pausable() => {
+            actions::resume(s, record)
+        }
         crate::services::Event::Unfinished(record) => s.unfinished.push(record),
         crate::services::Event::Op { id, event } => match event {
             OpEvent::Adopted { job, answer } => {

@@ -50,7 +50,7 @@ impl Services {
     }
 }
 
-fn hold() -> zbus::Result<OwnedFd> {
+pub fn hold() -> zbus::Result<OwnedFd> {
     let bus = Connection::system()?;
     let held: zbus::zvariant::OwnedFd =
         Proxy::new(&bus, NAME, PATH, MANAGER)?.call("Inhibit", &(WHAT, WHO, WHY, MODE))?;

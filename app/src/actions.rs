@@ -863,6 +863,28 @@ pub fn request_quit(ui: &mut Ui, tx: &mut rune::Tx) {
     }
 }
 
+pub fn resume(ui: &mut Ui, record: tally_core::journal::Unfinished) {
+    match record.resume() {
+        Ok((plan, journal)) => {
+            let label = kind_label(plan.kind);
+            if let Some(operation) = Operation::from_plan(plan) {
+                let id = ui.services.submit_with(ui.id, operation, Some(journal));
+                track_job(ui, id, label);
+            }
+        }
+        Err(error) => tracing::warn!("continuing an operation: {error:#}"),
+    }
+}
+
+pub fn dismiss_unfinished(ui: &mut Ui, index: usize) {
+    let record = ui.unfinished.remove(index);
+    ui.services.background(move || {
+        if let Err(error) = record.dismiss() {
+            tracing::warn!("{error:#}");
+        }
+    });
+}
+
 pub fn run_plan(ui: &mut Ui, plan: tally_core::journal::Plan) {
     let label = kind_label(plan.kind);
     if let Some(operation) = Operation::from_plan(plan) {

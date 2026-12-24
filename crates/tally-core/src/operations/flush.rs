@@ -134,6 +134,13 @@ pub struct SteadyWriter {
 }
 
 impl SteadyWriter {
+    pub fn from(start: u64) -> Self {
+        Self {
+            settled: start,
+            started: start,
+        }
+    }
+
     pub fn wrote(&mut self, file: &File, end: u64) -> io::Result<()> {
         if end - self.started < WRITE_WINDOW {
             return Ok(());

@@ -47,3 +47,7 @@ tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "ddecb8dcef31f320f
 [[test]]
 name = "interrupted"
 harness = false
+
+[[test]]
+name = "handover"
+harness = false

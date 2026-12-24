@@ -10,6 +10,8 @@ pub struct OpControl {
     pub(super) window: u64,
     pub cancel: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
+    pub(super) suspended: Arc<AtomicBool>,
+    pub(super) apart: Arc<AtomicBool>,
     stop: (Sender<()>, crossbeam_channel::Receiver<()>),
 }
 
@@ -21,6 +23,8 @@ impl OpControl {
             window,
             cancel: Arc::default(),
             paused: Arc::default(),
+            suspended: Arc::default(),
+            apart: Arc::default(),
             stop: crossbeam_channel::bounded(1),
         }
     }
@@ -31,11 +35,32 @@ impl OpControl {
         operations::control_changed();
     }
 
+    fn pausable(&self) -> bool {
+        self.scope
+            .as_ref()
+            .and_then(|operation| operation.plan())
+            .is_some_and(|plan| plan.pausable())
+    }
+
+    fn put_down(&self) {
+        if !self.pausable() {
+            self.paused.store(false, Ordering::Release);
+            return self.cancel();
+        }
+        self.suspended.store(true, Ordering::Release);
+        let _ = self.stop.0.try_send(());
+        operations::control_changed();
+    }
+
+    fn stopping(&self) -> bool {
+        self.cancel.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire)
+    }
+
     pub(super) fn answer(
         &self,
         answers: &crossbeam_channel::Receiver<ConflictChoice>,
     ) -> ConflictChoice {
-        if !self.cancel.load(Ordering::Acquire) {
+        if !self.stopping() {
             crossbeam_channel::select! {
                 recv(answers) -> choice => if let Ok(choice) = choice {
                     return choice;
@@ -43,7 +68,9 @@ impl OpControl {
                 recv(self.stop.1) -> _ => (),
             }
         }
-        self.cancel.store(true, Ordering::Release);
+        if !self.suspended.load(Ordering::Acquire) {
+            self.cancel.store(true, Ordering::Release);
+        }
         ConflictChoice::Skip
     }
 }
@@ -114,21 +141,6 @@ pub(super) fn open_journal(plan: Option<&Plan>) -> Option<Journal> {
     }
 }
 
-pub(super) fn left_over(plan: Option<&Plan>, report: &OpReport) -> Option<Plan> {
-    let plan = plan.filter(|plan| plan.kind.repeatable())?;
-    let failed: HashSet<&PathBuf> = report.failed.iter().map(|(path, _)| path).collect();
-    let items: Vec<PathBuf> = plan
-        .items
-        .iter()
-        .filter(|item| failed.contains(item) || report.untried.contains(item))
-        .cloned()
-        .collect();
-    (!items.is_empty()).then(|| Plan {
-        items,
-        ..plan.clone()
-    })
-}
-
 impl Services {
     pub fn working(&self) -> bool {
         !self.op_controls.lock().is_empty()
@@ -141,11 +153,21 @@ impl Services {
             .any(|control| control.window == window)
     }
 
-    pub fn cancel_all(&self) {
+    pub fn put_down_all(&self) {
         for control in self.op_controls.lock().values() {
-            control.paused.store(false, Ordering::Release);
-            control.cancel();
+            control.put_down();
         }
+    }
+
+    pub fn all_pausable(&self) -> bool {
+        self.op_controls.lock().values().all(OpControl::pausable)
+    }
+
+    pub fn all_apart(&self) -> bool {
+        self.op_controls
+            .lock()
+            .values()
+            .all(|control| control.apart.load(Ordering::Acquire))
     }
 
     pub(super) fn tell(&self, window: u64, id: u64, event: OpEvent) {
@@ -213,11 +235,17 @@ impl Services {
     pub fn find_unfinished(&self) {
         let services = self.shared();
         self.background(move || {
-            for record in journal::unfinished() {
+            journal::take_over();
+            for mut record in journal::unfinished() {
                 if !record.reachable() {
                     continue;
                 }
-                if let Err(error) = record.clean() {
+                let tidied = if record.plan.pausable() {
+                    record.tidy()
+                } else {
+                    record.clean()
+                };
+                if let Err(error) = tidied {
                     tracing::warn!("{error:#}");
                     continue;
                 }
@@ -225,7 +253,9 @@ impl Services {
                     || record.plan.kind == Kind::History
                     || (record.plan.kind.repeatable() && record.plan.items.is_empty())
                 {
-                    record.forget();
+                    if let Err(error) = record.dismiss() {
+                        tracing::warn!("{error:#}");
+                    }
                     continue;
                 }
                 let Some(window) = services.main_window() else {

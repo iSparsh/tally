@@ -2,7 +2,7 @@ mod flush;
 mod target;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -13,9 +13,10 @@ pub use target::DeleteTarget;
 
 use anyhow::{Context, Result, bail};
 use gio::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::entry::format_size;
-use crate::journal::{Journal, REPLACED_NAME, STAGE_PREFIX, STAGED_ITEM};
+use crate::journal::{Earlier, Journal, REPLACED_NAME, STAGE_PREFIX, STAGED_ITEM, Trust};
 use crate::trash::{self, TrashItem};
 use flush::{SteadyWriter, Unflushed};
 
@@ -28,6 +29,8 @@ const ZFS: u64 = 0x2FC1_2FC1;
 const SHARES_OR_SHRINKS: [u64; 5] = [BTRFS, XFS, F2FS, BCACHEFS, ZFS];
 const FAT: u64 = 0x4D44;
 const FAT_FILE_LIMIT: u64 = u32::MAX as u64;
+const COMPARE_CHUNK: usize = 1024 * 1024;
+const TRUST_MARGIN: u64 = 2;
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
 const CONTROL_RECHECK: Duration = Duration::from_secs(1);
 const GIO_CAN_WRITE: &str = "access::can-write";
@@ -36,7 +39,7 @@ const GIO_DIRECTORY_ATTRIBUTES: &str = "unix::mode,time::modified,time::modified
 const COPY_IDENTITY_ATTRIBUTES: &str =
     "standard::type,standard::size,time::modified,time::modified-usec,id::file,etag::value";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConflictChoice {
     Replace,
     Skip,
@@ -44,9 +47,11 @@ pub enum ConflictChoice {
     Merge,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conflict {
+    #[serde(with = "written")]
     pub source: PathBuf,
+    #[serde(with = "written")]
     pub destination: PathBuf,
     pub is_dir: bool,
     pub top_level: bool,
@@ -55,9 +60,10 @@ pub struct Conflict {
 pub type ProgressFn = Arc<dyn Fn(Progress) + Send + Sync>;
 pub type ConflictFn = Arc<dyn Fn(&Conflict) -> ConflictChoice + Send + Sync>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Progress {
     pub operation: String,
+    #[serde(with = "written")]
     pub current: PathBuf,
     pub done_items: u64,
     pub total_items: u64,
@@ -69,6 +75,7 @@ pub struct Progress {
 pub struct OpContext {
     pub cancel: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
+    pub suspended: Arc<AtomicBool>,
     pub progress: Option<ProgressFn>,
     pub conflict: Option<ConflictFn>,
     pub journal: Option<Journal>,
@@ -79,6 +86,7 @@ impl Default for OpContext {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
+            suspended: Arc::new(AtomicBool::new(false)),
             progress: None,
             conflict: None,
             journal: None,
@@ -103,10 +111,14 @@ impl OpContext {
         self.paused.load(Ordering::Relaxed)
     }
 
+    pub fn suspended(&self) -> bool {
+        self.suspended.load(Ordering::Relaxed)
+    }
+
     pub fn wait_here(&self) -> bool {
         if self.paused() {
             let mut held = CONTROL.lock().unwrap_or_else(PoisonError::into_inner);
-            while self.paused() && !self.cancelled() {
+            while self.paused() && !self.cancelled() && !self.suspended() {
                 held = CONTROLLED
                     .wait_timeout(held, CONTROL_RECHECK)
                     .unwrap_or_else(PoisonError::into_inner)
@@ -114,6 +126,16 @@ impl OpContext {
             }
         }
         !self.cancelled()
+    }
+
+    pub(crate) fn follow_control(&self, mut changed: impl FnMut() -> bool) {
+        let mut held = CONTROL.lock().unwrap_or_else(PoisonError::into_inner);
+        while changed() {
+            held = CONTROLLED
+                .wait_timeout(held, CONTROL_RECHECK)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 
     pub(crate) fn stage(&self, parent: &Path, prefix: &str) -> io::Result<PathBuf> {
@@ -151,7 +173,7 @@ impl OpContext {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 enum NodeKind {
     File,
@@ -160,20 +182,21 @@ enum NodeKind {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct TreeStamp {
     digest: [u8; 16],
     sum: u64,
     count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum DestinationIdentity {
     Local {
         device: u64,
         kind: NodeKind,
         size: u64,
         modified: Option<std::time::SystemTime>,
+        #[serde(with = "written")]
         link: Option<PathBuf>,
         tree: Option<TreeStamp>,
     },
@@ -187,9 +210,84 @@ enum DestinationIdentity {
     Unknown,
 }
 
-#[derive(Clone, Debug)]
+pub(crate) mod written {
+    use super::PathBuf;
+    use crate::journal::{decode, encode};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub trait Written: Sized {
+        type Text: Serialize + for<'de> Deserialize<'de>;
+        fn text(&self) -> Self::Text;
+        fn read(text: Self::Text) -> Self;
+    }
+
+    impl Written for PathBuf {
+        type Text = String;
+        fn text(&self) -> String {
+            encode(self)
+        }
+        fn read(text: String) -> Self {
+            decode(&text)
+        }
+    }
+
+    impl Written for String {
+        type Text = String;
+        fn text(&self) -> String {
+            self.clone()
+        }
+        fn read(text: String) -> Self {
+            text
+        }
+    }
+
+    impl<A: Written, B: Written> Written for (A, B) {
+        type Text = (A::Text, B::Text);
+        fn text(&self) -> Self::Text {
+            (self.0.text(), self.1.text())
+        }
+        fn read((first, second): Self::Text) -> Self {
+            (A::read(first), B::read(second))
+        }
+    }
+
+    impl<T: Written> Written for Vec<T> {
+        type Text = Vec<T::Text>;
+        fn text(&self) -> Self::Text {
+            self.iter().map(T::text).collect()
+        }
+        fn read(text: Self::Text) -> Self {
+            text.into_iter().map(T::read).collect()
+        }
+    }
+
+    impl Written for Option<PathBuf> {
+        type Text = Option<Vec<u8>>;
+        fn text(&self) -> Self::Text {
+            use std::os::unix::ffi::OsStrExt;
+            self.as_ref()
+                .map(|path| path.as_os_str().as_bytes().to_vec())
+        }
+        fn read(text: Self::Text) -> Self {
+            use std::os::unix::ffi::OsStringExt;
+            text.map(|bytes| std::ffi::OsString::from_vec(bytes).into())
+        }
+    }
+
+    pub fn serialize<T: Written, S: Serializer>(path: &T, to: S) -> Result<S::Ok, S::Error> {
+        path.text().serialize(to)
+    }
+
+    pub fn deserialize<'de, T: Written, D: Deserializer<'de>>(from: D) -> Result<T, D::Error> {
+        T::Text::deserialize(from).map(T::read)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CopyRecord {
+    #[serde(with = "written")]
     pub source: PathBuf,
+    #[serde(with = "written")]
     pub destination: PathBuf,
     identity: DestinationIdentity,
 }
@@ -258,24 +356,31 @@ enum Check {
     Changed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Emptied {
+    #[serde(with = "written")]
     path: PathBuf,
     mode: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct OpReport {
     pub operation: String,
     pub succeeded: usize,
     pub skipped: usize,
+    #[serde(with = "written")]
     pub untried: Vec<PathBuf>,
     pub again: Option<Box<crate::journal::Plan>>,
+    #[serde(with = "written")]
     pub failed: Vec<(PathBuf, String)>,
+    #[serde(with = "written")]
     pub created: Vec<PathBuf>,
+    #[serde(with = "written")]
     pub completed: Vec<(PathBuf, PathBuf)>,
+    #[serde(with = "written")]
     pub moved: Vec<(PathBuf, PathBuf)>,
     pub emptied: Vec<Emptied>,
+    #[serde(with = "written")]
     pub copied: Vec<(PathBuf, PathBuf)>,
     pub receipts: Vec<CopyRecord>,
     pub trashed: Vec<TrashItem>,
@@ -283,12 +388,13 @@ pub struct OpReport {
     pub bytes: u64,
     pub items: u64,
     pub cancelled: bool,
+    pub suspended: bool,
     pub elapsed: Duration,
 }
 
 impl OpReport {
     pub fn ok(&self) -> bool {
-        self.failed.is_empty() && !self.cancelled
+        self.failed.is_empty() && !self.cancelled && !self.suspended
     }
 
     pub fn copy_records(&self) -> Vec<CopyRecord> {
@@ -342,6 +448,7 @@ struct StagedTree {
     originals: Vec<(PathBuf, fs::Metadata, fs::Metadata)>,
     links: HashMap<(u64, u64), PathBuf>,
     ancestors: HashSet<(u64, u64)>,
+    resumed: Option<Trust>,
 }
 
 struct Transfer<'a> {
@@ -352,6 +459,8 @@ struct Transfer<'a> {
     total_items: u64,
     report: OpReport,
     unflushed: Unflushed,
+    earlier: Earlier,
+    published: HashMap<PathBuf, PathBuf>,
 }
 
 fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext) -> OpReport {
@@ -379,6 +488,7 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
                 stored = stored.saturating_add(work.stored);
             }
         }
+        let stored = stored.saturating_sub(job.earlier.stored());
         if let Err(e) = ensure_room(destination, stored) {
             job.report
                 .failed
@@ -399,6 +509,10 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
                 job.report.cancelled = true;
                 break;
             }
+            if ctx.suspended() {
+                job.report.suspended = true;
+                break;
+            }
             let repeats = stops_everything(&e) || !destination.is_dir();
             job.report.failed.push((source.clone(), format!("{e:#}")));
             if repeats {
@@ -417,22 +531,45 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
 
 impl<'a> Transfer<'a> {
     fn new(ctx: &'a OpContext, moving: bool) -> Self {
+        let mut earlier = ctx
+            .journal
+            .as_ref()
+            .map(Journal::earlier)
+            .unwrap_or_default();
+        let mut report = OpReport {
+            operation: if moving { "Move" } else { "Copy" }.into(),
+            ..Default::default()
+        };
+        let mut published = HashMap::new();
+        for record in std::mem::take(&mut earlier.copied) {
+            if !matches!(record.check(), Ok(Check::Intact)) {
+                continue;
+            }
+            let (source, target) = (record.source.clone(), record.destination.clone());
+            published.insert(source.clone(), target.clone());
+            report.copied.push((source, target.clone()));
+            report.created.push(target);
+            report.receipts.push(record);
+        }
+        report.moved = std::mem::take(&mut earlier.moved);
+        report.succeeded = report.copied.len() + report.moved.len();
+        report.items = report.succeeded as u64;
         Self {
             ctx,
             moving,
             refreshed_ftp: HashSet::new(),
             total: 0,
-            total_items: 0,
-            report: OpReport {
-                operation: if moving { "Move" } else { "Copy" }.into(),
-                ..Default::default()
-            },
+            total_items: report.items,
+            report,
             unflushed: Unflushed::default(),
+            earlier,
+            published,
         }
     }
 
     fn check(&self) -> Result<()> {
         anyhow::ensure!(self.ctx.wait_here(), "cancelled");
+        anyhow::ensure!(!self.ctx.suspended(), "paused");
         Ok(())
     }
 
@@ -450,6 +587,9 @@ impl<'a> Transfer<'a> {
 
     fn item(&mut self, source: &Path, wanted: &Path, top: bool, exact: bool) -> Result<()> {
         self.check()?;
+        if self.published.remove(source).is_some() {
+            return Ok(());
+        }
         let meta = source.symlink_metadata()?;
         let parent = wanted.parent().context("missing destination folder")?;
         if meta.is_dir() {
@@ -557,6 +697,7 @@ impl<'a> Transfer<'a> {
                 unchanged(&meta, &source.symlink_metadata()?),
                 "the source changed during the move"
             );
+            self.note_moved(source, &target, replace)?;
             match publish(source, &target, replace) {
                 Ok(()) => true,
                 Err(e) if crosses_devices(&e) => {
@@ -585,10 +726,20 @@ impl<'a> Transfer<'a> {
                 .open(parent)?;
             self.unflushed.begin(&destination)?;
             let careful = self.moving || replace || !self.unflushed.together();
-            let stage = self.ctx.stage(parent, STAGE_PREFIX)?;
+            let (stage, resumed) = match self.earlier.partial(source, parent) {
+                Some((stage, trust)) => (stage, Some(trust)),
+                None => {
+                    let stage = self.ctx.stage(parent, STAGE_PREFIX)?;
+                    self.ctx.note(|journal| journal.holds(&stage, source))?;
+                    (stage, None)
+                }
+            };
             let temp = stage.join(STAGED_ITEM);
             let marker = stage.join(REPLACED_NAME);
-            let mut tree = StagedTree::default();
+            let mut tree = StagedTree {
+                resumed,
+                ..Default::default()
+            };
             let stage_meta = stage.metadata()?;
             tree.ancestors.insert((stage_meta.dev(), stage_meta.ino()));
             let base_items = self.report.items;
@@ -603,6 +754,7 @@ impl<'a> Transfer<'a> {
                 if !self.moving && !replace {
                     let mut copy = CopyRecord::capture(source, &temp);
                     copy.destination.clone_from(&target);
+                    self.ctx.note(|journal| journal.copied(&copy))?;
                     receipt = Some(copy);
                     self.check()?;
                 }
@@ -661,13 +813,17 @@ impl<'a> Transfer<'a> {
             if let Err(e) = result {
                 self.report.items = base_items;
                 self.report.bytes = base_bytes;
+                let resting = self.ctx.suspended() && !self.ctx.cancelled();
+                if resting && self.ctx.journal.is_some() && stage_intact {
+                    return Err(e);
+                }
                 if preserve_stage || !stage_intact {
                     let _ = self.ctx.note(|journal| journal.kept(&stage));
                     return Err(
                         e.context(format!("check the transfer folder at {}", stage.display()))
                     );
                 }
-                if let Err(cleanup) = fs::remove_dir_all(&stage) {
+                if let Err(cleanup) = crate::safe_fs::remove_whole(&stage) {
                     return Err(
                         e.context(format!("could not clean up {}: {cleanup}", stage.display()))
                     );
@@ -739,6 +895,10 @@ impl<'a> Transfer<'a> {
         self.check()?;
         let meta = source.symlink_metadata()?;
         let key = (meta.dev(), meta.ino());
+        let resumed = match tree.resumed {
+            Some(trust) => ready_to_resume(&meta, target)?.then_some(trust),
+            None => None,
+        };
         let copied = if meta.is_symlink() {
             std::os::unix::fs::symlink(fs::read_link(source)?, target)?;
             target.symlink_metadata()?
@@ -754,7 +914,16 @@ impl<'a> Transfer<'a> {
                 if !tree.ancestors.insert(key) {
                     bail!("folder loop at {}", source.display());
                 }
-                fs::create_dir(target)?;
+                if resumed.is_some() {
+                    for staged in fs::read_dir(target)? {
+                        let staged = staged?;
+                        if source.join(staged.file_name()).symlink_metadata().is_err() {
+                            crate::safe_fs::remove_whole(&staged.path())?;
+                        }
+                    }
+                } else {
+                    fs::create_dir(target)?;
+                }
                 for child in fs::read_dir(source)? {
                     let child = child?;
                     self.copy_new(&child.path(), &target.join(child.file_name()), tree)?;
@@ -777,11 +946,23 @@ impl<'a> Transfer<'a> {
                 if !unchanged(&meta, &input.metadata()?) {
                     bail!("source changed during copy");
                 }
-                let mut output = fs::File::create_new(target)?;
+                let mut offset = 0;
+                let mut output = match resumed {
+                    Some(trust) => {
+                        let mut output = fs::File::options().read(true).write(true).open(target)?;
+                        offset = self.kept_bytes(&input, &meta, &output, trust)?;
+                        output.set_len(offset)?;
+                        input.seek(io::SeekFrom::Start(offset))?;
+                        output.seek(io::SeekFrom::Start(offset))?;
+                        self.report.bytes = self.report.bytes.saturating_add(offset);
+                        self.progress(source);
+                        output
+                    }
+                    None => fs::File::create_new(target)?,
+                };
                 ensure_fits(&output, meta.len())?;
                 let sparse = meta.blocks().saturating_mul(512) < meta.len();
-                let mut steady = SteadyWriter::default();
-                let mut offset = 0;
+                let mut steady = SteadyWriter::from(offset);
                 let mut data_end = 0;
                 loop {
                     use rustix::fs::{SeekFrom, seek};
@@ -853,6 +1034,44 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
+    fn note_moved(&self, source: &Path, target: &Path, replace: bool) -> Result<()> {
+        if !replace {
+            self.ctx.note(|journal| journal.moved(source, target))?;
+        }
+        Ok(())
+    }
+
+    fn kept_bytes(
+        &self,
+        input: &fs::File,
+        meta: &fs::Metadata,
+        output: &fs::File,
+        trust: Trust,
+    ) -> Result<u64> {
+        use std::os::unix::fs::FileExt;
+        let staged = output.metadata()?.len();
+        if staged > meta.len() {
+            return Ok(0);
+        }
+        let changed = meta.ctime().max(meta.mtime()).max(0) as u64;
+        if matches!(trust, Trust::Before(started) if changed + TRUST_MARGIN < started) {
+            return Ok(staged);
+        }
+        let (mut from, mut to) = (vec![0; COMPARE_CHUNK], vec![0; COMPARE_CHUNK]);
+        let mut offset = 0;
+        while offset < staged {
+            self.check()?;
+            let size = (staged - offset).min(COMPARE_CHUNK as u64) as usize;
+            input.read_exact_at(&mut from[..size], offset)?;
+            if output.read_exact_at(&mut to[..size], offset).is_err() || from[..size] != to[..size]
+            {
+                break;
+            }
+            offset += size as u64;
+        }
+        Ok(offset)
+    }
+
     fn verify_move(&self, tree: &StagedTree, source: &Path, target: &Path) -> Result<()> {
         for (path, original, copied) in &tree.originals {
             verify_published(path, source, target, copied)?;
@@ -877,6 +1096,21 @@ impl<'a> Transfer<'a> {
             ..Default::default()
         });
     }
+}
+
+fn ready_to_resume(meta: &fs::Metadata, target: &Path) -> Result<bool> {
+    let staged = match target.symlink_metadata() {
+        Ok(staged) => staged,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let same_kind = staged.file_type() == meta.file_type();
+    if same_kind && (meta.is_dir() || meta.is_file() && meta.nlink() == 1 && staged.nlink() == 1) {
+        crate::safe_fs::make_writable(target)?;
+        return Ok(true);
+    }
+    crate::safe_fs::remove_whole(target)?;
+    Ok(false)
 }
 
 fn verify_published(
@@ -1444,7 +1678,7 @@ fn unique_target(wanted: &Path, directory: bool) -> PathBuf {
 pub(crate) struct Work {
     pub bytes: u64,
     pub items: u64,
-    stored: u64,
+    pub stored: u64,
 }
 
 impl Work {

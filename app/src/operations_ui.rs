@@ -35,6 +35,7 @@ const PACE_EVERY: Duration = Duration::from_millis(500);
 const PACE_WEIGHT: f64 = 0.3;
 const PACE_SAMPLES: u32 = 4;
 const STALLED_AFTER: Duration = Duration::from_secs(8);
+const SEE_PROGRESS: &str = "Open Tally to see progress";
 const UNFINISHED_SHOWN: usize = 2;
 const MAX_RUNNING_PERCENT: u8 = 99;
 const MAX_RUNNING_FRACTION: f32 = 0.99;
@@ -584,15 +585,14 @@ pub fn unfinished(s: &Ui, k: &Kit) -> Vec<El> {
             .lead(rune::icon(&lucide::HISTORY, SIDEBAR_ICON_SIZE).color(k.c.warning.icon))
             .on_close(move |s: &mut Ui| {
                 if index < s.unfinished.len() {
-                    s.unfinished.remove(index).forget();
+                    actions::dismiss_unfinished(s, index);
                 }
             });
             if record.plan.kind.repeatable() {
                 toast = toast.action(k, "Continue", true, move |s: &mut Ui, _| {
                     if index < s.unfinished.len() {
                         let record = s.unfinished.remove(index);
-                        actions::run_plan(s, record.plan.clone());
-                        record.forget();
+                        actions::resume(s, record);
                     }
                 });
             }
@@ -628,10 +628,15 @@ pub fn background_notice(s: &Ui) -> Option<(String, String)> {
     let mut running = s.jobs.iter().filter(|job| job.running);
     let first = running.next()?;
     let title = match running.count() {
-        0 => format!("{} in the background", active_verb(&first.label)),
+        0 => return Some(alone_notice(&first.label)),
         more => format!("{} operations in the background", more + 1),
     };
-    Some((title, "Open Tally to see progress".into()))
+    Some((title, SEE_PROGRESS.into()))
+}
+
+pub fn alone_notice(label: &str) -> (String, String) {
+    let title = format!("{} in the background", active_verb(label));
+    (title, SEE_PROGRESS.into())
 }
 
 pub fn question_notice(conflict: &Conflict) -> (String, String) {

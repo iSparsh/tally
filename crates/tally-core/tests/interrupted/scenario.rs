@@ -271,14 +271,17 @@ impl Scenario {
     }
 
     pub fn recover(self) {
-        for record in journal::unfinished() {
-            record.clean().unwrap();
+        for mut record in journal::unfinished() {
+            record.tidy().unwrap();
             if record.closed {
                 record.forget();
                 continue;
             }
-            let ctx = self.answers();
-            let plan = record.plan.clone();
+            let (plan, journal) = record.resume().unwrap();
+            let ctx = OpContext {
+                journal: Some(journal),
+                ..self.answers()
+            };
             let report = match (plan.kind, plan.destination) {
                 (Kind::Copy, Some(folder)) => operations::copy(&plan.items, &folder, &ctx),
                 (Kind::Move, Some(folder)) => operations::move_paths(&plan.items, &folder, &ctx),
@@ -286,7 +289,7 @@ impl Scenario {
                 _ => OpReport::default(),
             };
             assert!(report.failed.is_empty(), "{:?}", report.failed);
-            record.forget();
+            ctx.journal.unwrap().finish();
         }
     }
 }

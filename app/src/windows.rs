@@ -113,7 +113,9 @@ fn step_away(s: &mut Ui) {
     s.away = true;
     s.leaving = None;
     s.services.away.store(true, Ordering::Release);
-    if let Some((title, detail)) = crate::operations_ui::background_notice(s) {
+    if !s.services.all_apart()
+        && let Some((title, detail)) = crate::operations_ui::background_notice(s)
+    {
         s.services.call_back(s.id, title, detail);
     }
 }
@@ -147,9 +149,10 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx) {
     }
     if let Some(other) = s.services.other_window(s.id) {
         hand_over(s, other);
-    } else if s.services.working() {
+    } else if !s.services.all_apart() {
         return;
     }
+    s.services.close_notice();
     s.away = false;
     s.services.away.store(false, Ordering::Release);
     s.services.registry.remove(s.id);

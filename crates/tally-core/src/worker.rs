@@ -180,6 +180,10 @@ pub fn enable(program: impl Into<PathBuf>) {
     let _ = PROGRAM.set(program.into());
 }
 
+pub(crate) fn program() -> Option<&'static Path> {
+    PROGRAM.get().map(PathBuf::as_path)
+}
+
 pub fn limits() -> Limits {
     Limits {
         cpu_seconds: Some(CPU_SECONDS),

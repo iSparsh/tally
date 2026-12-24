@@ -1,8 +1,8 @@
-mod awake;
+pub mod awake;
 mod jobs;
 pub mod listings;
 pub mod newest;
-mod notify;
+pub mod notify;
 mod readers;
 mod remembered;
 mod removal;
@@ -376,6 +376,7 @@ struct OperationRequest {
     window: u64,
     id: u64,
     operation: Arc<Operation>,
+    journal: Option<tally_core::journal::Journal>,
 }
 
 fn stream_search(
@@ -1587,10 +1588,22 @@ impl Services {
     }
 
     pub fn submit_operation(&self, window: u64, operation: Operation) -> u64 {
+        self.submit_with(window, operation, None)
+    }
+
+    pub fn submit_with(
+        &self,
+        window: u64,
+        operation: Operation,
+        journal: Option<tally_core::journal::Journal>,
+    ) -> u64 {
         let pending = self.removals.lock();
         let id = next_id();
         if pending.conflicts(&operation) {
             drop(pending);
+            if let Some(journal) = journal {
+                journal.leave();
+            }
             self.reject_operation(
                 window,
                 id,
@@ -1612,6 +1625,7 @@ impl Services {
             window,
             id,
             operation,
+            journal,
         }));
         drop(pending);
         if let Err(crossbeam_channel::SendError(Work::Files(request))) = result {
@@ -1812,7 +1826,13 @@ impl Services {
         }
     }
 
-    fn execute_operation(&self, window: u64, id: u64, operation: Operation) {
+    fn execute_operation(
+        &self,
+        window: u64,
+        id: u64,
+        operation: Operation,
+        journal: Option<tally_core::journal::Journal>,
+    ) {
         let control = self
             .op_controls
             .lock()
@@ -1860,25 +1880,24 @@ impl Services {
         };
         let plan = operation.plan();
         let mut ctx = OpContext {
-            journal: jobs::open_journal(plan.as_ref()),
+            journal: journal.or_else(|| jobs::open_journal(plan.as_ref())),
             cancel: control.cancel.clone(),
             paused: control.paused.clone(),
+            suspended: control.suspended.clone(),
             progress: Some(tx_progress),
             conflict: Some(tx_conflict),
         };
-        if !ctx.wait_here() {
-            if let Some(journal) = ctx.journal {
-                journal.finish();
+        if !ctx.wait_here() || ctx.suspended() {
+            let report = OpReport {
+                cancelled: ctx.cancelled(),
+                suspended: !ctx.cancelled(),
+                ..Default::default()
+            };
+            if let Some((journal, plan)) = ctx.journal.zip(plan) {
+                journal.conclude(&plan, &report, false);
             }
             self.restore_history(operation);
-            self.finish_operation(
-                window,
-                id,
-                OpReport {
-                    cancelled: true,
-                    ..Default::default()
-                },
-            );
+            self.finish_operation(window, id, report);
             return;
         }
         self.tell(
@@ -1890,10 +1909,18 @@ impl Services {
         );
         let mut history: Option<HistoryAction> = None;
         let mut replayed = None;
+        let mut apart = plan.as_ref().and_then(|plan| {
+            tally_core::background::run(plan, &mut ctx, || {
+                control.apart.store(true, Ordering::Release);
+                self.wake_window(window);
+            })
+        });
         let mut password_prompt: Option<(PathBuf, Option<Vec<String>>, PathBuf)> = None;
         let mut report = match operation {
             Operation::Copy { paths, dest } => {
-                let report = operations::copy(&paths, &dest, &ctx);
+                let report = apart
+                    .take()
+                    .unwrap_or_else(|| operations::copy(&paths, &dest, &ctx));
                 if !report.copied.is_empty() {
                     history = Some(HistoryAction::Copy {
                         copies: report.copy_records(),
@@ -1902,7 +1929,9 @@ impl Services {
                 report
             }
             Operation::Move { paths, dest } => {
-                let report = operations::move_paths(&paths, &dest, &ctx);
+                let report = apart
+                    .take()
+                    .unwrap_or_else(|| operations::move_paths(&paths, &dest, &ctx));
                 if !report.moved.is_empty() || !report.emptied.is_empty() {
                     history = Some(HistoryAction::Move {
                         pairs: report.moved.clone(),
@@ -2126,20 +2155,18 @@ impl Services {
                 },
             );
         }
-        report.again = jobs::left_over(plan.as_ref(), &report).map(Box::new);
-        if let Some(journal) = ctx.journal.take() {
-            let gone = plan
-                .and_then(|plan| plan.destination)
-                .is_some_and(|folder| !operations::is_remote(&folder) && !folder.is_dir());
-            if report.again.is_some() && gone {
-                journal.lost();
-            } else if report.again.is_some() && self.away.load(Ordering::Acquire) {
-                journal.leave();
-            } else {
-                journal.finish();
-            }
+        report.again = plan
+            .as_ref()
+            .and_then(|plan| plan.left_over(&report))
+            .map(Box::new);
+        if let Some((journal, plan)) = ctx.journal.take().zip(plan) {
+            journal.conclude(&plan, &report, self.away.load(Ordering::Acquire));
         }
+        let stopped = control.apart.load(Ordering::Acquire) && !report.failed.is_empty();
         self.finish_operation(window, id, report);
+        if stopped {
+            self.find_unfinished();
+        }
     }
 
     fn finish_operation(&self, window: u64, id: u64, report: OpReport) {

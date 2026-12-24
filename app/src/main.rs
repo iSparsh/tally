@@ -1,4 +1,5 @@
 mod actions;
+mod apart;
 mod auth;
 mod browser;
 mod clipboard;
@@ -51,6 +52,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some(tally_core::worker::FLAG) {
         std::process::exit(tally_core::worker::serve(&args[1..], decoder::decode));
+    }
+    if args.first().map(String::as_str) == Some(tally_core::background::FLAG) {
+        std::process::exit(tally_core::background::serve(&apart::Desktop::default()));
     }
     tally_core::worker::enable(SELF_EXE);
     init_logging();

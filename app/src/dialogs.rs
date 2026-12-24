@@ -295,17 +295,22 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .build(k, layer);
         }
         DialogState::Quit => {
+            let stop = if s.services.all_pausable() {
+                "Pause and Quit"
+            } else {
+                "Stop and Quit"
+            };
             base("quit", "Quit Tally?", WIDTH_WIDE)
                 .child(body().child(body_text(k, "File operations are still running.")))
                 .footer(footer(vec![
                     cancel_button(k),
-                    action_button(k, "Stop and Quit", ButtonVariant::Neutral, true, |s| {
+                    action_button(k, stop, ButtonVariant::Neutral, true, |s| {
                         s.dialog = None;
                         s.leaving = Some(crate::state::Leaving::Stopping {
                             since: std::time::Instant::now(),
                         });
                         s.cancelling_jobs.extend(s.jobs.iter().map(|job| job.id));
-                        s.services.cancel_all();
+                        s.services.put_down_all();
                     }),
                     action_button(
                         k,

@@ -306,9 +306,12 @@ impl Services {
                 window,
                 id,
                 operation,
+                journal,
             }) => {
-                if guarded(|| self.execute_operation(window, id, Arc::unwrap_or_clone(operation)))
-                    .is_err()
+                if guarded(|| {
+                    self.execute_operation(window, id, Arc::unwrap_or_clone(operation), journal)
+                })
+                .is_err()
                 {
                     self.finish_operation(
                         window,

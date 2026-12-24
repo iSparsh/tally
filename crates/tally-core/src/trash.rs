@@ -10,9 +10,10 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use chrono::{Local, TimeZone};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode, percent_decode_str, percent_encode};
+use serde::{Deserialize, Serialize};
 
 use crate::entry::Entry;
-use crate::operations::{CopyRecord, DeleteTarget, OpContext, OpReport, Progress};
+use crate::operations::{CopyRecord, DeleteTarget, OpContext, OpReport, Progress, written};
 use crate::safe_fs::{create_new_private, rename_new};
 
 const FILES_DIR: &str = "files";
@@ -42,10 +43,13 @@ const PATH_ENCODE: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrashItem {
+    #[serde(with = "written")]
     pub trashed_path: PathBuf,
+    #[serde(with = "written")]
     pub info_path: PathBuf,
+    #[serde(with = "written")]
     pub original_path: PathBuf,
     pub deleted_at: Option<SystemTime>,
     pub is_dir: bool,
@@ -54,9 +58,11 @@ pub struct TrashItem {
     pub receipt: Option<CopyRecord>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restored {
+    #[serde(with = "written")]
     pub original: PathBuf,
+    #[serde(with = "written")]
     pub target: PathBuf,
 }
 
