@@ -291,7 +291,6 @@ fn showing_property() {
         },
     )
     .id(SHOWING_NAME)
-    .seed(SEED)
     .runs(SHOW_RUNS)
     .failure_dir("none")
     .check();
@@ -438,7 +437,6 @@ fn work_property() {
         tally_core::archive::cleanup_temp();
     })
     .id(WORK_NAME)
-    .seed(SEED)
     .runs(WORK_RUNS)
     .failure_dir("none")
     .check();
@@ -529,7 +527,6 @@ fn archive_property() {
         no_panics("archive");
     })
     .id(ARCHIVE_NAME)
-    .seed(SEED)
     .runs(ARCHIVE_RUNS)
     .failure_dir("none")
     .check();
@@ -663,7 +660,6 @@ fn wire_property() {
         no_panics("socket");
     })
     .id(IPC_NAME)
-    .seed(SEED)
     .runs(IPC_RUNS)
     .failure_dir("none")
     .check();
@@ -781,7 +777,6 @@ fn media_property(app: &mut App) {
         cx.collect(if choice == 0 { "pipe" } else { "broken" });
     })
     .id(MEDIA_NAME)
-    .seed(SEED)
     .runs(MEDIA_RUNS)
     .failure_dir("none")
     .check();
@@ -838,7 +833,6 @@ fn state_property(app: &mut App) {
         });
     })
     .id(STATE_NAME)
-    .seed(SEED)
     .runs(STATE_RUNS)
     .failure_dir("none")
     .check();
@@ -1047,7 +1041,6 @@ fn external_changes_reach_an_open_folder() {
         });
     })
     .id(WATCH_NAME)
-    .seed(SEED)
     .runs(WATCH_RUNS)
     .failure_dir("none")
     .check();
