@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use tally_core::thumbnails::{IMAGE_MAX_ALLOC, IMAGE_MAX_PIXELS, IMAGE_MAX_SIDE};
-use tally_core::worker::{ANIMATION_MAX_BYTES, ANIMATION_MAX_FRAMES, Rgba};
+use tally_core::worker::{ANIMATION_MAX_BYTES, ANIMATION_MAX_FRAMES, Rgba, decode_builtin};
 
 const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -13,6 +13,15 @@ const WEBP_ANIMATION: &[u8] = b"ANIM";
 const APNG_CONTROL: &[u8] = b"acTL";
 const PNG_DATA: &[u8] = b"IDAT";
 const WEBP_HEADER_SCAN: usize = 256;
+const PLAIN_CODEC_MAGIC: &[&[u8]] = &[
+    b"II*\0",
+    b"MM\0*",
+    b"II+\0",
+    b"MM\0+",
+    b"qoif",
+    b"#?RADIANCE",
+    b"#?RGBE",
+];
 const BOM: char = '\u{feff}';
 const STREAM_OVER: u64 = 64 << 20;
 const MIN_DELAY_MS: u32 = 20;
@@ -71,7 +80,16 @@ fn may_move(bytes: &[u8]) -> bool {
         && find(bytes, APNG_CONTROL).is_some_and(|at| find(bytes, PNG_DATA).is_none_or(|d| at < d))
 }
 
+fn needs_image_crate(bytes: &[u8]) -> bool {
+    PLAIN_CODEC_MAGIC
+        .iter()
+        .any(|magic| bytes.starts_with(magic))
+}
+
 pub fn decode(bytes: &[u8], max_px: u32, animate: bool) -> Result<Rgba> {
+    if needs_image_crate(bytes) {
+        return decode_builtin(bytes, max_px, animate);
+    }
     if looks_like_svg(bytes) {
         let (width, height, pixels) =
             rune::image::svg_rgba(bytes, max_px).map_err(|e| anyhow!("{e}"))?;
@@ -85,7 +103,9 @@ pub fn decode(bytes: &[u8], max_px: u32, animate: bool) -> Result<Rgba> {
     }
     let cache = rune::ImageCache::new(Arc::new(|| {}));
     let image = cache.load_scaled_with_limits(bytes.to_vec(), max_px as f32, 1.0, still_limits());
-    image.wait().map_err(|e| anyhow!("{e}"))?;
+    if let Err(error) = image.wait() {
+        return decode_builtin(bytes, max_px, animate).map_err(|_| anyhow!("{error}"));
+    }
     let (width, height, pixels) = image.to_rgba().context("decoding the image")?;
     Rgba::new(width, height, pixels, max_px)
 }

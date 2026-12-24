@@ -78,7 +78,8 @@ const PANEL_MAX_W: f32 = 440.0;
 const CARD_MARGIN: f32 = 16.0;
 
 const IMAGE_EXT: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "jxl", "svg", "svgz",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "jxl", "heic",
+    "heif", "exr", "qoi", "tga", "hdr", "svg", "svgz",
 ];
 const VIDEO_EXT: &[&str] = &[
     "mp4", "mov", "m4v", "mkv", "webm", "avi", "mpg", "mpeg", "wmv", "flv", "3gp",
