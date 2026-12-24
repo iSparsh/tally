@@ -931,9 +931,30 @@ impl<'a> Extractor<'a> {
         meta: FileMeta,
         entry_cap: u64,
     ) -> Result<EntryOutcome> {
-        if self.has(relative, meta.size) {
-            self.landed(relative, meta.size.unwrap_or_default());
-            return Ok(EntryOutcome::Done);
+        if self.at < self.reached {
+            let existing = self.dest.join(relative);
+            match existing.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    self.fail(relative, e);
+                    return Ok(EntryOutcome::Done);
+                }
+                Ok(found) => {
+                    let same = if found.is_file() && meta.size == Some(found.len()) {
+                        self.reader_matches(&existing, reader, found.len())?
+                    } else {
+                        let mut buffer = vec![0u8; COPY_CHUNK];
+                        while reader.read(&mut buffer)? > 0 {}
+                        false
+                    };
+                    if same {
+                        self.landed(relative, meta.size.unwrap_or_default());
+                    } else {
+                        self.fail(relative, "the extracted file changed");
+                    }
+                    return Ok(EntryOutcome::Done);
+                }
+            }
         }
         let (parent, name) = match self.parent_of(relative) {
             Ok(parts) => parts,
@@ -997,13 +1018,48 @@ impl<'a> Extractor<'a> {
         Ok(EntryOutcome::Done)
     }
 
-    fn has(&self, relative: &Path, size: Option<u64>) -> bool {
-        self.at < self.reached
-            && self
-                .dest
-                .join(relative)
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.is_file() && Some(meta.len()) == size)
+    fn reader_matches(
+        &self,
+        existing: &Path,
+        reader: &mut dyn Read,
+        size: u64,
+    ) -> io::Result<bool> {
+        let mut file = fs::File::open(existing)?;
+        let mut from = vec![0u8; COPY_CHUNK];
+        let mut to = vec![0u8; COPY_CHUNK];
+        let mut total = 0u64;
+        let mut same = true;
+        loop {
+            let got = reader.read(&mut from)?;
+            if got == 0 {
+                break;
+            }
+            total += got as u64;
+            if total > size {
+                same = false;
+            }
+            if same {
+                let mut read = 0;
+                while read < got {
+                    match file.read(&mut to[read..got]) {
+                        Ok(0) => {
+                            same = false;
+                            break;
+                        }
+                        Ok(n) => read += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                if read < got || to[..got] != from[..got] {
+                    same = false;
+                }
+            }
+        }
+        if same && total != size {
+            same = false;
+        }
+        Ok(same)
     }
 
     fn landed(&mut self, relative: &Path, size: u64) {
