@@ -2146,11 +2146,25 @@ pub fn resolve_conflict(ui: &mut Ui, choice: ConflictChoice) {
         Some(Dialog::Conflict { apply_to_all, .. }) => *apply_to_all,
         _ => false,
     };
+    let fits = |conflict: &tally_core::operations::Conflict| match choice {
+        ConflictChoice::Merge => conflict.is_dir,
+        ConflictChoice::Replace => !conflict.is_dir,
+        _ => true,
+    };
     if apply {
         ui.conflict_default = Some(choice);
-    }
-    for (_, _, reply, _) in ui.conflicts.drain(..) {
-        let _ = reply.send(choice);
+        let mut kept = Vec::new();
+        for item in ui.conflicts.drain(..) {
+            if fits(&item.1) {
+                let _ = item.2.send(choice);
+            } else {
+                kept.push(item);
+            }
+        }
+        ui.conflicts = kept;
+    } else if !ui.conflicts.is_empty() {
+        let item = ui.conflicts.remove(0);
+        let _ = item.2.send(choice);
     }
     ui.dialog = None;
 }
