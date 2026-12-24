@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use crossbeam_channel::RecvTimeoutError;
 use serde_json::{Value, json};
 
 use tally_core::agent::{ActionSpec, WindowDef};
@@ -98,6 +99,19 @@ fn serve(mut stream: UnixStream, services: std::sync::Arc<Services>) -> Result<(
     Ok(())
 }
 
+fn wait_reply<T>(
+    rx: &crossbeam_channel::Receiver<T>,
+    limit: Duration,
+    timeout: &str,
+    closed: &str,
+) -> Result<T, String> {
+    match rx.recv_timeout(limit) {
+        Ok(value) => Ok(value),
+        Err(RecvTimeoutError::Timeout) => Err(timeout.into()),
+        Err(RecvTimeoutError::Disconnected) => Err(closed.into()),
+    }
+}
+
 fn dispatch(request: Request, services: &Services) -> Response {
     let id = request.id;
     let result = match request.method.as_str() {
@@ -132,16 +146,24 @@ fn dispatch(request: Request, services: &Services) -> Response {
                         .and_then(Value::as_u64)
                         .or_else(|| services.registry.focused())
                         .unwrap_or(0);
+                    if !services.registry.contains(window) {
+                        return Response::err(id, "no such window");
+                    }
                     let (tx, rx) = crossbeam_channel::bounded(1);
                     services.push_command(AppCommand::SetWindow {
                         window,
                         def,
                         reply: Some(tx),
                     });
-                    match rx.recv_timeout(Duration::from_secs(5)) {
+                    match wait_reply(
+                        &rx,
+                        Duration::from_secs(5),
+                        "the window did not answer",
+                        "the window closed",
+                    ) {
                         Ok(Ok(())) => Ok(json!({ "window": window })),
                         Ok(Err(e)) => Err(e),
-                        Err(_) => Err("the window did not answer".into()),
+                        Err(e) => Err(e),
                     }
                 }
                 Err(e) => Err(format!("invalid window definition: {e}")),
@@ -154,15 +176,23 @@ fn dispatch(request: Request, services: &Services) -> Response {
             };
             match def {
                 Ok(def) => {
+                    if services.registry.ids().is_empty() {
+                        return Response::err(id, "Tally has no window");
+                    }
                     let (tx, rx) = crossbeam_channel::bounded(1);
                     services.push_command(AppCommand::OpenWindow {
                         def,
                         reply: Some(tx),
                     });
-                    match rx.recv_timeout(Duration::from_secs(5)) {
+                    match wait_reply(
+                        &rx,
+                        Duration::from_secs(5),
+                        "Tally did not open a window",
+                        "the window closed",
+                    ) {
                         Ok(Ok(id)) => Ok(json!({ "window": id })),
                         Ok(Err(e)) => Err(e),
-                        Err(_) => Err("Tally did not open a window".into()),
+                        Err(e) => Err(e),
                     }
                 }
                 Err(e) => Err(format!("invalid window definition: {e}")),
@@ -183,13 +213,25 @@ fn dispatch(request: Request, services: &Services) -> Response {
             }
             let (tx, rx) = crossbeam_channel::bounded(1);
             services.push_command(AppCommand::Chooser { request, reply: tx });
-            match rx.recv_timeout(Duration::from_secs(86_400)) {
+            match wait_reply(
+                &rx,
+                Duration::from_secs(86_400),
+                "the chooser did not answer",
+                "the chooser closed",
+            ) {
                 Ok(response) => Ok(serde_json::to_value(response).unwrap_or(Value::Null)),
-                Err(_) => Err("the chooser did not answer".into()),
+                Err(e) => Err(e),
             }
         }
         "window.focus" => {
             let window = request.params.get("window").and_then(Value::as_u64);
+            if let Some(target) = window {
+                if !services.registry.contains(target) {
+                    return Response::err(id, "no such window");
+                }
+            } else if services.registry.ids().is_empty() {
+                return Response::err(id, "Tally has no window");
+            }
             services.push_command(AppCommand::Focus { window });
             Ok(Value::Null)
         }
@@ -201,11 +243,16 @@ fn dispatch(request: Request, services: &Services) -> Response {
                 .unwrap_or_default()
                 .to_string();
             let args = request.params.get("args").cloned().unwrap_or(Value::Null);
-            let window = request
-                .params
-                .get("window")
-                .and_then(Value::as_u64)
-                .or_else(|| services.registry.focused());
+            let requested = request.params.get("window").and_then(Value::as_u64);
+            if let Some(target) = requested
+                && !services.registry.contains(target)
+            {
+                return Response::err(id, "no such window");
+            }
+            if services.registry.ids().is_empty() {
+                return Response::err(id, "Tally has no window");
+            }
+            let window = requested.or_else(|| services.registry.focused());
             let (tx, rx) = crossbeam_channel::bounded(1);
             services.push_command(AppCommand::Action {
                 window,
@@ -213,10 +260,15 @@ fn dispatch(request: Request, services: &Services) -> Response {
                 args,
                 reply: Some(tx),
             });
-            match rx.recv_timeout(Duration::from_secs(10)) {
+            match wait_reply(
+                &rx,
+                Duration::from_secs(10),
+                "the window did not answer",
+                "the window closed",
+            ) {
                 Ok(Ok(value)) => Ok(value),
                 Ok(Err(e)) => Err(e),
-                Err(_) => Err("the window did not answer".into()),
+                Err(e) => Err(e),
             }
         }
         other => Err(format!("unknown method `{other}`")),
