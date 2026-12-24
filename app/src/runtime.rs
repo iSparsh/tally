@@ -424,11 +424,7 @@ fn handle_event(
                             .file(cached, natural, crate::browser::display_scale());
                     for tab in &mut s.tabs {
                         for pane in &mut tab.panes {
-                            if pane
-                                .entries
-                                .find(&path)
-                                .is_some_and(|e| (e.size, e.modified) == stamp)
-                            {
+                            if pane.shows_file(&path, stamp) {
                                 pane.thumbnails.insert(path.clone(), Some(image.clone()));
                             }
                         }
@@ -437,11 +433,7 @@ fn handle_event(
                 Ok(None) | Err(_) => {
                     for tab in &mut s.tabs {
                         for pane in &mut tab.panes {
-                            if pane
-                                .entries
-                                .find(&path)
-                                .is_some_and(|e| (e.size, e.modified) == stamp)
-                            {
+                            if pane.shows_file(&path, stamp) {
                                 pane.thumbnails.insert(path.clone(), None);
                             }
                         }

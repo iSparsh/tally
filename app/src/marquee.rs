@@ -213,7 +213,7 @@ fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
             }
             measure_viewport(tx, &scroll_key);
             let marquee = marquee.clone();
-            if let Some(pane) = s.find_pane_mut(pane_id) {
+            if let Some(pane) = s.find_pane_mut(pane_id).filter(|pane| !pane.single) {
                 select(pane, &marquee, layout);
             }
         }
@@ -243,6 +243,7 @@ fn overlay(s: &Ui, pane_id: u64, k: &Kit) -> El {
         .marquee
         .as_ref()
         .filter(|m| m.pane == pane_id && m.active)
+        .filter(|_| s.find_pane(pane_id).is_some_and(|pane| !pane.single))
         .map(Marquee::rect);
     let Some([x, y, w, h]) = shown else {
         return el().key("marquee-idle");

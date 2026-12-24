@@ -123,6 +123,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     row()
                         .key("location-slot")
                         .grow(1.0)
+                        .shrink()
                         .min_w(0.0)
                         .items_center()
                         .child(location_bar(s, k))
@@ -310,7 +311,12 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
             .build(k)
             .key("location-field")
             .focus_return(crate::state::pane_focus_key(s.pane().id));
-        return el().key("location-edit").grow(1.0).min_w(0.0).child(field);
+        return el()
+            .key("location-edit")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(field.w_full().min_w(0.0));
     }
     if config.general.always_show_full_path {
         let path = s.pane().location.display_path();
@@ -593,7 +599,7 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
             status.push_str(&format!(" · {}", totals.size_label()));
         }
     }
-    if let Some((count, cut)) = crate::clipboard::summary() {
+    if let Some((count, cut)) = crate::clipboard::summary().filter(|_| s.chooser.is_none()) {
         status.push_str(&format!(
             " · {count} {}",
             if cut { "cut" } else { "copied" }
@@ -618,6 +624,7 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
     let free = pane
         .location
         .native_path()
+        .filter(|_| s.chooser.as_ref().is_none_or(|c| c.request.save))
         .and_then(|path| crate::services::FREE_SPACE.get(path))
         .flatten();
     let trailing = free

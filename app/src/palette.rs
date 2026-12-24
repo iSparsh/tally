@@ -200,7 +200,8 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
             score: 3000 - rank as u32,
         });
     }
-    for (rank, location) in locations.into_iter().enumerate() {
+    let offered = locations.into_iter().filter(|location| s.offers(location));
+    for (rank, location) in offered.enumerate() {
         out.push(Match {
             label: location.title(),
             detail: located_at(&location),
@@ -270,7 +271,9 @@ fn folder_matches(s: &Ui, query: &str) -> Vec<Match> {
     let mut candidates: Vec<(String, String, &str, Location)> = Vec::new();
     let recent = s.services.state.lock().recent_decoded(RECENT_FOLDERS);
     for location in recent {
-        candidates.push((location.title(), located_at(&location), "Recent", location));
+        if s.offers(&location) {
+            candidates.push((location.title(), located_at(&location), "Recent", location));
+        }
     }
     for (label, path) in s.places.iter() {
         candidates.push((

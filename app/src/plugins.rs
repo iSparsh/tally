@@ -1626,6 +1626,45 @@ menus = ["file"]
     }
 
     #[test]
+    fn a_plugin_added_while_settings_are_open_takes_typing() {
+        crate::isolated_test::run(
+            "plugins::tests::a_plugin_added_while_settings_are_open_takes_typing",
+            || {
+                install_fixture_plugins();
+                let mut app = TestApp::new(true);
+                app.rt.update(|s, _| {
+                    let mut st = crate::settings::SettingsState::new();
+                    st.tab = crate::settings::PLUGINS_TAB;
+                    st.plugin_detail = Some("image-tools".into());
+                    st.plugin_fields.clear();
+                    s.settings = Some(st);
+                });
+                app.frame();
+                let [x, y, w, h] = app
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.label.as_deref() == Some("Filename suffix") && e.role == "textbox")
+                    .unwrap()
+                    .rect;
+                app.rt.pointer_move(x + w / 2.0, y + h / 2.0);
+                app.rt.pointer_down(x + w / 2.0, y + h / 2.0);
+                app.rt.pointer_up(x + w / 2.0, y + h / 2.0);
+                app.frame();
+                app.press(Key::Text("x".into()), Mods::default());
+                let settings = app.rt.state.settings.as_ref().unwrap();
+                assert_eq!(settings.search.text, "");
+                assert!(
+                    settings
+                        .plugin_fields
+                        .values()
+                        .any(|edit| edit.text.contains('x'))
+                );
+            },
+        );
+    }
+
+    #[test]
     fn render_plugin_surfaces_dark_and_light() {
         crate::isolated_test::run(
             "plugins::tests::render_plugin_surfaces_dark_and_light",
