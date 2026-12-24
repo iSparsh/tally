@@ -43,7 +43,9 @@ use tally_core::state::State;
 use tally_core::thumbnails::{self, MediaInfo};
 use tally_core::trash;
 
-pub static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+const ID_BASE: u64 = 1 << 50;
+
+pub static NEXT_ID: AtomicU64 = AtomicU64::new(ID_BASE);
 
 pub const PANIC_MESSAGE: &str = "Tally could not read this file safely";
 const FOUND_EVERY: Duration = Duration::from_millis(50);
@@ -55,6 +57,8 @@ const PALETTE_INDEX_CACHE: usize = 4;
 const PALETTE_INDEX_WAIT: Duration = Duration::from_secs(8);
 const PALETTE_INDEX_POLL: Duration = Duration::from_millis(150);
 const PALETTE_INDEX_LIMIT: usize = 200;
+
+type MemberKey = (u64, PathBuf, Vec<String>, String);
 
 #[derive(Debug)]
 pub enum Event {
@@ -277,6 +281,11 @@ struct SizeJob {
     limit: u64,
 }
 
+struct Visit {
+    window: u64,
+    left: Arc<AtomicBool>,
+}
+
 enum Job {
     Thumb(ThumbJob),
     Text(TextJob),
@@ -330,7 +339,10 @@ fn stream_search(
     }
     let (tx, rx) = unbounded();
     let worker_control = control.clone();
-    let worker = std::thread::spawn(move || search::run(root, query, opts, worker_control, tx));
+    let worker = std::thread::spawn(move || {
+        let _ = guarded(|| search::run(root, query, opts, worker_control, tx));
+    });
+    let mut finished = false;
     for event in rx {
         if control.cancelled() {
             break;
@@ -338,10 +350,14 @@ fn stream_search(
         let done = matches!(event, SearchEvent::Done { .. } | SearchEvent::Failed(_));
         deliver(event);
         if done {
+            finished = true;
             break;
         }
     }
     let _ = worker.join();
+    if !finished && !control.cancelled() {
+        deliver(SearchEvent::Failed(PANIC_MESSAGE.to_string()));
+    }
 }
 
 pub struct Services {
@@ -371,10 +387,11 @@ pub struct Services {
 
     sizes: Sender<SizeJob>,
     size_pending: Mutex<HashSet<(u64, PathBuf)>>,
-    visits: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    visits: Mutex<HashMap<u64, Visit>>,
     newest: newest::Newest,
     palettes_opened: AtomicU64,
-    member_pending: Mutex<HashSet<(PathBuf, Vec<String>, String)>>,
+    member_pending: Mutex<HashSet<MemberKey>>,
+    closed: Mutex<HashSet<u64>>,
     searches: Mutex<HashMap<u64, (u64, SearchControl)>>,
     palette_searches: Mutex<HashMap<u64, SearchControl>>,
     palette_indexes: Mutex<Vec<(PathBuf, SharedFilePicker)>>,
@@ -689,6 +706,7 @@ impl Services {
             newest: Default::default(),
             palettes_opened: AtomicU64::new(0),
             member_pending: Mutex::new(HashSet::new()),
+            closed: Mutex::new(HashSet::new()),
             searches: Mutex::new(HashMap::new()),
             palette_searches: Mutex::new(HashMap::new()),
             palette_indexes: Mutex::new(Vec::new()),
@@ -860,6 +878,19 @@ impl Services {
     }
 
     pub fn detach(&self, window: u64) {
+        self.closed.lock().insert(window);
+        self.dirty.lock().remove(&window);
+        {
+            let mut visits = self.visits.lock();
+            visits.retain(|_, visit| {
+                if visit.window == window {
+                    visit.left.store(true, Ordering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         self.stay_awake(window, false);
         crate::auth::release_window(window);
         self.removals.lock().detach(window);
@@ -892,9 +923,23 @@ impl Services {
         self.wakers.lock().remove(&window);
         self.windows.lock().remove(&window);
         self.inboxes.lock().remove(&window);
+        let closed = self.closed.lock();
+        let no_other = self
+            .registry
+            .ids()
+            .iter()
+            .all(|id| *id == window || closed.contains(id))
+            && self
+                .wakers
+                .lock()
+                .keys()
+                .all(|id| *id == window || closed.contains(id));
         self.commands
             .lock()
-            .retain(|command| command.target() != Some(window));
+            .retain(|command| match command.target() {
+                Some(target) => target != window && !closed.contains(&target),
+                None => !no_other,
+            });
     }
 
     pub fn attach_window(&self, window: u64, handle: rune::WindowHandle) {
@@ -947,6 +992,28 @@ impl Services {
         self.dirty.lock().remove(&window)
     }
 
+    #[cfg(test)]
+    pub(crate) fn inbox_open(&self, window: u64) -> bool {
+        self.inboxes.lock().contains_key(&window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self, window: u64) -> bool {
+        self.dirty.lock().contains(&window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_visited(&self, pane: u64) -> bool {
+        self.visits.lock().contains_key(&pane)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_jobs(&self) -> usize {
+        self.thumb_pending.lock().len()
+            + self.size_pending.lock().len()
+            + self.member_pending.lock().len()
+    }
+
     pub fn images(&self) -> &rune::ImageCache {
         self.images.get_or_init(Self::image_waker)
     }
@@ -958,7 +1025,15 @@ impl Services {
             .iter()
             .map(|(id, waker)| (*id, waker.clone()))
             .collect();
-        self.dirty.lock().extend(wakers.iter().map(|(id, _)| *id));
+        let closed = self.closed.lock();
+        let mut dirty = self.dirty.lock();
+        for &(id, _) in &wakers {
+            if !closed.contains(&id) {
+                dirty.insert(id);
+            }
+        }
+        drop(dirty);
+        drop(closed);
         for (_, waker) in wakers {
             waker();
         }
@@ -966,11 +1041,19 @@ impl Services {
 
     pub fn push(&self, window: u64, event: Event) {
         let window = self.event_window(window, &event);
-        self.inboxes
-            .lock()
-            .entry(window)
-            .or_default()
-            .push_back(event);
+        let done = matches!(
+            event,
+            Event::Op {
+                event: OpEvent::Done { .. },
+                ..
+            }
+        );
+        let mut inboxes = self.inboxes.lock();
+        if !done && self.closed.lock().contains(&window) {
+            return;
+        }
+        inboxes.entry(window).or_default().push_back(event);
+        drop(inboxes);
         self.wake_window(window);
     }
 
@@ -1032,6 +1115,28 @@ impl Services {
             services.push(window, Event::Then(Followup(follow)));
         })
         .detach();
+    }
+
+    pub fn newest_offload<T: Send + 'static>(
+        &self,
+        window: u64,
+        lane: newest::Lane,
+        work: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut crate::state::Ui, &mut rune::Tx, T) + Send + 'static,
+    ) {
+        let services = self.shared();
+        self.newest(window, lane, move || {
+            if services.closed.lock().contains(&window) {
+                return;
+            }
+            let follow: Box<Follow> = match guarded(work) {
+                Ok(done) => Box::new(move |ui, tx| then(ui, tx, done)),
+                Err(error) => Box::new(move |ui, _| {
+                    crate::actions::error_with_location(ui, "Something went wrong", error, None)
+                }),
+            };
+            services.push(window, Event::Then(Followup(follow)));
+        });
     }
 
     pub fn background(&self, work: impl FnOnce() + Send + 'static) {
@@ -1101,6 +1206,7 @@ impl Services {
         password: Option<String>,
     ) {
         let key = (
+            window,
             location.source.clone(),
             location.inner.clone(),
             name.clone(),
@@ -1117,10 +1223,14 @@ impl Services {
     }
 
     pub fn request_folder_size(&self, window: u64, pane: u64, path: PathBuf, limit: u64) {
-        if !path.is_absolute() || !self.size_pending.lock().insert((pane, path.clone())) {
+        let closed = self.closed.lock();
+        if closed.contains(&window)
+            || !path.is_absolute()
+            || !self.size_pending.lock().insert((pane, path.clone()))
+        {
             return;
         }
-        let left = self.visit(pane);
+        let left = self.visit(window, pane);
         let _ = self.sizes.send(SizeJob {
             window,
             pane,
@@ -1128,20 +1238,30 @@ impl Services {
             path,
             limit,
         });
+        drop(closed);
     }
 
-    fn visit(&self, pane: u64) -> Arc<AtomicBool> {
+    fn visit(&self, window: u64, pane: u64) -> Arc<AtomicBool> {
         let mut visits = self.visits.lock();
-        let visit = visits.entry(pane).or_default();
-        if visit.load(Ordering::Relaxed) {
-            *visit = Arc::default();
+        if let Some(visit) = visits.get(&pane)
+            && !visit.left.load(Ordering::Relaxed)
+        {
+            return visit.left.clone();
         }
-        visit.clone()
+        let left = Arc::new(AtomicBool::new(false));
+        visits.insert(
+            pane,
+            Visit {
+                window,
+                left: left.clone(),
+            },
+        );
+        left
     }
 
     pub fn leave(&self, pane: u64) {
         if let Some(visit) = self.visits.lock().remove(&pane) {
-            visit.store(true, Ordering::Relaxed);
+            visit.left.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1198,79 +1318,109 @@ impl Services {
         std::thread::Builder::new()
             .name("tally-search".into())
             .spawn(move || {
-                let _lease = match services.readers.enter(&root, Some(cancel.clone())) {
-                    Ok(lease) => lease,
-                    Err(error) => {
-                        if !cancel.load(Ordering::Relaxed) {
-                            services.push(
-                                window,
-                                Event::Search {
-                                    pane,
-                                    generation,
-                                    event: SearchEvent::Failed(error),
-                                },
-                            );
-                        }
-                        return;
-                    }
-                };
-                let mut found = Vec::new();
-                let mut fresh = false;
-                let mut due = Instant::now();
-                let mut told = Instant::now();
-                stream_search(root, query, opts, SearchControl { cancel }, |event| {
-                    let done = matches!(event, SearchEvent::Done { .. } | SearchEvent::Failed(_));
-                    let news = match event {
-                        SearchEvent::Batch(mut entries) => {
-                            for entry in &entries {
-                                entry.read_details();
-                                entry.mime();
+                let stop = cancel.clone();
+                let run = services.clone();
+                let failed = catch_unwind(AssertUnwindSafe(move || {
+                    let _lease = match run.readers.enter(&root, Some(stop.clone())) {
+                        Ok(lease) => lease,
+                        Err(error) => {
+                            if !stop.load(Ordering::Relaxed) {
+                                run.push(
+                                    window,
+                                    Event::Search {
+                                        pane,
+                                        generation,
+                                        event: SearchEvent::Failed(error),
+                                    },
+                                );
                             }
-                            entries.retain(|e| filter.as_ref().is_none_or(|f| f.allows(e)));
-                            fresh |= !entries.is_empty();
-                            found.append(&mut entries);
-                            None
-                        }
-                        SearchEvent::Progress { .. } if told.elapsed() < PROGRESS_EVERY => None,
-                        other => {
-                            told = Instant::now();
-                            Some(other)
+                            return;
                         }
                     };
-                    let started = Instant::now();
-                    if fresh && (done || started >= due) {
-                        fresh = false;
-                        search::sort_hits(&mut found);
-                        let entries = Arc::new(tally_core::listing::Entries::from(found.clone()));
-                        let shown = Arrange {
-                            filter: None,
-                            sort: Default::default(),
-                            group: tally_core::entry::GroupKey::None,
-                            ranked: true,
-                        }
-                        .apply(&entries);
-                        services.push(
-                            window,
-                            Event::Found {
-                                pane,
-                                generation,
-                                entries,
-                                shown,
-                            },
-                        );
-                        due = Instant::now() + FOUND_EVERY.max(started.elapsed() * FOUND_REST);
-                    }
-                    if let Some(event) = news {
+                    let mut found = Vec::new();
+                    let mut fresh = false;
+                    let mut due = Instant::now();
+                    let mut told = Instant::now();
+                    stream_search(
+                        root,
+                        query,
+                        opts,
+                        SearchControl {
+                            cancel: stop.clone(),
+                        },
+                        |event| {
+                            let done =
+                                matches!(event, SearchEvent::Done { .. } | SearchEvent::Failed(_));
+                            let news = match event {
+                                SearchEvent::Batch(mut entries) => {
+                                    for entry in &entries {
+                                        entry.read_details();
+                                        entry.mime();
+                                    }
+                                    entries.retain(|e| filter.as_ref().is_none_or(|f| f.allows(e)));
+                                    fresh |= !entries.is_empty();
+                                    found.append(&mut entries);
+                                    None
+                                }
+                                SearchEvent::Progress { .. } if told.elapsed() < PROGRESS_EVERY => {
+                                    None
+                                }
+                                other => {
+                                    told = Instant::now();
+                                    Some(other)
+                                }
+                            };
+                            let started = Instant::now();
+                            if fresh && (done || started >= due) {
+                                fresh = false;
+                                search::sort_hits(&mut found);
+                                let entries =
+                                    Arc::new(tally_core::listing::Entries::from(found.clone()));
+                                let shown = Arrange {
+                                    filter: None,
+                                    sort: Default::default(),
+                                    group: tally_core::entry::GroupKey::None,
+                                    ranked: true,
+                                }
+                                .apply(&entries);
+                                run.push(
+                                    window,
+                                    Event::Found {
+                                        pane,
+                                        generation,
+                                        entries,
+                                        shown,
+                                    },
+                                );
+                                due = Instant::now()
+                                    + FOUND_EVERY.max(started.elapsed() * FOUND_REST);
+                            }
+                            if let Some(event) = news {
+                                run.push(
+                                    window,
+                                    Event::Search {
+                                        pane,
+                                        generation,
+                                        event,
+                                    },
+                                );
+                            }
+                        },
+                    );
+                }));
+                if failed.is_err() {
+                    let was = cancel.swap(true, Ordering::Release);
+                    if !was {
                         services.push(
                             window,
                             Event::Search {
                                 pane,
                                 generation,
-                                event,
+                                event: SearchEvent::Failed(PANIC_MESSAGE.to_string()),
                             },
                         );
                     }
-                });
+                }
             })
             .ok();
         control
@@ -1473,32 +1623,55 @@ impl Services {
         std::thread::Builder::new()
             .name("tally-palette-search".into())
             .spawn(move || {
-                let _lease = match services.readers.enter(&root, Some(cancel.clone())) {
-                    Ok(lease) => lease,
-                    Err(error) => {
-                        if !cancel.load(Ordering::Relaxed) {
-                            services.push(
-                                window,
-                                Event::PaletteSearch {
-                                    generation,
-                                    event: SearchEvent::Failed(error),
-                                },
-                            );
+                let stop = cancel.clone();
+                let run = services.clone();
+                let failed = catch_unwind(AssertUnwindSafe(move || {
+                    let _lease = match run.readers.enter(&root, Some(stop.clone())) {
+                        Ok(lease) => lease,
+                        Err(error) => {
+                            if !stop.load(Ordering::Relaxed) {
+                                run.push(
+                                    window,
+                                    Event::PaletteSearch {
+                                        generation,
+                                        event: SearchEvent::Failed(error),
+                                    },
+                                );
+                            }
+                            return;
                         }
+                    };
+                    if root != Path::new("/")
+                        && run.run_indexed_palette(window, generation, &root, &query, &opts, &stop)
+                    {
                         return;
                     }
-                };
-                if root != Path::new("/")
-                    && services
-                        .run_indexed_palette(window, generation, &root, &query, &opts, &cancel)
-                {
-                    return;
-                }
-                stream_search(root, query, opts, SearchControl { cancel }, |event| {
-                    if !matches!(event, SearchEvent::Progress { .. }) {
-                        services.push(window, Event::PaletteSearch { generation, event });
+                    stream_search(
+                        root,
+                        query,
+                        opts,
+                        SearchControl {
+                            cancel: stop.clone(),
+                        },
+                        |event| {
+                            if !matches!(event, SearchEvent::Progress { .. }) {
+                                run.push(window, Event::PaletteSearch { generation, event });
+                            }
+                        },
+                    );
+                }));
+                if failed.is_err() {
+                    let was = cancel.swap(true, Ordering::Release);
+                    if !was {
+                        services.push(
+                            window,
+                            Event::PaletteSearch {
+                                generation,
+                                event: SearchEvent::Failed(PANIC_MESSAGE.to_string()),
+                            },
+                        );
                     }
-                });
+                }
             })
             .ok();
     }
@@ -1752,6 +1925,7 @@ impl Services {
                 })
                 .and_then(|result| result);
                 self.member_pending.lock().remove(&(
+                    job.window,
                     job.location.source,
                     job.location.inner,
                     job.name,

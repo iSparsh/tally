@@ -98,12 +98,17 @@ fn main() {
             .map(PathBuf::from)
             .unwrap_or_else(tally_core::config::Config::path);
         let diagnostics = tally_core::config::Config::validate(&path);
+        let mut failed = false;
         if diagnostics.is_empty() {
             println!("{}: ok", path.display());
         } else {
             for d in diagnostics {
+                failed |= matches!(d.severity, tally_core::config::DiagnosticSeverity::Error);
                 println!("{:?}: {}: {}", d.severity, d.path, d.message);
             }
+        }
+        if failed {
+            std::process::exit(1);
         }
         return;
     }

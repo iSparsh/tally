@@ -63,11 +63,30 @@ fn reader_path(location: &Location) -> Option<&Path> {
     }
 }
 
+struct Origin {
+    uri: String,
+    window: u64,
+}
+
+impl Origin {
+    fn note(location: &Location, window: u64) -> Option<Self> {
+        if !location.is_remote() {
+            return None;
+        }
+        let uri = location.uri();
+        crate::auth::note_origin(&uri, window);
+        Some(Self { uri, window })
+    }
+}
+
+impl Drop for Origin {
+    fn drop(&mut self) {
+        crate::auth::clear_origin(&self.uri, self.window);
+    }
+}
+
 impl Services {
     pub fn start_listing(&self, request: ListRequest) {
-        if request.location.is_remote() {
-            crate::auth::note_origin(&request.location.uri(), request.window);
-        }
         let cancel = Arc::new(AtomicBool::new(false));
         let owner = (request.window, cancel.clone());
         if let Some((_, previous)) = self.listings.lock().insert(request.pane, owner) {
@@ -155,9 +174,6 @@ impl Services {
     ) -> Result<Names, Option<String>> {
         let location = &request.location;
         let read = tally_core::listing::names(location, request.opts.clone());
-        if location.is_remote() {
-            crate::auth::clear_origin(&location.uri(), request.window);
-        }
         let mut names = match read {
             Ok(names) => names,
             Err(error) => {
@@ -198,7 +214,11 @@ impl Services {
             Ok(lease) => lease,
             Err(error) => return self.fail_listing(request, cancel, error, false),
         };
-        let names = match self.read_names(request, cancel) {
+        let names = {
+            let _origin = Origin::note(&request.location, request.window);
+            self.read_names(request, cancel)
+        };
+        let names = match names {
             Ok(names) => names,
             Err(Some(error)) => {
                 let missing = !location_exists(&request.location);

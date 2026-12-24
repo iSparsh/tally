@@ -50,9 +50,11 @@ const TEXT_MAX_BYTES: usize = 512 * 1024;
 const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_STDOUT_BYTES: usize = 64 * 1024;
+const NO_PREVIEW: &str = "No preview is available for this file";
 const PDF_ERROR: &str = "Could not render this page";
 const BINARY_ERROR: &str = "This file looks binary and can't be shown as text";
 const PDF_PAGES_KEPT: usize = 4;
+const FACTS_KEPT: usize = 256;
 const TEXT_MAX_LINES: usize = 512;
 const PLAYHEAD_EVERY: Duration = Duration::from_millis(250);
 const VIDEO_MAX_W: f32 = 960.0;
@@ -124,7 +126,13 @@ impl Facts {
 }
 
 static PIXEL_RATIO: AtomicU32 = AtomicU32::new(DEFAULT_PIXEL_RATIO.to_bits());
-static FACTS: OnceLock<Mutex<HashMap<PathBuf, Facts>>> = OnceLock::new();
+static FACTS: OnceLock<Mutex<Remembered>> = OnceLock::new();
+
+#[derive(Default)]
+struct Remembered {
+    facts: HashMap<PathBuf, Facts>,
+    oldest: VecDeque<PathBuf>,
+}
 
 thread_local! {
     static HANDLES: RefCell<HashMap<PathBuf, rune::Image>> = RefCell::new(HashMap::new());
@@ -145,8 +153,19 @@ fn keep_image(services: &crate::services::Services, path: &Path, points: f32) ->
     })
 }
 
-fn facts_map() -> &'static Mutex<HashMap<PathBuf, Facts>> {
-    FACTS.get_or_init(|| Mutex::new(HashMap::new()))
+fn facts_map() -> &'static Mutex<Remembered> {
+    FACTS.get_or_init(Mutex::default)
+}
+
+fn keep_facts(kept: &mut Remembered, path: PathBuf, facts: Facts) {
+    if kept.facts.insert(path.clone(), facts).is_none() {
+        kept.oldest.push_back(path);
+    }
+    if kept.oldest.len() > FACTS_KEPT
+        && let Some(oldest) = kept.oldest.pop_front()
+    {
+        kept.facts.remove(&oldest);
+    }
 }
 
 fn stamp_of(entry: &Entry) -> Stamp {
@@ -159,50 +178,72 @@ fn stamp_of(entry: &Entry) -> Stamp {
 fn facts_snapshot(entry: &Entry) -> Facts {
     let stamp = stamp_of(entry);
     let mut map = facts_map().lock();
-    match map.get(&entry.path()) {
-        Some(facts) if facts.stamp == stamp => facts.clone(),
-        _ => {
-            let facts = Facts::new(stamp);
-            map.insert(entry.path(), facts.clone());
-            facts
-        }
+    if let Some(facts) = map.facts.get(&entry.path())
+        && facts.stamp == stamp
+    {
+        return facts.clone();
     }
+    let facts = Facts::new(stamp);
+    keep_facts(&mut map, entry.path(), facts.clone());
+    facts
 }
 
 fn update_facts(path: &Path, stamp: Stamp, f: impl FnOnce(&mut Facts)) {
     let mut map = facts_map().lock();
-    match map.get_mut(path) {
-        Some(facts) if facts.stamp == stamp => f(facts),
-        _ => {
-            let mut facts = Facts::new(stamp);
-            f(&mut facts);
-            map.insert(path.to_path_buf(), facts);
-        }
+    if let Some(facts) = map.facts.get_mut(path)
+        && facts.stamp == stamp
+    {
+        f(facts);
+        return;
     }
+    let mut facts = Facts::new(stamp);
+    f(&mut facts);
+    keep_facts(&mut map, path.to_path_buf(), facts);
 }
 
 pub fn request_preview(ui: &mut Ui) {
     let Some(glance) = &ui.glance else { return };
     let entry = glance.entry.clone();
+    let path = entry.path().to_path_buf();
     ui.services.offload(
         ui.id,
         move || {
-            entry.read_details();
-            let mime = tally_core::xdg::detect_mime(&entry.path());
-            (entry, mime)
+            let computed = crate::services::guarded(move || {
+                entry.read_details();
+                let mime = tally_core::xdg::detect_mime(&entry.path());
+                let playable = entry.path().is_file();
+                (entry, mime, playable)
+            });
+            (path, computed)
         },
-        |ui, _, (entry, mime)| {
-            if let Some(glance) = &mut ui.glance
-                && glance.entry.path() == entry.path()
+        |ui, _, (path, computed)| {
+            if !ui
+                .glance
+                .as_ref()
+                .is_some_and(|glance| glance.entry.path() == path.as_path())
             {
-                glance.entry = entry.clone();
-                show_preview(ui, entry, &mime);
+                return;
+            }
+            match computed {
+                Ok((entry, mime, playable)) => {
+                    if let Some(glance) = &mut ui.glance {
+                        glance.entry = entry.clone();
+                    }
+                    show_preview(ui, entry, &mime, playable);
+                }
+                Err(error) => {
+                    if let Some(glance) = &mut ui.glance
+                        && matches!(glance.content, GlanceContent::Loading)
+                    {
+                        glance.content = GlanceContent::Error(error);
+                    }
+                }
             }
         },
     );
 }
 
-fn show_preview(ui: &mut Ui, entry: Entry, mime: &str) {
+fn show_preview(ui: &mut Ui, entry: Entry, mime: &str, playable: bool) {
     let config = ui.services.config();
     let path = entry.path();
     let kind = kind_of(&entry, Some(mime));
@@ -223,22 +264,30 @@ fn show_preview(ui: &mut Ui, entry: Entry, mime: &str) {
             ensure_pdf_page(ui, &entry, stamp);
         }
         Kind::Video => {
-            if let Some(glance) = &mut ui.glance {
-                glance.content = GlanceContent::Video;
+            if playable {
+                if let Some(glance) = &mut ui.glance {
+                    glance.content = GlanceContent::Video;
+                }
+                ensure_player(ui, &entry, false);
+                ensure_media(ui, &entry);
+                ui.services.request_thumbnail(
+                    ui.id,
+                    path,
+                    true,
+                    &config.thumbnails,
+                    (entry.size, entry.modified),
+                );
+            } else if let Some(glance) = &mut ui.glance {
+                glance.content = GlanceContent::Error(NO_PREVIEW.into());
             }
-            ensure_player(ui, &entry, false);
-            ensure_media(ui, &entry);
-            ui.services.request_thumbnail(
-                ui.id,
-                path,
-                true,
-                &config.thumbnails,
-                (entry.size, entry.modified),
-            );
         }
         Kind::Audio => {
-            ensure_player(ui, &entry, true);
-            ensure_media(ui, &entry);
+            if playable {
+                ensure_player(ui, &entry, true);
+                ensure_media(ui, &entry);
+            } else if let Some(glance) = &mut ui.glance {
+                glance.content = GlanceContent::Error(NO_PREVIEW.into());
+            }
         }
         Kind::Image => {
             ensure_media(ui, &entry);
@@ -257,8 +306,7 @@ fn show_preview(ui: &mut Ui, entry: Entry, mime: &str) {
             if let Some(glance) = &mut ui.glance
                 && matches!(glance.content, GlanceContent::Loading)
             {
-                glance.content =
-                    GlanceContent::Error("No preview is available for this file".into());
+                glance.content = GlanceContent::Error(NO_PREVIEW.into());
             }
         }
     }
@@ -310,8 +358,7 @@ pub fn on_thumbnail(
         }
         Ok(None) => {
             if matches!(kind, Kind::Other) && matches!(glance.content, GlanceContent::Loading) {
-                glance.content =
-                    GlanceContent::Error("No preview is available for this file".into());
+                glance.content = GlanceContent::Error(NO_PREVIEW.into());
             }
         }
         Err(e) => {
@@ -392,13 +439,31 @@ fn ensure_player(ui: &mut Ui, entry: &Entry, audio: bool) {
     } else {
         Player::file(entry.path())
     };
-    player.set_looping(false);
     let (services, window) = (ui.services.clone(), ui.id);
     player.set_waker(Arc::new(move || services.wake_window(window)));
-    if !audio {
-        player.set_muted(true);
-    }
-    glance.player = Some(player);
+    let path = entry.path();
+    ui.services.newest_offload(
+        ui.id,
+        Lane::Player,
+        move || {
+            if audio {
+                let _ = player.state();
+            }
+            player.set_looping(false);
+            if !audio {
+                player.set_muted(true);
+            }
+            player
+        },
+        move |ui, _, player| {
+            if let Some(glance) = &mut ui.glance
+                && glance.entry.path() == path
+                && glance.player.is_none()
+            {
+                glance.player = Some(player);
+            }
+        },
+    );
 }
 
 struct Settle<F: Fn(&mut Facts)> {
@@ -420,7 +485,7 @@ fn keep_page(path: &Path) {
     kept.push_back(path.to_path_buf());
     while kept.len() > PDF_PAGES_KEPT {
         if let Some(oldest) = kept.pop_front()
-            && let Some(facts) = facts_map().lock().get_mut(&oldest)
+            && let Some(facts) = facts_map().lock().facts.get_mut(&oldest)
         {
             facts.page_handle = None;
         }
@@ -1100,6 +1165,9 @@ pub fn poll(ui: &mut Ui, tx: &mut Tx) -> bool {
 }
 
 fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -> El {
+    if let Some(GlanceContent::Error(message)) = s.glance.as_ref().map(|glance| &glance.content) {
+        return error_card(k, message.clone());
+    }
     let Some(player) = s.glance.as_ref().and_then(|glance| glance.player.as_ref()) else {
         return spinner_card(k, "Loading video", 420.0, 260.0);
     };
@@ -1218,6 +1286,9 @@ fn playback_note(error: &str) -> String {
 }
 
 fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
+    if let Some(GlanceContent::Error(message)) = s.glance.as_ref().map(|glance| &glance.content) {
+        return error_card(k, message.clone());
+    }
     let info = facts.info.as_ref();
     let title = info
         .and_then(|info| info.title.clone())
@@ -1566,4 +1637,30 @@ fn extract_artwork(path: &Path, stamp: Stamp) -> Option<PathBuf> {
         let _ = std::fs::remove_file(&temp);
     }
     produced.then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remembered_file_facts_stay_bounded() {
+        let kept = FACTS_KEPT;
+        for at in 0..kept * 3 {
+            let stamp = Stamp {
+                size: at as u64,
+                modified: None,
+            };
+            update_facts(
+                Path::new(&format!("/tmp/tally-facts-{at}")),
+                stamp,
+                |facts| {
+                    facts.page_error = Some("kept".into());
+                },
+            );
+        }
+        let held = facts_map().lock();
+        assert_eq!(held.facts.len(), held.oldest.len());
+        assert!(held.facts.len() <= kept);
+    }
 }

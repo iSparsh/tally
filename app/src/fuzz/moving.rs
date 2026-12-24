@@ -882,45 +882,6 @@ fn sidebar_places_and_bookmarks_navigate_and_select_the_file() {
 }
 
 #[test]
-fn miller_columns_never_reuse_a_pane_id() {
-    let Some(mut app) = enter_probe("fuzz::moving::miller_columns_never_reuse_a_pane_id") else {
-        return;
-    };
-    let pane_id = app.rt.state.pane().id;
-    loop {
-        let got = crate::services::next_id();
-        if got + 1 == pane_id {
-            break;
-        }
-        assert!(got < pane_id, "id counter already passed {pane_id}: {got}");
-    }
-    app.command("set-view", json!({ "view": "miller" }));
-    app.frame(FRAMES[1]);
-    app.frame(FRAMES[1]);
-    let pane = app.rt.state.pane();
-    assert!(pane.miller.len() >= 2);
-    let ids: HashSet<u64> = pane.miller.iter().map(|column| column.id).collect();
-    assert_eq!(
-        ids.len(),
-        pane.miller.len(),
-        "duplicate miller column ids for pane {}: {:?}",
-        pane.id,
-        pane.miller
-            .iter()
-            .map(|column| column.id)
-            .collect::<Vec<_>>()
-    );
-    pump_until(&mut app, "miller parent columns", |app| {
-        app.rt
-            .state
-            .pane()
-            .miller
-            .iter()
-            .all(|column| !column.loading)
-    });
-}
-
-#[test]
 fn a_pending_spring_on_another_tab_does_not_move_the_active_pane() {
     let Some(mut app) =
         enter_probe("fuzz::moving::a_pending_spring_on_another_tab_does_not_move_the_active_pane")

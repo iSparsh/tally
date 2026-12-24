@@ -21,6 +21,7 @@ use crate::state::Ui;
 
 mod journey;
 mod moving;
+mod showing;
 
 const SEALED: &str = "TALLY_FUZZ_SEALED";
 const TRACE: &str = "TALLY_FUZZ_TRACE";

@@ -15,9 +15,14 @@ pub struct Thumbs {
 impl Thumbs {
     pub fn insert(&mut self, path: PathBuf, image: Option<Image>) {
         let holds = image.is_some();
-        let held = self.images.insert(path.clone(), image).flatten().is_some();
+        let held = self
+            .images
+            .insert(path.clone(), image)
+            .is_some_and(|old| old.is_some());
         if holds && !held {
             self.oldest.push_back(path);
+        } else if !holds && held {
+            self.oldest.retain(|other| other != &path);
         }
         while self.oldest.len() > IMAGES_KEPT {
             if let Some(path) = self.oldest.pop_front() {
@@ -44,5 +49,31 @@ impl Deref for Thumbs {
 
     fn deref(&self) -> &Self::Target {
         &self.images
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn replacing_a_failed_image_does_not_evict_newer_images_early() {
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let image = |value: u8| cache.rgba(1, 1, vec![value, value, value, 255]);
+        let mut thumbs = Thumbs::default();
+        let path = PathBuf::from("/tmp/tally-thumbs-first");
+        thumbs.insert(path.clone(), Some(image(1)));
+        thumbs.insert(path.clone(), None);
+        thumbs.insert(path.clone(), Some(image(2)));
+        for at in 0..IMAGES_KEPT - 1 {
+            thumbs.insert(
+                PathBuf::from(format!("/tmp/tally-thumbs-{at}")),
+                Some(image(3)),
+            );
+        }
+        assert_eq!(thumbs.oldest.len(), IMAGES_KEPT);
+        assert!(thumbs.get(&path).is_some_and(Option::is_some));
+        assert_eq!(thumbs.len(), IMAGES_KEPT);
     }
 }

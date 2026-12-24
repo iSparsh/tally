@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -96,9 +96,26 @@ pub fn write_line(stream: &mut UnixStream, value: &impl Serialize) -> Result<()>
 }
 
 pub fn read_line(stream: &UnixStream) -> Result<Request> {
-    let mut reader = BufReader::new(stream.try_clone()?.take(MESSAGE_LIMIT));
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let end = chunk.iter().position(|byte| *byte == b'\n');
+        let take = end.map_or(chunk.len(), |at| at + 1);
+        if bytes.len() + take > MESSAGE_LIMIT as usize {
+            bail!("request is too large");
+        }
+        bytes.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+        if end.is_some() {
+            break;
+        }
+    }
+    let line =
+        String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("request is not valid text"))?;
     if line.trim().is_empty() {
         bail!("connection closed");
     }
@@ -110,4 +127,42 @@ pub fn read_line(stream: &UnixStream) -> Result<Request> {
 #[derive(Default)]
 pub struct Target {
     pub window: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_and_malformed_requests_are_refused() {
+        let (mut left, right) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let chunk = vec![b'a'; 4096];
+            let total = (MESSAGE_LIMIT as usize) + 8192;
+            let mut written = 0;
+            while written < total {
+                let take = chunk.len().min(total - written);
+                if left.write_all(&chunk[..take]).is_err() {
+                    break;
+                }
+                written += take;
+            }
+            let _ = left.shutdown(std::net::Shutdown::Both);
+        });
+        let error = read_line(&right).unwrap_err();
+        drop(right);
+        writer.join().unwrap();
+        assert!(error.to_string().contains("too large"), "{error}");
+
+        let (mut left, right) = UnixStream::pair().unwrap();
+        left.write_all(b"not json\n").unwrap();
+        left.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(read_line(&right).is_err());
+
+        let (mut left, right) = UnixStream::pair().unwrap();
+        left.write_all(b"\xff\n").unwrap();
+        left.shutdown(std::net::Shutdown::Write).unwrap();
+        let error = read_line(&right).unwrap_err();
+        assert!(error.to_string().contains("not valid text"), "{error}");
+    }
 }
