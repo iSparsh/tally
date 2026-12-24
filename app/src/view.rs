@@ -111,6 +111,21 @@ pub fn landing(el: El, pane: &Pane) -> El {
     }
 }
 
+pub fn wrappable(name: &str) -> String {
+    let splits = |c: char| c.is_ascii_graphic() || c.is_lowercase() || c.is_uppercase();
+    let mut out = String::with_capacity(name.len());
+    let mut run = 0;
+    for c in name.chars() {
+        if run >= TIP_RUN && splits(c) {
+            out.push(LINE_CHANCE);
+            run = 0;
+        }
+        run = if c.is_whitespace() { 0 } else { run + 1 };
+        out.push(c);
+    }
+    out
+}
+
 fn tooltip_look(k: &Kit, window: f32) -> rune::HelpLook {
     let room = window - 2.0 * (TIP_MARGIN + TIP_PAD[0]);
     TooltipStyle::from_kit(k, TooltipAppearance::Standard)
@@ -154,6 +169,8 @@ pub fn kit_for(s: &Ui, cx: &mut Cx<Ui>) -> &'static Kit {
 }
 
 const TIP_WIDTH: f32 = 440.0;
+const TIP_RUN: usize = 8;
+const LINE_CHANCE: char = '\u{200b}';
 const TIP_PAD: [f32; 2] = [10.0, 6.0];
 const TIP_MARGIN: f32 = 8.0;
 const TIP_KEY_HEIGHT: f32 = 18.0;

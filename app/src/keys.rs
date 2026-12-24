@@ -1265,6 +1265,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_name_without_spaces_fits_its_tooltip() {
+        crate::isolated_test::run(
+            "keys::tests::a_name_without_spaces_fits_its_tooltip",
+            || {
+                let name = format!("{}.txt", "q".repeat(245));
+                let mut f = Fixture::new(&[&name]);
+                until(&mut f, |s| s.pane().entries.len() == 1);
+                f.frame();
+                let at =
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.role == "text" && e.text.as_deref() == Some(&name))
+                        .expect("the row")
+                        .rect;
+                f.rt.pointer_move(at[0] + 20.0, at[1] + at[3] / 2.0);
+                for _ in 0..40 {
+                    f.frame();
+                }
+                let tip = f.rt.help_tooltip().expect("a tooltip");
+                let (left, width) = (tip.1[0], tip.1[2]);
+                assert!(left >= 0.0 && left + width <= SIZE.0, "{tip:?}");
+                assert!(width > 300.0 && tip.1[3] > 80.0, "{tip:?}");
+            },
+        );
+    }
+
+    #[test]
     fn return_in_a_picker_for_several_files_sends_them_all() {
         crate::isolated_test::run(
             "keys::tests::return_in_a_picker_for_several_files_sends_them_all",

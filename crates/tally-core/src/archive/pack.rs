@@ -316,7 +316,11 @@ fn write(
 pub(super) fn found(root: &Path, entry: walkdir::Result<walkdir::DirEntry>) -> Result<PathBuf> {
     entry.map(walkdir::DirEntry::into_path).map_err(|error| {
         let at = error.path().unwrap_or(root).to_owned();
-        refusal(&at, error.into())
+        let code = error.io_error().and_then(io::Error::raw_os_error);
+        refusal(
+            &at,
+            code.map_or_else(|| error.into(), io::Error::from_raw_os_error),
+        )
     })
 }
 
@@ -325,11 +329,14 @@ pub(super) fn open(path: &Path) -> Result<File> {
 }
 
 fn refusal(path: &Path, error: io::Error) -> anyhow::Error {
-    if error.kind() != io::ErrorKind::PermissionDenied {
-        return error.into();
+    let name = path.file_name().unwrap_or(path.as_os_str()).display();
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => {
+            anyhow::anyhow!("You don’t have permission to read “{name}”")
+        }
+        io::ErrorKind::NotFound => anyhow::anyhow!("“{name}” is no longer there"),
+        _ => error.into(),
     }
-    let name = path.file_name().unwrap_or(path.as_os_str());
-    anyhow::anyhow!("You don’t have permission to read “{}”", name.display())
 }
 
 impl Packer<'_, '_, '_> {

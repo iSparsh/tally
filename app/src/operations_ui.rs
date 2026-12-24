@@ -416,13 +416,16 @@ fn job_facts(job: &JobView) -> Vec<(&'static str, String)> {
     if !done.is_empty() {
         facts.push(("Done", done.join(" · ")));
     }
-    if let Some(speed) = job
-        .pace
-        .as_ref()
-        .filter(|_| job.running && !job.paused)
-        .and_then(Pace::speed)
-    {
-        facts.push(("Speed", speed));
+    if job.running {
+        let speed = job.pace.as_ref().and_then(Pace::speed);
+        facts.push((
+            "Speed",
+            if job.paused {
+                "Paused".into()
+            } else {
+                speed.unwrap_or_else(|| "Measuring…".into())
+            },
+        ));
     }
     if let Some(started) = job.started {
         let time = job.ended.unwrap_or_else(Instant::now) - started;

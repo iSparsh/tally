@@ -1009,7 +1009,7 @@ fn name_text(entry: &Entry, k: &Kit, config: &Config) -> El {
     let mut t = text(entry.name.clone())
         .font(k.ty.ui_compact)
         .color(k.c.text_base)
-        .help_when_truncated(entry.name.clone());
+        .help_when_truncated(crate::view::wrappable(&entry.name));
     t = match config.views.filename_truncation {
         tally_core::config::FilenameTruncation::Middle => t.truncate_middle(),
         tally_core::config::FilenameTruncation::End => t.truncate(),
@@ -1256,7 +1256,7 @@ fn grid_tile(
         .w_full()
         .max_lines(2)
         .wrap_anywhere()
-        .help_when_truncated(entry.name.clone());
+        .help_when_truncated(crate::view::wrappable(&entry.name));
     label = match config.views.filename_truncation {
         tally_core::config::FilenameTruncation::Middle => label.elide_middle(),
         tally_core::config::FilenameTruncation::End => label,
@@ -1981,7 +1981,7 @@ fn miller_row(
                 .color(k.c.text_base)
                 .truncate()
                 .shrink()
-                .help_when_truncated(entry.name.clone()),
+                .help_when_truncated(crate::view::wrappable(&entry.name)),
         ),
     };
     let r = r.child(row().grow(1.0).min_w(0.0).child(no_autoscroll(item)));
