@@ -48,6 +48,11 @@ fn returns_to_pane(s: &Ui) -> bool {
     s.focus == FocusArea::View && s.inline_edit.is_none() && s.location_edit.is_none()
 }
 
+fn outside_pane(s: &Ui, tx: &Tx) -> bool {
+    let pane = pane_focus_key(s.pane().id);
+    tx.focus_visible() && tx.focused().is_some_and(|key| key != pane) && !tx.focus_within(&pane)
+}
+
 fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let mods = ev.mods;
     if s.glance.is_some() {
@@ -394,6 +399,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.focus(pane_focus_key(s.pane().id), true);
             true
         }
+        Key::Delete | Key::Backspace if outside_pane(s, tx) => false,
         Key::Delete => {
             if mods.shift {
                 actions::delete_selection(s);
@@ -1715,6 +1721,40 @@ pub(crate) mod tests {
         }
         assert!(!f.rt.state.services.working());
         assert!(own.exists());
+    }
+
+    #[test]
+    fn delete_and_backspace_wait_for_the_file_view_to_have_the_keyboard() {
+        crate::isolated_test::run(
+            "keys::tests::delete_and_backspace_wait_for_the_file_view_to_have_the_keyboard",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let file = f.path("a.txt");
+                f.set(|s| s.pane_mut().select_only(file.clone()));
+                let before = f.rt.state.pane().location.clone();
+                let pane = crate::state::pane_focus_key(f.rt.state.pane().id);
+                let mut visited = 0;
+                loop {
+                    f.press(Key::Tab);
+                    let on_pane =
+                        f.rt.elements()
+                            .iter()
+                            .any(|e| e.focused && e.key.as_deref() == Some(pane.as_str()));
+                    if on_pane {
+                        break;
+                    }
+                    f.press(Key::Backspace);
+                    f.press(Key::Delete);
+                    assert!(f.rt.state.jobs.is_empty());
+                    assert_eq!(f.rt.state.pane().location, before);
+                    visited += 1;
+                }
+                assert!(visited > 3);
+                f.press(Key::Backspace);
+                assert_ne!(f.rt.state.pane().location, before);
+                assert!(file.exists());
+            },
+        );
     }
 
     #[test]
