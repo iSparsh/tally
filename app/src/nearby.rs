@@ -84,7 +84,9 @@ impl Default for NearbyState {
 pub struct SendPickerState {
     pub sources: Vec<PathBuf>,
     pub edit: TextEdit,
-    pub selected: usize,
+    pub selected_key: Option<String>,
+    pub seen_categories: Vec<&'static str>,
+    pub seen_keys: Vec<String>,
 }
 
 impl SendPickerState {
@@ -94,7 +96,9 @@ impl SendPickerState {
         Self {
             sources,
             edit,
-            selected: 0,
+            selected_key: None,
+            seen_categories: Vec::new(),
+            seen_keys: Vec::new(),
         }
     }
 }
@@ -192,6 +196,7 @@ enum SendTarget {
 }
 
 struct PickerItem {
+    key: String,
     category: &'static str,
     label: String,
     detail: String,
@@ -214,7 +219,34 @@ pub fn open_send_picker(s: &mut Ui, sources: Vec<PathBuf>) {
     s.context_menu = None;
     s.palette = None;
     s.send_picker = Some(SendPickerState::new(sources));
+    sync_send_picker(s);
     refresh(s, false);
+}
+
+fn sync_send_picker(s: &mut Ui) {
+    let query = match s.send_picker.as_ref() {
+        Some(p) => p.edit.text.clone(),
+        None => return,
+    };
+    let items = picker_items(s, &query);
+    let Some(picker) = s.send_picker.as_mut() else {
+        return;
+    };
+    for item in &items {
+        if !picker.seen_categories.contains(&item.category) {
+            picker.seen_categories.push(item.category);
+        }
+        if !picker.seen_keys.contains(&item.key) {
+            picker.seen_keys.push(item.key.clone());
+        }
+    }
+    let keep = picker
+        .selected_key
+        .as_ref()
+        .is_some_and(|key| items.iter().any(|item| &item.key == key));
+    if !keep {
+        picker.selected_key = items.first().map(|item| item.key.clone());
+    }
 }
 
 pub fn open_send_picker_for_selection(s: &mut Ui) {
@@ -361,10 +393,12 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             s.nearby.tailscale_loaded = true;
             s.nearby.tailscale_loading = false;
             s.nearby.waiting_files = waiting;
+            sync_send_picker(s);
         }
         NearbyEvent::LocalSendPeers(peers) => {
             s.nearby.localsend_peers = peers;
             s.nearby.localsend_scanning = false;
+            sync_send_picker(s);
         }
         NearbyEvent::ReceiveStarted {
             alias,
@@ -525,6 +559,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
             };
             if matches_query(&peer.label, &detail) {
                 out.push(PickerItem {
+                    key: format!("ts:{}", peer.id),
                     category: "Devices",
                     label: peer.label.clone(),
                     detail,
@@ -544,6 +579,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
         };
         if matches_query(&peer.alias, &detail) {
             out.push(PickerItem {
+                key: format!("ls:{}:{}", peer.fingerprint, peer.address),
                 category: "Devices",
                 label: peer.alias.clone(),
                 detail,
@@ -561,6 +597,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
     for remote in &s.cloud_remotes {
         if matches_query(&remote.name, &remote.provider_label) {
             out.push(PickerItem {
+                key: format!("cloud:{}", remote.name),
                 category: "Online Drives",
                 label: remote.name.clone(),
                 detail: remote.provider_label.clone(),
@@ -575,6 +612,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
         let detail = tally_core::location::display_local(&folder.path);
         if matches_query(&folder.label, &detail) {
             out.push(PickerItem {
+                key: format!("dropbox:{}", folder.path.display()),
                 category: "Online Drives",
                 label: folder.label.clone(),
                 detail,
@@ -588,6 +626,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
     for (name, uri) in &s.remote_mounts {
         if matches_query(name, uri) {
             out.push(PickerItem {
+                key: format!("remote:{uri}"),
                 category: "Servers",
                 label: name.clone(),
                 detail: uri.clone(),
@@ -605,6 +644,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
         let detail = mount.source.clone();
         if matches_query(&mount.label, &detail) {
             out.push(PickerItem {
+                key: format!("mount:{}", mount.mountpoint.display()),
                 category: "Servers",
                 label: mount.label.clone(),
                 detail,
@@ -613,6 +653,24 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
                 target: SendTarget::ServerMount(mount.mountpoint.clone()),
             });
         }
+    }
+
+    if let Some(picker) = s.send_picker.as_ref()
+        && !picker.seen_keys.is_empty()
+    {
+        out.sort_by_key(|item| {
+            let cat_pos = picker
+                .seen_categories
+                .iter()
+                .position(|&c| c == item.category)
+                .unwrap_or(usize::MAX);
+            let key_pos = picker
+                .seen_keys
+                .iter()
+                .position(|k| k == &item.key)
+                .unwrap_or(usize::MAX);
+            (cat_pos, key_pos)
+        });
     }
 
     out
@@ -664,17 +722,28 @@ fn dispatch_send(s: &mut Ui, tx: &mut Tx, sources: Vec<PathBuf>, target: SendTar
     }
 }
 
+fn selected_index(items: &[PickerItem], selected_key: Option<&str>) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    selected_key
+        .and_then(|key| items.iter().position(|item| item.key == key))
+        .or(Some(0))
+}
+
 fn run_selected(s: &mut Ui, tx: &mut Tx) {
     let Some(picker) = s.send_picker.as_ref() else {
         return;
     };
     let items = picker_items(s, &picker.edit.text);
-    if items.is_empty() {
+    let Some(key) = picker.selected_key.as_deref() else {
         return;
-    }
-    let idx = picker.selected.min(items.len() - 1);
+    };
+    let Some(item) = items.iter().find(|item| item.key == key) else {
+        return;
+    };
     let sources = picker.sources.clone();
-    let target = items[idx].target.clone();
+    let target = item.target.clone();
     dispatch_send(s, tx, sources, target);
 }
 
@@ -682,31 +751,34 @@ fn picker_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(picker) = s.send_picker.as_ref() else {
         return false;
     };
-    let count = picker_items(s, &picker.edit.text).len();
+    let items = picker_items(s, &picker.edit.text);
+    let count = items.len();
     match &ev.key {
         Key::Escape => {
             close_send_picker(s, tx);
             true
         }
         Key::Down => {
-            if count > 0
-                && let Some(p) = s.send_picker.as_mut()
-            {
-                p.selected = (p.selected + 1) % count;
-                tx.scroll_into_view(format!("send-row-{}", p.selected));
+            if count > 0 {
+                let current = selected_index(&items, picker.selected_key.as_deref()).unwrap_or(0);
+                let next = (current + 1) % count;
+                let next_key = items[next].key.clone();
+                if let Some(p) = s.send_picker.as_mut() {
+                    p.selected_key = Some(next_key.clone());
+                }
+                tx.scroll_into_view(format!("send-row-{next_key}"));
             }
             true
         }
         Key::Up => {
-            if count > 0
-                && let Some(p) = s.send_picker.as_mut()
-            {
-                p.selected = if p.selected == 0 {
-                    count - 1
-                } else {
-                    p.selected - 1
-                };
-                tx.scroll_into_view(format!("send-row-{}", p.selected));
+            if count > 0 {
+                let current = selected_index(&items, picker.selected_key.as_deref()).unwrap_or(0);
+                let next = if current == 0 { count - 1 } else { current - 1 };
+                let next_key = items[next].key.clone();
+                if let Some(p) = s.send_picker.as_mut() {
+                    p.selected_key = Some(next_key.clone());
+                }
+                tx.scroll_into_view(format!("send-row-{next_key}"));
             }
             true
         }
@@ -721,7 +793,7 @@ fn picker_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &SendPickerState) {
     let k = crate::view::kit_for(s, cx);
     let items = picker_items(s, &picker.edit.text);
-    let selected = picker.selected.min(items.len().saturating_sub(1));
+    let selected = selected_index(&items, picker.selected_key.as_deref());
     let width = PICKER_WIDTH.min(s.window_size[0] - 32.0);
     let max_h = PICKER_MAX_HEIGHT.min(s.window_size[1] - 48.0);
     let summary = summarize_sources(&picker.sources);
@@ -740,8 +812,8 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
                 p.edit.text.clear();
                 p.edit.anchor = 0;
                 p.edit.focus = 0;
-                p.selected = 0;
             }
+            sync_send_picker(s);
             tx.focus(PICKER_INPUT_KEY, false);
         });
     }
@@ -751,9 +823,7 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
             None => stray(&mut s.stray),
         })
         .on_change(|s: &mut Ui, _| {
-            if let Some(p) = s.send_picker.as_mut() {
-                p.selected = 0;
-            }
+            sync_send_picker(s);
         })
         .on_submit(|s: &mut Ui, tx: &mut Tx| run_selected(s, tx))
         .on_key(|s: &mut Ui, ev, tx: &mut Tx| picker_key(s, ev, tx))
@@ -800,7 +870,7 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
             last_category = item.category;
             list = list.child(section_label(k, item.category));
         }
-        let active = index == selected;
+        let active = selected == Some(index);
         let sources = picker.sources.clone();
         let target = item.target.clone();
         let label_color = if item.muted {
@@ -809,7 +879,7 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
             k.c.text_base
         };
         let row_el = row()
-            .key(format!("send-row-{index}"))
+            .key(format!("send-row-{}", item.key))
             .w_full()
             .h(PICKER_ROW_HEIGHT)
             .px(8.0)
@@ -2091,6 +2161,7 @@ mod tests {
                     rt.update(|s, _| {
                         s.pane_mut().location = Location::local(dir.path().to_path_buf());
                         s.send_picker = Some(SendPickerState::new(vec![sample.clone()]));
+                        sync_send_picker(s);
                     });
                     settle(&mut rt);
                     let picker_sig = save_shot(&mut rt, &format!("send-picker-{theme}"));
@@ -2101,13 +2172,19 @@ mod tests {
                         mods: Mods::default(),
                     });
                     settle(&mut rt);
-                    assert_eq!(rt.state.send_picker.as_ref().unwrap().selected, 1);
+                    assert_eq!(
+                        rt.state
+                            .send_picker
+                            .as_ref()
+                            .and_then(|p| p.selected_key.as_deref()),
+                        Some("ts:n2")
+                    );
 
                     rt.update(|s, _| {
                         if let Some(p) = s.send_picker.as_mut() {
                             p.edit.replace_text("ipad");
-                            p.selected = 0;
                         }
+                        sync_send_picker(s);
                     });
                     settle(&mut rt);
                     assert_eq!(picker_items(&rt.state, "ipad").len(), 1);
@@ -2178,6 +2255,51 @@ mod tests {
                 }
 
                 assert_ne!(dark_sig, light_sig);
+            },
+        );
+    }
+
+    #[test]
+    fn send_picker_keeps_selected_target_and_row_position_when_late_devices_arrive() {
+        crate::isolated_test::run(
+            "nearby::tests::send_picker_keeps_selected_target_and_row_position_when_late_devices_arrive",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let sample = dir.path().join("doc.pdf");
+                std::fs::write(&sample, b"x").unwrap();
+
+                let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                ui.cloud_remotes = vec![CloudRemote {
+                    name: "Google Drive".into(),
+                    backend: "drive".into(),
+                    provider_label: "Google Drive".into(),
+                }];
+                ui.send_picker = Some(SendPickerState::new(vec![sample]));
+                sync_send_picker(&mut ui);
+                assert_eq!(
+                    ui.send_picker
+                        .as_ref()
+                        .and_then(|p| p.selected_key.as_deref()),
+                    Some("cloud:Google Drive")
+                );
+
+                let (ts_peers, ls_peers) = sample_peers();
+                ui.nearby.tailscale = TailscaleState::Ready {
+                    taildrop_enabled: true,
+                    peers: ts_peers,
+                };
+                ui.nearby.tailscale_loaded = true;
+                ui.nearby.localsend_peers = ls_peers;
+                sync_send_picker(&mut ui);
+
+                let items = picker_items(&ui, "");
+                assert_eq!(items[0].key, "cloud:Google Drive");
+                assert_eq!(
+                    ui.send_picker
+                        .as_ref()
+                        .and_then(|p| p.selected_key.as_deref()),
+                    Some("cloud:Google Drive")
+                );
             },
         );
     }
