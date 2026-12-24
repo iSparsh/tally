@@ -175,7 +175,7 @@ impl Drop for Watched {
     }
 }
 
-fn refused(command: &Command, error: std::io::Error) -> anyhow::Error {
+pub(crate) fn refused(command: &Command, error: std::io::Error) -> anyhow::Error {
     let program = Path::new(command.get_program());
     let placed = command.get_current_dir().is_none_or(Path::is_dir);
     match Errno::from_io_error(&error) {

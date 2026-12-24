@@ -193,7 +193,7 @@ pub fn run_script(
 
     let mut child = command
         .spawn()
-        .map_err(|e| PluginError::plain(format!("Could not start {}: {e}", record.name)))?;
+        .map_err(|e| PluginError::plain(crate::process::refused(&command, e).to_string()))?;
     cancel.attach(&child);
     let gathered = gather_script(&mut child, timeout, cancel);
     cancel.detach();
@@ -292,7 +292,7 @@ pub fn call(
 
     let mut child = command
         .spawn()
-        .map_err(|e| PluginError::plain(format!("Could not start {}: {e}", record.name)))?;
+        .map_err(|e| PluginError::plain(crate::process::refused(&command, e).to_string()))?;
     cancel.attach(&child);
     let write_timeout = timeout.map_or(STDIN_WRITE_TIMEOUT, |t| t.min(STDIN_WRITE_TIMEOUT));
     let write_result = match child.stdin.take() {
@@ -379,10 +379,9 @@ pub fn run_preview(
         Ok(child) => child,
         Err(error) => {
             let _ = crate::safe_fs::remove_whole(&out_dir);
-            return Err(PluginError::plain(format!(
-                "Could not start {}: {error}",
-                record.name
-            )));
+            return Err(PluginError::plain(
+                crate::process::refused(&command, error).to_string(),
+            ));
         }
     };
     cancel.attach(&child);
@@ -1342,5 +1341,43 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
             "unexpected error: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn missing_interpreter_reports_plain_not_installed_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+
+        let bad_script = scripts.join("bad-shebang.sh");
+        write_exec(&bad_script, "#!/no/such/shell\necho hi\n");
+
+        let bad_plugin = plugins.join("example.bad");
+        std::fs::create_dir_all(&bad_plugin).unwrap();
+        std::fs::write(
+            bad_plugin.join("plugin.toml"),
+            "name = \"Bad Plugin\"\nrun = \"run.sh\"\n[[actions]]\nid = \"go\"\nlabel = \"Go\"\n",
+        )
+        .unwrap();
+        write_exec(&bad_plugin.join("run.sh"), "#!/no/such/shell\n");
+
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let script_rec = found.iter().find(|r| r.name == "Bad Shebang").unwrap();
+        let err = run_script(script_rec, &[], dir.path(), None, &CancelHandle::new()).unwrap_err();
+        assert_eq!(err.message, "The program that runs it isn’t installed");
+
+        let plugin_rec = found.iter().find(|r| r.id == "example.bad").unwrap();
+        let req = Request::Run {
+            action: "go".into(),
+            paths: Vec::new(),
+            folder: None,
+            settings: Default::default(),
+            input: None,
+        };
+        let mut ignore = |_| {};
+        let err = call(plugin_rec, &req, "done", &CancelHandle::new(), &mut ignore).unwrap_err();
+        assert_eq!(err.message, "The program that runs it isn’t installed");
     }
 }

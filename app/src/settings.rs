@@ -2118,7 +2118,9 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
 
     p.section("Installed");
     for record in &catalog.records {
-        let error = catalog.row_error(record).map(str::to_owned);
+        let error = catalog
+            .row_error(record)
+            .map(crate::diagnostics::plain_cause);
         let subtitle = error.clone().unwrap_or_else(|| {
             record
                 .manifest
@@ -2240,7 +2242,9 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Op
             ),
         );
     };
-    let error = catalog.row_error(record).map(str::to_owned);
+    let error = catalog
+        .row_error(record)
+        .map(crate::diagnostics::plain_cause);
     let enabled = record.enabled && record.problem.is_none() && !catalog.store.broken;
     let toggle_disabled = record.problem.is_some() || catalog.store.broken;
     let toggle_id = record.id.clone();
