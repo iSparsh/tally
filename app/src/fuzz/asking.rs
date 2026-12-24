@@ -459,9 +459,22 @@ fn open_kind(app: &mut App, kind: OpenKind) {
         OpenKind::Scripts => {
             let paths = vec![work().join("a.txt")];
             app.rt.update(move |s, _| {
-                s.dialog = Some(Dialog::Scripts {
+                s.dialog = Some(Dialog::PluginInput {
+                    plugin_id: "example.checksums".into(),
+                    action_id: "sha256".into(),
+                    input: tally_core::plugins::InputDef {
+                        key: "checksum".into(),
+                        title: "Verify Checksum".into(),
+                        label: "Checksum".into(),
+                        submit: "Verify".into(),
+                        placeholder: String::new(),
+                        max_chars: 128,
+                    },
+                    edit: rune::TextEdit::new(""),
                     paths: paths.clone(),
-                    scripts: Vec::new(),
+                    folder: Some(work()),
+                    surface: tally_core::plugins::MenuSurface::File,
+                    error: None,
                 });
             });
             app.tick(FRAMES[1]);
@@ -535,7 +548,7 @@ fn opened_kind(app: &App, kind: OpenKind) -> bool {
         OpenKind::EmptyTrash => matches!(s.dialog, Some(Dialog::EmptyTrash { .. })),
         OpenKind::ClearRecent => matches!(s.dialog, Some(Dialog::ClearRecent)),
         OpenKind::ErrorDetails => matches!(s.dialog, Some(Dialog::ErrorDetails { .. })),
-        OpenKind::Scripts => matches!(s.dialog, Some(Dialog::Scripts { .. })),
+        OpenKind::Scripts => matches!(s.dialog, Some(Dialog::PluginInput { .. })),
         OpenKind::Drop => matches!(s.dialog, Some(Dialog::Drop { .. })),
         OpenKind::Quit => matches!(s.dialog, Some(Dialog::Quit)),
         OpenKind::Password => matches!(s.dialog, Some(Dialog::Password { .. })),
@@ -3615,8 +3628,9 @@ fn settings_text_fields_commit_and_reload() {
             wait_for(&mut app, "settings close", SETTLE_MS, |app| {
                 app.rt.state.settings.is_none()
             });
-            app.rt
-                .update(|s, _| crate::actions::show_settings(s, Some(8)));
+            app.rt.update(|s, _| {
+                crate::actions::show_settings(s, Some(crate::settings::ADVANCED_TAB))
+            });
             app.tick(FRAMES[1]);
             assert_eq!(
                 app.rt.state.settings.as_ref().unwrap().terminal.text,
@@ -3643,8 +3657,9 @@ fn settings_text_fields_commit_and_reload() {
             wait_for(&mut app, "settings close again", SETTLE_MS, |app| {
                 app.rt.state.settings.is_none()
             });
-            app.rt
-                .update(|s, _| crate::actions::show_settings(s, Some(8)));
+            app.rt.update(|s, _| {
+                crate::actions::show_settings(s, Some(crate::settings::ADVANCED_TAB))
+            });
             app.tick(FRAMES[1]);
             assert_eq!(
                 app.rt.state.settings.as_ref().unwrap().log_level.text,

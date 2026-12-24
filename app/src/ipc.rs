@@ -280,7 +280,7 @@ fn dispatch(request: Request, services: &Services) -> Response {
 }
 
 fn describe_value(services: &Services) -> Value {
-    let actions: Vec<ActionSpec> = crate::actions::COMMANDS
+    let mut actions: Vec<ActionSpec> = crate::actions::COMMANDS
         .iter()
         .map(|c| ActionSpec {
             id: c.id.into(),
@@ -290,6 +290,15 @@ fn describe_value(services: &Services) -> Value {
             args: None,
         })
         .collect();
+    for plugin_action in services.plugins().all_enabled_actions() {
+        actions.push(ActionSpec {
+            id: plugin_action.full_id,
+            label: plugin_action.label,
+            category: "Plugins".into(),
+            shortcut: None,
+            args: None,
+        });
+    }
     json!({
         "app": "tally",
         "version": tally_core::version(),

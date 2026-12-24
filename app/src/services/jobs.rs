@@ -133,6 +133,9 @@ impl Services {
         for control in self.op_controls.lock().values() {
             control.put_down();
         }
+        for cancel in self.plugin_cancels.lock().values() {
+            cancel.cancel();
+        }
     }
 
     pub fn all_apart(&self) -> bool {

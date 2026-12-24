@@ -395,6 +395,8 @@ pub struct Services {
     config_error: Mutex<Option<String>>,
     pub history: Mutex<History>,
     commands: Mutex<VecDeque<AppCommand>>,
+    plugins: RwLock<crate::plugins::PluginCatalog>,
+    plugin_cancels: Mutex<HashMap<u64, tally_core::plugins::CancelHandle>>,
 }
 
 #[derive(Default)]
@@ -768,6 +770,8 @@ impl Services {
             config_error: Mutex::new(loaded.error),
             history: Mutex::new(History::default()),
             commands: Mutex::new(VecDeque::new()),
+            plugins: RwLock::new(crate::plugins::PluginCatalog::default()),
+            plugin_cancels: Mutex::new(HashMap::new()),
         });
         for _ in 0..count {
             let rx = receive.clone();
@@ -1868,6 +1872,10 @@ impl Services {
     }
 
     pub fn cancel_operation(&self, id: u64) {
+        if let Some(cancel) = self.plugin_cancels.lock().get(&id).cloned() {
+            cancel.cancel();
+            return;
+        }
         let Some(control) = self.op_controls.lock().get(&id).cloned() else {
             return;
         };
@@ -1902,6 +1910,133 @@ impl Services {
 
     pub fn release_folder(&self, folder: &Path) {
         self.claimed.lock().remove(folder);
+    }
+
+    pub fn plugins(&self) -> parking_lot::RwLockReadGuard<'_, crate::plugins::PluginCatalog> {
+        self.plugins.read()
+    }
+
+    pub fn refresh_plugins(&self) {
+        let services = self.shared();
+        self.background(move || {
+            let fresh = crate::plugins::PluginCatalog::load();
+            {
+                let mut current = services.plugins.write();
+                let errors = std::mem::take(&mut current.runtime_errors);
+                *current = fresh;
+                let ids: HashSet<&str> = current.records.iter().map(|r| r.id.as_str()).collect();
+                current.runtime_errors = errors
+                    .into_iter()
+                    .filter(|(id, _)| ids.contains(id.as_str()))
+                    .collect();
+            }
+            services.wake();
+        });
+    }
+
+    #[cfg(test)]
+    pub fn reload_plugins_sync(&self) {
+        let fresh = crate::plugins::PluginCatalog::load();
+        let mut current = self.plugins.write();
+        let errors = std::mem::take(&mut current.runtime_errors);
+        *current = fresh;
+        let ids: HashSet<&str> = current.records.iter().map(|r| r.id.as_str()).collect();
+        current.runtime_errors = errors
+            .into_iter()
+            .filter(|(id, _)| ids.contains(id.as_str()))
+            .collect();
+    }
+
+    pub fn set_plugin_enabled(&self, id: &str, enabled: bool) {
+        let snapshot = {
+            let mut catalog = self.plugins.write();
+            catalog.store.set_enabled(id, enabled);
+            for record in &mut catalog.records {
+                if record.id == id {
+                    record.enabled = enabled;
+                }
+            }
+            catalog.runtime_errors.remove(id);
+            catalog.store.clone()
+        };
+        self.background(move || {
+            if let Err(error) = snapshot.save() {
+                tracing::warn!("saving plugins.toml: {error:#}");
+            }
+        });
+        self.wake();
+    }
+
+    pub fn set_plugin_setting(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        value: tally_core::plugins::SettingValue,
+    ) {
+        let snapshot = {
+            let mut catalog = self.plugins.write();
+            let clamped = catalog
+                .record(plugin_id)
+                .and_then(|r| r.manifest.as_ref())
+                .and_then(|m| m.settings.iter().find(|s| s.key == key))
+                .map(|def| def.clamp(Some(&value)))
+                .unwrap_or(value);
+            catalog.store.set_setting(plugin_id, key, clamped);
+            catalog.store.clone()
+        };
+        self.background(move || {
+            if let Err(error) = snapshot.save() {
+                tracing::warn!("saving plugins.toml: {error:#}");
+            }
+        });
+        self.wake();
+    }
+
+    pub fn remove_plugin(&self, id: &str) -> anyhow::Result<()> {
+        let snapshot = {
+            let mut catalog = self.plugins.write();
+            tally_core::plugins::remove_plugin(id, &mut catalog.store)?;
+            catalog.runtime_errors.remove(id);
+            catalog.records = tally_core::plugins::discover(&catalog.store);
+            catalog.store.clone()
+        };
+        snapshot.save()?;
+        self.wake();
+        Ok(())
+    }
+
+    pub fn record_plugin_error(&self, id: &str, message: String) {
+        self.plugins
+            .write()
+            .runtime_errors
+            .insert(id.to_owned(), message);
+        self.wake();
+    }
+
+    pub fn clear_plugin_error(&self, id: &str) {
+        if self.plugins.write().runtime_errors.remove(id).is_some() {
+            self.wake();
+        }
+    }
+
+    pub fn register_plugin_cancel(&self, job_id: u64, cancel: tally_core::plugins::CancelHandle) {
+        self.plugin_cancels.lock().insert(job_id, cancel);
+    }
+
+    pub fn unregister_plugin_cancel(&self, job_id: u64) {
+        self.plugin_cancels.lock().remove(&job_id);
+    }
+
+    pub fn push_plugin_op(&self, window: u64, id: u64, event: OpEvent) {
+        self.push(window, Event::Op { id, event });
+    }
+
+    pub fn push_followup(
+        &self,
+        window: u64,
+        followup: impl FnOnce(&mut crate::state::Ui, &mut rune::Tx) + Send + 'static,
+    ) {
+        self.push(window, Event::Then(Followup(Box::new(followup))));
     }
 
     fn extracting_to(&self, folder: &Path) -> bool {

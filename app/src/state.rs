@@ -1561,9 +1561,22 @@ pub enum Dialog {
     OpenWith {
         paths: Vec<PathBuf>,
     },
-    Scripts {
+    PluginInput {
+        plugin_id: String,
+        action_id: String,
+        input: tally_core::plugins::InputDef,
+        edit: TextEdit,
         paths: Vec<PathBuf>,
-        scripts: Vec<tally_core::xdg::Script>,
+        folder: Option<PathBuf>,
+        surface: tally_core::plugins::MenuSurface,
+        error: Option<String>,
+    },
+    SendTo {
+        generation: u64,
+        paths: Vec<PathBuf>,
+        loading: bool,
+        targets: Vec<crate::plugins::SendChoice>,
+        errors: Vec<String>,
     },
     Drop {
         paths: Vec<PathBuf>,

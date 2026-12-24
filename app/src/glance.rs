@@ -411,7 +411,8 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
     entry.read_details();
     let path = entry.path();
     let stamp = stamp_of(&entry);
-    let kind = kind_of(&entry, Some(&tally_core::xdg::detect_mime(&path)));
+    let detected_mime = tally_core::xdg::detect_mime(&path);
+    let kind = kind_of(&entry, Some(&detected_mime));
     let playable = path.is_file();
     let body = match kind {
         Kind::Image => Some(match services.read_picture(&path, px) {
@@ -425,7 +426,29 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
         }),
         Kind::Video if playable => Some(Body::Video),
         Kind::Video | Kind::Audio if !playable => Some(Body::Failed(NO_PREVIEW.into())),
-        Kind::Other => Some(Body::Failed(NO_PREVIEW.into())),
+        Kind::Other => {
+            if playable
+                && let Some(preview) =
+                    crate::plugins::preview_for_glance(services, &path, Some(&detected_mime), px)
+            {
+                Some(match preview {
+                    Ok(tally_core::plugins::PreviewContent::Text(text)) => Body::Text(text.into()),
+                    Ok(tally_core::plugins::PreviewContent::Png(png_path)) => {
+                        let out = match services.read_picture(&png_path, px) {
+                            Ok(image) => Body::Picture(image),
+                            Err(error) => Body::Failed(error),
+                        };
+                        if let Some(dir) = png_path.parent() {
+                            let _ = tally_core::safe_fs::remove_whole(dir);
+                        }
+                        out
+                    }
+                    Err(error) => Body::Failed(error),
+                })
+            } else {
+                Some(Body::Failed(NO_PREVIEW.into()))
+            }
+        }
         Kind::Folder | Kind::Pdf | Kind::Video | Kind::Audio => None,
     };
     update_facts(&path, stamp, |facts| facts.kind = Some(kind));

@@ -1117,14 +1117,49 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 );
             }
             if s.pane().location.native_path().is_some() && s.chooser.is_none() {
-                menu = menu.item(
-                    menu_item(k, icons_on, "Scripts…")
-                        .command_shortcut(s, "scripts")
-                        .on_select(|s: &mut Ui| {
-                            actions::open_scripts_dialog(s);
-                            s.context_menu = None;
-                        }),
+                let matched = crate::plugins::matching_menu_actions(
+                    s,
+                    tally_core::plugins::MenuSurface::File,
                 );
+                let has_send = s.services.plugins().has_send_plugins();
+                if !matched.is_empty() || has_send {
+                    menu = menu.separator();
+                    for action in matched.iter().take(crate::plugins::INLINE_MENU_LIMIT) {
+                        let plugin_id = action.plugin_id.clone();
+                        let action_id = action.action_id.clone();
+                        let mut item =
+                            with_icon(MenuItem::new(action.label.clone()), icons_on, action.icon);
+                        if let Some(shortcut) = command_shortcut(s, &action.full_id) {
+                            item = item.shortcut(shortcut);
+                        }
+                        menu = menu.item(item.on_select(move |s: &mut Ui| {
+                            s.context_menu = None;
+                            crate::plugins::invoke_action(
+                                s,
+                                &plugin_id,
+                                &action_id,
+                                tally_core::plugins::MenuSurface::File,
+                                None,
+                            );
+                        }));
+                    }
+                    if matched.len() > crate::plugins::INLINE_MENU_LIMIT {
+                        menu = menu.item(menu_item(k, icons_on, "Plugins…").on_select(
+                            |s: &mut Ui| {
+                                s.context_menu = None;
+                                crate::palette::open_plugins(s);
+                            },
+                        ));
+                    }
+                    if has_send {
+                        menu = menu.item(menu_item(k, icons_on, "Send to…").on_select(
+                            |s: &mut Ui| {
+                                s.context_menu = None;
+                                crate::plugins::open_send_dialog(s);
+                            },
+                        ));
+                    }
+                }
             }
             menu = menu.separator().item(
                 menu_item(k, icons_on, "Properties")
@@ -1288,17 +1323,39 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
             );
         }
-        if s.chooser.is_none() {
-            menu = menu
-                .item(
-                    menu_item(k, icons_on, "Scripts…")
-                        .command_shortcut(s, "scripts")
-                        .on_select(|s: &mut Ui| {
-                            actions::open_scripts_dialog(s);
-                            s.context_menu = None;
-                        }),
-                )
-                .separator();
+        if native && s.chooser.is_none() {
+            let matched = crate::plugins::matching_menu_actions(
+                s,
+                tally_core::plugins::MenuSurface::Background,
+            );
+            if !matched.is_empty() {
+                for action in matched.iter().take(crate::plugins::INLINE_MENU_LIMIT) {
+                    let plugin_id = action.plugin_id.clone();
+                    let action_id = action.action_id.clone();
+                    let mut item =
+                        with_icon(MenuItem::new(action.label.clone()), icons_on, action.icon);
+                    if let Some(shortcut) = command_shortcut(s, &action.full_id) {
+                        item = item.shortcut(shortcut);
+                    }
+                    menu = menu.item(item.on_select(move |s: &mut Ui| {
+                        s.context_menu = None;
+                        crate::plugins::invoke_action(
+                            s,
+                            &plugin_id,
+                            &action_id,
+                            tally_core::plugins::MenuSurface::Background,
+                            None,
+                        );
+                    }));
+                }
+                if matched.len() > crate::plugins::INLINE_MENU_LIMIT {
+                    menu = menu.item(menu_item(k, icons_on, "Plugins…").on_select(|s: &mut Ui| {
+                        s.context_menu = None;
+                        crate::palette::open_plugins(s);
+                    }));
+                }
+            }
+            menu = menu.separator();
         }
         menu = menu.item(
             menu_item(k, icons_on, "Settings")

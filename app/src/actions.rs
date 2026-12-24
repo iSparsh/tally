@@ -2820,19 +2820,6 @@ pub fn confirm_clear_recent(ui: &mut Ui) {
     );
 }
 
-pub fn open_scripts_dialog(ui: &mut Ui) {
-    let paths = selected_paths(ui);
-    ui.services
-        .offload(ui.id, tally_core::xdg::scripts, move |ui, _, scripts| {
-            ui.dialog = Some(Dialog::Scripts { paths, scripts })
-        });
-}
-
-pub fn open_scripts_folder(ui: &mut Ui) {
-    let dir = tally_core::xdg::scripts_dir();
-    open_own_folder(ui, "Could not open the scripts folder", dir);
-}
-
 fn open_own_folder(ui: &mut Ui, title: &'static str, folder: PathBuf) {
     let target = folder.clone();
     ui.services.offload(
@@ -2853,23 +2840,6 @@ pub fn open_config_folder(ui: &mut Ui) {
     let path = ui.services.config_path();
     let folder = path.parent().unwrap_or(Path::new("/")).to_path_buf();
     open_own_folder(ui, "Could not open the settings folder", folder);
-}
-
-pub fn run_custom_script(ui: &mut Ui, script: tally_core::xdg::Script, paths: Vec<PathBuf>) {
-    let cwd = ui
-        .pane()
-        .location
-        .native_path()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
-    let path = script.path.clone();
-    attempt(
-        ui,
-        "Could not run the script",
-        &path,
-        "Run Script",
-        move || tally_core::xdg::run_script(&script, &paths, &cwd),
-    );
 }
 
 pub fn confirm_empty_trash(ui: &mut Ui) {
@@ -3376,7 +3346,7 @@ pub fn run_command(ui: &mut Ui, id: &str) {
             }
         }
         "compress" => compress_dialog(ui),
-        "scripts" => open_scripts_dialog(ui),
+        "scripts" => crate::palette::open_plugins(ui),
         "pin" => {
             if let Some(folder) = folder_to_pin(ui) {
                 toggle_pin(ui, folder);
@@ -3407,7 +3377,9 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         "palette" => crate::palette::open(ui),
         "quit" if ui.chooser.is_some() => cancel_chooser(ui),
         "quit" => ui.services.push_command(crate::services::AppCommand::Quit),
-        _ => {}
+        other => {
+            let _ = crate::plugins::invoke_by_full_id(ui, other);
+        }
     }
 }
 
