@@ -37,6 +37,7 @@ const PACE_SAMPLES: u32 = 4;
 const STALLED_AFTER: Duration = Duration::from_secs(8);
 const SEE_PROGRESS: &str = "Open Tally to see progress";
 const UNFINISHED_SHOWN: usize = 2;
+const CANCELLED_LEAD: &str = "Cancelled · ";
 const MAX_RUNNING_PERCENT: u8 = 99;
 const MAX_RUNNING_FRACTION: f32 = 0.99;
 
@@ -212,7 +213,8 @@ pub fn progress_bar_value(phase: JobPhase) -> Option<f32> {
     match phase {
         JobPhase::Running { fraction, .. } => Some(fraction),
         JobPhase::Paused { fraction, .. } => fraction,
-        JobPhase::Completed | JobPhase::Cancelled | JobPhase::Failed { .. } => Some(1.0),
+        JobPhase::Completed | JobPhase::Failed { .. } => Some(1.0),
+        JobPhase::Cancelled => None,
         JobPhase::Queued | JobPhase::Preparing | JobPhase::Finishing | JobPhase::Cancelling => None,
     }
 }
@@ -345,9 +347,11 @@ fn sidebar_detail(job: &JobView, phase: JobPhase) -> Option<String> {
             }
         }
         JobPhase::Queued | JobPhase::Preparing => current,
-        JobPhase::Failed { .. } | JobPhase::Cancelled | JobPhase::Completed => {
-            job.report.as_ref().map(|r| r.summary())
-        }
+        JobPhase::Cancelled => job
+            .report
+            .as_ref()
+            .and_then(|r| Some(r.summary().strip_prefix(CANCELLED_LEAD)?.to_owned())),
+        JobPhase::Failed { .. } | JobPhase::Completed => job.report.as_ref().map(|r| r.summary()),
     }
 }
 
@@ -359,6 +363,7 @@ struct IndicatorModel {
     bar_value: Option<f32>,
     a11y_label: String,
     failed: bool,
+    stopped: bool,
 }
 
 fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
@@ -390,6 +395,7 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
             bar_value: progress_bar_value(phase),
             a11y_label,
             failed: matches!(phase, JobPhase::Failed { .. }),
+            stopped: phase == JobPhase::Cancelled,
         });
     }
     if active.len() == 1 {
@@ -406,6 +412,7 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
             bar_value: progress_bar_value(phase),
             a11y_label,
             failed: false,
+            stopped: false,
         });
     }
     let queued = active.iter().filter(|job| job.queued).count();
@@ -432,6 +439,7 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
         bar_value,
         a11y_label,
         failed: false,
+        stopped: false,
     })
 }
 
@@ -495,13 +503,15 @@ pub fn sidebar_indicator(s: &Ui, k: &Kit) -> Option<El> {
                             k.c.text_muted
                         },
                     )),
-            )
-            .child(
-                Progress::new(model.bar_value)
-                    .value_text(model.status)
-                    .build(k)
-                    .label(model.title),
             );
+    if !model.stopped {
+        card = card.child(
+            Progress::new(model.bar_value)
+                .value_text(model.status)
+                .build(k)
+                .label(model.title),
+        );
+    }
     if let Some(detail) = model.detail {
         card = card.child(
             text(detail)
@@ -736,7 +746,7 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     )
                     .child(phase_status(k, phase, summary.clone())),
             );
-        if !failed || job.diagnostic.is_none() {
+        if phase != JobPhase::Cancelled && (!failed || job.diagnostic.is_none()) {
             item = item.child(
                 Progress::new(bar_value)
                     .value_text(summary)

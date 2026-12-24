@@ -603,7 +603,7 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
         }
     }
     if let Some(error) = &pane.error {
-        status.push_str(&format!(" · {error}"));
+        status.push_str(&format!(" · {}", crate::diagnostics::folder_problem(error)));
     }
     let free = pane
         .location

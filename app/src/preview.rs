@@ -460,6 +460,7 @@ fn hero(k: &Kit, visual: El, name: &str, summary: String) -> El {
                     .color(k.c.text_base)
                     .align(rune::Align::Center)
                     .max_lines(2)
+                    .wrap_anywhere()
                     .elide_middle(),
             )
             .child(

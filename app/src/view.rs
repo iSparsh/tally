@@ -303,8 +303,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 } else if was_narrow && s.window_size[0] >= NARROW_WIDTH {
                     s.sidebar_open |= std::mem::take(&mut s.sidebar_tucked);
                 }
-                if preview_fitted && !preview_fits(s) {
-                    s.preview_open = false;
+                let fits = preview_fits(s);
+                if preview_fitted && !fits {
+                    s.preview_tucked = std::mem::take(&mut s.preview_open);
+                } else if !preview_fitted && fits {
+                    s.preview_open |= std::mem::take(&mut s.preview_tucked);
                 }
                 s.services.wake_window(s.id);
             }

@@ -160,6 +160,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     }
     changes.last = Instant::now();
     let mut dirty = HashSet::new();
+    let mut around = HashSet::new();
     let mut replaced = HashSet::new();
     let mut all = changes.events.is_full();
     let mut pins = false;
@@ -187,6 +188,9 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             pins |= path == bookmarks;
             recents |= path == recent;
             if let Some(dir) = path.parent() {
+                if rearm && let Some(outer) = dir.parent() {
+                    around.insert(outer.to_owned());
+                }
                 dirty.insert(dir.to_owned());
             }
             dirty.insert(path);
@@ -203,7 +207,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
         let touched = if is_recent {
             recents
         } else {
-            dirty.contains(&path)
+            dirty.contains(&path) || around.contains(&path)
         };
         if !(all || touched || late.remove(&id)) {
             continue;

@@ -766,7 +766,7 @@ mod runtime_tests {
         let shown = {
             let [_, _, _, h] = viewport(&rt);
             let icon = rt.state.services.config().views.grid_icon_size;
-            let grid = crate::browser::grid_layout(viewport(&rt)[2], icon);
+            let grid = crate::browser::grid_layout(viewport(&rt)[2], icon, 0);
             let rows = (h / (grid.tile_h + super::GRID_ROW_GAP)).ceil() as usize + 1;
             rows * grid.columns
         };

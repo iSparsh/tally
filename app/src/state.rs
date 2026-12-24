@@ -28,6 +28,7 @@ use crate::services::{
 use crate::thumbs::Thumbs;
 
 const IN_PLACE: usize = 1000;
+const NEIGHBOUR_REACH: usize = 1000;
 
 #[derive(Clone, Debug)]
 pub struct StatusNote {
@@ -178,6 +179,7 @@ pub struct Pane {
     pub thumbnails: Thumbs,
     pub folder_sizes: HashMap<PathBuf, (Option<u64>, Option<u64>)>,
     pub pending_selection: Vec<PathBuf>,
+    pub renamed: Vec<Renamed>,
     pub archive_password: Option<String>,
     pub query: String,
     pub auto_select: bool,
@@ -224,6 +226,7 @@ impl Pane {
             thumbnails: Thumbs::default(),
             folder_sizes: HashMap::new(),
             pending_selection: Vec::new(),
+            renamed: Vec::new(),
             archive_password: None,
             query: String::new(),
             auto_select: true,
@@ -272,6 +275,7 @@ impl Pane {
             thumbnails: Thumbs::default(),
             folder_sizes: Default::default(),
             pending_selection: Vec::new(),
+            renamed: Vec::new(),
             archive_password: self.archive_password.clone(),
             query: if self.filter.is_some() {
                 self.query.clone()
@@ -603,6 +607,7 @@ impl Pane {
         self.empty_entries();
         self.clear_selection();
         self.pending_selection.clear();
+        self.renamed.clear();
         self.folder_sizes.clear();
         self.filter = None;
         self.query.clear();
@@ -701,6 +706,15 @@ impl Pane {
             }
             return;
         }
+        let fresh = self.opening();
+        let (followed, neighbour) = if fresh {
+            (Vec::new(), None)
+        } else {
+            (
+                self.follow_renamed(&listing.entries),
+                self.neighbour(&listing.entries),
+            )
+        };
         self.loading = false;
         self.stepping = None;
         self.error = listing.error.clone();
@@ -717,6 +731,13 @@ impl Pane {
             self.rebuild_rows();
         }
         self.retain_listing_selection();
+        for path in &followed {
+            self.selection.insert(path.clone());
+        }
+        if self.cursor.is_none() {
+            self.cursor = followed.into_iter().next().or(neighbour);
+            self.anchor = self.cursor.clone();
+        }
         if !self.pending_selection.is_empty() {
             let mut wanted = Selection::on(&self.entries);
             let found: Vec<usize> = self
@@ -734,7 +755,7 @@ impl Pane {
             self.anchor = self.cursor.clone();
             self.pending_selection.clear();
         }
-        if self.auto_select {
+        if self.auto_select && fresh {
             if self.cursor.is_none() {
                 self.cursor = self.first_path();
             }
@@ -1090,6 +1111,43 @@ impl Pane {
         }
     }
 
+    fn follow_renamed(&mut self, entries: &Entries) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut waiting = std::mem::take(&mut self.renamed);
+        waiting.retain_mut(|renamed| {
+            if entries.find(&renamed.from).is_some() {
+                return true;
+            }
+            renamed.lost |= self.selection.contains(&renamed.from);
+            let wanted = renamed.lost
+                && (self.selection.is_empty() || self.selection.contains(&renamed.from));
+            if entries.find(&renamed.to).is_none() {
+                return true;
+            }
+            if wanted {
+                found.push(renamed.to.clone());
+            }
+            false
+        });
+        self.renamed = waiting;
+        found
+    }
+
+    fn neighbour(&self, entries: &Entries) -> Option<PathBuf> {
+        let cursor = self.cursor.as_ref()?;
+        if entries.find(cursor).is_some() {
+            return None;
+        }
+        let place = self.visible_place(cursor)?;
+        let after = place + 1..(place + 1 + NEIGHBOUR_REACH).min(self.shown.order.len());
+        let before = (place.saturating_sub(NEIGHBOUR_REACH)..place).rev();
+        after
+            .chain(before)
+            .filter_map(|place| self.entries.get(self.nth_visible(place)?))
+            .map(Entry::path)
+            .find(|path| entries.find(path).is_some())
+    }
+
     fn retain_listing_selection(&mut self) {
         if self.selection.len() <= IN_PLACE {
             self.selection.rebase(&self.entries);
@@ -1209,6 +1267,22 @@ impl Tab {
 pub enum Leaving {
     Stopping { since: std::time::Instant },
     Background,
+}
+
+pub struct Renamed {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub lost: bool,
+}
+
+impl Renamed {
+    pub fn new(from: PathBuf, to: PathBuf) -> Self {
+        Self {
+            from,
+            to,
+            lost: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1334,6 +1408,13 @@ pub struct Glance {
     pub content: GlanceContent,
     pub player: Option<Player>,
     pub playhead: Playhead,
+    pub member: Option<PathBuf>,
+}
+
+impl Glance {
+    pub fn listed_path(&self) -> PathBuf {
+        self.member.clone().unwrap_or_else(|| self.entry.path())
+    }
 }
 
 pub enum GlanceContent {
@@ -1665,6 +1746,7 @@ pub struct Ui {
     pub closed: bool,
     pub tab_revealed: (usize, usize),
     pub sidebar_tucked: bool,
+    pub preview_tucked: bool,
     pub leaving: Option<Leaving>,
     pub conflict_default: Option<ConflictChoice>,
     pub overlay_was_open: bool,
@@ -1822,6 +1904,7 @@ impl Ui {
             away: false,
             closed: false,
             tab_revealed: (0, 1),
+            preview_tucked: false,
             sidebar_tucked: !chooser_mode
                 && config.appearance.show_sidebar
                 && config.appearance.window_width < crate::view::NARROW_WIDTH,
@@ -1870,7 +1953,7 @@ impl Ui {
             closed_tabs: Vec::new(),
         };
         if !crate::view::preview_fits(&ui) {
-            ui.preview_open = false;
+            ui.preview_tucked = std::mem::take(&mut ui.preview_open);
         }
         ui.update_window_info();
         ui
@@ -2464,7 +2547,7 @@ impl Ui {
             active_tab: self.active_tab,
             show_sidebar: Some(self.sidebar_open || self.sidebar_tucked),
             sidebar_width: Some(self.sidebar_width),
-            show_preview: Some(self.preview_open),
+            show_preview: Some(self.preview_open || self.preview_tucked),
             preview_width: Some(self.preview_width),
             size: Some(self.window_size),
             title: self.title_override.clone(),

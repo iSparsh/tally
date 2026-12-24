@@ -1336,7 +1336,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "Size caption",
-        "Show the Size word above values.",
+        "Show the size under each name in the grid.",
         c.show_size_caption,
         |s: &mut Ui| {
             s.services
@@ -1345,7 +1345,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "Type caption",
-        "Show the Type word above values.",
+        "Show the type under each name in the grid.",
         c.show_type_caption,
         |s: &mut Ui| {
             s.services
@@ -1354,7 +1354,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "Modified caption",
-        "Show the Modified word above values.",
+        "Show the modified date under each name in the grid.",
         c.show_modified_caption,
         |s: &mut Ui| {
             s.services
@@ -2556,6 +2556,8 @@ fn accent_swatches(config: &Config, k: &Kit, dark: bool) -> El {
         .role("radiogroup")
         .label("Accent")
         .focus_group()
+        .w_full()
+        .flex_wrap()
         .gap(8.0)
         .items_center()
         .py(2.0)

@@ -94,7 +94,9 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
             let mut updated = false;
             for (path, &(size, items)) in &sizes {
                 if let Some(entry) = pane.entries.find(path) {
-                    entry.set_folder(size, items);
+                    if entry.archive_index().is_none() {
+                        entry.set_folder(size, items);
+                    }
                     pane.folder_sizes.insert(path.clone(), (size, items));
                     updated = true;
                 }
@@ -772,6 +774,11 @@ fn handle_event(
                     s.services.notify(title, detail);
                 }
                 actions::trim_jobs(&mut s.jobs);
+                if failed || report.cancelled {
+                    for pane in s.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+                        pane.renamed.clear();
+                    }
+                }
                 if failed {
                     actions::error_for_op(s, id, &label, &report);
                 }
@@ -796,6 +803,7 @@ fn handle_event(
                     tx.wake_after(STATUS_NOTE_TTL);
                 }
                 actions::refresh(s);
+                actions::refresh_around(s, &report);
             }
         },
     }

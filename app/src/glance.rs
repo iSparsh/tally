@@ -21,6 +21,7 @@ use rune_kit::{
 
 use tally_core::Entry;
 use tally_core::entry::format_size;
+use tally_core::location::{ArchiveLocation, Location};
 use tally_core::thumbnails::MediaInfo;
 
 use crate::actions;
@@ -202,22 +203,63 @@ fn update_facts(path: &Path, stamp: Stamp, f: impl FnOnce(&mut Facts)) {
     keep_facts(&mut map, path.to_path_buf(), facts);
 }
 
+fn archive_member(
+    pane: &crate::state::Pane,
+    entry: &Entry,
+) -> Option<(ArchiveLocation, String, Option<String>)> {
+    let Location::Archive(archive) = &pane.location else {
+        return None;
+    };
+    if entry.is_dir_like() {
+        return None;
+    }
+    let path = entry.path();
+    let folder = path.strip_prefix(&archive.source).ok()?.parent()?;
+    let location = ArchiveLocation {
+        source: archive.source.clone(),
+        inner: folder
+            .iter()
+            .map(|part| part.to_string_lossy().into_owned())
+            .collect(),
+    };
+    Some((
+        location,
+        entry.name.to_string(),
+        pane.archive_password.clone(),
+    ))
+}
+
 pub fn request_preview(ui: &mut Ui) {
     let Some(glance) = &ui.glance else { return };
     let entry = glance.entry.clone();
     let path = entry.path().to_path_buf();
+    let member = archive_member(ui.pane(), &entry);
+    let extracted = member.is_some();
     ui.services.offload(
         ui.id,
         move || {
             let computed = crate::services::guarded(move || {
+                let entry = match member {
+                    Some((location, name, password)) => {
+                        let copy = tally_core::archive::extract_member_to_temp(
+                            &location,
+                            &name,
+                            password.as_deref(),
+                        )
+                        .map_err(|error| crate::diagnostics::plain_cause(&error.to_string()))?;
+                        Entry::from_path(&copy, true)
+                    }
+                    None => entry,
+                };
                 entry.read_details();
                 let mime = tally_core::xdg::detect_mime(&entry.path());
                 let playable = entry.path().is_file();
-                (entry, mime, playable)
-            });
+                Ok((entry, mime, playable))
+            })
+            .and_then(|computed| computed);
             (path, computed)
         },
-        |ui, _, (path, computed)| {
+        move |ui, _, (path, computed)| {
             if !ui
                 .glance
                 .as_ref()
@@ -229,6 +271,7 @@ pub fn request_preview(ui: &mut Ui) {
                 Ok((entry, mime, playable)) => {
                     if let Some(glance) = &mut ui.glance {
                         glance.entry = entry.clone();
+                        glance.member = extracted.then_some(path);
                     }
                     show_preview(ui, entry, &mime, playable);
                 }
@@ -847,7 +890,7 @@ fn open_glanced(s: &mut Ui) {
     let Some(glance) = s.glance.take() else {
         return;
     };
-    actions::open_entry(s, glance.entry.path(), Default::default());
+    actions::open_entry(s, glance.listed_path(), Default::default());
 }
 
 fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
@@ -900,7 +943,7 @@ pub fn step(ui: &mut Ui, delta: isize) {
         return;
     };
     let current = pane
-        .visible_place(&glance.entry.path())
+        .visible_place(&glance.listed_path())
         .unwrap_or(glance.index.min(last));
     let next = current.saturating_add_signed(delta).min(last);
     if next == current {
@@ -917,6 +960,7 @@ pub fn step(ui: &mut Ui, delta: isize) {
         content: GlanceContent::Loading,
         player: None,
         playhead: Default::default(),
+        member: None,
     });
     request_preview(ui);
 }

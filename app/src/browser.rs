@@ -54,6 +54,8 @@ const MILLER_CHEVRON: f32 = 12.0;
 const ROW_PAD_X: f32 = 8.0;
 pub(crate) const LIST_INSET: f32 = 4.0;
 const ROW_GAP: f32 = 8.0;
+const COLUMN_GRIP: f32 = 12.0;
+const COLUMN_DIVIDER: f32 = 12.0;
 pub(crate) const GRID_PAD: f32 = 16.0;
 pub(crate) const GRID_GAP: f32 = 4.0;
 pub(crate) const GRID_ROW_GAP: f32 = 12.0;
@@ -75,7 +77,26 @@ pub(crate) fn display_scale() -> f32 {
 }
 
 fn label_line_height() -> f32 {
-    let style = rune_theme_opencode::kit(true).ty.text_small;
+    line_height(rune_theme_opencode::kit(true).ty.text_small)
+}
+
+fn caption_line_height() -> f32 {
+    line_height(rune_theme_opencode::kit(true).ty.text_xsmall)
+}
+
+fn grid_captions(pane: &Pane, config: &Config) -> usize {
+    [
+        pane.search.is_some(),
+        config.views.show_size_caption,
+        config.views.show_type_caption,
+        config.views.show_modified_caption,
+    ]
+    .into_iter()
+    .filter(|on| *on)
+    .count()
+}
+
+fn line_height(style: rune::TextStyle) -> f32 {
     if style.line_height > 0.0 {
         style.line_height
     } else {
@@ -109,13 +130,17 @@ pub fn row_height(density: Density, icon: f32) -> f32 {
     snap4(base.max(icon + ROW_ICON_PADDING))
 }
 
-pub fn grid_layout(width: f32, icon: f32) -> GridLayout {
+pub fn grid_layout(width: f32, icon: f32, captions: usize) -> GridLayout {
     let tile_w = snap4((icon + TILE_EXTRA_WIDTH).max(TILE_MIN_WIDTH));
     let available = (width - GRID_PAD * 2.0).max(tile_w);
     let columns = (((available + GRID_GAP) / (tile_w + GRID_GAP)).floor() as usize)
         .clamp(1, GRID_MAX_COLUMNS);
     let cell_w = (available / columns as f32).floor().max(tile_w);
-    let label_h = TILE_LABEL_LINES * label_line_height();
+    let caption_h = match captions {
+        0 => 0.0,
+        lines => TILE_PAD + lines as f32 * caption_line_height(),
+    };
+    let label_h = TILE_LABEL_LINES * label_line_height() + caption_h;
     GridLayout {
         columns,
         tile_w,
@@ -338,7 +363,7 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         Vec::new()
     };
     let header = if view == ViewMode::List {
-        let header = list_header(pane, k, &config, &columns);
+        let header = list_header(pane, k, &config, &columns, viewport[0]);
         match s.tab().panes.iter().position(|p| p.id == pane_id) {
             Some(index) => crate::tabs::pane_grip(header, index),
             None => header,
@@ -360,6 +385,7 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
                 cx.layout_size(&format!("{}-scroll", pane.scroll_key_for()))
                     .map_or(900.0, |size| size[0]),
                 grid_icon_size(s, &config),
+                grid_captions(pane, &config),
             );
             draft_tile(s, inline, k, grid_icon_size(s, &config), layout)
         } else {
@@ -413,7 +439,7 @@ fn fitted_columns(config: &Config, width: f32) -> Vec<SortKey> {
         .collect()
 }
 
-fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey]) -> El {
+fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room: f32) -> El {
     let mut header = row()
         .key("list-header")
         .w_full()
@@ -433,6 +459,19 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey]) -> El
         true,
     );
     let located = shows_location(pane);
+    let spare = columns
+        .iter()
+        .fold(room - (ROW_PAD_X + LIST_INSET) * 2.0, |spare, key| {
+            spare - config.columns.width(*key).max(48.0) - ROW_GAP
+        });
+    let flexes = move |spare: f32| {
+        let name = if located {
+            (spare - ROW_GAP) / 2.0
+        } else {
+            spare
+        };
+        name < NAME_MAX_WIDTH
+    };
     header = header.child(name.key("name").max_w(NAME_MAX_WIDTH));
     for key in columns.iter().copied() {
         let width = config.columns.width(key).max(48.0);
@@ -450,19 +489,31 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey]) -> El
                 false,
             )))
             .child(
-                el().absolute(width - 3.0, 0.0)
-                    .w(6.0)
-                    .h_full()
-                    .cursor(rune::Cursor::ResizeEw)
-                    .on_drag(move |s: &mut Ui, drag, _| match drag.phase {
-                        rune::Phase::Down => drag.data = width,
-                        rune::Phase::Move => {
-                            let next = (drag.data + drag.dx).clamp(64.0, 2048.0);
-                            s.services
-                                .update_config_silent(move |c| c.columns.set_width(key, next));
-                        }
-                        rune::Phase::Up => s.services.save_config(),
-                    }),
+                el().absolute(
+                    if flexes(spare) { 0.0 } else { width + ROW_GAP }
+                        - (COLUMN_GRIP + ROW_GAP) / 2.0,
+                    0.0,
+                )
+                .key("column-grip")
+                .w(COLUMN_GRIP)
+                .h_full()
+                .center()
+                .child(el().size(1.0, COLUMN_DIVIDER).fill(k.c.border_base))
+                .cursor(rune::Cursor::ResizeEw)
+                .on_drag(move |s: &mut Ui, drag, _| match drag.phase {
+                    rune::Phase::Down => drag.data = width,
+                    rune::Phase::Move => {
+                        let pull = match (flexes(spare + width - drag.data), located) {
+                            (true, true) => -2.0,
+                            (true, false) => -1.0,
+                            (false, _) => 1.0,
+                        };
+                        let next = (drag.data + drag.dx * pull).clamp(64.0, 2048.0);
+                        s.services
+                            .update_config_silent(move |c| c.columns.set_width(key, next));
+                    }
+                    rune::Phase::Up => s.services.save_config(),
+                }),
             );
         header = header.child(cell);
     }
@@ -992,7 +1043,11 @@ fn grid(
     let width = cx
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
         .map_or(900.0, |s| s[0]);
-    let layout = grid_layout(width, grid_icon_size(s, config));
+    let layout = grid_layout(
+        width,
+        grid_icon_size(s, config),
+        grid_captions(pane, config),
+    );
     pane.grid_columns
         .store(layout.columns, std::sync::atomic::Ordering::Relaxed);
     let columns = layout.columns;
@@ -1157,6 +1212,7 @@ fn grid_tile(
         .align(Align::Center)
         .w_full()
         .max_lines(2)
+        .wrap_anywhere()
         .help_when_truncated(entry.name.clone());
     label = match config.views.filename_truncation {
         tally_core::config::FilenameTruncation::Middle => label.elide_middle(),
@@ -1166,21 +1222,16 @@ fn grid_tile(
         Some(inline) => tile.child(inline_input(inline, k, TILE_INPUT_HEIGHT)),
         None => tile.child(label),
     };
+    let mut captions = Vec::new();
     if pane.search.is_some() {
-        let parent = entry
-            .path()
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        tile = tile.child(
-            text(parent)
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .center()
-                .truncate_middle(),
+        captions.push(
+            entry
+                .path()
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
         );
     }
-    let mut captions = Vec::new();
     if config.views.show_size_caption && !entry.is_dir_like() && entry.has_details() {
         captions.push(format_size(entry.size));
     }
@@ -1195,13 +1246,14 @@ fn grid_tile(
         ));
     }
     if !captions.is_empty() {
-        tile = tile.child(
-            text(captions.join(" · "))
+        tile = tile.child(col().w_full().children(captions.into_iter().map(|caption| {
+            text(caption)
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
-                .center()
-                .truncate(),
-        );
+                .align(Align::Center)
+                .w_full()
+                .truncate_middle()
+        })));
     }
     tile
 }
@@ -1472,7 +1524,8 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
     if let Some(error) = &pane.error {
         let location = pane.location.clone();
         let err = error.clone();
-        let display_error = crate::diagnostics::sanitize_text(error);
+        let display_error =
+            crate::diagnostics::sanitize_text(&crate::diagnostics::folder_problem(error));
         return col()
             .w_full()
             .h_full()
@@ -1825,6 +1878,13 @@ struct GridSection {
     rows: Range<usize>,
 }
 
+pub(crate) fn lines_away(pane: &Pane, columns: usize, lines: isize) -> Option<isize> {
+    let row = pane.shown.row_of(cursor_index(pane)?)?;
+    let place = |row: usize| (row - pane.shown.headers_before(row)) as isize;
+    let target = GridRows::new(pane, columns).moved(row, lines)?;
+    Some(place(target) - place(row))
+}
+
 pub(crate) struct GridRows {
     columns: usize,
     sections: Vec<GridSection>,
@@ -1871,6 +1931,23 @@ impl GridRows {
         let section = self.sections.iter().find(|s| s.rows.contains(&row))?;
         let line = (row - section.rows.start) / self.columns;
         Some(section.start + usize::from(section.header.is_some()) + line)
+    }
+
+    fn moved(&self, row: usize, lines: isize) -> Option<usize> {
+        let mut line = self.holding(row)?;
+        let tiles = |line| match self.get(line)? {
+            GridRow::Tiles(tiles) => Some(tiles),
+            GridRow::Group(_) => None,
+        };
+        let column = row - tiles(line)?.start;
+        for _ in 0..lines.unsigned_abs() {
+            line = line.checked_add_signed(lines.signum())?;
+            if matches!(self.get(line)?, GridRow::Group(_)) {
+                line = line.checked_add_signed(lines.signum())?;
+            }
+        }
+        let landed = tiles(line)?;
+        Some((landed.start + column).min(landed.end - 1))
     }
 
     pub fn between(

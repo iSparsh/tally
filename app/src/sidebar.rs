@@ -12,6 +12,7 @@ use crate::actions;
 use crate::services::{IS_FOLDER, WRITABLE};
 use crate::state::{Dialog, DropSite, SpringTarget, Ui};
 
+const TREE_SHARE: f32 = 0.5;
 const ROW_HEIGHT: f32 = 32.0;
 const DRIVE_ROW_HEIGHT: f32 = 44.0;
 const ICON_SIZE: f32 = 16.0;
@@ -72,6 +73,12 @@ fn with_centered_glyph(
         }),
     };
     row.avatar(icon.offset(0.0, k.caption().line_height / 2.0))
+}
+
+fn tree_height(s: &Ui, k: &Kit) -> f32 {
+    let row = rune_kit::TreeStyle::from_kit(k).row_height;
+    let room = (s.window_size[1] * TREE_SHARE / row).floor().max(1.0);
+    room.min(s.folder_tree.visible_len() as f32) * row
 }
 
 fn section(s: &Ui, title: &str, key: &'static str) -> SidebarSection {
@@ -164,8 +171,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             s.navigate(Location::local(crate::actions::tree_path(id)));
             tx.blur();
         })
+        .on_menu(|s: &mut Ui, id, point, _| {
+            actions::place_context(s, Location::local(crate::actions::tree_path(id)), point)
+        })
         .build(s, k)
-        .h(280.0)
+        .h(tree_height(s, k))
         .w_full();
         let section = section(s, "Folders", "folders").row(tree_el);
         sidebar = sidebar.child(spring_section(s, "folders", section, k));

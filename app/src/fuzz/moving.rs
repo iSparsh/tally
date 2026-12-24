@@ -1134,6 +1134,24 @@ fn sidebar_folder_tree_picks_up_a_new_folder_from_disk() {
         pane.location == Location::local(added.clone()) && !pane.loading
     });
     assert!(app.rt.state.folder_tree.is_selected(&added_id));
+    assert!(!app.rt.state.folder_tree.is_branch(&added_id));
+    let row = app
+        .rt
+        .elements()
+        .into_iter()
+        .find(|element| element.path == target)
+        .expect("the folder row is still shown")
+        .rect;
+    app.rt
+        .secondary_down(row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+    app.rt
+        .secondary_up(row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+    app.frame(FRAMES[1]);
+    let menu = app.rt.state.context_menu.as_ref();
+    assert_eq!(
+        menu.and_then(|menu| menu.place.clone()),
+        Some(Location::local(added))
+    );
 }
 
 #[test]

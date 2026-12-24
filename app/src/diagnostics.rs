@@ -8,6 +8,8 @@ use tally_core::location::Location;
 use tally_core::operations::OpReport;
 
 pub const OS_ERROR: &str = " (os error ";
+const GONE: &str = "It is no longer there";
+const FOLDER_GONE: &str = "This folder no longer exists";
 const CAUSES: &[(Errno, &str)] = &[
     (Errno::NOSPC, "The drive is full"),
     (Errno::DQUOT, "Your storage limit is reached"),
@@ -21,7 +23,7 @@ const CAUSES: &[(Errno, &str)] = &[
     (Errno::HOSTDOWN, "The drive stopped responding"),
     (Errno::FBIG, "The file is too large for this drive"),
     (Errno::NAMETOOLONG, "The name is too long for this drive"),
-    (Errno::NOENT, "It is no longer there"),
+    (Errno::NOENT, GONE),
     (Errno::ACCESS, "You don’t have permission"),
     (Errno::PERM, "This isn’t allowed here"),
     (Errno::BUSY, "It is in use"),
@@ -277,6 +279,14 @@ pub fn plain_cause(message: &str) -> String {
         (None, Some((_, cause))) => format!("{cause}{rest}"),
         (_, None) => format!("{before}{rest}"),
     }
+}
+
+pub fn folder_problem(message: &str) -> String {
+    let cause = plain_cause(message);
+    if cause.ends_with(GONE) {
+        return FOLDER_GONE.to_owned();
+    }
+    cause
 }
 
 pub fn sanitize_inline(input: &str) -> String {

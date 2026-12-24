@@ -24,7 +24,7 @@ const NOTICE_PATHS_SHOWN: usize = 3;
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
 use crate::state::{
     Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive,
-    RenameProblem, SavePlan, SpringTarget, Ui, plan_save,
+    RenameProblem, Renamed, SavePlan, SpringTarget, Ui, plan_save,
 };
 
 pub fn selected_paths(ui: &Ui) -> Vec<PathBuf> {
@@ -60,7 +60,8 @@ pub fn ensure_sizes(ui: &mut Ui) {
     let entries = ui.pane().entries.clone();
     let limit = config.views.folder_size_limit;
     ui.services.background(move || {
-        for entry in entries.iter().filter(|e| e.is_dir_like()) {
+        let unknown = |e: &&tally_core::Entry| e.is_dir_like() && e.folder_size().is_none();
+        for entry in entries.iter().filter(unknown) {
             services.request_folder_size(window, pane, entry.path(), limit);
         }
     });
@@ -390,6 +391,8 @@ pub fn commit_inline_edit(ui: &mut Ui) {
                 }
                 Some(NameProblem::Invalid) => toast(ui, "That name can’t be used", None),
                 None => {
+                    let to = target.with_file_name(&name);
+                    ui.pane_mut().renamed.push(Renamed::new(target.clone(), to));
                     let id = ui
                         .services
                         .submit_operation(ui.id, Operation::Rename { path: target, name });
@@ -574,6 +577,44 @@ pub fn refresh(ui: &mut Ui) {
     ui.services.refresh_places();
 }
 
+pub fn refresh_around(ui: &mut Ui, report: &tally_core::operations::OpReport) {
+    let changed: std::collections::HashSet<&Path> = report
+        .created
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(
+            [&report.completed, &report.moved, &report.copied]
+                .into_iter()
+                .flatten()
+                .flat_map(|(from, to)| [from.as_path(), to.as_path()]),
+        )
+        .chain(
+            report
+                .trashed
+                .iter()
+                .map(|item| item.original_path.as_path()),
+        )
+        .filter_map(|path| path.parent()?.parent())
+        .collect();
+    let shown = ui.pane().id;
+    let panes: Vec<u64> = ui
+        .tabs
+        .iter()
+        .flat_map(|tab| &tab.panes)
+        .filter(|pane| pane.id != shown && pane.search.is_none() && !pane.loading)
+        .filter(|pane| {
+            pane.location
+                .native_path()
+                .is_some_and(|path| changed.contains(path))
+        })
+        .map(|pane| pane.id)
+        .collect();
+    let config = ui.services.config();
+    for pane in panes {
+        ui.start_pane_listing(pane, &config);
+    }
+}
+
 pub fn toggle_hidden(ui: &mut Ui) {
     let hidden = !ui.pane().show_hidden;
     ui.pane_mut().show_hidden = hidden;
@@ -645,6 +686,7 @@ fn show_glance(ui: &mut Ui) {
         content,
         player: None,
         playhead: Default::default(),
+        member: None,
     });
     crate::glance::request_preview(ui);
 }
@@ -1391,7 +1433,13 @@ fn folder_tree(home: &Path) -> rune_kit::TreeModel<rune_kit::FileNode<()>> {
     {
         paths.push((entry.path().to_string_lossy().into_owned(), true));
     }
-    rune_kit::FileTree::new().build_paths(paths)
+    let mut tree = rune_kit::FileTree::new().build_paths(paths);
+    for id in tree_ids(&tree) {
+        if !tree.has_children(&id) {
+            tree.set_branch(&id, false);
+        }
+    }
+    tree
 }
 
 pub fn toggle_sidebar(ui: &mut Ui) {
@@ -1640,6 +1688,11 @@ pub fn confirm_batch_rename(ui: &mut Ui) {
             };
             ui.dialog = None;
             if !pairs.is_empty() {
+                ui.pane_mut().renamed.extend(
+                    pairs
+                        .iter()
+                        .map(|(from, to)| Renamed::new(from.clone(), to.clone())),
+                );
                 let id = ui
                     .services
                     .submit_operation(ui.id, Operation::BatchRename { pairs });
@@ -1679,7 +1732,7 @@ fn renamed_pairs(
             Ok(name) => name,
             Err(e) => {
                 return Err(RenameProblem::Replace(format!(
-                    "\u{201c}{name}\u{201d} cannot be renamed: {e}"
+                    "{e} (\u{201c}{name}\u{201d})"
                 )));
             }
         };

@@ -558,6 +558,19 @@ fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: 
                     actions::toggle_pin(s, path.clone());
                 }),
             );
+    } else if let Some(path) = place
+        .native_path()
+        .filter(|path| path.parent().is_some() && !s.places.iter().any(|(_, known)| known == path))
+    {
+        let path = path.to_path_buf();
+        menu = menu
+            .separator()
+            .item(
+                menu_item(k, icons_on, "Pin to Sidebar").on_select(move |s: &mut Ui| {
+                    s.context_menu = None;
+                    actions::toggle_pin(s, path.clone());
+                }),
+            );
     }
     if place.is_trash() {
         menu = menu.separator().item(

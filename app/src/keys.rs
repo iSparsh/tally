@@ -409,7 +409,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Up => {
             if s.focus == FocusArea::View {
-                let step = -grid_step(s);
+                let step = line_step(s, -1);
                 s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
                 true
             } else {
@@ -418,7 +418,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Down => {
             if s.focus == FocusArea::View {
-                let step = grid_step(s);
+                let step = line_step(s, 1);
                 s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
                 true
             } else {
@@ -436,13 +436,13 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::PageDown => {
-            let step = page_step(s);
+            let step = page_step(s, 1);
             s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
             true
         }
         Key::PageUp => {
-            let step = page_step(s);
-            s.pane_mut().move_cursor(-step, CursorMove::from_mods(mods));
+            let step = page_step(s, -1);
+            s.pane_mut().move_cursor(step, CursorMove::from_mods(mods));
             true
         }
         Key::Tab => false,
@@ -618,22 +618,31 @@ fn typeahead(s: &mut Ui, text: &str) {
     }
 }
 
-fn page_step(s: &Ui) -> isize {
+fn page_step(s: &Ui, way: isize) -> isize {
     let lines = s
         .pane()
         .page_lines
         .load(std::sync::atomic::Ordering::Relaxed);
-    grid_step(s) * lines.saturating_sub(1).max(1) as isize
+    line_step(s, way * lines.saturating_sub(1).max(1) as isize)
 }
 
-fn grid_step(s: &Ui) -> isize {
+fn line_step(s: &Ui, lines: isize) -> isize {
+    let columns = grid_columns(s);
+    if columns == 1 {
+        return lines;
+    }
+    crate::browser::lines_away(s.pane(), columns, lines)
+        .unwrap_or(lines.saturating_mul(columns as isize))
+}
+
+fn grid_columns(s: &Ui) -> usize {
     if s.pane().layout() == ViewMode::Grid {
         let drawn = s
             .pane()
             .grid_columns
             .load(std::sync::atomic::Ordering::Relaxed);
         if drawn > 0 {
-            return drawn as isize;
+            return drawn;
         }
         let width = s.window_size[0]
             - if s.sidebar_open {
@@ -649,7 +658,7 @@ fn grid_step(s: &Ui) -> isize {
         let icon = s
             .icon_size
             .unwrap_or(s.services.config().views.grid_icon_size);
-        crate::browser::grid_layout(width, icon).columns as isize
+        crate::browser::grid_layout(width, icon, 0).columns
     } else {
         1
     }
@@ -1226,6 +1235,161 @@ pub(crate) mod tests {
         };
         assert!(shown("3 items selected"));
         assert!(shown(&tally_core::entry::format_size(5)));
+    }
+
+    #[test]
+    fn arrows_in_a_grouped_grid_land_on_the_line_below() {
+        let mut f = Fixture::new(&["a.bin", "b.txt", "c.txt"]);
+        for name in ["Dir1", "Dir2", "Dir3"] {
+            std::fs::create_dir(f.path(name)).unwrap();
+        }
+        let here = f.rt.state.pane().location.clone();
+        f.set(|s| s.navigate(here));
+        until(&mut f, |s| s.pane().entries.len() == 6 && !s.pane().loading);
+        f.set(|s| {
+            let pane = s.pane_mut();
+            pane.view = tally_core::config::ViewMode::Grid;
+            pane.group = tally_core::entry::GroupKey::Type;
+            pane.rebuild_rows();
+        });
+        let second = f.path("Dir2");
+        f.set(|s| s.pane_mut().select_only(second));
+        let mut seen = Vec::new();
+        for key in [Key::Down, Key::Down, Key::Down, Key::Up, Key::Up] {
+            f.press(key);
+            let cursor = f.rt.state.pane().cursor.clone().unwrap();
+            seen.push(cursor.file_name().unwrap().to_string_lossy().into_owned());
+        }
+        assert_eq!(seen, ["a.bin", "b.txt", "c.txt", "a.bin", "Dir1"]);
+    }
+
+    #[test]
+    fn a_renamed_file_stays_selected_and_a_deleted_one_selects_nothing_else() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        let old = f.path("c.txt");
+        f.set(|s| s.pane_mut().select_only(old.clone()));
+        f.press(Key::Function(2));
+        f.set(|s| {
+            let edit = &mut s.inline_edit.as_mut().unwrap().edit;
+            edit.replace_text("e.txt");
+        });
+        f.set(crate::actions::commit_inline_edit);
+        let new = f.path("e.txt");
+        until(&mut f, |s| {
+            s.pane().entry(&old).is_none() && !s.pane().loading
+        });
+        let pane = f.rt.state.pane();
+        assert_eq!(pane.cursor.as_ref(), Some(&new));
+        assert_eq!(pane.selection.iter().collect::<Vec<_>>(), [new]);
+
+        let gone = f.path("b.txt");
+        f.set(|s| s.pane_mut().select_only(gone.clone()));
+        std::fs::remove_file(&gone).unwrap();
+        f.set(crate::actions::refresh);
+        until(&mut f, |s| {
+            s.pane().entry(&gone).is_none() && !s.pane().loading
+        });
+        let pane = f.rt.state.pane();
+        assert!(pane.selection.is_empty());
+        assert_eq!(pane.cursor, Some(f.path("d.txt")));
+    }
+
+    fn archived(f: &Fixture) -> Location {
+        let folder = f.path("Notes");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("one.txt"), "first").unwrap();
+        std::fs::write(folder.join("two.txt"), "second").unwrap();
+        let source = f.path("notes.zip");
+        tally_core::archive::create(
+            &[folder],
+            &source,
+            tally_core::archive::ArchiveFormat::Zip,
+            tally_core::archive::Compression::Fast,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        Location::Archive(tally_core::location::ArchiveLocation {
+            source,
+            inner: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn archives_keep_folder_counts_and_preview_what_is_inside() {
+        let mut f = Fixture::new(&[]);
+        let archive = archived(&f);
+        f.set(|s| s.navigate(archive.clone()));
+        until(&mut f, |s| !s.pane().loading);
+        let counted = |s: &Ui| {
+            let folder = s.pane().visible_entries().next().unwrap().clone();
+            folder.folder_items()
+        };
+        assert_eq!(counted(&f.rt.state), Some(2));
+        f.set(|s| crate::actions::sort_by(s, tally_core::entry::SortKey::Size));
+        for _ in 0..20 {
+            f.rt.update(|s, tx| {
+                crate::runtime::poll(s, 0.0, tx);
+            });
+            f.frame();
+            std::thread::sleep(SETTLE_WAIT);
+        }
+        assert_eq!(counted(&f.rt.state), Some(2));
+
+        let Location::Archive(mut inside) = archive else {
+            unreachable!();
+        };
+        inside.inner.push("Notes".into());
+        f.set(|s| s.navigate(Location::Archive(inside)));
+        until(&mut f, |s| !s.pane().loading);
+        f.set(crate::actions::open_glance);
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            until(&mut f, |s| {
+                s.glance.as_ref().is_some_and(|glance| {
+                    !matches!(glance.content, crate::state::GlanceContent::Loading)
+                })
+            });
+            let glance = f.rt.state.glance.as_ref().unwrap();
+            let crate::state::GlanceContent::Text { content, .. } = &glance.content else {
+                panic!("{} has no preview", glance.entry.name);
+            };
+            seen.push(content.to_string());
+            f.set(|s| crate::actions::glance_step(s, 1));
+        }
+        seen.sort();
+        assert_eq!(seen, ["first", "second"]);
+    }
+
+    #[test]
+    fn a_dragged_column_edge_stays_under_the_pointer() {
+        for width in [900.0, SIZE.0, 2400.0] {
+            let mut f = Fixture::new(&["a.txt"]);
+            f.set(|s| {
+                s.preview_open = false;
+                s.sidebar_open = false;
+                s.pane_mut().view = tally_core::config::ViewMode::List;
+            });
+            f.rt.set_viewport((width, SIZE.1), 1.0);
+            f.frame();
+            f.frame();
+            let grip = |f: &Fixture| {
+                f.rt.elements()
+                    .into_iter()
+                    .find(|e| e.path.contains("column-Type") && e.path.ends_with("column-grip"))
+                    .expect("a grip on the Type column")
+                    .rect
+            };
+            let before = grip(&f);
+            let (x, y) = (before[0] + before[2] / 2.0, before[1] + before[3] / 2.0);
+            f.rt.pointer_down(x, y);
+            f.rt.pointer_move(x - 10.0, y);
+            f.rt.pointer_move(x - 24.0, y);
+            f.rt.pointer_up(x - 24.0, y);
+            f.frame();
+            let moved = grip(&f)[0] - before[0];
+            assert!((moved + 24.0).abs() < 1.0, "{moved} at {width}");
+        }
     }
 
     fn open_with(f: &mut Fixture, count: usize) {
