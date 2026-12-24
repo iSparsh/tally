@@ -81,6 +81,9 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return leaving;
     }
     if s.glance.is_some() {
+        if mods.shift && crate::glance::skip(s, &ev.key) {
+            return true;
+        }
         return match &ev.key {
             Key::Escape => {
                 actions::close_glance(s, tx);
@@ -2310,6 +2313,53 @@ pub(crate) mod tests {
                 .unwrap();
         assert!(shown.rect[3] > 6.0 * 18.0, "{:?}", shown.rect);
         assert!(card.rect[3] >= shown.rect[3], "{:?}", card.rect);
+    }
+
+    #[test]
+    fn shift_arrows_skip_within_sound_and_plain_arrows_change_file() {
+        let mut f = Fixture::new(&["a.wav", "b.wav"]);
+        let rate = 8000u32;
+        let data = rate * 2 * 30;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(b"\x02\0\x10\0data");
+        wav.extend_from_slice(&data.to_le_bytes());
+        wav.resize(wav.len() + data as usize, 0);
+        for name in ["a.wav", "b.wav"] {
+            std::fs::write(f.path(name), &wav).unwrap();
+        }
+        f.set(|s| s.reload_current());
+        until(&mut f, |s| !s.pane().loading);
+        let first = f.path("a.wav");
+        f.set(|s| s.pane_mut().select_only(first.clone()));
+        f.set(crate::actions::open_glance);
+        let player = |s: &Ui| s.glance.as_ref().and_then(|glance| glance.player.clone());
+        until(&mut f, |s| {
+            player(s).is_some_and(|player| player.duration().is_some())
+        });
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        f.press_with(Key::Right, shift);
+        f.press_with(Key::Right, shift);
+        until(&mut f, |s| {
+            player(s).is_some_and(|player| (player.time() - 10.0).abs() < 0.5)
+        });
+        f.press_with(Key::Left, shift);
+        until(&mut f, |s| {
+            player(s).is_some_and(|player| (player.time() - 5.0).abs() < 0.5)
+        });
+        assert_eq!(f.rt.state.glance.as_ref().unwrap().entry.path(), first);
+        f.press(Key::Right);
+        assert_eq!(
+            f.rt.state.glance.as_ref().unwrap().entry.path(),
+            f.path("b.wav")
+        );
     }
 
     #[test]

@@ -57,6 +57,8 @@ const DEVICE_ERROR: &str = "Tally can’t reach your sound output.";
 const UNREADABLE_ERROR: &str = "Tally can’t read this file.";
 const DAMAGED_AUDIO: &str = "This file is damaged or isn’t a real audio file.";
 const DAMAGED_VIDEO: &str = "This file is damaged or isn’t a real video file.";
+const SKIP_SECONDS: f64 = 5.0;
+const SKIP_HELP: &str = "Shift+← and Shift+→ skip 5 seconds";
 const PDF_PAGES_KEPT: usize = 8;
 const NEXT_PREPARED: isize = 3;
 const PREPARED_AT_ONCE: usize = 4;
@@ -1202,7 +1204,24 @@ fn pdf_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+pub fn skip(ui: &mut Ui, key: &Key) -> bool {
+    let direction = match key {
+        Key::Left => -1.0,
+        Key::Right => 1.0,
+        _ => return false,
+    };
+    let Some(player) = ui.glance.as_ref().and_then(|glance| glance.player.as_ref()) else {
+        return false;
+    };
+    let end = player.duration().unwrap_or(f64::MAX);
+    player.seek((player.time() + direction * SKIP_SECONDS).clamp(0.0, end));
+    true
+}
+
 fn player_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods.shift && skip(s, &ev.key) {
+        return true;
+    }
     match &ev.key {
         Key::Enter if !on_a_button(tx) => {
             toggle_player(s);
@@ -1404,6 +1423,7 @@ fn player_controls(k: &Kit, player: Option<&Player>, info: Option<&MediaInfo>) -
                 .on_change(|s: &mut Ui, seconds, _| seek(s, seconds))
                 .fill()
                 .build(&player_kit(k))
+                .help(SKIP_HELP)
                 .grow(1.0)
                 .min_w(0.0),
         )
