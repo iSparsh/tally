@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::lucide;
 use crate::tabs::TAB_BAR_HEIGHT;
-use rune::{Cx, El, col, el, row, text};
+use rune::{Cx, El, Spring, col, el, row, text};
 use rune_kit::shell::SplitPane;
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, headless};
 use rune_theme_opencode::kit;
@@ -82,7 +82,7 @@ pub fn window_close(k: &Kit) -> El {
 
 pub fn landing(el: El, pane: &Pane) -> El {
     if pane.opening() {
-        el.instant_changes()
+        el.instant_changes().motion(Spring::NONE)
     } else {
         el
     }
@@ -397,7 +397,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         }
     }
     toasts(s, k, &mut layer);
-    rune_kit::root(body, layer)
+    landing(rune_kit::root(body, layer), s.pane())
 }
 
 fn settings_overlay(
