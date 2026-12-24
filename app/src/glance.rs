@@ -52,6 +52,11 @@ const PDF_ERROR: &str = "Could not render this page";
 const PICTURE_ERROR: &str = "This picture can’t be shown";
 const EMPTY_ERROR: &str = "This file is empty";
 const BINARY_ERROR: &str = "This file looks binary and can't be shown as text";
+const PLUGIN_ERROR: &str = "Tally needs a GStreamer plugin to play this.";
+const DEVICE_ERROR: &str = "Tally can’t reach your sound output.";
+const UNREADABLE_ERROR: &str = "Tally can’t read this file.";
+const DAMAGED_AUDIO: &str = "This file is damaged or isn’t a real audio file.";
+const DAMAGED_VIDEO: &str = "This file is damaged or isn’t a real video file.";
 const PDF_PAGES_KEPT: usize = 8;
 const NEXT_PREPARED: isize = 3;
 const PREPARED_AT_ONCE: usize = 4;
@@ -1496,7 +1501,7 @@ fn video_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts, window: [f32; 2])
     );
     let body = col().w(bar).gap(GAP_NOTES).items_center();
     let failure = player.and_then(|player| match player.state() {
-        PlayerState::Failed(error) => Some(playback_note(&error)),
+        PlayerState::Failed(error) => Some(playback_note(&error, Kind::Video)),
         _ => None,
     });
     let (frame, bar) = match (failure, player) {
@@ -1554,21 +1559,30 @@ fn image_codec(codec: &str) -> bool {
     )
 }
 
-fn audio_note(error: &str) -> String {
+fn playback_note(error: &str, kind: Kind) -> &'static str {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("isn't supported") || lower.contains("not supported") {
-        "This build can't play audio here.".into()
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if has(&[
+        "missing a plug-in",
+        "missing gstreamer",
+        "missing element",
+        "is not installed",
+        "gstreamer runtime library",
+    ]) {
+        PLUGIN_ERROR
+    } else if has(&["audio device", "audio sink", "connection refused"]) {
+        DEVICE_ERROR
+    } else if has(&[
+        "permission denied",
+        "not authorized",
+        "no such file",
+        "not found",
+    ]) {
+        UNREADABLE_ERROR
+    } else if kind == Kind::Audio {
+        DAMAGED_AUDIO
     } else {
-        format!("Can't play this file: {error}")
-    }
-}
-
-fn playback_note(error: &str) -> String {
-    let lower = error.to_ascii_lowercase();
-    if lower.contains("isn't supported") || lower.contains("not supported") {
-        "This build can't play the file here. Showing a still frame.".into()
-    } else {
-        format!("Can't play this file: {error}")
+        DAMAGED_VIDEO
     }
 }
 
@@ -1628,7 +1642,7 @@ fn audio_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts) -> El {
         );
     body = match &state {
         Some(PlayerState::Failed(error)) => body.child(
-            text(audio_note(error))
+            text(playback_note(error, Kind::Audio))
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
                 .max_lines(2)
@@ -1869,6 +1883,26 @@ fn render_pdf_page(path: &Path, stamp: Stamp, page: u32, px: u32) -> Result<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_is_not_media_is_called_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("junk.mp3");
+        std::fs::write(&path, "not a song ".repeat(400)).unwrap();
+        let player = Player::audio(path.clone());
+        player.set_muted(true);
+        player.play();
+        let started = Instant::now();
+        let error = loop {
+            if let PlayerState::Failed(error) = player.state() {
+                break error;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "never failed");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let note = playback_note(&error, Kind::Audio);
+        assert!(note == DAMAGED_AUDIO || note == PLUGIN_ERROR, "{error}");
+    }
 
     #[test]
     fn sound_files_named_like_video_still_open_as_sound() {
