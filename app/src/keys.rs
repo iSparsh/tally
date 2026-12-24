@@ -53,6 +53,10 @@ fn on_a_control(s: &Ui, tx: &Tx) -> bool {
     tx.focus_visible() && tx.focused().is_some_and(|key| key != pane) && tx.focus_within(&pane)
 }
 
+fn on_any_control(s: &Ui, tx: &Tx) -> bool {
+    on_a_control(s, tx) || outside_pane(s, tx)
+}
+
 fn outside_pane(s: &Ui, tx: &Tx) -> bool {
     let pane = pane_focus_key(s.pane().id);
     tx.focus_visible() && tx.focused().is_some_and(|key| key != pane) && !tx.focus_within(&pane)
@@ -195,7 +199,11 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('q') {
-        actions::request_quit(s, tx);
+        if s.chooser.is_some() {
+            actions::cancel_chooser(s);
+        } else {
+            actions::request_quit(s, tx);
+        }
         return true;
     }
     if ev.is_command('z') {
@@ -378,8 +386,8 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     match &ev.key {
-        Key::Enter if on_a_control(s, tx) => false,
-        Key::Text(t) if t == " " && on_a_control(s, tx) => false,
+        Key::Enter if on_any_control(s, tx) => false,
+        Key::Text(t) if t == " " && on_any_control(s, tx) => false,
         Key::Enter => {
             if let Some(path) = s.pane().cursor.clone() {
                 if mods.alt && !mods.ctrl {
@@ -1303,6 +1311,136 @@ pub(crate) mod tests {
                 f.press(Key::Enter);
                 until(&mut f, |s| s.chooser.is_none());
                 assert_eq!(answer.recv().unwrap().uris.len(), 3);
+            },
+        );
+    }
+
+    #[test]
+    fn leaving_a_picker_from_the_keyboard_sends_nothing() {
+        crate::isolated_test::run(
+            "keys::tests::leaving_a_picker_from_the_keyboard_sends_nothing",
+            || {
+                let ctrl = Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                };
+                for leave in [
+                    "ctrl q",
+                    "return on cancel",
+                    "return on cancel while saving",
+                ] {
+                    let mut f = Fixture::new(&["a.txt"]);
+                    let save = leave.ends_with("saving");
+                    let answer = picker(&mut f, serde_json::json!({ "save": save }));
+                    let file = f.path("a.txt");
+                    f.set(move |s| s.pane_mut().select_only(file));
+                    if leave == "ctrl q" {
+                        f.press_with(Key::Command('q'), ctrl);
+                    } else {
+                        f.focus_button("Cancel");
+                        f.press(Key::Enter);
+                    }
+                    for _ in 0..10 {
+                        f.rt.update(|s, tx| {
+                            crate::runtime::poll(s, 0.0, tx);
+                        });
+                        f.frame();
+                    }
+                    assert!(
+                        answer.try_recv().is_ok_and(|sent| sent.cancelled),
+                        "{leave}"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn a_picker_for_one_file_never_holds_two() {
+        crate::isolated_test::run("keys::tests::a_picker_for_one_file_never_holds_two", || {
+            let ctrl = Mods {
+                ctrl: true,
+                ..Mods::default()
+            };
+            let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+            let _answer = picker(&mut f, serde_json::json!({}));
+            until(&mut f, |s| s.pane().entries.len() == 3);
+            let (a, b, c) = (f.path("a.txt"), f.path("b.txt"), f.path("c.txt"));
+            f.set(move |s| {
+                let pane = s.pane().id;
+                let shift = Mods {
+                    shift: true,
+                    ..Mods::default()
+                };
+                crate::actions::click_entry(s, pane, a, Mods::default());
+                crate::actions::click_entry(s, pane, b, ctrl);
+                crate::actions::click_entry(s, pane, c, shift);
+            });
+            assert_eq!(f.rt.state.pane().selection.len(), 1);
+            f.set(|s| crate::actions::run_command(s, "select-all"));
+            assert_eq!(f.rt.state.pane().selection.len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_save_picker_refuses_a_folder_that_cannot_be_written() {
+        crate::isolated_test::run(
+            "keys::tests::a_save_picker_refuses_a_folder_that_cannot_be_written",
+            || {
+                use std::os::unix::fs::PermissionsExt;
+                let mut f = Fixture::new(&["old.txt"]);
+                let answer = picker(
+                    &mut f,
+                    serde_json::json!({"save": true, "current_name": "new.txt"}),
+                );
+                let locked = |mode| {
+                    let mode = std::fs::Permissions::from_mode(mode);
+                    std::fs::set_permissions(f.dir.path(), mode).unwrap();
+                };
+                locked(0o555);
+                f.rt.click(crate::view::CHOOSER_ACCEPT_KEY);
+                until(&mut f, |s| {
+                    s.chooser.as_ref().is_none_or(|c| c.name_error.is_some())
+                });
+                std::fs::set_permissions(f.dir.path(), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                assert_eq!(
+                    f.rt.state.chooser.as_ref().and_then(|c| c.name_error),
+                    Some(crate::state::SaveNameError::ReadOnlyFolder)
+                );
+                assert!(answer.try_recv().is_err());
+            },
+        );
+    }
+
+    #[test]
+    fn a_picker_for_several_files_waits_for_its_button_after_one_click() {
+        crate::isolated_test::run(
+            "keys::tests::a_picker_for_several_files_waits_for_its_button_after_one_click",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                f.set(|s| {
+                    s.services.update_config(|c| {
+                        c.general.activation = tally_core::config::ActivationMode::SingleClick
+                    })
+                });
+                let answer = picker(&mut f, serde_json::json!({ "multiple": true }));
+                until(&mut f, |s| s.pane().entries.len() == 2);
+                let file = f.path("a.txt");
+                f.set(move |s| {
+                    let pane = s.pane().id;
+                    crate::actions::click_entry(s, pane, file, Mods::default());
+                });
+                for _ in 0..10 {
+                    f.rt.update(|s, tx| {
+                        crate::runtime::poll(s, 0.0, tx);
+                    });
+                    f.frame();
+                }
+                assert!(f.rt.state.chooser.is_some());
+                f.rt.click(crate::view::CHOOSER_ACCEPT_KEY);
+                until(&mut f, |s| s.chooser.is_none());
+                assert_eq!(answer.recv().unwrap().uris.len(), 1);
             },
         );
     }

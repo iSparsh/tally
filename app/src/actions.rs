@@ -26,6 +26,7 @@ const NOTICE_PATHS_SHOWN: usize = 3;
 const PIN_LABEL: &str = "Pin to Sidebar";
 const UNPIN_LABEL: &str = "Unpin from Sidebar";
 const ARCHIVE_FIXED: &[&str] = &["cut", "rename", "trash", "delete"];
+pub const NOT_OFFERED: &str = "Choose a folder on this computer";
 const STRAY_BYTE: u32 = 0x10_FE00;
 const TRASH_FIXED: &[&str] = &[
     "rename",
@@ -227,12 +228,22 @@ pub fn click_entry(ui: &mut Ui, pane_id: u64, path: PathBuf, mods: Mods) {
     } else {
         pane.select_only(path.clone());
     }
-    if config.general.activation == ActivationMode::SingleClick && !choosing {
+    if config.general.activation == ActivationMode::SingleClick
+        && !choosing
+        && !click_only_selects(ui, &path)
+    {
         open_entry(ui, path, mods);
     } else {
         name_from_click(ui, &path);
     }
     ui.update_window_info();
+}
+
+fn click_only_selects(ui: &Ui, path: &Path) -> bool {
+    ui.chooser
+        .as_ref()
+        .is_some_and(|c| c.request.save || (c.request.multiple && !c.request.directory))
+        && ui.pane().entry(path).is_some_and(|e| !e.is_dir_like())
 }
 
 fn name_from_click(ui: &mut Ui, path: &Path) {
@@ -250,7 +261,9 @@ fn name_from_click(ui: &mut Ui, path: &Path) {
 }
 
 pub fn double_click_entry(ui: &mut Ui, path: PathBuf, mods: Mods) {
-    if ui.services.config().general.activation != ActivationMode::SingleClick {
+    if ui.services.config().general.activation != ActivationMode::SingleClick
+        || click_only_selects(ui, &path)
+    {
         open_entry(ui, path, mods);
     }
 }
@@ -669,7 +682,7 @@ pub fn trash_selection(ui: &mut Ui) {
 }
 
 pub fn delete_selection(ui: &mut Ui) {
-    if ui.pane().selection.is_empty() || refused_in_archive(ui) {
+    if ui.chooser.is_some() || ui.pane().selection.is_empty() || refused_in_archive(ui) {
         return;
     }
     with_selected_details(ui, ask_to_delete);
@@ -3300,6 +3313,18 @@ fn browser_command(id: &str) -> bool {
             | "open-with"
             | "open-terminal"
             | "scripts"
+            | "pin"
+            | "new-file"
+            | "delete"
+            | "compress"
+            | "extract-here"
+            | "extract-to"
+            | "network"
+            | "connect-server"
+            | "receive-files"
+            | "operations"
+            | "settings"
+            | "shortcuts"
     )
 }
 
@@ -3619,8 +3644,8 @@ pub fn finish_chooser(ui: &mut Ui, confirmed: Option<&[PathBuf]>) {
     };
     let pane = ui.pane();
     let current = pane.location.clone();
-    if current.is_archive() || current.is_trash() || current.is_remote() {
-        toast(ui, "Choose a local folder", None);
+    if !ui.offers(&current) {
+        toast(ui, NOT_OFFERED, None);
         return;
     }
     let choosing = Choosing {
@@ -3651,7 +3676,7 @@ fn conclude_chooser(ui: &mut Ui, choice: Choice) {
     };
     match choice {
         Choice::MissingFolder => toast(ui, "This folder does not exist", None),
-        Choice::NoFolder => toast(ui, "Choose a local folder", None),
+        Choice::NoFolder => toast(ui, NOT_OFFERED, None),
         Choice::Unavailable => toast(ui, "Choose an available file", None),
         Choice::Nothing => toast(ui, "Choose a file", None),
         Choice::Enter(folder) => ui.navigate(Location::local(folder)),

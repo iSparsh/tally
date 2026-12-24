@@ -599,7 +599,7 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
             status.push_str(&format!(" · {}", totals.size_label()));
         }
     }
-    if let Some((count, cut)) = crate::clipboard::summary() {
+    if let Some((count, cut)) = crate::clipboard::summary().filter(|_| s.chooser.is_none()) {
         status.push_str(&format!(
             " · {count} {}",
             if cut { "cut" } else { "copied" }
@@ -624,6 +624,7 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
     let free = pane
         .location
         .native_path()
+        .filter(|_| s.chooser.as_ref().is_none_or(|c| c.request.save))
         .and_then(|path| crate::services::FREE_SPACE.get(path))
         .flatten();
     let trailing = free

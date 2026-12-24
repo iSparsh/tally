@@ -1966,11 +1966,12 @@ fn miller_row(
     if entry.is_dir_like() {
         r = folder_drop(r, pane_id, path.clone());
     }
-    let item = row().gap(6.0).items_center().shrink().child(if active {
-        entry_visual(s, pane, entry, k, &s.services.config(), icon_size, false)
-    } else {
-        entry_icon(s, entry, icon_size, false)
-    });
+    let config = s.services.config();
+    let item = row()
+        .gap(6.0)
+        .items_center()
+        .shrink()
+        .child(entry_visual(s, pane, entry, k, &config, icon_size, false));
     let item = match renaming(s, pane_id, &path) {
         Some(inline) => item
             .grow(1.0)

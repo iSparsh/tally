@@ -28,6 +28,7 @@ pub const VIDEO_MAX_BYTES: u64 = 16 << 30;
 pub const THUMBNAIL_MAX_BYTES: u64 = 16 << 20;
 pub const THUMBNAILER_TIMEOUT: Duration = Duration::from_secs(15);
 const WHOLE_FRAME: &str = "Tally::WholeFrame";
+const WHOLE_FRAME_MARK: &str = "2";
 const TOOL_STDOUT_BYTES: usize = 64 * 1024;
 const THUMBNAILER_CONFIG_BYTES: usize = 64 * 1024;
 const VIDEO_SEEK: &str = "00:00:01";
@@ -136,7 +137,7 @@ impl Source {
                 ("Tally::Nsec", self.nanos.to_string()),
                 ("Tally::Inode", self.inode.to_string()),
                 ("Software", "Tally".to_string()),
-                (WHOLE_FRAME, "1".to_string()),
+                (WHOLE_FRAME, WHOLE_FRAME_MARK.to_string()),
             ] {
                 encoder.add_text_chunk(key.into(), value)?;
             }
@@ -177,12 +178,11 @@ fn thumbnail_info(path: &Path) -> Result<png::Info<'static>> {
 
 fn has_film_strip(cache: &Path) -> bool {
     thumbnail_info(cache).is_ok_and(|info| {
-        let has = |key: &str| {
-            info.uncompressed_latin1_text
-                .iter()
-                .any(|t| t.keyword == key)
+        let field = |key: &str| {
+            let mut texts = info.uncompressed_latin1_text.iter();
+            texts.find(|t| t.keyword == key).map(|t| t.text.as_str())
         };
-        has("Tally::Inode") && !has(WHOLE_FRAME)
+        field("Tally::Inode").is_some() && field(WHOLE_FRAME) != Some(WHOLE_FRAME_MARK)
     })
 }
 
@@ -250,12 +250,16 @@ pub fn thumbnail_with_settings(
     };
     let source = Source::read(path)?;
     let hit = cache_path(&source.uri, large);
-    if source.valid(&hit) && !(mime.starts_with("video/") && has_film_strip(&hit)) {
+    let video = mime.starts_with("video/");
+    if source.valid(&hit) && !(video && has_film_strip(&hit)) {
         return Ok(Some(hit));
     }
     let size = if large { LARGE } else { NORMAL };
     let out = prepare_output(path, large)?;
     let sandbox = Sandbox::detect();
+    if video && generate_video(sandbox.as_ref(), path, size, &out, &source)? {
+        return Ok(Some(out));
+    }
     if let Some(hit) = installed_thumbnailer(sandbox.as_ref(), path, size, &out, &source)? {
         return Ok(Some(hit));
     }
@@ -263,8 +267,6 @@ pub fn thumbnail_with_settings(
         generate_image(path, size, &out, &source)?
     } else if mime == "application/pdf" {
         generate_pdf(sandbox.as_ref(), path, size, &out, &source)?
-    } else if mime.starts_with("video/") {
-        generate_video(sandbox.as_ref(), path, size, &out, &source)?
     } else {
         false
     };
