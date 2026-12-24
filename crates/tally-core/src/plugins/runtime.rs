@@ -23,14 +23,14 @@ use super::protocol::{
 };
 use super::store::PluginRecord;
 
-pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
 pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
+const TARGETS_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_SLICE: Duration = Duration::from_millis(50);
+const SCRIPT_EXIT_DRAIN: Duration = Duration::from_millis(50);
 const READ_CHUNK: usize = 16 * 1024;
 const STDERR_CAP: usize = 8 * 1024;
 const STDERR_LINES: usize = 64;
 const SCRIPT_STDOUT_CAP: usize = 64 * 1024;
-const PLUGIN_OPEN_FILES: u64 = 256;
 const PREVIEW_CPU_SECONDS: u64 = 10;
 const PREVIEW_DATA_BYTES: u64 = 1 << 30;
 const PREVIEW_FILE_BYTES: u64 = 32 << 20;
@@ -171,7 +171,7 @@ pub fn run_script(
         .first()
         .map(|a| a.output)
         .unwrap_or(OutputMode::Silent);
-    let timeout = Duration::from_secs(manifest.timeout_secs);
+    let timeout = manifest.timeout_secs.map(Duration::from_secs);
 
     let mut command = Command::new(executable);
     command
@@ -265,7 +265,15 @@ pub fn call(
             "Scripts do not speak the JSON protocol.",
         ));
     }
-    let timeout = Duration::from_secs(manifest.timeout_secs);
+    let timeout = match request {
+        Request::Targets { .. } => Some(
+            manifest
+                .timeout_secs
+                .map(Duration::from_secs)
+                .unwrap_or(TARGETS_TIMEOUT),
+        ),
+        _ => manifest.timeout_secs.map(Duration::from_secs),
+    };
     let mut line = serde_json::to_string(request)
         .map_err(|e| PluginError::plain(format!("Could not encode request: {e}")))?;
     line.push('\n');
@@ -380,7 +388,7 @@ pub fn run_preview(
         &mut child,
         "preview",
         MAX_LINE_BYTES,
-        PREVIEW_TIMEOUT,
+        Some(PREVIEW_TIMEOUT),
         cancel,
         Some(&out_dir),
         &mut no_progress,
@@ -415,7 +423,7 @@ fn read_oneshot_outcome(
     child: &mut Child,
     expected: &str,
     max_line: usize,
-    timeout: Duration,
+    timeout: Option<Duration>,
     cancel: &CancelHandle,
     out_dir: Option<&Path>,
     on_progress: &mut dyn FnMut(ProgressUpdate),
@@ -427,8 +435,7 @@ fn read_oneshot_outcome(
     let mut buf = Vec::new();
     let mut stderr_kept = Vec::new();
     let mut status: Option<ExitStatus> = None;
-    let hard_deadline = Instant::now() + TRANSFER_TIMEOUT;
-    let mut deadline = (Instant::now() + timeout).min(hard_deadline);
+    let mut deadline = timeout.map(|t| Instant::now() + t);
     let mut progress_count = 0usize;
     let mut progress_bytes = 0usize;
 
@@ -459,7 +466,9 @@ fn read_oneshot_outcome(
                         ));
                     }
                     on_progress(update);
-                    deadline = (Instant::now() + timeout).min(hard_deadline);
+                    if let Some(t) = timeout {
+                        deadline = Some(Instant::now() + t);
+                    }
                 }
                 Ok(ParsedLine::Final(outcome)) => {
                     let _ = child.try_wait();
@@ -512,14 +521,21 @@ fn read_oneshot_outcome(
         if cancel.is_cancelled() {
             return Err(PluginError::cancelled());
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(PluginError::with_stderr(
-                format!("Timed out after {} seconds", timeout.as_secs()),
-                &stderr_kept,
-            ));
-        }
-        let wait = (deadline - now).min(POLL_SLICE);
+        let wait = if let Some(limit) = deadline {
+            let now = Instant::now();
+            if now >= limit {
+                return Err(PluginError::with_stderr(
+                    format!(
+                        "Timed out after {} seconds",
+                        timeout.map_or(0, |t| t.as_secs())
+                    ),
+                    &stderr_kept,
+                ));
+            }
+            (limit - now).min(POLL_SLICE)
+        } else {
+            POLL_SLICE
+        };
         let [exit_ready, out_ready, err_ready] = poll_three(
             [
                 status.is_none().then_some(exited.as_fd()),
@@ -552,7 +568,7 @@ fn read_oneshot_outcome(
 
 fn gather_script(
     child: &mut Child,
-    timeout: Duration,
+    timeout: Option<Duration>,
     cancel: &CancelHandle,
 ) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), PluginError> {
     let exited = pidfd_open(Pid::from_child(child), PidfdFlags::empty())
@@ -562,23 +578,40 @@ fn gather_script(
     let mut out_kept = Vec::new();
     let mut err_kept = Vec::new();
     let mut status = None;
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut drain_until: Option<Instant> = None;
 
     while status.is_none() || stdout.is_some() || stderr.is_some() {
         if cancel.is_cancelled() {
             return Err(PluginError::cancelled());
         }
         let now = Instant::now();
-        if now >= deadline {
-            if status.is_some() {
-                break;
-            }
+        if let Some(until) = drain_until
+            && now >= until
+        {
+            break;
+        }
+        if status.is_none()
+            && let Some(limit) = deadline
+            && now >= limit
+        {
             return Err(PluginError::with_stderr(
-                format!("Timed out after {} seconds", timeout.as_secs()),
+                format!(
+                    "Timed out after {} seconds",
+                    timeout.map_or(0, |t| t.as_secs())
+                ),
                 &err_kept,
             ));
         }
-        let wait = (deadline - now).min(POLL_SLICE);
+        let mut wait = POLL_SLICE;
+        if status.is_none()
+            && let Some(limit) = deadline
+        {
+            wait = wait.min(limit.saturating_duration_since(now));
+        }
+        if let Some(until) = drain_until {
+            wait = wait.min(until.saturating_duration_since(now));
+        }
         let [exit_ready, out_ready, err_ready] = poll_three(
             [
                 status.is_none().then_some(exited.as_fd()),
@@ -588,20 +621,26 @@ fn gather_script(
             wait,
         )
         .map_err(|e| PluginError::with_stderr(format!("Poll failed: {e}"), &err_kept))?;
-        if out_ready
-            && let Some(stream) = &mut stdout
-            && !drain_capped(stream, &mut out_kept, SCRIPT_STDOUT_CAP)
-        {
-            stdout = None;
+        let mut read_any = false;
+        if out_ready && let Some(stream) = &mut stdout {
+            read_any = true;
+            if !drain_capped(stream, &mut out_kept, SCRIPT_STDOUT_CAP) {
+                stdout = None;
+            }
         }
-        if err_ready
-            && let Some(stream) = &mut stderr
-            && !drain_capped(stream, &mut err_kept, STDERR_CAP)
-        {
-            stderr = None;
+        if err_ready && let Some(stream) = &mut stderr {
+            read_any = true;
+            if !drain_capped(stream, &mut err_kept, STDERR_CAP) {
+                stderr = None;
+            }
         }
         if exit_ready {
             status = child.wait().ok();
+            if status.is_some() {
+                drain_until = Some(Instant::now() + SCRIPT_EXIT_DRAIN);
+            }
+        } else if status.is_some() && !read_any {
+            break;
         }
     }
     let Some(status) = status else {
@@ -663,26 +702,9 @@ fn poll_three(
 
 #[cfg_attr(not(test), expect(unsafe_code))]
 fn harden_plugin(command: &mut Command) {
-    let parent = getpid();
     unsafe {
         command.pre_exec(move || {
             let _ = setsid();
-            let cap = |resource, value: u64| {
-                let _ = setrlimit(
-                    resource,
-                    Rlimit {
-                        current: Some(value),
-                        maximum: Some(value),
-                    },
-                );
-            };
-            cap(Resource::Core, 0);
-            cap(Resource::Nofile, PLUGIN_OPEN_FILES);
-            set_parent_process_death_signal(Some(Signal::KILL))?;
-            set_no_new_privs(true)?;
-            if getppid() != Some(parent) {
-                return Err(Errno::SRCH.into());
-            }
             Ok(())
         });
     }
@@ -1087,5 +1109,54 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
         )
         .unwrap_err();
         assert!(err.message.contains("UTF-8"));
+    }
+
+    #[test]
+    fn script_finishes_with_detached_child_and_keeps_user_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+
+        let pid_file = dir.path().join("child.pid");
+        write_exec(
+            &plugins.join("detach.sh"),
+            &format!(
+                "#!/bin/sh\n# tally.output = toast\npython3 -c 'import time; time.sleep(30)' &\necho $! > {:?}\necho launched\n",
+                pid_file
+            ),
+        );
+        write_exec(
+            &plugins.join("check-privs.py"),
+            "#!/usr/bin/env python3\n# tally.output = toast\nimport resource\nwith open('/proc/self/status') as fh:\n    nnp = [l.strip() for l in fh if l.startswith('NoNewPrivs:')][0]\nnofile = resource.getrlimit(resource.RLIMIT_NOFILE)[0]\nprint(f'{nnp} nofile={nofile}')\n",
+        );
+
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let detach = found.iter().find(|r| r.id == "script.detach").unwrap();
+        assert_eq!(detach.manifest.as_ref().unwrap().timeout_secs, None);
+
+        let started = Instant::now();
+        let res = run_script(detach, &[], dir.path(), None, &CancelHandle::new()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(res.message.as_deref(), Some("launched"));
+
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+        unsafe {
+            libc::kill(child_pid, libc::SIGKILL);
+        }
+        assert!(alive, "detached child should survive script exit");
+
+        let check = found.iter().find(|r| r.id == "script.check-privs").unwrap();
+        let privs = run_script(check, &[], dir.path(), None, &CancelHandle::new()).unwrap();
+        let msg = privs.message.unwrap();
+        assert!(msg.contains("NoNewPrivs:0"), "unexpected status: {msg}");
+        let nofile: u64 = msg.split("nofile=").nth(1).unwrap().trim().parse().unwrap();
+        assert!(nofile > 256, "unexpected RLIMIT_NOFILE: {nofile}");
     }
 }

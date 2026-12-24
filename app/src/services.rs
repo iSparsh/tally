@@ -407,7 +407,7 @@ pub struct Services {
     pub history: Mutex<History>,
     commands: Mutex<VecDeque<AppCommand>>,
     plugins: RwLock<crate::plugins::PluginCatalog>,
-    plugin_cancels: Mutex<HashMap<u64, tally_core::plugins::CancelHandle>>,
+    plugin_cancels: Mutex<HashMap<u64, (tally_core::plugins::CancelHandle, bool)>>,
     pub nearby: nearby::NearbyServices,
 }
 
@@ -1891,7 +1891,7 @@ impl Services {
     }
 
     pub fn cancel_operation(&self, id: u64) {
-        if let Some(cancel) = self.plugin_cancels.lock().get(&id).cloned() {
+        if let Some((cancel, _)) = self.plugin_cancels.lock().get(&id).cloned() {
             cancel.cancel();
             return;
         }
@@ -2038,8 +2038,15 @@ impl Services {
         }
     }
 
-    pub fn register_plugin_cancel(&self, job_id: u64, cancel: tally_core::plugins::CancelHandle) {
-        self.plugin_cancels.lock().insert(job_id, cancel);
+    pub fn register_plugin_cancel(
+        &self,
+        job_id: u64,
+        cancel: tally_core::plugins::CancelHandle,
+        cancel_on_quit: bool,
+    ) {
+        self.plugin_cancels
+            .lock()
+            .insert(job_id, (cancel, cancel_on_quit));
     }
 
     pub fn unregister_plugin_cancel(&self, job_id: u64) {

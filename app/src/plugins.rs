@@ -559,7 +559,9 @@ fn start_action_job(
 
     let job_id = crate::services::next_id();
     let cancel = CancelHandle::new();
-    ui.services.register_plugin_cancel(job_id, cancel.clone());
+    let cancel_on_quit = !record.source.is_script();
+    ui.services
+        .register_plugin_cancel(job_id, cancel.clone(), cancel_on_quit);
     actions::track_job(ui, job_id, &action.label);
 
     let window = ui.id;
@@ -778,7 +780,8 @@ pub fn send_to_target(
 
     let job_id = crate::services::next_id();
     let cancel = CancelHandle::new();
-    ui.services.register_plugin_cancel(job_id, cancel.clone());
+    ui.services
+        .register_plugin_cancel(job_id, cancel.clone(), true);
     actions::track_job(ui, job_id, &label);
 
     let window = ui.id;
