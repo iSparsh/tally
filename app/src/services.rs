@@ -375,6 +375,7 @@ pub struct Services {
     newest: newest::Newest,
     palettes_opened: AtomicU64,
     member_pending: Mutex<HashSet<(u64, PathBuf, Vec<String>, String)>>,
+    closed: Mutex<HashSet<u64>>,
     searches: Mutex<HashMap<u64, (u64, SearchControl)>>,
     palette_searches: Mutex<HashMap<u64, SearchControl>>,
     palette_indexes: Mutex<Vec<(PathBuf, SharedFilePicker)>>,
@@ -688,6 +689,7 @@ impl Services {
             newest: Default::default(),
             palettes_opened: AtomicU64::new(0),
             member_pending: Mutex::new(HashSet::new()),
+            closed: Mutex::new(HashSet::new()),
             searches: Mutex::new(HashMap::new()),
             palette_searches: Mutex::new(HashMap::new()),
             palette_indexes: Mutex::new(Vec::new()),
@@ -859,6 +861,8 @@ impl Services {
     }
 
     pub fn detach(&self, window: u64) {
+        self.closed.lock().insert(window);
+        self.dirty.lock().remove(&window);
         self.stay_awake(window, false);
         crate::auth::release_window(window);
         self.removals.lock().detach(window);
@@ -891,9 +895,23 @@ impl Services {
         self.wakers.lock().remove(&window);
         self.windows.lock().remove(&window);
         self.inboxes.lock().remove(&window);
+        let closed = self.closed.lock();
+        let no_other = self
+            .registry
+            .ids()
+            .iter()
+            .all(|id| *id == window || closed.contains(id))
+            && self
+                .wakers
+                .lock()
+                .keys()
+                .all(|id| *id == window || closed.contains(id));
         self.commands
             .lock()
-            .retain(|command| command.target() != Some(window));
+            .retain(|command| match command.target() {
+                Some(target) => target != window && !closed.contains(&target),
+                None => !no_other,
+            });
     }
 
     pub fn attach_window(&self, window: u64, handle: rune::WindowHandle) {
@@ -965,6 +983,16 @@ impl Services {
 
     pub fn push(&self, window: u64, event: Event) {
         let window = self.event_window(window, &event);
+        let done = matches!(
+            event,
+            Event::Op {
+                event: OpEvent::Done { .. },
+                ..
+            }
+        );
+        if !done && self.closed.lock().contains(&window) {
+            return;
+        }
         self.inboxes
             .lock()
             .entry(window)

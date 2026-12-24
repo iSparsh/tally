@@ -382,6 +382,7 @@ fn isolated_services() -> Isolated {
         newest: Default::default(),
         palettes_opened: Default::default(),
         member_pending: Mutex::default(),
+        closed: Mutex::default(),
         searches: Mutex::default(),
         palette_searches: Mutex::default(),
         palette_indexes: Mutex::default(),
