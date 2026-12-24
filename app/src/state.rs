@@ -459,6 +459,9 @@ impl Pane {
                 .truncate(position + 1 + usize::from(keeps_child));
             self.miller_focus_column(position);
         }
+        if !self.is_shown(&path) {
+            return;
+        }
         if let Some(column) = self.miller.get_mut(position) {
             column.selection = Some(path.clone());
         }

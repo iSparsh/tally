@@ -144,6 +144,9 @@ pub fn click_entry(ui: &mut Ui, pane_id: u64, path: PathBuf, mods: Mods) {
     let Some(pane) = ui.find_pane_mut(pane_id) else {
         return;
     };
+    if !pane.is_shown(&path) {
+        return;
+    }
     let was_selected = pane.selection.contains(&path);
     if mods.cmd || mods.ctrl {
         pane.toggle_select(path.clone());
@@ -319,6 +322,9 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
     let Some(pane) = ui.find_pane_mut(pane_id) else {
         return;
     };
+    if target.as_ref().is_some_and(|path| !pane.is_shown(path)) {
+        return;
+    }
     if let Some(path) = &target {
         if pane.selection.contains(path) {
             pane.cursor = Some(path.clone());
