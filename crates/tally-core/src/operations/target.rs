@@ -21,7 +21,7 @@ enum Identity {
 impl DeleteTarget {
     pub fn selected(entry: &Entry) -> Self {
         Self {
-            path: entry.path.clone(),
+            path: entry.path(),
             identity: match &entry.remote_version {
                 Some(version) => Identity::Remote(version.clone()),
                 None => Identity::Local(entry.dev, entry.inode, entry.created),

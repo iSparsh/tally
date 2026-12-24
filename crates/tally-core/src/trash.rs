@@ -79,17 +79,9 @@ pub fn list_entries() -> Result<Vec<Entry>> {
     let mut out = Vec::new();
     for item in list_items()? {
         let mut entry = Entry::from_path(&item.trashed_path, false);
-        entry.name = item
-            .original_path
-            .file_name()
-            .map_or_else(|| "Trash item".into(), |n| n.to_string_lossy().into_owned());
-        entry.raw_name = item
-            .original_path
-            .file_name()
-            .filter(|name| name.to_str().is_none())
-            .map(Into::into);
-        entry.hidden = entry.name.starts_with('.');
-        entry.real_path = Some(item.original_path.clone());
+        let name = item.original_path.file_name();
+        entry.rename(name.unwrap_or("Trash item".as_ref()));
+        entry.set_real_path(Some(item.original_path.clone()));
         entry.modified = item.deleted_at.or(entry.modified);
         entry.size = item.size;
         out.push(entry);
@@ -551,7 +543,7 @@ fn commit_restore(plan: &RestorePlan) -> Result<PathBuf> {
 }
 
 pub fn restore_entry(entry: &Entry) -> Result<(Restored, TrashItem)> {
-    let info_path = find_info_for(&entry.path)?;
+    let info_path = find_info_for(&entry.path())?;
     let meta = parse_info(&info_path)?;
     let root = info_path
         .parent()
@@ -564,8 +556,8 @@ pub fn restore_entry(entry: &Entry) -> Result<(Restored, TrashItem)> {
         .metadata()
         .context("the Trash on this volume is no longer available")?
         .dev();
-    let receipt = CopyRecord::track(&entry.path, || {
-        move_restored(&entry.path, &meta.path, Some(device))
+    let receipt = CopyRecord::track(&entry.path(), || {
+        move_restored(&entry.path(), &meta.path, Some(device))
     })?;
     let _ = fs::remove_file(&info_path);
     let target = receipt.destination.clone();
@@ -575,7 +567,7 @@ pub fn restore_entry(entry: &Entry) -> Result<(Restored, TrashItem)> {
             target: target.clone(),
         },
         TrashItem {
-            trashed_path: entry.path.clone(),
+            trashed_path: entry.path(),
             info_path,
             original_path: target,
             deleted_at: None,

@@ -159,11 +159,11 @@ fn stamp_of(entry: &Entry) -> Stamp {
 fn facts_snapshot(entry: &Entry) -> Facts {
     let stamp = stamp_of(entry);
     let mut map = facts_map().lock();
-    match map.get(&entry.path) {
+    match map.get(&entry.path()) {
         Some(facts) if facts.stamp == stamp => facts.clone(),
         _ => {
             let facts = Facts::new(stamp);
-            map.insert(entry.path.clone(), facts.clone());
+            map.insert(entry.path(), facts.clone());
             facts
         }
     }
@@ -188,12 +188,12 @@ pub fn request_preview(ui: &mut Ui) {
         ui.id,
         move || {
             entry.read_details();
-            let mime = tally_core::xdg::detect_mime(&entry.path);
+            let mime = tally_core::xdg::detect_mime(&entry.path());
             (entry, mime)
         },
         |ui, _, (entry, mime)| {
             if let Some(glance) = &mut ui.glance
-                && glance.entry.path == entry.path
+                && glance.entry.path() == entry.path()
             {
                 glance.entry = entry.clone();
                 show_preview(ui, entry, &mime);
@@ -204,7 +204,7 @@ pub fn request_preview(ui: &mut Ui) {
 
 fn show_preview(ui: &mut Ui, entry: Entry, mime: &str) {
     let config = ui.services.config();
-    let path = entry.path.clone();
+    let path = entry.path();
     let kind = kind_of(&entry, Some(mime));
     let stamp = stamp_of(&entry);
     update_facts(&path, stamp, |facts| facts.kind = Some(kind));
@@ -266,7 +266,7 @@ fn show_preview(ui: &mut Ui, entry: Entry, mime: &str) {
 
 pub fn on_text(ui: &mut Ui, path: &Path, result: Result<String, String>) {
     let Some(glance) = &mut ui.glance else { return };
-    if glance.entry.path != path || !matches!(glance.content, GlanceContent::Loading) {
+    if glance.entry.path() != path || !matches!(glance.content, GlanceContent::Loading) {
         return;
     }
     glance.content = match result {
@@ -285,7 +285,7 @@ pub fn on_thumbnail(
     result: &Result<Option<std::path::PathBuf>, String>,
 ) {
     let Some(glance) = &mut ui.glance else { return };
-    if glance.entry.path != path {
+    if glance.entry.path() != path {
         return;
     }
     let stamp = stamp_of(&glance.entry);
@@ -346,17 +346,17 @@ fn pdf_px(window: [f32; 2]) -> u32 {
 
 fn prepare_image(ui: &mut Ui, entry: &Entry) {
     let loading = ui.glance.as_ref().is_some_and(|glance| {
-        glance.entry.path == entry.path && matches!(glance.content, GlanceContent::Loading)
+        glance.entry.path() == entry.path() && matches!(glance.content, GlanceContent::Loading)
     });
     if loading {
         let px = preview_px(ui.window_size).round() as u32;
-        ui.services.request_picture(ui.id, entry.path.clone(), px);
+        ui.services.request_picture(ui.id, entry.path(), px);
     }
 }
 
 pub fn on_picture(ui: &mut Ui, path: &Path, result: Result<rune::Image, String>) {
     let Some(glance) = &mut ui.glance else { return };
-    if glance.entry.path != path {
+    if glance.entry.path() != path {
         return;
     }
     glance.content = match result {
@@ -384,13 +384,13 @@ fn natural_size(info: Option<&MediaInfo>, shown: &rune::Image) -> [f32; 2] {
 
 fn ensure_player(ui: &mut Ui, entry: &Entry, audio: bool) {
     let Some(glance) = &mut ui.glance else { return };
-    if glance.entry.path != entry.path || glance.player.is_some() {
+    if glance.entry.path() != entry.path() || glance.player.is_some() {
         return;
     }
     let player = if audio {
-        Player::audio(entry.path.clone())
+        Player::audio(entry.path())
     } else {
-        Player::file(entry.path.clone())
+        Player::file(entry.path())
     };
     player.set_looping(false);
     let (services, window) = (ui.services.clone(), ui.id);
@@ -433,9 +433,9 @@ fn ensure_media(ui: &mut Ui, entry: &Entry) {
     if facts.info.is_some() || facts.info_pending {
         return;
     }
-    update_facts(&entry.path, stamp, |facts| facts.info_pending = true);
+    update_facts(&entry.path(), stamp, |facts| facts.info_pending = true);
     let services = ui.services.clone();
-    let path = entry.path.clone();
+    let path = entry.path();
     let settled = Settle {
         path: path.clone(),
         stamp,
@@ -472,12 +472,12 @@ fn ensure_pdf_page(ui: &mut Ui, entry: &Entry, stamp: Stamp) {
         return;
     }
     let page = facts.pdf_page.max(1);
-    update_facts(&entry.path, stamp, |facts| {
+    update_facts(&entry.path(), stamp, |facts| {
         facts.page_error = None;
         facts.page_pending = true;
     });
     let services = ui.services.clone();
-    let path = entry.path.clone();
+    let path = entry.path();
     let px = pdf_px(ui.window_size);
     let settled = Settle {
         path: path.clone(),
@@ -548,7 +548,7 @@ fn pdf_page_step(ui: &mut Ui, delta: i32) -> bool {
     if next == facts.pdf_page.max(1) {
         return false;
     }
-    update_facts(&entry.path, stamp, |facts| {
+    update_facts(&entry.path(), stamp, |facts| {
         facts.pdf_page = next;
         facts.page_handle = None;
         facts.page_error = None;
@@ -657,7 +657,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
 fn pane_thumb<'a>(s: &'a Ui, entry: &Entry) -> Option<&'a rune::Image> {
     s.pane()
         .thumbnails
-        .get(&entry.path)
+        .get(&entry.path())
         .and_then(|image| image.as_ref())
         .filter(|image| image.is_ready())
 }
@@ -778,7 +778,7 @@ fn open_glanced(s: &mut Ui) {
     let Some(glance) = s.glance.take() else {
         return;
     };
-    actions::open_entry(s, glance.entry.path, Default::default());
+    actions::open_entry(s, glance.entry.path(), Default::default());
 }
 
 fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
@@ -831,7 +831,7 @@ pub fn step(ui: &mut Ui, delta: isize) {
         return;
     };
     let current = pane
-        .visible_place(&glance.entry.path)
+        .visible_place(&glance.entry.path())
         .unwrap_or(glance.index.min(last));
     let next = current.saturating_add_signed(delta).min(last);
     if next == current {
@@ -840,7 +840,7 @@ pub fn step(ui: &mut Ui, delta: isize) {
     let Some(entry) = pane.nth_visible(next).map(|i| pane.entries[i].clone()) else {
         return;
     };
-    ui.pane_mut().select_only(entry.path.clone());
+    ui.pane_mut().select_only(entry.path());
     ui.glance = Some(Glance {
         entry,
         index: next,
@@ -910,7 +910,7 @@ fn player_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn folder_facts(s: &Ui, entry: &Entry) -> (Option<u64>, Option<u64>) {
-    let known = s.pane().folder_sizes.get(&entry.path).copied();
+    let known = s.pane().folder_sizes.get(&entry.path()).copied();
     let size = entry.folder_size().or(known.and_then(|(size, _)| size));
     let items = entry.folder_items().or(known.and_then(|(_, items)| items));
     (size, items)
@@ -965,7 +965,7 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
         (
             "Location",
             entry
-                .path
+                .path()
                 .parent()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
@@ -1120,7 +1120,7 @@ fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -
     let pane_thumb = s
         .pane()
         .thumbnails
-        .get(&entry.path)
+        .get(&entry.path())
         .and_then(|image| image.as_ref());
     let mut body = col().w(width).gap(10.0);
     let frame = el()
@@ -1218,7 +1218,7 @@ fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
     let info = facts.info.as_ref();
     let title = info
         .and_then(|info| info.title.clone())
-        .unwrap_or_else(|| entry.name.clone());
+        .unwrap_or_else(|| entry.name.to_string());
     let artist = info
         .and_then(|info| info.artist.clone())
         .unwrap_or_else(|| entry.known_type_label().unwrap_or_default());
@@ -1409,7 +1409,7 @@ fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
         return Kind::Image;
     }
     let ext = entry
-        .path
+        .path()
         .extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase)

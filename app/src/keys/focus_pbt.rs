@@ -67,7 +67,7 @@ impl FocusHarness {
                 pane.generation += 1;
                 let listing = tally_core::listing::list(&pane.location, Default::default());
                 pane.apply_listing(listing, Default::default(), &config);
-                let first = pane.visible_entries().next().map(|e| e.path.clone());
+                let first = pane.visible_entries().next().map(|e| e.path());
                 if let Some(first) = first {
                     pane.select_only(first);
                 }
@@ -152,7 +152,7 @@ impl FocusHarness {
             id: pane.id,
             cursor: pane.cursor.clone(),
             anchor: pane.anchor.clone(),
-            selection: pane.selection.iter().cloned().collect(),
+            selection: pane.selection.iter().collect(),
         };
         [
             snap(&self.rt.state.tabs[0].panes[0]),
@@ -178,7 +178,7 @@ impl FocusHarness {
             .iter()
             .flat_map(|pane| {
                 pane.selection.iter().map(|path| {
-                    crate::row_key::RowKey::entry(tally_core::listing::path_key(path))
+                    crate::row_key::RowKey::entry(tally_core::listing::path_key(&path))
                         .as_str()
                         .to_owned()
                 })
@@ -208,7 +208,7 @@ impl FocusHarness {
     fn cursor_index(&self, pane_id: u64) -> Option<usize> {
         let pane = self.rt.state.find_pane(pane_id)?;
         let cursor = pane.cursor.as_ref()?;
-        pane.visible_entries().position(|e| &e.path == cursor)
+        pane.visible_entries().position(|e| &e.path() == cursor)
     }
 
     fn pane_entry_count(&self, pane_id: u64) -> usize {
@@ -474,7 +474,7 @@ fn routing_sequence(
                 prop_assert_eq!(active_pane.selection.len(), 1, "move-down-single-selection");
                 prop_assert_eq!(
                     active_pane.selection.iter().next(),
-                    active_pane.cursor.as_ref(),
+                    active_pane.cursor.clone(),
                     "move-down-selection-matches-cursor"
                 );
             }
@@ -499,7 +499,7 @@ fn routing_sequence(
                 prop_assert_eq!(active_pane.selection.len(), 1, "move-up-single-selection");
                 prop_assert_eq!(
                     active_pane.selection.iter().next(),
-                    active_pane.cursor.as_ref(),
+                    active_pane.cursor.clone(),
                     "move-up-selection-matches-cursor"
                 );
             }

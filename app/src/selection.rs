@@ -117,10 +117,10 @@ impl Selection {
         })
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &PathBuf> {
+    pub fn iter(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.indices()
-            .map(|index| &self.base[index].path)
-            .chain(&self.loose)
+            .map(|index| self.base[index].path())
+            .chain(self.loose.iter().cloned())
     }
 
     pub fn based_on(&self, entries: &Arc<Entries>) -> bool {
@@ -133,7 +133,7 @@ impl Selection {
         }
         let mut next = Self::on(entries);
         for path in self.iter() {
-            next.insert(path.clone());
+            next.insert(path);
         }
         next.touch();
         *self = next;
@@ -178,8 +178,8 @@ impl From<BTreeSet<PathBuf>> for Selection {
 }
 
 impl<'a> IntoIterator for &'a Selection {
-    type Item = &'a PathBuf;
-    type IntoIter = Box<dyn Iterator<Item = &'a PathBuf> + 'a>;
+    type Item = PathBuf;
+    type IntoIter = Box<dyn Iterator<Item = PathBuf> + 'a>;
 
     fn into_iter(self) -> Self::IntoIter {
         Box::new(self.iter())

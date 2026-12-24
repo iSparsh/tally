@@ -1474,8 +1474,7 @@ impl Services {
             if !opts.list.show_hidden && name.starts_with('.') {
                 continue;
             }
-            let mut entry = tally_core::entry::Entry::from_path(&path, opts.list.follow_links);
-            entry.path = path;
+            let entry = tally_core::entry::Entry::from_path(&path, opts.list.follow_links);
             entry.set_score((total - rank) as u64 * 1000);
             entries.push(entry);
         }
@@ -2187,20 +2186,16 @@ fn restore_entries(
             Ok((restored, item)) => {
                 report.succeeded += 1;
                 report.items += 1;
-                report
-                    .moved
-                    .push((entry.path.clone(), restored.target.clone()));
+                report.moved.push((entry.path(), restored.target.clone()));
                 report.created.push(restored.target.clone());
                 report.restored.push(restored);
                 items.push(item);
             }
-            Err(error) => report
-                .failed
-                .push((entry.path.clone(), format!("{error:#}"))),
+            Err(error) => report.failed.push((entry.path(), format!("{error:#}"))),
         }
         ctx.report(Progress {
             operation: report.operation.clone(),
-            current: entry.path.clone(),
+            current: entry.path(),
             done_items: index as u64 + 1,
             total_items: entries.len() as u64,
             ..Default::default()

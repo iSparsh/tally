@@ -47,6 +47,7 @@ const SELF_EXE: &str = "/proc/self/exe";
 const APP_ID: &str = "dev.tally.Tally";
 
 fn main() {
+    tally_core::process::return_large_blocks();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some(tally_core::worker::FLAG) {
         std::process::exit(tally_core::worker::serve(&args[1..], decoder::decode));

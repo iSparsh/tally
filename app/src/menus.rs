@@ -766,7 +766,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         let is_dir = entry.as_ref().is_some_and(|e| e.is_dir_like());
         let is_archive = entry
             .as_ref()
-            .is_some_and(|e| tally_core::archive::format_for(&e.path).is_some());
+            .is_some_and(|e| tally_core::archive::format_for(&e.path()).is_some());
         let in_trash = s.pane().location.is_trash();
         if s.pane().location.is_recent() {
             menu = menu

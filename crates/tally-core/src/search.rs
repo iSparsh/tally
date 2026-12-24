@@ -83,7 +83,6 @@ impl Scan<'_> {
         }
         let mut entry = Entry::from_path(path, self.opts.list.follow_links);
         entry.hidden = name.starts_with('.');
-        entry.path = path.to_path_buf();
         entry.set_score(score as u64);
         self.batch.push(entry);
         self.found += 1;
@@ -348,7 +347,7 @@ mod integration_tests {
         let mut names = Vec::new();
         while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
             if let SearchEvent::Batch(entries) = event {
-                names.extend(entries.into_iter().map(|e| e.name));
+                names.extend(entries.into_iter().map(|e| e.name.to_string()));
             }
         }
         names.sort();
@@ -370,7 +369,7 @@ mod integration_tests {
         let mut names = Vec::new();
         while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
             if let SearchEvent::Batch(entries) = event {
-                names.extend(entries.into_iter().map(|e| e.name));
+                names.extend(entries.into_iter().map(|e| e.name.to_string()));
             }
         }
         names.sort();

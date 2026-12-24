@@ -210,7 +210,7 @@ impl Operation {
     }
 
     fn touches(&self, root: &Path) -> bool {
-        let covered = |path: &PathBuf| {
+        let covered = |path: &Path| {
             if root.is_absolute() {
                 path.starts_with(root) || root.starts_with(path)
             } else {
@@ -224,9 +224,9 @@ impl Operation {
                 sources: paths,
                 dest,
                 ..
-            } => covered(dest) || paths.iter().any(covered),
+            } => covered(dest) || paths.iter().any(|path| covered(path)),
             Self::Delete { targets, .. } => targets.iter().any(|target| covered(&target.path)),
-            Self::Trash { paths } => paths.iter().any(covered),
+            Self::Trash { paths } => paths.iter().any(|path| covered(path)),
             Self::CreateDir { parent, .. } | Self::CreateFile { parent, .. } => covered(parent),
             Self::CreateLink { target, link, .. } => covered(target) || covered(link),
             Self::Rename { path, .. } => covered(path),
@@ -234,7 +234,7 @@ impl Operation {
             Self::Extract { archive, dest, .. } => covered(archive) || covered(dest),
             Self::Restore { entries } => entries
                 .iter()
-                .any(|entry| covered(&entry.path) || entry.real_path.as_ref().is_some_and(covered)),
+                .any(|entry| covered(&entry.path()) || entry.real_path().is_some_and(covered)),
             Self::History { .. } => true,
         }
     }

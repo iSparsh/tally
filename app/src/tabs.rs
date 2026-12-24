@@ -185,7 +185,6 @@ pub fn dragged_folders(pane: &crate::state::Pane, paths: &Selection) -> HashSet<
                 .find_map(|entries| entries.find(path))
                 .is_some_and(|entry| entry.is_dir_like())
         })
-        .cloned()
         .collect()
 }
 

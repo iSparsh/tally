@@ -26,6 +26,11 @@ const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const LOCALE: &str = "C";
 const NEUTRAL_DIR: &str = "/";
 const LAUNCHER: &str = "tally-launch";
+const LARGE_BLOCK: libc::c_int = 128 * 1024;
+
+pub fn return_large_blocks() {
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, LARGE_BLOCK) };
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {

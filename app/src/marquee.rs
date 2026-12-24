@@ -265,7 +265,7 @@ fn select(pane: &mut Pane, marquee: &Marquee, layout: Layout) {
         hits.iter()
             .min_by(|a, b| distance(a.1, point).total_cmp(&distance(b.1, point)))
             .and_then(|(index, _)| pane.entries.get(*index))
-            .map(|e| e.path.clone())
+            .map(|e| e.path())
     };
     let anchor = nearest(marquee.from);
     let cursor = nearest(marquee.to);
@@ -424,7 +424,7 @@ mod tests {
     fn index_of(pane: &Pane, path: &Option<PathBuf>) -> usize {
         pane.entries
             .iter()
-            .position(|e| Some(&e.path) == path.as_ref())
+            .position(|e| path.as_ref().is_some_and(|path| e.is_at(path)))
             .expect("path in pane")
     }
 
@@ -574,7 +574,7 @@ mod tests {
             width: WIDTH,
             row_height: ROW,
         };
-        p.selection = [0, 5].iter().map(|i| p.entries[*i].path.clone()).collect();
+        p.selection = [0, 5].iter().map(|i| p.entries[*i].path()).collect();
         let base = p.selection.clone();
         let from = [20.0, LIST_INSET + ROW * 4.0 + 4.0];
         let to = [20.0, LIST_INSET + ROW * 6.0 + 4.0];
@@ -681,7 +681,10 @@ mod runtime_tests {
         pane.shown
             .order
             .iter()
-            .position(|i| Some(&pane.entries[*i].path) == path.as_ref())
+            .position(|i| {
+                path.as_ref()
+                    .is_some_and(|path| pane.entries[*i].is_at(path))
+            })
             .expect("cursor in listing")
     }
 
@@ -784,7 +787,7 @@ mod runtime_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut rt = runtime(&dir, ViewMode::Grid);
         let first = rt.state.pane().entries[rt.state.pane().shown.order[3]]
-            .path
+            .path()
             .clone();
         rt.state.pane_mut().select_only(first.clone());
         let base = rt.state.pane().selection.clone();

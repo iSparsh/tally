@@ -42,7 +42,7 @@ enum SinglePaneAction {
 fn synthetic_entry(parent: &Path, name: &str, is_dir: bool, size: u64, id: u64) -> Entry {
     let modified = Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + id * 60));
     let mut entry = Entry::from_archive(parent, &[], name.to_owned(), is_dir, size, modified, 0);
-    entry.archive_index = None;
+    entry.set_archive_index(None);
     entry.dev = 1;
     entry.inode = id;
     entry
@@ -135,10 +135,10 @@ fn assert_pane_invariants(pane: &Pane, step: usize) {
         pane.history
     );
 
-    let entry_paths: BTreeSet<&PathBuf> = pane.entries.iter().map(|e| &e.path).collect();
+    let entry_paths: BTreeSet<PathBuf> = pane.entries.iter().map(|e| e.path()).collect();
     for selected in &pane.selection {
         prop_assert!(
-            entry_paths.contains(selected),
+            entry_paths.contains(&selected),
             "step {step}: selected path {selected:?} missing from entries"
         );
     }
@@ -151,14 +151,14 @@ fn assert_pane_invariants(pane: &Pane, step: usize) {
 
     let mut focus_rings = 0usize;
     for entry in pane.entries.iter() {
-        let shown = pane.shows_focus_ring(&entry.path);
+        let shown = pane.shows_focus_ring(&entry.path());
         let expected =
-            pane.cursor.as_ref() == Some(&entry.path) && !pane.selection.contains(&entry.path);
+            pane.cursor.as_ref() == Some(&entry.path()) && !pane.selection.contains(entry.path());
         prop_assert_eq!(
             shown,
             expected,
             "step {step}: shows_focus_ring mismatch for {:?}",
-            entry.path
+            entry.path()
         );
         if shown {
             focus_rings += 1;
@@ -336,7 +336,7 @@ fn pbt_single_pane_navigation_selection_and_history() {
                         cx.collect("select-all");
                         pane.select_all();
                         let expected: BTreeSet<PathBuf> =
-                            pane.visible_entries().map(|e| e.path.clone()).collect();
+                            pane.visible_entries().map(|e| e.path()).collect();
                         prop_assert_eq!(&pane.selection, &expected);
                     }
                     SinglePaneAction::InvertSelection => {
@@ -345,7 +345,7 @@ fn pbt_single_pane_navigation_selection_and_history() {
                         pane.invert_selection();
                         let expected: BTreeSet<PathBuf> = pane
                             .visible_entries()
-                            .map(|e| e.path.clone())
+                            .map(|e| e.path())
                             .filter(|p| !before.contains(p))
                             .collect();
                         prop_assert_eq!(&pane.selection, &expected);
@@ -362,7 +362,7 @@ fn pbt_single_pane_navigation_selection_and_history() {
                         if stale_loc != pane.location {
                             cx.collect("stale-other-listing");
                             let before_entries: Vec<PathBuf> =
-                                pane.entries.iter().map(|e| e.path.clone()).collect();
+                                pane.entries.iter().map(|e| e.path()).collect();
                             let before_selection = pane.selection.clone();
                             let before_cursor = pane.cursor.clone();
                             let before_anchor = pane.anchor.clone();
@@ -374,7 +374,7 @@ fn pbt_single_pane_navigation_selection_and_history() {
                                 &config,
                             );
                             let after_entries: Vec<PathBuf> =
-                                pane.entries.iter().map(|e| e.path.clone()).collect();
+                                pane.entries.iter().map(|e| e.path()).collect();
                             prop_assert_eq!(after_entries, before_entries);
                             prop_assert_eq!(pane.selection, before_selection);
                             prop_assert_eq!(pane.cursor, before_cursor);
@@ -527,10 +527,7 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>) {
                 cx.collect("miller-select-active");
                 let count = pane.visible_entries().count();
                 if count > 0 {
-                    let path = pane
-                        .visible_entries()
-                        .nth(pick % count)
-                        .map(|e| e.path.clone());
+                    let path = pane.visible_entries().nth(pick % count).map(|e| e.path());
                     if let Some(path) = path {
                         pane.miller_select(pane.miller_active, path);
                     }
@@ -542,7 +539,7 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>) {
                     let pos = pane.miller_active - 1;
                     let count = pane.miller[pos].entries.len();
                     if count > 0 {
-                        let path = pane.miller[pos].entries[pick % count].path.clone();
+                        let path = pane.miller[pos].entries[pick % count].path();
                         pane.miller_select(pos, path);
                     }
                 }
@@ -551,7 +548,7 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>) {
                 if let Some(&stale_id) = stale_ids.last() {
                     cx.collect("stale-miller-column");
                     let before_entries: Vec<PathBuf> =
-                        pane.entries.iter().map(|e| e.path.clone()).collect();
+                        pane.entries.iter().map(|e| e.path()).collect();
                     let before_cols: Vec<(u64, Location, usize)> = pane
                         .miller
                         .iter()
@@ -563,7 +560,7 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>) {
                         Default::default(),
                     );
                     let after_entries: Vec<PathBuf> =
-                        pane.entries.iter().map(|e| e.path.clone()).collect();
+                        pane.entries.iter().map(|e| e.path()).collect();
                     let after_cols: Vec<(u64, Location, usize)> = pane
                         .miller
                         .iter()
@@ -583,10 +580,10 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>) {
                 {
                     cx.collect("miller-stale-other-listing");
                     let before_entries: Vec<PathBuf> =
-                        pane.entries.iter().map(|e| e.path.clone()).collect();
+                        pane.entries.iter().map(|e| e.path()).collect();
                     pane.apply_listing(synthetic_listing(&loc), Default::default(), &config);
                     let after_entries: Vec<PathBuf> =
-                        pane.entries.iter().map(|e| e.path.clone()).collect();
+                        pane.entries.iter().map(|e| e.path()).collect();
                     prop_assert_eq!(after_entries, before_entries);
                 }
             }
@@ -821,7 +818,7 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
                     }
                     ViewStateAction::SelectRangeToVisible(pick) => {
                         let visible: Vec<PathBuf> =
-                            pane.visible_entries().map(|e| e.path.clone()).collect();
+                            pane.visible_entries().map(|e| e.path()).collect();
                         if !visible.is_empty() {
                             cx.collect("select-range");
                             let target = visible[pick % visible.len()].clone();
@@ -885,7 +882,7 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
                         for entry in &mut entries {
                             entry.inode += inode_epoch * 100;
                         }
-                        let target = entries[pick % entries.len()].path.clone();
+                        let target = entries[pick % entries.len()].path();
                         pane.pending_selection = vec![target.clone()];
                         pane.apply_listing(
                             Listing {

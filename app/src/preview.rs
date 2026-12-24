@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
@@ -57,7 +57,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let mut selected = pane
         .selection
         .iter()
-        .filter_map(|path| pane.entry(path))
+        .filter_map(|path| pane.entry(&path))
         .take(STACK_SHOWN);
     let entry = if totals.count == 1 {
         selected.next().cloned()
@@ -127,13 +127,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
 
     let width = crate::view::preview_span(s);
     let thumb_size = (width - PAD * 2.0).max(THUMB_MIN);
-    let local = entry.path.is_absolute() && entry.archive_index.is_none();
+    let local = entry.path().is_absolute() && entry.archive_index().is_none();
     let probe = if !local { None } else { probe_for(s, &entry) };
     let info = probe.as_ref().map(|probe| &probe.info);
 
     if let Some(error) = entry
         .error
-        .clone()
+        .as_deref()
+        .map(str::to_owned)
         .or_else(|| probe.as_ref().and_then(|probe| probe.error.clone()))
     {
         body = body.child(
@@ -143,12 +144,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .gap(10.0)
                 .child(error_card(k, "Can't read this item", error))
                 .child(
-                    text(entry.name.clone())
+                    text(entry.name.to_string())
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .max_lines(2),
                 )
-                .child(fact_row(k, "Location", entry.path.display().to_string())),
+                .child(fact_row(k, "Location", entry.path().display().to_string())),
         );
         return body;
     }
@@ -157,20 +158,20 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         pane.location.uri()
     } else {
         entry
-            .path
+            .path()
             .parent()
             .map(|p| p.display().to_string())
             .unwrap_or_default()
     };
     if entry.is_dir_like() {
-        let known = pane.folder_sizes.get(&entry.path).copied();
+        let known = pane.folder_sizes.get(&entry.path()).copied();
         let size = entry.folder_size().or(known.and_then(|(size, _)| size));
         let items = entry.folder_items().or(known.and_then(|(_, items)| items));
         if local && known.is_none() && (size.is_none() || items.is_none()) {
             s.services.request_folder_size(
                 s.id,
                 pane.id,
-                entry.path.clone(),
+                entry.path(),
                 config.views.folder_size_limit,
             );
         }
@@ -220,12 +221,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
 
     let thumb = pane
         .thumbnails
-        .get(&entry.path)
+        .get(&entry.path())
         .and_then(|image| image.as_ref());
-    if local && !pane.thumbnails.contains_key(&entry.path) {
+    if local && !pane.thumbnails.contains_key(&entry.path()) {
         s.services.request_thumbnail(
             s.id,
-            entry.path.clone(),
+            entry.path(),
             true,
             &config.thumbnails,
             (entry.size, entry.modified),
@@ -308,7 +309,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .unwrap_or_default(),
         );
     }
-    if let Some(target) = &entry.link_target {
+    if let Some(target) = &entry.link_target() {
         push_fact(&mut rows, k, "Target", target.display().to_string());
         if let Some(resolved) = probe.as_ref().and_then(|probe| probe.resolved.clone())
             && resolved != *target
@@ -357,31 +358,30 @@ fn probe_for(s: &Ui, entry: &Entry) -> Option<Probe> {
     };
     {
         let cache = cache().lock();
-        if let Some(probe) = cache.get(&entry.path)
+        if let Some(probe) = cache.get(&entry.path())
             && probe.stamp == stamp
         {
             return Some(probe.clone());
         }
     }
     let mut waiting = pending().lock();
-    if !waiting.insert(entry.path.clone()) {
+    if !waiting.insert(entry.path()) {
         return None;
     }
     drop(waiting);
     let services = s.services.clone();
     let mut entry = entry.clone();
     if s.pane().location.is_trash() {
-        entry.real_path = None;
+        entry.set_real_path(None);
     }
-    let asked = Asked(entry.path.clone());
+    let asked = Asked(entry.path());
     s.services.newest(s.id, Lane::Details, move || {
         let _asked = asked;
         let probed = crate::services::guarded(|| {
             let path = entry
-                .real_path
-                .clone()
+                .real_path()
                 .filter(|p| p.symlink_metadata().is_ok())
-                .unwrap_or_else(|| entry.path.clone());
+                .map_or_else(|| entry.path(), Path::to_path_buf);
             let resolved = std::fs::canonicalize(&path).ok();
             let error = std::fs::metadata(&path).err().map(|e| e.to_string());
             let info = tally_core::thumbnails::media_info(&path);
@@ -402,7 +402,7 @@ fn probe_for(s: &Ui, entry: &Entry) -> Option<Probe> {
         if kept.len() >= PROBES_KEPT {
             kept.clear();
         }
-        kept.insert(entry.path.clone(), probe);
+        kept.insert(entry.path(), probe);
         drop(kept);
         services.wake();
     });
@@ -479,7 +479,7 @@ fn push_location_facts(
 ) {
     let shown = if trashed {
         entry
-            .real_path
+            .real_path()
             .as_ref()
             .and_then(|path| path.parent())
             .map(tally_core::location::display_local)

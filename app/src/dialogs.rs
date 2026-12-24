@@ -856,8 +856,8 @@ fn properties(
             general = general.item("Codec", codec.clone());
         }
     }
-    general = general.item_mono("Location", entry.path.display().to_string());
-    if let Some(target) = &entry.link_target {
+    general = general.item_mono("Location", entry.path().display().to_string());
+    if let Some(target) = &entry.link_target() {
         general = general.item_mono("Link target", target.display().to_string());
     }
 

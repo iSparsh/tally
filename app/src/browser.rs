@@ -180,10 +180,7 @@ fn dragged(pane: &Pane, path: &Path, whole_selection: bool) -> Selection {
 }
 
 fn drag_paths(pane: &Pane, path: &Path, whole_selection: bool) -> Vec<PathBuf> {
-    dragged(pane, path, whole_selection)
-        .iter()
-        .cloned()
-        .collect()
+    dragged(pane, path, whole_selection).iter().collect()
 }
 
 fn entry_opacity(s: &Ui, path: &Path) -> f32 {
@@ -228,7 +225,7 @@ fn find_entry<'a>(pane: &'a Pane, path: &Path) -> Option<&'a Entry> {
 }
 
 fn drag_visual(s: &Ui, pane: &Pane, entry: &Entry) -> drag_card::Visual {
-    if let Some(Some(image)) = pane.thumbnails.get(&entry.path) {
+    if let Some(Some(image)) = pane.thumbnails.get(&entry.path()) {
         return drag_card::Visual::Picture(image.clone());
     }
     if let Some(image) = system_icon(s, entry, drag_card::VISUAL)
@@ -705,7 +702,7 @@ fn list_row(
 ) -> El {
     let entry = &pane.entries[index];
     want(pane, index);
-    let path = entry.path.clone();
+    let path = entry.path();
     let selected = pane.is_selected(index);
     let pane_id = pane.id;
     let dropping = entry.is_dir_like() && is_drop_target(s, pane_id, &path);
@@ -817,9 +814,8 @@ fn list_row(
     }
     if located {
         let parent = entry
-            .real_path
-            .as_ref()
-            .unwrap_or(&entry.path)
+            .real_path()
+            .unwrap_or(&entry.path())
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default();
@@ -876,7 +872,7 @@ fn inline_input(inline: &InlineEdit, k: &Kit, height: f32) -> El {
 fn draft_entry(inline: &InlineEdit) -> Entry {
     let folder = !matches!(inline.kind, InlineKind::NewFile);
     let mut entry = Entry::from_archive(Path::new("/"), &[], String::new(), folder, 0, None, 0);
-    entry.name = inline.edit.text.clone();
+    entry.rename(inline.edit.text.as_ref());
     entry
 }
 
@@ -969,7 +965,7 @@ fn tile_row(layout: GridLayout) -> El {
 
 fn tile_cell(layout: GridLayout, entry: &Entry, tile: El) -> El {
     row()
-        .key(format!("cell-{}", entry.path.to_string_lossy()))
+        .key(format!("cell-{}", entry.path().to_string_lossy()))
         .size(layout.cell_w, layout.tile_h)
         .justify_center()
         .items_start()
@@ -1091,7 +1087,7 @@ fn grid_tile(
 ) -> El {
     let entry = &pane.entries[index];
     want(pane, index);
-    let path = entry.path.clone();
+    let path = entry.path();
     let selected = pane.is_selected(index);
     let pane_id = pane.id;
     let icon_size = grid_icon_size(s, config);
@@ -1161,7 +1157,7 @@ fn grid_tile(
     };
     if pane.search.is_some() {
         let parent = entry
-            .path
+            .path()
             .parent()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
@@ -1235,7 +1231,7 @@ fn special_folder_icons(path: &Path) -> &'static [&'static str] {
 }
 
 fn system_icon_names(entry: &Entry) -> Vec<&str> {
-    special_folder_icons(&entry.path)
+    special_folder_icons(&entry.path())
         .iter()
         .copied()
         .chain(["folder", "inode-directory"])
@@ -1255,11 +1251,11 @@ fn entry_visual(
     size: f32,
     tile: bool,
 ) -> El {
-    let thumb = pane.thumbnails.get(&entry.path).and_then(|i| i.as_ref());
-    if entry.has_details() && !entry.is_dir_like() && !pane.thumbnails.contains_key(&entry.path) {
+    let thumb = pane.thumbnails.get(&entry.path()).and_then(|i| i.as_ref());
+    if entry.has_details() && !entry.is_dir_like() && !pane.thumbnails.contains_key(&entry.path()) {
         s.services.request_thumbnail(
             s.id,
-            entry.path.clone(),
+            entry.path(),
             false,
             &config.thumbnails,
             (entry.size, entry.modified),
@@ -1291,7 +1287,7 @@ fn entry_visual(
     } else if entry.is_dir()
         && s.drives
             .iter()
-            .any(|d| d.mountpoint.as_ref() == Some(&entry.path))
+            .any(|d| d.mountpoint.as_ref() == Some(&entry.path()))
     {
         (
             &["drive-harddisk-symbolic", "drive-harddisk"],
@@ -1409,7 +1405,7 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
         return String::new();
     }
     match key {
-        SortKey::Name => entry.name.clone(),
+        SortKey::Name => entry.name.to_string(),
         SortKey::Type => entry.known_type_label().unwrap_or_default(),
         SortKey::Size => {
             if entry.is_dir_like() {
@@ -1446,9 +1442,8 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
         SortKey::Group => entry.group(),
         SortKey::Permissions => entry.permissions(),
         SortKey::Location => entry
-            .real_path
-            .as_ref()
-            .unwrap_or(&entry.path)
+            .real_path()
+            .unwrap_or(&entry.path())
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default(),
@@ -1700,7 +1695,7 @@ fn miller_row(
         return el();
     };
     want_from(wanted, entries, position);
-    let path = entry.path.clone();
+    let path = entry.path();
     let dropping = entry.is_dir_like() && is_drop_target(s, pane_id, &path);
     let selected = if active {
         pane.is_selected(position)

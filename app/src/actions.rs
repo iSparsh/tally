@@ -26,7 +26,7 @@ use crate::state::{
 };
 
 pub fn selected_paths(ui: &Ui) -> Vec<PathBuf> {
-    ui.pane().selection.iter().cloned().collect()
+    ui.pane().selection.iter().collect()
 }
 
 pub fn sort_by(ui: &mut Ui, key: SortKey) {
@@ -59,7 +59,7 @@ pub fn ensure_sizes(ui: &mut Ui) {
     let limit = config.views.folder_size_limit;
     ui.services.background(move || {
         for entry in entries.iter().filter(|e| e.is_dir_like()) {
-            services.request_folder_size(window, pane, entry.path.clone(), limit);
+            services.request_folder_size(window, pane, entry.path(), limit);
         }
     });
 }
@@ -97,7 +97,7 @@ fn with_selected_details(ui: &mut Ui, then: impl FnOnce(&mut Ui) + Send + 'stati
     let chosen = pane
         .selected_entries()
         .iter()
-        .filter_map(|entry| pane.entries.position(&entry.path))
+        .filter_map(|entry| pane.entries.position(&entry.path()))
         .collect();
     with_details(ui, chosen, then);
 }
@@ -165,8 +165,8 @@ pub fn folder_location(parent: &Location, entry: &tally_core::entry::Entry) -> O
     match parent {
         Location::Trash => None,
         Location::Archive(_) => parent.child(&entry.name),
-        Location::Remote { .. } => Location::from_desktop_uri(entry.path.to_str()?),
-        Location::Local(_) | Location::Recent => Some(Location::local(entry.path.clone())),
+        Location::Remote { .. } => Location::from_desktop_uri(entry.path().to_str()?),
+        Location::Local(_) | Location::Recent => Some(Location::local(entry.path())),
     }
 }
 
@@ -193,7 +193,7 @@ fn open_known(ui: &mut Ui, path: &Path) {
         error_for_path(
             ui,
             "Could not open link",
-            &entry.path,
+            &entry.path(),
             problem,
             Some("Open"),
         );
@@ -206,7 +206,7 @@ fn open_known(ui: &mut Ui, path: &Path) {
             error_for_path(
                 ui,
                 "Could not open folder",
-                &entry.path,
+                &entry.path(),
                 entry.name,
                 Some("Open"),
             );
@@ -217,11 +217,11 @@ fn open_known(ui: &mut Ui, path: &Path) {
         if let Some(c) = ui.chooser.as_mut()
             && c.request.save
         {
-            c.name.replace_text(&entry.name);
+            c.name.replace_text(&*entry.name);
             c.name_changed();
             return;
         }
-        ui.pane_mut().select_only(entry.path.clone());
+        ui.pane_mut().select_only(entry.path());
         accept_chooser(ui);
         return;
     }
@@ -232,21 +232,21 @@ fn open_known(ui: &mut Ui, path: &Path) {
     if let Location::Archive(a) = &location {
         let password = ui.pane().archive_password.clone();
         ui.services
-            .request_member(ui.id, a.clone(), entry.name.clone(), password);
+            .request_member(ui.id, a.clone(), entry.name.to_string(), password);
         return;
     }
     if !location.is_remote()
         && config.general.browse_archives
-        && archive::format_for(&entry.path).is_some()
+        && archive::format_for(&entry.path()).is_some()
     {
         ui.navigate(Location::Archive(ArchiveLocation {
-            source: entry.path.clone(),
+            source: entry.path(),
             inner: Vec::new(),
         }));
         return;
     }
     if location.is_remote() {
-        let uri = entry.path.to_string_lossy().into_owned();
+        let uri = entry.path().to_string_lossy().into_owned();
         let target = uri.clone();
         ui.services.offload(
             ui.id,
@@ -259,7 +259,9 @@ fn open_known(ui: &mut Ui, path: &Path) {
         );
         return;
     }
-    let path = entry.real_path.clone().unwrap_or(entry.path.clone());
+    let path = entry
+        .real_path()
+        .map_or_else(|| entry.path(), Path::to_path_buf);
     open_file(ui, &path);
 }
 
@@ -435,8 +437,7 @@ pub fn command_allowed(ui: &Ui, id: &str) -> bool {
     let folder = match id {
         "rename" => pane
             .cursor_entry()
-            .and_then(|entry| entry.path.parent())
-            .map(Path::to_path_buf),
+            .and_then(|entry| entry.path().parent().map(Path::to_path_buf)),
         "paste" => pane.location.transfer_destination(),
         _ => pane.location.native_path().map(Path::to_path_buf),
     };
@@ -473,7 +474,7 @@ pub fn start_rename(ui: &mut Ui) {
     let pane = ui.pane().id;
     ui.inline_edit = Some(InlineEdit {
         pane,
-        kind: InlineKind::Rename(entry.path),
+        kind: InlineKind::Rename(entry.path()),
         edit,
     });
 }
@@ -619,7 +620,7 @@ fn show_glance(ui: &mut Ui) {
     let Some(entry) = ui.pane().cursor_entry().cloned() else {
         return;
     };
-    let index = ui.pane().visible_place(&entry.path).unwrap_or(0);
+    let index = ui.pane().visible_place(&entry.path()).unwrap_or(0);
     let content = if entry.is_dir_like() {
         GlanceContent::Error("Folders have no preview".into())
     } else {
@@ -1494,8 +1495,8 @@ pub fn confirm_batch_rename(ui: &mut Ui) {
 
 type RenameProblem = (&'static str, Option<PathBuf>, String);
 
-fn renamed_pairs<'a>(
-    paths: impl Iterator<Item = &'a PathBuf>,
+fn renamed_pairs(
+    paths: impl Iterator<Item = PathBuf>,
     keep_ext: bool,
     rename: impl Fn(&str) -> String,
 ) -> Result<Vec<(PathBuf, PathBuf)>, RenameProblem> {
@@ -1544,14 +1545,14 @@ fn show_properties(ui: &mut Ui, entry: tally_core::Entry) {
         error_for_path(
             ui,
             "Could not read properties",
-            &entry.path,
+            &entry.path(),
             error,
             Some("Properties"),
         );
         return;
     }
     if !entry.is_dir_like() {
-        ui.services.request_media_info(ui.id, entry.path.clone());
+        ui.services.request_media_info(ui.id, entry.path());
     }
     ui.dialog = Some(Dialog::Properties { entry, info: None });
 }
@@ -2650,7 +2651,7 @@ struct Choosing {
 impl Choosing {
     fn decide(self) -> Choice {
         let folder = self.current.native_path().map(Path::to_path_buf);
-        let uri = |path: &PathBuf| tally_core::location::file_uri(path);
+        let uri = |path: PathBuf| tally_core::location::file_uri(&path);
         if self.save {
             let mut selected = self.selection.iter().filter(|p| p.is_dir());
             let dir = match (selected.next(), selected.next()) {
@@ -2680,7 +2681,7 @@ impl Choosing {
             if self.multiple {
                 files.map(uri).collect()
             } else {
-                let file = files.next().or(self.cursor.as_ref());
+                let file = files.next().or(self.cursor.clone());
                 file.into_iter().filter(|p| !p.is_dir()).map(uri).collect()
             }
         };

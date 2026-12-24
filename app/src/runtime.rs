@@ -400,7 +400,7 @@ fn handle_event(
                     }
                 }
             }
-            if s.glance.as_ref().is_some_and(|g| g.entry.path == path) {
+            if s.glance.as_ref().is_some_and(|g| g.entry.path() == path) {
                 crate::glance::on_thumbnail(s, &path, &result);
             }
         }
@@ -412,7 +412,7 @@ fn handle_event(
         }
         crate::services::Event::Media { path, info } => {
             if let Some(Dialog::Properties { entry, info: slot }) = &mut s.dialog
-                && entry.path == path
+                && entry.path() == path
             {
                 *slot = Some(info);
             }
@@ -473,8 +473,8 @@ fn handle_event(
                 s.pending_select = None;
             }
             if s.glance.as_ref().is_some_and(|g| {
-                mounts.iter().any(|mount| g.entry.path.starts_with(mount))
-                    || g.entry.path.to_str().is_some_and(|path| {
+                mounts.iter().any(|mount| g.entry.path().starts_with(mount))
+                    || g.entry.path().to_str().is_some_and(|path| {
                         roots
                             .iter()
                             .any(|root| tally_core::mounts::root_covers(root, path))

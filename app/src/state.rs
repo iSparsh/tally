@@ -383,7 +383,7 @@ impl Pane {
         let cursor = self.cursor.as_ref()?;
         self.entry(cursor)
             .filter(|e| e.is_dir_like())
-            .map(|e| e.path.clone())
+            .map(|e| e.path())
     }
 
     pub fn miller_child_path(&self) -> Option<PathBuf> {
@@ -810,7 +810,7 @@ impl Pane {
 
     pub fn first_path(&self) -> Option<PathBuf> {
         let first = self.nth_visible(0)?;
-        self.entries.get(first).map(|e| e.path.clone())
+        self.entries.get(first).map(|e| e.path())
     }
 
     pub fn scroll_key_for(&self) -> String {
@@ -827,7 +827,7 @@ impl Pane {
         } else {
             self.entries
                 .get(index)
-                .is_some_and(|entry| self.selection.contains(&entry.path))
+                .is_some_and(|entry| self.selection.contains(entry.path()))
         }
     }
 
@@ -840,7 +840,7 @@ impl Pane {
         } else {
             self.selection
                 .iter()
-                .filter_map(|path| self.entries.find(path))
+                .filter_map(|path| self.entries.find(&path))
                 .collect()
         }
     }
@@ -928,7 +928,7 @@ impl Pane {
             .unwrap_or(0);
         let last = self.shown.order.len().saturating_sub(1);
         let next = current.saturating_add_signed(delta).min(last);
-        let Some(path) = self.nth_visible(next).map(|i| self.entries[i].path.clone()) else {
+        let Some(path) = self.nth_visible(next).map(|i| self.entries[i].path()) else {
             return;
         };
         match how {
@@ -987,7 +987,7 @@ impl Pane {
             .as_ref()
             .is_none_or(|c| !self.selection.contains(c))
         {
-            self.cursor = first.map(|i| self.entries[i].path.clone());
+            self.cursor = first.map(|i| self.entries[i].path());
             self.anchor = self.cursor.clone();
         }
     }
@@ -2504,7 +2504,7 @@ mod history_tests {
             self.pane
                 .apply_listing(listing, Default::default(), &self.config);
             if self.pane.cursor.is_none() {
-                let first = self.pane.visible_entries().next().map(|e| e.path.clone());
+                let first = self.pane.visible_entries().next().map(|e| e.path());
                 if let Some(first) = first {
                     self.pane.select_only(first);
                 }
@@ -2565,7 +2565,7 @@ mod history_tests {
             if self.pane.miller_active < self.pane.miller.len() && self.pane.cursor.is_none() {
                 self.pane.entries = self.pane.miller[self.pane.miller_active].entries.clone();
                 self.pane.rebuild_rows();
-                let first = self.pane.visible_entries().next().map(|e| e.path.clone());
+                let first = self.pane.visible_entries().next().map(|e| e.path());
                 if let Some(first) = first {
                     self.pane.select_only(first);
                 }
@@ -2601,7 +2601,7 @@ mod history_tests {
             h.pane
                 .entries
                 .iter()
-                .find(|e| e.path == path)
+                .find(|e| e.path() == path)
                 .unwrap()
                 .folder_items(),
             Some(3)
@@ -2761,7 +2761,7 @@ mod history_tests {
                             .pane
                             .visible_entries()
                             .nth((seed >> 12) as usize % count)
-                            .map(|e| e.path.clone());
+                            .map(|e| e.path());
                         if let Some(pick) = pick {
                             h.pane.miller_select(h.pane.miller_active, pick);
                         }
@@ -2778,10 +2778,10 @@ mod history_tests {
         h.navigate(h.path("a/b"));
         let previous = h.pane.location.clone();
         assert!(h.left());
-        let before: Vec<_> = h.pane.entries.iter().map(|e| e.path.clone()).collect();
+        let before: Vec<_> = h.pane.entries.iter().map(|e| e.path()).collect();
         let stale = list(&previous, ListOptions::default());
         h.pane.apply_listing(stale, Default::default(), &h.config);
-        let after: Vec<_> = h.pane.entries.iter().map(|e| e.path.clone()).collect();
+        let after: Vec<_> = h.pane.entries.iter().map(|e| e.path()).collect();
         assert_eq!(before, after);
         assert_eq!(h.pane.location, h.path("a"));
         h.check();

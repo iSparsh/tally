@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -12,7 +12,7 @@ use crossbeam_channel::Receiver;
 use rayon::prelude::*;
 use rustix::fs::{FileType, Mode, OFlags, RawDir};
 
-use crate::entry::{Entry, EntryKind};
+use crate::entry::{Entry, EntryKind, split_path};
 use crate::location::Location;
 
 const READ_BUFFER: usize = 256 * 1024;
@@ -50,16 +50,20 @@ impl ListOptions {
 pub struct Entries {
     list: Vec<Entry>,
     keys: OnceLock<Vec<u64>>,
-    places: OnceLock<Vec<(u64, u32)>>,
+    places: OnceLock<Vec<u32>>,
     unread: AtomicUsize,
     untyped: AtomicUsize,
     total: OnceLock<u64>,
 }
 
-pub fn path_key(path: &Path) -> u64 {
+fn parts_key(parts: (&OsStr, &OsStr)) -> u64 {
     let mut hasher = DefaultHasher::new();
-    path.as_os_str().hash(&mut hasher);
+    parts.hash(&mut hasher);
     hasher.finish()
+}
+
+pub fn path_key(path: &Path) -> u64 {
+    parts_key(split_path(path))
 }
 
 impl From<Vec<Entry>> for Entries {
@@ -102,16 +106,16 @@ impl Entries {
     pub fn keys(&self) -> &[u64] {
         self.keys.get_or_init(|| {
             if self.list.len() < PARALLEL_FROM {
-                self.list.iter().map(|e| path_key(&e.path)).collect()
+                self.list.iter().map(|e| parts_key(e.parts())).collect()
             } else {
-                self.list.par_iter().map(|e| path_key(&e.path)).collect()
+                self.list.par_iter().map(|e| parts_key(e.parts())).collect()
             }
         })
     }
 
-    pub fn index(&self) -> &[(u64, u32)] {
+    pub fn index(&self) -> &[u32] {
         self.places.get_or_init(|| {
-            let mut places: Vec<_> = self
+            let mut places: Vec<(u64, u32)> = self
                 .keys()
                 .iter()
                 .enumerate()
@@ -122,18 +126,18 @@ impl Entries {
             } else {
                 places.par_sort_unstable();
             }
-            places
+            places.into_iter().map(|place| place.1).collect()
         })
     }
 
     pub fn position(&self, path: &Path) -> Option<usize> {
         let hash = path_key(path);
-        let places = self.index();
-        places[places.partition_point(|place| place.0 < hash)..]
+        let (keys, places) = (self.keys(), self.index());
+        places[places.partition_point(|&i| keys[i as usize] < hash)..]
             .iter()
-            .take_while(|place| place.0 == hash)
-            .map(|place| place.1 as usize)
-            .find(|&i| self.list[i].path == path)
+            .map(|&i| i as usize)
+            .take_while(|&i| keys[i] == hash)
+            .find(|&i| self.list[i].is_at(path))
     }
 
     pub fn find(&self, path: &Path) -> Option<&Entry> {
@@ -340,16 +344,18 @@ fn local_names(path: &Path, opts: &ListOptions) -> anyhow::Result<Names> {
         text.extend_from_slice(name);
         found.push((text.len(), kind_of(item.file_type())));
     }
+    let mut parent = path.as_os_str().to_owned();
+    if !parent.as_bytes().ends_with(b"/") {
+        parent.push("/");
+    }
+    let parent: Arc<OsStr> = parent.into();
     let build = |i: usize| {
         let start = i.checked_sub(1).map_or(0, |last| found[last].0);
         let (end, kind) = found[i];
         let name = OsStr::from_bytes(&text[start..end]);
-        let mut full = PathBuf::with_capacity(path.as_os_str().len() + 1 + name.len());
-        full.push(path);
-        full.push(name);
         match kind {
-            Some(kind) => Entry::listed(full, kind, opts.follow_links),
-            None => Entry::from_path(full, opts.follow_links),
+            Some(kind) => Entry::listed(parent.clone(), name, kind, opts.follow_links),
+            None => Entry::from_path(path.join(name), opts.follow_links),
         }
     };
     let mut entries: Vec<Entry> = if found.len() < PARALLEL_FROM {
@@ -359,7 +365,7 @@ fn local_names(path: &Path, opts: &ListOptions) -> anyhow::Result<Names> {
     };
     if let Some(error) = failure {
         let mut entry = Entry::unlisted(path.join("<unreadable>"));
-        entry.error = Some(error.to_string());
+        entry.error = Some(error.to_string().into());
         entries.push(entry);
     }
     Ok(Names {
@@ -418,10 +424,10 @@ mod tests {
         assert!(listing.entries.detailed() && listing.entries.typed());
         assert_eq!(listing.entries.len(), FILL_CHUNK * 3 + 4);
         for entry in &*listing.entries {
-            let direct = Entry::from_path(&entry.path, true);
+            let direct = Entry::from_path(entry.path(), true);
             assert_eq!(entry.kind, direct.kind);
             assert_eq!(entry.link_state, direct.link_state);
-            assert_eq!(entry.link_target, direct.link_target);
+            assert_eq!(entry.link_target(), direct.link_target());
             assert_eq!(entry.raw_name(), direct.raw_name());
             assert_eq!(entry.mime(), direct.mime());
             assert_eq!(
@@ -438,7 +444,10 @@ mod tests {
                     direct.dev
                 )
             );
-            assert_eq!(listing.entries.find(&entry.path).unwrap().path, entry.path);
+            assert_eq!(
+                listing.entries.find(&entry.path()).unwrap().path(),
+                entry.path()
+            );
         }
         assert!(listing.entries.find(&root.join("absent")).is_none());
     }

@@ -162,7 +162,7 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
             }
         };
         let name = match sort.key {
-            SortKey::Location => natural_key(&entry.path.to_string_lossy()),
+            SortKey::Location => natural_key(&entry.path().to_string_lossy()),
             _ => natural_key(&entry.name),
         };
         Key {
@@ -182,10 +182,10 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
                     let (a, b) = (&entries[a.index as usize], &entries[b.index as usize]);
                     match sort.key {
                         SortKey::Location => a
-                            .path
+                            .path()
                             .as_os_str()
                             .as_encoded_bytes()
-                            .cmp(b.path.as_os_str().as_encoded_bytes()),
+                            .cmp(b.path().as_os_str().as_encoded_bytes()),
                         _ => compare_names(a, b),
                     }
                 });

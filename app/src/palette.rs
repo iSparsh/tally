@@ -492,15 +492,15 @@ pub fn sort_files(files: &mut [FileEntry], near: Option<&Path>) {
     files.sort_by(|a, b| {
         b.folder_items()
             .cmp(&a.folder_items())
-            .then_with(|| proximity(&a.path, near, home).cmp(&proximity(&b.path, near, home)))
+            .then_with(|| proximity(&a.path(), near, home).cmp(&proximity(&b.path(), near, home)))
             .then_with(|| {
-                a.path
+                a.path()
                     .components()
                     .count()
-                    .cmp(&b.path.components().count())
+                    .cmp(&b.path().components().count())
             })
             .then_with(|| tally_core::entry::natural_cmp(&a.name, &b.name))
-            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.path().cmp(&b.path()))
     });
 }
 
@@ -841,13 +841,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         let index = matches.len() + offset;
         let active = index == selected;
         let parent = entry
-            .path
+            .path()
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default();
-        let path = entry.path.clone();
+        let path = entry.path();
         let file_row = row()
-            .key(format!("palette-file-{}", entry.path.display()))
+            .key(format!("palette-file-{}", entry.path().display()))
             .w_full()
             .h(ROW_HEIGHT)
             .px(8.0)
@@ -1027,7 +1027,7 @@ fn run_match(s: &mut Ui, tx: &mut Tx, query: &str, mode: PaletteMode, index: usi
     if index >= matches.len() {
         let files = s.palette.as_ref().map(files).unwrap_or_default();
         if let Some(entry) = files.get(index - matches.len()) {
-            let path = entry.path.clone();
+            let path = entry.path();
             run_file(s, tx, path);
         }
         return;

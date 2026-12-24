@@ -607,7 +607,7 @@ fn typeahead(s: &mut Ui, text: &str) {
     }
     let start = current.map_or(0, |place| place + 1);
     let found = (0..count).find_map(|offset| matches((start + offset) % count));
-    if let Some(path) = found.map(|index| pane.entries[index].path.clone()) {
+    if let Some(path) = found.map(|index| pane.entries[index].path()) {
         s.pane_mut().select_only(path);
     }
 }
@@ -710,7 +710,7 @@ pub(crate) mod tests {
             let listing = tally_core::listing::list(&ui.pane().location, Default::default());
             ui.pane_mut()
                 .apply_listing(listing, Default::default(), &config);
-            let first = ui.pane().visible_entries().next().map(|e| e.path.clone());
+            let first = ui.pane().visible_entries().next().map(|e| e.path());
             if let Some(first) = first {
                 ui.pane_mut().select_only(first);
             }

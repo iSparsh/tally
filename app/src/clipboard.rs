@@ -71,12 +71,12 @@ pub fn copy(s: &mut Ui, cut: bool, tx: &mut Tx) {
         return;
     }
     if selected.len() <= COPY_IN_PLACE {
-        return set(selected.iter().cloned().collect(), cut, tx);
+        return set(selected.iter().collect(), cut, tx);
     }
     s.services.offload(
         s.id,
         move || {
-            let paths: Vec<_> = selected.iter().cloned().collect();
+            let paths: Vec<_> = selected.iter().collect();
             (offer(&paths, cut), paths.into_iter().collect())
         },
         move |_, tx, (content, paths)| hold(content, paths, cut, tx),

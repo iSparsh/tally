@@ -107,9 +107,7 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
         let child = children.child(&info);
         let mut entry = Entry::unlisted(PathBuf::from(child.uri().as_str()));
         entry.remote_version = Some(Box::new(Version::from_info(&info)));
-        let name = info.name().into_os_string();
-        entry.name = name.to_string_lossy().into_owned();
-        entry.raw_name = name.to_str().is_none().then(|| name.into());
+        entry.rename(info.name().as_os_str());
         entry.kind = match info.file_type() {
             gio::FileType::Directory => EntryKind::Dir,
             gio::FileType::SymbolicLink => EntryKind::Symlink,
@@ -122,7 +120,7 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
                 .map(|mime| mime.to_string()),
         );
         if info.has_attribute("standard::symlink-target") {
-            entry.link_target = info.symlink_target();
+            entry.set_link_target(info.symlink_target());
         }
         entry.modified = info
             .has_attribute("time::modified")
@@ -131,9 +129,10 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
         entry.hidden = (info.has_attribute("standard::is-hidden") && info.is_hidden())
             || entry.name.starts_with('.');
         entry.backup = info.has_attribute("standard::is-backup") && info.is_backup();
-        entry.real_path = info
-            .attribute_string("standard::target-uri")
-            .and_then(|target| crate::location::uri_to_path(&target));
+        entry.set_real_path(
+            info.attribute_string("standard::target-uri")
+                .and_then(|target| crate::location::uri_to_path(&target)),
+        );
         out.push(entry);
     }
     Ok(out)

@@ -76,13 +76,15 @@ pub fn list_entries() -> Result<Vec<Entry>> {
         if let Some(title) = &item.title
             && !title.is_empty()
         {
-            entry.name = title.clone();
+            let (hidden, backup) = (entry.hidden, entry.backup);
+            entry.rename(title.as_ref());
+            (entry.hidden, entry.backup) = (hidden, backup);
         }
         entry.modified = item.visited.or(item.modified);
         if item.mime.is_some() {
             entry.set_mime(item.mime.clone());
         }
-        entry.real_path = Some(path);
+        entry.set_real_path(Some(path));
         out.push(entry);
     }
     Ok(out)
@@ -90,12 +92,12 @@ pub fn list_entries() -> Result<Vec<Entry>> {
 
 pub fn merge_folders(entries: &mut Vec<Entry>, folders: Vec<(PathBuf, SystemTime)>) {
     for (path, visited) in folders {
-        if !path.is_dir() || entries.iter().any(|e| e.path == path) {
+        if !path.is_dir() || entries.iter().any(|e| e.is_at(&path)) {
             continue;
         }
         let mut entry = Entry::from_path(&path, true);
         entry.modified = Some(visited);
-        entry.real_path = Some(path);
+        entry.set_real_path(Some(path));
         entries.push(entry);
     }
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.modified));
@@ -228,10 +230,10 @@ mod tests {
             ],
         );
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].path, extra);
+        assert_eq!(entries[0].path(), extra);
         assert_eq!(entries[0].modified, Some(newer));
-        assert_eq!(entries.iter().filter(|e| e.path == listed).count(), 1,);
-        assert!(entries.iter().any(|e| e.path == file && !e.is_dir()));
+        assert_eq!(entries.iter().filter(|e| e.path() == listed).count(), 1,);
+        assert!(entries.iter().any(|e| e.path() == file && !e.is_dir()));
     }
 
     #[test]
@@ -252,7 +254,7 @@ mod tests {
         let mut entries = Vec::new();
         merge_folders(&mut entries, state.recent_folders());
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].path, dir.path());
+        assert_eq!(entries[0].path(), dir.path());
         assert!(entries[0].is_dir());
         assert!(entries[0].modified.is_some());
     }

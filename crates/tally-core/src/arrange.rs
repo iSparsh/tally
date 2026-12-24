@@ -11,7 +11,7 @@ const NOWHERE: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Row {
-    Group(String),
+    Group(Box<str>),
     Entry(usize),
 }
 
@@ -55,7 +55,7 @@ impl Arrange {
             rows.extend(order.iter().copied().map(Row::Entry));
         }
         for group in groups {
-            rows.push(Row::Group(group.label));
+            rows.push(Row::Group(group.label.into()));
             rows.extend(group.indices.into_iter().map(|i| Row::Entry(order[i])));
         }
         Arrangement {

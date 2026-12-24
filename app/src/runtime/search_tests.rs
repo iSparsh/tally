@@ -187,7 +187,7 @@ impl Browser {
         let pane = self.rt.state.pane();
         assert!(control.cancelled());
         assert!(pane.search.is_none() && pane.search_backup.is_none());
-        let mut names: Vec<_> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        let mut names: Vec<_> = pane.entries.iter().map(|e| &*e.name).collect();
         names.sort();
         assert_eq!(names, FOLDER);
     }
@@ -253,7 +253,7 @@ fn switching_to_filter_and_escape_cancel_only_the_active_pane_and_restore_folder
                 .pane()
                 .selection
                 .iter()
-                .eq([&home.join("alpha.txt")])
+                .eq([home.join("alpha.txt")])
         );
         b.assert_restored(&search);
         assert!(!other.cancelled());
@@ -262,7 +262,7 @@ fn switching_to_filter_and_escape_cancel_only_the_active_pane_and_restore_folder
             b.rt.state
                 .pane()
                 .visible_entries()
-                .map(|e| e.name.as_str())
+                .map(|e| &*e.name)
                 .eq(["alpha.txt"])
         );
 
@@ -332,7 +332,7 @@ fn late_palette_batch_done_and_failed_are_ignored_across_reopen() {
                 .unwrap()
                 .files
                 .iter()
-                .any(|e| e.name == "alpha.txt")
+                .any(|e| &*e.name == "alpha.txt")
         );
     });
 }
