@@ -11,7 +11,7 @@ use tally_core::agent::WindowDef;
 use tally_core::archive::{ArchiveFormat, Compression};
 pub use tally_core::arrange::Row;
 use tally_core::arrange::{Arrange, Arrangement};
-use tally_core::config::{ChooserStart, Config, ViewMode};
+use tally_core::config::{ChooserStart, Config, TypingMode, ViewMode};
 use tally_core::entry::{Entry, GroupKey, Sort, SortKey};
 use tally_core::listing::{Entries, ListOptions, Listing};
 use tally_core::location::Location;
@@ -67,6 +67,7 @@ pub enum DropSite {
     Pane(u64),
     Sidebar,
     PathBar,
+    Tree,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1734,7 +1735,7 @@ pub struct Ui {
     pub search_edit: TextEdit,
     pub search_pane: Option<u64>,
     pub search_open: bool,
-    pub search_scope: tally_core::config::TypingMode,
+    pub search_scope: TypingMode,
     pub palette: Option<crate::palette::PaletteState>,
     pub glance: Option<Glance>,
     pub dialog: Option<Dialog>,
@@ -2418,6 +2419,15 @@ impl Ui {
             tab.split_ratio = 1.0 - tab.split_ratio;
         }
         self.update_window_info();
+    }
+
+    pub fn search_reach(&self) -> TypingMode {
+        match self.search_scope {
+            TypingMode::Search if self.pane().location.native_path().is_none() => {
+                TypingMode::Filter
+            }
+            scope => scope,
+        }
     }
 
     pub fn overlay_open(&self) -> bool {

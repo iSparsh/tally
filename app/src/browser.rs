@@ -1237,8 +1237,8 @@ fn grid_tile(
                 .unwrap_or_default(),
         );
     }
-    if config.views.show_size_caption && !entry.is_dir_like() && entry.has_details() {
-        captions.push(format_size(entry.size));
+    if config.views.show_size_caption {
+        captions.push(detail_value(entry, SortKey::Size));
     }
     if config.views.show_type_caption {
         captions.extend(entry.known_type_label());

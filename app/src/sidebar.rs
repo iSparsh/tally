@@ -161,12 +161,17 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     sidebar = sidebar.child(spring_section(s, "places", places, k));
 
     if config.appearance.sidebar_tree && s.folder_tree_ready {
+        let kit = k.clone();
         let tree_el = Tree::new(
             |s: &Ui| &s.folder_tree,
             |s: &mut Ui| &mut s.folder_tree,
             |n: &FileNode<()>| n.label(),
         )
         .row(TreeItem::file)
+        .row_el(move |s: &Ui, _, row, el| {
+            let path = crate::actions::tree_path(row.id);
+            folder_drop(&kit, s, el, path, DropSite::Tree)
+        })
         .on_select(|s: &mut Ui, id, tx| {
             s.navigate(Location::local(crate::actions::tree_path(id)));
             tx.blur();

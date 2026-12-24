@@ -1100,7 +1100,7 @@ fn sidebar_folder_tree_picks_up_a_new_folder_from_disk() {
     let mut app = open_with("~/tree/first", |config| {
         config.appearance.sidebar_tree = true;
     });
-    let first = crate::actions::tree_id(&tree.join("first"));
+    let first = crate::actions::tree_id(&tree.join("first")).unwrap();
     pump_until(&mut app, "folder tree", |app| {
         app.rt.state.folder_tree_ready
             && app.rt.state.folder_tree.contains(&first)
@@ -1113,7 +1113,7 @@ fn sidebar_folder_tree_picks_up_a_new_folder_from_disk() {
     });
     let added = tree.join("second");
     std::fs::create_dir_all(&added).unwrap();
-    let added_id = crate::actions::tree_id(&added);
+    let added_id = crate::actions::tree_id(&added).unwrap();
     pump_until(&mut app, "new folder in tree", |app| {
         app.rt.state.folder_tree.contains(&added_id)
     });
@@ -1150,8 +1150,23 @@ fn sidebar_folder_tree_picks_up_a_new_folder_from_disk() {
     let menu = app.rt.state.context_menu.as_ref();
     assert_eq!(
         menu.and_then(|menu| menu.place.clone()),
-        Some(Location::local(added))
+        Some(Location::local(added.clone()))
     );
+    app.rt.update(|s, _| {
+        s.context_menu = None;
+        s.navigate(Location::local(tree.clone()));
+    });
+    let shown = crate::actions::tree_id(&tree).unwrap();
+    pump_until(&mut app, "tree follows the folder on screen", |app| {
+        app.rt.state.folder_tree.is_selected(&shown)
+    });
+    let carried = home().join("carried.txt");
+    std::fs::write(&carried, "x").unwrap();
+    let at = (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+    app.rt.drop_files(vec![carried], Some(at));
+    pump_until(&mut app, "file dropped on a tree row", |_| {
+        added.join("carried.txt").exists()
+    });
 }
 
 #[test]

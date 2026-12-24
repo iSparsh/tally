@@ -111,6 +111,7 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         changed = true;
         handle_command(s, command, tx);
     }
+    actions::follow_folder_tree(s, tx);
     let active_pane = s.pane().id;
     if s.search_pane != Some(active_pane) {
         s.search_pane = Some(active_pane);

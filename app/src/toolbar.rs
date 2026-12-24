@@ -431,15 +431,16 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
 }
 
 fn search_field(s: &Ui, k: &Kit) -> El {
-    let placeholder = match s.search_scope {
+    let reach = s.search_reach();
+    let placeholder = match reach {
         TypingMode::Search => "Search files…",
         TypingMode::Filter => "Filter files…",
         TypingMode::TypeAhead => "Select names…",
     };
-    let recursive = s.search_scope == TypingMode::Search;
+    let recursive = reach == TypingMode::Search;
     let accent = k.c.icon_accent;
-    TextInput::new(&s.search_edit)
-        .label(match s.search_scope {
+    let field = TextInput::new(&s.search_edit)
+        .label(match reach {
             TypingMode::Search => "Search files",
             TypingMode::Filter => "Filter files",
             TypingMode::TypeAhead => "Select names",
@@ -459,7 +460,24 @@ fn search_field(s: &Ui, k: &Kit) -> El {
                 tx.focus("search-field", false);
             }
         })
-        .trailing(
+        .on_edit(|s: &mut Ui| &mut s.search_edit)
+        .on_change(|s: &mut Ui, _| actions::run_search(s))
+        .on_submit(|s: &mut Ui, _| {
+            s.focus = FocusArea::View;
+            s.search_edit.focused = false;
+        })
+        .on_key(|s: &mut Ui, ev, tx| {
+            if matches!(&ev.key, rune::Key::Escape) {
+                actions::clear_search(s);
+                s.focus = FocusArea::View;
+                crate::keys::back_to_pane(s, tx);
+                true
+            } else {
+                false
+            }
+        });
+    let field = if s.pane().location.native_path().is_some() {
+        field.trailing(
             IconButton::from_el_with(move |ink| {
                 rune::icon(&lucide::FOLDER_TREE, SCOPE_ICON_SIZE).color(if recursive {
                     accent
@@ -486,26 +504,10 @@ fn search_field(s: &Ui, k: &Kit) -> El {
             })
             .build(k),
         )
-        .on_edit(|s: &mut Ui| &mut s.search_edit)
-        .on_change(|s: &mut Ui, _| actions::run_search(s))
-        .on_submit(|s: &mut Ui, _| {
-            s.focus = FocusArea::View;
-            s.search_edit.focused = false;
-        })
-        .on_key(|s: &mut Ui, ev, tx| {
-            if matches!(&ev.key, rune::Key::Escape) {
-                actions::clear_search(s);
-                s.focus = FocusArea::View;
-                crate::keys::back_to_pane(s, tx);
-                true
-            } else {
-                false
-            }
-        })
-        .build(k)
-        .w(280.0)
-        .min_w(200.0)
-        .key("search-field")
+    } else {
+        field
+    };
+    field.build(k).w(280.0).min_w(200.0).key("search-field")
 }
 
 fn start_edit_location(s: &mut Ui) {

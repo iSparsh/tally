@@ -1473,6 +1473,11 @@ pub(crate) mod tests {
         inside.inner.push("Notes".into());
         f.set(|s| s.navigate(Location::Archive(inside)));
         until(&mut f, |s| !s.pane().loading);
+        f.type_text("two");
+        until(&mut f, |s| s.pane().visible_entries().count() == 1);
+        f.set(crate::actions::clear_search);
+        until(&mut f, |s| s.pane().visible_entries().count() == 2);
+        f.press(Key::Home);
         f.set(crate::actions::open_glance);
         let mut seen = Vec::new();
         for _ in 0..2 {
