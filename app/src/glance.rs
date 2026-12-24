@@ -1156,8 +1156,11 @@ fn pdf_card(k: &Kit, facts: &Facts, window: [f32; 2], thumb: Option<&rune::Image
     body
 }
 
-fn player_controls(k: &Kit, player: &Player) -> El {
-    let duration = player.duration().filter(|d| *d > 0.0);
+fn player_controls(k: &Kit, player: &Player, info: Option<&MediaInfo>) -> El {
+    let duration = player
+        .duration()
+        .or_else(|| info?.duration)
+        .filter(|seconds| *seconds > 0.0);
     let time = player.time();
     let label = match duration {
         None if player.is_playing() && player.state() == PlayerState::Loading => "Loading…".into(),
@@ -1270,7 +1273,7 @@ fn video_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts, window: [f32; 2]) -
         }
     } else {
         body = body.child(frame.on_press(toggle_player).video(player, SurfaceFit::Fit));
-        notes = notes.child(player_controls(k, player));
+        notes = notes.child(player_controls(k, player, facts.info.as_ref()));
     }
     if let Some(info) = &facts.info {
         let mut details = vec![entry.known_type_label().unwrap_or_default()];
@@ -1408,7 +1411,7 @@ fn audio_card(s: &Ui, k: &Kit, entry: &Entry, facts: &Facts) -> El {
                 );
             }
         } else {
-            body = body.child(player_controls(k, player));
+            body = body.child(player_controls(k, player, info));
         }
     }
     if let Some(info) = info {
