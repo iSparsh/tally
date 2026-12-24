@@ -374,7 +374,7 @@ pub struct Services {
     visits: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     newest: newest::Newest,
     palettes_opened: AtomicU64,
-    member_pending: Mutex<HashSet<(PathBuf, Vec<String>, String)>>,
+    member_pending: Mutex<HashSet<(u64, PathBuf, Vec<String>, String)>>,
     searches: Mutex<HashMap<u64, (u64, SearchControl)>>,
     palette_searches: Mutex<HashMap<u64, SearchControl>>,
     palette_indexes: Mutex<Vec<(PathBuf, SharedFilePicker)>>,
@@ -1100,6 +1100,7 @@ impl Services {
         password: Option<String>,
     ) {
         let key = (
+            window,
             location.source.clone(),
             location.inner.clone(),
             name.clone(),
@@ -1751,6 +1752,7 @@ impl Services {
                 })
                 .and_then(|result| result);
                 self.member_pending.lock().remove(&(
+                    job.window,
                     job.location.source,
                     job.location.inner,
                     job.name,
