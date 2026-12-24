@@ -90,7 +90,10 @@ pub fn parse_rclone_conf(text: &str) -> Vec<CloudRemote> {
         if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             flush(&mut current_name, &mut current_backend, &mut remotes);
             let cleaned = clean_display_text(section);
-            if !cleaned.is_empty() && !cleaned.contains(['/', '\\', ':']) {
+            if !cleaned.is_empty()
+                && !cleaned.starts_with('-')
+                && !cleaned.contains(['/', '\\', ':'])
+            {
                 current_name = Some(cleaned);
             }
             continue;
@@ -215,6 +218,14 @@ impl RcloneClient {
         if paths.is_empty() {
             return Err("Select at least one file or folder to upload.".into());
         }
+        if remote.is_empty()
+            || remote.starts_with('-')
+            || remote
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+        {
+            return Err("Remote name contains invalid characters.".into());
+        }
         let total_items = paths.len() as u64;
         let mut total_bytes = 0u64;
         for path in paths {
@@ -260,14 +271,17 @@ impl RcloneClient {
                 }
             }
             if is_dir {
-                cmd.arg("copy").arg(path).arg(format!("{remote}:{name}"));
+                cmd.arg("copy");
             } else {
-                cmd.arg("copyto").arg(path).arg(format!("{remote}:{name}"));
+                cmd.arg("copyto");
             }
             if let Some(cfg) = &self.config_path {
                 cmd.arg("--config").arg(cfg);
             }
-            cmd.stdin(Stdio::null())
+            cmd.arg("--")
+                .arg(path)
+                .arg(format!("{remote}:{name}"))
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
 

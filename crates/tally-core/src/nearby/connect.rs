@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, percent_encode};
+use sha2::{Digest, Sha256};
 
 use crate::nearby::{clean_display_text, find_program};
 
@@ -294,7 +295,13 @@ impl ConnectSpec {
             return Err("Enter a valid server address.".into());
         }
         let user = self.username.trim();
+        if !user.is_empty() && !is_valid_username(user) {
+            return Err("Username contains invalid characters.".into());
+        }
         let path = self.path.trim();
+        if path.chars().any(|c| c.is_control()) {
+            return Err("Folder path contains invalid characters.".into());
+        }
         let prefix = if user.is_empty() {
             host.to_string()
         } else {
@@ -336,9 +343,26 @@ fn split_host_port(hostport: &str) -> Option<(String, Option<u16>)> {
 
 fn is_valid_host(host: &str) -> bool {
     !host.is_empty()
+        && !host.starts_with('-')
         && !host.chars().any(|c| {
             c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#')
         })
+}
+
+fn is_valid_username(user: &str) -> bool {
+    !user.is_empty()
+        && !user.starts_with('-')
+        && !user
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | ':'))
+}
+
+fn is_valid_remote_name(remote: &str) -> bool {
+    !remote.is_empty()
+        && !remote.starts_with('-')
+        && !remote
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
 }
 
 pub fn sshfs_available() -> bool {
@@ -518,11 +542,14 @@ impl ManagedMounts {
         let Some(running) = self.take_running(mountpoint) else {
             return Err("Mount is not managed by Tally.".into());
         };
-        let res = finish_unmount(mountpoint, Some(running.child), self.unmount_fn);
-        if res.is_err() {
-            self.entries.push(running.record);
+        match finish_unmount_running(mountpoint, running, self.unmount_fn) {
+            Ok(()) => Ok(()),
+            Err(failed) => {
+                let (err, restored) = *failed;
+                self.restore(restored);
+                Err(err)
+            }
         }
-        res
     }
 
     pub fn unmount_all(&mut self) {
@@ -538,6 +565,12 @@ impl ManagedMounts {
     }
 }
 
+impl Drop for ManagedMounts {
+    fn drop(&mut self) {
+        self.unmount_all();
+    }
+}
+
 pub fn start_rclone_mount(
     base_dir: &Path,
     remote: &str,
@@ -547,7 +580,10 @@ pub fn start_rclone_mount(
     mount_check: MountCheckFn,
     cancel: &AtomicBool,
 ) -> Result<RunningMount, String> {
-    let slug = slug_for("cloud", remote);
+    if !is_valid_remote_name(remote) {
+        return Err("Remote name contains invalid characters.".into());
+    }
+    let slug = slug_for_key("cloud", remote, remote);
     let mountpoint = prepare_mountpoint(base_dir, &slug)?;
 
     let mut cmd = Command::new(rclone_bin);
@@ -560,20 +596,21 @@ pub fn start_rclone_mount(
         }
     }
     cmd.arg("mount")
-        .arg(format!("{remote}:"))
-        .arg(&mountpoint)
         .arg("--vfs-cache-mode")
         .arg("full")
         .arg("--dir-cache-time")
         .arg("30s")
         .arg("--poll-interval")
-        .arg("15s")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .arg("15s");
     if let Some(cfg) = config_path {
         cmd.arg("--config").arg(cfg);
     }
+    cmd.arg("--")
+        .arg(format!("{remote}:"))
+        .arg(&mountpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -604,24 +641,25 @@ pub fn start_sshfs_mount(
     cancel: &AtomicBool,
 ) -> Result<RunningMount, String> {
     let target = spec.sshfs_target()?;
-    let slug = slug_for("sshfs", &spec.effective_label());
+    let slug = slug_for_key("sshfs", &spec.effective_label(), &target);
     let mountpoint = prepare_mountpoint(base_dir, &slug)?;
 
     let mut cmd = Command::new(sshfs_bin);
     cmd.arg("-f")
         .arg("-o")
-        .arg("reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,BatchMode=yes")
-        .arg(&target)
-        .arg(&mountpoint)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .arg("reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,BatchMode=yes");
     if let Some(port) = spec.port
         && port != 0
         && port != ServerProtocol::Sftp.default_port()
     {
         cmd.arg("-p").arg(port.to_string());
     }
+    cmd.arg("--")
+        .arg(&target)
+        .arg(&mountpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -794,6 +832,15 @@ fn is_mountpoint_in_proc(mountpoint: &Path) -> bool {
         .any(|m| m.mountpoint == mountpoint)
 }
 
+pub fn slug_for_key(prefix: &str, raw: &str, unique_key: &str) -> String {
+    let base = slug_for(prefix, raw);
+    let digest = Sha256::digest(unique_key.as_bytes());
+    format!(
+        "{base}-{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
 pub fn slug_for(prefix: &str, raw: &str) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
@@ -864,7 +911,7 @@ mod tests {
         let fake_rclone = dir.path().join("fake-rclone");
         fs::write(
             &fake_rclone,
-            "#!/bin/sh\nmkdir -p \"$3\"\ntouch \"$3/.mounted\"\nwhile [ -f \"$3/.mounted\" ]; do sleep 0.05; done\n",
+            "#!/bin/sh\nfor mp; do :; done\nmkdir -p \"$mp\"\ntouch \"$mp/.mounted\"\nwhile [ -f \"$mp/.mounted\" ]; do sleep 0.05; done\n",
         )
         .unwrap();
         fs::set_permissions(&fake_rclone, fs::Permissions::from_mode(0o755)).unwrap();
@@ -919,15 +966,16 @@ mod tests {
         fs::write(
             &noisy,
             "#!/bin/sh\n\
-             mkdir -p \"$3\"\n\
-             touch \"$3/.mounted\"\n\
+             for mp; do :; done\n\
+             mkdir -p \"$mp\"\n\
+             touch \"$mp/.mounted\"\n\
              i=0\n\
              while [ $i -lt 2048 ]; do\n\
                printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n' >&2\n\
                i=$((i + 1))\n\
              done\n\
-             touch \"$3/.drained\"\n\
-             while [ -f \"$3/.mounted\" ]; do sleep 0.05; done\n",
+             touch \"$mp/.drained\"\n\
+             while [ -f \"$mp/.mounted\" ]; do sleep 0.05; done\n",
         )
         .unwrap();
         fs::set_permissions(&noisy, fs::Permissions::from_mode(0o755)).unwrap();
@@ -975,5 +1023,75 @@ mod tests {
         handle.join().unwrap();
         assert!(err.contains("cancelled"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn rejects_option_injection_disambiguates_slugs_and_keeps_child_on_failed_unmount() {
+        let bad_host = ConnectSpec {
+            protocol: ServerProtocol::Sftp,
+            host: "-oProxyCommand=id".into(),
+            ..Default::default()
+        };
+        assert!(bad_host.to_uri().is_err());
+        assert!(bad_host.sshfs_target().is_err());
+
+        let bad_user = ConnectSpec {
+            protocol: ServerProtocol::Sftp,
+            host: "box.local".into(),
+            username: "-evil".into(),
+            ..Default::default()
+        };
+        assert!(bad_user.sshfs_target().is_err());
+
+        let bad_path = ConnectSpec {
+            protocol: ServerProtocol::Sftp,
+            host: "box.local".into(),
+            path: "/ok\n-oEvil".into(),
+            ..Default::default()
+        };
+        assert!(bad_path.sshfs_target().is_err());
+
+        fn ready_when_marker_exists(path: &Path) -> bool {
+            path.join(".mounted").exists()
+        }
+        fn busy_unmount(_path: &Path) -> Result<(), String> {
+            Err("Device or resource busy".into())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mounts_root = dir.path().join("mounts");
+        let fake_rclone = dir.path().join("fake-rclone");
+        fs::write(
+            &fake_rclone,
+            "#!/bin/sh\nfor mp; do :; done\nmkdir -p \"$mp\"\ntouch \"$mp/.mounted\"\nwhile [ -f \"$mp/.mounted\" ]; do sleep 0.05; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_rclone, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut mgr =
+            ManagedMounts::with_hooks(mounts_root, ready_when_marker_exists, busy_unmount);
+        let cancel = AtomicBool::new(false);
+        let mp1 = mgr
+            .mount_rclone("my_drive", "my_drive", &fake_rclone, None, &cancel)
+            .unwrap();
+        let mp2 = mgr
+            .mount_rclone("my-drive", "my-drive", &fake_rclone, None, &cancel)
+            .unwrap();
+        assert_ne!(mp1, mp2);
+        assert_eq!(mgr.list().len(), 2);
+
+        let err = mgr.unmount(&mp1).unwrap_err();
+        assert!(err.contains("busy"), "{err}");
+        assert!(mgr.is_managed(&mp1));
+        assert!(mgr.children.get(&mp1).is_some());
+        assert!(
+            mgr.children
+                .get_mut(&mp1)
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none()
+        );
+        drop(mgr);
     }
 }
