@@ -377,11 +377,14 @@ pub fn commit_inline_edit(ui: &mut Ui) {
             if name == original {
                 return;
             }
+            if name.is_empty() {
+                return;
+            }
             match name_problem(|_| false, &name) {
                 Some(NameProblem::Exists) => {
                     toast(ui, &format!("“{name}” already exists here"), None)
                 }
-                Some(NameProblem::Invalid) => {}
+                Some(NameProblem::Invalid) => toast(ui, "That name can’t be used", None),
                 None => {
                     let id = ui
                         .services
@@ -394,12 +397,15 @@ pub fn commit_inline_edit(ui: &mut Ui) {
             let Some(parent) = location.native_path().map(Path::to_path_buf) else {
                 return;
             };
+            if name.is_empty() {
+                return;
+            }
             let taken = |name: &str| pane.entries.position(&parent.join(name)).is_some();
             match name_problem(taken, &name) {
                 Some(NameProblem::Exists) => {
                     toast(ui, &format!("“{name}” already exists here"), None)
                 }
-                Some(NameProblem::Invalid) => {}
+                Some(NameProblem::Invalid) => toast(ui, "That name can’t be used", None),
                 None => {
                     ui.pending_select = Some(parent.join(&name));
                     let (op, label) = if matches!(kind, InlineKind::NewFolder) {
