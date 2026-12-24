@@ -2476,13 +2476,13 @@ pub fn batch_rename(pairs: &[(PathBuf, PathBuf)], ctx: &OpContext) -> Result<OpR
 pub fn valid_name(name: &str) -> Result<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        bail!("the name cannot be empty");
+        bail!("The name cannot be empty");
     }
     if trimmed == "." || trimmed == ".." || trimmed.contains('/') || trimmed.contains('\0') {
-        bail!("that name cannot be used");
+        bail!("That name cannot be used");
     }
     if trimmed.len() > NAME_MAX_BYTES {
-        bail!("that name is too long");
+        bail!("That name is too long");
     }
     Ok(trimmed.to_string())
 }

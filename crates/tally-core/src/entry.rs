@@ -382,8 +382,7 @@ impl Entry {
         entry.modified = modified;
         entry.set_archive_index(Some(index));
         if !is_dir && !entry.name.contains('\0') {
-            let (guess, _) = gio::content_type_guess(Some(Path::new(&*entry.name)), None);
-            entry.set_mime((!gio::content_type_is_unknown(&guess)).then(|| guess.to_string()));
+            entry.set_mime(crate::xdg::filename_mime(Path::new(&*entry.name)));
         }
         entry
     }

@@ -592,9 +592,11 @@ impl Journal {
     }
 
     pub fn conclude(self, task: &Task, report: &OpReport, away: bool) {
-        let gone = task
-            .destination()
-            .is_some_and(|folder| !is_remote(folder) && !folder.is_dir());
+        let gone = task.destination().is_some_and(|folder| {
+            let made_here = matches!(task, Task::Extract { .. });
+            let present = folder.is_dir() || made_here && folder.parent().is_some_and(Path::is_dir);
+            !is_remote(folder) && !present
+        });
         if report.suspended {
             self.paused();
         } else if !report.failed.is_empty() && gone {

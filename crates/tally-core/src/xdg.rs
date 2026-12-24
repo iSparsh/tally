@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use crate::location::{Location, uri_to_path};
 
 const NO_HOME: &str = "/nonexistent";
-const OGG_MIME: &str = "application/ogg";
+const SETTLED_MIMES: [&str; 3] = ["application/ogg", "image/png", "text/markdown"];
 const MIME_SNIFF_BYTES: usize = 4096;
 const NEUTRAL_DIR: &str = "/";
 
@@ -293,7 +293,11 @@ pub fn filename_mime(path: &Path) -> Option<String> {
         return None;
     }
     let (mime, uncertain) = gio::content_type_guess(Some(path), None);
-    (!uncertain || gio::content_type_is_a(&mime, OGG_MIME)).then(|| mime.to_string())
+    let settled = !uncertain
+        || SETTLED_MIMES
+            .iter()
+            .any(|known| gio::content_type_is_a(&mime, known));
+    settled.then(|| mime.to_string())
 }
 
 pub fn detect_mime(path: &Path) -> String {
