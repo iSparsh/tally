@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use crate::lucide;
 use rune::{Cx, El, Key, KeyEvent, ScrollSpec, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Callout, Checkbox, ControlSize, DescriptionList, Dialog, Divider, Kit,
-    ListRow, SegmentedControl, TextInput,
+    Button, ButtonVariant, Callout, Checkbox, CodeView, ControlSize, DescriptionList, Dialog,
+    Divider, Kit, ListRow, SegmentedControl, TextInput,
 };
 use rune_theme_opencode::file_icons;
 
@@ -29,6 +29,7 @@ const SECTION_GAP: f32 = 16.0;
 const HEADER_ICON: f32 = 40.0;
 const APP_ICON: f32 = 24.0;
 const LIST_MAX_HEIGHT: f32 = 312.0;
+const PROMPT_MAX_HEIGHT: f32 = 180.0;
 const ERROR_ITEMS_MAX_HEIGHT: f32 = 148.0;
 const COPIED_DURATION_SECS: f64 = 2.5;
 const LABEL_WIDTH: f32 = 96.0;
@@ -83,6 +84,7 @@ fn cancel_button(k: &Kit) -> El {
         .variant(ButtonVariant::Neutral)
         .on_press(close)
         .build(k)
+        .press_scale(crate::view::PRESS_SCALE)
 }
 
 fn action_button(
@@ -96,7 +98,8 @@ fn action_button(
         .variant(variant)
         .disabled(!enabled)
         .on_press(on_press)
-        .build(k);
+        .build(k)
+        .press_scale(crate::view::PRESS_SCALE);
     if matches!(variant, ButtonVariant::Danger) {
         button.no_press_on_return()
     } else {
@@ -159,6 +162,7 @@ fn replace_save(k: &Kit, layer: &mut Vec<El>, paths: Vec<std::path::PathBuf>) {
                 .variant(ButtonVariant::Neutral)
                 .on_press(actions::cancel_replace_save)
                 .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
                 .autofocus(),
             action_button(
                 k,
@@ -667,6 +671,16 @@ fn error_details(
     }
 
     let prompt = report.prompt();
+    let prompt_box = CodeView::new(&prompt)
+        .label("Diagnostic prompt")
+        .line_numbers(false)
+        .wrap_anywhere(true)
+        .max_height(PROMPT_MAX_HEIGHT)
+        .padding(GAP, GAP_TIGHT)
+        .scroll_bar(true)
+        .build(k)
+        .key("error-prompt-preview");
+    content = content.child(labeled(k, "Diagnostic prompt", prompt_box));
     if let Some(err) = copy_error {
         content = content.child(
             Callout::danger()
@@ -678,8 +692,9 @@ fn error_details(
 
     let copied = copy_state.is_copied();
     let copy_button = {
-        let mut btn = Button::new(if copied { "Copied" } else { "Copy Details" })
+        let mut btn = Button::new(if copied { "Copied" } else { "Copy Prompt" })
             .variant(ButtonVariant::Submit)
+            .help("Copy the sanitized diagnostic prompt to the clipboard")
             .on_press(move |_: &mut Ui, tx: &mut rune::Tx| {
                 tx.copy_then(prompt.clone(), |s: &mut Ui, result, tx| {
                     if let Some(DialogState::ErrorDetails {
@@ -708,7 +723,9 @@ fn error_details(
         } else {
             btn = btn.icon(&lucide::COPY);
         }
-        btn.build(k).key("copy-prompt-button")
+        btn.build(k)
+            .press_scale(crate::view::PRESS_SCALE)
+            .key("copy-prompt-button")
     };
 
     base("error-details", "Error Details", WIDTH_ERROR)
@@ -718,7 +735,8 @@ fn error_details(
             Button::new("Close")
                 .variant(ButtonVariant::Neutral)
                 .on_press(close)
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
             copy_button,
         ]))
         .build(k, layer);
@@ -803,6 +821,7 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
             .variant(ButtonVariant::Neutral)
             .on_press(crate::auth::cancel)
             .build(k)
+            .press_scale(crate::view::PRESS_SCALE)
             .press_on_return(),
     ];
     if form.is_question() {
@@ -816,6 +835,7 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
                     .variant(ButtonVariant::Neutral)
                     .on_press(move |s: &mut Ui| crate::auth::choose(s, index))
                     .build(k)
+                    .press_scale(crate::view::PRESS_SCALE)
                     .no_press_on_return(),
             );
         }
@@ -825,14 +845,16 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
                 Button::new("Continue Anonymously")
                     .variant(ButtonVariant::Neutral)
                     .on_press(crate::auth::submit_anonymous)
-                    .build(k),
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE),
             );
         }
         buttons.push(
             Button::new("Connect")
                 .variant(ButtonVariant::Submit)
                 .on_press(crate::auth::submit)
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         );
     }
     Dialog::new(format!("remote-auth-{id}"), form.title().to_owned())
@@ -1039,7 +1061,8 @@ fn properties_dialog(k: &Kit, layer: &mut Vec<El>, content: El) {
             Button::new("Close")
                 .variant(ButtonVariant::Neutral)
                 .on_press(close)
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         ]))
         .build(k, layer);
 }
@@ -1536,7 +1559,7 @@ fn app_icon_el(s: &Ui, name: Option<&str>) -> El {
 
 fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let k = crate::view::kit_for(s, cx);
-    let Some(DialogState::OpenWith { paths }) = &s.dialog else {
+    let Some(DialogState::OpenWith { .. }) = &s.dialog else {
         return;
     };
     let apps = filtered_apps(s);
@@ -1575,6 +1598,9 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 s.open_with_selected = index;
                 tx.focus(OPEN_WITH_SEARCH, false);
             });
+        if let Some(comment) = app.comment.as_ref().filter(|c| **c != app.name) {
+            item = item.description(comment.clone());
+        }
         if is_default {
             item = item
                 .trailing_accessory(text("Default").font(k.ty.text_xsmall).color(k.c.text_faint));
@@ -1614,16 +1640,13 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         open_selected,
     );
     base("open-with", "Open With", WIDTH_WIDE)
-        .description(match paths.as_slice() {
-            [only] => file_name(only),
-            many => format!("{} items", many.len()),
-        })
         .child(body().child(search).child(list))
         .footer(footer(vec![
             Button::new("Cancel")
                 .variant(ButtonVariant::Neutral)
                 .on_press(dismiss_open_with)
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
             primary,
         ]))
         .on_close(dismiss_open_with)
@@ -1680,13 +1703,15 @@ fn scripts(
                     Button::new("Open Scripts Folder")
                         .variant(ButtonVariant::Ghost)
                         .on_press(actions::open_scripts_folder)
-                        .build(k),
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE),
                 )
                 .child(
                     Button::new("Close")
                         .variant(ButtonVariant::Neutral)
                         .on_press(close)
-                        .build(k),
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE),
                 ),
         )
         .build(k, layer);

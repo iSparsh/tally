@@ -19,6 +19,8 @@ const SPLIT_HANDLE: f32 = 16.0;
 pub const MAGNIFIED_SCALE: f32 = 1.15;
 const EDGE_GUTTER: f32 = 8.0;
 pub const NARROW_WIDTH: f32 = 760.0;
+pub const PRESS_SCALE: f32 = 0.97;
+const DRAWER_EXIT_RATIO: f32 = 0.7;
 pub const COMPACT_WIDTH: f32 = 520.0;
 const CONTENT_MIN_WIDTH: f32 = 560.0;
 const PREVIEW_DRAWER_CLOSE_INSET: f32 = 8.0;
@@ -83,6 +85,7 @@ pub fn window_close(k: &Kit) -> El {
         .help("Close window")
         .on_press(|_: &mut Ui, tx: &mut rune::Tx| tx.close_window())
         .build(k)
+        .press_scale(PRESS_SCALE)
 }
 
 pub fn landing(el: El, pane: &Pane) -> El {
@@ -379,6 +382,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                             .shortcut("Esc")
                             .on_press(|s: &mut Ui| s.preview_open = false)
                             .build(k)
+                            .press_scale(PRESS_SCALE)
                             .key("preview-drawer-close")
                             .absolute(
                                 width - PREVIEW_DRAWER_CLOSE_INSET - PREVIEW_DRAWER_CLOSE_SIZE,
@@ -387,10 +391,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     ),
             )
             .absolute(s.window_size[0] - width - edge_gutter(), top)
-            .transition(
-                rune::Transition::push(rune::Edge::Trailing)
-                    .springs(rune::SpringPair::new(k.motion.overlay, k.motion.overlay)),
-            ),
+            .transition(rune::Transition::push(rune::Edge::Trailing).springs(
+                rune::SpringPair::with_exit_ratio(k.motion.overlay, DRAWER_EXIT_RATIO),
+            )),
         );
     }
     if let Some(settings) = &s.settings {
@@ -410,7 +413,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .w_full()
                 .h_full()
                 .fill(crate::glance::scrim(k))
-                .transition(crate::glance::scrim_transition(k))
+                .transition(rune::Transition::none())
                 .on_press(|s: &mut Ui| s.glance = None),
         );
         if let Some(glance) = crate::glance::view(s, cx) {
@@ -751,7 +754,8 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             Button::new("Cancel")
                 .variant(ButtonVariant::Ghost)
                 .on_press(|s: &mut Ui| actions::cancel_chooser(s))
-                .build(k),
+                .build(k)
+                .press_scale(PRESS_SCALE),
         )
         .child(
             Button::new(
@@ -769,7 +773,8 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             )
             .variant(ButtonVariant::Submit)
             .on_press(actions::accept_chooser_tx)
-            .build(k),
+            .build(k)
+            .press_scale(PRESS_SCALE),
         );
     col()
         .key("chooser")
@@ -952,13 +957,13 @@ mod ui_feedback_tests {
         assert!(!expected_prompt.contains("hunter2"));
         assert!(!expected_prompt.contains("tok_secret_999"));
         assert!(expected_prompt.contains("smb://[redacted]@nas.local/docs?token=[redacted]"));
-        assert!(has_text(&rt, "Copy Details"));
+        assert!(has_text(&rt, "Copy Prompt"));
 
         board.fail_writes(Some("clipboard locked"));
         rt.click("copy-prompt-button");
         rt.frame(0.2);
         rt.frame(0.3);
-        assert!(has_text(&rt, "Copy Details"));
+        assert!(has_text(&rt, "Copy Prompt"));
         assert!(!has_text(&rt, "Copied"));
         assert!(has_text(&rt, "clipboard locked"));
 
@@ -973,7 +978,7 @@ mod ui_feedback_tests {
         );
 
         rt.frame(3.5);
-        assert!(has_text(&rt, "Copy Details"));
+        assert!(has_text(&rt, "Copy Prompt"));
     }
 
     #[test]

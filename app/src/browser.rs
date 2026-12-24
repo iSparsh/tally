@@ -1582,6 +1582,7 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
                     .variant(rune_kit::ButtonVariant::Neutral)
                     .on_press(move |s: &mut Ui| actions::ask_to_unlock(s, pane_id))
                     .build(k)
+                    .press_scale(crate::view::PRESS_SCALE)
                     .key("pane-unlock"),
             );
     }
@@ -1618,6 +1619,7 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
                         actions::open_error_report(s, report);
                     })
                     .build(k)
+                    .press_scale(crate::view::PRESS_SCALE)
                     .key("pane-error-more-info"),
             );
     }
@@ -2092,13 +2094,15 @@ fn trash_banner(s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
                         .help("Put the selected items back where they were")
                         .disabled(pane.selection.is_empty())
                         .on_press(|s: &mut Ui| actions::restore_selection(s))
-                        .build(k),
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE),
                 )
                 .child(
                     rune_kit::Button::new("Empty Trash…")
                         .variant(rune_kit::ButtonVariant::Neutral)
                         .on_press(|s: &mut Ui| actions::empty_trash(s))
-                        .build(k),
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE),
                 ),
         ),
     )
@@ -2156,7 +2160,8 @@ fn archive_banner(s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
             rune_kit::Button::new("Extract All")
                 .variant(rune_kit::ButtonVariant::Ghost)
                 .on_press(|s: &mut Ui| actions::extract_all_here(s))
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         ),
     )
 }

@@ -787,7 +787,8 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                                 s.services.pause_operation(id, job.paused);
                             }
                         })
-                        .build(k),
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE),
                 )
                 .child(
                     Button::new(if cancelling {
@@ -801,7 +802,8 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     .on_press(move |s: &mut Ui| {
                         actions::cancel_job(s, id);
                     })
-                    .build(k),
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE),
                 );
             item = item.child(controls);
         } else if let Some(diagnostic) = job.diagnostic.clone() {
@@ -825,7 +827,8 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         .on_press(move |s: &mut Ui| {
                             actions::try_again(s, id, (*retry).clone());
                         })
-                        .build(k),
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE),
                 );
             }
             callout = callout.action(
@@ -835,7 +838,8 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     .on_press(move |s: &mut Ui| {
                         actions::open_error_report(s, diagnostic.clone());
                     })
-                    .build(k),
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE),
             );
             item = item.child(callout.build(k));
         }
@@ -953,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn error_details_copy_the_whole_report_and_wrap_long_paths() {
+    fn error_details_preview_is_byte_identical_to_clipboard_and_wraps_long_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let board = rune::clipboard::memory();
         let mut ui = Ui::new(
@@ -999,6 +1003,20 @@ mod tests {
             .find(|e| e.role == "dialog")
             .expect("error details dialog")
             .rect;
+        let preview_code = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.path.contains("error-prompt-preview")
+                    && e.text.as_deref() == Some(expected.as_str())
+            })
+            .expect("prompt preview text node matching report.prompt() byte-for-byte");
+        assert!(
+            preview_code.rect[2] <= dialog_rect[2] + 1.0,
+            "preview width {} exceeded dialog width {}",
+            preview_code.rect[2],
+            dialog_rect[2]
+        );
         let items_box = rt
             .elements()
             .into_iter()
@@ -1017,6 +1035,10 @@ mod tests {
         assert_eq!(
             board.text().as_deref().map(String::as_str),
             Some(expected.as_str())
+        );
+        assert_eq!(
+            preview_code.text.as_deref(),
+            board.text().as_deref().map(String::as_str)
         );
     }
 

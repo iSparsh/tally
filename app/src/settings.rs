@@ -28,7 +28,7 @@ const ROW_MIN_H: f32 = 48.0;
 const ROW_GAP: f32 = 16.0;
 const ROW_LABEL_MIN: f32 = 200.0;
 const NAV_W: f32 = 240.0;
-const NARROW_NAV_W: f32 = 160.0;
+const NARROW_NAV_W: f32 = 180.0;
 const COMPACT_NAV_W: f32 = 48.0;
 const PAGE_PX: f32 = 32.0;
 const NARROW_PAGE_PX: f32 = 16.0;
@@ -91,6 +91,14 @@ impl SettingsState {
 
 const ROW_ICON: f32 = 16.0;
 const COLUMN_SLIDER: f32 = 120.0;
+const COLUMN_VALUE: f32 = 48.0;
+const STACKED_COLUMNS_WIDTH: f32 = 880.0;
+const STACKED_SLIDER: f32 = 96.0;
+const STACKED_VALUE: f32 = 88.0;
+const COLUMN_WIDTH_SLOT: f32 = COLUMN_VALUE + COLUMN_GAP + COLUMN_SLIDER;
+const COLUMN_ORDER_SLOT: f32 = 64.0;
+const COLUMN_SHOW_SLOT: f32 = 40.0;
+const COLUMN_GAP: f32 = 12.0;
 const COLUMN_WIDTHS: std::ops::RangeInclusive<f32> = 48.0..=400.0;
 
 pub const TABS: &[(&str, &str)] = &[
@@ -394,7 +402,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
     .control_size(ControlSize::Small)
     .icon(&lucide::ROTATE_CCW)
     .on_press(move |s: &mut Ui| restore_defaults(s, armed))
-    .build(k);
+    .build(k)
+    .press_scale(crate::view::PRESS_SCALE);
     let restore = if armed {
         restore.no_press_on_return()
     } else if compact {
@@ -403,6 +412,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
             .help("Restore defaults")
             .on_press(move |s: &mut Ui| restore_defaults(s, armed))
             .build(k)
+            .press_scale(crate::view::PRESS_SCALE)
     } else {
         restore
     };
@@ -439,7 +449,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                 .help("Close settings")
                 .shortcut("Esc")
                 .on_press(|s: &mut Ui| s.settings = None)
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         );
     row()
         .key("settings")
@@ -1096,7 +1107,8 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                     }
                 })
             })
-            .build(k);
+            .build(k)
+            .press_scale(crate::view::PRESS_SCALE);
         let down = IconButton::new(&lucide::ARROW_DOWN)
             .variant(IconButtonVariant::GhostMuted)
             .help("Move down")
@@ -1108,7 +1120,8 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                     }
                 })
             })
-            .build(k);
+            .build(k)
+            .press_scale(crate::view::PRESS_SCALE);
         let item_row = row()
             .w_full()
             .min_h(ROW_MIN_H)
@@ -1442,9 +1455,40 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     let config = s.services.config();
     let c = &config.columns;
     let order = column_order(&config);
+    let stacked = s.window_size[0] < STACKED_COLUMNS_WIDTH;
     let mut p = Panel::new(k, query);
 
     p.section("Columns");
+    if order.iter().any(|key| p.hit(key.label(), "")) {
+        let heading = |label: &str| {
+            text(label.to_owned())
+                .font(description_style(k))
+                .color(k.c.text_muted)
+        };
+        p.push_row(
+            "column-headings".into(),
+            row()
+                .w_full()
+                .px(ROW_PX)
+                .py(ROW_PY)
+                .gap(if stacked { ROW_PY } else { ROW_GAP })
+                .items_center()
+                .child(heading("Column").grow(1.0))
+                .children((!stacked).then(|| heading("Width").w(COLUMN_WIDTH_SLOT)))
+                .child(
+                    row()
+                        .w(COLUMN_ORDER_SLOT)
+                        .justify_center()
+                        .child(heading("Order")),
+                )
+                .child(
+                    row()
+                        .w(COLUMN_SHOW_SLOT)
+                        .justify_center()
+                        .child(heading("Show")),
+                ),
+        );
+    }
     let last = order.len().saturating_sub(1);
     for (position, key) in order.into_iter().enumerate() {
         let visible = c.visible(key);
@@ -1455,10 +1499,7 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         };
         let mut item = row()
             .w_full()
-            .min_h(ROW_MIN_H)
-            .px(ROW_PX)
-            .py(ROW_PY)
-            .gap(ROW_GAP)
+            .gap(if stacked { ROW_PY } else { ROW_GAP })
             .items_center()
             .child(rune::icon(crate::icons::field(key), ROW_ICON).color(k.c.icon_muted))
             .child(
@@ -1466,16 +1507,33 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                     .font(title_style(k))
                     .color(k.c.text_base)
                     .grow(1.0)
+                    .min_w(0.0)
+                    .max_lines(1)
                     .on_press(toggle),
             );
+        let mut sizing = row().gap(COLUMN_GAP).items_center();
         if visible {
-            item = item.child(
+            sizing = sizing.child(
+                text(if stacked {
+                    format!("Width {width:.0} pt")
+                } else {
+                    format!("{width:.0} pt")
+                })
+                .font(description_style(k))
+                .color(k.c.text_muted)
+                .w(if stacked { STACKED_VALUE } else { COLUMN_VALUE }),
+            );
+            sizing = sizing.child(
                 Slider::new(format!("col-width-{}", key.id()), width)
                     .label(format!("{} width", key.label()))
                     .hide_label()
                     .range(COLUMN_WIDTHS)
                     .step(4.0)
-                    .width(COLUMN_SLIDER)
+                    .width(if stacked {
+                        STACKED_SLIDER
+                    } else {
+                        COLUMN_SLIDER
+                    })
                     .value_text(format!("{width:.0} pt"))
                     .on_change(move |s: &mut Ui, value, _| {
                         s.services
@@ -1491,20 +1549,40 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 .disabled(!enabled)
                 .on_press(move |s: &mut Ui| move_column(s, key, by))
                 .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
+        };
+        let (beside, below) = if stacked {
+            (None, visible.then_some(sizing))
+        } else {
+            (Some(sizing.w(COLUMN_WIDTH_SLOT)), None)
         };
         item = item
+            .children(beside)
             .child(
                 row()
+                    .w(COLUMN_ORDER_SLOT)
+                    .justify_center()
                     .child(step(&lucide::ARROW_UP, "Move up", position > 0, -1))
                     .child(step(&lucide::ARROW_DOWN, "Move down", position < last, 1)),
             )
             .child(
-                Switch::new(visible)
-                    .label(key.label())
-                    .hide_label()
-                    .on_toggle(toggle)
-                    .build(k),
+                row().w(COLUMN_SHOW_SLOT).justify_center().child(
+                    Switch::new(visible)
+                        .label(key.label())
+                        .hide_label()
+                        .on_toggle(toggle)
+                        .build(k),
+                ),
             );
+        let item = col()
+            .w_full()
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .gap(ROW_PY)
+            .justify_center()
+            .child(item)
+            .children(below);
         p.custom(key.label(), "", item);
     }
     p.finish()
@@ -1811,7 +1889,7 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         if show_reset {
             control = control.child(
                 el().key(format!("reset-{}", command.id))
-                    .child(reset.build(k)),
+                    .child(reset.build(k).press_scale(crate::view::PRESS_SCALE)),
             );
         }
         if recorder.is_recording() && recorder.rejection().is_none() {
@@ -1998,7 +2076,8 @@ fn interface_stepper(k: &Kit, scale: f32) -> El {
                 .shortcut("Ctrl+Alt+Minus")
                 .disabled(scale <= first + 0.001)
                 .on_press(|s: &mut Ui| actions::step_interface_scale(s, -1))
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         )
         .child(
             el().w(56.0)
@@ -2013,7 +2092,8 @@ fn interface_stepper(k: &Kit, scale: f32) -> El {
                 .shortcut("Ctrl+Alt+Plus")
                 .disabled(scale >= last - 0.001)
                 .on_press(|s: &mut Ui| actions::step_interface_scale(s, 1))
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         )
         .child(
             Button::new("Reset")
@@ -2021,7 +2101,8 @@ fn interface_stepper(k: &Kit, scale: f32) -> El {
                 .control_size(ControlSize::Small)
                 .disabled((scale - 1.0).abs() < 0.001)
                 .on_press(|s: &mut Ui| actions::step_interface_scale(s, 0))
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         )
 }
 
@@ -2342,7 +2423,10 @@ impl<'a> Panel<'a> {
 
     fn action(&mut self, title: &str, description: &str, button: Button) {
         if let Some(key) = self.admit(title, description) {
-            let button = button.variant(ButtonVariant::Neutral).build(self.k);
+            let button = button
+                .variant(ButtonVariant::Neutral)
+                .build(self.k)
+                .press_scale(crate::view::PRESS_SCALE);
             let row = row()
                 .w_full()
                 .min_h(ROW_MIN_H)

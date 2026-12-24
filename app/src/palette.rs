@@ -961,9 +961,17 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .open(true)
         .modal(true)
         .label("Command Palette")
-        .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
-        .layer_box(col())
-        .content(k.elevate(panel, &k.elevation.overlay).absolute(x, y))
+        .scrim(el().fill(k.c.scrim).transition(rune::Transition::none()))
+        .layer_box(
+            col()
+                .transition(rune::Transition::none())
+                .instant_entrances(),
+        )
+        .content(
+            k.elevate(panel, &k.elevation.overlay)
+                .absolute(x, y)
+                .transition(rune::Transition::none()),
+        )
         .on_close_tx(close)
         .build(layer);
 }

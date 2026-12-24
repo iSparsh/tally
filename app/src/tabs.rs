@@ -135,7 +135,8 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             let location = s.pane().location.clone();
             s.add_tab(location);
         })
-        .build(k);
+        .build(k)
+        .press_scale(crate::view::PRESS_SCALE);
     let tear = (!config.general.single_window).then(TearOutSpec::default);
     let strip = TabStrip::new(TAB_STRIP, TabOrientation::Horizontal)
         .tabs(items)
@@ -491,6 +492,7 @@ pub fn pane_close(k: &Kit, index: usize) -> El {
         .shortcut("Ctrl+Alt+W")
         .on_press(move |s: &mut Ui| s.close_pane(s.active_tab, index))
         .build(k)
+        .press_scale(crate::view::PRESS_SCALE)
         .key(format!("pane-close-{index}"))
         .pin(None, Some(PANE_CLOSE_INSET), Some(PANE_CLOSE_INSET), None)
         .group_opacity(0.0, 1.0)

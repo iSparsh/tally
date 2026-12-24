@@ -77,7 +77,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .shortcut("F9")
                             .pressed(s.sidebar_open)
                             .on_press(|s: &mut Ui| actions::toggle_sidebar(s))
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 } else {
                     bar
@@ -90,7 +91,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     .shortcut("Alt+Left")
                     .disabled(pane.history_index == 0)
                     .on_press(|s: &mut Ui| s.go_back())
-                    .build(k),
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE),
             ),
             tally_core::config::ToolbarItem::Forward => bar.child(
                 IconButton::new(&lucide::ARROW_RIGHT)
@@ -99,7 +101,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     .shortcut("Alt+Right")
                     .disabled(pane.history_index + 1 >= pane.history.len())
                     .on_press(|s: &mut Ui| s.go_forward())
-                    .build(k),
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE),
             ),
             tally_core::config::ToolbarItem::Parent => {
                 if config.appearance.show_parent_button && !compact {
@@ -109,7 +112,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .help("Parent Folder")
                             .shortcut("Alt+Up")
                             .on_press(|s: &mut Ui| s.go_up())
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 } else {
                     bar
@@ -138,7 +142,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                                 s.focus = FocusArea::Search;
                                 s.search_edit.focused = true;
                             })
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 }
             }
@@ -151,7 +156,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .shortcut("Ctrl+Shift+N")
                             .disabled(!actions::command_allowed(s, "new-folder"))
                             .on_press(|s: &mut Ui| actions::new_folder(s))
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 } else {
                     bar
@@ -165,7 +171,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .help("Empty Trash")
                             .disabled(pane.entries.is_empty())
                             .on_press(|s: &mut Ui| actions::empty_trash(s))
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 } else {
                     bar
@@ -215,7 +222,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .shortcut("F8")
                             .pressed(s.preview_open)
                             .on_press(|s: &mut Ui| actions::toggle_preview(s))
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 } else {
                     bar
@@ -276,7 +284,8 @@ fn operations_trigger(s: &Ui, k: &Kit) -> El {
                 s.operations_open = true;
             }
         })
-        .build(k);
+        .build(k)
+        .press_scale(crate::view::PRESS_SCALE);
     Popover::new(crate::operations_ui::TOOLBAR_POPOVER_KEY)
         .trigger(button)
         .open(open)

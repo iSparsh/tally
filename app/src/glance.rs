@@ -10,10 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::lucide;
 use parking_lot::Mutex;
-use rune::{
-    Cx, El, Key, KeyEvent, Player, PlayerState, SpringPair, SurfaceFit, Transition, Tx, col, el,
-    row, text,
-};
+use rune::{Cx, El, Key, KeyEvent, Player, PlayerState, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, ImageZoom, Kit, Preview, PreviewFrame,
     Slider, Spinner,
@@ -35,8 +32,6 @@ const DEFAULT_PIXEL_RATIO: f32 = 2.0;
 const PDF_JPEG_OPTIONS: &str = "quality=90";
 const PDF_BOX_W: (f32, f32, f32) = (0.64, 320.0, 900.0);
 const PDF_BOX_H: (f32, f32, f32) = (0.72, 240.0, 700.0);
-const POP_SCALE: f32 = 0.94;
-const POP_EXIT_RATIO: f32 = 0.8;
 const BAR_NAME_MAX_W: f32 = 480.0;
 const PILL_PAD: f32 = 2.0;
 const PILL_RADIUS: f32 = 8.0;
@@ -686,22 +681,6 @@ fn toggle_player(ui: &mut Ui) {
     }
 }
 
-pub fn scrim_transition(k: &Kit) -> Transition {
-    Transition::opacity().springs(SpringPair::with_exit_ratio(
-        k.motion.overlay,
-        POP_EXIT_RATIO,
-    ))
-}
-
-fn pop_transition(k: &Kit) -> Transition {
-    Transition::scale(POP_SCALE)
-        .combined(Transition::opacity())
-        .springs(SpringPair::with_exit_ratio(
-            k.motion.overlay,
-            POP_EXIT_RATIO,
-        ))
-}
-
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
     let glance = s.glance.as_ref()?;
     PIXEL_RATIO.store(cx.env().scale.to_bits(), Ordering::Relaxed);
@@ -761,10 +740,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
             .absolute(0.0, 0.0)
             .w_full()
             .h(window[1])
-            .child(
-                root.child(title(chrome, entry, window[0]))
-                    .transition(pop_transition(k)),
-            ),
+            .transition(rune::Transition::none())
+            .instant_entrances()
+            .child(root.child(title(chrome, entry, window[0]))),
     )
 }
 
@@ -891,6 +869,7 @@ fn open_pill(k: &Kit, s: &Ui, media: bool) -> El {
         button
             .on_press(|s: &mut Ui, _tx: &mut Tx| open_glanced(s))
             .build(k)
+            .press_scale(crate::view::PRESS_SCALE)
             .focusable(false),
     )
 }
@@ -920,6 +899,7 @@ fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
                     }
                 })
                 .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
                 .focusable(false)
         };
     pill(k, "glance-nav")
@@ -1180,7 +1160,8 @@ fn player_controls(k: &Kit, player: &Player, info: Option<&MediaInfo>) -> El {
             Button::new(if player.is_playing() { "Pause" } else { "Play" })
                 .variant(ButtonVariant::Ghost)
                 .on_press(toggle_player)
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         )
         .child(text(label).font(k.ty.text_small).color(k.c.text_muted));
     let mut controls = col().w_full().gap(8.0);

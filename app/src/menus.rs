@@ -144,6 +144,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
             .help("Sort and group")
             .on_press(toggle)
             .build(k)
+            .press_scale(crate::view::PRESS_SCALE)
     } else {
         Button::new("View, sort and group")
             .variant(if open {
@@ -158,6 +159,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
             .help("View, sort and group")
             .on_press(toggle)
             .build(k)
+            .press_scale(crate::view::PRESS_SCALE)
     };
     let mut menu = Menu::new("display-menu")
         .label("View, sort and group")
@@ -300,7 +302,8 @@ pub fn main_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .help("Main menu")
         .on_press(|s: &mut Ui| s.menus.main_open = !s.menus.main_open)
-        .build(k);
+        .build(k)
+        .press_scale(crate::view::PRESS_SCALE);
     let mut menu = Menu::new("main-menu")
         .label("Main menu")
         .trigger(button)

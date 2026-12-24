@@ -93,6 +93,10 @@ pub static FILE_TEXT: Icon = Icon::svg(
     include_str!("../assets/lucide/file-text.svg"),
 );
 pub static FOLDER: Icon = Icon::svg("lucide-folder", include_str!("../assets/lucide/folder.svg"));
+pub static FOLDER_ARCHIVE: Icon = Icon::svg(
+    "lucide-folder-archive",
+    include_str!("../assets/lucide/folder-archive.svg"),
+);
 pub static FOLDER_PLUS: Icon = Icon::svg(
     "lucide-folder-plus",
     include_str!("../assets/lucide/folder-plus.svg"),
