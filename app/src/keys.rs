@@ -6,6 +6,8 @@ use crate::state::{CursorMove, FocusArea, Ui, pane_focus_key};
 
 const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(16);
 
+const CHORD_COMMANDS: [&str; 2] = ["send-to", "connect-server"];
+
 pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.surface_conflict();
     let was_open = s.overlay_open();
@@ -383,6 +385,10 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.active_tab = (s.active_tab + 1) % s.tabs.len();
         }
         s.update_window_info();
+        return true;
+    }
+    if let Some(id) = CHORD_COMMANDS.iter().find(|id| default_matches(id, ev, tx)) {
+        actions::run_command(s, id);
         return true;
     }
     match &ev.key {
@@ -1351,6 +1357,35 @@ pub(crate) mod tests {
                         "{leave}"
                     );
                 }
+            },
+        );
+    }
+
+    #[test]
+    fn sending_and_connecting_open_from_their_shortcuts() {
+        crate::isolated_test::run(
+            "keys::tests::sending_and_connecting_open_from_their_shortcuts",
+            || {
+                let ctrl = Mods {
+                    ctrl: true,
+                    cmd: true,
+                    ..Mods::default()
+                };
+                let mut f = Fixture::new(&["a.txt"]);
+                f.press_with(Key::Command('k'), ctrl);
+                assert!(matches!(
+                    f.rt.state.dialog,
+                    Some(Dialog::ConnectServer { .. })
+                ));
+                f.press(Key::Escape);
+                f.press_with(
+                    Key::Command('s'),
+                    Mods {
+                        shift: true,
+                        ..ctrl
+                    },
+                );
+                assert!(f.rt.state.send_picker.is_some());
             },
         );
     }
