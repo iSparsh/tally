@@ -2782,6 +2782,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pasted_files_are_selected_unless_the_person_moved_on() {
+        crate::isolated_test::run(
+            "keys::tests::pasted_files_are_selected_unless_the_person_moved_on",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                let (here, a, b) = (f.path(""), f.path("a.txt"), f.path("b.txt"));
+                let paste = |f: &mut Fixture, then: Option<PathBuf>| {
+                    f.set(|s| {
+                        crate::actions::paste_paths(s, vec![a.clone()], here.clone(), false);
+                        if let Some(path) = then {
+                            s.pane_mut().select_only(path);
+                        }
+                    });
+                    until(f, |s| {
+                        !s.services.working() && !s.pane().loading && s.arrivals.is_empty()
+                    });
+                };
+                paste(&mut f, None);
+                let copy = f.path("a (2).txt");
+                until(&mut f, |s| s.pane().cursor.as_ref() == Some(&copy));
+                assert_eq!(f.rt.state.pane().selection.len(), 1);
+                paste(&mut f, Some(b.clone()));
+                let second = f.path("a (3).txt");
+                until(&mut f, |s| s.pane().entry(&second).is_some());
+                assert_eq!(f.rt.state.pane().cursor.as_ref(), Some(&b));
+            },
+        );
+    }
+
+    #[test]
     fn a_file_renamed_in_recent_stays_there() {
         crate::isolated_test::run("keys::tests::a_file_renamed_in_recent_stays_there", || {
             let mut f = Fixture::new(&["a.txt", "b.txt"]);

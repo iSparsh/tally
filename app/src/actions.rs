@@ -731,7 +731,11 @@ pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, dest: PathBuf, cut: bool) -
         Operation::Copy { paths, dest }
     };
     let label = if cut { "Move" } else { "Copy" };
+    let into = op.destination().map(Path::to_path_buf);
     let id = ui.services.submit_operation(ui.id, op);
+    if let Some(into) = into {
+        crate::arrivals::expect(ui, id, &[&into]);
+    }
     track_job(ui, id, label);
     id
 }
@@ -1072,6 +1076,8 @@ fn extract_beside(ui: &mut Ui, mut wanted: Vec<Unpacking>) {
                         password,
                     },
                 );
+                let beside = dest.parent().unwrap_or(&dest);
+                crate::arrivals::expect(ui, id, &[&dest, beside]);
                 ui.services.release_folder(&dest);
                 track_job(ui, id, "Extract");
             }
@@ -1152,6 +1158,7 @@ pub fn unpack_archived(
                         password,
                     },
                 );
+                crate::arrivals::expect(ui, id, &[&dest]);
                 track_job(ui, id, "Extract");
             }
             if !plain.is_empty() {
@@ -2475,6 +2482,7 @@ pub fn confirm_compress(ui: &mut Ui) {
             password,
         },
     );
+    crate::arrivals::expect(ui, id, &[&parent]);
     track_job(ui, id, "Compress");
 }
 
@@ -2527,8 +2535,10 @@ pub fn confirm_archive_password(ui: &mut Ui) {
                 dest: dest.clone(),
                 password: Some(password),
             };
+            let into = dest.clone();
             ui.dialog = None;
             let id = ui.services.submit_operation(ui.id, pending);
+            crate::arrivals::expect(ui, id, &[&into]);
             track_job(ui, id, "Extract");
         }
         PendingArchive::Continue { record: name, .. } => {
@@ -2742,13 +2752,18 @@ fn transfer_plain(ui: &mut Ui, kind: rune::DragOperation, dest: PathBuf, files: 
                         hard: false,
                     },
                 );
+                crate::arrivals::expect(ui, id, &[&dest]);
                 track_job(ui, id, "Link");
             }
             return;
         }
         _ => (Operation::Copy { paths: files, dest }, "Copy"),
     };
+    let into = operation.destination().map(Path::to_path_buf);
     let id = ui.services.submit_operation(ui.id, operation);
+    if let Some(into) = into {
+        crate::arrivals::expect(ui, id, &[&into]);
+    }
     track_job(ui, id, label);
 }
 

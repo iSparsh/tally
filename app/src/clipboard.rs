@@ -258,6 +258,7 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                         (parent, name.to_string_lossy().into_owned())
                     },
                     move |s, _, (parent, name)| {
+                        let into = parent.clone();
                         let id = s.services.submit_operation(
                             s.id,
                             crate::services::Operation::CreateFile {
@@ -266,6 +267,7 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                                 contents: png.into(),
                             },
                         );
+                        crate::arrivals::expect(s, id, &[&into]);
                         actions::track_job(s, id, "Paste Image");
                     },
                 );

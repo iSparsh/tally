@@ -751,6 +751,7 @@ fn handle_event(
                 s.locked.push_back((action, wrong));
             }
             OpEvent::Gone => {
+                crate::arrivals::forget(s, id);
                 s.cancelling_jobs.remove(&id);
                 s.jobs.retain(|job| job.id != id);
             }
@@ -813,6 +814,7 @@ fn handle_event(
                     });
                     tx.wake_after(STATUS_NOTE_TTL);
                 }
+                crate::arrivals::select(s, id, &report);
                 actions::refresh_after_job(s, &report.moved);
                 actions::refresh_around(s, &report);
             }
