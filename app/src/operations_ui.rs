@@ -37,6 +37,8 @@ const PACE_EVERY: Duration = Duration::from_millis(500);
 const PACE_WEIGHT: f64 = 0.3;
 const PACE_SAMPLES: u32 = 4;
 const STALLED_AFTER: Duration = Duration::from_secs(8);
+const TIME_TICK: Duration = Duration::from_secs(1);
+const MIN_TICK: Duration = Duration::from_millis(50);
 const TRAIL_KEPT: usize = 100;
 const TRAIL_HEIGHT: f32 = 132.0;
 const TRAIL_ROW: f32 = 22.0;
@@ -107,11 +109,13 @@ impl Pace {
 
 impl JobView {
     pub fn follow(&mut self, mut progress: tally_core::operations::Progress) {
-        Pace::follow(&mut self.pace, &progress);
-        for path in std::mem::take(&mut progress.passed) {
-            self.pass(path);
+        if !self.external {
+            Pace::follow(&mut self.pace, &progress);
+            for path in std::mem::take(&mut progress.passed) {
+                self.pass(path);
+            }
+            self.pass(progress.current.clone());
         }
-        self.pass(progress.current.clone());
         self.progress = progress;
         self.heard = Some(Instant::now());
     }
@@ -143,23 +147,34 @@ impl JobView {
     }
 
     fn stalled(&self) -> bool {
-        self.running && !self.paused && self.heard.is_some_and(|at| at.elapsed() >= STALLED_AFTER)
+        !self.external
+            && self.running
+            && !self.paused
+            && self.heard.is_some_and(|at| at.elapsed() >= STALLED_AFTER)
     }
 
     fn moving(&self) -> bool {
         self.running && !self.paused && !self.queued && self.shown() && !self.stalled()
     }
 
-    fn changes_in(&self) -> Option<Duration> {
+    fn changes_in(&self, ticking: bool) -> Option<Duration> {
         if self.running {
             let shown = self
                 .started
                 .and_then(|at| SHOWN_AFTER.checked_sub(at.elapsed()));
             let stalled = self
                 .heard
-                .filter(|_| !self.paused)
+                .filter(|_| !self.paused && !self.external)
                 .and_then(|at| STALLED_AFTER.checked_sub(at.elapsed()));
-            return shown.into_iter().chain(stalled).min();
+            let clock = ticking
+                .then(|| {
+                    self.started.map(|at| {
+                        let subsec = Duration::from_nanos(u64::from(at.elapsed().subsec_nanos()));
+                        TIME_TICK.saturating_sub(subsec).max(MIN_TICK)
+                    })
+                })
+                .flatten();
+            return shown.into_iter().chain(stalled).chain(clock).min();
         }
         LINGER
             .checked_sub(self.ended?.elapsed())
@@ -173,14 +188,25 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx) -> bool {
             job.seen = true;
         }
     }
-    let next = s.jobs.iter().filter_map(JobView::changes_in).min();
+    let next = s
+        .jobs
+        .iter()
+        .filter_map(|job| job.changes_in(s.operations_open))
+        .min();
     if let Some(next) = next {
         tx.wake_after(next);
     }
     let shown: Vec<_> = s
         .jobs
         .iter()
-        .map(|job| (job.shown(), job.stalled()))
+        .map(|job| {
+            let secs = if s.operations_open && job.running {
+                job.started.map_or(0, |at| at.elapsed().as_secs())
+            } else {
+                0
+            };
+            (job.shown(), job.stalled(), secs)
+        })
         .collect();
     s.services
         .stay_awake(s.id, s.jobs.iter().any(JobView::moving));
@@ -296,21 +322,35 @@ pub fn job_summary(job: &JobView, phase: JobPhase) -> String {
         }
         JobPhase::Queued => "Queued".into(),
         JobPhase::Preparing => {
-            if p.done_bytes > 0 {
+            if job.external {
+                "Running".into()
+            } else if p.done_bytes > 0 {
                 format!("Preparing… · {}", format_size(p.done_bytes))
             } else {
                 "Preparing…".into()
             }
         }
-        JobPhase::Failed { count } => format!("{count} failed"),
-        JobPhase::Cancelled => "Cancelled".into(),
-        JobPhase::Completed => match &job.report {
-            Some(report) if report.bytes > 0 => {
-                format!("{} · {}", report.summary(), format_size(report.bytes))
+        JobPhase::Failed { count } => {
+            if job.external {
+                "Failed".into()
+            } else {
+                format!("{count} failed")
             }
-            Some(report) => report.summary(),
-            None => "Done".into(),
-        },
+        }
+        JobPhase::Cancelled => "Cancelled".into(),
+        JobPhase::Completed => {
+            if job.external {
+                job.note.clone().unwrap_or_else(|| "Finished".into())
+            } else {
+                match &job.report {
+                    Some(report) if report.bytes > 0 => {
+                        format!("{} · {}", report.summary(), format_size(report.bytes))
+                    }
+                    Some(report) => report.summary(),
+                    None => "Done".into(),
+                }
+            }
+        }
     }
 }
 
@@ -326,6 +366,17 @@ pub fn compact_status(phase: JobPhase) -> String {
         JobPhase::Cancelled => "Cancelled".into(),
         JobPhase::Completed => "Done".into(),
     }
+}
+
+fn compact_status_for(job: &JobView, phase: JobPhase) -> String {
+    if job.external {
+        return match phase {
+            JobPhase::Preparing => "Running".into(),
+            JobPhase::Completed => "Finished".into(),
+            other => compact_status(other),
+        };
+    }
+    compact_status(phase)
 }
 
 fn active_verb(label: &str) -> String {
@@ -405,7 +456,11 @@ fn job_facts(job: &JobView) -> Vec<(&'static str, String)> {
     let bytes = report.map_or(p.done_bytes, |report| report.bytes);
     let mut done = Vec::new();
     if job.running && p.total_items > 0 {
-        done.push(format!("{files} of {} items", p.total_items));
+        if job.external {
+            done.push(format!("{files} of {}", p.total_items));
+        } else {
+            done.push(format!("{files} of {} items", p.total_items));
+        }
     } else if files > 0 {
         let noun = if files == 1 { "item" } else { "items" };
         done.push(format!("{files} {noun}"));
@@ -416,7 +471,7 @@ fn job_facts(job: &JobView) -> Vec<(&'static str, String)> {
     if !done.is_empty() {
         facts.push(("Done", done.join(" · ")));
     }
-    if job.running {
+    if job.running && !job.external {
         let speed = job.pace.as_ref().and_then(Pace::speed);
         facts.push((
             "Speed",
@@ -515,8 +570,11 @@ fn job_details(k: &Kit, job: &JobView) -> El {
     details.child(facts)
 }
 
-fn job_icon(label: &str) -> &'static Icon {
-    match label {
+fn job_icon(job: &JobView) -> &'static Icon {
+    if job.external {
+        return &lucide::PLUG;
+    }
+    match job.label.as_str() {
         "Copy" => &lucide::COPY,
         "Move" => &lucide::ARROW_LEFT_RIGHT,
         "Extract" | "Compress" => &lucide::ARCHIVE,
@@ -530,6 +588,15 @@ fn current_item_name(job: &JobView) -> Option<String> {
     current.file_name().map(|_| shown_name(current))
 }
 
+fn external_message(job: &JobView) -> Option<String> {
+    let raw = job.progress.current.to_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let text = crate::diagnostics::sanitize_toast_text(raw);
+    (!text.is_empty()).then_some(text)
+}
+
 fn waiting_for(job: &JobView) -> String {
     match &job.destination {
         Some(folder) => format!("Waiting for “{}”…", shown_name(folder)),
@@ -538,6 +605,22 @@ fn waiting_for(job: &JobView) -> String {
 }
 
 fn progress_detail(job: &JobView, phase: JobPhase) -> Option<String> {
+    if job.external {
+        return match phase {
+            JobPhase::Cancelling => Some("Stopping…".into()),
+            JobPhase::Finishing => external_message(job).or_else(|| Some("Finishing…".into())),
+            JobPhase::Running { .. } | JobPhase::Preparing | JobPhase::Queued => {
+                external_message(job).or_else(|| {
+                    (job.progress.total_items > 0).then(|| {
+                        format!("{} / {}", job.progress.done_items, job.progress.total_items)
+                    })
+                })
+            }
+            JobPhase::Completed => job.note.clone().or_else(|| Some("Finished".into())),
+            JobPhase::Failed { .. } => job.note.clone(),
+            JobPhase::Cancelled | JobPhase::Paused { .. } => None,
+        };
+    }
     let current = current_item_name(job);
     let p = &job.progress;
     let moving = matches!(phase, JobPhase::Running { .. } | JobPhase::Preparing);
@@ -604,7 +687,7 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
     if active.is_empty() {
         let latest = s.jobs.iter().rfind(|job| job.shown())?;
         let phase = job_phase(latest, false);
-        let status = compact_status(phase);
+        let status = compact_status_for(latest, phase);
         let title = latest.label.clone();
         let a11y_label = format!("{title}, {status}");
         return Some(IndicatorModel {
@@ -622,7 +705,7 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
         let job = active[0];
         let phase = job_phase(job, s.cancelling_jobs.contains(&job.id));
         let title = active_verb(&job.label);
-        let status = compact_status(phase);
+        let status = compact_status_for(job, phase);
         let a11y_label = format!("{title}, {status}");
         return Some(IndicatorModel {
             title,
@@ -643,7 +726,7 @@ fn build_indicator_model(s: &Ui) -> Option<IndicatorModel> {
         .or_else(|| active.iter().copied().find(|job| !job.queued))
         .unwrap_or(active[0]);
     let phase = job_phase(current, s.cancelling_jobs.contains(&current.id));
-    let status = compact_status(phase);
+    let status = compact_status_for(current, phase);
     let bar_value = progress_bar_value(phase);
     let detail = if queued > 0 && queued < active.len() {
         Some(format!("{} · {queued} queued", current.label))
@@ -844,6 +927,15 @@ pub fn question_notice(conflict: &Conflict) -> (String, String) {
 }
 
 pub fn finished_notice(label: &str, report: &OpReport) -> (String, String) {
+    finished_notice_with(label, report, false, None)
+}
+
+pub fn finished_notice_with(
+    label: &str,
+    report: &OpReport,
+    external: bool,
+    note: Option<&str>,
+) -> (String, String) {
     let title = if !report.failed.is_empty() {
         format!("{label} didn’t finish")
     } else if report.cancelled {
@@ -851,7 +943,13 @@ pub fn finished_notice(label: &str, report: &OpReport) -> (String, String) {
     } else {
         format!("{label} finished")
     };
-    let detail = if report.cancelled && report.failed.is_empty() {
+    let detail = if external {
+        if report.cancelled && report.failed.is_empty() {
+            String::new()
+        } else {
+            note.unwrap_or_default().to_owned()
+        }
+    } else if report.cancelled && report.failed.is_empty() {
         after_cancelled(report).unwrap_or_default()
     } else {
         report.summary()
@@ -947,13 +1045,11 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)
-                            .child(
-                                rune::icon(job_icon(&job.label), ICON_SIZE).color(if failed {
-                                    k.c.danger.icon
-                                } else {
-                                    k.c.icon_muted
-                                }),
-                            )
+                            .child(rune::icon(job_icon(job), ICON_SIZE).color(if failed {
+                                k.c.danger.icon
+                            } else {
+                                k.c.icon_muted
+                            }))
                             .child(
                                 text(title)
                                     .font(k.ty.text_small_medium)
@@ -966,8 +1062,8 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     .child(phase_status(
                         k,
                         phase,
-                        if running {
-                            compact_status(phase)
+                        if running || job.external {
+                            compact_status_for(job, phase)
                         } else {
                             summary.clone()
                         },
@@ -1002,22 +1098,36 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     .min_w(0.0),
             );
         }
+        if !running
+            && job.external
+            && phase == JobPhase::Completed
+            && let Some(note) = &job.note
+        {
+            item = item.child(
+                text(note.clone())
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .wrap_anywhere()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
         if opened {
             item = item.child(job_details(k, job));
         } else if running && let Some(current) = job.trail.back() {
             item = item.child(trail_row(k, job, current, true));
         }
         if running {
-            let controls = row()
-                .gap(JOB_ROW_GAP)
-                .justify_end()
-                .child(
+            let mut controls = row().gap(JOB_ROW_GAP).justify_end();
+            if !job.external {
+                controls = controls.child(
                     Button::new(if paused { "Resume" } else { "Pause" })
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(cancelling)
                         .on_press(move |s: &mut Ui| {
-                            if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
+                            if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id && !j.external)
+                            {
                                 job.paused = !job.paused;
                                 job.heard = Some(Instant::now());
                                 s.services.pause_operation(id, job.paused);
@@ -1025,22 +1135,23 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         })
                         .build(k)
                         .press_scale(crate::view::PRESS_SCALE),
-                )
-                .child(
-                    Button::new(if cancelling {
-                        "Cancelling…"
-                    } else {
-                        "Cancel"
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .disabled(cancelling)
-                    .on_press(move |s: &mut Ui| {
-                        actions::cancel_job(s, id);
-                    })
-                    .build(k)
-                    .press_scale(crate::view::PRESS_SCALE),
                 );
+            }
+            controls = controls.child(
+                Button::new(if cancelling {
+                    "Cancelling…"
+                } else {
+                    "Cancel"
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(cancelling)
+                .on_press(move |s: &mut Ui| {
+                    actions::cancel_job(s, id);
+                })
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
+            );
             item = item.child(controls);
         } else if let Some(diagnostic) = job.diagnostic.clone() {
             let mut callout = Callout::danger().hide_icon();
@@ -1356,5 +1467,48 @@ mod tests {
             rt.state.dialog,
             Some(crate::state::Dialog::ErrorDetails { .. })
         ));
+    }
+
+    #[test]
+    fn external_running_job_never_stalls_has_no_speed_and_ticks_time() {
+        let past = Instant::now() - Duration::from_secs(12);
+        let mut job = JobView {
+            id: 99,
+            label: "Slow Script".into(),
+            running: true,
+            external: true,
+            started: Some(past),
+            heard: Some(past),
+            first: Some(PathBuf::from("/tmp/fixture/a.txt")),
+            items: 1,
+            ..Default::default()
+        };
+        assert!(!job.stalled());
+        assert!(job.changes_in(true).is_some());
+        assert!(job.changes_in(false).is_none());
+
+        let phase = job_phase(&job, false);
+        assert_eq!(phase, JobPhase::Preparing);
+        assert_eq!(job_summary(&job, phase), "Running");
+        assert_eq!(compact_status_for(&job, phase), "Running");
+        assert_eq!(progress_detail(&job, phase), None);
+
+        let facts = job_facts(&job);
+        assert!(facts.iter().all(|(k, _)| *k != "Speed"));
+        assert!(facts.iter().any(|(k, v)| *k == "Time" && v == "12 s"));
+
+        job.follow(OpProgress {
+            operation: "Slow Script".into(),
+            done_items: 1,
+            total_items: 3,
+            current: PathBuf::from("Resizing 1/3"),
+            ..Default::default()
+        });
+        assert!(job.trail.is_empty());
+        let phase = job_phase(&job, false);
+        assert_eq!(
+            progress_detail(&job, phase).as_deref(),
+            Some("Resizing 1/3")
+        );
     }
 }

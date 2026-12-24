@@ -1193,6 +1193,24 @@ pub fn track_job(ui: &mut Ui, id: u64, label: &str) {
     trim_jobs(&mut ui.jobs);
 }
 
+pub fn track_plugin_job(ui: &mut Ui, id: u64, label: &str, paths: &[PathBuf]) {
+    let now = std::time::Instant::now();
+    ui.jobs.push(crate::services::JobView {
+        queued: false,
+        id,
+        label: label.to_string(),
+        running: true,
+        started: Some(now),
+        heard: Some(now),
+        first: paths.first().cloned(),
+        items: paths.len(),
+        origin: Some(ui.pane().location.clone()),
+        external: true,
+        ..Default::default()
+    });
+    trim_jobs(&mut ui.jobs);
+}
+
 pub fn request_quit(ui: &mut Ui, tx: &mut rune::Tx) {
     if ui.services.working() {
         ui.dialog = Some(Dialog::Quit);

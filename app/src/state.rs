@@ -2055,7 +2055,7 @@ pub struct Ui {
     pub operations_open: bool,
     pub cancelling_jobs: HashSet<u64>,
     pub jobs: Vec<JobView>,
-    pub jobs_shown: Vec<(bool, bool)>,
+    pub jobs_shown: Vec<(bool, bool, u64)>,
     pub conflicts: Vec<crate::services::Question>,
     pub unfinished: Vec<tally_core::journal::Unfinished>,
     pub locked: std::collections::VecDeque<(PendingArchive, bool)>,

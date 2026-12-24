@@ -528,6 +528,24 @@ enum PluginJobKind {
     Request(Request),
 }
 
+fn clean_job_label(label: &str) -> String {
+    let trimmed = label
+        .trim()
+        .trim_end_matches('…')
+        .trim_end_matches("...")
+        .trim();
+    if trimmed.is_empty() {
+        label.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn clean_job_note(message: Option<&str>) -> Option<String> {
+    let text = crate::diagnostics::sanitize_toast_text(message?);
+    (!text.is_empty()).then_some(text)
+}
+
 fn spawn_plugin_job(
     ui: &mut Ui,
     record: PluginRecord,
@@ -535,12 +553,13 @@ fn spawn_plugin_job(
     paths: Vec<PathBuf>,
     kind: PluginJobKind,
 ) {
+    let label = clean_job_label(&label);
     let job_id = crate::services::next_id();
     let cancel = CancelHandle::new();
     let cancel_on_quit = !matches!(kind, PluginJobKind::Script { .. });
     ui.services
         .register_plugin_cancel(job_id, cancel.clone(), cancel_on_quit);
-    actions::track_job(ui, job_id, &label);
+    actions::track_plugin_job(ui, job_id, &label, &paths);
 
     let window = ui.id;
     let services = ui.services.clone();
@@ -614,8 +633,6 @@ fn run_plugin_job(
                     operation: label.clone(),
                     done_items: update.done,
                     total_items: update.total,
-                    done_bytes: update.done,
-                    total_bytes: update.total,
                     current: PathBuf::from(update.message),
                     paused: false,
                     ..Progress::default()
@@ -629,15 +646,15 @@ fn run_plugin_job(
     match result {
         Ok(Outcome::Done { message, copy }) => {
             services.clear_plugin_error(&plugin_id);
-            finish_job(services, window, job_id, &label, false);
-            deliver_success(services, window, &label, message, copy);
+            deliver_success(services, window, job_id, &label, message, copy);
+            finish_job(services, window, job_id, &label, false, None);
         }
         Ok(Outcome::OperationError(message)) => {
             services.clear_plugin_error(&plugin_id);
-            finish_job(services, window, job_id, &label, false);
-            deliver_error(
+            finish_failed_job(
                 services,
                 window,
+                job_id,
                 &label,
                 &location,
                 &record,
@@ -645,14 +662,14 @@ fn run_plugin_job(
             );
         }
         Ok(_) => {
-            finish_job(services, window, job_id, &label, false);
+            finish_job(services, window, job_id, &label, false, None);
         }
         Err(error) => {
-            let cancelled = error.cancelled;
-            finish_job(services, window, job_id, &label, cancelled);
-            if !cancelled {
+            if error.cancelled {
+                finish_job(services, window, job_id, &label, true, None);
+            } else {
                 services.record_plugin_error(&plugin_id, error.message.clone());
-                deliver_error(services, window, &label, &location, &record, error);
+                finish_failed_job(services, window, job_id, &label, &location, &record, error);
             }
         }
     }
@@ -850,12 +867,22 @@ pub fn preview_for_glance(
     }
 }
 
-fn finish_job(services: &Services, window: u64, job_id: u64, label: &str, cancelled: bool) {
-    let report = OpReport {
+fn finish_job(
+    services: &Services,
+    window: u64,
+    job_id: u64,
+    label: &str,
+    cancelled: bool,
+    failed: Option<(PathBuf, String)>,
+) {
+    let mut report = OpReport {
         operation: label.to_owned(),
         cancelled,
         ..OpReport::default()
     };
+    if let Some(entry) = failed {
+        report.failed.push(entry);
+    }
     services.push_plugin_op(
         window,
         job_id,
@@ -868,12 +895,17 @@ fn finish_job(services: &Services, window: u64, job_id: u64, label: &str, cancel
 fn deliver_success(
     services: &Arc<Services>,
     window: u64,
+    job_id: u64,
     label: &str,
     message: Option<String>,
     copy: Option<String>,
 ) {
     let label = label.to_owned();
+    let note = clean_job_note(message.as_deref());
     services.push_followup(window, move |ui, tx| {
+        if let Some(job) = ui.jobs.iter_mut().find(|j| j.id == job_id) {
+            job.note = note;
+        }
         if let Some(text) = copy {
             tx.copy(text);
         }
@@ -911,18 +943,27 @@ fn deliver_error_now(ui: &mut Ui, label: &str, record: &PluginRecord, error: Plu
     actions::error_toast(ui, build_error_report(label, &location, record, error));
 }
 
-fn deliver_error(
+fn finish_failed_job(
     services: &Arc<Services>,
     window: u64,
+    job_id: u64,
     label: &str,
     location: &Location,
     record: &PluginRecord,
     error: PluginError,
 ) {
-    let report = build_error_report(label, location, record, error);
+    let diagnostic = build_error_report(label, location, record, error);
+    let reason = diagnostic.summary.clone();
+    let path = record.source.path().to_path_buf();
+    let note = reason.clone();
     services.push_followup(window, move |ui, _| {
-        actions::error_toast(ui, report);
+        if let Some(job) = ui.jobs.iter_mut().find(|j| j.id == job_id) {
+            job.note = Some(note);
+            job.diagnostic = Some(diagnostic.clone());
+        }
+        actions::error_toast(ui, diagnostic);
     });
+    finish_job(services, window, job_id, label, false, Some((path, reason)));
 }
 
 pub fn open_plugins_folder(ui: &mut Ui) {
@@ -2098,6 +2139,255 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                 assert!(
                     custom_shown,
                     "text box should restore custom suffix on Undo"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn plugin_jobs_show_cancel_only_progress_and_plain_outcomes() {
+        crate::isolated_test::run(
+            "plugins::tests::plugin_jobs_show_cancel_only_progress_and_plain_outcomes",
+            || {
+                let (_, scripts_root) = install_fixture_plugins();
+                write_exec(
+                    &scripts_root.join("slow-script.py"),
+                    r#"#!/usr/bin/python3
+# tally.name = Slow Script
+# tally.min = 0
+import time
+time.sleep(30)
+"#,
+                );
+                write_exec(
+                    &scripts_root.join("silent-script.py"),
+                    r#"#!/usr/bin/python3
+# tally.name = Silent Script
+# tally.min = 0
+"#,
+                );
+                write_exec(
+                    &scripts_root.join("bad-shebang.sh"),
+                    "#!/no/such/shell\necho hi\n",
+                );
+
+                let mut app = TestApp::new(true);
+
+                let slow_id = {
+                    let catalog = app.rt.state.services.plugins();
+                    catalog
+                        .records
+                        .iter()
+                        .find(|r| r.name == "Slow Script")
+                        .unwrap()
+                        .id
+                        .clone()
+                };
+                app.rt.update(move |s, _| {
+                    invoke_action(s, &slow_id, "run", MenuSurface::Background, None);
+                    s.operations_open = true;
+                });
+                app.frame();
+
+                let texts = |app: &TestApp| -> Vec<String> {
+                    app.rt
+                        .elements()
+                        .into_iter()
+                        .filter_map(|e| e.text.or(e.label))
+                        .collect()
+                };
+                let running_elements = app.rt.elements();
+                assert!(
+                    running_elements
+                        .iter()
+                        .any(|e| e.role == "button" && e.label.as_deref() == Some("Cancel")),
+                    "running plugin job should show Cancel"
+                );
+                assert!(
+                    !running_elements.iter().any(|e| e.role == "button"
+                        && matches!(e.label.as_deref(), Some("Pause") | Some("Resume"))),
+                    "running plugin job must not offer Pause"
+                );
+                let shown = texts(&app);
+                assert!(
+                    shown.iter().any(|t| t == "Running"),
+                    "expected Running status, got {shown:?}"
+                );
+                assert!(
+                    shown.iter().any(|t| t == "Time"),
+                    "expected Time fact, got {shown:?}"
+                );
+                assert!(
+                    !shown.iter().any(|t| t.contains("Preparing")
+                        || t == "Speed"
+                        || t.contains("Measuring")
+                        || t.contains("Waiting for the drive")),
+                    "running plugin job should not look like a file copy: {shown:?}"
+                );
+
+                let cancel_path = running_elements
+                    .into_iter()
+                    .find(|e| e.role == "button" && e.label.as_deref() == Some("Cancel"))
+                    .unwrap()
+                    .path;
+                app.rt.click(&cancel_path);
+                assert!(app.poll_until(|s| s.jobs.iter().all(|j| !j.running)));
+                app.frame();
+                let after_cancel = texts(&app);
+                assert!(
+                    after_cancel.iter().any(|t| t == "Cancelled"),
+                    "cancelled plugin should say Cancelled: {after_cancel:?}"
+                );
+                assert!(
+                    !after_cancel.iter().any(|t| t.contains("0 items")),
+                    "cancelled plugin must not say 0 items: {after_cancel:?}"
+                );
+
+                app.rt.update(|s, _| {
+                    invoke_action(
+                        s,
+                        "image-tools",
+                        "resize",
+                        MenuSurface::File,
+                        Some("600".into()),
+                    );
+                });
+                assert!(app.poll_until(|s| s.jobs.len() >= 2 && s.jobs.iter().all(|j| !j.running)));
+
+                let silent_id = {
+                    let catalog = app.rt.state.services.plugins();
+                    catalog
+                        .records
+                        .iter()
+                        .find(|r| r.name == "Silent Script")
+                        .unwrap()
+                        .id
+                        .clone()
+                };
+                app.rt.update(move |s, _| {
+                    invoke_action(s, &silent_id, "run", MenuSurface::Background, None);
+                });
+                assert!(app.poll_until(|s| s.jobs.len() >= 3 && s.jobs.iter().all(|j| !j.running)));
+
+                let bad_id = {
+                    let catalog = app.rt.state.services.plugins();
+                    catalog
+                        .records
+                        .iter()
+                        .find(|r| r.name == "Bad Shebang")
+                        .unwrap()
+                        .id
+                        .clone()
+                };
+                let toasts_before = app.rt.state.toasts.entries().len();
+                app.rt.update(move |s, _| {
+                    invoke_action(s, &bad_id, "run", MenuSurface::Background, None);
+                });
+                assert!(app.poll_until(|s| s.jobs.len() >= 4 && s.jobs.iter().all(|j| !j.running)));
+                app.frame();
+
+                let new_error_toasts: Vec<_> = app
+                    .rt
+                    .state
+                    .toasts
+                    .entries()
+                    .iter()
+                    .skip(toasts_before)
+                    .filter(|t| t.options.error.is_some())
+                    .collect();
+                assert_eq!(
+                    new_error_toasts.len(),
+                    1,
+                    "failed plugin run should emit exactly one error toast"
+                );
+                assert_eq!(
+                    new_error_toasts[0].options.detail.as_deref(),
+                    Some("The program that runs it isn’t installed")
+                );
+
+                let all_texts = texts(&app);
+                assert!(
+                    all_texts.iter().any(|t| t == "Resize Image"),
+                    "trailing ellipsis should be stripped from Resize Image: {all_texts:?}"
+                );
+                assert!(
+                    !all_texts.iter().any(|t| t == "Resize Image…"),
+                    "finished job title must not keep trailing ellipsis: {all_texts:?}"
+                );
+                assert!(
+                    all_texts.iter().any(|t| t == "Finished"),
+                    "completed plugin rows should say Finished: {all_texts:?}"
+                );
+                assert!(
+                    all_texts
+                        .iter()
+                        .any(|t| t.contains("resize width=600 quality=85 format=webp")),
+                    "completed plugin should display its done message: {all_texts:?}"
+                );
+                assert!(
+                    all_texts.iter().any(|t| t == "Failed"),
+                    "failed plugin row should say Failed: {all_texts:?}"
+                );
+                assert!(
+                    all_texts
+                        .iter()
+                        .any(|t| t == "The program that runs it isn’t installed"),
+                    "failed row should show plain missing-interpreter message: {all_texts:?}"
+                );
+                assert!(
+                    !all_texts.iter().any(|t| t.contains("0 items")
+                        || t.contains("no longer there")
+                        || t.contains("os error")),
+                    "no 0 items or raw os error text allowed: {all_texts:?}"
+                );
+
+                let slow_id_2 = {
+                    let catalog = app.rt.state.services.plugins();
+                    catalog
+                        .records
+                        .iter()
+                        .find(|r| r.name == "Slow Script")
+                        .unwrap()
+                        .id
+                        .clone()
+                };
+                app.rt.update(move |s, _| {
+                    s.toasts = Default::default();
+                    invoke_action(s, &slow_id_2, "run", MenuSurface::Background, None);
+                    s.operations_open = true;
+                });
+                app.frame();
+                app.capture_and_maybe_save("operations-plugins-dark");
+
+                let mut light_app = TestApp::new(false);
+                light_app.rt.state.jobs = app.rt.state.jobs.clone();
+                light_app.rt.state.operations_open = true;
+                light_app.frame();
+                light_app.capture_and_maybe_save("operations-plugins-light");
+
+                let running_job_id = app.rt.state.jobs.last().unwrap().id;
+                app.rt.update(move |s, _| {
+                    actions::cancel_job(s, running_job_id);
+                });
+                assert!(app.poll_until(|s| s.jobs.iter().all(|j| !j.running)));
+
+                app.rt.update(|s, _| {
+                    s.operations_open = false;
+                    let mut st = crate::settings::SettingsState::new();
+                    st.tab = crate::settings::PLUGINS_TAB;
+                    s.settings = Some(st);
+                });
+                app.frame();
+                let settings_texts = texts(&app);
+                assert!(
+                    settings_texts
+                        .iter()
+                        .any(|t| t == "The program that runs it isn’t installed"),
+                    "Plugins page should show plain missing-interpreter message: {settings_texts:?}"
+                );
+                assert!(
+                    !settings_texts.iter().any(|t| t.contains("os error")),
+                    "Plugins page must not leak os error: {settings_texts:?}"
                 );
             },
         );

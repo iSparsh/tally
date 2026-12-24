@@ -760,8 +760,12 @@ fn handle_event(
                 } else {
                     report.operation.clone()
                 };
+                let mut external = false;
+                let mut note = None;
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
                     label = job.label.clone();
+                    external = job.external;
+                    note = job.note.clone();
                     job.report = Some(report.clone());
                     job.running = false;
                     job.queued = false;
@@ -769,7 +773,12 @@ fn handle_event(
                     job.ended = Some(std::time::Instant::now());
                 }
                 if s.away {
-                    let (title, detail) = crate::operations_ui::finished_notice(&label, &report);
+                    let (title, detail) = crate::operations_ui::finished_notice_with(
+                        &label,
+                        &report,
+                        external,
+                        note.as_deref(),
+                    );
                     s.services.notify(title, detail);
                 }
                 actions::trim_jobs(&mut s.jobs);
@@ -778,7 +787,7 @@ fn handle_event(
                         pane.renamed.clear();
                     }
                 }
-                if failed {
+                if failed && !external {
                     actions::error_for_op(s, id, &label, &report);
                 }
                 actions::history_done(s, id, !failed && !report.cancelled);
