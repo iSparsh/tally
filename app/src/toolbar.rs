@@ -132,7 +132,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 )
             }
             ToolbarItem::Search => {
-                if s.search_open {
+                if pane.location.is_network() {
+                    bar
+                } else if s.search_open {
                     bar.child(search_field(s, k))
                 } else if compact && s.location_edit.is_some() {
                     bar
@@ -142,6 +144,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .variant(IconButtonVariant::GhostMuted)
                             .help("Search Files")
                             .shortcut("Ctrl+F")
+                            .disabled(pane.location.is_network())
                             .on_press(|s: &mut Ui| {
                                 s.search_open = true;
                                 s.focus = FocusArea::Search;
@@ -153,7 +156,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 }
             }
             ToolbarItem::NewFolder => {
-                if config.appearance.show_new_folder_button && !compact {
+                if config.appearance.show_new_folder_button
+                    && !compact
+                    && !pane.location.is_network()
+                {
                     bar.child(
                         IconButton::new(&lucide::FOLDER_PLUS)
                             .variant(IconButtonVariant::GhostMuted)
@@ -184,7 +190,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 }
             }
             ToolbarItem::Sort | ToolbarItem::View => {
-                if display_shown {
+                if display_shown || pane.location.is_network() {
                     bar
                 } else {
                     display_shown = true;
@@ -203,7 +209,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             }
             ToolbarItem::Menu => bar.child(crate::menus::main_trigger(s, k, layer)),
             ToolbarItem::Preview => {
-                if s.chooser.is_none() || crate::view::preview_fits(s) {
+                if !pane.location.is_network()
+                    && (s.chooser.is_none() || crate::view::preview_fits(s))
+                {
                     bar.child(
                         IconButton::new(&lucide::PANEL_RIGHT)
                             .variant(IconButtonVariant::GhostMuted)

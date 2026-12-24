@@ -267,7 +267,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     }
 
     if config.appearance.show_network {
-        let mut remote = Section::new("Network", "remote");
+        let mut remote = Section::new("Remote", "remote");
         remote = remote.row(nav_row_selected(
             k,
             s,

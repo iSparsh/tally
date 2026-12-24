@@ -566,6 +566,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         } => localsend_pin(k, layer, &peer.alias, edit, *wrong),
         DialogState::IncomingTransfer { offer, dest } => incoming_transfer(k, layer, offer, dest),
         DialogState::ConnectServer(form) => connect_server(k, layer, form),
+        DialogState::SendFilesTo(dialog) => send_files_to(k, layer, dialog),
     }
 }
 
@@ -1979,6 +1980,182 @@ fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectFor
             ButtonVariant::Submit,
             !form.host.text.trim().is_empty(),
             crate::nearby::submit_connect_server,
+        ))
+        .build(k, layer);
+}
+
+fn send_files_to(k: &Kit, layer: &mut Vec<El>, dialog: &crate::nearby::SendFilesDialog) {
+    use rune_kit::{IconButton, IconButtonVariant, ScrollBar};
+
+    let target_name = dialog.target.label().to_string();
+    let allows_folders = dialog.target.allows_folders();
+    let count = dialog.selected.len();
+    let parent = dialog.folder.parent().map(Path::to_path_buf);
+
+    let nav_bar = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            IconButton::new(&lucide::ARROW_UP)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Parent Folder")
+                .disabled(parent.is_none())
+                .on_press(move |s: &mut Ui| {
+                    if let Some(p) = parent.clone() {
+                        crate::nearby::browse_send_files_folder(s, p);
+                    }
+                })
+                .build(k),
+        )
+        .child(
+            text(tally_core::location::display_local(&dialog.folder))
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .truncate_middle(),
+        );
+
+    let mut list = col()
+        .w_full()
+        .gap(2.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .max_h(280.0);
+
+    if dialog.loading {
+        list = list.child(
+            row()
+                .w_full()
+                .py(20.0)
+                .gap(8.0)
+                .justify_center()
+                .items_center()
+                .child(rune_kit::Spinner::new().size(14.0).build(k))
+                .child(muted_text(k, "Loading folder…")),
+        );
+    } else if let Some(err) = &dialog.error {
+        list = list.child(error_callout(k, err));
+    } else if dialog.entries.is_empty() {
+        list = list.child(
+            row()
+                .w_full()
+                .py(20.0)
+                .justify_center()
+                .child(muted_text(k, "This folder is empty.")),
+        );
+    } else {
+        for entry in &dialog.entries {
+            let checked = dialog.selected.contains(&entry.path);
+            let path = entry.path.clone();
+            let open_path = entry.path.clone();
+            let is_dir = entry.is_dir;
+            let glyph = if is_dir {
+                &lucide::FOLDER
+            } else {
+                &lucide::FILE_TEXT
+            };
+            let mut row_el = row()
+                .key(format!("send-pick-{}", entry.path.display()))
+                .w_full()
+                .h(34.0)
+                .px(8.0)
+                .gap(8.0)
+                .items_center()
+                .radius(k.radius.md)
+                .fill(if checked {
+                    crate::shade::active_row(k)
+                } else {
+                    rune::Color::TRANSPARENT
+                });
+            if !is_dir || allows_folders {
+                let toggle_path = path.clone();
+                row_el = row_el.child(
+                    Checkbox::new(checked)
+                        .label(entry.name.clone())
+                        .hide_label()
+                        .on_toggle(move |s: &mut Ui| {
+                            crate::nearby::toggle_send_file_selection(s, toggle_path.clone());
+                        })
+                        .build(k),
+                );
+            } else {
+                row_el = row_el.child(el().w(16.0));
+            }
+            row_el = row_el
+                .child(rune::icon(glyph, 16.0).color(k.c.icon_muted))
+                .child(
+                    text(entry.name.clone())
+                        .font(k.ty.ui_compact)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                );
+            if is_dir {
+                row_el = row_el.child(
+                    Button::new("Open")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut Ui| {
+                            crate::nearby::browse_send_files_folder(s, open_path.clone());
+                        })
+                        .build(k),
+                );
+            } else {
+                row_el = row_el.child(
+                    text(format_size(entry.size))
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted),
+                );
+            }
+            let click_path = path.clone();
+            let row_el = row_el.on_press(move |s: &mut Ui| {
+                if is_dir {
+                    crate::nearby::browse_send_files_folder(s, click_path.clone());
+                } else {
+                    crate::nearby::toggle_send_file_selection(s, click_path.clone());
+                }
+            });
+            list = list.child(k.interactive(row_el));
+        }
+    }
+
+    let send_label = if count == 0 {
+        "Send".to_string()
+    } else if count == 1 {
+        "Send 1 Item".to_string()
+    } else {
+        format!("Send {count} Items")
+    };
+
+    let mut content = body().child(nav_bar).child(
+        col()
+            .w_full()
+            .px(4.0)
+            .py(4.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted)
+            .child(
+                list.key("send-files-list")
+                    .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k)),
+            ),
+    );
+    if !allows_folders {
+        content = content.child(muted_text(k, "Taildrop sends files only."));
+    }
+
+    let title = format!("Send Files to {target_name}");
+    base("send-files-to", &title, WIDTH_WIDE)
+        .child(content)
+        .footer(confirm_footer(
+            k,
+            &send_label,
+            ButtonVariant::Submit,
+            count > 0,
+            crate::nearby::submit_send_files_dialog,
         ))
         .build(k, layer);
 }

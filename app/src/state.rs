@@ -1591,6 +1591,7 @@ pub enum Dialog {
         dest: TextEdit,
     },
     ConnectServer(Box<crate::nearby::ConnectForm>),
+    SendFilesTo(Box<crate::nearby::SendFilesDialog>),
 }
 
 pub enum PendingArchive {

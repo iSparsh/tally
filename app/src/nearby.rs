@@ -7,8 +7,8 @@ use rune::{
     text,
 };
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, Checkbox, ControlSize, Divider,
-    IconButton, IconButtonVariant, Kit, Progress, ScrollBar, Spinner, Switch, TextInput, headless,
+    Badge, Button, ButtonVariant, Callout, Checkbox, ControlSize, Divider, IconButton,
+    IconButtonVariant, Kit, Progress, ScrollBar, Spinner, Switch, TextInput, headless,
 };
 use tally_core::entry::format_size;
 use tally_core::location::{Location, display_local};
@@ -24,7 +24,7 @@ use crate::services::NearbyEvent;
 use crate::state::{Dialog, Ui, stray};
 
 const PICKER_WIDTH: f32 = 520.0;
-const PICKER_MAX_HEIGHT: f32 = 500.0;
+const PICKER_MAX_HEIGHT: f32 = 560.0;
 const PICKER_HEAD_HEIGHT: f32 = 52.0;
 const PICKER_FOOTER_HEIGHT: f32 = 36.0;
 const PICKER_ROW_HEIGHT: f32 = 36.0;
@@ -214,6 +214,168 @@ impl ConnectForm {
         };
         let _ = spec.to_uri()?;
         Ok(spec)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum DeviceSendTarget {
+    Tailscale(TailscalePeer),
+    LocalSend(LocalSendPeer),
+}
+
+impl DeviceSendTarget {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Tailscale(peer) => &peer.label,
+            Self::LocalSend(peer) => &peer.alias,
+        }
+    }
+
+    pub fn allows_folders(&self) -> bool {
+        matches!(self, Self::LocalSend(_))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SendFileChoice {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SendFilesDialog {
+    pub generation: u64,
+    pub target: DeviceSendTarget,
+    pub folder: PathBuf,
+    pub entries: Vec<SendFileChoice>,
+    pub selected: HashSet<PathBuf>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+fn read_send_folder_choices(folder: &std::path::Path) -> Result<Vec<SendFileChoice>, String> {
+    let read = std::fs::read_dir(folder).map_err(|e| format!("Could not read folder: {e}"))?;
+    let mut entries = Vec::new();
+    for item in read.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        if !meta.is_file() && !meta.is_dir() {
+            continue;
+        }
+        entries.push(SendFileChoice {
+            name,
+            path: item.path(),
+            is_dir: meta.is_dir(),
+            size: if meta.is_file() { meta.len() } else { 0 },
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(entries)
+}
+
+fn default_send_browse_folder(s: &Ui) -> PathBuf {
+    for loc in s.pane().history.iter().rev() {
+        if let Some(path) = loc.native_path() {
+            return path.to_path_buf();
+        }
+    }
+    for tab in &s.tabs {
+        for pane in &tab.panes {
+            if let Some(path) = pane.location.native_path() {
+                return path.to_path_buf();
+            }
+        }
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub fn open_send_files_dialog(s: &mut Ui, target: DeviceSendTarget) {
+    let folder = default_send_browse_folder(s);
+    let generation = crate::services::next_id();
+    s.context_menu = None;
+    s.send_picker = None;
+    s.palette = None;
+    s.dialog = Some(Dialog::SendFilesTo(Box::new(SendFilesDialog {
+        generation,
+        target,
+        folder: folder.clone(),
+        entries: Vec::new(),
+        selected: HashSet::new(),
+        loading: true,
+        error: None,
+    })));
+    load_send_files_folder(s, generation, folder);
+}
+
+pub fn browse_send_files_folder(s: &mut Ui, folder: PathBuf) {
+    let generation = crate::services::next_id();
+    if let Some(Dialog::SendFilesTo(dialog)) = &mut s.dialog {
+        dialog.generation = generation;
+        dialog.folder = folder.clone();
+        dialog.entries.clear();
+        dialog.loading = true;
+        dialog.error = None;
+    } else {
+        return;
+    }
+    load_send_files_folder(s, generation, folder);
+}
+
+fn load_send_files_folder(s: &mut Ui, generation: u64, folder: PathBuf) {
+    s.services.offload(
+        s.id,
+        move || read_send_folder_choices(&folder),
+        move |s, _, result| {
+            if let Some(Dialog::SendFilesTo(dialog)) = &mut s.dialog
+                && dialog.generation == generation
+            {
+                dialog.loading = false;
+                match result {
+                    Ok(entries) => {
+                        dialog.entries = entries;
+                        dialog.error = None;
+                    }
+                    Err(err) => {
+                        dialog.entries.clear();
+                        dialog.error = Some(err);
+                    }
+                }
+            }
+        },
+    );
+}
+
+pub fn toggle_send_file_selection(s: &mut Ui, path: PathBuf) {
+    if let Some(Dialog::SendFilesTo(dialog)) = &mut s.dialog
+        && !dialog.selected.remove(&path)
+    {
+        dialog.selected.insert(path);
+    }
+}
+
+pub fn submit_send_files_dialog(s: &mut Ui) {
+    let Some(Dialog::SendFilesTo(dialog)) = s.dialog.take() else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = dialog.selected.into_iter().collect();
+    paths.sort();
+    if paths.is_empty() {
+        return;
+    }
+    match dialog.target {
+        DeviceSendTarget::Tailscale(peer) => s.services.send_taildrop(s.id, peer, paths),
+        DeviceSendTarget::LocalSend(peer) => s.services.send_localsend(s.id, peer, paths, None),
     }
 }
 
@@ -747,11 +909,13 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
 
     for remote in &s.cloud_remotes {
         if matches_query(&remote.name, &remote.provider_label) {
+            let detail =
+                cloud_remote_detail(remote, false, s.managed_mount_path(&remote.name).is_some());
             out.push(PickerItem {
                 key: format!("cloud:{}", remote.name),
                 category: "Online Drives",
                 label: remote.name.clone(),
-                detail: remote.provider_label.clone(),
+                detail,
                 icon: &lucide::CLOUD,
                 muted: false,
                 target: SendTarget::CloudRemote(remote.clone()),
@@ -1707,26 +1871,38 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
                 format!("Tailscale · {} · Asleep", os_label(&peer.os))
             };
             let trailing = if !peer.online {
-                Badge::new("Asleep").variant(BadgeVariant::Subtle).build(k)
-            } else if matches!(
-                peer.os.to_ascii_lowercase().as_str(),
-                "linux" | "macos" | "windows"
-            ) && !peer.host.is_empty()
-            {
-                let uri = format!("sftp://{}/", peer.host);
-                let label = peer.label.clone();
-                Button::new("Open SFTP")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut Ui| {
-                        s.navigate(Location::Remote {
-                            uri: uri.clone(),
-                            label: label.clone(),
-                        });
-                    })
-                    .build(k)
-            } else {
                 el()
+            } else {
+                let mut actions_row = row().gap(8.0).items_center();
+                if let Some(uri) = peer.default_browse_uri() {
+                    let label = peer.label.clone();
+                    actions_row = actions_row.child(
+                        Button::new("Browse Files")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut Ui| {
+                                s.navigate(Location::Remote {
+                                    uri: uri.clone(),
+                                    label: label.clone(),
+                                });
+                            })
+                            .build(k),
+                    );
+                }
+                let send_peer = peer.clone();
+                actions_row = actions_row.child(
+                    Button::new("Send Files…")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut Ui| {
+                            open_send_files_dialog(
+                                s,
+                                DeviceSendTarget::Tailscale(send_peer.clone()),
+                            );
+                        })
+                        .build(k),
+                );
+                actions_row
             };
             let mut item = network_row(
                 k,
@@ -1775,6 +1951,7 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
             &lucide::WIFI
         };
         let drop_peer = peer.clone();
+        let send_peer = peer.clone();
         let item = network_row(
             k,
             format!("ls-peer-{}", peer.fingerprint),
@@ -1782,8 +1959,12 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
             &peer.alias,
             subtitle,
             false,
-            Badge::new("LocalSend")
-                .variant(BadgeVariant::Subtle)
+            Button::new("Send Files…")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut Ui| {
+                    open_send_files_dialog(s, DeviceSendTarget::LocalSend(send_peer.clone()));
+                })
                 .build(k),
         )
         .help(format!(
@@ -1829,19 +2010,34 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
     section
 }
 
+fn cloud_remote_detail(remote: &CloudRemote, busy: bool, mounted: bool) -> String {
+    let same = remote.name.eq_ignore_ascii_case(&remote.provider_label);
+    if busy {
+        if same {
+            "Connecting…".to_string()
+        } else {
+            format!("{} · Connecting…", remote.provider_label)
+        }
+    } else if mounted {
+        if same {
+            "Connected".to_string()
+        } else {
+            format!("{} · Connected", remote.provider_label)
+        }
+    } else if same {
+        "Online drive".to_string()
+    } else {
+        remote.provider_label.clone()
+    }
+}
+
 fn online_drives_section(s: &Ui, k: &Kit) -> El {
     let mut rows = Vec::new();
     for remote in &s.cloud_remotes {
         let mounted = s.managed_mount_path(&remote.name);
         let key = format!("cloud:{}", remote.name);
         let busy = s.nearby.mount_busy.contains(&key);
-        let subtitle = if busy {
-            format!("{} · Connecting…", remote.provider_label)
-        } else if mounted.is_some() {
-            format!("{} · Connected", remote.provider_label)
-        } else {
-            remote.provider_label.clone()
-        };
+        let subtitle = cloud_remote_detail(remote, busy, mounted.is_some());
         let open_remote = remote.clone();
         let trailing = if busy {
             let cancel_key = key.clone();
@@ -2342,6 +2538,7 @@ mod tests {
                     let theme = if dark { "dark" } else { "light" };
                     let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
                     populate_ui(&mut ui, dark);
+                    ui.preview_open = true;
                     ui.pane_mut().location = Location::Network;
                     ui.pane_mut().loading = false;
                     let _ = ui.services.drain(ui.id);
@@ -2350,6 +2547,17 @@ mod tests {
                         Runtime::new(ui, crate::view::view, SHOT_SIZE, Env::new(dark, 1.0));
                     rt.on_key = Some(crate::keys::on_key);
                     settle(&mut rt);
+
+                    let net_texts: Vec<String> = rt
+                        .elements()
+                        .into_iter()
+                        .filter_map(|e| e.text.or(e.label))
+                        .collect();
+                    assert!(net_texts.iter().any(|t| t == "Browse Files"));
+                    assert!(net_texts.iter().any(|t| t == "Send Files…"));
+                    assert!(!net_texts.iter().any(|t| t == "Open SFTP"));
+                    assert!(!net_texts.iter().any(|t| t == "Select a file to preview"));
+                    assert!(net_texts.iter().any(|t| t == "Online drive"));
 
                     let sig = save_shot(&mut rt, &format!("network-{theme}"));
                     if dark {
@@ -2383,12 +2591,62 @@ mod tests {
 
                     rt.update(|s, _| {
                         s.pane_mut().location = Location::local(dir.path().to_path_buf());
-                        s.send_picker = Some(SendPickerState::new(vec![sample.clone()]));
+                        let mut picker = SendPickerState::new(vec![sample.clone()]);
+                        picker.plugin_targets = vec![crate::plugins::SendChoice {
+                            plugin_id: "flux".into(),
+                            provider_label: "Flux".into(),
+                            target: tally_core::plugins::SendTarget {
+                                id: "studio".into(),
+                                label: "Studio Box".into(),
+                                detail: "LAN".into(),
+                                icon: None,
+                                ready: true,
+                            },
+                            icon: &lucide::PLUG,
+                        }];
+                        s.send_picker = Some(picker);
                         sync_send_picker(s);
                     });
                     settle(&mut rt);
                     let picker_sig = save_shot(&mut rt, &format!("send-picker-{theme}"));
                     assert_ne!(picker_sig, sig);
+
+                    rt.update(|s, _| {
+                        let peer = s.nearby.localsend_peers[0].clone();
+                        s.dialog = Some(Dialog::SendFilesTo(Box::new(SendFilesDialog {
+                            generation: 1,
+                            target: DeviceSendTarget::LocalSend(peer),
+                            folder: dir.path().to_path_buf(),
+                            entries: vec![
+                                SendFileChoice {
+                                    name: "Album".into(),
+                                    path: dir.path().join("Album"),
+                                    is_dir: true,
+                                    size: 0,
+                                },
+                                SendFileChoice {
+                                    name: "proposal.pdf".into(),
+                                    path: sample.clone(),
+                                    is_dir: false,
+                                    size: 2_450_000,
+                                },
+                            ],
+                            selected: HashSet::from([sample.clone()]),
+                            loading: false,
+                            error: None,
+                        })));
+                        s.send_picker = None;
+                    });
+                    settle(&mut rt);
+                    let pick_files_sig = save_shot(&mut rt, &format!("send-files-{theme}"));
+                    assert_ne!(pick_files_sig, sig);
+
+                    rt.update(|s, _| {
+                        s.dialog = None;
+                        s.send_picker = Some(SendPickerState::new(vec![sample.clone()]));
+                        sync_send_picker(s);
+                    });
+                    settle(&mut rt);
 
                     rt.key(KeyEvent {
                         key: Key::Down,

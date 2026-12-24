@@ -297,7 +297,7 @@ fn workspace(s: &Ui, cx: &mut Cx<Ui>, k: &Kit) -> El {
         None
     };
     let panes = tab_panes(s, cx);
-    let preview = if s.preview_open && preview_fits(s) {
+    let preview = if s.preview_open && !s.pane().location.is_network() && preview_fits(s) {
         Some(crate::preview::view(s, cx))
     } else {
         None
