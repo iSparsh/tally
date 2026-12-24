@@ -274,21 +274,8 @@ fn handle_event(
                 }
                 s.remember_arrival(pane);
                 actions::recheck_properties(s, pane);
-                if let Some(p) = s.find_pane(pane)
-                    && let (Location::Archive(a), Some(error)) = (&p.location, &p.error)
-                    && s.dialog.is_none()
-                    && error.to_ascii_lowercase().contains("password")
-                {
-                    s.dialog = Some(Dialog::Password {
-                        action: crate::state::PendingArchive::Browse {
-                            pane: p.id,
-                            source: a.source.clone(),
-                        },
-                        edit: rune::TextEdit::new(""),
-                        wrong: s
-                            .find_pane(pane)
-                            .is_some_and(|p| p.archive_password.is_some()),
-                    });
+                if s.dialog.is_none() {
+                    actions::ask_to_unlock(s, pane);
                 }
                 if s.find_pane(pane).is_some_and(|p| {
                     matches!(

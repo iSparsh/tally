@@ -972,6 +972,14 @@ impl Pane {
         }
     }
 
+    pub fn locked(&self) -> bool {
+        self.location.is_archive()
+            && self
+                .error
+                .as_ref()
+                .is_some_and(|error| error.to_ascii_lowercase().contains("password"))
+    }
+
     pub fn sorts_by_size(&self) -> bool {
         matches!(self.sort.key, SortKey::Size | SortKey::Items)
     }

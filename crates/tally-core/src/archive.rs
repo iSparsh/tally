@@ -40,7 +40,7 @@ const REPORT_BYTES: u64 = 4 << 20;
 const SEVEN_SIZE_CHECK: Duration = Duration::from_millis(500);
 const SEVEN_CHECK_REST: u32 = 20;
 const SEVEN_COMPLAINTS: usize = 64 << 10;
-const PASSWORD_NEEDED: &str = "This archive needs a password";
+pub const PASSWORD_NEEDED: &str = "This archive needs a password";
 const CATALOGS_KEPT: usize = 16;
 const TEMP_PREFIX: &str = "tally-extract";
 const TEMP_MEMBER_PREFIX: &str = "member";
@@ -397,7 +397,7 @@ fn read_seven(path: &Path, password: Option<&str>) -> Result<Vec<Member>> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        bail!(
+        let told = anyhow::anyhow!(
             "{}",
             if stderr.trim().is_empty() {
                 stdout.trim()
@@ -405,6 +405,10 @@ fn read_seven(path: &Path, password: Option<&str>) -> Result<Vec<Member>> {
                 stderr.trim()
             }
         );
+        if is_password_error(&told) {
+            bail!(PASSWORD_NEEDED);
+        }
+        return Err(told);
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut members = Vec::new();

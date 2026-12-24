@@ -2399,6 +2399,21 @@ pub fn confirm_compress(ui: &mut Ui) {
     track_job(ui, id, "Compress");
 }
 
+pub fn ask_to_unlock(ui: &mut Ui, pane_id: u64) {
+    if let Some(pane) = ui.find_pane(pane_id).filter(|pane| pane.locked())
+        && let Location::Archive(archive) = &pane.location
+    {
+        ui.dialog = Some(Dialog::Password {
+            action: PendingArchive::Browse {
+                pane: pane_id,
+                source: archive.source.clone(),
+            },
+            edit: TextEdit::new(""),
+            wrong: pane.archive_password.is_some(),
+        });
+    }
+}
+
 pub fn confirm_archive_password(ui: &mut Ui) {
     let Some(Dialog::Password { action, edit, .. }) = &ui.dialog else {
         return;

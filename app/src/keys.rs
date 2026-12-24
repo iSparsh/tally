@@ -48,6 +48,11 @@ fn returns_to_pane(s: &Ui) -> bool {
     s.focus == FocusArea::View && s.inline_edit.is_none() && s.location_edit.is_none()
 }
 
+fn on_a_control(s: &Ui, tx: &Tx) -> bool {
+    let pane = pane_focus_key(s.pane().id);
+    tx.focus_visible() && tx.focused().is_some_and(|key| key != pane) && tx.focus_within(&pane)
+}
+
 fn outside_pane(s: &Ui, tx: &Tx) -> bool {
     let pane = pane_focus_key(s.pane().id);
     tx.focus_visible() && tx.focused().is_some_and(|key| key != pane) && !tx.focus_within(&pane)
@@ -342,6 +347,8 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     match &ev.key {
+        Key::Enter if on_a_control(s, tx) => false,
+        Key::Text(t) if t == " " && on_a_control(s, tx) => false,
         Key::Enter => {
             if let Some(path) = s.pane().cursor.clone() {
                 if mods.alt && !mods.ctrl {
@@ -1932,6 +1939,11 @@ pub(crate) mod tests {
                         .any(|e| e.key.as_deref() == Some(key))
                 };
                 assert!(has(&f, "trash-banner"));
+                f.focus_button("Empty Trash…");
+                f.press(Key::Text(" ".into()));
+                until(&mut f, |s| s.dialog.is_some());
+                assert!(!f.rt.state.services.working());
+                f.set(|s| s.dialog = None);
                 f.set(crate::actions::open_glance);
                 until(&mut f, |s| s.glance.is_some());
                 f.frame();
@@ -2029,6 +2041,70 @@ pub(crate) mod tests {
                 f.rt.update(|s, _| crate::actions::run_command(s, next));
             }
         });
+    }
+
+    #[test]
+    fn a_locked_archive_offers_its_password_again() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let archive = f.path("locked.7z");
+        let made = tally_core::archive::create(
+            &[f.path("a.txt")],
+            &archive,
+            tally_core::archive::ArchiveFormat::SevenZip,
+            tally_core::archive::Compression::Fast,
+            Some("secret"),
+            &Default::default(),
+        );
+        if made.is_err() {
+            return;
+        }
+        f.set(|s| {
+            s.navigate(Location::Archive(tally_core::location::ArchiveLocation {
+                source: archive,
+                inner: Vec::new(),
+            }));
+        });
+        until(&mut f, |s| s.dialog.is_some());
+        assert_eq!(
+            f.rt.state.pane().error.as_deref(),
+            Some(tally_core::archive::PASSWORD_NEEDED)
+        );
+        f.set(|s| s.dialog = None);
+        f.focus_button("Enter Password…");
+        f.press(Key::Text(" ".into()));
+        let Some(Dialog::Password { edit, wrong, .. }) = &mut f.rt.state.dialog else {
+            panic!("no password box");
+        };
+        assert!(!*wrong);
+        edit.replace_text("secret");
+        f.set(crate::actions::confirm_archive_password);
+        until(&mut f, |s| !s.pane().loading && s.pane().error.is_none());
+        assert_eq!(f.rt.state.pane().entries.len(), 1);
+    }
+
+    #[test]
+    fn parent_columns_show_the_folder_you_are_in() {
+        let mut f = Fixture::new(&["a.txt"]);
+        for at in 0..80 {
+            std::fs::create_dir(f.path(&format!("d{at:02}"))).unwrap();
+        }
+        let inner = f.path("d79");
+        f.set(|s| {
+            crate::actions::set_view(s, tally_core::config::ViewMode::Miller);
+            s.navigate(Location::local(inner));
+        });
+        until(&mut f, |s| {
+            let pane = s.pane();
+            !pane.loading && pane.miller.iter().any(|c| c.entries.len() == 81)
+        });
+        for _ in 0..20 {
+            f.frame();
+        }
+        let row =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.role == "option" && e.label.as_deref() == Some("d79"));
+        assert!(row.is_some_and(|row| row.visible[3] >= row.rect[3] - 0.5));
     }
 
     #[test]

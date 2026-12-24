@@ -1562,6 +1562,27 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
 }
 
 fn empty_state(pane: &Pane, k: &Kit) -> El {
+    if pane.locked() {
+        let pane_id = pane.id;
+        return col()
+            .w_full()
+            .h_full()
+            .center()
+            .gap(12.0)
+            .child(rune::icon(&crate::lucide::LOCK, 32.0).color(k.c.icon_muted))
+            .child(
+                text(tally_core::archive::PASSWORD_NEEDED)
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                rune_kit::Button::new("Enter Password…")
+                    .variant(rune_kit::ButtonVariant::Neutral)
+                    .on_press(move |s: &mut Ui| actions::ask_to_unlock(s, pane_id))
+                    .build(k)
+                    .key("pane-unlock"),
+            );
+    }
     if let Some(error) = &pane.error {
         let location = pane.location.clone();
         let err = error.clone();
@@ -1648,7 +1669,10 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
             let selected_key = if active {
                 miller_selected_key(pane)
             } else {
-                None
+                column.and_then(|column| {
+                    let index = column.entries.position(column.selection.as_ref()?)?;
+                    Some(RowKey::indexed('m', column.shown.place_of(index)?))
+                })
             };
             let rows = col()
                 .key(format!("miller-{}-{index}-rows", pane.id))
@@ -1664,7 +1688,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                     |_s: &Ui, i, emit| emit(RowKey::indexed('m', i).as_str()),
                     move |s: &Ui, i| miller_row(s, pane_id, index, i, k, icon_size, height),
                 )
-                .reveal_selected(active && !marqueeing)
+                .reveal_selected(!marqueeing)
                 .virtual_rows_version(row_count)
                 .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
             let scroll_key = format!("miller-{}-{index}-scroll", pane.id);
