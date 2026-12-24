@@ -28,6 +28,11 @@ use crate::thumbs::Thumbs;
 
 const FALLBACK_NAME_MAX: usize = 255;
 const IN_PLACE: usize = 1000;
+const COLUMN_ID_TAG: u64 = 1 << 63;
+
+fn column_id() -> u64 {
+    COLUMN_ID_TAG | next_id()
+}
 
 #[derive(Clone, Debug)]
 pub struct StatusNote {
@@ -359,7 +364,7 @@ impl Pane {
                     .push(self.current_column(config, self.cursor.clone()));
                 continue;
             }
-            let id = next_id();
+            let id = column_id();
             let kept = old.iter().find(|c| &c.location == location);
             self.miller.push(MillerColumn {
                 id,
@@ -407,7 +412,7 @@ impl Pane {
         self.miller.truncate(self.miller_active + 1);
         self.miller_pending = None;
         let location = Location::local(path?);
-        let id = next_id();
+        let id = column_id();
         self.miller.push(MillerColumn {
             id,
             location: location.clone(),
