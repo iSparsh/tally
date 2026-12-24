@@ -543,7 +543,7 @@ pub fn tracker(s: &Ui, k: &Kit) -> Option<El> {
     let mut toast = Toast::new("operation-tracker", model.title)
         .description(status)
         .lead(rune::icon(model.icon, SIDEBAR_ICON_SIZE).color(color))
-        .action(k, "Show", false, |s: &mut Ui, _| {
+        .action(k, "Show", true, |s: &mut Ui, _| {
             s.operations_anchor = OperationsAnchor::Toolbar;
             s.operations_open = true;
         });

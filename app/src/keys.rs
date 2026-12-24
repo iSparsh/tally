@@ -60,6 +60,13 @@ fn outside_pane(s: &Ui, tx: &Tx) -> bool {
 
 fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let mods = ev.mods;
+    if s.field_menu.is_some() {
+        let leaving = matches!(&ev.key, Key::Escape);
+        if leaving {
+            crate::menus::close_field_menu(s, tx);
+        }
+        return leaving;
+    }
     if s.glance.is_some() {
         return match &ev.key {
             Key::Escape => {
@@ -550,6 +557,9 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 pub fn settle_focus(s: &mut Ui, tx: &mut Tx) -> bool {
+    if s.field_menu.is_some() {
+        return false;
+    }
     let surfaced = s.dialog.is_none() && !s.conflicts.is_empty();
     s.surface_conflict();
     let open = s.overlay_open();
@@ -923,6 +933,109 @@ pub(crate) mod tests {
         assert!(
             visited.len() >= 3,
             "Tab visited too few controls: {visited:?}"
+        );
+    }
+
+    #[test]
+    fn dragging_a_column_edge_sets_the_width_kept_for_columns_view() {
+        crate::isolated_test::run(
+            "keys::tests::dragging_a_column_edge_sets_the_width_kept_for_columns_view",
+            || {
+                let mut f = Fixture::new(&["good.txt"]);
+                f.set(|s| crate::actions::set_view(s, tally_core::config::ViewMode::Miller));
+                until(&mut f, |s| s.pane().miller.len() > 1);
+                let edge = |f: &Fixture| {
+                    f.rt.elements()
+                        .into_iter()
+                        .rfind(|e| e.key.as_deref() == Some("column-grip"))
+                        .expect("a grip between columns")
+                        .rect
+                };
+                let grip = edge(&f);
+                let (x, y) = (grip[0] + grip[2] / 2.0, grip[1] + grip[3] / 2.0);
+                f.rt.pointer_move(x, y);
+                f.rt.pointer_down(x, y);
+                f.rt.pointer_move(x + 20.0, y);
+                f.rt.pointer_move(x + 40.0, y);
+                f.rt.pointer_up(x + 40.0, y);
+                for _ in 0..10 {
+                    f.frame();
+                }
+                let moved = edge(&f)[0] - grip[0];
+                assert!((moved - 40.0).abs() < 2.0, "{moved}");
+                let kept = f.rt.state.services.config().views.miller_column_width;
+                assert!(kept > 240.0);
+                assert!(f.rt.state.pane().miller.iter().all(|c| c.width == kept));
+            },
+        );
+    }
+
+    #[test]
+    fn right_clicking_a_text_box_offers_text_actions_and_leaves_it_open() {
+        crate::isolated_test::run(
+            "keys::tests::right_clicking_a_text_box_offers_text_actions_and_leaves_it_open",
+            || {
+                let board = rune::clipboard::memory();
+                let mut f = Fixture::new(&["good.txt"]);
+                f.rt.use_clipboard(&board);
+                f.rt.hooks.on_field_menu = Some(crate::menus::open_field_menu);
+                let right_click = |f: &mut Fixture, label: &str| {
+                    let field =
+                        f.rt.elements()
+                            .into_iter()
+                            .find(|e| e.role == "textbox" && e.label.as_deref() == Some(label))
+                            .unwrap_or_else(|| panic!("no field called {label}"))
+                            .rect;
+                    let (x, y) = (field[0] + 12.0, field[1] + field[3] / 2.0);
+                    f.rt.secondary_down(x, y);
+                    f.rt.secondary_up(x, y);
+                    f.frame();
+                };
+                let pick = |f: &mut Fixture, label: &str| {
+                    let item =
+                        f.rt.elements()
+                            .into_iter()
+                            .find(|e| e.role == "menuitem" && e.label.as_deref() == Some(label))
+                            .unwrap_or_else(|| panic!("no menu item called {label}"))
+                            .rect;
+                    let (x, y) = (item[0] + 8.0, item[1] + item[3] / 2.0);
+                    f.rt.pointer_move(x, y);
+                    f.rt.pointer_down(x, y);
+                    f.rt.pointer_up(x, y);
+                    f.frame();
+                    f.frame();
+                };
+
+                f.set(crate::actions::start_rename);
+                f.frame();
+                board.set_text("fresh");
+                right_click(&mut f, "Name");
+                assert!(f.rt.state.field_menu.is_some());
+                f.press(Key::Escape);
+                f.frame();
+                assert!(f.rt.state.field_menu.is_none());
+                assert!(f.rt.state.inline_edit.is_some());
+                right_click(&mut f, "Name");
+                pick(&mut f, "Select All");
+                right_click(&mut f, "Name");
+                pick(&mut f, "Paste");
+                let name = f.rt.state.inline_edit.as_ref().map(|e| e.edit.text.clone());
+                assert_eq!(name.as_deref(), Some("fresh"));
+                assert!(f.path("good.txt").exists());
+
+                f.set(|s| {
+                    crate::actions::cancel_inline_edit(s);
+                    crate::palette::open(s);
+                });
+                f.frame();
+                right_click(&mut f, "Search commands, folders, and files");
+                assert!(f.rt.state.field_menu.is_some());
+                f.press(Key::Escape);
+                f.frame();
+                f.type_text("grid");
+                let typed = f.rt.state.palette.as_ref().map(|p| p.edit.text.clone());
+                assert_eq!(typed.as_deref(), Some("grid"));
+            },
         );
     }
 

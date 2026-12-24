@@ -90,23 +90,13 @@ impl SettingsState {
 }
 
 const ROW_ICON: f32 = 16.0;
-const COLUMN_SLIDER: f32 = 120.0;
-const COLUMN_VALUE: f32 = 48.0;
-const STACKED_COLUMNS_WIDTH: f32 = 880.0;
-const STACKED_SLIDER: f32 = 96.0;
-const STACKED_VALUE: f32 = 88.0;
-const COLUMN_WIDTH_SLOT: f32 = COLUMN_VALUE + COLUMN_GAP + COLUMN_SLIDER;
-const COLUMN_ORDER_SLOT: f32 = 64.0;
-const COLUMN_SHOW_SLOT: f32 = 40.0;
-const COLUMN_GAP: f32 = 12.0;
-const COLUMN_WIDTHS: std::ops::RangeInclusive<f32> = 48.0..=400.0;
 
 pub const TABS: &[(&str, &str)] = &[
     ("General", "Opening, typing, drops"),
     ("Appearance", "Theme, size, panes"),
     ("Toolbar", "Buttons and order"),
     ("Views", "Mode, zoom, sorting"),
-    ("List Columns", "Details and widths"),
+    ("List Columns", "Details and order"),
     ("Thumbnails", "Previews and cache"),
     ("File Picker", "Open and save windows"),
     ("Keyboard Shortcuts", "Keys for every command"),
@@ -1036,19 +1026,6 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 .update_config(|c| c.appearance.show_recent = !c.appearance.show_recent)
         },
     );
-    p.slider(
-        "sidebar-width",
-        "Sidebar width",
-        160.0,
-        400.0,
-        c.sidebar_width,
-        " pt",
-        |s: &mut Ui, value| {
-            s.sidebar_width = value;
-            s.services
-                .update_config(move |c| c.appearance.sidebar_width = value);
-        },
-    );
     p.toggle(
         "Show preview",
         "Dock the side preview pane.",
@@ -1057,19 +1034,6 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             s.services
                 .update_config(|c| c.appearance.show_preview = !c.appearance.show_preview);
             s.preview_open = !s.preview_open;
-        },
-    );
-    p.slider(
-        "preview-width",
-        "Preview width",
-        208.0,
-        800.0,
-        c.preview_width,
-        " pt",
-        |s: &mut Ui, value| {
-            s.preview_width = value;
-            s.services
-                .update_config(move |c| c.appearance.preview_width = value);
         },
     );
     p.finish()
@@ -1406,18 +1370,6 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 .update_config(move |c| c.views.miller_icon_size = value);
         },
     );
-    p.slider(
-        "miller-column-width",
-        "Columns column width",
-        160.0,
-        640.0,
-        c.miller_column_width,
-        " pt",
-        |s: &mut Ui, value| {
-            s.services
-                .update_config(move |c| c.views.miller_column_width = value);
-        },
-    );
     p.toggle(
         "Show parent columns",
         "Keep parent folders visible in Columns.",
@@ -1455,51 +1407,31 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     let config = s.services.config();
     let c = &config.columns;
     let order = column_order(&config);
-    let stacked = s.window_size[0] < STACKED_COLUMNS_WIDTH;
     let mut p = Panel::new(k, query);
 
     p.section("Columns");
-    if order.iter().any(|key| p.hit(key.label(), "")) {
-        let heading = |label: &str| {
-            text(label.to_owned())
-                .font(description_style(k))
-                .color(k.c.text_muted)
-        };
-        p.push_row(
-            "column-headings".into(),
-            row()
-                .w_full()
-                .px(ROW_PX)
-                .py(ROW_PY)
-                .gap(if stacked { ROW_PY } else { ROW_GAP })
-                .items_center()
-                .child(heading("Column").grow(1.0))
-                .children((!stacked).then(|| heading("Width").w(COLUMN_WIDTH_SLOT)))
-                .child(
-                    row()
-                        .w(COLUMN_ORDER_SLOT)
-                        .justify_center()
-                        .child(heading("Order")),
-                )
-                .child(
-                    row()
-                        .w(COLUMN_SHOW_SLOT)
-                        .justify_center()
-                        .child(heading("Show")),
-                ),
-        );
-    }
     let last = order.len().saturating_sub(1);
     for (position, key) in order.into_iter().enumerate() {
         let visible = c.visible(key);
-        let width = c.width(key);
         let toggle = move |s: &mut Ui| {
             s.services
                 .update_config(move |c| c.columns.set_visible(key, !c.columns.visible(key)));
         };
-        let mut item = row()
+        let step = |icon, help, enabled: bool, by| {
+            IconButton::new(icon)
+                .variant(IconButtonVariant::GhostMuted)
+                .help(help)
+                .disabled(!enabled)
+                .on_press(move |s: &mut Ui| move_column(s, key, by))
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
+        };
+        let item = row()
             .w_full()
-            .gap(if stacked { ROW_PY } else { ROW_GAP })
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .gap(ROW_GAP)
             .items_center()
             .child(rune::icon(crate::icons::field(key), ROW_ICON).color(k.c.icon_muted))
             .child(
@@ -1510,79 +1442,19 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                     .min_w(0.0)
                     .max_lines(1)
                     .on_press(toggle),
-            );
-        let mut sizing = row().gap(COLUMN_GAP).items_center();
-        if visible {
-            sizing = sizing.child(
-                text(if stacked {
-                    format!("Width {width:.0} pt")
-                } else {
-                    format!("{width:.0} pt")
-                })
-                .font(description_style(k))
-                .color(k.c.text_muted)
-                .w(if stacked { STACKED_VALUE } else { COLUMN_VALUE }),
-            );
-            sizing = sizing.child(
-                Slider::new(format!("col-width-{}", key.id()), width)
-                    .label(format!("{} width", key.label()))
-                    .hide_label()
-                    .range(COLUMN_WIDTHS)
-                    .step(4.0)
-                    .width(if stacked {
-                        STACKED_SLIDER
-                    } else {
-                        COLUMN_SLIDER
-                    })
-                    .value_text(format!("{width:.0} pt"))
-                    .on_change(move |s: &mut Ui, value, _| {
-                        s.services
-                            .update_config(move |c| c.columns.set_width(key, value))
-                    })
-                    .build(k),
-            );
-        }
-        let step = |icon, help, enabled: bool, by| {
-            IconButton::new(icon)
-                .variant(IconButtonVariant::GhostMuted)
-                .help(help)
-                .disabled(!enabled)
-                .on_press(move |s: &mut Ui| move_column(s, key, by))
-                .build(k)
-                .press_scale(crate::view::PRESS_SCALE)
-        };
-        let (beside, below) = if stacked {
-            (None, visible.then_some(sizing))
-        } else {
-            (Some(sizing.w(COLUMN_WIDTH_SLOT)), None)
-        };
-        item = item
-            .children(beside)
+            )
             .child(
                 row()
-                    .w(COLUMN_ORDER_SLOT)
-                    .justify_center()
                     .child(step(&lucide::ARROW_UP, "Move up", position > 0, -1))
                     .child(step(&lucide::ARROW_DOWN, "Move down", position < last, 1)),
             )
             .child(
-                row().w(COLUMN_SHOW_SLOT).justify_center().child(
-                    Switch::new(visible)
-                        .label(key.label())
-                        .hide_label()
-                        .on_toggle(toggle)
-                        .build(k),
-                ),
+                Switch::new(visible)
+                    .label(key.label())
+                    .hide_label()
+                    .on_toggle(toggle)
+                    .build(k),
             );
-        let item = col()
-            .w_full()
-            .min_h(ROW_MIN_H)
-            .px(ROW_PX)
-            .py(ROW_PY)
-            .gap(ROW_PY)
-            .justify_center()
-            .child(item)
-            .children(below);
         p.custom(key.label(), "", item);
     }
     p.finish()

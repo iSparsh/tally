@@ -463,6 +463,82 @@ fn open_at_point(menu: Menu, k: &Kit, layer: &mut Vec<El>) {
     }
 }
 
+pub fn open_field_menu(s: &mut Ui, request: rune::FieldMenuRequest, _: &mut Tx) {
+    s.field_menu = Some(request);
+}
+
+pub fn close_field_menu(s: &mut Ui, tx: &mut Tx) {
+    s.field_menu = None;
+    tx.resolve_field_menu(None);
+}
+
+pub fn field_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
+    let Some(request) = &s.field_menu else {
+        return;
+    };
+    let icons_on = s.services.config().appearance.context_menu_icons;
+    let point = roomy_point(request.point(), s.window_size[0]);
+    let mut menu = Menu::new("field-menu")
+        .label("Text actions")
+        .open(true)
+        .at(point.x + 2.0, point.y + 2.0)
+        .padding(menu_padding(s))
+        .min_width(CONTEXT_MENU_MIN_WIDTH)
+        .inner_border(0.0)
+        .on_close_tx(close_field_menu);
+    if let Some(key) = request.field_key() {
+        menu = menu.focus_return(key);
+    }
+    for entry in request.menu().entries() {
+        menu = match entry {
+            rune::PopupEntry::Item(item) => {
+                let id = item.id().to_owned();
+                let mut row = menu_item(k, icons_on, item.title())
+                    .disabled(!item.is_enabled())
+                    .on_select_tx(move |s: &mut Ui, tx: &mut Tx| {
+                        s.field_menu = None;
+                        tx.resolve_field_menu(Some(&id));
+                    });
+                if let Some(chord) = field_shortcut(item.id()) {
+                    row = row.shortcut(chord);
+                }
+                menu.item(row)
+            }
+            rune::PopupEntry::Separator => menu.separator(),
+            _ => menu,
+        };
+    }
+    open_at_point(menu, k, layer);
+}
+
+fn field_shortcut(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "cut" => "Ctrl+X",
+        "copy" => "Ctrl+C",
+        "paste" => "Ctrl+V",
+        "select-all" => "Ctrl+A",
+        _ => return None,
+    })
+}
+
+fn open_items(mut menu: Menu, k: &Kit, icons_on: bool, place: &Location) -> Menu {
+    let opens: [(&str, OpenAt); 3] = [
+        ("Open in New Tab", |s, at| {
+            actions::open_in_new_tab(s, at, false)
+        }),
+        ("Open in Split View", actions::open_in_other_pane),
+        ("Open in New Window", actions::new_window),
+    ];
+    for (label, open) in opens {
+        let at = place.clone();
+        menu = menu.item(menu_item(k, icons_on, label).on_select(move |s: &mut Ui| {
+            s.context_menu = None;
+            open(s, at.clone());
+        }));
+    }
+    menu
+}
+
 fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: Location) {
     let icons_on = s.services.config().appearance.context_menu_icons;
     let mut menu = Menu::new("place-menu")
@@ -484,20 +560,12 @@ fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: 
         open_at_point(menu, k, layer);
         return;
     }
-    let opens: [(&str, OpenAt); 3] = [
-        ("Open in New Tab", |s, at| {
-            actions::open_in_new_tab(s, at, false)
-        }),
-        ("Open in Split View", actions::open_in_other_pane),
-        ("Open in New Window", actions::new_window),
-    ];
-    for (label, open) in opens {
-        let at = place.clone();
-        menu = menu.item(menu_item(k, icons_on, label).on_select(move |s: &mut Ui| {
-            s.context_menu = None;
-            open(s, at.clone());
-        }));
-    }
+    let at = place.clone();
+    menu = menu.item(menu_item(k, icons_on, "Open").on_select(move |s: &mut Ui| {
+        s.context_menu = None;
+        s.navigate(at.clone());
+    }));
+    menu = open_items(menu, k, icons_on, &place);
     let pinned = place.native_path().map(|p| p.to_path_buf()).filter(|path| {
         s.bookmarks.iter().any(|b| {
             tally_core::xdg::location_for_bookmark(b)
@@ -655,12 +723,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
         })
     });
     if let Some(location) = location {
-        menu = menu.item(
-            menu_item(k, icons_on, "Open in New Tab").on_select(move |s: &mut Ui| {
-                actions::open_in_new_tab(s, location.clone(), false);
-                s.context_menu = None;
-            }),
-        );
+        menu = open_items(menu, k, icons_on, &location);
     }
     if let Some(uri) = drive.root_uri().filter(|_| drive.can_disconnect()) {
         let uri = uri.to_owned();
@@ -767,13 +830,33 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         let in_trash = s.pane().location.is_trash();
         if s.pane().location.is_recent() {
             menu = menu
-                .item(menu_item(k, icons_on, "Open").on_select({
-                    let path = path.clone();
-                    move |s: &mut Ui| {
-                        actions::open_entry(s, path.clone(), Default::default());
-                        s.context_menu = None;
-                    }
-                }))
+                .item(
+                    menu_item(k, icons_on, "Open")
+                        .command_shortcut(s, "open")
+                        .on_select({
+                            let path = path.clone();
+                            move |s: &mut Ui| {
+                                actions::open_entry(s, path.clone(), Default::default());
+                                s.context_menu = None;
+                            }
+                        }),
+                )
+                .item(
+                    menu_item(k, icons_on, "Quick Look")
+                        .command_shortcut(s, "glance")
+                        .on_select(|s: &mut Ui| {
+                            actions::open_glance(s);
+                            s.context_menu = None;
+                        }),
+                )
+                .item(
+                    menu_item(k, icons_on, "Open With…")
+                        .command_shortcut(s, "open-with")
+                        .on_select(|s: &mut Ui| {
+                            actions::open_with_dialog(s);
+                            s.context_menu = None;
+                        }),
+                )
                 .item(
                     menu_item(k, icons_on, "Show in Containing Folder").on_select({
                         let path = path.clone();
@@ -784,14 +867,6 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
                 )
                 .separator()
-                .item(
-                    menu_item(k, icons_on, "Open With…")
-                        .command_shortcut(s, "open-with")
-                        .on_select(|s: &mut Ui| {
-                            actions::open_with_dialog(s);
-                            s.context_menu = None;
-                        }),
-                )
                 .item(
                     menu_item(k, icons_on, "Properties")
                         .command_shortcut(s, "properties")
@@ -1221,10 +1296,12 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             );
         if s.pane().location.is_trash() && !s.pane().entries.is_empty() {
             menu = menu.item(
-                menu_item(k, icons_on, "Empty Trash").on_select(|s: &mut Ui| {
-                    actions::empty_trash(s);
-                    s.context_menu = None;
-                }),
+                menu_item(k, icons_on, "Empty Trash")
+                    .danger(true)
+                    .on_select(|s: &mut Ui| {
+                        actions::empty_trash(s);
+                        s.context_menu = None;
+                    }),
             );
         }
         if s.pane().location.is_recent() {

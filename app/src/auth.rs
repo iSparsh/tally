@@ -74,6 +74,13 @@ impl Form {
         }
     }
 
+    pub fn accept(&self) -> &'static str {
+        match &self.request {
+            Request::Password(request) if request.flags.tcrypt => "Unlock",
+            _ => "Connect",
+        }
+    }
+
     pub fn message(&self) -> &str {
         match &self.request {
             Request::Password(request) => &request.message,

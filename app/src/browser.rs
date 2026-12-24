@@ -29,6 +29,7 @@ const ROW_ICON_PADDING: f32 = 8.0;
 pub(crate) const GROUP_HEADER_HEIGHT: f32 = 32.0;
 const COLUMN_HEADER_HEIGHT: f32 = 28.0;
 const MILLER_MIN_WIDTH: f32 = 180.0;
+const MILLER_MAX_WIDTH: f32 = 640.0;
 const NAME_MIN_WIDTH: f32 = 180.0;
 const COLUMN_MIN_WIDTH: f32 = 48.0;
 const LONG_DATE_WIDTH: f32 = 156.0;
@@ -921,6 +922,7 @@ fn renaming<'a>(s: &'a Ui, pane_id: u64, path: &Path) -> Option<&'a InlineEdit> 
 fn inline_input(inline: &InlineEdit, k: &Kit, height: f32) -> El {
     TextInput::new(&inline.edit)
         .width(None)
+        .label("Name")
         .height(height)
         .autofocus()
         .on_edit(|s: &mut Ui| match &mut s.inline_edit {
@@ -929,7 +931,7 @@ fn inline_input(inline: &InlineEdit, k: &Kit, height: f32) -> El {
         })
         .on_submit(|s: &mut Ui, _| actions::submit_inline_edit(s))
         .on_focus_change(|s: &mut Ui, focused, _| {
-            if !focused {
+            if !focused && s.field_menu.is_none() {
                 actions::commit_inline_edit(s);
             }
         })
@@ -1777,7 +1779,8 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                                     k.c.text_muted
                                 })
                                 .truncate(),
-                        ),
+                        )
+                        .children((!last).then(|| miller_grip(index, width))),
                 )
                 .child(
                     draft_inline(s, pane)
@@ -1794,6 +1797,29 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
         .min_h(0.0)
         .scroll_x()
         .child(columns)
+}
+
+fn miller_grip(index: usize, width: f32) -> El {
+    el().key("column-grip")
+        .absolute(width - COLUMN_GRIP, 0.0)
+        .w(COLUMN_GRIP)
+        .h_full()
+        .cursor(rune::Cursor::ResizeEw)
+        .on_drag(move |s: &mut Ui, drag, _| match drag.phase {
+            rune::Phase::Down => drag.data = width,
+            rune::Phase::Move => {
+                let next = (drag.data + drag.dx / (index + 1) as f32)
+                    .clamp(MILLER_MIN_WIDTH, MILLER_MAX_WIDTH);
+                for pane in s.tabs.iter_mut().flat_map(|tab| tab.panes.iter_mut()) {
+                    for column in &mut pane.miller {
+                        column.width = next;
+                    }
+                }
+                s.services
+                    .update_config_silent(move |c| c.views.miller_column_width = next);
+            }
+            rune::Phase::Up => s.services.save_config(),
+        })
 }
 
 fn miller_len(pane: &Pane, column_index: usize, active: bool) -> usize {

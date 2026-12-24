@@ -274,7 +274,8 @@ fn main() {
             move |handle| windows::attach(&services, &slot, handle)
         })
         .on_open_files(open_files)
-        .on_open_url(open_url);
+        .on_open_url(open_url)
+        .on_field_menu(menus::open_field_menu);
     #[cfg(target_os = "linux")]
     let _ = &services;
     rune::fast_exit(put_away);

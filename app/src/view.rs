@@ -422,6 +422,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     }
     toasts(s, k, &mut layer);
     crate::menus::context_menu(s, k, &mut layer);
+    crate::menus::field_menu(s, k, &mut layer);
     landing(rune_kit::root(body, layer), s.pane()).on_button(
         |s: &mut Ui, button, _: &mut rune::Tx| {
             if s.overlay_open() {
@@ -752,7 +753,7 @@ fn chooser(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         .child(el().grow(1.0))
         .child(
             Button::new("Cancel")
-                .variant(ButtonVariant::Ghost)
+                .variant(ButtonVariant::Neutral)
                 .on_press(|s: &mut Ui| actions::cancel_chooser(s))
                 .build(k)
                 .press_scale(PRESS_SCALE),

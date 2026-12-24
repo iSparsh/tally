@@ -427,10 +427,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             } else {
                 "File operations have finished."
             };
-            base("quit", "Quit Tally?", WIDTH_WIDE)
-                .child(body().child(body_text(k, message)))
-                .footer(footer(buttons))
-                .build(k, layer);
+            base(
+                "quit",
+                "Quit Tally?",
+                if working { WIDTH_WIDE } else { WIDTH_NARROW },
+            )
+            .child(body().child(body_text(k, message)))
+            .footer(footer(buttons))
+            .build(k, layer);
         }
         DialogState::EjectTrash { drive, count, size } => {
             let busy = crate::sidebar::drive_has_active_job(s, drive);
@@ -850,7 +854,7 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
             );
         }
         buttons.push(
-            Button::new("Connect")
+            Button::new(form.accept())
                 .variant(ButtonVariant::Submit)
                 .on_press(crate::auth::submit)
                 .build(k)
@@ -1433,25 +1437,25 @@ fn unlock(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
     let Some(DialogState::Unlock { drive, edit, error }) = &s.dialog else {
         return;
     };
-    let mut content = body().child(
-        TextInput::new(edit)
-            .width(None)
-            .secure()
-            .label("Passphrase")
-            .placeholder("Passphrase")
-            .autofocus()
-            .invalid(error.is_some())
-            .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
-                Some(DialogState::Unlock { edit, .. }) => edit,
-                _ => stray(&mut s.stray),
-            })
-            .on_submit(|s: &mut Ui, _| actions::confirm_unlock(s))
-            .build(k)
-            .key(FIELD_KEY),
+    let input = TextInput::new(edit)
+        .width(None)
+        .secure()
+        .label("Drive password")
+        .placeholder("Password")
+        .autofocus()
+        .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
+            Some(DialogState::Unlock { edit, .. }) => edit,
+            _ => stray(&mut s.stray),
+        })
+        .on_submit(|s: &mut Ui, _| actions::confirm_unlock(s))
+        .build(k)
+        .key(FIELD_KEY);
+    let content = body().child(
+        rune_kit::Field::new()
+            .error_opt(error.clone())
+            .control(input)
+            .build(k),
     );
-    if let Some(error) = error {
-        content = content.child(error_callout(k, error));
-    }
     base("unlock-drive", "Unlock Drive", WIDTH_NARROW)
         .description(drive.name.clone())
         .child(content)

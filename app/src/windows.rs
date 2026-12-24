@@ -30,6 +30,7 @@ pub fn window_spec(key: impl Into<String>, state: Ui) -> WindowSpec<Ui> {
     let id = state.id;
     let services = state.services.clone();
     let app = rune::App::new(spec())
+        .on_field_menu(crate::menus::open_field_menu)
         .on_close(close_window)
         .keep_running()
         .on_window(move |handle| services.attach_window(id, handle.clone()));
@@ -47,6 +48,7 @@ pub fn chooser_spec(key: impl Into<String>, state: Ui) -> WindowSpec<Ui> {
         .as_ref()
         .is_some_and(|chooser| chooser.request.modal);
     let app = rune::App::new(spec())
+        .on_field_menu(crate::menus::open_field_menu)
         .on_close(close_window)
         .on_quit(quit_chooser)
         .keep_running();
