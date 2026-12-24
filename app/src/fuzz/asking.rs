@@ -2144,7 +2144,7 @@ fn an_answer_reaches_only_the_question_on_screen() {
                 questions_sequence(steps)
             })
             .id("asking-questions")
-            .runs(30)
+            .runs(100)
             .failure_dir("none")
             .check();
         },

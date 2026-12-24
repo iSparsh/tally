@@ -1194,7 +1194,10 @@ pub fn run_search(ui: &mut Ui) {
     if query.is_empty() || ui.search_scope != TypingMode::Search {
         ui.services.cancel_search(pane_id);
         let pane = ui.pane_mut();
-        let interrupted = pane.search.is_some() && pane.loading;
+        let interrupted = pane
+            .search
+            .as_ref()
+            .is_some_and(|search| search.interrupted);
         pane.query = query.clone();
         pane.filter = (!query.is_empty()).then_some(query);
         pane.clear_search_state();
@@ -1220,11 +1223,17 @@ pub fn run_search(ui: &mut Ui) {
     pane.generation += 1;
     let generation = pane.generation;
     let show_hidden = pane.show_hidden;
+    let interrupted = std::mem::take(&mut pane.loading)
+        || pane
+            .search
+            .as_ref()
+            .is_some_and(|search| search.interrupted);
     pane.search = Some(crate::state::SearchView {
         scanned: 0,
         done: false,
         generation,
         loading: true,
+        interrupted,
     });
     ui.services.start_search(
         ui.id,

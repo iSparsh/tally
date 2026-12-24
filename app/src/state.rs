@@ -118,6 +118,7 @@ pub struct SearchView {
     pub done: bool,
     pub generation: u64,
     pub loading: bool,
+    pub interrupted: bool,
 }
 
 #[derive(Clone, Debug)]
