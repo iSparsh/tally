@@ -2506,8 +2506,13 @@ pub(crate) mod tests {
                     let at = spot(&mut f, column);
                     f.rt.drop_files(vec![from], Some(at));
                     until(&mut f, |s| {
-                        folder.join(&name).exists() && !s.services.working()
+                        folder.join(&name).exists()
+                            && !s.services.working()
+                            && s.arrivals.is_empty()
+                            && !s.pane().loading
                     });
+                    f.set(|s| s.pane_mut().select_only(last.clone()));
+                    until(&mut f, |s| place(s, &last).is_some());
                 }
                 let column = place(&f.rt.state, &top).unwrap();
                 let at = spot(&mut f, column);

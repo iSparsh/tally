@@ -554,7 +554,18 @@ pub fn commit_inline_edit(ui: &mut Ui) {
             )
         }
     };
+    let folder = match &operation {
+        Operation::Rename { path, .. } => path.parent(),
+        Operation::CreateDir { parent, .. } | Operation::CreateFile { parent, .. } => {
+            Some(parent.as_path())
+        }
+        _ => None,
+    }
+    .map(Path::to_path_buf);
     let id = ui.services.submit_operation(ui.id, operation);
+    if let Some(folder) = folder {
+        crate::arrivals::expect(ui, id, &[&folder]);
+    }
     track_job(ui, id, label);
 }
 

@@ -22,6 +22,7 @@ const ENCRYPTED: &str = "org.freedesktop.UDisks2.Encrypted";
 const SWAPSPACE: &str = "org.freedesktop.UDisks2.Swapspace";
 type Options = HashMap<&'static str, Value<'static>>;
 
+const WINDOWS_NAME_FSTYPES: &[&str] = &["vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"];
 const NETWORK_FSTYPES: &[&str] = &[
     "nfs",
     "nfs4",
@@ -908,6 +909,16 @@ pub fn is_local(path: &Path) -> bool {
         return canonical.starts_with("/home") || canonical.starts_with("/tmp");
     };
     mount_fstype(&text, &canonical).is_some_and(local_fstype)
+}
+
+pub(crate) fn takes_windows_names_only(folder: &Path) -> bool {
+    let (Ok(folder), Ok(text)) = (
+        folder.canonicalize(),
+        std::fs::read_to_string("/proc/self/mounts"),
+    ) else {
+        return false;
+    };
+    mount_fstype(&text, &folder).is_some_and(|fstype| WINDOWS_NAME_FSTYPES.contains(&fstype))
 }
 
 fn mount_fstype<'a>(mounts: &'a str, path: &Path) -> Option<&'a str> {
