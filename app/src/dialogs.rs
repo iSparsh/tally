@@ -36,6 +36,7 @@ const LABEL_WIDTH: f32 = 96.0;
 const MEASURING: &str = "Calculating…";
 const SUMMARY_NAMES: usize = 3;
 const OPEN_WITH_LIST: &str = "open-with-list";
+const OPEN_WITH_SEARCH: &str = "open-with-search";
 const OPEN_WITH_PAGE: usize = 8;
 
 fn close(s: &mut Ui) {
@@ -982,7 +983,7 @@ fn selection_properties(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         if totals.unmeasured > 0 {
             MEASURING.to_owned()
         } else {
-            format_size(totals.size)
+            totals.size_label()
         },
     );
     if pane.search.is_none()
@@ -1552,7 +1553,8 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         .on_change(|s: &mut Ui, _| s.open_with_selected = 0)
         .on_key(open_with_key)
         .on_submit(|s: &mut Ui, _| open_selected(s))
-        .build(k);
+        .build(k)
+        .key(OPEN_WITH_SEARCH);
 
     let mut rows = col()
         .key(OPEN_WITH_LIST)
@@ -1567,9 +1569,9 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             .key(app_row_key(app))
             .leading(app_icon_el(s, app.icon.as_deref()))
             .selected(index == selected)
-            .on_press({
-                let app = app.clone();
-                move |s: &mut Ui| launch_app(s, &app)
+            .on_press(move |s: &mut Ui, tx: &mut rune::Tx| {
+                s.open_with_selected = index;
+                tx.focus(OPEN_WITH_SEARCH, false);
             });
         if let Some(comment) = app.comment.as_ref().filter(|c| **c != app.name) {
             item = item.description(comment.clone());
@@ -1578,7 +1580,7 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             item = item
                 .trailing_accessory(text("Default").font(k.ty.text_xsmall).color(k.c.text_faint));
         }
-        rows = rows.child(item.build(k));
+        rows = rows.child(item.build(k).on_double_press(open_selected));
     }
     let list = if apps.is_empty() {
         let query = s.open_with_filter.text.trim();

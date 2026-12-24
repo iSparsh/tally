@@ -373,7 +373,10 @@ fn handle_event(
                     tally_core::search::SearchEvent::Progress { scanned } => {
                         search.scanned = scanned
                     }
-                    tally_core::search::SearchEvent::Done { scanned, .. } => {
+                    tally_core::search::SearchEvent::Done {
+                        scanned, capped, ..
+                    } => {
+                        search.capped = capped;
                         search.scanned = scanned;
                         search.done = true;
                         search.loading = false;

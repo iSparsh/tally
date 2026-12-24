@@ -1662,6 +1662,7 @@ impl Services {
                 event: SearchEvent::Done {
                     scanned: found.total_files,
                     elapsed: Duration::ZERO,
+                    capped: false,
                 },
             },
         );

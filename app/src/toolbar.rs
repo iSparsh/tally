@@ -611,11 +611,8 @@ fn search_progress(k: &Kit) -> El {
 }
 
 pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> El {
-    let crate::state::Totals {
-        count: selected,
-        size: selected_size,
-        ..
-    } = pane.selected_totals();
+    let totals = pane.selected_totals();
+    let selected = totals.count;
     let total = pane.shown.order.len();
     let matching = pane.search.is_some() || pane.filter.as_ref().is_some_and(|f| !f.is_empty());
     let noun = match (matching, total == 1) {
@@ -624,14 +621,16 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
         (false, true) => "item",
         (false, false) => "items",
     };
-    let mut status = format!("{total} {noun}");
+    let more = if pane.search.as_ref().is_some_and(|search| search.capped) {
+        "+"
+    } else {
+        ""
+    };
+    let mut status = format!("{total}{more} {noun}");
     if selected > 0 {
         status.push_str(&format!(" · {selected} selected"));
-        if selected_size > 0 {
-            status.push_str(&format!(
-                " · {}",
-                tally_core::entry::format_size(selected_size)
-            ));
+        if totals.size > 0 {
+            status.push_str(&format!(" · {}", totals.size_label()));
         }
     }
     if let Some((count, cut)) = crate::clipboard::summary() {

@@ -286,6 +286,13 @@ impl Entry {
         self.rare.as_ref()?.real_path.as_deref()
     }
 
+    pub fn place(&self) -> PathBuf {
+        match self.real_path() {
+            Some(path) => path.to_path_buf(),
+            None => self.path(),
+        }
+    }
+
     pub fn set_real_path(&mut self, path: Option<PathBuf>) {
         if path.is_some() || self.rare.is_some() {
             self.rare().real_path = path;
@@ -836,7 +843,9 @@ pub fn compare(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
         SortKey::Owner => natural_cmp(&a.owner(), &b.owner()),
         SortKey::Group => natural_cmp(&a.group(), &b.group()),
         SortKey::Permissions => natural_cmp(&a.permissions(), &b.permissions()),
-        SortKey::Location => natural_cmp(&a.path().to_string_lossy(), &b.path().to_string_lossy()),
+        SortKey::Location => {
+            natural_cmp(&a.place().to_string_lossy(), &b.place().to_string_lossy())
+        }
         SortKey::Items => a
             .folder_items()
             .unwrap_or(0)

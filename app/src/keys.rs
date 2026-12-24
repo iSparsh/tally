@@ -2176,6 +2176,12 @@ pub(crate) mod tests {
         f.set(|s| crate::actions::sort_by(s, modified));
         until(&mut f, |s| !s.pane().stale);
         assert_eq!(names(&f), ["f2", "f3", "f1"]);
+        f.rt.click("location");
+        f.frame();
+        assert_eq!(names(&f), ["f1", "f2", "f3"]);
+        f.rt.click("location");
+        f.frame();
+        assert_eq!(names(&f), ["f3", "f2", "f1"]);
         f.set(crate::actions::clear_search);
         assert_eq!(f.rt.state.pane().sort, before);
     }
@@ -2939,6 +2945,46 @@ pub(crate) mod tests {
         f.type_text("zzqq");
         f.frame();
         assert_eq!(search(&f), before);
+    }
+
+    #[test]
+    fn clicking_an_application_picks_it_and_a_second_click_opens_it() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let row = "app-app03.desktop";
+        open_with(&mut f, 6);
+        f.rt.click(row);
+        assert!(f.rt.state.dialog.is_some());
+        assert_eq!(f.rt.state.open_with_selected, 3);
+        f.rt.click(row);
+        f.frame();
+        assert!(f.rt.state.dialog.is_none());
+        open_with(&mut f, 6);
+        f.rt.click("app-app01.desktop");
+        f.frame();
+        f.press(Key::Down);
+        assert_eq!(f.rt.state.open_with_selected, 2);
+        f.press(Key::Enter);
+        assert!(f.rt.state.dialog.is_none());
+    }
+
+    #[test]
+    fn a_selection_with_an_unread_folder_shows_its_size_as_a_minimum() {
+        let mut f = Fixture::new(&[]);
+        std::fs::create_dir(f.path("folder")).unwrap();
+        std::fs::write(f.path("a.txt"), "x".repeat(10)).unwrap();
+        f.set(Ui::reload_current);
+        until(&mut f, |s| s.pane().entries.len() == 2);
+        f.set(|s| s.pane_mut().select_all());
+        assert_eq!(f.rt.state.pane().selected_totals().size_label(), "10 B+");
+        for entry in f.rt.state.pane().entries.iter() {
+            entry.set_folder(Some(5), Some(1));
+        }
+        f.set(|s| {
+            let paths = s.pane().selection.iter().collect::<Vec<_>>();
+            s.pane_mut().select_only(paths[0].clone());
+            s.pane_mut().select_all();
+        });
+        assert_eq!(f.rt.state.pane().selected_totals().size_label(), "15 B");
     }
 
     fn row_visible(f: &Fixture, key: &str) -> bool {

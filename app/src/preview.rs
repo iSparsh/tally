@@ -70,9 +70,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     if totals.count > 1 {
         let (stack, breakdown) = selection_face(s, pane, STACK_ICON);
         let mut summary = vec![breakdown];
-        let total = totals.size;
-        if total > 0 {
-            summary.push(format_size(total));
+        if totals.size > 0 {
+            summary.push(totals.size_label());
         }
         body = body.child(scroll_body(
             hero(

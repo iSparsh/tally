@@ -34,8 +34,14 @@ impl Default for SearchOptions {
 #[derive(Clone, Debug)]
 pub enum SearchEvent {
     Batch(Vec<Entry>),
-    Progress { scanned: usize },
-    Done { scanned: usize, elapsed: Duration },
+    Progress {
+        scanned: usize,
+    },
+    Done {
+        scanned: usize,
+        elapsed: Duration,
+        capped: bool,
+    },
     Failed(String),
 }
 
@@ -63,6 +69,7 @@ struct Scan<'a> {
     batch: Vec<Entry>,
     found: usize,
     loose: usize,
+    capped: bool,
 }
 
 impl Scan<'_> {
@@ -87,6 +94,7 @@ impl Scan<'_> {
         } else if self.loose < self.opts.max_results {
             self.loose += 1;
         } else {
+            self.capped = true;
             return false;
         }
         let mut entry = Entry::from_path(path, self.opts.list.follow_links);
@@ -96,7 +104,9 @@ impl Scan<'_> {
         if self.batch.len() >= 128 {
             self.flush();
         }
-        self.found >= self.opts.max_results
+        let full = self.found >= self.opts.max_results;
+        self.capped |= full;
+        full
     }
 
     fn flush(&mut self) {
@@ -112,6 +122,7 @@ impl Scan<'_> {
         let _ = self.events.send(SearchEvent::Done {
             scanned: self.scanned,
             elapsed: started.elapsed(),
+            capped: self.capped,
         });
     }
 
@@ -220,6 +231,7 @@ pub fn run(
         let _ = events.send(SearchEvent::Done {
             scanned: 0,
             elapsed: started.elapsed(),
+            capped: false,
         });
         return;
     }
@@ -232,6 +244,7 @@ pub fn run(
         batch: Vec::new(),
         found: 0,
         loose: 0,
+        capped: false,
     };
     if opts.respect_ignore {
         let mut skip = opts.skip.clone();
@@ -400,16 +413,22 @@ mod integration_tests {
             SearchControl::default(),
             tx,
         );
+        let mut whole = true;
         let names: Vec<_> = rx
             .iter()
             .filter_map(|event| match event {
                 SearchEvent::Batch(entries) => Some(entries),
+                SearchEvent::Done { capped, .. } => {
+                    whole = !capped;
+                    None
+                }
                 _ => None,
             })
             .flatten()
             .map(|e| e.name.to_string())
             .collect();
         assert_eq!(names.len(), 4);
+        assert!(!whole);
         assert!(names.iter().any(|name| name == "lock"));
     }
 

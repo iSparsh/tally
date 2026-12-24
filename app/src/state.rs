@@ -123,6 +123,7 @@ pub struct SearchView {
     pub loading: bool,
     pub interrupted: bool,
     pub sort: Option<(SortKey, bool)>,
+    pub capped: bool,
     pub kept: Option<Kept>,
 }
 
@@ -153,7 +154,15 @@ pub struct Totals {
     pub count: usize,
     pub folders: usize,
     pub unmeasured: usize,
+    pub partial: bool,
     pub size: u64,
+}
+
+impl Totals {
+    pub fn size_label(&self) -> String {
+        let more = if self.partial { "+" } else { "" };
+        format!("{}{more}", tally_core::entry::format_size(self.size))
+    }
 }
 
 type TotalsKey = (u64, usize, bool, usize);
@@ -1152,6 +1161,11 @@ impl Pane {
             totals.count += 1;
             totals.folders += usize::from(entry.is_dir_like());
             totals.unmeasured += usize::from(self.unmeasured(entry));
+            totals.partial |= entry.is_dir_like()
+                && (entry.folder_size().is_none()
+                    || entry
+                        .folder_items()
+                        .is_some_and(crate::browser::counting_stopped));
             totals.size += entry.measured_size();
         }
         *known = Some((key, totals));

@@ -175,7 +175,7 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
             }
         };
         let name = match sort.key {
-            SortKey::Location => natural_key(&entry.path().to_string_lossy()),
+            SortKey::Location => natural_key(&entry.place().to_string_lossy()),
             _ => natural_key(&entry.name),
         };
         Key {
@@ -195,10 +195,11 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
                     let (a, b) = (&entries[a.index as usize], &entries[b.index as usize]);
                     match sort.key {
                         SortKey::Location => a
-                            .path()
+                            .place()
                             .as_os_str()
                             .as_encoded_bytes()
-                            .cmp(b.path().as_os_str().as_encoded_bytes()),
+                            .cmp(b.place().as_os_str().as_encoded_bytes())
+                            .then_with(|| compare_names(a, b)),
                         _ => compare_names(a, b),
                     }
                 });
@@ -289,6 +290,10 @@ mod tests {
                         time,
                         i,
                     );
+                    entry.set_real_path(
+                        (random.below(2) > 0)
+                            .then(|| std::path::Path::new("/").join(random.name())),
+                    );
                     entry.accessed = time;
                     entry.uid = random.below(3) as u32;
                     entry.mode = random.below(8) as u32;
@@ -316,6 +321,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn location_follows_where_a_trashed_file_came_from() {
+        let entries = [("a", "/z/a"), ("b", "/y/b")].map(|(name, from)| {
+            let mut entry = Entry::from_archive(
+                std::path::Path::new("/t"),
+                &[],
+                name.into(),
+                false,
+                0,
+                None,
+                0,
+            );
+            entry.set_real_path(Some(from.into()));
+            entry
+        });
+        let sort = Sort {
+            key: SortKey::Location,
+            ..Sort::default()
+        };
+        assert_eq!(order(&entries, vec![0, 1], sort), [1, 0]);
     }
 
     #[test]

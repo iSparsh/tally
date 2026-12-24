@@ -1528,6 +1528,7 @@ pub fn run_search(ui: &mut Ui) {
     let sort = pane.search.as_ref().and_then(|search| search.sort);
     pane.search = Some(crate::state::SearchView {
         sort,
+        capped: false,
         scanned: 0,
         done: false,
         generation,

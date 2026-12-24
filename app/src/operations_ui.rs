@@ -212,10 +212,11 @@ fn running_progress(done: u64, total: u64) -> Option<(f32, u8)> {
 pub fn progress_bar_value(phase: JobPhase) -> Option<f32> {
     match phase {
         JobPhase::Running { fraction, .. } => Some(fraction),
-        JobPhase::Paused { fraction, .. } => fraction,
+        JobPhase::Paused { fraction, .. } => Some(fraction.unwrap_or(0.0)),
+        JobPhase::Queued => Some(0.0),
         JobPhase::Completed | JobPhase::Failed { .. } => Some(1.0),
         JobPhase::Cancelled => None,
-        JobPhase::Queued | JobPhase::Preparing | JobPhase::Finishing | JobPhase::Cancelling => None,
+        JobPhase::Preparing | JobPhase::Finishing | JobPhase::Cancelling => None,
     }
 }
 
@@ -892,6 +893,15 @@ mod tests {
         assert!(summary.contains("Finishing"), "{summary}");
         assert!(!summary.contains("100%"), "{summary}");
         assert!(!summary.contains("Done"), "{summary}");
+    }
+
+    #[test]
+    fn a_job_that_is_waiting_shows_a_still_bar() {
+        let mut job = running_job(0, 0, 0, 0);
+        job.queued = true;
+        assert_eq!(progress_bar_value(job_phase(&job, false)), Some(0.0));
+        job.paused = true;
+        assert_eq!(progress_bar_value(job_phase(&job, false)), Some(0.0));
     }
 
     #[test]

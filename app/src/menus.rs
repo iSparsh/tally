@@ -271,13 +271,12 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
         } else {
             None
         };
-        let mut item =
-            MenuItem::new(key.label())
-                .checked(checked)
-                .on_select_tx(move |s: &mut Ui, tx| {
-                    actions::sort_by(s, key);
-                    leave_display(s, tx);
-                });
+        let mut item = MenuItem::new(crate::browser::column_label(pane, key))
+            .checked(checked)
+            .on_select_tx(move |s: &mut Ui, tx| {
+                actions::sort_by(s, key);
+                leave_display(s, tx);
+            });
         if let Some(badge) = badge {
             item = item.badge(badge);
         }

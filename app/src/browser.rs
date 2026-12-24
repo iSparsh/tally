@@ -521,21 +521,16 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey], room:
     }
     if located {
         header = header.child(
-            row()
-                .key("location")
-                .grow(1.0)
-                .min_w(LOCATION_MIN_WIDTH)
-                .h_full()
-                .items_center()
-                .child(
-                    text(if pane.location.is_trash() {
-                        "Original Location"
-                    } else {
-                        "Location"
-                    })
-                    .font(k.ty.text_xsmall_medium)
-                    .color(k.c.text_muted),
-                ),
+            header_cell(
+                pane.id,
+                column_label(pane, SortKey::Location),
+                SortKey::Location,
+                pane.sorting(),
+                k,
+                true,
+            )
+            .key("location")
+            .min_w(LOCATION_MIN_WIDTH),
         );
     }
     header
@@ -548,6 +543,7 @@ fn shows_location(pane: &Pane) -> bool {
 pub fn column_label(pane: &Pane, key: SortKey) -> &'static str {
     match key {
         SortKey::Modified if pane.location.is_trash() => "Deleted",
+        SortKey::Location if pane.location.is_trash() => "Original Location",
         _ => key.label(),
     }
 }
@@ -881,8 +877,7 @@ fn list_row(
     }
     if located {
         let parent = entry
-            .real_path()
-            .unwrap_or(&entry.path())
+            .place()
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default();
@@ -1500,7 +1495,7 @@ fn or_more(items: u64) -> &'static str {
     if counting_stopped(items) { "+" } else { "" }
 }
 
-fn counting_stopped(items: u64) -> bool {
+pub fn counting_stopped(items: u64) -> bool {
     let config = crate::services::Services::global().config();
     items > 0 && items == config.views.folder_size_limit
 }
@@ -1551,8 +1546,7 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
         SortKey::Group => entry.group(),
         SortKey::Permissions => entry.permissions(),
         SortKey::Location => entry
-            .real_path()
-            .unwrap_or(&entry.path())
+            .place()
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default(),
