@@ -1186,8 +1186,10 @@ pub fn run_search(ui: &mut Ui) {
         ui.services.cancel_search(pane_id);
         let pane = ui.pane_mut();
         let interrupted = pane.search.is_some() && pane.loading;
+        pane.query = query.clone();
         pane.filter = (!query.is_empty()).then_some(query);
         pane.clear_search_state();
+        pane.retain_filter();
         if interrupted {
             ui.start_pane_listing(pane_id, &ui.services.config());
         }
@@ -1200,9 +1202,11 @@ pub fn run_search(ui: &mut Ui) {
     let config = ui.services.config();
     let filter = ui.chooser.as_ref().map(|chooser| chooser.filter.clone());
     let pane = ui.pane_mut();
+    pane.query = query.clone();
     if pane.search_backup.is_none() {
         pane.search_backup = Some((pane.entries.clone(), pane.shown.clone()));
     }
+    pane.clear_selection();
     pane.empty_entries();
     pane.filter = None;
     pane.generation += 1;
@@ -1256,6 +1260,27 @@ pub fn show_settings(ui: &mut Ui, tab: Option<usize>) {
     ui.settings = Some(state);
 }
 
+pub(crate) fn tree_id(path: &Path) -> String {
+    path.to_string_lossy().trim_start_matches('/').to_owned()
+}
+
+pub(crate) fn tree_path(id: &str) -> PathBuf {
+    Path::new("/").join(id.trim_start_matches('/'))
+}
+
+fn tree_ids(tree: &rune_kit::TreeModel<rune_kit::FileNode<()>>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut parents = vec![None];
+    while let Some(parent) = parents.pop() {
+        for id in tree.children(parent.as_deref()) {
+            let id = id.to_owned();
+            parents.push(Some(id.clone()));
+            out.push(id);
+        }
+    }
+    out
+}
+
 pub fn ensure_folder_tree(ui: &mut Ui) {
     if ui.folder_tree_ready || !ui.services.config().appearance.sidebar_tree {
         return;
@@ -1265,8 +1290,10 @@ pub fn ensure_folder_tree(ui: &mut Ui) {
         ui.id,
         move || folder_tree(&home),
         |ui, _, mut tree| {
-            let current = ui.pane().location.native_path();
-            if let Some(current) = current.map(|p| p.to_string_lossy().into_owned()) {
+            let current = ui.pane().location.native_path().map(tree_id);
+            if let Some(current) = current
+                && tree.contains(&current)
+            {
                 tree.expand_to(&current);
                 tree.select(&current);
             }
@@ -1276,12 +1303,49 @@ pub fn ensure_folder_tree(ui: &mut Ui) {
     );
 }
 
+pub fn refresh_folder_tree(ui: &mut Ui) {
+    if !ui.folder_tree_ready || !ui.services.config().appearance.sidebar_tree {
+        return;
+    }
+    let Some(home) = dirs::home_dir() else { return };
+    let old = &ui.folder_tree;
+    let expanded: Vec<String> = tree_ids(old)
+        .into_iter()
+        .filter(|id| old.is_expanded(id))
+        .collect();
+    let selected: Vec<String> = old.selected().map(str::to_owned).collect();
+    let cursor = old.cursor().map(str::to_owned);
+    let current = ui.pane().location.native_path().map(tree_id);
+    ui.services.offload(
+        ui.id,
+        move || folder_tree(&home),
+        move |ui, _, mut tree| {
+            for id in &expanded {
+                if tree.contains(id) {
+                    tree.set_expanded(id, true);
+                }
+            }
+            if let Some(current) = &current
+                && tree.contains(current)
+            {
+                tree.expand_to(current);
+            }
+            if let Some(id) = cursor.or_else(|| selected.first().cloned()).or(current)
+                && tree.contains(&id)
+            {
+                tree.select(&id);
+            }
+            ui.folder_tree = tree;
+        },
+    );
+}
+
 fn hidden(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
 }
 
 fn folder_tree(home: &Path) -> rune_kit::TreeModel<rune_kit::FileNode<()>> {
-    let mut paths: Vec<(String, ())> = vec![(home.to_string_lossy().into_owned(), ())];
+    let mut paths: Vec<(String, bool)> = vec![(home.to_string_lossy().into_owned(), true)];
     for entry in walkdir::WalkDir::new(home)
         .max_depth(FOLDER_TREE_DEPTH)
         .follow_links(false)
@@ -1291,9 +1355,9 @@ fn folder_tree(home: &Path) -> rune_kit::TreeModel<rune_kit::FileNode<()>> {
         .filter(|entry| entry.depth() > 0 && entry.file_type().is_dir())
         .take(FOLDER_TREE_LIMIT)
     {
-        paths.push((entry.path().to_string_lossy().into_owned(), ()));
+        paths.push((entry.path().to_string_lossy().into_owned(), true));
     }
-    rune_kit::FileTree::new().build(paths)
+    rune_kit::FileTree::new().build_paths(paths)
 }
 
 pub fn toggle_sidebar(ui: &mut Ui) {
@@ -2908,9 +2972,10 @@ pub fn spring_poll(s: &mut Ui, tx: &mut Tx) -> bool {
     };
     match target {
         SpringTarget::Folder(path, site) => {
-            if let crate::state::DropSite::Pane(id) = site
-                && let Some(index) = s.tab().panes.iter().position(|p| p.id == id)
-            {
+            if let crate::state::DropSite::Pane(id) = site {
+                let Some(index) = s.tab().panes.iter().position(|pane| pane.id == id) else {
+                    return true;
+                };
                 s.tab_mut().active = index;
             }
             if s.pane().location.transfer_destination().as_ref() != Some(&path) {

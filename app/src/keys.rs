@@ -614,6 +614,13 @@ fn typeahead(s: &mut Ui, text: &str) {
 
 fn grid_step(s: &Ui) -> isize {
     if s.pane().view == ViewMode::Grid {
+        let drawn = s
+            .pane()
+            .grid_columns
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if drawn > 0 {
+            return drawn as isize;
+        }
         let width = s.window_size[0]
             - if s.sidebar_open {
                 crate::view::sidebar_span(s)
@@ -892,7 +899,7 @@ pub(crate) mod tests {
         assert!(f.rt.state.context_menu.is_none());
         assert_pane_ring(&f, "closing the context menu");
         f.press(Key::Down);
-        assert_eq!(f.rt.state.pane().cursor, Some(f.path("b.txt")));
+        assert_eq!(f.rt.state.pane().cursor, Some(f.path("a.txt")));
     }
 
     #[test]

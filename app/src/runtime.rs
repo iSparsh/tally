@@ -105,6 +105,30 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         changed = true;
         handle_command(s, command, tx);
     }
+    let active_pane = s.pane().id;
+    if s.search_pane != Some(active_pane) {
+        s.search_pane = Some(active_pane);
+        let query = s.pane().query.clone();
+        let scope = if s.pane().search.is_some() {
+            tally_core::config::TypingMode::Search
+        } else if s.pane().filter.is_some() {
+            tally_core::config::TypingMode::Filter
+        } else {
+            s.services.config().general.typing
+        };
+        if s.search_scope != scope {
+            s.search_scope = scope;
+            changed = true;
+        }
+        if s.search_edit.text != query {
+            s.search_edit.replace_text(&query);
+            changed = true;
+        }
+        if !query.is_empty() && !s.search_open {
+            s.search_open = true;
+            changed = true;
+        }
+    }
     if let Some(request) = s.chooser_request
         && s.chooser.is_none()
     {
@@ -899,11 +923,24 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .or_else(|| args.as_str().map(|s| vec![s.to_owned()]))
                 .unwrap_or_default();
             let pane = s.pane_mut();
-            pane.select_paths(paths.iter().map(PathBuf::from));
-            pane.cursor = paths.first().map(PathBuf::from);
+            let visible: Vec<PathBuf> = paths
+                .iter()
+                .map(PathBuf::from)
+                .filter(|path| {
+                    pane.entries
+                        .position(path)
+                        .is_some_and(|index| pane.shown.row_of(index).is_some())
+                })
+                .collect();
+            pane.selection = crate::selection::Selection::on(&pane.entries);
+            for path in &visible {
+                pane.selection.insert(path.clone());
+            }
+            pane.cursor = visible.first().cloned();
             pane.anchor = pane.cursor.clone();
+            let selected = pane.selection.len();
             s.update_window_info();
-            Ok(serde_json::json!({ "selected": paths.len() }))
+            Ok(serde_json::json!({ "selected": selected }))
         }
         "open" => {
             let path = args

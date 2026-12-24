@@ -990,6 +990,8 @@ fn grid(
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
         .map_or(900.0, |s| s[0]);
     let layout = grid_layout(width, grid_icon_size(s, config));
+    pane.grid_columns
+        .store(layout.columns, std::sync::atomic::Ordering::Relaxed);
     let columns = layout.columns;
     let grid_rows = Arc::new(GridRows::new(pane, columns));
     let grouped = pane.shown.headers() > 0;

@@ -161,7 +161,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         )
         .row(TreeItem::file)
         .on_select(|s: &mut Ui, id, tx| {
-            s.navigate(Location::local(std::path::PathBuf::from(id)));
+            s.navigate(Location::local(crate::actions::tree_path(id)));
             tx.blur();
         })
         .build(s, k)

@@ -882,8 +882,19 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
                         for entry in &mut entries {
                             entry.inode += inode_epoch * 100;
                         }
-                        let target = entries[pick % entries.len()].path();
-                        pane.pending_selection = vec![target.clone()];
+                        let needle = pane.filter.as_ref().map(|f| f.to_lowercase());
+                        let matching: Vec<_> = entries
+                            .iter()
+                            .filter(|entry| {
+                                needle
+                                    .as_ref()
+                                    .is_none_or(|needle| entry.name.to_lowercase().contains(needle))
+                            })
+                            .map(|entry| entry.path())
+                            .collect();
+                        let target =
+                            (!matching.is_empty()).then(|| matching[pick % matching.len()].clone());
+                        pane.pending_selection = target.iter().cloned().collect();
                         pane.apply_listing(
                             Listing {
                                 location: loc.clone(),
@@ -894,9 +905,15 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
                             &config,
                         );
                         prop_assert!(pane.pending_selection.is_empty());
-                        prop_assert_eq!(pane.cursor.as_ref(), Some(&target));
-                        prop_assert_eq!(pane.anchor.as_ref(), Some(&target));
-                        prop_assert!(pane.selection.contains(&target));
+                        if let Some(target) = target {
+                            prop_assert_eq!(pane.cursor.as_ref(), Some(&target));
+                            prop_assert_eq!(pane.anchor.as_ref(), Some(&target));
+                            prop_assert!(pane.selection.contains(&target));
+                        } else {
+                            prop_assert!(pane.cursor.is_none());
+                            prop_assert!(pane.anchor.is_none());
+                            prop_assert!(pane.selection.is_empty());
+                        }
                     }
                 }
                 assert_pane_invariants(&pane, step);

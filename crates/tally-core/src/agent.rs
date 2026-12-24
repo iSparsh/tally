@@ -64,6 +64,7 @@ impl WindowDef {
             });
         }
         for tab in &mut self.tabs {
+            tab.panes.truncate(2);
             if tab.panes.is_empty() {
                 tab.panes.push(PaneDef {
                     location: "~".into(),

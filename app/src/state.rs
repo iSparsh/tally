@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
@@ -28,6 +29,11 @@ use crate::thumbs::Thumbs;
 
 const FALLBACK_NAME_MAX: usize = 255;
 const IN_PLACE: usize = 1000;
+const COLUMN_ID_TAG: u64 = 1 << 63;
+
+fn column_id() -> u64 {
+    COLUMN_ID_TAG | next_id()
+}
 
 #[derive(Clone, Debug)]
 pub struct StatusNote {
@@ -176,9 +182,11 @@ pub struct Pane {
     pub folder_sizes: HashMap<PathBuf, (Option<u64>, Option<u64>)>,
     pub pending_selection: Vec<PathBuf>,
     pub archive_password: Option<String>,
+    pub query: String,
     pub miller_scroll_end: bool,
     pub miller_active: usize,
     pub miller_pending: Option<(PathBuf, Instant)>,
+    pub grid_columns: AtomicUsize,
 }
 
 impl Pane {
@@ -217,9 +225,11 @@ impl Pane {
             folder_sizes: HashMap::new(),
             pending_selection: Vec::new(),
             archive_password: None,
+            query: String::new(),
             miller_scroll_end: false,
             miller_active: 0,
             miller_pending: None,
+            grid_columns: AtomicUsize::new(0),
         };
         pane.rebuild_rows();
         pane
@@ -260,9 +270,15 @@ impl Pane {
             folder_sizes: Default::default(),
             pending_selection: Vec::new(),
             archive_password: self.archive_password.clone(),
+            query: if self.filter.is_some() {
+                self.query.clone()
+            } else {
+                String::new()
+            },
             miller_scroll_end: self.miller_scroll_end,
             miller_active: self.miller_active,
             miller_pending: None,
+            grid_columns: AtomicUsize::new(0),
         }
     }
 
@@ -352,7 +368,7 @@ impl Pane {
                     .push(self.current_column(config, self.cursor.clone()));
                 continue;
             }
-            let id = next_id();
+            let id = column_id();
             let kept = old.iter().find(|c| &c.location == location);
             self.miller.push(MillerColumn {
                 id,
@@ -400,7 +416,7 @@ impl Pane {
         self.miller.truncate(self.miller_active + 1);
         self.miller_pending = None;
         let location = Location::local(path?);
-        let id = next_id();
+        let id = column_id();
         self.miller.push(MillerColumn {
             id,
             location: location.clone(),
@@ -567,6 +583,7 @@ impl Pane {
         self.pending_selection.clear();
         self.folder_sizes.clear();
         self.filter = None;
+        self.query.clear();
         self.loading = true;
     }
 
@@ -703,6 +720,7 @@ impl Pane {
         {
             self.selection.insert(cursor);
         }
+        self.retain_shown();
         if self.view == ViewMode::Miller {
             let column = self.current_column(config, self.cursor.clone());
             match self.miller.get_mut(self.miller_active) {
@@ -732,6 +750,7 @@ impl Pane {
                 None => self.clear_selection(),
             }
         }
+        self.retain_shown();
     }
 
     fn sync_column(&mut self) {
@@ -768,11 +787,6 @@ impl Pane {
         }
     }
 
-    pub fn select_paths(&mut self, paths: impl Iterator<Item = PathBuf>) {
-        self.selection = Selection::on(&self.entries);
-        paths.for_each(|path| self.selection.insert(path));
-    }
-
     pub fn reorder(&mut self) {
         if self.entries.len() <= IN_PLACE {
             self.rebuild_rows();
@@ -785,7 +799,89 @@ impl Pane {
         discard(std::mem::replace(&mut self.shown, Arc::new(shown)));
         self.stale = false;
         self.arranging = None;
+        self.retain_visible(|_| true);
         self.sync_column();
+    }
+
+    fn retain_visible(&mut self, visible: impl Fn(&Entry) -> bool) {
+        let ordered: Vec<usize> = self
+            .shown
+            .order
+            .iter()
+            .copied()
+            .filter(|&index| self.entries.get(index).is_some_and(&visible))
+            .collect();
+        let allowed: HashSet<usize> = ordered.iter().copied().collect();
+        let mut next = Selection::on(&self.entries);
+        if !self.selection.is_empty() {
+            let previous = std::mem::replace(&mut self.selection, Selection::on(&self.entries));
+            if previous.based_on(&self.entries) {
+                for index in previous.indices() {
+                    if allowed.contains(&index) {
+                        next.mark(index);
+                    }
+                }
+            } else {
+                for path in previous.iter() {
+                    if let Some(index) = self.entries.position(&path)
+                        && allowed.contains(&index)
+                    {
+                        next.mark(index);
+                    }
+                }
+            }
+            if previous.len() > IN_PLACE {
+                discard(previous);
+            }
+        }
+        self.selection = next;
+        let in_visible = |pane: &Pane, path: &PathBuf| {
+            pane.entries
+                .position(path)
+                .is_some_and(|index| allowed.contains(&index))
+        };
+        let cursor_hidden = self
+            .cursor
+            .as_ref()
+            .is_some_and(|path| !in_visible(self, path));
+        if cursor_hidden {
+            let replacement = ordered
+                .iter()
+                .filter_map(|&index| self.entries.get(index))
+                .map(Entry::path)
+                .find(|path| self.selection.contains(path))
+                .or_else(|| {
+                    ordered
+                        .first()
+                        .and_then(|&index| self.entries.get(index))
+                        .map(Entry::path)
+                });
+            self.cursor = replacement.clone();
+            self.anchor = replacement;
+            if self.selection.is_empty()
+                && let Some(cursor) = self.cursor.clone()
+            {
+                self.selection.insert(cursor);
+            }
+        } else if self
+            .anchor
+            .as_ref()
+            .is_some_and(|path| !in_visible(self, path))
+        {
+            self.anchor = self.cursor.clone();
+        }
+    }
+
+    fn retain_shown(&mut self) {
+        self.retain_visible(|_| true);
+    }
+
+    pub fn retain_filter(&mut self) {
+        let Some(filter) = self.filter.clone() else {
+            return;
+        };
+        let needle = filter.to_lowercase();
+        self.retain_visible(|entry| entry.name.to_lowercase().contains(&needle));
     }
 
     #[cfg(test)]
@@ -921,13 +1017,16 @@ impl Pane {
     }
 
     pub fn move_cursor(&mut self, delta: isize, how: CursorMove) {
+        let last = self.shown.order.len().saturating_sub(1);
         let current = self
             .cursor
             .as_ref()
-            .and_then(|path| self.visible_place(path))
-            .unwrap_or(0);
-        let last = self.shown.order.len().saturating_sub(1);
-        let next = current.saturating_add_signed(delta).min(last);
+            .and_then(|path| self.visible_place(path));
+        let next = match current {
+            Some(current) => current.saturating_add_signed(delta).min(last),
+            None if delta >= isize::MAX / 4 => last,
+            None => 0,
+        };
         let Some(path) = self.nth_visible(next).map(|i| self.entries[i].path()) else {
             return;
         };
@@ -1015,6 +1114,7 @@ impl Pane {
         if !self.shown.follows(&self.how()) {
             self.rebuild_rows();
         }
+        self.retain_shown();
     }
 
     pub fn clear_selection(&mut self) {
@@ -1531,6 +1631,7 @@ pub struct Ui {
     pub location_suggestion: Option<String>,
     pub location_suggest_query: Option<String>,
     pub search_edit: TextEdit,
+    pub search_pane: Option<u64>,
     pub search_open: bool,
     pub search_scope: tally_core::config::TypingMode,
     pub palette: Option<crate::palette::PaletteState>,
@@ -1669,15 +1770,22 @@ impl Ui {
             sidebar_open: !chooser_mode
                 && config.appearance.show_sidebar
                 && config.appearance.window_width >= crate::view::NARROW_WIDTH,
-            sidebar_width: config.appearance.sidebar_width,
+            sidebar_width: config
+                .appearance
+                .sidebar_width
+                .clamp(crate::view::SIDEBAR_MIN, crate::view::SIDEBAR_MAX),
             scale_seen: 1.0,
             preview_open: !chooser_mode && config.appearance.show_preview,
-            preview_width: config.appearance.preview_width,
+            preview_width: config.appearance.preview_width.clamp(
+                crate::view::PREVIEW_MIN_WIDTH,
+                crate::view::PREVIEW_MAX_WIDTH,
+            ),
             location_edit: None,
             location_suggestions: Vec::new(),
             location_suggestion: None,
             location_suggest_query: None,
             search_edit: TextEdit::new(""),
+            search_pane: None,
             search_open: false,
             search_scope: config.general.typing,
             palette: None,
@@ -1808,6 +1916,7 @@ impl Ui {
                     if pane.search.is_some() {
                         self.services.cancel_search(pane.id);
                         pane.clear_search_state();
+                        pane.query.clear();
                     }
                 }
             }
@@ -2420,7 +2529,7 @@ impl Ui {
             let mut tab = Tab {
                 panes,
                 active: tab_def.active_pane,
-                split_ratio: tab_def.split.unwrap_or(0.5),
+                split_ratio: tab_def.split.unwrap_or(0.5).clamp(0.2, 0.8),
             };
             tab.active = tab.active.min(tab.panes.len() - 1);
             tabs.push(tab);
@@ -2428,8 +2537,19 @@ impl Ui {
         if tabs.is_empty() {
             return;
         }
+        for tab in &self.tabs {
+            for pane in &tab.panes {
+                self.services.leave_pane(pane);
+            }
+        }
         self.tabs = tabs;
         self.active_tab = def.active_tab.min(self.tabs.len() - 1);
+        self.inline_edit = None;
+        self.context_menu = None;
+        self.marquee = None;
+        self.spring = None;
+        self.dragging.clear();
+        self.pending_select = None;
         if let Some(title) = def.title.clone() {
             self.title_override = Some(title);
         }
@@ -2437,13 +2557,16 @@ impl Ui {
             self.sidebar_open = open;
         }
         if let Some(width) = def.sidebar_width {
-            self.sidebar_width = width;
+            self.sidebar_width = width.clamp(crate::view::SIDEBAR_MIN, crate::view::SIDEBAR_MAX);
         }
         if let Some(open) = def.show_preview {
             self.preview_open = open;
         }
         if let Some(width) = def.preview_width {
-            self.preview_width = width;
+            self.preview_width = width.clamp(
+                crate::view::PREVIEW_MIN_WIDTH,
+                crate::view::PREVIEW_MAX_WIDTH,
+            );
         }
         self.start_listing();
         self.update_window_info();
