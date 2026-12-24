@@ -14,7 +14,7 @@ use tally_core::operations::ConflictChoice;
 use tally_core::xdg::AppEntry;
 
 use crate::actions;
-use crate::state::{Dialog as DialogState, Ui, stray};
+use crate::state::{Dialog as DialogState, RenameProblem, Ui, stray};
 
 const WIDTH_NARROW: f32 = 400.0;
 const WIDTH_WIDE: f32 = 520.0;
@@ -30,6 +30,7 @@ const PROMPT_MAX_HEIGHT: f32 = 180.0;
 const ERROR_ITEMS_MAX_HEIGHT: f32 = 148.0;
 const COPIED_DURATION_SECS: f64 = 2.5;
 const LABEL_WIDTH: f32 = 96.0;
+const MEASURING: &str = "Calculating…";
 const SUMMARY_NAMES: usize = 3;
 const OPEN_WITH_LIST: &str = "open-with-list";
 const OPEN_WITH_PAGE: usize = 8;
@@ -154,6 +155,14 @@ fn muted_text(k: &Kit, value: impl Into<String>) -> El {
         .max_lines(3)
 }
 
+fn checked(k: &Kit, label: &str, problem: Option<&str>, control: El) -> El {
+    rune_kit::Field::new()
+        .label(label)
+        .error_opt(problem)
+        .control(control)
+        .build(k)
+}
+
 fn labeled(k: &Kit, label: &str, child: El) -> El {
     col()
         .w_full()
@@ -254,7 +263,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 ))
                 .build(k, layer);
         }
-        DialogState::Properties { entry, info } => properties(s, k, layer, entry, info.as_ref()),
+        DialogState::Properties {
+            entry,
+            info,
+            measured,
+        } => properties(s, k, layer, entry, info.as_ref(), *measured),
+        DialogState::SelectionProperties => selection_properties(s, k, layer),
         DialogState::Conflict {
             conflict,
             apply_to_all,
@@ -821,33 +835,18 @@ fn properties(
     layer: &mut Vec<El>,
     entry: &tally_core::Entry,
     info: Option<&tally_core::thumbnails::MediaInfo>,
+    measured: bool,
 ) {
     let config = s.services.config();
     let time = |t| format_time(t, config.views.date_format, config.views.time_format);
-    let pending = || "Calculating…".to_string();
+    let pending = || if measured { "Unknown" } else { MEASURING }.to_owned();
 
-    let header = row()
-        .w_full()
-        .gap(GAP)
-        .items_center()
-        .child(crate::browser::entry_icon(s, entry, HEADER_ICON, false))
-        .child(
-            col()
-                .grow(1.0)
-                .gap(GAP_LABEL)
-                .child(
-                    text(entry.name.clone())
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .truncate_middle(),
-                )
-                .child(
-                    text(entry.known_type_label().unwrap_or_default())
-                        .font(k.ty.text_small)
-                        .color(k.c.text_muted)
-                        .truncate(),
-                ),
-        );
+    let header = properties_header(
+        k,
+        crate::browser::entry_icon(s, entry, HEADER_ICON, false),
+        &entry.name,
+        entry.known_type_label().unwrap_or_default(),
+    );
 
     let mut general = list().item(
         "Size",
@@ -880,9 +879,9 @@ fn properties(
             general = general.item("Codec", codec.clone());
         }
     }
-    general = general.item_mono("Location", entry.path().display().to_string());
+    general = general.item_el("Location", path_value(k, &entry.path()));
     if let Some(target) = &entry.link_target() {
-        general = general.item_mono("Link target", target.display().to_string());
+        general = general.item_el("Link target", path_value(k, target));
     }
 
     let dates = list()
@@ -907,7 +906,75 @@ fn properties(
         .child(dates.build(k))
         .child(divider(k))
         .child(access.build(k));
+    properties_dialog(k, layer, content);
+}
 
+fn selection_properties(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
+    let pane = s.pane();
+    let totals = pane.selected_totals();
+    let (stack, breakdown) = crate::preview::selection_face(s, pane, HEADER_ICON);
+    let mut general = list().item(
+        "Size",
+        if totals.unmeasured > 0 {
+            MEASURING.to_owned()
+        } else {
+            format_size(totals.size)
+        },
+    );
+    if pane.search.is_none()
+        && let Some(folder) = pane.location.native_path()
+    {
+        general = general.item_el("Location", path_value(k, folder));
+    }
+    let content = col()
+        .w_full()
+        .gap(SECTION_GAP)
+        .child(properties_header(
+            k,
+            stack,
+            &format!("{} items selected", totals.count),
+            breakdown,
+        ))
+        .child(divider(k))
+        .child(general.build(k));
+    properties_dialog(k, layer, content);
+}
+
+fn properties_header(k: &Kit, icon: El, name: &str, kind: String) -> El {
+    row().w_full().gap(GAP).items_center().child(icon).child(
+        col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(GAP_LABEL)
+            .child(
+                text(name.to_owned())
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .w_full()
+                    .truncate_middle(),
+            )
+            .child(
+                text(kind)
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .truncate(),
+            ),
+    )
+}
+
+fn path_value(k: &Kit, path: &std::path::Path) -> El {
+    text(path.display().to_string())
+        .font(k.ty.mono)
+        .color(k.c.text_base)
+        .wrap()
+        .wrap_anywhere()
+        .w_full()
+        .selectable(true)
+}
+
+fn properties_dialog(k: &Kit, layer: &mut Vec<El>, content: El) {
     base("properties", "Properties", WIDTH_WIDE)
         .body_scrollable(true)
         .child(content)
@@ -1022,18 +1089,27 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         replace,
         regex,
         keep_ext,
+        problem,
     }) = &s.dialog
     else {
         return;
     };
+    let (find_problem, replace_problem) = match problem {
+        Some(RenameProblem::Find(why)) => (Some(why.as_str()), None),
+        Some(RenameProblem::Replace(why)) => (None, Some(why.as_str())),
+        None => (None, None),
+    };
     let content = body()
-        .child(labeled(
+        .child(checked(
             k,
             "Find",
+            find_problem,
             TextInput::new(find)
                 .width(None)
                 .label("Find")
                 .autofocus()
+                .invalid(find_problem.is_some())
+                .on_change(|s: &mut Ui, _| forget_rename_problem(s))
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::BatchRename { find, .. }) => find,
                     _ => stray(&mut s.stray),
@@ -1041,12 +1117,15 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .on_submit(|s: &mut Ui, _| actions::confirm_batch_rename(s))
                 .build(k),
         ))
-        .child(labeled(
+        .child(checked(
             k,
             "Replace with",
+            replace_problem,
             TextInput::new(replace)
                 .width(None)
                 .label("Replace with")
+                .invalid(replace_problem.is_some())
+                .on_change(|s: &mut Ui, _| forget_rename_problem(s))
                 .on_edit(|s: &mut Ui| match s.dialog.as_mut() {
                     Some(DialogState::BatchRename { replace, .. }) => replace,
                     _ => stray(&mut s.stray),
@@ -1065,6 +1144,7 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                             if let Some(DialogState::BatchRename { regex, .. }) = &mut s.dialog {
                                 *regex = !*regex;
                             }
+                            forget_rename_problem(s);
                         })
                         .build(k),
                 )
@@ -1076,6 +1156,7 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                             if let Some(DialogState::BatchRename { keep_ext, .. }) = &mut s.dialog {
                                 *keep_ext = !*keep_ext;
                             }
+                            forget_rename_problem(s);
                         })
                         .build(k),
                 ),
@@ -1091,6 +1172,12 @@ fn batch_rename(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             actions::confirm_batch_rename,
         ))
         .build(k, layer);
+}
+
+fn forget_rename_problem(s: &mut Ui) {
+    if let Some(DialogState::BatchRename { problem, .. }) = &mut s.dialog {
+        *problem = None;
+    }
 }
 
 fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
@@ -1433,7 +1520,7 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         col()
             .key("open-with-empty")
             .w_full()
-            .h(LIST_MAX_HEIGHT / 2.0)
+            .h((LIST_MAX_HEIGHT / 2.0).max(s.open_with_height))
             .items_center()
             .justify_center()
             .child(body_text(k, title).live_region(rune::LiveRegion::Polite))
@@ -1442,6 +1529,10 @@ fn open_with(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             stick_bottom: false,
         })
         .max_h(LIST_MAX_HEIGHT)
+        .min_h(s.open_with_height)
+        .on_layout(|s: &mut Ui, rect| {
+            s.open_with_height = s.open_with_height.max(rect[3].min(LIST_MAX_HEIGHT));
+        })
     };
 
     let primary = action_button(

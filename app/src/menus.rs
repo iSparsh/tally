@@ -981,7 +981,8 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     }),
                 );
             if let Some(entry) = entry.as_ref() {
-                let executable = !is_dir && entry.mode & 0o111 != 0;
+                let executable =
+                    !is_dir && entry.link_problem().is_none() && entry.mode & 0o111 != 0;
                 if executable {
                     menu = menu
                         .separator()
@@ -1092,32 +1093,41 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 );
         }
     } else {
-        menu = menu
-            .item(
-                menu_item(k, icons_on, "New Folder")
-                    .command_shortcut(s, "new-folder")
-                    .on_select(|s: &mut Ui| {
-                        s.context_menu = None;
-                        actions::new_folder(s);
-                    }),
-            )
-            .item(
-                menu_item(k, icons_on, "New File")
-                    .command_shortcut(s, "new-file")
-                    .on_select(|s: &mut Ui| {
-                        s.context_menu = None;
-                        actions::new_file(s);
-                    }),
-            )
-            .item(
+        let native = s.pane().location.is_native();
+        let pastes = s.pane().location.transfer_destination().is_some();
+        if native {
+            menu = menu
+                .item(
+                    menu_item(k, icons_on, "New Folder")
+                        .command_shortcut(s, "new-folder")
+                        .on_select(|s: &mut Ui| {
+                            s.context_menu = None;
+                            actions::new_folder(s);
+                        }),
+                )
+                .item(
+                    menu_item(k, icons_on, "New File")
+                        .command_shortcut(s, "new-file")
+                        .on_select(|s: &mut Ui| {
+                            s.context_menu = None;
+                            actions::new_file(s);
+                        }),
+                );
+        }
+        if pastes {
+            menu = menu.item(
                 menu_item(k, icons_on, "Paste")
                     .command_shortcut(s, "paste")
                     .on_select_tx(|s: &mut Ui, tx| {
                         crate::clipboard::paste(s, tx);
                         s.context_menu = None;
                     }),
-            )
-            .separator()
+            );
+        }
+        if native || pastes {
+            menu = menu.separator();
+        }
+        menu = menu
             .item(
                 menu_item(k, icons_on, "Select All")
                     .command_shortcut(s, "select-all")
@@ -1199,8 +1209,9 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         s.context_menu = None;
                     }),
             )
-            .separator()
-            .item(
+            .separator();
+        if native {
+            menu = menu.item(
                 menu_item(k, icons_on, "Open Terminal Here")
                     .command_shortcut(s, "open-terminal")
                     .on_select(|s: &mut Ui| {
@@ -1210,7 +1221,9 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         }
                         s.context_menu = None;
                     }),
-            )
+            );
+        }
+        menu = menu
             .item(menu_item(k, icons_on, "Scripts…").on_select(|s: &mut Ui| {
                 actions::open_scripts_dialog(s);
                 s.context_menu = None;

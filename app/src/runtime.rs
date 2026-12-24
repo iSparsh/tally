@@ -82,6 +82,14 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         handle_event(s, event, tx, &mut sizes);
     }
     if !sizes.is_empty() {
+        if let Some(Dialog::Properties {
+            entry, measured, ..
+        }) = &mut s.dialog
+            && let Some(&(size, items)) = sizes.get(&entry.path())
+        {
+            entry.set_folder(size, items);
+            *measured = true;
+        }
         for pane in s.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
             let mut updated = false;
             for (path, &(size, items)) in &sizes {
@@ -256,6 +264,7 @@ fn handle_event(
                     }
                     p.apply_listing(listing, reply, &config);
                 }
+                s.remember_arrival(pane);
                 if let Some(p) = s.find_pane(pane)
                     && let (Location::Archive(a), Some(error)) = (&p.location, &p.error)
                     && s.dialog.is_none()
@@ -439,7 +448,9 @@ fn handle_event(
             crate::glance::on_picture(s, &path, result);
         }
         crate::services::Event::Media { path, info } => {
-            if let Some(Dialog::Properties { entry, info: slot }) = &mut s.dialog
+            if let Some(Dialog::Properties {
+                entry, info: slot, ..
+            }) = &mut s.dialog
                 && entry.path() == path
             {
                 *slot = Some(info);

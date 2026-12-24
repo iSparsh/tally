@@ -23,8 +23,8 @@ const FOLDER_TREE_LIMIT: usize = 900;
 const NOTICE_PATHS_SHOWN: usize = 3;
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
 use crate::state::{
-    Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive, SavePlan,
-    SpringTarget, Ui, plan_save,
+    Dialog, FocusArea, Glance, GlanceContent, InlineEdit, InlineKind, PendingArchive,
+    RenameProblem, SavePlan, SpringTarget, Ui, plan_save,
 };
 
 pub fn selected_paths(ui: &Ui) -> Vec<PathBuf> {
@@ -452,7 +452,7 @@ pub fn command_allowed(ui: &Ui, id: &str) -> bool {
         "paste" => pane.location.transfer_destination(),
         _ => pane.location.native_path().map(Path::to_path_buf),
     };
-    folder.is_none_or(|folder| can_write_into(&folder))
+    folder.map_or(id == "rename", |folder| can_write_into(&folder))
 }
 
 pub fn start_rename(ui: &mut Ui) {
@@ -469,6 +469,7 @@ pub fn start_rename(ui: &mut Ui) {
             replace: TextEdit::new(""),
             regex: false,
             keep_ext: true,
+            problem: None,
         });
         return;
     }
@@ -1588,6 +1589,7 @@ pub fn confirm_batch_rename(ui: &mut Ui) {
         replace,
         regex,
         keep_ext,
+        ..
     }) = &ui.dialog
     else {
         return;
@@ -1597,13 +1599,12 @@ pub fn confirm_batch_rename(ui: &mut Ui) {
     let regex_mode = *regex;
     let keep_ext = *keep_ext;
     let selected = ui.pane().selection.clone();
-    ui.dialog = None;
+    let asked = (find.clone(), replace.clone(), regex_mode, keep_ext);
     ui.services.offload(
         ui.id,
         move || {
             let pattern = regex_mode.then(|| regex::Regex::new(&find)).transpose();
-            let pattern =
-                pattern.map_err(|e| ("Invalid regular expression", None, e.to_string()))?;
+            let pattern = pattern.map_err(|e| RenameProblem::Find(pattern_problem(&e)))?;
             let rename = |stem: &str| match &pattern {
                 Some(pattern) => pattern.replace_all(stem, replace.as_str()).into_owned(),
                 None if find.is_empty() => stem.to_owned(),
@@ -1611,23 +1612,52 @@ pub fn confirm_batch_rename(ui: &mut Ui) {
             };
             renamed_pairs(selected.iter(), keep_ext, rename)
         },
-        |ui, _, pairs| match pairs {
-            Ok(pairs) if pairs.is_empty() => {}
-            Ok(pairs) => {
+        move |ui, _, pairs| {
+            let Some(Dialog::BatchRename {
+                find,
+                replace,
+                regex,
+                keep_ext,
+                problem,
+            }) = &mut ui.dialog
+            else {
+                return;
+            };
+            let (asked_find, asked_replace, asked_regex, asked_ext) = &asked;
+            if find.text != *asked_find
+                || replace.text != *asked_replace
+                || regex != asked_regex
+                || keep_ext != asked_ext
+            {
+                return;
+            }
+            let pairs = match pairs {
+                Ok(pairs) => pairs,
+                Err(found) => {
+                    *problem = Some(found);
+                    return;
+                }
+            };
+            ui.dialog = None;
+            if !pairs.is_empty() {
                 let id = ui
                     .services
                     .submit_operation(ui.id, Operation::BatchRename { pairs });
                 track_job(ui, id, "Batch Rename");
             }
-            Err((title, Some(path), e)) => {
-                error_for_path(ui, title, &path, e, Some("Batch Rename"))
-            }
-            Err((title, None, e)) => error_with_location(ui, title, e, Some("Batch Rename")),
         },
     );
 }
 
-type RenameProblem = (&'static str, Option<PathBuf>, String);
+fn pattern_problem(error: &regex::Error) -> String {
+    let text = error.to_string();
+    let last = text.lines().last().unwrap_or_default();
+    let reason = last.strip_prefix("error: ").unwrap_or(last);
+    let mut letters = reason.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
+}
 
 fn renamed_pairs(
     paths: impl Iterator<Item = PathBuf>,
@@ -1647,7 +1677,11 @@ fn renamed_pairs(
         let new_name = format!("{}{ext}", rename(stem));
         let new_name = match tally_core::operations::valid_name(&new_name) {
             Ok(name) => name,
-            Err(e) => return Err(("Invalid file name", Some(path.clone()), e.to_string())),
+            Err(e) => {
+                return Err(RenameProblem::Replace(format!(
+                    "\u{201c}{name}\u{201d} cannot be renamed: {e}"
+                )));
+            }
         };
         if new_name != name
             && let Some(parent) = path.parent()
@@ -1659,6 +1693,11 @@ fn renamed_pairs(
 }
 
 pub fn open_properties(ui: &mut Ui, path: PathBuf) {
+    if ui.pane().selection.len() > 1 && ui.pane().selection.contains(&path) {
+        ui.dialog = Some(Dialog::SelectionProperties);
+        measure_selection(ui);
+        return;
+    }
     let known = ui.pane().entry(&path).filter(|e| e.has_details()).cloned();
     if let Some(entry) = known {
         return show_properties(ui, entry);
@@ -1686,10 +1725,43 @@ fn show_properties(ui: &mut Ui, entry: tally_core::Entry) {
         );
         return;
     }
-    if !entry.is_dir_like() {
+    let mut measured = true;
+    if entry.is_dir_like() {
+        let path = entry.path();
+        measured = entry.folder_size().is_some() || !path.is_absolute();
+        if !measured {
+            let limit = ui.services.config().views.folder_size_limit;
+            ui.services
+                .request_folder_size(ui.id, ui.pane().id, path, limit);
+        }
+    } else {
         ui.services.request_media_info(ui.id, entry.path());
     }
-    ui.dialog = Some(Dialog::Properties { entry, info: None });
+    ui.dialog = Some(Dialog::Properties {
+        entry,
+        info: None,
+        measured,
+    });
+}
+
+fn measure_selection(ui: &mut Ui) {
+    let pane = ui.pane();
+    if pane.selected_totals().unmeasured == 0 {
+        return;
+    }
+    let (services, window, id) = (ui.services.clone(), ui.id, pane.id);
+    let (entries, selection) = (pane.entries.clone(), pane.selection.clone());
+    let limit = services.config().views.folder_size_limit;
+    ui.services.background(move || {
+        for path in selection.iter() {
+            if entries
+                .find(&path)
+                .is_some_and(|entry| entry.is_dir_like() && entry.folder_size().is_none())
+            {
+                services.request_folder_size(window, id, path, limit);
+            }
+        }
+    });
 }
 
 pub fn open_with_dialog(ui: &mut Ui) {
@@ -1711,6 +1783,7 @@ pub fn open_with_dialog(ui: &mut Ui) {
             ui.open_with_default = default;
             ui.open_with_filter.replace_text("");
             ui.open_with_selected = 0;
+            ui.open_with_height = 0.0;
             ui.dialog = Some(Dialog::OpenWith { paths });
         },
     );

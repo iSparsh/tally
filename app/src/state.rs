@@ -138,6 +138,7 @@ pub struct InlineEdit {
 pub struct Totals {
     pub count: usize,
     pub folders: usize,
+    pub unmeasured: usize,
     pub size: u64,
 }
 
@@ -160,6 +161,7 @@ pub struct Pane {
     pub generation: u64,
     visit: u64,
     visited: Option<Location>,
+    pub arriving: bool,
     pub view: ViewMode,
     pub sort: Sort,
     pub group: GroupKey,
@@ -205,6 +207,7 @@ impl Pane {
             generation: 1,
             visit: 0,
             visited: None,
+            arriving: false,
             view: config.views.view_mode,
             sort: config.sort(),
             group: config.views.group_by,
@@ -252,6 +255,7 @@ impl Pane {
             generation: self.generation + 1,
             visit: 0,
             visited: None,
+            arriving: self.arriving,
             view: self.view,
             sort: self.sort,
             group: self.group,
@@ -945,10 +949,19 @@ impl Pane {
         for entry in self.selected_entries() {
             totals.count += 1;
             totals.folders += usize::from(entry.is_dir_like());
+            totals.unmeasured += usize::from(self.unmeasured(entry));
             totals.size += entry.measured_size();
         }
         *known = Some((key, totals));
         totals
+    }
+
+    fn unmeasured(&self, entry: &Entry) -> bool {
+        if !entry.is_dir_like() || entry.folder_size().is_some() {
+            return false;
+        }
+        let path = entry.path();
+        path.is_absolute() && !self.folder_sizes.contains_key(&path)
     }
 
     pub fn cursor_entry(&self) -> Option<&Entry> {
@@ -1198,6 +1211,12 @@ pub enum Leaving {
     Background,
 }
 
+#[derive(Clone, Debug)]
+pub enum RenameProblem {
+    Find(String),
+    Replace(String),
+}
+
 pub enum Dialog {
     Quit,
     ReplaceSave(Vec<PathBuf>),
@@ -1206,6 +1225,7 @@ pub enum Dialog {
         replace: TextEdit,
         regex: bool,
         keep_ext: bool,
+        problem: Option<RenameProblem>,
     },
     ConfirmDelete {
         targets: Vec<tally_core::operations::DeleteTarget>,
@@ -1218,7 +1238,9 @@ pub enum Dialog {
     Properties {
         entry: Entry,
         info: Option<MediaInfo>,
+        measured: bool,
     },
+    SelectionProperties,
     Conflict {
         conflict: Conflict,
         apply_to_all: bool,
@@ -1676,6 +1698,7 @@ pub struct Ui {
     pub open_with_apps: Vec<tally_core::xdg::AppEntry>,
     pub open_with_default: Option<String>,
     pub open_with_filter: TextEdit,
+    pub open_with_height: f32,
     pub open_with_selected: usize,
     pub window_size: [f32; 2],
     pub last_frame_size: [f32; 2],
@@ -1835,6 +1858,7 @@ impl Ui {
             open_with_apps: Vec::new(),
             open_with_default: None,
             open_with_filter: TextEdit::new(""),
+            open_with_height: 0.0,
             open_with_selected: 0,
             window_size: [
                 config.appearance.window_width,
@@ -2059,21 +2083,31 @@ impl Ui {
         let pane = self.pane_mut();
         pane.history_push(location.clone());
         pane.enter_location(location.clone());
-        let config_limit = config.advanced.recent_locations;
-        if self.chooser_request.is_none() {
-            self.services
-                .state
-                .lock()
-                .remember_location(&location, config_limit);
-            self.services.save_state();
-            if self.window_size[0] < crate::view::NARROW_WIDTH {
-                self.sidebar_open = false;
-            }
+        pane.arriving = true;
+        if self.chooser_request.is_none() && self.window_size[0] < crate::view::NARROW_WIDTH {
+            self.sidebar_open = false;
         }
         let pane_id = self.pane().id;
         self.services.cancel_search(pane_id);
         self.start_pane_listing(pane_id, &config);
         self.update_window_info();
+    }
+
+    pub fn remember_arrival(&mut self, pane_id: u64) {
+        let remembers = self.chooser_request.is_none();
+        let Some(pane) = self.find_pane_mut(pane_id) else {
+            return;
+        };
+        if pane.error.is_some() || !std::mem::take(&mut pane.arriving) || !remembers {
+            return;
+        }
+        let location = pane.location.clone();
+        let limit = self.services.config().advanced.recent_locations;
+        self.services
+            .state
+            .lock()
+            .remember_location(&location, limit);
+        self.services.save_state();
     }
 
     pub fn go_back(&mut self) {
@@ -2115,23 +2149,13 @@ impl Ui {
 
     pub fn redirect(&mut self, pane_id: u64, location: Location, select: Option<PathBuf>) {
         let config = self.services.config();
-        let remembers = self.chooser_request.is_none();
         let Some(pane) = self.find_pane_mut(pane_id) else {
             return;
         };
-        let asked = pane.location.uri();
         let kept = std::mem::take(&mut pane.pending_selection);
-        pane.enter_location(location.clone());
+        pane.enter_location(location);
         pane.history_replace_current();
         pane.pending_selection = select.into_iter().chain(kept).collect();
-        if remembers {
-            let mut state = self.services.state.lock();
-            if state.forget_location(&asked) {
-                state.remember_location(&location, config.advanced.recent_locations);
-                drop(state);
-                self.services.save_state();
-            }
-        }
         self.start_pane_listing(pane_id, &config);
     }
 

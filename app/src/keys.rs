@@ -711,6 +711,8 @@ pub(crate) mod tests {
     const SIZE: (f32, f32) = (1280.0, 800.0);
     const STEP: f64 = 0.05;
     const TAB_LIMIT: usize = 12;
+    const SETTLE_TRIES: usize = 500;
+    const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(5);
 
     pub(crate) struct Fixture {
         pub rt: Runtime<Ui>,
@@ -1117,6 +1119,115 @@ pub(crate) mod tests {
             .collect()
     }
 
+    fn until(f: &mut Fixture, done: impl Fn(&Ui) -> bool) {
+        for _ in 0..SETTLE_TRIES {
+            f.rt.update(|s, tx| {
+                crate::runtime::poll(s, 0.0, tx);
+            });
+            f.frame();
+            if done(&f.rt.state) {
+                return;
+            }
+            std::thread::sleep(SETTLE_WAIT);
+        }
+        panic!("it never settled");
+    }
+
+    fn listed(s: &Ui, title: &str) -> bool {
+        !s.pane().loading && s.pane().location.title() == title
+    }
+
+    #[test]
+    fn the_back_and_forward_mouse_buttons_walk_the_history() {
+        let mut f = Fixture::new(&[]);
+        let inner = f.path("Inner");
+        std::fs::create_dir(&inner).unwrap();
+        let outer = f.rt.state.pane().location.title();
+        f.set(|s| s.navigate(Location::local(inner)));
+        until(&mut f, |s| listed(s, "Inner"));
+        let (x, y) = (SIZE.0 / 2.0, SIZE.1 / 2.0);
+        for (button, title) in [
+            (rune::PointerButton::Back, outer.as_str()),
+            (rune::PointerButton::Forward, "Inner"),
+        ] {
+            f.rt.button_down(x, y, button);
+            f.rt.button_up(x, y, button);
+            until(&mut f, |s| listed(s, title));
+        }
+    }
+
+    #[test]
+    fn a_typed_path_keeps_its_capital_letters_and_only_real_folders_are_recent() {
+        let mut f = Fixture::new(&[]);
+        let real = f.path("Real");
+        std::fs::create_dir(&real).unwrap();
+        for (typed, exists) in [(f.path("Gone"), false), (real, true)] {
+            f.set(crate::palette::open);
+            f.set(|s| {
+                let palette = s.palette.as_mut().unwrap();
+                palette.edit.replace_text(typed.display().to_string());
+            });
+            f.press(Key::Enter);
+            let title = typed.file_name().unwrap().to_string_lossy().into_owned();
+            until(&mut f, |s| listed(s, &title));
+            assert_eq!(f.rt.state.pane().error.is_none(), exists);
+            let recent = f.rt.state.services.state.lock().recent_decoded(1);
+            assert_eq!(recent.contains(&Location::local(typed)), exists);
+        }
+    }
+
+    #[test]
+    fn a_bad_pattern_stays_in_the_rename_dialog_until_it_is_mended() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.set(|s| s.pane_mut().select_all());
+        f.press(Key::Function(2));
+        f.set(|s| {
+            let Some(Dialog::BatchRename { find, regex, .. }) = &mut s.dialog else {
+                panic!("no rename dialog");
+            };
+            find.replace_text("([");
+            *regex = true;
+        });
+        f.set(crate::actions::confirm_batch_rename);
+        let refused = |s: &Ui| {
+            matches!(
+                &s.dialog,
+                Some(Dialog::BatchRename {
+                    problem: Some(crate::state::RenameProblem::Find(why)),
+                    ..
+                }) if why == "Unclosed character class"
+            )
+        };
+        until(&mut f, refused);
+        f.press(Key::Text("a".into()));
+        assert!(matches!(
+            &f.rt.state.dialog,
+            Some(Dialog::BatchRename { problem: None, .. })
+        ));
+    }
+
+    #[test]
+    fn properties_adds_up_everything_selected() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        let folder = f.path("Folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("c.txt"), "xyz").unwrap();
+        let location = f.rt.state.pane().location.clone();
+        f.set(|s| s.navigate(location));
+        until(&mut f, |s| s.pane().entries.len() == 3 && !s.pane().loading);
+        f.set(|s| s.pane_mut().select_all());
+        f.set(|s| crate::actions::open_properties(s, folder));
+        until(&mut f, |s| s.pane().selected_totals().unmeasured == 0);
+        assert_eq!(f.rt.state.pane().selected_totals().size, 5);
+        let shown = |wanted: &str| {
+            f.rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(wanted))
+        };
+        assert!(shown("3 items selected"));
+        assert!(shown(&tally_core::entry::format_size(5)));
+    }
+
     fn open_with(f: &mut Fixture, count: usize) {
         let paths = vec![f.path("a.txt")];
         f.set(|s| {
@@ -1125,6 +1236,24 @@ pub(crate) mod tests {
             s.open_with_selected = 0;
             s.dialog = Some(Dialog::OpenWith { paths });
         });
+    }
+
+    #[test]
+    fn filtering_applications_leaves_the_list_as_tall_as_it_was() {
+        let mut f = Fixture::new(&["a.txt"]);
+        open_with(&mut f, 6);
+        f.frame();
+        let search = |f: &Fixture| {
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some("Search applications"))
+                .expect("search field")
+                .rect
+        };
+        let before = search(&f);
+        f.type_text("zzqq");
+        f.frame();
+        assert_eq!(search(&f), before);
     }
 
     fn row_visible(f: &Fixture, key: &str) -> bool {

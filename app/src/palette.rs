@@ -208,7 +208,7 @@ fn look_up_paths(s: &mut Ui) {
     s.services.offload(
         s.id,
         move || {
-            let typed = Location::from_input(&query.to_lowercase(), cwd.as_deref());
+            let typed = Location::from_input(&query, cwd.as_deref());
             let (suggestions, _) = crate::runtime::path_suggestions(&query);
             KnownPaths {
                 exists: typed.native_path().is_some_and(Path::exists),
@@ -443,14 +443,14 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
             }
         }
     }
-    let path = Location::from_input(query.as_str(), s.pane().location.native_path());
+    let path = Location::from_input(raw.as_str(), s.pane().location.native_path());
     if !query.is_empty()
         && (query.contains('/')
             || query.starts_with('~')
             || known_paths(s, &raw).is_some_and(|known| known.exists))
     {
         out.push(Match {
-            label: format!("Go to {}", query),
+            label: format!("Go to {raw}"),
             detail: String::new(),
             category: "Path".into(),
             shortcut: Vec::new(),

@@ -177,6 +177,10 @@ fn uri_list_files(data: &[u8]) -> Option<Vec<PathBuf>> {
 }
 
 pub fn paste(s: &mut Ui, tx: &mut Tx) {
+    if s.pane().location.transfer_destination().is_none() {
+        actions::toast(s, "Paste needs a folder", None);
+        return;
+    }
     if !actions::command_allowed(s, "paste") {
         return;
     }

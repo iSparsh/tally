@@ -12,7 +12,7 @@ use tally_core::entry::{LinkState, format_size, format_time};
 use tally_core::thumbnails::MediaInfo;
 
 use crate::services::newest::Lane;
-use crate::state::Ui;
+use crate::state::{Pane, Ui};
 
 const THUMB_MIN: f32 = 120.0;
 const FACT_LABEL_W: f32 = 88.0;
@@ -54,13 +54,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let config = s.services.config();
     let pane = s.pane();
     let totals = pane.selected_totals();
-    let mut selected = pane
-        .selection
-        .iter()
-        .filter_map(|path| pane.entry(&path))
-        .take(STACK_SHOWN);
     let entry = if totals.count == 1 {
-        selected.next().cloned()
+        shown_selection(pane).next().cloned()
     } else {
         pane.cursor_entry().cloned()
     };
@@ -73,28 +68,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         return body;
     }
     if totals.count > 1 {
-        let folders = totals.folders;
-        let files = totals.count - folders;
-        let plural =
-            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        let breakdown = match (folders, files) {
-            (0, n) => plural(n, "file", "files"),
-            (n, 0) => plural(n, "folder", "folders"),
-            (d, f) => format!(
-                "{} · {}",
-                plural(d, "folder", "folders"),
-                plural(f, "file", "files")
-            ),
-        };
-        let mut stack = el().size(STACK_ICON + STACK_STEP * 2.0, STACK_ICON + STACK_STEP * 2.0);
-        let front: Vec<&Entry> = selected.collect();
-        for (depth, entry) in front.into_iter().rev().enumerate() {
-            let offset = STACK_STEP * (2 - depth.min(2)) as f32;
-            stack = stack.child(
-                crate::browser::entry_icon(s, entry, STACK_ICON, true)
-                    .absolute(STACK_STEP * 2.0 - offset, offset),
-            );
-        }
+        let (stack, breakdown) = selection_face(s, pane, STACK_ICON);
         let mut summary = vec![breakdown];
         let total = totals.size;
         if total > 0 {
@@ -438,6 +412,40 @@ fn visual_size(info: Option<&MediaInfo>, max: f32) -> (f32, f32) {
 
 fn icon_card(icon: El) -> El {
     el().w_full().h(HERO_HEIGHT).center().child(icon)
+}
+
+fn shown_selection(pane: &Pane) -> impl Iterator<Item = &Entry> {
+    pane.selection
+        .iter()
+        .filter_map(|path| pane.entry(&path))
+        .take(STACK_SHOWN)
+}
+
+pub fn selection_face(s: &Ui, pane: &Pane, icon: f32) -> (El, String) {
+    let totals = pane.selected_totals();
+    let folders = totals.folders;
+    let files = totals.count - folders;
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let breakdown = match (folders, files) {
+        (0, n) => plural(n, "file", "files"),
+        (n, 0) => plural(n, "folder", "folders"),
+        (d, f) => format!(
+            "{} · {}",
+            plural(d, "folder", "folders"),
+            plural(f, "file", "files")
+        ),
+    };
+    let mut stack = el().size(icon + STACK_STEP * 2.0, icon + STACK_STEP * 2.0);
+    let front: Vec<&Entry> = shown_selection(pane).collect();
+    for (depth, entry) in front.into_iter().rev().enumerate() {
+        let offset = STACK_STEP * (2 - depth.min(2)) as f32;
+        stack = stack.child(
+            crate::browser::entry_icon(s, entry, icon, true)
+                .absolute(STACK_STEP * 2.0 - offset, offset),
+        );
+    }
+    (stack, breakdown)
 }
 
 fn hero(k: &Kit, visual: El, name: &str, summary: String) -> El {

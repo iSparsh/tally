@@ -815,6 +815,12 @@ fn state_property(app: &mut App) {
             app.rt.update(move |s, _| s.navigate(location));
             app.frame(FRAMES[1]);
         }
+        let asked = Instant::now();
+        while app.rt.state.pane().loading && asked.elapsed() < MEDIA_WAIT {
+            app.frame(FRAMES[1]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        prop_assert!(!app.rt.state.pane().loading, "{last:?} never opened");
         services.flush_saves();
         let saved = tally_core::state::State::load_from(&tally_core::state::State::path());
         prop_assert!(

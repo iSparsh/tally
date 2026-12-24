@@ -411,7 +411,19 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         }
     }
     toasts(s, k, &mut layer);
-    landing(rune_kit::root(body, layer), s.pane())
+    landing(rune_kit::root(body, layer), s.pane()).on_button(
+        |s: &mut Ui, button, _: &mut rune::Tx| {
+            if s.overlay_open() {
+                return false;
+            }
+            match button {
+                rune::PointerButton::Back => s.go_back(),
+                rune::PointerButton::Forward => s.go_forward(),
+                _ => return false,
+            }
+            true
+        },
+    )
 }
 
 fn settings_overlay(
@@ -493,24 +505,41 @@ fn browser_pane(s: &Ui, cx: &mut Cx<Ui>, k: &Kit, index: usize) -> El {
     let model = &tab.panes[index];
     let pane_id = model.id;
     let focus_key = crate::state::pane_focus_key(pane_id);
-    let mut body = col().w_full().h_full().min_h(0.0).child(
-        el().key(focus_key.clone())
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .role("group")
-            .label(model.location.title())
-            .focusable(true)
-            .no_focus_ring()
-            .on_key(crate::keys::on_key)
-            .on_focus_change(move |s: &mut Ui, focused, _| {
-                if focused {
-                    s.focus_pane_id(pane_id);
-                    s.focus = crate::state::FocusArea::View;
-                }
-            })
-            .child(crate::browser::browser(s, cx, pane_id, active)),
-    );
+    let entered = focus_key.clone();
+    let mut body = col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .on_button(move |s: &mut Ui, button, tx: &mut rune::Tx| {
+            if !s.overlay_open()
+                && matches!(
+                    button,
+                    rune::PointerButton::Back | rune::PointerButton::Forward
+                )
+            {
+                s.focus_pane_id(pane_id);
+                tx.focus(entered.clone(), false);
+            }
+            false
+        })
+        .child(
+            el().key(focus_key.clone())
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .role("group")
+                .label(model.location.title())
+                .focusable(true)
+                .no_focus_ring()
+                .on_key(crate::keys::on_key)
+                .on_focus_change(move |s: &mut Ui, focused, _| {
+                    if focused {
+                        s.focus_pane_id(pane_id);
+                        s.focus = crate::state::FocusArea::View;
+                    }
+                })
+                .child(crate::browser::browser(s, cx, pane_id, active)),
+        );
     if crate::toolbar::status_wanted(s, model, active) {
         body = body.child(crate::toolbar::status_bar(s, k, model, active));
     }

@@ -985,6 +985,7 @@ fn batch_rename_sequence(
             replace,
             regex: regex_flag,
             keep_ext: keep_flag,
+            ..
         }) = &mut s.dialog
         {
             find.replace_text(f);
@@ -1016,6 +1017,33 @@ fn batch_rename_sequence(
         true
     };
     prop_assert!(confirmed, "could not confirm rename");
+    if expected.is_err() {
+        wait_for(&mut app, "the rename problem", SETTLE_MS, |app| {
+            matches!(
+                app.rt.state.dialog,
+                Some(Dialog::BatchRename {
+                    problem: Some(_),
+                    ..
+                })
+            )
+        });
+        prop_assert!(
+            app.rt
+                .state
+                .jobs
+                .iter()
+                .all(|job| baseline_jobs.contains(&job.id)),
+            "a refused rename started a job"
+        );
+        prop_assert_eq!(
+            snapshot(&work()),
+            before_disk,
+            "a refused rename changed files"
+        );
+        press(&mut app, Key::Escape, Mods::default());
+        prop_assert!(app.rt.state.dialog.is_none());
+        return;
+    }
     wait_for(&mut app, "rename dialog to close", SETTLE_MS, |app| {
         app.rt.state.dialog.is_none()
     });
