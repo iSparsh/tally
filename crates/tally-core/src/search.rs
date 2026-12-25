@@ -9,6 +9,9 @@ use crate::entry::Entry;
 use crate::listing::ListOptions;
 use crate::nearby::rclone::{MountedDrive, RcloneClient};
 
+const KERNEL_FOLDERS: [&str; 2] = ["proc", "sys"];
+const KERNEL_FILESYSTEMS: [u64; 2] = [0x9fa0, 0x6265_6572];
+
 #[derive(Clone, Debug)]
 pub struct SearchOptions {
     pub list: ListOptions,
@@ -59,6 +62,15 @@ impl SearchControl {
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
+}
+
+fn shows_the_kernel(path: &Path) -> bool {
+    rustix::fs::statfs(path).is_ok_and(|fs| KERNEL_FILESYSTEMS.contains(&(fs.f_type as u64)))
+}
+
+fn leads_into_the_kernel(entry: &ignore::DirEntry) -> bool {
+    let named = KERNEL_FOLDERS.iter().any(|name| entry.file_name() == *name);
+    (named || entry.path_is_symlink()) && shows_the_kernel(entry.path())
 }
 
 struct Scan<'a> {
@@ -206,6 +218,7 @@ impl Scan<'_> {
     }
 
     fn walk_ignore(&mut self, root: &Path, skip: &[PathBuf]) -> bool {
+        let in_kernel = shows_the_kernel(root);
         let mut builder = ignore::WalkBuilder::new(root);
         builder
             .hidden(!self.opts.list.show_hidden)
@@ -214,14 +227,17 @@ impl Scan<'_> {
             .git_exclude(true)
             .ignore(true)
             .parents(true)
-            .follow_links(self.opts.list.follow_links)
+            .follow_links(self.opts.list.follow_links && !in_kernel)
             .max_depth(Some(if self.opts.max_depth == 0 {
                 usize::MAX
             } else {
                 self.opts.max_depth
             }));
         let skip = skip.to_vec();
-        builder.filter_entry(move |entry| !skip.iter().any(|skipped| entry.path() == skipped));
+        builder.filter_entry(move |entry| {
+            !skip.iter().any(|skipped| entry.path() == skipped)
+                && (in_kernel || !leads_into_the_kernel(entry))
+        });
         for item in builder.build() {
             if self.control.cancelled() {
                 return true;
@@ -386,7 +402,6 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn walks_subfolders_and_reports_matches() {
@@ -404,7 +419,7 @@ mod integration_tests {
             tx,
         );
         let mut names = Vec::new();
-        while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
+        for event in rx {
             if let SearchEvent::Batch(entries) = event {
                 names.extend(entries.into_iter().map(|e| e.name.to_string()));
             }
@@ -426,7 +441,7 @@ mod integration_tests {
             tx,
         );
         let mut names = Vec::new();
-        while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
+        for event in rx {
             if let SearchEvent::Batch(entries) = event {
                 names.extend(entries.into_iter().map(|e| e.name.to_string()));
             }
@@ -497,6 +512,31 @@ mod integration_tests {
             }
             assert_eq!(found, 3);
         }
+    }
+
+    #[test]
+    fn links_into_the_kernels_folders_are_not_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("version.txt"), "a").unwrap();
+        for (name, target) in [("proc", "/proc"), ("any", "/sys"), ("deep", "/proc/sys")] {
+            std::os::unix::fs::symlink(target, dir.path().join(name)).unwrap();
+        }
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let opts = SearchOptions {
+            max_results: 1,
+            respect_ignore: true,
+            ..SearchOptions::default()
+        };
+        let control = SearchControl::default();
+        run(dir.path().into(), "version".into(), opts, control, tx);
+        assert!(rx.iter().any(|event| matches!(
+            event,
+            SearchEvent::Done {
+                scanned: 1,
+                capped: false,
+                ..
+            }
+        )));
     }
 
     #[test]
