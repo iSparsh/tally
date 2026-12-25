@@ -276,6 +276,7 @@ struct Loaded {
 enum Body {
     Picture(rune::Image),
     Text { text: Arc<str>, cut: bool },
+    Table(crate::table::Table),
     Video,
     Failed(String),
 }
@@ -284,6 +285,7 @@ impl From<Body> for GlanceContent {
     fn from(body: Body) -> Self {
         match body {
             Body::Picture(image) => Self::Image { image },
+            Body::Table(table) => Self::Table(table),
             Body::Text { text, cut } => Self::Text {
                 content: (&*text).into(),
                 cut,
@@ -426,9 +428,12 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
         }),
         Kind::Text => Some(match services.read_text(&path, TEXT_MAX_BYTES) {
             Ok(found) if text_is_binary(&found.text) => Body::Failed(BINARY_ERROR.into()),
-            Ok(found) => Body::Text {
-                text: found.text.into(),
-                cut: found.cut,
+            Ok(found) => match crate::table::read(&entry.name, &found.text, found.cut) {
+                Some(table) => Body::Table(table),
+                None => Body::Text {
+                    text: found.text.into(),
+                    cut: found.cut,
+                },
             },
             Err(error) => Body::Failed(error),
         }),
@@ -898,6 +903,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
                 framed(text_card(k, content, *cut, window), gallery_key)
             }
             GlanceContent::Error(message) => framed(error_card(k, message.clone()), gallery_key),
+            GlanceContent::Table(table) => framed(table_card(k, table, window), gallery_key),
             _ => framed(
                 spinner_card(k, glance.opened, "Loading file", 360.0, 200.0),
                 gallery_key,
@@ -1703,8 +1709,7 @@ fn audio_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts) -> El {
 }
 
 fn text_card(k: &Kit, content: &rune::TextStr, cut: bool, window: [f32; 2]) -> El {
-    let width = (window[0] * 0.72).clamp(360.0, 900.0);
-    let max_height = (window[1] * 0.74).clamp(240.0, 700.0);
+    let [width, max_height] = text_room(window);
     col()
         .key("glance-text-body")
         .w(width)
@@ -1725,7 +1730,46 @@ fn text_card(k: &Kit, content: &rune::TextStr, cut: bool, window: [f32; 2]) -> E
                 .wrap_anywhere()
                 .w_full(),
         )
-        .children(cut.then(|| text(CUT_NOTE).font(k.ty.text_xsmall).color(k.c.text_muted)))
+        .children(cut.then(|| cut_note(k)))
+}
+
+fn text_room(window: [f32; 2]) -> [f32; 2] {
+    [
+        (window[0] * 0.72).clamp(360.0, 900.0),
+        (window[1] * 0.74).clamp(240.0, 700.0),
+    ]
+}
+
+fn cut_note(k: &Kit) -> El {
+    text(CUT_NOTE).font(k.ty.text_xsmall).color(k.c.text_muted)
+}
+
+fn table_card(k: &Kit, table: &crate::table::Table, window: [f32; 2]) -> El {
+    let [width, max_height] = text_room(window);
+    let line = |content: &Arc<str>, color| {
+        text(content.to_string())
+            .font(k.ty.mono)
+            .color(color)
+            .selectable(true)
+            .single_line()
+    };
+    let rows = col()
+        .key("glance-table-body")
+        .w_full()
+        .max_h(max_height)
+        .scroll_xy()
+        .child(line(&table.header, k.c.text_muted))
+        .child(el().h(1.0).w_full().fill(k.c.border_muted))
+        .children(table.rows.iter().map(|row| line(row, k.c.text_base)));
+    col()
+        .w(width)
+        .padding(16.0)
+        .gap(GAP_NOTES)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(rows)
+        .children(table.cut.then(|| cut_note(k)))
 }
 
 fn window_size() -> [f32; 2] {

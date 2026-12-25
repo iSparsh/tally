@@ -2363,6 +2363,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn quick_look_lays_out_a_table_from_a_comma_file() {
+        let mut f = Fixture::new(&["people.csv"]);
+        std::fs::write(f.path("people.csv"), "name,age\nBo,7\n").unwrap();
+        f.set(|s| s.reload_current());
+        until(&mut f, |s| !s.pane().loading);
+        let path = f.path("people.csv");
+        f.set(|s| s.pane_mut().select_only(path.clone()));
+        f.set(crate::actions::open_glance);
+        until(&mut f, |s| {
+            matches!(
+                &s.glance.as_ref().unwrap().content,
+                crate::state::GlanceContent::Table(table) if &*table.header == "name  age"
+            )
+        });
+        f.frame();
+        let shown: Vec<String> =
+            f.rt.elements()
+                .into_iter()
+                .filter_map(|element| element.text)
+                .collect();
+        assert!(shown.iter().any(|text| text == "Bo    7"), "{shown:?}");
+    }
+
+    #[test]
     fn stepping_in_quick_look_shows_a_neighbour_that_was_read_ahead() {
         let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
         for name in ["a.txt", "b.txt", "c.txt"] {
