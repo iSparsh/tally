@@ -69,4 +69,6 @@ jobs:
           prefix-key: v1-tally
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --workspace --locked
+      - name: Install media playback
+        run: sudo apt-get install -y --no-install-recommends libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+      - run: cargo test --workspace --locked --no-fail-fast

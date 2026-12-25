@@ -3222,7 +3222,9 @@ pub(crate) mod tests {
         assert!(row.is_some_and(|row| row.visible[3] >= row.rect[3] - 0.5));
         let top = |f: &Fixture| {
             let shown = |e: &rune::ElementInfo| {
-                e.label.as_deref().is_some_and(|name| name.starts_with('d'))
+                e.label
+                    .as_deref()
+                    .is_some_and(|name| f.path(name).is_dir() && name.starts_with('d'))
                     && e.role == "option"
                     && e.visible[3] >= e.rect[3] - 0.5
             };
