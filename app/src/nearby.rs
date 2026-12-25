@@ -2406,7 +2406,7 @@ mod tests {
         let ts_peers = vec![
             TailscalePeer {
                 id: "n1".into(),
-                label: "Sparsh’s Pixel 9".into(),
+                label: "Alice’s Pixel 9".into(),
                 host: "pixel-9.tail1234.ts.net".into(),
                 ipv4: "100.64.0.12".into(),
                 ipv6: String::new(),
@@ -2516,7 +2516,7 @@ mod tests {
             label: "homelab".into(),
             mountpoint: PathBuf::from("/mnt/homelab"),
             fstype: "fuse.sshfs".into(),
-            source: "sparsh@homelab.ts.net:/srv".into(),
+            source: "alice@homelab.ts.net:/srv".into(),
             is_fuse: true,
         }];
         ui.remote_mounts = vec![("NAS Media".into(), "smb://nas.local/media".into())];
@@ -2575,7 +2575,7 @@ mod tests {
                         perm_ui.nearby.receiver = None;
                         perm_ui.nearby.waiting_files.clear();
                         perm_ui.nearby.tailscale = TailscaleState::NeedsPermission {
-                            command: "sudo tailscale set --operator=sparsh".into(),
+                            command: "sudo tailscale set --operator=alice".into(),
                         };
                         let _ = perm_ui.services.drain(perm_ui.id);
                         let mut perm_rt = Runtime::new(
@@ -2698,7 +2698,7 @@ mod tests {
                         s.dialog = Some(Dialog::IncomingTransfer {
                             offer: Box::new(IncomingOffer {
                                 session_id: "s1".into(),
-                                sender_alias: "Sparsh’s Pixel 9".into(),
+                                sender_alias: "Alice’s Pixel 9".into(),
                                 sender_model: "Pixel 9".into(),
                                 sender_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55)),
                                 files: vec![
@@ -2716,10 +2716,10 @@ mod tests {
                                     },
                                 ],
                                 total_bytes: 4_202_048,
-                                default_dest: PathBuf::from("/home/sparsh/Downloads"),
+                                default_dest: PathBuf::from("/home/alice/Downloads"),
                                 decision: dec_tx,
                             }),
-                            dest: TextEdit::new("/home/sparsh/Downloads"),
+                            dest: TextEdit::new("/home/alice/Downloads"),
                         });
                     });
                     settle(&mut rt);
