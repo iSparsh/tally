@@ -286,6 +286,7 @@ impl Scenario {
             parent: world.results(),
             name: DRAFT.into(),
             contents: Arc::from(DRAFTED),
+            mode: tally_core::operations::new_file_mode(),
         };
         let trash = Task::Trash {
             paths: paths.clone(),

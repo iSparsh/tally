@@ -45,6 +45,7 @@ const PERMISSIONS: u32 = 0o777;
 const FOLDER_PERMISSIONS: u32 = 0o1777;
 const OWNER_WRITES: u32 = 0o200;
 const NEW_FILE_MODE: u32 = 0o666;
+const PERMISSION_BITS: u32 = 0o777;
 const RENAMES_ITSELF: [&str; 10] = [
     "file", "sftp", "smb", "ftp", "ftps", "ftpis", "dav", "davs", "nfs", "afp",
 ];
@@ -2374,7 +2375,11 @@ pub fn create_dir_in(parent: &Path, name: &str, ctx: &OpContext) -> Result<OpRep
     })
 }
 
-pub fn created_file(path: PathBuf, contents: Arc<[u8]>) -> HistoryAction {
+pub fn new_file_mode() -> u32 {
+    NEW_FILE_MODE
+}
+
+pub fn created_file(path: PathBuf, contents: Arc<[u8]>, mode: u32) -> HistoryAction {
     let made = path
         .metadata()
         .and_then(|meta| meta.modified())
@@ -2383,6 +2388,7 @@ pub fn created_file(path: PathBuf, contents: Arc<[u8]>) -> HistoryAction {
         paths: vec![path],
         contents,
         made,
+        mode,
     }
 }
 
@@ -2390,7 +2396,7 @@ pub fn create_file(parent: &Path, name: &str, contents: &[u8]) -> Result<PathBuf
     first_made(create_file_in(
         parent,
         name,
-        contents,
+        (contents, NEW_FILE_MODE),
         &OpContext::default(),
     )?)
 }
@@ -2398,7 +2404,7 @@ pub fn create_file(parent: &Path, name: &str, contents: &[u8]) -> Result<PathBuf
 pub fn create_file_in(
     parent: &Path,
     name: &str,
-    contents: &[u8],
+    (contents, mode): (&[u8], u32),
     ctx: &OpContext,
 ) -> Result<OpReport> {
     if is_remote(parent) {
@@ -2406,19 +2412,24 @@ pub fn create_file_in(
     }
     let path = parent.join(ctx.fitted(parent, valid_name(name)?));
     make_once(NEW_FILE, &path, ctx, || {
-        place_file(&path, contents, None, ctx).map_err(|e| write_denied(e, parent))
+        place_file(&path, (contents, mode), None, ctx).map_err(|e| write_denied(e, parent))
     })
 }
 
 fn place_file(
     path: &Path,
-    contents: &[u8],
+    (contents, mode): (&[u8], u32),
     modified: Option<std::time::SystemTime>,
     ctx: &OpContext,
 ) -> io::Result<()> {
     use std::io::Write;
     let spot = Spot::at(path);
-    let mut draft = Draft::begin(&spot, (contents.len() as u64, NEW_FILE_MODE), path, ctx)?;
+    let mut draft = Draft::begin(
+        &spot,
+        (contents.len() as u64, mode & PERMISSION_BITS),
+        path,
+        ctx,
+    )?;
     let placed = draft
         .file
         .write_all(contents)
@@ -2849,6 +2860,8 @@ pub enum HistoryAction {
         #[serde(with = "written")]
         contents: Arc<[u8]>,
         made: std::time::SystemTime,
+        #[serde(default = "new_file_mode")]
+        mode: u32,
     },
     Link {
         #[serde(with = "written")]
@@ -3306,11 +3319,12 @@ impl HistoryAction {
                 paths,
                 contents,
                 made,
+                mode,
             } => make_each("Create File", paths.iter(), ctx, |path| {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                Ok(place_file(path, contents, Some(*made), ctx)?)
+                Ok(place_file(path, (contents, *mode), Some(*made), ctx)?)
             }),
             HistoryAction::Link { links, hard } => {
                 let mut report = OpReport {
@@ -3396,6 +3410,7 @@ impl HistoryAction {
                 paths,
                 contents,
                 made,
+                ..
             } => Ok(unmake_each(
                 "Undo Create",
                 paths.iter().rev(),

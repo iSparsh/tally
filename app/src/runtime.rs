@@ -1087,6 +1087,7 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                     parent,
                     name,
                     contents: Default::default(),
+                    mode: tally_core::operations::new_file_mode(),
                 }
             };
             let id = s.services.submit_operation(s.id, op);

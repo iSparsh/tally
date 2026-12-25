@@ -231,7 +231,11 @@ fn perform(root: &Path, step: &Step) -> Option<HistoryAction> {
             let folder = pick(&folders(root), *into)?;
             let name = std::str::from_utf8(name).ok()?;
             let path = operations::create_file(&folder, name, b"new").ok()?;
-            Some(operations::created_file(path, Arc::from(&b"new"[..])))
+            Some(operations::created_file(
+                path,
+                Arc::from(&b"new"[..]),
+                operations::new_file_mode(),
+            ))
         }
     }
 }

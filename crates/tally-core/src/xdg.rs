@@ -10,7 +10,7 @@ use crate::location::{Location, uri_to_path};
 
 const USER_DIRS_FILE: &str = "user-dirs.dirs";
 const PROJECTS_KEY: &str = "XDG_PROJECTS_DIR";
-const TEMPLATES_SHOWN: usize = 10;
+const TEMPLATES_SHOWN: usize = 6;
 const NO_HOME: &str = "/nonexistent";
 const SETTLED_MIMES: [&str; 3] = ["application/ogg", "image/png", "text/markdown"];
 const MIME_SNIFF_BYTES: usize = 4096;

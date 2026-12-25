@@ -84,6 +84,8 @@ pub enum Task {
         name: String,
         #[serde(with = "written")]
         contents: Arc<[u8]>,
+        #[serde(default = "operations::new_file_mode")]
+        mode: u32,
     },
     CreateLink {
         #[serde(with = "written")]
@@ -315,7 +317,8 @@ impl Task {
                 parent,
                 name,
                 contents,
-            } => operations::create_file_in(&parent, &name, &contents, ctx)
+                mode,
+            } => operations::create_file_in(&parent, &name, (&contents, mode), ctx)
                 .unwrap_or_else(failed("New File", parent.join(&name))),
             Self::CreateLink { target, link, hard } => {
                 operations::create_link_in(&target, &link, hard, ctx)
@@ -435,8 +438,8 @@ impl Task {
             Self::CreateDir { .. } => made().map(|path| HistoryAction::CreateDir {
                 paths: vec![path.clone()],
             }),
-            Self::CreateFile { contents, .. } => {
-                made().map(|path| operations::created_file(path.clone(), contents.clone()))
+            Self::CreateFile { contents, mode, .. } => {
+                made().map(|path| operations::created_file(path.clone(), contents.clone(), *mode))
             }
             Self::CreateLink { target, hard, .. } => made().map(|path| HistoryAction::Link {
                 hard: *hard,

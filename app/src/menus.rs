@@ -1280,8 +1280,11 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             actions::new_file(s);
                         }),
                 );
+            if !s.templates.is_empty() {
+                menu = menu.separator();
+            }
             for template in &s.templates {
-                let name = template.file_stem().unwrap_or_default();
+                let name = template.file_name().unwrap_or_default();
                 let item = MenuItem::new(name.to_string_lossy().into_owned());
                 let template = template.clone();
                 menu = menu.item(with_icon(item, icons_on, &lucide::FILE_TEXT).on_select(
@@ -1290,6 +1293,9 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                         actions::new_from_template(s, template.clone());
                     },
                 ));
+            }
+            if !s.templates.is_empty() {
+                menu = menu.separator();
             }
         }
         if pastes {

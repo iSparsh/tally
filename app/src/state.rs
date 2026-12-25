@@ -2590,6 +2590,7 @@ impl Ui {
             chooser.name_changed();
         }
         let config = self.services.config();
+        self.vim.leave_folder();
         self.inline_edit = None;
         self.search_open = false;
         self.search_edit.replace_text("");
@@ -2647,6 +2648,7 @@ impl Ui {
     }
 
     fn history_go(&mut self, forward: bool) {
+        self.vim.leave_folder();
         self.inline_edit = None;
         let left = self.pane().location.clone();
         if !self.pane_mut().history_step(forward, |_| true) {

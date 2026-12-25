@@ -303,6 +303,7 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                                 parent,
                                 name,
                                 contents: png.into(),
+                                mode: tally_core::operations::new_file_mode(),
                             },
                         );
                         crate::arrivals::expect(s, id, &[&into]);

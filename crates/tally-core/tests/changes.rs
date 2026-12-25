@@ -640,7 +640,11 @@ mod rich {
                 let folder = pick(&folders(root), *into)?;
                 let name = std::str::from_utf8(name).ok()?;
                 let path = operations::create_file(&folder, name, b"new").ok()?;
-                Some(operations::created_file(path, Arc::from(&b"new"[..])))
+                Some(operations::created_file(
+                    path,
+                    Arc::from(&b"new"[..]),
+                    operations::new_file_mode(),
+                ))
             }
             Step::Link(into, name, hard) => {
                 let folder = pick(&folders(root), *into)?;
@@ -952,7 +956,11 @@ fn undoing_a_created_file_leaves_a_changed_file_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note");
     let created = tally_core::operations::create_file(dir.path(), "note", b"mine").unwrap();
-    let action = tally_core::operations::created_file(path.clone(), Arc::from(&b"mine"[..]));
+    let action = tally_core::operations::created_file(
+        path.clone(),
+        Arc::from(&b"mine"[..]),
+        tally_core::operations::new_file_mode(),
+    );
     fs::write(&path, "theirs").unwrap();
     let undone = action.reverse().unwrap();
     assert!(!undone.ok(), "{undone:?}");

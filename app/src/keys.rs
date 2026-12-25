@@ -3066,7 +3066,10 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 std::fs::create_dir(home.join("Templates")).unwrap();
-                std::fs::write(home.join("Templates/Letter.txt"), "Dear").unwrap();
+                use std::os::unix::fs::PermissionsExt;
+                let letter = home.join("Templates/Letter.txt");
+                std::fs::write(&letter, "Dear").unwrap();
+                std::fs::set_permissions(&letter, PermissionsExt::from_mode(0o700)).unwrap();
                 let mut f = Fixture::new(&["a.txt"]);
                 f.set(|s| {
                     let pane = s.pane().id;
@@ -3077,7 +3080,7 @@ pub(crate) mod tests {
                 let item =
                     f.rt.elements()
                         .into_iter()
-                        .find(|e| e.role == "menuitem" && e.label.as_deref() == Some("Letter"))
+                        .find(|e| e.role == "menuitem" && e.label.as_deref() == Some("Letter.txt"))
                         .expect("the template is in the menu");
                 let _ = f.rt.try_click(&item.path);
                 until(&mut f, |s| s.inline_edit.is_some());
@@ -3086,6 +3089,10 @@ pub(crate) mod tests {
                     "Letter.txt"
                 );
                 assert_eq!(std::fs::read(f.path("Letter.txt")).unwrap(), b"Dear");
+                let mode = std::fs::metadata(f.path("Letter.txt"))
+                    .unwrap()
+                    .permissions();
+                assert_eq!(mode.mode() & 0o777, 0o700);
             },
         );
     }

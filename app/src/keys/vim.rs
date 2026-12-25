@@ -160,6 +160,12 @@ pub struct State {
     range: Option<(u64, Location)>,
 }
 
+impl State {
+    pub fn leave_folder(&mut self) {
+        self.range = None;
+    }
+}
+
 fn enabled(s: &Ui) -> bool {
     s.services.config().general.vim_keys
 }
@@ -568,6 +574,18 @@ mod tests {
             assert_eq!(status(&f), None);
             f.type_text("j");
             assert_eq!(selected(&f), 1);
+        });
+    }
+
+    #[test]
+    fn a_range_ends_when_the_folder_is_left() {
+        isolated("a_range_ends_when_the_folder_is_left", || {
+            let mut f = vim(&NAMES);
+            f.type_text("v");
+            f.set(|s| s.navigate(Location::home()));
+            f.set(|s| s.go_back());
+            f.frame();
+            assert_eq!(status(&f), None);
         });
     }
 

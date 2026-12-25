@@ -91,7 +91,13 @@ fn new_and_renamed_items_take_the_changed_name() {
     let folder = tempfile::tempdir().unwrap();
     let ctx = picky();
     create_dir_in(folder.path(), "one|two", &ctx).unwrap();
-    let report = create_file_in(folder.path(), "what?.", b"", &ctx).unwrap();
+    let report = create_file_in(
+        folder.path(),
+        "what?.",
+        (b"", tally_core::operations::new_file_mode()),
+        &ctx,
+    )
+    .unwrap();
     let made = report.created[0].clone();
     assert_eq!(made, folder.path().join("what__"));
     let report = rename_in(&made, "<done>", &ctx).unwrap();

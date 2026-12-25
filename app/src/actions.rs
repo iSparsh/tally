@@ -564,6 +564,7 @@ pub fn commit_inline_edit(ui: &mut Ui) {
                     parent,
                     name,
                     contents,
+                    mode: tally_core::operations::new_file_mode(),
                 },
                 "New File",
             )
@@ -711,13 +712,15 @@ pub fn new_from_template(ui: &mut Ui, template: PathBuf) {
     ui.services.offload(
         ui.id,
         move || {
+            use std::os::unix::fs::MetadataExt;
             let contents = std::fs::read(&source)?;
+            let mode = source.metadata()?.mode();
             let name = source.file_name().unwrap_or_default();
             let wanted = tally_core::operations::unique_path(&parent.join(name));
-            Ok((parent, wanted, contents))
+            Ok((parent, wanted, contents, mode))
         },
-        move |ui, _, read: std::io::Result<(PathBuf, PathBuf, Vec<u8>)>| match read {
-            Ok((parent, wanted, contents)) => {
+        move |ui, _, read: std::io::Result<(PathBuf, PathBuf, Vec<u8>, u32)>| match read {
+            Ok((parent, wanted, contents, mode)) => {
                 let name = wanted.file_name().unwrap_or_default();
                 let id = ui.services.submit_operation(
                     ui.id,
@@ -725,6 +728,7 @@ pub fn new_from_template(ui: &mut Ui, template: PathBuf) {
                         name: name.to_string_lossy().into_owned(),
                         parent: parent.clone(),
                         contents: contents.into(),
+                        mode,
                     },
                 );
                 crate::arrivals::expect_to_name(ui, id, &parent);
