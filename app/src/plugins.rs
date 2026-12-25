@@ -1978,8 +1978,10 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                     !loaded.store.broken && !loaded.store.is_enabled("image-tools", true)
                 }));
 
-                fs::remove_file(&state_file).unwrap();
-                fs::create_dir_all(&state_file).unwrap();
+                assert!(app.poll_until(|_| {
+                    let _ = fs::remove_file(&state_file);
+                    fs::create_dir(&state_file).is_ok()
+                }));
                 app.rt
                     .state
                     .services
