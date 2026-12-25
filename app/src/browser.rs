@@ -231,7 +231,7 @@ fn drag_paths(pane: &Pane, path: &Path, whole_selection: bool) -> Vec<PathBuf> {
 fn entry_opacity(s: &Ui, path: &Path) -> f32 {
     if s.dragging.contains(path) {
         DRAG_SOURCE_OPACITY
-    } else if crate::clipboard::is_cut(path) {
+    } else if crate::clipboard::is_cut(path) || s.moving_away(path) {
         CUT_OPACITY
     } else {
         1.0

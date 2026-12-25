@@ -17,6 +17,7 @@ pub fn action(label: &str) -> Option<&'static Icon> {
         "Open With…" => &lucide::APP_WINDOW,
         "Cut" => &lucide::SCISSORS,
         "Copy" => &lucide::COPY,
+        "Move To…" => &lucide::FOLDER_INPUT,
         "Copy Path" => &lucide::ROUTE,
         "Copy Name" => &lucide::TYPE,
         "Copy URI" => &lucide::GLOBE,

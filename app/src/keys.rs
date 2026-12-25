@@ -10,7 +10,7 @@ pub const TABS_NUMBERED: usize = 9;
 const VIEWS: [ViewMode; 3] = [ViewMode::Grid, ViewMode::List, ViewMode::Miller];
 const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(16);
 
-const CHORD_COMMANDS: [&str; 2] = ["send-to", "connect-server"];
+const CHORD_COMMANDS: [&str; 3] = ["send-to", "connect-server", "move-to"];
 
 pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.surface_conflict();
@@ -202,6 +202,16 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         actions::cancel_chooser(s);
         return true;
+    }
+    if s.moving.is_some() {
+        if matches!(&ev.key, Key::Escape) && !inner {
+            s.moving = None;
+            return true;
+        }
+        if command_shortcut(s, ev, tx, "move-to") {
+            actions::finish_move(s);
+            return true;
+        }
     }
     if s.chooser.is_some() && chooser_reserved(ev) {
         return true;
@@ -2460,6 +2470,43 @@ pub(crate) mod tests {
             assert!(keyed(&f, "image-preview-zoom-level"));
         }
         until(&mut f, |s| shown(s) == Some(PAGES));
+    }
+
+    #[test]
+    fn move_to_takes_the_files_to_the_folder_opened_next() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        let (inner, file) = (f.path("inner"), f.path("a.txt"));
+        std::fs::create_dir(&inner).unwrap();
+        f.set(|s| s.pane_mut().select_only(file.clone()));
+        f.set(|s| crate::actions::run_command(s, "move-to"));
+        assert!(keyed(&f, "move-bar"));
+        assert!(crate::actions::move_destination(&f.rt.state).is_err());
+        f.set(crate::actions::finish_move);
+        assert!(f.rt.state.moving.is_some());
+        f.set(|s| s.navigate(Location::local(inner.clone())));
+        until(&mut f, |s| listed(s, "inner"));
+        f.set(crate::actions::finish_move);
+        assert!(!keyed(&f, "move-bar"));
+        until(&mut f, |s| s.pane().entry(&inner.join("a.txt")).is_some());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_folder_is_never_moved_into_itself() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let inner = f.path("inner");
+        std::fs::create_dir(&inner).unwrap();
+        f.set(|s| s.reload_current());
+        until(&mut f, |s| s.pane().entry(&inner).is_some());
+        f.set(|s| s.pane_mut().select_only(inner.clone()));
+        f.set(|s| crate::actions::run_command(s, "move-to"));
+        f.set(|s| s.navigate(Location::local(inner.clone())));
+        until(&mut f, |s| listed(s, "inner"));
+        f.set(crate::actions::finish_move);
+        assert!(f.rt.state.moving.is_some());
+        f.press(Key::Escape);
+        assert!(f.rt.state.moving.is_none());
+        assert!(inner.is_dir());
     }
 
     #[test]

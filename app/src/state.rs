@@ -2074,6 +2074,7 @@ pub struct Ui {
     pub search_scope: TypingMode,
     pub palette: Option<crate::palette::PaletteState>,
     pub send_picker: Option<crate::nearby::SendPickerState>,
+    pub moving: Option<Vec<PathBuf>>,
     pub nearby: crate::nearby::NearbyState,
     pub glance: Option<Glance>,
     pub dialog: Option<Dialog>,
@@ -2166,6 +2167,12 @@ impl Ui {
             || self.glance.is_some()
             || self.dialog.is_some()
             || self.settings.is_some()
+    }
+
+    pub fn moving_away(&self, path: &Path) -> bool {
+        self.moving
+            .as_ref()
+            .is_some_and(|paths| paths.iter().any(|moving| moving == path))
     }
 
     pub fn managed_mount_path(&self, remote: &str) -> Option<PathBuf> {
@@ -2274,6 +2281,7 @@ impl Ui {
             search_scope: config.general.typing,
             palette: None,
             send_picker: None,
+            moving: None,
             nearby: crate::nearby::NearbyState::default(),
             glance: None,
             dialog: None,
