@@ -794,7 +794,7 @@ fn handle_event(
                 let mut note = None;
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
                     label = job.label.clone();
-                    external = job.external;
+                    external = job.is_plugin();
                     note = job.note.clone();
                     job.report = Some(report.clone());
                     job.running = false;

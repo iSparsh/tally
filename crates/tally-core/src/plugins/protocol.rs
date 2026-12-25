@@ -64,7 +64,7 @@ pub struct SendTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewContent {
     Text(String),
-    Png(PathBuf),
+    Png { path: PathBuf, dir: PathBuf },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,9 +209,10 @@ pub fn parse_reply_line(line: &str, expected: &str, out_dir: Option<&Path>) -> R
                 if !canonical_png.starts_with(&canonical_dir) {
                     bail!("preview png path escapes output directory");
                 }
-                Ok(ParsedLine::Final(Outcome::Preview(PreviewContent::Png(
-                    canonical_png,
-                ))))
+                Ok(ParsedLine::Final(Outcome::Preview(PreviewContent::Png {
+                    path: canonical_png,
+                    dir: canonical_dir,
+                })))
             }
             _ => bail!("preview reply must contain either `text` or `png`"),
         },

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -243,8 +243,16 @@ fn archive_member(
 #[derive(Default)]
 pub struct Ahead {
     ready: HashMap<PathBuf, (Stamp, Prepared)>,
-    loading: HashSet<PathBuf>,
+    loading: HashMap<PathBuf, tally_core::plugins::CancelHandle>,
     backward: bool,
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        for cancel in self.loading.values() {
+            cancel.cancel();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -298,6 +306,7 @@ struct Request {
     px: u32,
     pdf_px: u32,
     ahead: bool,
+    cancel: tally_core::plugins::CancelHandle,
 }
 
 fn wanted(ui: &Ui) -> Vec<(Entry, bool)> {
@@ -341,6 +350,13 @@ pub fn request_preview(ui: &mut Ui) {
     ahead
         .ready
         .retain(|path, _| *path == shown || wanted.iter().any(|(entry, _)| entry.path() == *path));
+    ahead.loading.retain(|path, cancel| {
+        let keep = *path == shown || wanted.iter().any(|(entry, _)| entry.path() == *path);
+        if !keep {
+            cancel.cancel();
+        }
+        keep
+    });
     for (entry, early) in wanted {
         let path = entry.path();
         if ahead.loading.len() >= PREPARED_AT_ONCE {
@@ -349,12 +365,14 @@ pub fn request_preview(ui: &mut Ui) {
         let known = ahead.ready.get(&path).is_some_and(|(stamp, found)| {
             *stamp == stamp_of(&entry) && (early || !matches!(found, Prepared::Skipped))
         });
-        if known || !ahead.loading.insert(path) {
+        if known || ahead.loading.contains_key(&path) {
             continue;
         }
-        started.push((entry, early));
+        let cancel = tally_core::plugins::CancelHandle::new();
+        ahead.loading.insert(path, cancel.clone());
+        started.push((entry, early, cancel));
     }
-    for (entry, ahead) in started {
+    for (entry, ahead, cancel) in started {
         let member = archive_member(ui.pane(), &entry);
         prepare(
             ui,
@@ -364,6 +382,7 @@ pub fn request_preview(ui: &mut Ui) {
                 px,
                 pdf_px,
                 ahead,
+                cancel,
             },
         );
     }
@@ -381,7 +400,7 @@ fn prepare(ui: &Ui, request: Request) {
         },
         move |ui, _, found| {
             let Some(glance) = &mut ui.glance else { return };
-            if !glance.ahead.loading.remove(&path) {
+            if glance.ahead.loading.remove(&path).is_none() {
                 return;
             }
             glance.ahead.ready.insert(path, (stamp, found));
@@ -397,6 +416,7 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
         px,
         pdf_px,
         ahead,
+        cancel,
     } = request;
     if ahead && !tally_core::mounts::is_local(&entry.path()) {
         return Prepared::Skipped;
@@ -429,19 +449,25 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
         Kind::Video | Kind::Audio if !playable => Some(Body::Failed(NO_PREVIEW.into())),
         Kind::Other => {
             if playable
-                && let Some(preview) =
-                    crate::plugins::preview_for_glance(services, &path, Some(&detected_mime), px)
+                && let Some(preview) = crate::plugins::preview_for_glance(
+                    services,
+                    &path,
+                    Some(&detected_mime),
+                    px,
+                    &cancel,
+                )
             {
                 Some(match preview {
                     Ok(tally_core::plugins::PreviewContent::Text(text)) => Body::Text(text.into()),
-                    Ok(tally_core::plugins::PreviewContent::Png(png_path)) => {
+                    Ok(tally_core::plugins::PreviewContent::Png {
+                        path: png_path,
+                        dir,
+                    }) => {
                         let out = match services.read_picture(&png_path, px) {
                             Ok(image) => Body::Picture(image),
                             Err(error) => Body::Failed(error),
                         };
-                        if let Some(dir) = png_path.parent() {
-                            let _ = tally_core::safe_fs::remove_whole(dir);
-                        }
+                        let _ = tally_core::safe_fs::remove_whole(&dir);
                         out
                     }
                     Err(error) => Body::Failed(error),

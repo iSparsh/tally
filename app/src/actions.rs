@@ -1323,7 +1323,7 @@ pub fn track_plugin_job(ui: &mut Ui, id: u64, label: &str, paths: &[PathBuf]) {
         first: paths.first().cloned(),
         items: paths.len(),
         origin: Some(ui.pane().location.clone()),
-        external: true,
+        kind: crate::services::JobKind::Plugin,
         ..Default::default()
     });
     trim_jobs(&mut ui.jobs);

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use crate::lucide;
 use rune::{
@@ -92,7 +93,7 @@ pub struct SettingsState {
     pub saved_at: HashMap<String, std::time::Instant>,
     pub highlight: Option<(String, std::time::Instant)>,
     pub restore_armed: Option<std::time::Instant>,
-    pub plugin_detail: Option<String>,
+    pub plugin_detail: Option<PathBuf>,
     pub plugin_fields: HashMap<(String, String), TextEdit>,
     pub plugin_settings_undo: Option<(
         String,
@@ -460,22 +461,24 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
             .restore_armed
             .is_some_and(|at| at.elapsed() < RESTORE_CONFIRM);
     let restore: Option<El> = if on_plugins_tab {
-        settings.plugin_detail.as_deref().and_then(|pid| {
+        settings.plugin_detail.as_deref().and_then(|detail_path| {
             let catalog = s.services.plugins();
+            let record = catalog.record_by_path(detail_path)?;
             let has_settings = !catalog.store.broken
-                && catalog
-                    .record(pid)
-                    .and_then(|r| r.manifest.as_ref())
+                && record.problem.is_none()
+                && record
+                    .manifest
+                    .as_ref()
                     .is_some_and(|m| !m.settings.is_empty());
+            let pid_owned = record.id.clone();
             drop(catalog);
             if !has_settings {
                 return None;
             }
-            let pid_owned = pid.to_owned();
             let can_undo = settings
                 .plugin_settings_undo
                 .as_ref()
-                .is_some_and(|(id, _)| id == pid);
+                .is_some_and(|(id, _)| id == &pid_owned);
             let label = if can_undo { "Undo" } else { "Restore defaults" };
             let btn = if compact {
                 IconButton::new(&lucide::ROTATE_CCW)
@@ -2070,9 +2073,9 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
 
 fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
     if query.is_empty()
-        && let Some(id) = settings.plugin_detail.as_deref()
+        && let Some(path) = settings.plugin_detail.as_deref()
     {
-        return plugin_detail_page(s, k, settings, id);
+        return plugin_detail_page(s, k, settings, path);
     }
     let catalog = s.services.plugins();
     let store_broken = catalog.store.broken;
@@ -2161,7 +2164,7 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
             record.manifest.as_ref().and_then(|m| m.icon.as_deref()),
             record.source.is_script(),
         );
-        let open_id = record.id.clone();
+        let open_path = record.source.path().to_path_buf();
         let toggle_id = record.id.clone();
         let enabled = record.enabled && record.problem.is_none();
         let disabled_switch = record.problem.is_some() || store_broken;
@@ -2173,7 +2176,7 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut Ui| {
                 if let Some(state) = s.settings.as_mut() {
-                    state.plugin_detail = Some(open_id.clone());
+                    state.plugin_detail = Some(open_path.clone());
                     state.plugin_settings_undo = None;
                 }
             })
@@ -2201,9 +2204,9 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
                 s.services.set_plugin_enabled(&toggle_id, !enabled);
             })
             .build(k);
-        let chevron_id = record.id.clone();
+        let chevron_path = record.source.path().to_path_buf();
         let row_el = row()
-            .key(format!("plugin-row-{}", record.id))
+            .key(format!("plugin-row-{}", record.source.path().display()))
             .w_full()
             .min_h(ROW_MIN_H)
             .px(ROW_PX)
@@ -2224,7 +2227,7 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
                     .help(format!("Open {}", record.name))
                     .on_press(move |s: &mut Ui| {
                         if let Some(state) = s.settings.as_mut() {
-                            state.plugin_detail = Some(chevron_id.clone());
+                            state.plugin_detail = Some(chevron_path.clone());
                             state.plugin_settings_undo = None;
                         }
                     })
@@ -2247,9 +2250,9 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
     panel
 }
 
-fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, id: &str) -> Option<El> {
+fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, detail_path: &Path) -> Option<El> {
     let catalog = s.services.plugins();
-    let Some(record) = catalog.record(id) else {
+    let Some(record) = catalog.record_by_path(detail_path) else {
         return Some(
             col().w_full().gap(12.0).child(
                 Button::new("Back to Plugins")

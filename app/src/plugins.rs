@@ -66,6 +66,10 @@ impl PluginCatalog {
         self.records.iter().find(|r| r.id == id)
     }
 
+    pub fn record_by_path(&self, path: &Path) -> Option<&PluginRecord> {
+        self.records.iter().find(|r| r.source.path() == path)
+    }
+
     pub fn row_error<'a>(&'a self, record: &'a PluginRecord) -> Option<&'a str> {
         record
             .problem
@@ -385,6 +389,9 @@ pub fn invoke_action(
     if let Some(input_def) = &action.input
         && provided_input.is_none()
     {
+        if ui.dialog.is_some() {
+            return;
+        }
         ui.dialog = Some(Dialog::PluginInput {
             plugin_id: record.id.clone(),
             action_id: action.id.clone(),
@@ -716,9 +723,9 @@ fn start_action_job(
     spawn_plugin_job(ui, record, action.label, paths, kind);
 }
 
-pub fn fetch_send_targets(ui: &mut Ui, generation: u64) -> bool {
+pub fn fetch_send_targets(ui: &mut Ui, generation: u64) -> Option<CancelHandle> {
     if ui.chooser.is_some() {
-        return false;
+        return None;
     }
     let catalog = ui.services.plugins();
     let providers: Vec<(PluginRecord, String, &'static Icon, Map<String, Value>)> = catalog
@@ -735,51 +742,64 @@ pub fn fetch_send_targets(ui: &mut Ui, generation: u64) -> bool {
         .collect();
     drop(catalog);
     if providers.is_empty() {
-        return false;
+        return None;
     }
-    let services = ui.services.clone();
-    let worker_services = services.clone();
+    let cancel = CancelHandle::new();
+    let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(providers.len()));
     let window = ui.id;
-    services.background(move || {
-        let services = worker_services;
-        let mut choices = Vec::new();
-        let mut errors = Vec::new();
-        let cancel = CancelHandle::new();
-        for (record, provider_label, default_icon, settings) in providers {
-            let request = Request::Targets { settings };
-            let mut ignore = |_| {};
-            match tally_core::plugins::call(&record, &request, "targets", &cancel, &mut ignore) {
-                Ok(Outcome::Targets(found)) => {
-                    services.clear_plugin_error(&record.id);
-                    for target in found {
-                        let icon = target
-                            .icon
-                            .as_deref()
-                            .map(|name| icon_for(Some(name), false))
-                            .unwrap_or(default_icon);
-                        choices.push(SendChoice {
-                            plugin_id: record.id.clone(),
-                            provider_label: provider_label.clone(),
-                            target,
-                            icon,
-                        });
+    for (record, provider_label, default_icon, settings) in providers {
+        let services = ui.services.clone();
+        let worker_services = services.clone();
+        let cancel = cancel.clone();
+        let remaining = remaining.clone();
+        services.background(move || {
+            let services = worker_services;
+            let mut choices = Vec::new();
+            let mut errors = Vec::new();
+            if !cancel.is_cancelled() {
+                let request = Request::Targets { settings };
+                let mut ignore = |_| {};
+                match tally_core::plugins::call(&record, &request, "targets", &cancel, &mut ignore)
+                {
+                    Ok(Outcome::Targets(found)) => {
+                        services.clear_plugin_error(&record.id);
+                        for target in found {
+                            let icon = target
+                                .icon
+                                .as_deref()
+                                .map(|name| icon_for(Some(name), false))
+                                .unwrap_or(default_icon);
+                            choices.push(SendChoice {
+                                plugin_id: record.id.clone(),
+                                provider_label: provider_label.clone(),
+                                target,
+                                icon,
+                            });
+                        }
+                    }
+                    Ok(Outcome::OperationError(msg)) => {
+                        errors.push(format!("{provider_label}: {msg}"));
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        if !err.cancelled {
+                            services.record_plugin_error(&record.id, err.message.clone());
+                            errors.push(format!("{provider_label}: {}", err.message));
+                        }
                     }
                 }
-                Ok(Outcome::OperationError(msg)) => {
-                    errors.push(format!("{provider_label}: {msg}"));
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    services.record_plugin_error(&record.id, err.message.clone());
-                    errors.push(format!("{provider_label}: {}", err.message));
-                }
             }
-        }
-        services.push_followup(window, move |ui, _| {
-            crate::nearby::receive_plugin_send_targets(ui, generation, choices, errors);
+            let done = remaining.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
+            if !cancel.is_cancelled() {
+                services.push_followup(window, move |ui, _| {
+                    crate::nearby::append_plugin_send_targets(
+                        ui, generation, choices, errors, done,
+                    );
+                });
+            }
         });
-    });
-    true
+    }
+    Some(cancel)
 }
 
 pub fn send_to_target(
@@ -820,19 +840,21 @@ pub fn preview_for_glance(
     path: &Path,
     mime: Option<&str>,
     px: u32,
+    cancel: &CancelHandle,
 ) -> Option<Result<PreviewContent, String>> {
     let (record, settings) = {
         let catalog = services.plugins();
         catalog.preview_for(path, mime)?
     };
-    let cancel = CancelHandle::new();
-    match tally_core::plugins::run_preview(&record, path, px, px, settings, &cancel) {
+    match tally_core::plugins::run_preview(&record, path, px, px, settings, cancel) {
         Ok(content) => {
             services.clear_plugin_error(&record.id);
             Some(Ok(content))
         }
         Err(error) => {
-            services.record_plugin_error(&record.id, error.message.clone());
+            if !error.cancelled {
+                services.record_plugin_error(&record.id, error.message.clone());
+            }
             Some(Err(error.message))
         }
     }
@@ -1588,15 +1610,21 @@ menus = ["file"]
                         .any(|e| e.options.title.contains("Sent 1 file to studio-mac"))
                 }));
 
-                let preview = preview_for_glance(&app.rt.state.services, &app.data_file, None, 640)
-                    .expect("previewer matched")
-                    .expect("previewer succeeded");
+                let preview = preview_for_glance(
+                    &app.rt.state.services,
+                    &app.data_file,
+                    None,
+                    640,
+                    &CancelHandle::new(),
+                )
+                .expect("previewer matched")
+                .expect("previewer succeeded");
                 match preview {
                     PreviewContent::Text(text) => {
                         assert!(text.contains("Records: 2"));
                         assert!(text.contains("alpha=1"));
                     }
-                    PreviewContent::Png(_) => panic!("expected text preview"),
+                    PreviewContent::Png { .. } => panic!("expected text preview"),
                 }
 
                 app.rt
@@ -1640,12 +1668,12 @@ menus = ["file"]
         crate::isolated_test::run(
             "plugins::tests::a_plugin_added_while_settings_are_open_takes_typing",
             || {
-                install_fixture_plugins();
+                let (plugins_root, _) = install_fixture_plugins();
                 let mut app = TestApp::new(true);
-                app.rt.update(|s, _| {
+                app.rt.update(move |s, _| {
                     let mut st = crate::settings::SettingsState::new();
                     st.tab = crate::settings::PLUGINS_TAB;
-                    st.plugin_detail = Some("image-tools".into());
+                    st.plugin_detail = Some(plugins_root.join("image-tools"));
                     st.plugin_fields.clear();
                     s.settings = Some(st);
                 });
@@ -1679,7 +1707,7 @@ menus = ["file"]
         crate::isolated_test::run(
             "plugins::tests::render_plugin_surfaces_dark_and_light",
             || {
-                install_fixture_plugins();
+                let (plugins_root, _) = install_fixture_plugins();
                 let mut pair_sigs: HashMap<&'static str, Vec<(u64, u64)>> = HashMap::new();
 
                 for dark in [true, false] {
@@ -1715,18 +1743,20 @@ menus = ["file"]
                     let sig = app.capture_and_maybe_save(&format!("settings_plugins_list_{theme}"));
                     pair_sigs.entry("settings_list").or_default().push(sig);
 
-                    app.rt.update(|s, _| {
+                    let image_tools_path = plugins_root.join("image-tools");
+                    app.rt.update(move |s, _| {
                         if let Some(st) = s.settings.as_mut() {
-                            st.plugin_detail = Some("image-tools".into());
+                            st.plugin_detail = Some(image_tools_path);
                         }
                     });
                     let sig =
                         app.capture_and_maybe_save(&format!("settings_plugins_detail_{theme}"));
                     pair_sigs.entry("settings_detail").or_default().push(sig);
 
-                    app.rt.update(|s, _| {
+                    let broken_path = plugins_root.join("broken-plugin");
+                    app.rt.update(move |s, _| {
                         if let Some(st) = s.settings.as_mut() {
-                            st.plugin_detail = Some("broken-plugin".into());
+                            st.plugin_detail = Some(broken_path);
                         }
                     });
                     let sig =
@@ -2010,7 +2040,7 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
         crate::isolated_test::run(
             "plugins::tests::restore_defaults_on_plugin_page_resets_only_that_plugin_with_undo",
             || {
-                install_fixture_plugins();
+                let (plugins_root, _) = install_fixture_plugins();
                 let mut app = TestApp::new(true);
 
                 app.rt.state.services.update_config(|c| {
@@ -2043,9 +2073,10 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                     "Plugins list page should hide Restore defaults"
                 );
 
-                app.rt.update(|s, _| {
+                let image_tools_path = plugins_root.join("image-tools");
+                app.rt.update(move |s, _| {
                     if let Some(st) = s.settings.as_mut() {
-                        st.plugin_detail = Some("image-tools".into());
+                        st.plugin_detail = Some(image_tools_path);
                     }
                 });
                 app.frame();
@@ -2357,6 +2388,266 @@ time.sleep(30)
                 assert!(
                     !settings_texts.iter().any(|t| t.contains("os error")),
                     "Plugins page must not leak os error: {settings_texts:?}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn send_targets_run_in_parallel_and_cancel_when_picker_closes() {
+        crate::isolated_test::run(
+            "plugins::tests::send_targets_run_in_parallel_and_cancel_when_picker_closes",
+            || {
+                let plugins_root = tally_core::plugins::plugins_dir();
+                fs::create_dir_all(&plugins_root).unwrap();
+
+                let fast_dir = plugins_root.join("fast-send");
+                fs::create_dir_all(&fast_dir).unwrap();
+                fs::write(
+                    fast_dir.join("plugin.toml"),
+                    r#"
+id = "fast-send"
+name = "Fast Send"
+run = "run.py"
+
+[send]
+label = "Fast Send"
+"#,
+                )
+                .unwrap();
+                write_exec(
+                    &fast_dir.join("run.py"),
+                    r#"#!/usr/bin/python3
+import json, sys
+sys.stdin.readline()
+print(json.dumps({"op": "targets", "targets": [{"id": "fast-node", "label": "Fast Node", "ready": True}]}), flush=True)
+"#,
+                );
+
+                let slow_dir = plugins_root.join("slow-send");
+                fs::create_dir_all(&slow_dir).unwrap();
+                let pid_file = slow_dir.join("slow.pid");
+                fs::write(
+                    slow_dir.join("plugin.toml"),
+                    r#"
+id = "slow-send"
+name = "Slow Send"
+run = "run.py"
+
+[send]
+label = "Slow Send"
+"#,
+                )
+                .unwrap();
+                write_exec(
+                    &slow_dir.join("run.py"),
+                    &format!(
+                        "#!/usr/bin/python3\nimport os, sys, time\nsys.stdin.readline()\nopen({:?}, 'w').write(str(os.getpid()))\ntime.sleep(30)\n",
+                        pid_file
+                    ),
+                );
+
+                let mut app = TestApp::new(true);
+                let opened_at = Instant::now();
+                app.rt
+                    .update(|s, _| crate::nearby::open_send_picker_for_selection(s));
+
+                assert!(
+                    app.poll_until(|s| {
+                        s.send_picker.as_ref().is_some_and(|p| {
+                            p.plugin_targets
+                                .iter()
+                                .any(|t| t.target.label == "Fast Node")
+                        })
+                    }),
+                    "fast provider target must arrive before slow provider times out"
+                );
+                assert!(opened_at.elapsed() < Duration::from_secs(3));
+                assert!(
+                    app.rt
+                        .state
+                        .send_picker
+                        .as_ref()
+                        .is_some_and(|p| p.plugin_loading),
+                    "slow provider should still be loading"
+                );
+                assert!(app.poll_until(|_| pid_file.exists()));
+                let slow_pid: i32 = fs::read_to_string(&pid_file)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+
+                app.rt.update(crate::nearby::close_send_picker);
+                assert!(app.poll_until(|_| unsafe { libc::kill(slow_pid, 0) } != 0));
+                let catalog = app.rt.state.services.plugins();
+                assert!(
+                    !catalog.runtime_errors.contains_key("slow-send"),
+                    "cancelled send-target query must not record a runtime error"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn glance_closing_cancels_inflight_previewer() {
+        crate::isolated_test::run(
+            "plugins::tests::glance_closing_cancels_inflight_previewer",
+            || {
+                let plugins_root = tally_core::plugins::plugins_dir();
+                let slow_dir = plugins_root.join("slow-preview");
+                fs::create_dir_all(&slow_dir).unwrap();
+                fs::write(
+                    slow_dir.join("plugin.toml"),
+                    r#"
+id = "slow-preview"
+name = "Slow Preview"
+run = "preview.py"
+
+[preview]
+extensions = ["slowprev"]
+output = "text"
+"#,
+                )
+                .unwrap();
+                write_exec(
+                    &slow_dir.join("preview.py"),
+                    r#"#!/usr/bin/python3
+import json, os, sys, time
+req = json.loads(sys.stdin.readline())
+with open(os.path.join(req["out_dir"], "pid.txt"), "w") as fh:
+    fh.write(str(os.getpid()))
+time.sleep(30)
+"#,
+                );
+
+                let mut app = TestApp::new(true);
+                let sample = app.dir.path().join("slow.slowprev");
+                fs::write(&sample, b"\x00\x01\x02\x03binary-slowprev").unwrap();
+                app.rt.update(|s, _| {
+                    let config = s.services.config();
+                    s.pane_mut().generation += 1;
+                    let listing = tally_core::listing::list(&s.pane().location, Default::default());
+                    s.pane_mut()
+                        .apply_listing(listing, Default::default(), &config);
+                    s.pane_mut().select_only(sample.clone());
+                    crate::actions::open_glance(s);
+                });
+                app.frame();
+
+                let find_pid = || -> Option<i32> {
+                    for entry in fs::read_dir(std::env::temp_dir()).ok()?.flatten() {
+                        let name = entry.file_name();
+                        if !name.to_string_lossy().starts_with("tally-preview") {
+                            continue;
+                        }
+                        let pid_path = entry.path().join("pid.txt");
+                        if let Ok(raw) = fs::read_to_string(&pid_path)
+                            && let Ok(pid) = raw.trim().parse::<i32>()
+                        {
+                            return Some(pid);
+                        }
+                    }
+                    None
+                };
+
+                assert!(app.poll_until(|_| find_pid().is_some()));
+                let preview_pid = find_pid().unwrap();
+
+                app.rt.update(|s, _| {
+                    s.glance = None;
+                });
+                assert!(app.poll_until(|_| unsafe { libc::kill(preview_pid, 0) } != 0));
+                let catalog = app.rt.state.services.plugins();
+                assert!(
+                    !catalog.runtime_errors.contains_key("slow-preview"),
+                    "cancelled previewer must not record a runtime error"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn duplicate_plugin_ids_open_distinct_details_and_dialog_guard_keeps_open_dialog() {
+        crate::isolated_test::run(
+            "plugins::tests::duplicate_plugin_ids_open_distinct_details_and_dialog_guard_keeps_open_dialog",
+            || {
+                let (plugins_root, _) = install_fixture_plugins();
+                for (folder, label) in [("aaa-dup", "Alpha First"), ("zzz-dup", "Alpha Second")] {
+                    let dir = plugins_root.join(folder);
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::write(
+                        dir.join("plugin.toml"),
+                        format!(
+                            "id = \"dup.demo\"\nname = \"{label}\"\nrun = \"run.py\"\n[[actions]]\nid = \"go\"\nlabel = \"{label}\"\n"
+                        ),
+                    )
+                    .unwrap();
+                    write_exec(&dir.join("run.py"), "#!/usr/bin/python3\n");
+                }
+
+                let mut app = TestApp::new(true);
+                app.rt.update(|s, _| {
+                    let mut st = crate::settings::SettingsState::new();
+                    st.tab = crate::settings::PLUGINS_TAB;
+                    s.settings = Some(st);
+                });
+                app.frame();
+
+                let elements = app.rt.elements();
+                let open_first_btn = elements
+                    .iter()
+                    .find(|e| {
+                        e.role == "button"
+                            && (e.label.as_deref() == Some("Open Alpha First")
+                                || e.help.as_deref() == Some("Open Alpha First"))
+                    })
+                    .expect("first duplicate row open button")
+                    .path
+                    .clone();
+                let open_dup_btn = elements
+                    .iter()
+                    .find(|e| {
+                        e.role == "button"
+                            && (e.label.as_deref() == Some("Open Alpha Second")
+                                || e.help.as_deref() == Some("Open Alpha Second"))
+                    })
+                    .expect("second duplicate row open button")
+                    .path
+                    .clone();
+                assert_ne!(open_first_btn, open_dup_btn);
+                assert!(
+                    open_dup_btn.contains("zzz-dup"),
+                    "row key should include distinct plugin path: {open_dup_btn}"
+                );
+                app.rt.click(&open_dup_btn);
+                app.frame();
+
+                let detail_texts: Vec<String> = app
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .filter_map(|e| e.text.or(e.label))
+                    .collect();
+                assert!(
+                    detail_texts.iter().any(|t| t == "Alpha Second"),
+                    "expected second duplicate detail page, got {detail_texts:?}"
+                );
+                assert!(
+                    detail_texts
+                        .iter()
+                        .any(|t| t.contains("Another plugin already uses this ID")),
+                    "expected duplicate ID problem callout, got {detail_texts:?}"
+                );
+
+                app.rt.update(|s, _| {
+                    s.settings = None;
+                    s.dialog = Some(Dialog::Quit);
+                    invoke_action(s, "image-tools", "resize", MenuSurface::File, None);
+                });
+                assert!(
+                    matches!(app.rt.state.dialog, Some(Dialog::Quit)),
+                    "Dialog::PluginInput must not overwrite an open dialog"
                 );
             },
         );
