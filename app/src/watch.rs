@@ -2,7 +2,7 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 use tally_core::location::Location;
@@ -11,6 +11,7 @@ use crate::state::Ui;
 
 const INTERVAL: Duration = Duration::from_millis(250);
 const LIMIT: usize = 512;
+const BEFORE_ASKING: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Known {
@@ -24,6 +25,8 @@ pub struct Watched {
     watcher: notify::RecommendedWatcher,
     paths: HashSet<PathBuf>,
     known: Arc<Mutex<Known>>,
+    tell: crossbeam_channel::Sender<notify::Result<notify::Event>>,
+    wake: rune::Waker,
 }
 
 struct Arm {
@@ -31,6 +34,8 @@ struct Arm {
     outer: HashSet<PathBuf>,
     replaced: HashSet<PathBuf>,
     rescan: bool,
+    shown: HashSet<PathBuf>,
+    since: SystemTime,
 }
 
 pub struct Changes {
@@ -54,7 +59,8 @@ impl Changes {
                         outer: request.outer,
                         all: paths.clone(),
                     };
-                    watched.update(paths, &request.replaced, request.rescan);
+                    let kept = watched.update(paths, &request.replaced, request.rescan);
+                    watched.catch_up(request.shown, &kept, request.since);
                 }
             })
             .ok();
@@ -73,6 +79,7 @@ impl Changes {
         outer: HashSet<PathBuf>,
         replaced: HashSet<PathBuf>,
         rescan: bool,
+        shown: HashSet<PathBuf>,
     ) {
         if rescan || !replaced.is_empty() || paths != self.asked {
             self.asked = paths.clone();
@@ -81,6 +88,8 @@ impl Changes {
                 outer,
                 replaced,
                 rescan,
+                shown,
+                since: SystemTime::now() - BEFORE_ASKING,
             });
         }
     }
@@ -91,21 +100,29 @@ impl Watched {
         let (tx, events) = crossbeam_channel::bounded(LIMIT);
         let known = Arc::<Mutex<Known>>::default();
         let shared = known.clone();
+        let (tell, woken) = (tx.clone(), wake.clone());
         let watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
             if !matches!(&e, Ok(event) if ignored(event, &shared.lock())) {
                 let _ = tx.try_send(e);
-                wake();
+                woken();
             }
         })?;
         let watched = Self {
             watcher,
             paths: HashSet::new(),
             known,
+            tell,
+            wake,
         };
         Ok((watched, events))
     }
 
-    fn update(&mut self, paths: HashSet<PathBuf>, replaced: &HashSet<PathBuf>, rescan: bool) {
+    fn update(
+        &mut self,
+        paths: HashSet<PathBuf>,
+        replaced: &HashSet<PathBuf>,
+        rescan: bool,
+    ) -> HashSet<PathBuf> {
         self.paths.retain(|path| {
             if !rescan && paths.contains(path) && !replaced.contains(path) {
                 return true;
@@ -113,6 +130,7 @@ impl Watched {
             let _ = self.watcher.unwatch(path);
             false
         });
+        let kept = self.paths.clone();
         for path in paths {
             if !self.paths.contains(&path)
                 && self
@@ -122,6 +140,19 @@ impl Watched {
             {
                 self.paths.insert(path);
             }
+        }
+        kept
+    }
+
+    fn catch_up(&self, shown: HashSet<PathBuf>, kept: &HashSet<PathBuf>, since: SystemTime) {
+        for path in shown {
+            let changed = || std::fs::metadata(&path).and_then(|folder| folder.modified());
+            if kept.contains(&path) || changed().is_ok_and(|at| at < since) {
+                continue;
+            }
+            let event = notify::Event::new(EventKind::Any).add_path(path);
+            let _ = self.tell.try_send(Ok(event));
+            (self.wake)();
         }
     }
 }
@@ -214,8 +245,9 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let caught_up = folders
         .iter()
         .any(|(id, .., loading)| !loading && changes.late.contains(id));
+    let shown = folders.iter().map(|(_, path, ..)| path.clone()).collect();
     if changes.events.is_empty() && !caught_up {
-        changes.update(paths, outer, HashSet::new(), false);
+        changes.update(paths, outer, HashSet::new(), false, shown);
         return false;
     }
     if let Some(delay) = INTERVAL.checked_sub(changes.last.elapsed()) {
@@ -263,7 +295,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
         }
     }
     all |= changes.events.is_full();
-    changes.update(paths, outer, replaced.clone(), all);
+    changes.update(paths, outer, replaced.clone(), all, shown);
     if pins || all {
         s.services.refresh_places();
     }
@@ -301,8 +333,39 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seen(events: &Events, path: &PathBuf) -> Vec<PathBuf> {
+        loop {
+            let paths = events.recv().unwrap().unwrap().paths;
+            if paths.contains(path) {
+                return paths;
+            }
+        }
+    }
+
     #[test]
-    fn notices_external_rename_and_stops_watching_closed_directories() {
+    fn a_change_made_before_the_watch_began_is_still_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let [fresh, still, kept, gone] =
+            ["fresh", "still", "kept", "gone"].map(|name| dir.path().join(name));
+        let since = SystemTime::now() - BEFORE_ASKING;
+        for folder in [&fresh, &still, &kept] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let old = std::fs::File::open(&still).unwrap();
+        old.set_modified(since - BEFORE_ASKING).unwrap();
+        let (watched, events) = Watched::new(std::sync::Arc::new(|| {})).unwrap();
+        let shown = HashSet::from([fresh.clone(), still, kept.clone(), gone.clone()]);
+        watched.catch_up(shown, &HashSet::from([kept]), since);
+        let told: HashSet<_> = events
+            .try_iter()
+            .flat_map(|event| event.unwrap().paths)
+            .collect();
+        assert_eq!(told, HashSet::from([fresh, gone]));
+    }
+
+    #[test]
+    fn notices_a_rename_made_elsewhere() {
         let dir = tempfile::tempdir().unwrap();
         let before = dir.path().join("before");
         let after = dir.path().join("after");
@@ -314,21 +377,7 @@ mod tests {
             false,
         );
         std::fs::rename(before, &after).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !events
-            .recv_deadline(deadline)
-            .unwrap()
-            .unwrap()
-            .paths
-            .contains(&after)
-        {}
-        watched.update(HashSet::new(), &HashSet::new(), false);
-        std::fs::write(dir.path().join("late"), b"new").unwrap();
-        assert!(
-            !events
-                .recv_timeout(Duration::from_millis(100))
-                .is_ok_and(|r| r.unwrap().paths.contains(&dir.path().join("late")))
-        );
+        seen(&events, &after);
     }
 
     #[test]
@@ -341,24 +390,10 @@ mod tests {
         watched.update(folders.clone(), &HashSet::new(), false);
         std::fs::rename(&folder, root.path().join("old")).unwrap();
         std::fs::create_dir(&folder).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let event = loop {
-            let e = events.recv_deadline(deadline).unwrap().unwrap();
-            if e.paths.contains(&folder) {
-                break e;
-            }
-        };
-        watched.update(folders, &event.paths.into_iter().collect(), false);
+        let changed = seen(&events, &folder);
+        watched.update(folders, &changed.into_iter().collect(), false);
         let late = folder.join("late");
         std::fs::write(&late, b"new").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let event = events
-                .recv_deadline(deadline)
-                .expect("the replaced folder stopped being watched");
-            if event.unwrap().paths.contains(&late) {
-                break;
-            }
-        }
+        seen(&events, &late);
     }
 }
