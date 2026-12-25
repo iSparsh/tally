@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::config::TailnetProtocol;
 use crate::nearby::{
     TransferProgress, clean_display_text, current_username, find_program, http, sanitize_flat_name,
     unique_wire_name, write_stream_atomically,
 };
+use crate::plugins::TailnetProtocol;
 
 const DEFAULT_SOCKETS: [&str; 2] = [
     "/run/tailscale/tailscaled.sock",

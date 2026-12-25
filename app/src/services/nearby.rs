@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tally_core::config::Integration;
 use tally_core::nearby::connect::{
     ConnectSpec, ManagedKind, ManagedMount, ManagedMounts, finish_unmount_running,
     fusermount_available, sshfs_available, start_rclone_mount, start_sshfs_mount,
@@ -22,6 +21,7 @@ use tally_core::nearby::tailscale::{
 };
 use tally_core::nearby::{TransferProgress, default_device_name, find_program};
 use tally_core::operations::{OpReport, Progress};
+use tally_core::plugins::Bundled;
 
 use super::{Event, JobView, OpControl, OpEvent, Services, next_id};
 
@@ -50,7 +50,7 @@ impl TailscaleAsk {
     }
 }
 
-pub fn sign_in_key(which: Integration) -> String {
+pub fn sign_in_key(which: Bundled) -> String {
     format!("sign-in:{which:?}")
 }
 
@@ -62,7 +62,7 @@ pub enum NearbyEvent {
         result: Result<(), TailscaleError>,
     },
     DriveSignedIn {
-        which: Integration,
+        which: Bundled,
         result: Result<String, String>,
     },
     TailscaleLoaded {
@@ -166,19 +166,18 @@ impl Services {
     }
 
     pub fn wanted_drives(&self) -> Vec<CloudRemote> {
-        let wanted = self.config().integrations.clone();
-        if !wanted.any_drives() {
+        let wanted: Vec<Bundled> = self.bundled().drives().collect();
+        if wanted.is_empty() {
             return Vec::new();
         }
         tally_core::nearby::rclone::discover_remotes()
             .into_iter()
-            .filter(|remote| wanted.on(Integration::for_backend(&remote.backend)))
+            .filter(|remote| wanted.contains(&Bundled::for_backend(&remote.backend)))
             .collect()
     }
 
-    pub fn switch_integration(self: &Arc<Self>, window: u64, which: Integration, on: bool) {
-        self.update_config(move |c| c.integrations.set(which, on));
-        if which == Integration::LocalSend && !on {
+    pub fn bundled_switched(self: &Arc<Self>, window: u64, which: Bundled, on: bool) {
+        if which == Bundled::LocalSend && !on {
             self.stop_localsend_receive(window);
         }
         if !which.is_drive() {
@@ -192,7 +191,7 @@ impl Services {
         self.background(move || {
             let gone: Vec<String> = tally_core::nearby::rclone::discover_remotes()
                 .into_iter()
-                .filter(|remote| Integration::for_backend(&remote.backend) == which)
+                .filter(|remote| Bundled::for_backend(&remote.backend) == which)
                 .map(|remote| remote.name)
                 .collect();
             for mount in svc.managed_mounts_snapshot() {
@@ -206,10 +205,10 @@ impl Services {
         });
     }
 
-    pub fn sign_in_drive(self: &Arc<Self>, window: u64, which: Integration) {
+    pub fn sign_in_drive(self: &Arc<Self>, window: u64, which: Bundled) {
         let backend = match which {
-            Integration::GoogleDrive => "drive",
-            Integration::OneDrive => "onedrive",
+            Bundled::GoogleDrive => "drive",
+            Bundled::OneDrive => "onedrive",
             _ => return,
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -381,11 +380,17 @@ impl Services {
     }
 
     pub fn refresh_nearby(self: &Arc<Self>, window: u64, force_localsend: bool) {
-        let wanted = self.config().integrations.clone();
-        if wanted.tailscale {
+        let (tailscale, localsend) = {
+            let wanted = self.bundled();
+            (
+                wanted.is_on(Bundled::Tailscale),
+                wanted.is_on(Bundled::LocalSend),
+            )
+        };
+        if tailscale {
             self.refresh_tailscale(window);
         }
-        if !wanted.localsend || cfg!(test) {
+        if !localsend || cfg!(test) {
             return;
         }
 
@@ -737,7 +742,7 @@ impl Services {
         dest_dir: PathBuf,
         require_pin: bool,
     ) {
-        let limit = self.config().integrations.receive_for();
+        let limit = self.bundled().receive_for;
         let svc = self.clone();
         self.background(move || {
             if let Some(mut existing) = svc.nearby.receiver.lock().take() {

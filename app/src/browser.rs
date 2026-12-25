@@ -1629,7 +1629,7 @@ fn empty_state(s: &Ui, pane: &Pane, k: &Kit) -> El {
                 .children(s.missing.command(need).map(|command| {
                     el().w_full()
                         .max_w(NEED_WIDTH)
-                        .child(crate::integrations::command_line(k, command))
+                        .child(crate::bundled::command_line(k, command))
                 }));
         }
         let location = pane.location.clone();

@@ -1,3 +1,4 @@
+pub mod bundled;
 pub mod manifest;
 pub mod protocol;
 pub mod runtime;
@@ -5,6 +6,7 @@ pub mod store;
 
 use std::path::PathBuf;
 
+pub use bundled::{Bundled, BundledSettings, TailnetProtocol};
 pub use manifest::{
     ActionDef, ChoiceOption, InputDef, MANIFEST_FILE, Manifest, MenuSurface, OutputMode,
     PluginSource, PreviewDef, PreviewOutput, SelectionContext, SendDef, SettingDef, SettingKind,

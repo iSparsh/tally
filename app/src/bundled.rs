@@ -2,9 +2,9 @@ use rune::{El, Icon, Tx, row, text};
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Spinner,
 };
-use tally_core::config::Integration;
 use tally_core::nearby::tailscale::TailscaleState;
 use tally_core::needs::{Missing, Need};
+use tally_core::plugins::Bundled;
 
 use crate::actions;
 use crate::lucide;
@@ -12,47 +12,18 @@ use crate::services::{TailscaleAsk, sign_in_key};
 use crate::state::Ui;
 
 const COMMAND_RADIUS: f32 = 6.0;
+const COMMAND_WIDTH: f32 = 176.0;
 const SPINNER: f32 = 14.0;
 
-pub fn title(which: Integration) -> &'static str {
-    match which {
-        Integration::Tailscale => "Tailscale",
-        Integration::LocalSend => "LocalSend",
-        Integration::Servers => "Network Servers",
-        Integration::GoogleDrive => "Google Drive",
-        Integration::OneDrive => "OneDrive",
-        Integration::OtherDrives => "Other Online Drives",
-    }
-}
-
-pub fn about(which: Integration) -> &'static str {
-    match which {
-        Integration::Tailscale => "Open and send files to your own devices anywhere.",
-        Integration::LocalSend => "Send and receive files on this network.",
-        Integration::Servers => "Open SFTP, SMB, WebDAV, FTP and NFS folders.",
-        Integration::GoogleDrive | Integration::OneDrive => {
-            "Files stay online and load only when you open them."
-        }
-        Integration::OtherDrives => "Dropbox, pCloud and other drives you added to rclone.",
-    }
-}
-
-pub fn icon(which: Integration) -> &'static Icon {
-    match which {
-        Integration::Tailscale => &lucide::MONITOR,
-        Integration::LocalSend => &lucide::WIFI,
-        Integration::Servers => &lucide::SERVER,
-        Integration::GoogleDrive | Integration::OneDrive | Integration::OtherDrives => {
-            &lucide::CLOUD
-        }
-    }
+pub fn icon(which: Bundled) -> &'static Icon {
+    crate::plugins::icon_for(which.manifest().icon.as_deref(), false)
 }
 
 pub enum Fix {
     Install(Need),
     Run(String, Option<TailscaleAsk>),
     Ask(TailscaleAsk),
-    SignIn(Integration),
+    SignIn(Bundled),
 }
 
 pub struct Standing {
@@ -91,23 +62,23 @@ fn count(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-pub fn standing(s: &Ui, which: Integration) -> Standing {
+pub fn standing(s: &Ui, which: Bundled) -> Standing {
     let missing = &s.missing;
     match which {
-        Integration::Tailscale => tailscale_standing(s),
-        Integration::LocalSend => Standing::fine(if s.nearby.receiver.is_some() {
+        Bundled::Tailscale => tailscale_standing(s),
+        Bundled::LocalSend => Standing::fine(if s.nearby.receiver.is_some() {
             "Receiving"
         } else {
             "Ready"
         }),
-        Integration::Servers => match [Need::Gvfs, Need::GvfsSmb, Need::GvfsNfs]
+        Bundled::Servers => match [Need::Gvfs, Need::GvfsSmb, Need::GvfsNfs]
             .into_iter()
             .find(|need| missing.lacks(*need))
         {
             Some(need) => Standing::missing(need),
             None => Standing::fine("Ready"),
         },
-        Integration::GoogleDrive | Integration::OneDrive | Integration::OtherDrives => {
+        Bundled::GoogleDrive | Bundled::OneDrive | Bundled::OtherDrives => {
             if let Some(need) = [Need::Rclone, Need::Fuse]
                 .into_iter()
                 .find(|need| missing.lacks(*need))
@@ -117,9 +88,9 @@ pub fn standing(s: &Ui, which: Integration) -> Standing {
             let drives = s
                 .cloud_remotes
                 .iter()
-                .filter(|remote| Integration::for_backend(&remote.backend) == which)
+                .filter(|remote| Bundled::for_backend(&remote.backend) == which)
                 .count();
-            if drives == 0 && which != Integration::OtherDrives {
+            if drives == 0 && which != Bundled::OtherDrives {
                 Standing::needs("Not signed in", Fix::SignIn(which))
             } else {
                 Standing::fine(count(drives, "drive", "drives"))
@@ -177,7 +148,7 @@ pub fn ask(s: &mut Ui, ask: TailscaleAsk) {
     }
 }
 
-pub fn sign_in(s: &mut Ui, which: Integration) {
+pub fn sign_in(s: &mut Ui, which: Bundled) {
     if s.nearby.signing_in.is_none() {
         s.nearby.signing_in = Some(which);
         s.services.sign_in_drive(s.id, which);
@@ -231,7 +202,7 @@ fn small(k: &Kit, label: &str, press: impl Fn(&mut Ui) + 'static) -> El {
         .press_scale(crate::view::PRESS_SCALE)
 }
 
-fn busy(k: &Kit, label: &str, cancel: Option<Integration>) -> El {
+fn busy(k: &Kit, label: &str, cancel: Option<Bundled>) -> El {
     let waiting = row()
         .gap(8.0)
         .items_center()
@@ -256,14 +227,14 @@ pub fn ask_button(s: &Ui, k: &Kit, wanted: TailscaleAsk) -> El {
     small(k, ask_label(wanted), move |s: &mut Ui| ask(s, wanted))
 }
 
-pub fn sign_in_button(s: &Ui, k: &Kit, which: Integration, label: &str) -> El {
+pub fn sign_in_button(s: &Ui, k: &Kit, which: Bundled, label: &str) -> El {
     if s.nearby.signing_in == Some(which) {
         return busy(k, "Finish in your browser", Some(which));
     }
     small(k, label, move |s: &mut Ui| sign_in(s, which))
 }
 
-pub fn callout(s: &Ui, k: &Kit, which: Integration) -> Option<El> {
+pub fn callout(s: &Ui, k: &Kit, which: Bundled) -> Option<El> {
     let standing = standing(s, which);
     let built = match standing.fix? {
         Fix::Install(need) => Callout::neutral()
@@ -274,23 +245,25 @@ pub fn callout(s: &Ui, k: &Kit, which: Integration) -> Option<El> {
                     .command(need)
                     .map(|command| command_line(k, command)),
             ),
-        Fix::Run(command, asked) => {
-            let callout = Callout::neutral()
-                .icon(&lucide::TERMINAL)
-                .title("Run this once to let Tally use Tailscale")
-                .child(command_line(k, &command));
-            match asked {
-                Some(asked) => callout.trailing(ask_button(s, k, asked)),
-                None => callout,
-            }
-        }
+        Fix::Run(command, asked) => Callout::neutral()
+            .icon(&lucide::TERMINAL)
+            .title("Run this once to let Tally use Tailscale")
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .items_center()
+                    .child(command_line(k, &command).w(COMMAND_WIDTH).grow(1.0))
+                    .children(asked.map(|asked| ask_button(s, k, asked))),
+            ),
         Fix::Ask(wanted) => Callout::neutral()
             .icon(icon(which))
             .title(format!("Tailscale is {}", standing.note.to_lowercase()))
             .trailing(ask_button(s, k, wanted)),
         Fix::SignIn(which) => Callout::neutral()
             .icon(&lucide::CLOUD)
-            .title(format!("Sign in to {}", title(which)))
+            .title(format!("Sign in to {}", which.name()))
             .trailing(sign_in_button(s, k, which, "Sign In…")),
     };
     Some(built.build(k))

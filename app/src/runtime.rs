@@ -315,7 +315,7 @@ fn handle_event(
                 if s.find_pane(pane)
                     .is_some_and(|p| p.error.is_some() && p.location.is_remote())
                 {
-                    crate::integrations::look(s);
+                    crate::bundled::look(s);
                 }
                 s.remember_arrival(pane);
                 actions::recheck_properties(s, pane);

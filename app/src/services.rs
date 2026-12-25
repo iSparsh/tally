@@ -15,6 +15,7 @@ pub use jobs::{OpControl, Question};
 pub use listings::{ListRequest, Reply, resolve};
 pub use remembered::{DEVICE, FREE_SPACE, IS_FOLDER, WRITABLE};
 pub use removal::Removal;
+
 use removal::{Reach, Removals, Work};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -41,6 +42,7 @@ use tally_core::location::{ArchiveLocation, Location};
 use tally_core::operations::{
     self, Conflict, ConflictChoice, DeleteTarget, HistoryAction, OpContext, OpReport, Progress,
 };
+use tally_core::plugins::{Bundled, BundledSettings, PluginStore};
 use tally_core::search::{self, SearchControl, SearchEvent, SearchOptions};
 use tally_core::state::State;
 use tally_core::thumbnails::{self, MediaInfo, TextPreview};
@@ -428,6 +430,7 @@ pub struct Services {
     pub history: Mutex<History>,
     commands: Mutex<VecDeque<AppCommand>>,
     plugins: RwLock<crate::plugins::PluginCatalog>,
+    bundled: RwLock<Arc<BundledSettings>>,
     plugins_io: Mutex<()>,
     plugins_gen: AtomicU64,
     plugin_cancels: Mutex<HashMap<u64, (tally_core::plugins::CancelHandle, bool)>>,
@@ -806,6 +809,7 @@ impl Services {
             history: Mutex::new(History::default()),
             commands: Mutex::new(VecDeque::new()),
             plugins: RwLock::new(crate::plugins::PluginCatalog::default()),
+            bundled: RwLock::default(),
             plugins_io: Mutex::default(),
             plugins_gen: AtomicU64::new(0),
             plugin_cancels: Mutex::new(HashMap::new()),
@@ -1972,14 +1976,27 @@ impl Services {
         self.plugins.read()
     }
 
+    pub fn bundled(&self) -> Arc<BundledSettings> {
+        self.bundled.read().clone()
+    }
+
+    fn settle_bundled(&self, store: &PluginStore) {
+        *self.bundled.write() = Arc::new(BundledSettings::read(store));
+    }
+
+    pub fn plugins_stamp(&self) -> u64 {
+        self.plugins_gen.load(Ordering::Acquire)
+    }
+
     pub fn refresh_plugins(&self) {
         let services = self.shared();
         self.background(move || {
             let _io = services.plugins_io.lock();
             let start_gen = services.plugins_gen.load(Ordering::Acquire);
             let fresh = crate::plugins::PluginCatalog::load();
-            {
+            let drives_changed = {
                 let mut current = services.plugins.write();
+                let before = services.bundled();
                 let errors = std::mem::take(&mut current.runtime_errors);
                 if services.plugins_gen.load(Ordering::Acquire) == start_gen {
                     *current = fresh;
@@ -1998,6 +2015,12 @@ impl Services {
                     .into_iter()
                     .filter(|(id, _)| ids.contains(id.as_str()))
                     .collect();
+                services.plugins_gen.fetch_add(1, Ordering::AcqRel);
+                services.settle_bundled(&current.store);
+                !services.bundled().drives().eq(before.drives())
+            };
+            if drives_changed {
+                services.refresh_places();
             }
             services.wake();
         });
@@ -2021,6 +2044,8 @@ impl Services {
             {
                 let mut current = services.plugins.write();
                 *current = fresh;
+                services.settle_bundled(&current.store);
+                services.plugins_gen.fetch_add(1, Ordering::AcqRel);
             }
             services.wake();
         });
@@ -2033,6 +2058,8 @@ impl Services {
         let mut current = self.plugins.write();
         let errors = std::mem::take(&mut current.runtime_errors);
         *current = fresh;
+        self.settle_bundled(&current.store);
+        self.plugins_gen.fetch_add(1, Ordering::AcqRel);
         let ids: HashSet<&str> = current.records.iter().map(|r| r.id.as_str()).collect();
         current.runtime_errors = errors
             .into_iter()
@@ -2068,7 +2095,7 @@ impl Services {
         }
     }
 
-    pub fn set_plugin_enabled(&self, id: &str, enabled: bool) {
+    pub fn set_plugin_enabled(&self, window: u64, id: &str, enabled: bool) {
         {
             let mut catalog = self.plugins.write();
             if catalog.store.broken {
@@ -2081,9 +2108,13 @@ impl Services {
                 }
             }
             catalog.runtime_errors.remove(id);
+            self.settle_bundled(&catalog.store);
             self.plugins_gen.fetch_add(1, Ordering::AcqRel);
         }
         self.save_plugins_store_async();
+        if let Some(which) = Bundled::from_id(id) {
+            self.shared().bundled_switched(window, which, enabled);
+        }
         self.wake();
     }
 
@@ -2105,6 +2136,7 @@ impl Services {
                 .map(|def| def.clamp(Some(&value)))
                 .unwrap_or(value);
             catalog.store.set_setting(plugin_id, key, clamped);
+            self.settle_bundled(&catalog.store);
             self.plugins_gen.fetch_add(1, Ordering::AcqRel);
         }
         self.save_plugins_store_async();
@@ -2121,6 +2153,7 @@ impl Services {
                 return None;
             }
             let prev = catalog.store.settings.remove(plugin_id)?;
+            self.settle_bundled(&catalog.store);
             if prev.is_empty() {
                 return None;
             }
@@ -2148,6 +2181,7 @@ impl Services {
                 .map(|m| m.clamped_settings(Some(&values)))
                 .unwrap_or(values);
             catalog.store.settings.insert(plugin_id.to_owned(), clamped);
+            self.settle_bundled(&catalog.store);
             self.plugins_gen.fetch_add(1, Ordering::AcqRel);
         }
         self.save_plugins_store_async();
@@ -2195,8 +2229,7 @@ impl Services {
                     let closed_path = path.clone();
                     services.push_followup(window, move |ui, _| {
                         if let Some(state) = ui.settings.as_mut()
-                            && state.page
-                                == Some(crate::settings::SubPage::Plugin(closed_path.clone()))
+                            && state.page == Some(closed_path.clone())
                         {
                             state.page = None;
                         }

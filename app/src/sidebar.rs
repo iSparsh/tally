@@ -5,10 +5,10 @@ use rune_kit::shell::{Sidebar, SidebarHeader, SidebarRow};
 use rune_kit::{FileNode, Tree, TreeItem};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
 
-use tally_core::config::Integration;
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
 use tally_core::nearby::tailscale::{TailscalePeer, TailscaleState};
+use tally_core::plugins::Bundled;
 
 use crate::actions;
 use crate::menus::TailnetTarget;
@@ -481,9 +481,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
 }
 
 fn tailnet_section(s: &Ui, k: &Kit, current: &Location) -> Option<Section> {
-    let config = s.services.config();
-    let wanted = &config.integrations;
-    if !wanted.tailscale
+    let wanted = s.services.bundled();
+    if !wanted.is_on(Bundled::Tailscale)
         || !wanted.tailnet_in_sidebar
         || !s.nearby.tailscale_loaded
         || !s.offers(&Location::Network)
@@ -515,23 +514,21 @@ fn tailnet_section(s: &Ui, k: &Kit, current: &Location) -> Option<Section> {
 }
 
 fn tailnet_off_row(s: &Ui, k: &Kit) -> El {
-    let standing = crate::integrations::standing(s, Integration::Tailscale);
+    let standing = crate::bundled::standing(s, Bundled::Tailscale);
     let asking = s.nearby.tailscale_asking.is_some();
     let ask = match standing.fix {
-        Some(crate::integrations::Fix::Ask(ask) | crate::integrations::Fix::Run(_, Some(ask))) => {
-            Some(ask)
-        }
+        Some(crate::bundled::Fix::Ask(ask) | crate::bundled::Fix::Run(_, Some(ask))) => Some(ask),
         _ => None,
     };
-    let label = ask.map_or("Tailscale Settings", crate::integrations::ask_label);
+    let label = ask.map_or("Tailscale Settings", crate::bundled::ask_label);
     let mut row = with_centered_glyph(SidebarRow::new(label), s, k, CONNECT, false)
         .height(DRIVE_ROW_HEIGHT)
         .subtitle(standing.note)
         .subtitle_color(k.c.text_muted)
         .on_select(move |s: &mut Ui, tx| {
             match ask {
-                Some(ask) => crate::integrations::ask(s, ask),
-                None => crate::settings::open_integration(s, Integration::Tailscale),
+                Some(ask) => crate::bundled::ask(s, ask),
+                None => crate::settings::open_plugin(s, Bundled::Tailscale),
             }
             tx.blur();
         });

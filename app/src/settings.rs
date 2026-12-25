@@ -1,4 +1,4 @@
-mod network;
+mod bundled;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,12 +16,13 @@ use rune_kit::{
 
 use tally_core::config::{
     ActivationMode, ColorScheme, Config, DateFormat, Density, DropAction, FilenameTruncation,
-    IconTheme, Integration, PaletteSearch, ThumbnailPolicy, TimeFormat, ToolbarItem, TypingMode,
-    ViewMode,
+    IconTheme, PaletteSearch, ThumbnailPolicy, TimeFormat, ToolbarItem, TypingMode, ViewMode,
 };
 use tally_core::entry::{GroupKey, SortKey};
+use tally_core::plugins::{Bundled, PluginRecord};
 
 use crate::actions;
+use crate::plugins::PluginCatalog;
 use crate::services::Services;
 use crate::state::{Ui, stray};
 
@@ -78,22 +79,15 @@ fn description_style(k: &Kit) -> TextStyle {
 const THUMBNAILS_TAB: usize = 5;
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
 pub const SHORTCUTS_TAB: usize = 7;
-pub const NETWORK_TAB: usize = 8;
-pub const PLUGINS_TAB: usize = 9;
+pub const PLUGINS_TAB: usize = 8;
 #[cfg(test)]
-pub const ADVANCED_TAB: usize = 10;
+pub const ADVANCED_TAB: usize = 9;
 const PERMISSIONS_NOTE: &str = "Plugins run with your permissions.";
 const SANDBOX_NOTE: &str = "Previewers run in a restricted sandbox.";
 
 pub struct AccentPick {
     hsv: Hsv,
     hex: TextEdit,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum SubPage {
-    Plugin(PathBuf),
-    Integration(Integration),
 }
 
 pub struct SettingsState {
@@ -107,10 +101,8 @@ pub struct SettingsState {
     pub saved_at: HashMap<String, std::time::Instant>,
     pub highlight: Option<(String, std::time::Instant)>,
     pub restore_armed: Option<std::time::Instant>,
-    pub page: Option<SubPage>,
+    pub page: Option<PathBuf>,
     pub looked_at: Option<std::time::Instant>,
-    pub tailnet_user: TextEdit,
-    pub receive_folder: TextEdit,
     pub plugin_fields: HashMap<(String, String), TextEdit>,
     pub plugin_settings_undo: Option<(
         String,
@@ -157,7 +149,6 @@ impl SettingsState {
                 }
             }
         }
-        let (tailnet_user, receive_folder) = network::fields(&config.integrations);
         SettingsState {
             accent: None,
             tab: 0,
@@ -171,8 +162,6 @@ impl SettingsState {
             restore_armed: None,
             page: None,
             looked_at: None,
-            tailnet_user,
-            receive_folder,
             plugin_fields,
             plugin_settings_undo: None,
         }
@@ -190,8 +179,7 @@ pub const TABS: &[(&str, &str)] = &[
     ("Thumbnails", "Previews and cache"),
     ("File Picker", "Open and save windows"),
     ("Keyboard Shortcuts", "Keys for every command"),
-    ("Network", "Devices, servers, drives"),
-    ("Plugins", "Scripts and extensions"),
+    ("Plugins", "Devices, drives, scripts"),
     ("Advanced", "Scripting and logs"),
 ];
 
@@ -204,7 +192,6 @@ pub const TAB_ICONS: &[&rune::Icon] = &[
     &lucide::IMAGE,
     &lucide::FOLDER_OPEN,
     &lucide::KEYBOARD,
-    &lucide::GLOBE,
     &lucide::PLUG,
     &lucide::SLIDERS_HORIZONTAL,
 ];
@@ -215,7 +202,7 @@ pub struct SettingItem {
     pub title: String,
     pub description: String,
     pub key: String,
-    pub page: Option<Integration>,
+    pub page: Option<PathBuf>,
 }
 
 impl SettingItem {
@@ -224,18 +211,22 @@ impl SettingItem {
     }
 }
 
-type CachedIndex = (std::sync::Arc<Config>, std::rc::Rc<Vec<SettingItem>>);
+type CachedIndex = (std::sync::Arc<Config>, u64, std::rc::Rc<Vec<SettingItem>>);
 
 thread_local! {
     static CAPTURE: std::cell::RefCell<Option<Vec<SettingItem>>> = const { std::cell::RefCell::new(None) };
     static CAPTURE_TAB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static CAPTURE_PAGE: std::cell::Cell<Option<Integration>> = const { std::cell::Cell::new(None) };
     static FLASH: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static INDEX: std::cell::RefCell<Option<CachedIndex>> = const { std::cell::RefCell::new(None) };
 }
 
-fn setting_key(tab: usize, title: &str) -> String {
-    let slug: String = title
+fn setting_key(tab: usize, page: Option<&Path>, title: &str) -> String {
+    let page = page
+        .and_then(Path::file_name)
+        .unwrap_or_default()
+        .to_string_lossy();
+    let slug: String = format!("{page} {title}")
+        .trim_start()
         .chars()
         .map(|c| {
             if c.is_alphanumeric() {
@@ -250,11 +241,12 @@ fn setting_key(tab: usize, title: &str) -> String {
 
 pub fn setting_index(s: &Ui) -> std::rc::Rc<Vec<SettingItem>> {
     let config = s.services.config();
+    let stamp = s.services.plugins_stamp();
     if let Some(cached) = INDEX.with(|i| {
         i.borrow()
             .as_ref()
-            .filter(|(c, _)| std::sync::Arc::ptr_eq(c, &config))
-            .map(|(_, items)| items.clone())
+            .filter(|(c, at, _)| std::sync::Arc::ptr_eq(c, &config) && *at == stamp)
+            .map(|(_, _, items)| items.clone())
     }) {
         return cached;
     }
@@ -265,11 +257,11 @@ pub fn setting_index(s: &Ui) -> std::rc::Rc<Vec<SettingItem>> {
         let _ = tab_body(tab, s, k, "", &state);
     }
     let items = std::rc::Rc::new(CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default());
-    INDEX.with(|i| *i.borrow_mut() = Some((config, items.clone())));
+    INDEX.with(|i| *i.borrow_mut() = Some((config, stamp, items.clone())));
     items
 }
 
-pub fn go(s: &mut Ui, tab: usize, page: Option<SubPage>) {
+pub fn go(s: &mut Ui, tab: usize, page: Option<PathBuf>) {
     let Some(state) = s.settings.as_mut() else {
         return;
     };
@@ -286,9 +278,9 @@ pub fn go(s: &mut Ui, tab: usize, page: Option<SubPage>) {
     }
 }
 
-pub fn open_integration(s: &mut Ui, which: Integration) {
+pub fn open_plugin(s: &mut Ui, which: Bundled) {
     actions::show_settings(s, None);
-    go(s, NETWORK_TAB, Some(SubPage::Integration(which)));
+    go(s, PLUGINS_TAB, Some(PathBuf::from(which.id())));
 }
 
 fn go_up(s: &mut Ui) -> bool {
@@ -306,7 +298,7 @@ fn go_up(s: &mut Ui) -> bool {
 
 pub fn reveal(s: &mut Ui, item: &SettingItem, tx: &mut Tx) {
     actions::show_settings(s, None);
-    go(s, item.tab, item.page.map(SubPage::Integration));
+    go(s, item.tab, item.page.clone());
     if let Some(state) = s.settings.as_mut() {
         state.highlight = Some((item.key.clone(), std::time::Instant::now()));
     }
@@ -317,14 +309,14 @@ pub fn poll(s: &mut Ui, tx: &mut Tx) -> bool {
     let Some(state) = s.settings.as_mut() else {
         return false;
     };
-    if matches!(state.tab, NETWORK_TAB | THUMBNAILS_TAB) {
+    if matches!(state.tab, PLUGINS_TAB | THUMBNAILS_TAB) {
         match state.looked_at.map(|at| at.elapsed()) {
             Some(age) if age < LOOK_AGAIN => tx.wake_after(LOOK_AGAIN - age),
             _ => {
                 state.looked_at = Some(std::time::Instant::now());
-                let network = state.tab == NETWORK_TAB;
-                crate::integrations::look(s);
-                if network && s.services.config().integrations.tailscale {
+                let plugins = state.tab == PLUGINS_TAB;
+                crate::bundled::look(s);
+                if plugins && crate::nearby::is_on(s, Bundled::Tailscale) {
                     crate::nearby::ask_after_tailscale(s);
                 }
                 tx.wake_after(LOOK_AGAIN);
@@ -520,10 +512,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
             .restore_armed
             .is_some_and(|at| at.elapsed() < RESTORE_CONFIRM);
     let restore: Option<El> = if on_plugins_tab {
-        page.and_then(|page| {
-            let SubPage::Plugin(detail_path) = page else {
-                return None;
-            };
+        page.and_then(|detail_path| {
             let catalog = s.services.plugins();
             let record = catalog.record_by_path(detail_path)?;
             let has_settings = !catalog.store.broken
@@ -675,7 +664,7 @@ fn crumb(k: &Kit, label: &str, press: impl Fn(&mut Ui) + 'static) -> El {
         .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted))
 }
 
-fn breadcrumb(s: &Ui, k: &Kit, tab_name: &str, page: Option<&SubPage>, searching: bool) -> El {
+fn breadcrumb(s: &Ui, k: &Kit, tab_name: &str, page: Option<&PathBuf>, searching: bool) -> El {
     let slash = || text("/").font(k.ty.ui).color(k.c.text_faint);
     let here = |label: String| {
         el().min_w(0.0).shrink().px(CRUMB_PX).child(
@@ -708,18 +697,15 @@ fn breadcrumb(s: &Ui, k: &Kit, tab_name: &str, page: Option<&SubPage>, searching
             .shortcut_hint("Alt+Left"),
         )
         .child(slash());
-    path.child(here(match page {
-        SubPage::Integration(which) => crate::integrations::title(*which).to_owned(),
-        SubPage::Plugin(path) => s.services.plugins().record_by_path(path).map_or_else(
-            || {
-                path.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            },
-            |record| record.name.clone(),
-        ),
-    }))
+    path.child(here(s.services.plugins().record_by_path(page).map_or_else(
+        || {
+            page.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        },
+        |record| record.name.clone(),
+    )))
 }
 
 fn restore_defaults(s: &mut Ui, armed: bool) {
@@ -838,7 +824,6 @@ fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState
         THUMBNAILS_TAB => thumbnails(s, k, query),
         6 => chooser(s, k, query),
         SHORTCUTS_TAB => keybinds(s, k, query, settings),
-        NETWORK_TAB => network::tab(s, k, query, settings),
         PLUGINS_TAB => plugins_tab(s, k, query, settings),
         _ => advanced(s, k, query),
     }
@@ -1843,7 +1828,7 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     let panel = p.finish()?;
     let notice = query
         .is_empty()
-        .then(|| network::thumbnails_callout(s, k))
+        .then(|| bundled::thumbnails_callout(s, k))
         .flatten();
     Some(match notice {
         Some(notice) => col()
@@ -2219,19 +2204,33 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
 
 fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
     if query.is_empty()
-        && let Some(SubPage::Plugin(path)) = &settings.page
+        && let Some(path) = &settings.page
+        && CAPTURE.with(|c| c.borrow().is_none())
     {
         return plugin_detail_page(s, k, settings, path);
     }
     let catalog = s.services.plugins();
-    let store_broken = catalog.store.broken;
-    let store_error = catalog.store_error.clone();
+    let (included, installed): (Vec<_>, Vec<_>) = catalog
+        .records
+        .iter()
+        .partition(|record| record.source.bundled().is_some());
     let mut p = Panel::new(k, query);
-
-    p.section("Folder");
+    p.section("Included");
+    for record in included {
+        plugin_row(&mut p, s, &catalog, record);
+    }
+    p.section("Installed");
+    for record in &installed {
+        plugin_row(&mut p, s, &catalog, record);
+    }
+    let folder_note = if installed.is_empty() {
+        "Drop a script or plugin folder in here."
+    } else {
+        PERMISSIONS_NOTE
+    };
     p.custom(
         "Plugins folder",
-        PERMISSIONS_NOTE,
+        folder_note,
         row()
             .w_full()
             .min_h(ROW_MIN_H)
@@ -2239,7 +2238,7 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
             .py(ROW_PY)
             .gap(ROW_GAP)
             .items_center()
-            .child(row_text(k, "Plugins folder", PERMISSIONS_NOTE))
+            .child(row_text(k, "Plugins folder", folder_note))
             .child(
                 row()
                     .gap(6.0)
@@ -2261,76 +2260,15 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
                     ),
             ),
     );
-
-    if catalog.records.is_empty() {
-        p.section("Installed");
-        p.custom(
-            "No plugins yet",
-            "Drop a script or plugin folder into the plugins folder.",
-            col()
-                .w_full()
-                .px(ROW_PX)
-                .py(18.0)
-                .gap(4.0)
-                .items_center()
-                .child(
-                    text("No plugins yet")
-                        .font(title_style(k))
-                        .color(k.c.text_base),
-                )
-                .child(
-                    text("Drop a script or plugin folder into the plugins folder.")
-                        .font(description_style(k))
-                        .color(k.c.text_muted),
-                ),
-        );
-        return p.finish();
+    if !query.is_empty() || CAPTURE.with(|c| c.borrow().is_some()) {
+        for record in &catalog.records {
+            p.page(Some(record.source.path()));
+            p.section(record.name.clone());
+            plugin_settings(&mut p, s, settings, &catalog, record);
+        }
+        p.page(None);
     }
-
-    p.section("Installed");
-    for record in &catalog.records {
-        let error = catalog
-            .row_error(record)
-            .map(crate::diagnostics::plain_cause);
-        let subtitle = error.clone().unwrap_or_else(|| {
-            record
-                .manifest
-                .as_ref()
-                .map(|m| m.description.clone())
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| {
-                    if record.source.is_script() {
-                        "Script".to_owned()
-                    } else {
-                        String::new()
-                    }
-                })
-        });
-        let icon = crate::plugins::icon_for(
-            record.manifest.as_ref().and_then(|m| m.icon.as_deref()),
-            record.source.is_script(),
-        );
-        let open_path = record.source.path().to_path_buf();
-        let toggle_id = record.id.clone();
-        let enabled = record.enabled && record.problem.is_none();
-        let disabled_switch = record.problem.is_some() || store_broken;
-        let has_error = error.is_some();
-        let row_el = entry_row(
-            k,
-            EntryRow {
-                key: format!("plugin-row-{}", record.source.path().display()),
-                icon,
-                title: record.name.clone(),
-                note: subtitle.clone(),
-                failed: has_error,
-                on: enabled,
-                locked: disabled_switch,
-            },
-            move |s| s.services.set_plugin_enabled(&toggle_id, !enabled),
-            move |s| go(s, PLUGINS_TAB, Some(SubPage::Plugin(open_path.clone()))),
-        );
-        p.custom(&record.name, &subtitle, row_el);
-    }
+    let store_error = catalog.store_error.clone();
     let panel = p.finish();
     if let Some(message) = store_error {
         let mut out = col()
@@ -2345,6 +2283,52 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
     panel
 }
 
+fn plugin_enabled(catalog: &PluginCatalog, record: &PluginRecord) -> bool {
+    record.enabled && record.problem.is_none() && !catalog.store.broken
+}
+
+fn plugin_row(p: &mut Panel, s: &Ui, catalog: &PluginCatalog, record: &PluginRecord) {
+    let error = catalog
+        .row_error(record)
+        .map(crate::diagnostics::plain_cause);
+    let failed = error.is_some();
+    let enabled = plugin_enabled(catalog, record);
+    let standing = record
+        .source
+        .bundled()
+        .filter(|_| enabled)
+        .map(|which| crate::bundled::standing(s, which).note)
+        .filter(|note| !note.is_empty());
+    let about = record
+        .manifest
+        .as_ref()
+        .map(|m| m.description.clone())
+        .filter(|about| !about.is_empty())
+        .or_else(|| record.source.is_script().then(|| "Script".to_owned()))
+        .unwrap_or_default();
+    let note = error.or(standing).unwrap_or_else(|| about.clone());
+    let open_path = record.source.path().to_path_buf();
+    let toggle_id = record.id.clone();
+    let row = entry_row(
+        p.k,
+        EntryRow {
+            key: format!("plugin-row-{}", record.source.path().display()),
+            icon: crate::plugins::icon_for(
+                record.manifest.as_ref().and_then(|m| m.icon.as_deref()),
+                record.source.is_script(),
+            ),
+            title: record.name.clone(),
+            note,
+            failed,
+            on: enabled,
+            locked: record.problem.is_some() || catalog.store.broken,
+        },
+        move |s| s.services.set_plugin_enabled(s.id, &toggle_id, !enabled),
+        move |s| go(s, PLUGINS_TAB, Some(open_path.clone())),
+    );
+    p.custom(&record.name, &about, row);
+}
+
 fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, detail_path: &Path) -> Option<El> {
     let catalog = s.services.plugins();
     let Some(record) = catalog.record_by_path(detail_path) else {
@@ -2357,7 +2341,7 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, detail_path: &P
     let error = catalog
         .row_error(record)
         .map(crate::diagnostics::plain_cause);
-    let enabled = record.enabled && record.problem.is_none() && !catalog.store.broken;
+    let enabled = plugin_enabled(&catalog, record);
     let toggle_disabled = record.problem.is_some() || catalog.store.broken;
     let toggle_id = record.id.clone();
 
@@ -2367,7 +2351,7 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, detail_path: &P
         .hide_label()
         .disabled(toggle_disabled)
         .on_toggle(move |s: &mut Ui| {
-            s.services.set_plugin_enabled(&toggle_id, !enabled);
+            s.services.set_plugin_enabled(s.id, &toggle_id, !enabled);
         })
         .build(k);
 
@@ -2413,197 +2397,24 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, detail_path: &P
         out = out.child(Callout::danger().description(message).build(k));
     }
 
-    let mut p = Panel::new(k, "");
-    if let Some(manifest) = &record.manifest
-        && !manifest.settings.is_empty()
+    let which = record.source.bundled();
+    if let Some(callout) = which
+        .filter(|which| enabled && *which != Bundled::Servers)
+        .and_then(|which| crate::bundled::callout(s, k, which))
     {
-        let values = record.settings_for(&catalog.store);
-        p.section("Settings");
-        for def in &manifest.settings {
-            let pid = record.id.clone();
-            let key = def.key.clone();
-            match &def.kind {
-                tally_core::plugins::SettingKind::Bool { default } => {
-                    let current = match values.get(&def.key) {
-                        Some(tally_core::plugins::SettingValue::Bool(v)) => *v,
-                        _ => *default,
-                    };
-                    p.custom(
-                        &def.label,
-                        &def.hint,
-                        row()
-                            .w_full()
-                            .min_h(ROW_MIN_H)
-                            .px(ROW_PX)
-                            .py(ROW_PY)
-                            .gap(ROW_GAP)
-                            .items_center()
-                            .child(row_text(k, &def.label, &def.hint))
-                            .child(
-                                Switch::new(current)
-                                    .label(def.label.clone())
-                                    .hide_label()
-                                    .disabled(!enabled)
-                                    .on_toggle(move |s: &mut Ui| {
-                                        clear_plugin_undo(s, &pid);
-                                        s.services.set_plugin_setting(
-                                            &pid,
-                                            &key,
-                                            tally_core::plugins::SettingValue::Bool(!current),
-                                        );
-                                    })
-                                    .build(k),
-                            ),
-                    );
-                }
-                tally_core::plugins::SettingKind::Int {
-                    min,
-                    max,
-                    step,
-                    default,
-                    unit,
-                } => {
-                    let current = match values.get(&def.key) {
-                        Some(tally_core::plugins::SettingValue::Int(v)) => *v,
-                        _ => *default,
-                    };
-                    let step = *step;
-                    let min_i = *min;
-                    let max_i = *max;
-                    let slider_key = format!("plugin-setting-{}-{}", record.id, def.key);
-                    let display = if unit.is_empty() {
-                        format!("{current}")
-                    } else if unit.starts_with('%') {
-                        format!("{current}{unit}")
-                    } else {
-                        format!("{current} {unit}")
-                    };
-                    p.custom(
-                        &def.label,
-                        &def.hint,
-                        row()
-                            .w_full()
-                            .min_h(ROW_MIN_H)
-                            .px(ROW_PX)
-                            .py(ROW_PY)
-                            .gap(ROW_GAP)
-                            .flex_wrap()
-                            .items_center()
-                            .child(
-                                row_text(k, &def.label, &def.hint)
-                                    .w(ROW_LABEL_MIN)
-                                    .min_w(ROW_LABEL_MIN),
-                            )
-                            .child(
-                                row()
-                                    .gap(ROW_GAP)
-                                    .grow(1.0)
-                                    .justify_end()
-                                    .items_center()
-                                    .child(
-                                        row().w(64.0).justify_end().child(
-                                            text(display.clone())
-                                                .font(description_style(k).features("'tnum' 1"))
-                                                .color(k.c.text_muted),
-                                        ),
-                                    )
-                                    .child(
-                                        Slider::new(slider_key, current as f32)
-                                            .label(def.label.clone())
-                                            .hide_label()
-                                            .range(min_i as f32..=max_i as f32)
-                                            .width(160.0)
-                                            .value_text(display.clone())
-                                            .disabled(!enabled)
-                                            .on_change(move |s: &mut Ui, val, _| {
-                                                let clamped =
-                                                    tally_core::plugins::manifest::clamp_int(
-                                                        val.round() as i64,
-                                                        min_i,
-                                                        max_i,
-                                                        step,
-                                                    );
-                                                clear_plugin_undo(s, &pid);
-                                                s.services.set_plugin_setting(
-                                                    &pid,
-                                                    &key,
-                                                    tally_core::plugins::SettingValue::Int(clamped),
-                                                );
-                                            })
-                                            .build(k),
-                                    ),
-                            ),
-                    );
-                }
-                tally_core::plugins::SettingKind::String { placeholder, .. } => {
-                    let edit_key = (record.id.clone(), def.key.clone());
-                    let saved = values
-                        .get(&def.key)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_owned();
-                    let fallback = TextEdit::new(&*saved);
-                    let edit_ref = settings.plugin_fields.get(&edit_key).unwrap_or(&fallback);
-                    let edit_id = edit_key.clone();
-                    let submit_pid = pid.clone();
-                    let submit_key = key.clone();
-                    let blur_pid = pid.clone();
-                    let blur_key = key.clone();
-                    p.field(
-                        &def.label,
-                        &def.hint,
-                        TextInput::new(edit_ref)
-                            .width(None)
-                            .label(def.label.clone())
-                            .placeholder(placeholder.clone())
-                            .disabled(!enabled)
-                            .on_edit(move |s: &mut Ui| match s.settings.as_mut() {
-                                Some(st) => st
-                                    .plugin_fields
-                                    .entry(edit_id.clone())
-                                    .or_insert_with(|| TextEdit::new(&*saved)),
-                                None => stray(&mut s.stray),
-                            })
-                            .on_submit(move |s: &mut Ui, _| {
-                                commit_plugin_string(s, &submit_pid, &submit_key)
-                            })
-                            .on_blur(move |s: &mut Ui, _| {
-                                commit_plugin_string(s, &blur_pid, &blur_key)
-                            })
-                            .build(k),
-                    );
-                }
-                tally_core::plugins::SettingKind::Choice { options, default } => {
-                    let current = values
-                        .get(&def.key)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(default);
-                    let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
-                    let chosen = options.iter().position(|o| o.value == current);
-                    let opt_values: Vec<String> = options.iter().map(|o| o.value.clone()).collect();
-                    p.choice(
-                        &def.label,
-                        &def.hint,
-                        SegmentedControl::new(&labels, chosen)
-                            .fit()
-                            .on_pick(move |s: &mut Ui, index, _| {
-                                if !enabled {
-                                    return;
-                                }
-                                if let Some(val) = opt_values.get(index) {
-                                    clear_plugin_undo(s, &pid);
-                                    s.services.set_plugin_setting(
-                                        &pid,
-                                        &key,
-                                        tally_core::plugins::SettingValue::String(val.clone()),
-                                    );
-                                }
-                            })
-                            .build(segment_kit(k)),
-                    );
-                }
-            }
-        }
+        out = out.child(callout);
+    }
+
+    let mut p = Panel::new(k, "");
+    p.page(Some(detail_path));
+    p.section(match which {
+        Some(Bundled::Servers) => "Support",
+        Some(which) if which.is_drive() => "Drives",
+        _ => "Settings",
+    });
+    plugin_settings(&mut p, s, settings, &catalog, record);
+    if which.is_some() {
+        return Some(out.children(p.finish()));
     }
 
     p.section("Details");
@@ -2674,12 +2485,219 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, detail_path: &P
     Some(out)
 }
 
+fn plugin_settings(
+    p: &mut Panel,
+    s: &Ui,
+    settings: &SettingsState,
+    catalog: &PluginCatalog,
+    record: &PluginRecord,
+) {
+    let k = p.k;
+    let enabled = plugin_enabled(catalog, record);
+    if let Some(which) = record.source.bundled().filter(|_| enabled) {
+        bundled::rows(p, s, which);
+    }
+    let Some(manifest) = &record.manifest else {
+        return;
+    };
+    let values = record.settings_for(&catalog.store);
+    for def in &manifest.settings {
+        let pid = record.id.clone();
+        let key = def.key.clone();
+        match &def.kind {
+            tally_core::plugins::SettingKind::Bool { default } => {
+                let current = match values.get(&def.key) {
+                    Some(tally_core::plugins::SettingValue::Bool(v)) => *v,
+                    _ => *default,
+                };
+                p.custom(
+                    &def.label,
+                    &def.hint,
+                    row()
+                        .w_full()
+                        .min_h(ROW_MIN_H)
+                        .px(ROW_PX)
+                        .py(ROW_PY)
+                        .gap(ROW_GAP)
+                        .items_center()
+                        .child(row_text(k, &def.label, &def.hint))
+                        .child(
+                            Switch::new(current)
+                                .label(def.label.clone())
+                                .hide_label()
+                                .disabled(!enabled)
+                                .on_toggle(move |s: &mut Ui| {
+                                    clear_plugin_undo(s, &pid);
+                                    s.services.set_plugin_setting(
+                                        &pid,
+                                        &key,
+                                        tally_core::plugins::SettingValue::Bool(!current),
+                                    );
+                                })
+                                .build(k),
+                        ),
+                );
+            }
+            tally_core::plugins::SettingKind::Int {
+                min,
+                max,
+                step,
+                default,
+                unit,
+            } => {
+                let current = match values.get(&def.key) {
+                    Some(tally_core::plugins::SettingValue::Int(v)) => *v,
+                    _ => *default,
+                };
+                let step = *step;
+                let min_i = *min;
+                let max_i = *max;
+                let slider_key = format!("plugin-setting-{}-{}", record.id, def.key);
+                let display = if unit.is_empty() {
+                    format!("{current}")
+                } else if unit.starts_with('%') {
+                    format!("{current}{unit}")
+                } else {
+                    format!("{current} {unit}")
+                };
+                p.custom(
+                    &def.label,
+                    &def.hint,
+                    row()
+                        .w_full()
+                        .min_h(ROW_MIN_H)
+                        .px(ROW_PX)
+                        .py(ROW_PY)
+                        .gap(ROW_GAP)
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            row_text(k, &def.label, &def.hint)
+                                .w(ROW_LABEL_MIN)
+                                .min_w(ROW_LABEL_MIN),
+                        )
+                        .child(
+                            row()
+                                .gap(ROW_GAP)
+                                .grow(1.0)
+                                .justify_end()
+                                .items_center()
+                                .child(
+                                    row().w(64.0).justify_end().child(
+                                        text(display.clone())
+                                            .font(description_style(k).features("'tnum' 1"))
+                                            .color(k.c.text_muted),
+                                    ),
+                                )
+                                .child(
+                                    Slider::new(slider_key, current as f32)
+                                        .label(def.label.clone())
+                                        .hide_label()
+                                        .range(min_i as f32..=max_i as f32)
+                                        .width(160.0)
+                                        .value_text(display.clone())
+                                        .disabled(!enabled)
+                                        .on_change(move |s: &mut Ui, val, _| {
+                                            let clamped = tally_core::plugins::manifest::clamp_int(
+                                                val.round() as i64,
+                                                min_i,
+                                                max_i,
+                                                step,
+                                            );
+                                            clear_plugin_undo(s, &pid);
+                                            s.services.set_plugin_setting(
+                                                &pid,
+                                                &key,
+                                                tally_core::plugins::SettingValue::Int(clamped),
+                                            );
+                                        })
+                                        .build(k),
+                                ),
+                        ),
+                );
+            }
+            tally_core::plugins::SettingKind::String { placeholder, .. } => {
+                let edit_key = (record.id.clone(), def.key.clone());
+                let saved = values
+                    .get(&def.key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let fallback = TextEdit::new(&*saved);
+                let edit_ref = settings.plugin_fields.get(&edit_key).unwrap_or(&fallback);
+                let edit_id = edit_key.clone();
+                let submit_pid = pid.clone();
+                let submit_key = key.clone();
+                let blur_pid = pid.clone();
+                let blur_key = key.clone();
+                p.field(
+                    &def.label,
+                    &def.hint,
+                    TextInput::new(edit_ref)
+                        .width(None)
+                        .label(def.label.clone())
+                        .placeholder(placeholder.clone())
+                        .disabled(!enabled)
+                        .on_edit(move |s: &mut Ui| match s.settings.as_mut() {
+                            Some(st) => st
+                                .plugin_fields
+                                .entry(edit_id.clone())
+                                .or_insert_with(|| TextEdit::new(&*saved)),
+                            None => stray(&mut s.stray),
+                        })
+                        .on_submit(move |s: &mut Ui, _| {
+                            commit_plugin_string(s, &submit_pid, &submit_key)
+                        })
+                        .on_blur(move |s: &mut Ui, _| commit_plugin_string(s, &blur_pid, &blur_key))
+                        .build(k),
+                );
+            }
+            tally_core::plugins::SettingKind::Choice { options, default } => {
+                let current = values
+                    .get(&def.key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(default);
+                let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+                let chosen = options.iter().position(|o| o.value == current);
+                let opt_values: Vec<String> = options.iter().map(|o| o.value.clone()).collect();
+                p.choice(
+                    &def.label,
+                    &def.hint,
+                    SegmentedControl::new(&labels, chosen)
+                        .fit()
+                        .on_pick(move |s: &mut Ui, index, _| {
+                            if !enabled {
+                                return;
+                            }
+                            if let Some(val) = opt_values.get(index) {
+                                clear_plugin_undo(s, &pid);
+                                s.services.set_plugin_setting(
+                                    &pid,
+                                    &key,
+                                    tally_core::plugins::SettingValue::String(val.clone()),
+                                );
+                            }
+                        })
+                        .build(segment_kit(k)),
+                );
+            }
+        }
+    }
+}
+
 fn commit_plugin_string(s: &mut Ui, plugin_id: &str, key: &str) {
     let id = (plugin_id.to_owned(), key.to_owned());
     let edited = s.settings.as_ref().and_then(|st| st.plugin_fields.get(&id));
     let Some(value) = edited.map(|edit| edit.text.clone()) else {
         return;
     };
+    match Bundled::from_id(plugin_id) {
+        Some(which) => bundled::commit(s, which, key, value),
+        None => save_plugin_string(s, plugin_id, key, value),
+    }
+}
+
+fn save_plugin_string(s: &mut Ui, plugin_id: &str, key: &str, value: String) {
     clear_plugin_undo(s, plugin_id);
     s.services.set_plugin_setting(
         plugin_id,
@@ -3232,8 +3250,9 @@ struct Panel<'a> {
     k: &'a Kit,
     query: &'a str,
     rows: Vec<El>,
-    section: Option<&'static str>,
+    section: Option<std::borrow::Cow<'static, str>>,
     section_rows: Vec<El>,
+    page: Option<PathBuf>,
 }
 
 impl<'a> Panel<'a> {
@@ -3244,12 +3263,17 @@ impl<'a> Panel<'a> {
             rows: Vec::new(),
             section: None,
             section_rows: Vec::new(),
+            page: None,
         }
     }
 
-    fn section(&mut self, title: &'static str) {
+    fn section(&mut self, title: impl Into<std::borrow::Cow<'static, str>>) {
         self.flush();
-        self.section = Some(title);
+        self.section = Some(title.into());
+    }
+
+    fn page(&mut self, page: Option<&Path>) {
+        self.page = page.map(Path::to_path_buf);
     }
 
     fn toggle(
@@ -3323,7 +3347,7 @@ impl<'a> Panel<'a> {
 
     fn admit(&mut self, title: &str, description: &str) -> Option<String> {
         let tab = CAPTURE_TAB.with(|t| t.get());
-        let key = setting_key(tab, title);
+        let key = setting_key(tab, self.page.as_deref(), title);
         let capturing = CAPTURE.with(|c| {
             let mut c = c.borrow_mut();
             match c.as_mut() {
@@ -3334,7 +3358,7 @@ impl<'a> Panel<'a> {
                             title: title.to_owned(),
                             description: description.to_owned(),
                             key: key.clone(),
-                            page: CAPTURE_PAGE.with(|at| at.get()),
+                            page: self.page.clone(),
                         });
                     }
                     true
@@ -3390,7 +3414,7 @@ impl<'a> Panel<'a> {
         self.rows.push(if title.is_empty() {
             el().h(SECTION_GAP_FIRST)
         } else {
-            section_heading(self.k, title, first)
+            section_heading(self.k, &title, first)
         });
         self.rows.push(crate::depth::raised(self.k, card));
     }

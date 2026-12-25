@@ -10,16 +10,14 @@ use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, Divider, IconButton, IconButtonVariant, Kit,
     Progress, ScrollBar, Spinner, Switch, TextInput, headless,
 };
-use tally_core::config::Integration;
 use tally_core::entry::format_size;
 use tally_core::location::{Location, display_local};
 use tally_core::nearby::connect::{ConnectSpec, ServerProtocol};
 use tally_core::nearby::localsend::{IncomingOffer, LocalSendPeer, OfferDecision};
 use tally_core::nearby::rclone::CloudRemote;
-use tally_core::nearby::tailscale::{
-    TailscaleError, TailscalePeer, TailscaleState, WaitingFile, valid_login,
-};
+use tally_core::nearby::tailscale::{TailscaleError, TailscalePeer, TailscaleState, WaitingFile};
 use tally_core::nearby::{TransferProgress, default_receive_dir};
+use tally_core::plugins::Bundled;
 
 use crate::actions;
 use crate::lucide;
@@ -80,7 +78,7 @@ pub struct NearbyState {
     pub device_hovered: Option<String>,
     pub tailscale_asking: Option<TailscaleAsk>,
     pub tailscale_seen: Option<Instant>,
-    pub signing_in: Option<Integration>,
+    pub signing_in: Option<Bundled>,
     pub signing_in_until: Option<Instant>,
     pub mount_busy: HashSet<String>,
     pub pending_pins: VecDeque<(LocalSendPeer, Vec<PathBuf>, bool)>,
@@ -121,18 +119,20 @@ impl NearbyState {
     }
 }
 
+pub fn is_on(s: &Ui, which: Bundled) -> bool {
+    s.services.bundled().is_on(which)
+}
+
 pub fn receive_folder(s: &Ui) -> PathBuf {
     s.services
-        .config()
-        .integrations
+        .bundled()
         .receive_folder
         .clone()
         .unwrap_or_else(default_receive_dir)
 }
 
 pub fn device_place(s: &Ui, peer: &TailscalePeer) -> Option<Location> {
-    let config = s.services.config();
-    let wanted = &config.integrations;
+    let wanted = s.services.bundled();
     peer.browse_uri(wanted.tailnet_protocol, &wanted.tailnet_user)
         .map(|uri| Location::Remote {
             uri,
@@ -151,14 +151,13 @@ pub fn open_device(s: &mut Ui, peer: &TailscalePeer) {
 }
 
 pub fn device_terminal(s: &mut Ui, peer: TailscalePeer, _: &mut Tx) {
-    let config = s.services.config();
-    let user = &config.integrations.tailnet_user;
-    let target = if valid_login(user) {
-        format!("{user}@{}", peer.host)
-    } else {
+    let user = s.services.bundled().tailnet_user.clone();
+    let target = if user.is_empty() {
         peer.host.clone()
+    } else {
+        format!("{user}@{}", peer.host)
     };
-    let configured = config.general.terminal_command.clone();
+    let configured = s.services.config().general.terminal_command.clone();
     s.services.offload(
         s.id,
         move || {
@@ -180,9 +179,9 @@ pub fn device_terminal(s: &mut Ui, peer: TailscalePeer, _: &mut Tx) {
 }
 
 fn tailnet_shown(s: &Ui) -> bool {
-    let config = s.services.config();
-    config.integrations.tailscale
-        && config.integrations.tailnet_in_sidebar
+    let wanted = s.services.bundled();
+    wanted.is_on(Bundled::Tailscale)
+        && wanted.tailnet_in_sidebar
         && s.sidebar_open
         && !s.away
         && s.offers(&Location::Network)
@@ -587,10 +586,9 @@ struct PickerItem {
 }
 
 pub fn refresh(s: &mut Ui, force_localsend: bool) {
-    let config = s.services.config();
-    s.nearby.tailscale_loading = config.integrations.tailscale;
-    s.nearby.localsend_scanning = config.integrations.localsend;
-    crate::integrations::look(s);
+    s.nearby.tailscale_loading = is_on(s, Bundled::Tailscale);
+    s.nearby.localsend_scanning = is_on(s, Bundled::LocalSend);
+    crate::bundled::look(s);
     s.services.refresh_nearby(s.id, force_localsend);
 }
 
@@ -675,8 +673,8 @@ pub fn close_send_picker(s: &mut Ui, tx: &mut Tx) {
 }
 
 pub fn open_connect_dialog(s: &mut Ui) {
-    if !s.services.config().integrations.servers {
-        crate::settings::open_integration(s, Integration::Servers);
+    if !is_on(s, Bundled::Servers) {
+        crate::settings::open_plugin(s, Bundled::Servers);
         return;
     }
     s.context_menu = None;
@@ -704,9 +702,11 @@ pub fn toggle_receive(s: &mut Ui) {
 
 fn start_receive(s: &mut Ui) {
     let dest = receive_folder(s);
-    let pin = s.services.config().integrations.receive_pin;
-    s.services
-        .update_config(|c| c.integrations.localsend = true);
+    let pin = s.services.bundled().receive_pin;
+    if !is_on(s, Bundled::LocalSend) {
+        s.services
+            .set_plugin_enabled(s.id, Bundled::LocalSend.id(), true);
+    }
     s.services.start_localsend_receive(s.id, dest, pin);
 }
 
@@ -833,13 +833,13 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
                 }
                 Err(TailscaleError::NeedsPermission { command }) => {
                     s.nearby.tailscale_refused = Some((ask, command));
-                    crate::settings::open_integration(s, Integration::Tailscale);
+                    crate::settings::open_plugin(s, Bundled::Tailscale);
                 }
                 Err(error) => actions::error_with_location(
                     s,
                     "Tailscale did not answer",
                     error.to_string(),
-                    Some(crate::integrations::ask_label(ask)),
+                    Some(crate::bundled::ask_label(ask)),
                 ),
             }
         }
@@ -852,7 +852,7 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
                 Err(error) if error.is_empty() => {}
                 Err(error) => actions::error_with_location(
                     s,
-                    &format!("Could not sign in to {}", crate::integrations::title(which)),
+                    &format!("Could not sign in to {}", which.name()),
                     error,
                     Some("Sign In"),
                 ),
@@ -926,9 +926,7 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
                 actions::error_with_location(s, title, msg, Some("Receive"));
             }
         }
-        NearbyEvent::ReceiveOffer(offer)
-            if s.services.config().integrations.receive_without_asking =>
-        {
+        NearbyEvent::ReceiveOffer(offer) if s.services.bundled().receive_without_asking => {
             let dest = receive_folder(s);
             s.services.accept_localsend_offer(s.id, offer, dest);
         }
@@ -1094,15 +1092,13 @@ pub fn surface_queued_dialogs(s: &mut Ui) -> (bool, Option<Duration>) {
 
 pub fn tailnet_peers(s: &Ui) -> Option<&[TailscalePeer]> {
     match &s.nearby.tailscale {
-        TailscaleState::Ready { peers, .. } if s.services.config().integrations.tailscale => {
-            Some(peers)
-        }
+        TailscaleState::Ready { peers, .. } if is_on(s, Bundled::Tailscale) => Some(peers),
         _ => None,
     }
 }
 
 fn localsend_peers(s: &Ui) -> &[LocalSendPeer] {
-    if s.services.config().integrations.localsend {
+    if is_on(s, Bundled::LocalSend) {
         &s.nearby.localsend_peers
     } else {
         &[]
@@ -1731,9 +1727,11 @@ pub fn offer_summary(offer: &IncomingOffer) -> String {
 pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
     let k = crate::view::kit_for(s, cx);
     let receiving = s.nearby.receiver.is_some();
-    let wanted = s.services.config().integrations.clone();
-    let scanning = (wanted.tailscale && s.nearby.tailscale_loading)
-        || (wanted.localsend && s.nearby.localsend_scanning);
+    let tailscale = is_on(s, Bundled::Tailscale);
+    let localsend = is_on(s, Bundled::LocalSend);
+    let servers = is_on(s, Bundled::Servers);
+    let scanning =
+        (tailscale && s.nearby.tailscale_loading) || (localsend && s.nearby.localsend_scanning);
 
     let refresh_control = if scanning {
         el().size(28.0, 28.0)
@@ -1807,20 +1805,20 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
                 .flex_wrap()
                 .items_center()
                 .gap(12.0)
-                .children(wanted.localsend.then_some(receive_toggle))
+                .children(localsend.then_some(receive_toggle))
                 .child(refresh_control)
                 .child(
                     IconButton::new(&lucide::SETTINGS)
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .help("Network Settings")
+                        .help("Plugins")
                         .on_press(|s: &mut Ui| {
-                            actions::show_settings(s, Some(crate::settings::NETWORK_TAB))
+                            actions::show_settings(s, Some(crate::settings::PLUGINS_TAB))
                         })
                         .build(k)
                         .press_scale(crate::view::PRESS_SCALE),
                 )
-                .children(wanted.servers.then_some(connect_btn)),
+                .children(servers.then_some(connect_btn)),
         );
 
     let mut content = col()
@@ -1844,11 +1842,11 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
         );
     }
 
-    if wanted.tailscale || wanted.localsend {
+    if tailscale || localsend {
         content = content.child(devices_section(s, k));
-    } else if !wanted.servers && s.cloud_remotes.is_empty() && s.dropbox_folders.is_empty() {
+    } else if !servers && s.cloud_remotes.is_empty() && s.dropbox_folders.is_empty() {
         content = content.child(
-            text("Everything here is turned off in Network settings.")
+            text("Everything here is turned off in Plugins.")
                 .wrap()
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
@@ -1860,7 +1858,7 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
         content = content.child(online_drives_section(s, k));
     }
 
-    if wanted.servers {
+    if servers {
         content = content.child(servers_section(s, k));
     }
 
@@ -2238,7 +2236,7 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
     }
 
     if rows.is_empty() {
-        let empty_text = if s.services.config().integrations.localsend {
+        let empty_text = if is_on(s, Bundled::LocalSend) {
             "No devices right now. Open LocalSend on another device on this network."
         } else {
             "No devices right now."
@@ -2598,7 +2596,7 @@ fn network_row(
 }
 
 fn tailscale_callout(s: &Ui, k: &Kit) -> Option<El> {
-    if !s.services.config().integrations.tailscale || !s.nearby.tailscale_loaded {
+    if !is_on(s, Bundled::Tailscale) || !s.nearby.tailscale_loaded {
         return None;
     }
     match &s.nearby.tailscale {
@@ -2618,7 +2616,7 @@ fn tailscale_callout(s: &Ui, k: &Kit) -> Option<El> {
                 .description(error.clone())
                 .build(k),
         ),
-        _ => crate::integrations::callout(s, k, Integration::Tailscale),
+        _ => crate::bundled::callout(s, k, Bundled::Tailscale),
     }
 }
 
@@ -2795,6 +2793,7 @@ mod tests {
                 for dark in [true, false] {
                     let theme = if dark { "dark" } else { "light" };
                     let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                    ui.services.reload_plugins_sync();
                     populate_ui(&mut ui, dark);
                     ui.preview_open = true;
                     ui.pane_mut().location = Location::Network;
@@ -3008,6 +3007,7 @@ mod tests {
                 std::fs::write(&sample, b"x").unwrap();
 
                 let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                ui.services.reload_plugins_sync();
                 ui.cloud_remotes = vec![CloudRemote {
                     name: "Google Drive".into(),
                     backend: "drive".into(),
@@ -3166,6 +3166,7 @@ mod tests {
             || {
                 let dir = tempfile::tempdir().unwrap();
                 let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                ui.services.reload_plugins_sync();
                 ui.pane_mut().location = Location::Network;
                 ui.pane_mut().loading = false;
                 let mut rt = Runtime::new(ui, crate::view::view, SHOT_SIZE, Env::new(true, 1.0));
@@ -3227,6 +3228,7 @@ mod tests {
             || {
                 let dir = tempfile::tempdir().unwrap();
                 let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                ui.services.reload_plugins_sync();
                 ui.window_size = [SHOT_SIZE.0, SHOT_SIZE.1];
                 ui.last_frame_size = [SHOT_SIZE.0, SHOT_SIZE.1];
                 ui.jobs.push(crate::services::JobView {
@@ -3271,7 +3273,7 @@ mod tests {
 
     #[test]
     fn a_refused_connection_can_be_asked_for_again() {
-        use crate::integrations::{Fix, standing};
+        use crate::bundled::{Fix, standing};
         crate::isolated_test::run(
             "nearby::tests::a_refused_connection_can_be_asked_for_again",
             || {
@@ -3298,12 +3300,12 @@ mod tests {
                     handle_event(s, refused, tx);
                     handle_event(s, loaded(TailscaleState::Disconnected), tx);
                     assert!(matches!(
-                        standing(s, Integration::Tailscale).fix,
+                        standing(s, Bundled::Tailscale).fix,
                         Some(Fix::Run(command, Some(TailscaleAsk::Connect))) if command == "allow"
                     ));
                     handle_event(s, loaded(TailscaleState::SignedOut), tx);
                     assert!(matches!(
-                        standing(s, Integration::Tailscale).fix,
+                        standing(s, Bundled::Tailscale).fix,
                         Some(Fix::Ask(TailscaleAsk::SignIn))
                     ));
                 });

@@ -696,7 +696,7 @@ fn failure_card(s: &Ui, k: &Kit, message: &str, need: Option<Need>) -> El {
     };
     let card = error_card(k, format!("Install {} to open this file", need.label()));
     match s.missing.command(need) {
-        Some(command) => card.child(crate::integrations::command_line(k, command)),
+        Some(command) => card.child(crate::bundled::command_line(k, command)),
         None => card,
     }
 }

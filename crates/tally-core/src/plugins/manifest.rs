@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::bundled::Bundled;
+
 pub const MANIFEST_FILE: &str = "plugin.toml";
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -32,6 +34,7 @@ pub const RESERVED_ID_PREFIX: &str = "tally.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginSource {
+    Bundled(Bundled),
     Folder(PathBuf),
     Script { path: PathBuf, legacy: bool },
 }
@@ -39,6 +42,7 @@ pub enum PluginSource {
 impl PluginSource {
     pub fn root(&self) -> &Path {
         match self {
+            Self::Bundled(which) => Path::new(which.id()),
             Self::Folder(dir) => dir,
             Self::Script { path, .. } => path.parent().unwrap_or_else(|| Path::new("/")),
         }
@@ -46,8 +50,16 @@ impl PluginSource {
 
     pub fn path(&self) -> &Path {
         match self {
+            Self::Bundled(which) => Path::new(which.id()),
             Self::Folder(dir) => dir,
             Self::Script { path, .. } => path,
+        }
+    }
+
+    pub fn bundled(&self) -> Option<Bundled> {
+        match self {
+            Self::Bundled(which) => Some(*which),
+            _ => None,
         }
     }
 
@@ -573,7 +585,7 @@ struct RawManifest {
     description: String,
     #[serde(default)]
     license: String,
-    run: String,
+    run: Option<String>,
     icon: Option<String>,
     icon_file: Option<String>,
     timeout_secs: Option<u64>,
@@ -690,6 +702,14 @@ fn clean_text(value: &str, field: &str, max_chars: usize, required: bool) -> Res
 }
 
 pub fn parse_manifest_toml(text: &str, fallback_id: Option<&str>) -> Result<Manifest> {
+    parse(text, fallback_id, false)
+}
+
+pub(super) fn parse_bundled(text: &str) -> Result<Manifest> {
+    parse(text, None, true)
+}
+
+fn parse(text: &str, fallback_id: Option<&str>, bundled: bool) -> Result<Manifest> {
     let raw: RawManifest = toml::from_str(text).map_err(|error| {
         let line = error
             .span()
@@ -710,7 +730,7 @@ pub fn parse_manifest_toml(text: &str, fallback_id: Option<&str>) -> Result<Mani
             .filter(|id| !id.is_empty())
             .ok_or_else(|| anyhow::anyhow!("missing plugin id"))?,
     };
-    if !valid_id(&id) {
+    if !bundled && !valid_id(&id) {
         bail!(
             "invalid plugin id `{id}` (use lowercase letters, digits, '.', '_' or '-', and do not start with `tally.`)"
         );
@@ -725,7 +745,11 @@ pub fn parse_manifest_toml(text: &str, fallback_id: Option<&str>) -> Result<Mani
         false,
     )?;
     let license = clean_text(&raw.license, "license", MAX_VERSION_CHARS, false)?;
-    let run = check_relative_path(raw.run.trim()).context("invalid `run` path")?;
+    let run = match raw.run {
+        Some(run) => check_relative_path(run.trim()).context("invalid `run` path")?,
+        None if bundled => PathBuf::new(),
+        None => bail!("missing `run`"),
+    };
     let icon = raw
         .icon
         .map(|s| clean_text(&s, "icon", MAX_ID_BYTES, false))
@@ -803,7 +827,7 @@ pub fn parse_manifest_toml(text: &str, fallback_id: Option<&str>) -> Result<Mani
         })
         .transpose()?;
 
-    if actions.is_empty() && send.is_none() && preview.is_none() {
+    if !bundled && actions.is_empty() && send.is_none() && preview.is_none() {
         bail!("plugin must declare at least one action, send provider, or previewer");
     }
 

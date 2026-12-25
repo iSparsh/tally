@@ -865,6 +865,7 @@ pub(crate) mod tests {
             let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
             ui.window_size = [SIZE.0, SIZE.1];
             ui.last_frame_size = [SIZE.0, SIZE.1];
+            ui.services.reload_plugins_sync();
             let config = ui.services.config();
             let listing = tally_core::listing::list(&ui.pane().location, Default::default());
             ui.pane_mut()
@@ -4718,13 +4719,13 @@ pub(crate) mod tests {
 
     #[test]
     fn settings_pages_open_from_their_row_and_the_path_leads_back() {
-        use crate::settings::{NETWORK_TAB, SubPage};
-        use tally_core::config::Integration;
+        use crate::settings::PLUGINS_TAB;
+        use tally_core::plugins::Bundled;
         crate::isolated_test::run(
             "keys::tests::settings_pages_open_from_their_row_and_the_path_leads_back",
             || {
                 let mut f = Fixture::new(&["a.txt"]);
-                f.set(|s| crate::actions::show_settings(s, Some(NETWORK_TAB)));
+                f.set(|s| crate::actions::show_settings(s, Some(PLUGINS_TAB)));
                 let place = |f: &Fixture| {
                     let state = f.rt.state.settings.as_ref().unwrap();
                     (state.tab, state.page.clone())
@@ -4742,11 +4743,11 @@ pub(crate) mod tests {
                     f.frame();
                 };
                 click(&mut f, "switch", "OneDrive");
-                assert!(f.rt.state.services.config().integrations.onedrive);
-                assert_eq!(place(&f), (NETWORK_TAB, None));
-                let page = Some(SubPage::Integration(Integration::LocalSend));
+                assert!(f.rt.state.services.bundled().is_on(Bundled::OneDrive));
+                assert_eq!(place(&f), (PLUGINS_TAB, None));
+                let page = Some(std::path::PathBuf::from(Bundled::LocalSend.id()));
                 click(&mut f, "button", "Open LocalSend");
-                assert_eq!(place(&f), (NETWORK_TAB, page.clone()));
+                assert_eq!(place(&f), (PLUGINS_TAB, page.clone()));
                 f.press_with(
                     Key::Left,
                     Mods {
@@ -4754,10 +4755,10 @@ pub(crate) mod tests {
                         ..Mods::default()
                     },
                 );
-                assert_eq!(place(&f), (NETWORK_TAB, None));
+                assert_eq!(place(&f), (PLUGINS_TAB, None));
                 click(&mut f, "button", "Open LocalSend");
-                click(&mut f, "link", "Network");
-                assert_eq!(place(&f), (NETWORK_TAB, None));
+                click(&mut f, "link", "Plugins");
+                assert_eq!(place(&f), (PLUGINS_TAB, None));
                 click(&mut f, "link", "Settings");
                 assert_eq!(place(&f), (0, None));
             },
@@ -4766,8 +4767,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_device_in_the_sidebar_opens_its_files_and_goes_when_turned_off() {
-        use tally_core::config::{Integration, TailnetProtocol};
         use tally_core::nearby::tailscale::{TailscalePeer, TailscaleState};
+        use tally_core::plugins::bundled::{OFFLINE, PROTOCOL, USER};
+        use tally_core::plugins::{Bundled, SettingValue};
         crate::isolated_test::run(
             "keys::tests::a_device_in_the_sidebar_opens_its_files_and_goes_when_turned_off",
             || {
@@ -4793,10 +4795,13 @@ pub(crate) mod tests {
                         taildrop_enabled: true,
                         peers,
                     };
-                    s.services.update_config(|c| {
-                        c.integrations.tailnet_protocol = TailnetProtocol::Sftp;
-                        c.integrations.tailnet_user = "sam".into();
-                    });
+                    for (key, value) in [(PROTOCOL, "sftp"), (USER, "sam")] {
+                        s.services.set_plugin_setting(
+                            Bundled::Tailscale.id(),
+                            key,
+                            SettingValue::String(value.into()),
+                        );
+                    }
                 });
                 let rows = |f: &Fixture| {
                     f.rt.elements()
@@ -4808,8 +4813,11 @@ pub(crate) mod tests {
                 assert!(rows(&f).contains("tailnet-desk"));
                 assert!(!rows(&f).contains("tailnet-attic"));
                 f.set(|s| {
-                    s.services
-                        .update_config(|c| c.integrations.tailnet_offline = true);
+                    s.services.set_plugin_setting(
+                        Bundled::Tailscale.id(),
+                        OFFLINE,
+                        SettingValue::Bool(true),
+                    );
                 });
                 assert!(rows(&f).contains("tailnet-attic"));
                 let row =
@@ -4834,7 +4842,7 @@ pub(crate) mod tests {
                 ));
                 f.set(|s| {
                     s.services
-                        .switch_integration(s.id, Integration::Tailscale, false);
+                        .set_plugin_enabled(s.id, Bundled::Tailscale.id(), false);
                 });
                 assert!(rows(&f).is_empty());
             },

@@ -397,6 +397,7 @@ fn isolated_services() -> Isolated {
         history: Mutex::default(),
         commands: Mutex::default(),
         plugins: RwLock::default(),
+        bundled: parking_lot::RwLock::default(),
         plugins_io: Mutex::default(),
         plugins_gen: AtomicU64::new(0),
         plugin_cancels: Mutex::default(),

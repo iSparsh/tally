@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::bundled::Bundled;
 use super::manifest::{
     MANIFEST_FILE, Manifest, PluginSource, SettingValue, load_folder, load_script,
     sanitize_id_from_name,
@@ -148,7 +149,13 @@ impl PluginRecord {
 }
 
 pub fn discover(store: &PluginStore) -> Vec<PluginRecord> {
-    discover_in(&super::plugins_dir(), &super::scripts_dir(), store)
+    let mut records: Vec<PluginRecord> = Bundled::ALL.map(|which| which.record(store)).into();
+    records.extend(discover_in(
+        &super::plugins_dir(),
+        &super::scripts_dir(),
+        store,
+    ));
+    records
 }
 
 pub fn discover_in(

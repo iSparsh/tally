@@ -6,11 +6,11 @@ use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuEntry, MenuItem,
 };
 
-use tally_core::config::Integration;
 use tally_core::entry::{GroupKey, SortKey};
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
 use tally_core::nearby::tailscale::TailscalePeer;
+use tally_core::plugins::{Bundled, SettingValue, bundled};
 
 use crate::actions;
 use crate::icons;
@@ -723,15 +723,18 @@ fn tailnet_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, targe
         menu = menu.item(
             menu_item(k, icons_on, "Hide Section").on_select(|s: &mut Ui| {
                 s.context_menu = None;
-                s.services
-                    .update_config(|c| c.integrations.tailnet_in_sidebar = false);
+                s.services.set_plugin_setting(
+                    Bundled::Tailscale.id(),
+                    bundled::SIDEBAR,
+                    SettingValue::Bool(false),
+                );
             }),
         );
     }
     menu = menu.item(
         menu_item(k, icons_on, "Tailscale Settings").on_select(|s: &mut Ui| {
             s.context_menu = None;
-            crate::settings::open_integration(s, Integration::Tailscale);
+            crate::settings::open_plugin(s, Bundled::Tailscale);
         }),
     );
     if target == TailnetTarget::Section && s.nearby.tailscale.is_ready() {
@@ -740,7 +743,7 @@ fn tailnet_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, targe
             .item(
                 menu_item(k, icons_on, "Disconnect Tailscale").on_select(|s: &mut Ui| {
                     s.context_menu = None;
-                    crate::integrations::ask(s, crate::services::TailscaleAsk::Disconnect);
+                    crate::bundled::ask(s, crate::services::TailscaleAsk::Disconnect);
                 }),
             );
     }

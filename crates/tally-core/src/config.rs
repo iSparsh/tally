@@ -29,7 +29,6 @@ pub struct Config {
     pub columns: Columns,
     pub thumbnails: Thumbnails,
     pub chooser: Chooser,
-    pub integrations: Integrations,
     pub keybinds: BTreeMap<String, Vec<String>>,
     pub advanced: Advanced,
 }
@@ -44,125 +43,9 @@ impl Default for Config {
             columns: Columns::default(),
             thumbnails: Thumbnails::default(),
             chooser: Chooser::default(),
-            integrations: Integrations::default(),
             keybinds: BTreeMap::new(),
             advanced: Advanced::default(),
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Integration {
-    Tailscale,
-    LocalSend,
-    Servers,
-    GoogleDrive,
-    OneDrive,
-    OtherDrives,
-}
-
-impl Integration {
-    pub const ALL: [Self; 6] = [
-        Self::Tailscale,
-        Self::LocalSend,
-        Self::Servers,
-        Self::GoogleDrive,
-        Self::OneDrive,
-        Self::OtherDrives,
-    ];
-
-    pub fn for_backend(backend: &str) -> Self {
-        match backend {
-            "drive" => Self::GoogleDrive,
-            "onedrive" => Self::OneDrive,
-            _ => Self::OtherDrives,
-        }
-    }
-
-    pub fn is_drive(self) -> bool {
-        matches!(self, Self::GoogleDrive | Self::OneDrive | Self::OtherDrives)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TailnetProtocol {
-    #[default]
-    Auto,
-    Sftp,
-    Smb,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Integrations {
-    pub tailscale: bool,
-    pub tailnet_in_sidebar: bool,
-    pub tailnet_offline: bool,
-    pub tailnet_protocol: TailnetProtocol,
-    pub tailnet_user: String,
-    pub localsend: bool,
-    pub receive_minutes: u32,
-    pub receive_without_asking: bool,
-    pub receive_pin: bool,
-    pub receive_folder: Option<PathBuf>,
-    pub servers: bool,
-    pub google_drive: bool,
-    pub onedrive: bool,
-    pub other_drives: bool,
-}
-
-impl Default for Integrations {
-    fn default() -> Self {
-        Self {
-            tailscale: true,
-            tailnet_in_sidebar: true,
-            tailnet_offline: false,
-            tailnet_protocol: TailnetProtocol::Auto,
-            tailnet_user: String::new(),
-            localsend: true,
-            receive_minutes: 10,
-            receive_without_asking: false,
-            receive_pin: false,
-            receive_folder: None,
-            servers: true,
-            google_drive: false,
-            onedrive: false,
-            other_drives: false,
-        }
-    }
-}
-
-impl Integrations {
-    pub fn on(&self, which: Integration) -> bool {
-        match which {
-            Integration::Tailscale => self.tailscale,
-            Integration::LocalSend => self.localsend,
-            Integration::Servers => self.servers,
-            Integration::GoogleDrive => self.google_drive,
-            Integration::OneDrive => self.onedrive,
-            Integration::OtherDrives => self.other_drives,
-        }
-    }
-
-    pub fn set(&mut self, which: Integration, on: bool) {
-        *match which {
-            Integration::Tailscale => &mut self.tailscale,
-            Integration::LocalSend => &mut self.localsend,
-            Integration::Servers => &mut self.servers,
-            Integration::GoogleDrive => &mut self.google_drive,
-            Integration::OneDrive => &mut self.onedrive,
-            Integration::OtherDrives => &mut self.other_drives,
-        } = on;
-    }
-
-    pub fn any_drives(&self) -> bool {
-        self.google_drive || self.onedrive || self.other_drives
-    }
-
-    pub fn receive_for(&self) -> Option<std::time::Duration> {
-        (self.receive_minutes > 0)
-            .then(|| std::time::Duration::from_secs(u64::from(self.receive_minutes) * 60))
     }
 }
 

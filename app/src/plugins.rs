@@ -236,6 +236,8 @@ pub fn icon_for(name: Option<&str>, is_script: bool) -> &'static Icon {
         "users" => &lucide::USERS,
         "user" => &lucide::USER,
         "monitor" => &lucide::MONITOR,
+        "wifi" => &lucide::WIFI,
+        "cloud" => &lucide::CLOUD,
         _ => fallback,
     }
 }
@@ -1401,7 +1403,7 @@ menus = ["file"]
                 app.rt
                     .state
                     .services
-                    .set_plugin_enabled("notes-export", false);
+                    .set_plugin_enabled(0, "notes-export", false);
                 app.frame();
 
                 {
@@ -1630,7 +1632,7 @@ menus = ["file"]
                 app.rt
                     .state
                     .services
-                    .set_plugin_enabled("image-tools", false);
+                    .set_plugin_enabled(0, "image-tools", false);
                 assert!(
                     !matching_menu_actions(&app.rt.state, MenuSurface::File)
                         .iter()
@@ -1673,9 +1675,7 @@ menus = ["file"]
                 app.rt.update(move |s, _| {
                     let mut st = crate::settings::SettingsState::new();
                     st.tab = crate::settings::PLUGINS_TAB;
-                    st.page = Some(crate::settings::SubPage::Plugin(
-                        plugins_root.join("image-tools"),
-                    ));
+                    st.page = Some(plugins_root.join("image-tools"));
                     st.plugin_fields.clear();
                     s.settings = Some(st);
                 });
@@ -1718,7 +1718,7 @@ menus = ["file"]
                     app.rt
                         .state
                         .services
-                        .set_plugin_enabled("notes-export", false);
+                        .set_plugin_enabled(0, "notes-export", false);
                     app.rt.state.services.record_plugin_error(
                         "script.fail-check",
                         "checksum mismatch on target file".into(),
@@ -1748,7 +1748,7 @@ menus = ["file"]
                     let image_tools_path = plugins_root.join("image-tools");
                     app.rt.update(move |s, _| {
                         if let Some(st) = s.settings.as_mut() {
-                            st.page = Some(crate::settings::SubPage::Plugin(image_tools_path));
+                            st.page = Some(image_tools_path);
                         }
                     });
                     let sig =
@@ -1758,7 +1758,7 @@ menus = ["file"]
                     let broken_path = plugins_root.join("broken-plugin");
                     app.rt.update(move |s, _| {
                         if let Some(st) = s.settings.as_mut() {
-                            st.page = Some(crate::settings::SubPage::Plugin(broken_path));
+                            st.page = Some(broken_path);
                         }
                     });
                     let sig =
@@ -1952,7 +1952,7 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                 app.rt
                     .state
                     .services
-                    .set_plugin_enabled("image-tools", true);
+                    .set_plugin_enabled(0, "image-tools", true);
                 app.frame();
                 assert_eq!(fs::read_to_string(&state_file).unwrap(), broken_toml);
 
@@ -1971,7 +1971,7 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                     app.rt
                         .state
                         .services
-                        .set_plugin_enabled("image-tools", enabled);
+                        .set_plugin_enabled(0, "image-tools", enabled);
                 }
                 assert!(app.poll_until(|_| {
                     let loaded = PluginStore::load_checked_from(&state_file);
@@ -1983,7 +1983,7 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                 app.rt
                     .state
                     .services
-                    .set_plugin_enabled("image-tools", true);
+                    .set_plugin_enabled(0, "image-tools", true);
                 assert!(app.poll_until(|s| {
                     s.toasts.entries().iter().any(|e| {
                         e.options
@@ -2078,7 +2078,7 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                 let image_tools_path = plugins_root.join("image-tools");
                 app.rt.update(move |s, _| {
                     if let Some(st) = s.settings.as_mut() {
-                        st.page = Some(crate::settings::SubPage::Plugin(image_tools_path));
+                        st.page = Some(image_tools_path);
                     }
                 });
                 app.frame();

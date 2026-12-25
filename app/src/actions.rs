@@ -961,7 +961,7 @@ fn show_glance(ui: &mut Ui) {
         return;
     };
     let index = ui.pane().visible_place(&entry.path()).unwrap_or(0);
-    crate::integrations::look(ui);
+    crate::bundled::look(ui);
     ui.glance = Some(Glance::new(entry, index, Default::default()));
     crate::glance::request_preview(ui);
 }

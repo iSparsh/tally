@@ -16,6 +16,7 @@ mod apart;
 mod arrivals;
 mod auth;
 mod browser;
+mod bundled;
 mod clipboard;
 mod decoder;
 mod depth;
@@ -26,7 +27,6 @@ mod drag_card;
 mod fuzz;
 mod glance;
 mod icons;
-mod integrations;
 mod ipc;
 #[cfg(test)]
 mod isolated_test;

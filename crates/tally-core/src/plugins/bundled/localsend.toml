@@ -1,0 +1,38 @@
+id = "tally.localsend"
+name = "LocalSend"
+description = "Send and receive files on this network."
+icon = "wifi"
+access = ["selection", "network"]
+
+[[settings]]
+key = "minutes"
+label = "Stop receiving after"
+type = "choice"
+default = "10"
+options = [
+  { value = "5", label = "5 min" },
+  { value = "10", label = "10 min" },
+  { value = "30", label = "30 min" },
+  { value = "60", label = "1 hour" },
+  { value = "0", label = "Never" },
+]
+
+[[settings]]
+key = "accept"
+label = "Accept files without asking"
+hint = "Anyone on this network can send you files while receiving is on."
+type = "bool"
+default = false
+
+[[settings]]
+key = "pin"
+label = "Require a PIN"
+hint = "The sender types a code shown here."
+type = "bool"
+default = false
+
+[[settings]]
+key = "folder"
+label = "Save to"
+type = "string"
+placeholder = "Downloads folder"
