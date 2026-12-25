@@ -4812,6 +4812,18 @@ pub(crate) mod tests {
                         .update_config(|c| c.integrations.tailnet_offline = true);
                 });
                 assert!(rows(&f).contains("tailnet-attic"));
+                let row =
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some("tailnet-desk"))
+                        .unwrap();
+                let [x, y, w, h] = row.rect;
+                let file = f.path("a.txt");
+                f.rt.drop_files(vec![file], Some((x + w / 2.0, y + h / 2.0)));
+                f.frame();
+                until(&mut f, |s| {
+                    s.jobs.iter().any(|job| job.label == "Send to desk")
+                });
                 f.set(|s| {
                     let peer = s.nearby.tailnet_device("desk").cloned().unwrap();
                     crate::nearby::open_device(s, &peer);

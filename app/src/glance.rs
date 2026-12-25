@@ -52,6 +52,7 @@ const UNSUPPORTED: &str = "This file type isn’t supported";
 const PDF_ERROR: &str = "Could not render this page";
 const PICTURE_ERROR: &str = "This picture can’t be shown";
 const EMPTY_ERROR: &str = "This file is empty";
+const BLANK_ERROR: &str = "This file has only blank lines";
 const BINARY_ERROR: &str = "This file looks binary and can't be shown as text";
 const PLUGIN_ERROR: &str = "This format isn’t supported.";
 const DEVICE_ERROR: &str = "Tally can’t reach your sound output.";
@@ -447,6 +448,7 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
         }),
         Kind::Text => Some(match services.read_text(&path, TEXT_MAX_BYTES) {
             Ok(found) if found.text.is_empty() => Body::Failed(EMPTY_ERROR.into()),
+            Ok(found) if found.text.trim().is_empty() => Body::Failed(BLANK_ERROR.into()),
             Ok(found) if text_is_binary(&found.text) => Body::Failed(BINARY_ERROR.into()),
             Ok(found) => match crate::table::read(&entry.name, &found.text, found.cut) {
                 Some(table) => Body::Table(table),

@@ -828,6 +828,16 @@ fn handle_event(
                 if failed && !offered && !external {
                     actions::error_for_op(s, id, &label, &report);
                 }
+                if let Some(device) = label
+                    .strip_prefix("Send to ")
+                    .filter(|_| !external && !failed && !report.cancelled && report.succeeded > 0)
+                {
+                    let text = match report.succeeded {
+                        1 => format!("Sent 1 item to {device}"),
+                        n => format!("Sent {n} items to {device}"),
+                    };
+                    actions::toast(s, &text, None);
+                }
                 actions::history_done(s, id, !failed && !report.cancelled);
                 actions::report_notices(s, id, &report);
                 if let Some(first) = report.trashed.first() {

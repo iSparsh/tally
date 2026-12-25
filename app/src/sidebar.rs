@@ -40,6 +40,7 @@ const REMOVABLE: Glyph = Glyph(
 );
 const LOCKED: Glyph = Glyph(&["channel-secure-symbolic"], &crate::lucide::LOCK);
 const TRASH: Glyph = Glyph(&["user-trash-symbolic"], &crate::lucide::TRASH_2);
+const SERVER: Glyph = Glyph(&["network-server-symbolic"], &crate::lucide::SERVER);
 const PINNED: Glyph = Glyph(&["folder-symbolic"], &crate::lucide::FOLDER);
 const NETWORK: Glyph = Glyph(&["network-workgroup-symbolic"], &crate::lucide::GLOBE);
 const REMOTE: Glyph = Glyph(
@@ -267,7 +268,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 k,
                 s,
                 &bookmark.label,
-                PINNED,
+                if location.is_remote() { SERVER } else { PINNED },
                 &location,
                 current,
                 ROW_HEIGHT,
@@ -517,7 +518,9 @@ fn tailnet_off_row(s: &Ui, k: &Kit) -> El {
     let standing = crate::integrations::standing(s, Integration::Tailscale);
     let asking = s.nearby.tailscale_asking.is_some();
     let ask = match standing.fix {
-        Some(crate::integrations::Fix::Ask(ask)) => Some(ask),
+        Some(crate::integrations::Fix::Ask(ask) | crate::integrations::Fix::Run(_, Some(ask))) => {
+            Some(ask)
+        }
         _ => None,
     };
     let label = ask.map_or("Tailscale Settings", crate::integrations::ask_label);
@@ -578,22 +581,13 @@ fn tailnet_row(s: &Ui, k: &Kit, peer: &TailscalePeer, current: &Location) -> El 
         row = row.opacity(QUIET_ROW);
     }
     if peer.can_taildrop {
-        let target = peer.clone();
-        row = row
-            .drop_feedback(|_: &Ui, info| {
-                if info.paths().is_empty() {
-                    DropFeedback::none()
-                } else {
-                    DropFeedback::from(rune::DragOperation::Copy)
-                        .accepts(rune::DragOperations::COPY)
-                }
-            })
-            .on_drop_files(move |s: &mut Ui, paths, _| {
-                if !paths.is_empty() {
-                    s.services
-                        .send_taildrop(s.id, target.clone(), paths.to_vec());
-                }
-            });
+        row = crate::nearby::device_drop(
+            s,
+            k,
+            row,
+            &peer.id,
+            crate::nearby::DeviceSendTarget::Tailscale(peer.clone()),
+        );
     }
     arrow_stop(k, crate::browser::no_autoscroll(row)).key(format!("tailnet-{}", peer.id))
 }

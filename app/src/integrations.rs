@@ -50,7 +50,7 @@ pub fn icon(which: Integration) -> &'static Icon {
 
 pub enum Fix {
     Install(Need),
-    Run(String),
+    Run(String, Option<TailscaleAsk>),
     Ask(TailscaleAsk),
     SignIn(Integration),
 }
@@ -129,8 +129,11 @@ pub fn standing(s: &Ui, which: Integration) -> Standing {
 }
 
 fn tailscale_standing(s: &Ui) -> Standing {
-    if let Some(command) = &s.nearby.tailscale_command {
-        return Standing::needs("Needs your permission", Fix::Run(command.clone()));
+    if let Some((asked, command)) = &s.nearby.tailscale_refused {
+        return Standing::needs(
+            "Needs your permission",
+            Fix::Run(command.clone(), Some(*asked)),
+        );
     }
     match &s.nearby.tailscale {
         _ if !s.nearby.tailscale_loaded => Standing::fine(""),
@@ -143,7 +146,7 @@ fn tailscale_standing(s: &Ui) -> Standing {
             Standing::needs("Disconnected", Fix::Ask(TailscaleAsk::Connect))
         }
         TailscaleState::NeedsPermission { command } => {
-            Standing::needs("Needs your permission", Fix::Run(command.clone()))
+            Standing::needs("Needs your permission", Fix::Run(command.clone(), None))
         }
         TailscaleState::Error(error) => Standing::fine(error.clone()),
         TailscaleState::Ready { peers, .. } => {
@@ -271,10 +274,16 @@ pub fn callout(s: &Ui, k: &Kit, which: Integration) -> Option<El> {
                     .command(need)
                     .map(|command| command_line(k, command)),
             ),
-        Fix::Run(command) => Callout::neutral()
-            .icon(&lucide::TERMINAL)
-            .title("Run this once to let Tally use Tailscale")
-            .child(command_line(k, &command)),
+        Fix::Run(command, asked) => {
+            let callout = Callout::neutral()
+                .icon(&lucide::TERMINAL)
+                .title("Run this once to let Tally use Tailscale")
+                .child(command_line(k, &command));
+            match asked {
+                Some(asked) => callout.trailing(ask_button(s, k, asked)),
+                None => callout,
+            }
+        }
         Fix::Ask(wanted) => Callout::neutral()
             .icon(icon(which))
             .title(format!("Tailscale is {}", standing.note.to_lowercase()))

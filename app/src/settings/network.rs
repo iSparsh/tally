@@ -335,7 +335,22 @@ fn commit_folder(s: &mut Ui) {
         );
         return;
     }
-    change(s, |i| i.receive_folder = Some(folder));
+    s.services.offload(
+        s.id,
+        move || (folder.is_dir(), folder),
+        move |s, _, (there, folder)| {
+            if there {
+                change(s, |i| i.receive_folder = Some(folder));
+            } else {
+                crate::actions::error_with_location(
+                    s,
+                    "Could not save the folder",
+                    format!("There is no folder at {typed}."),
+                    None,
+                );
+            }
+        },
+    );
 }
 
 fn servers(p: &mut Panel, s: &Ui) {

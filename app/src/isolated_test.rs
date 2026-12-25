@@ -47,6 +47,7 @@ pub fn run(name: &str, test: impl FnOnce()) {
         .env("XDG_STATE_HOME", home.join("state"))
         .env("XDG_RUNTIME_DIR", home.join("runtime"))
         .env("TALLY_TRASH_DIR", &trash)
+        .env("TALLY_TAILSCALE_SOCK", home.join("no-tailscale"))
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={}", home.join("no-bus").display()),

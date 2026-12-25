@@ -678,7 +678,7 @@ fn crumb(k: &Kit, label: &str, press: impl Fn(&mut Ui) + 'static) -> El {
 fn breadcrumb(s: &Ui, k: &Kit, tab_name: &str, page: Option<&SubPage>, searching: bool) -> El {
     let slash = || text("/").font(k.ty.ui).color(k.c.text_faint);
     let here = |label: String| {
-        el().min_w(0.0).px(CRUMB_PX).child(
+        el().min_w(0.0).shrink().px(CRUMB_PX).child(
             text(label)
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
@@ -689,6 +689,7 @@ fn breadcrumb(s: &Ui, k: &Kit, tab_name: &str, page: Option<&SubPage>, searching
         .key("settings-breadcrumb")
         .role("navigation")
         .min_w(0.0)
+        .shrink()
         .gap(2.0)
         .items_center()
         .child(crumb(k, "Settings", |s| go(s, 0, None)))
@@ -2373,7 +2374,8 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, detail_path: &P
     let mut summary = col().grow(1.0).min_w(0.0).gap(4.0).child(
         text(record.name.clone())
             .font(k.ty.body_medium)
-            .color(k.c.text_base),
+            .color(k.c.text_base)
+            .wrap_anywhere(),
     );
     if let Some(manifest) = &record.manifest {
         let meta_parts: Vec<&str> = [manifest.version.as_str(), manifest.author.as_str()]

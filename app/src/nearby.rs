@@ -74,7 +74,8 @@ pub struct NearbyState {
     pub localsend_error: Option<String>,
     pub localsend_scanning: bool,
     pub receiver: Option<ActiveReceive>,
-    pub tailscale_command: Option<String>,
+    pub tailscale_refused: Option<(TailscaleAsk, String)>,
+    pub device_hovered: Option<String>,
     pub tailscale_asking: Option<TailscaleAsk>,
     pub tailscale_seen: Option<Instant>,
     pub signing_in: Option<Integration>,
@@ -96,7 +97,8 @@ impl Default for NearbyState {
             localsend_error: None,
             localsend_scanning: false,
             receiver: None,
-            tailscale_command: None,
+            tailscale_refused: None,
+            device_hovered: None,
             tailscale_asking: None,
             tailscale_seen: None,
             signing_in: None,
@@ -439,6 +441,16 @@ fn default_send_browse_folder(s: &Ui) -> PathBuf {
 
 pub fn open_send_files_dialog(s: &mut Ui, target: DeviceSendTarget) {
     let folder = default_send_browse_folder(s);
+    let pane = s.pane();
+    let selected = if pane.location.native_path() == Some(folder.as_path()) {
+        pane.selected_entries()
+            .into_iter()
+            .filter(|entry| !entry.is_dir_like())
+            .map(|entry| entry.path())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let generation = crate::services::next_id();
     s.context_menu = None;
     s.send_picker = None;
@@ -448,7 +460,7 @@ pub fn open_send_files_dialog(s: &mut Ui, target: DeviceSendTarget) {
         target,
         folder: folder.clone(),
         entries: Vec::new(),
-        selected: HashSet::new(),
+        selected,
         loading: true,
         error: None,
     })));
@@ -510,9 +522,40 @@ pub fn submit_send_files_dialog(s: &mut Ui) {
     if paths.is_empty() {
         return;
     }
-    match dialog.target {
+    send_to_device(s, dialog.target, paths);
+}
+
+fn send_to_device(s: &mut Ui, target: DeviceSendTarget, paths: Vec<PathBuf>) {
+    match target {
         DeviceSendTarget::Tailscale(peer) => s.services.send_taildrop(s.id, peer, paths),
         DeviceSendTarget::LocalSend(peer) => s.services.send_localsend(s.id, peer, paths, None),
+    }
+}
+
+pub fn device_drop(s: &Ui, k: &Kit, row: El, id: &str, target: DeviceSendTarget) -> El {
+    let over_id = id.to_owned();
+    let row = row
+        .drop_feedback(|_: &Ui, _| DropFeedback::copy().accepts(actions::DROPS))
+        .on_drop_hover(move |s: &mut Ui, over, _| {
+            s.nearby.device_hovered = over.then(|| over_id.clone());
+        })
+        .on_drop_files(move |s: &mut Ui, paths, _| {
+            s.nearby.device_hovered = None;
+            let here: Vec<PathBuf> = paths
+                .iter()
+                .filter(|path| path.is_absolute())
+                .cloned()
+                .collect();
+            if here.is_empty() {
+                actions::toast(s, "Only files on this computer can be sent", None);
+            } else {
+                send_to_device(s, target.clone(), here);
+            }
+        });
+    if s.nearby.device_hovered.as_deref() == Some(id) {
+        row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
+    } else {
+        row
     }
 }
 
@@ -775,7 +818,7 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             s.nearby.tailscale_asking = None;
             match result {
                 Ok(()) => {
-                    s.nearby.tailscale_command = None;
+                    s.nearby.tailscale_refused = None;
                     if let Some(page) = page {
                         s.nearby.signing_in_until = Some(Instant::now() + SIGN_IN_WAIT);
                         actions::toast(s, "Finish signing in in your browser", None);
@@ -787,7 +830,7 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
                     }
                 }
                 Err(TailscaleError::NeedsPermission { command }) => {
-                    s.nearby.tailscale_command = Some(command);
+                    s.nearby.tailscale_refused = Some((ask, command));
                     crate::settings::open_integration(s, Integration::Tailscale);
                 }
                 Err(error) => actions::error_with_location(
@@ -818,8 +861,8 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             waiting,
             waiting_error,
         } => {
-            if state.is_ready() {
-                s.nearby.tailscale_command = None;
+            if s.nearby.tailscale_loaded && state != s.nearby.tailscale {
+                s.nearby.tailscale_refused = None;
             }
             s.nearby.tailscale = state;
             s.nearby.tailscale_seen = Some(Instant::now());
@@ -1792,6 +1835,13 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
 
     if wanted.tailscale || wanted.localsend {
         content = content.child(devices_section(s, k));
+    } else if !wanted.servers && s.cloud_remotes.is_empty() && s.dropbox_folders.is_empty() {
+        content = content.child(
+            text("Everything here is turned off in Network settings.")
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .px(4.0),
+        );
     }
 
     if !s.cloud_remotes.is_empty() || !s.dropbox_folders.is_empty() {
@@ -2121,26 +2171,13 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
                 trailing,
             );
             if peer.online {
-                let drop_peer = peer.clone();
-                item = item
-                    .help(format!(
-                        "Drop files here to send to {} via Taildrop",
-                        peer.label
-                    ))
-                    .drop_feedback(|_: &Ui, info| {
-                        if info.paths().is_empty() {
-                            DropFeedback::none()
-                        } else {
-                            DropFeedback::from(rune::DragOperation::Copy)
-                                .accepts(rune::DragOperations::COPY)
-                        }
-                    })
-                    .on_drop_files(move |s: &mut Ui, paths, _| {
-                        let files: Vec<PathBuf> = paths.to_vec();
-                        if !files.is_empty() {
-                            s.services.send_taildrop(s.id, drop_peer.clone(), files);
-                        }
-                    });
+                item = device_drop(
+                    s,
+                    k,
+                    item.help(format!("Drop files here to send to {}", peer.label)),
+                    &peer.id,
+                    DeviceSendTarget::Tailscale(peer.clone()),
+                );
             }
             rows.push(item);
         }
@@ -2157,7 +2194,6 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
         } else {
             &lucide::WIFI
         };
-        let drop_peer = peer.clone();
         let send_peer = peer.clone();
         let item = network_row(
             k,
@@ -2177,21 +2213,14 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
         .help(format!(
             "Drop files or folders here to send to {}",
             peer.alias
-        ))
-        .drop_feedback(|_: &Ui, info| {
-            if info.paths().is_empty() {
-                DropFeedback::none()
-            } else {
-                DropFeedback::from(rune::DragOperation::Copy).accepts(rune::DragOperations::COPY)
-            }
-        })
-        .on_drop_files(move |s: &mut Ui, paths, _| {
-            let files: Vec<PathBuf> = paths.to_vec();
-            if !files.is_empty() {
-                s.services
-                    .send_localsend(s.id, drop_peer.clone(), files, None);
-            }
-        });
+        ));
+        let item = device_drop(
+            s,
+            k,
+            item,
+            &peer.fingerprint,
+            DeviceSendTarget::LocalSend(peer.clone()),
+        );
         rows.push(item);
     }
 
@@ -3215,5 +3244,47 @@ mod tests {
         assert_eq!(spec.to_uri().unwrap(), "ftp://bob@nowhere.local/");
         assert_eq!(spec.effective_label(), "nowhere.local");
         assert!(!spec.to_uri().unwrap().contains("hunter2"));
+    }
+
+    #[test]
+    fn a_refused_connection_can_be_asked_for_again() {
+        use crate::integrations::{Fix, standing};
+        crate::isolated_test::run(
+            "nearby::tests::a_refused_connection_can_be_asked_for_again",
+            || {
+                let mut rt = Runtime::new(
+                    Ui::new(None, None),
+                    crate::view::view,
+                    SHOT_SIZE,
+                    Env::new(true, 1.0),
+                );
+                let loaded = |state| NearbyEvent::TailscaleLoaded {
+                    state,
+                    waiting: Vec::new(),
+                    waiting_error: None,
+                };
+                rt.update(move |s, tx| {
+                    handle_event(s, loaded(TailscaleState::Disconnected), tx);
+                    let refused = NearbyEvent::TailscaleAnswered {
+                        ask: TailscaleAsk::Connect,
+                        page: None,
+                        result: Err(TailscaleError::NeedsPermission {
+                            command: "allow".into(),
+                        }),
+                    };
+                    handle_event(s, refused, tx);
+                    handle_event(s, loaded(TailscaleState::Disconnected), tx);
+                    assert!(matches!(
+                        standing(s, Integration::Tailscale).fix,
+                        Some(Fix::Run(command, Some(TailscaleAsk::Connect))) if command == "allow"
+                    ));
+                    handle_event(s, loaded(TailscaleState::SignedOut), tx);
+                    assert!(matches!(
+                        standing(s, Integration::Tailscale).fix,
+                        Some(Fix::Ask(TailscaleAsk::SignIn))
+                    ));
+                });
+            },
+        );
     }
 }

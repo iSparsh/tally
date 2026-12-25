@@ -274,7 +274,7 @@ impl Services {
     }
 
     fn load_tailscale(&self, window: u64) {
-        if cfg!(test) && std::env::var_os("TALLY_TAILSCALE_SOCK").is_none() {
+        if cfg!(test) {
             return;
         }
         let client = TailscaleClient::default();
@@ -364,6 +364,7 @@ impl Services {
         let report = OpReport {
             operation,
             succeeded,
+            items: succeeded as u64,
             failed,
             cancelled,
             ..OpReport::default()
