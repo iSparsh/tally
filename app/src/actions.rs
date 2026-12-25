@@ -25,10 +25,11 @@ const FOLDER_TREE_LIMIT: usize = 900;
 const NOTICE_PATHS_SHOWN: usize = 3;
 const PIN_LABEL: &str = "Pin to Sidebar";
 const UNPIN_LABEL: &str = "Unpin from Sidebar";
-const ARCHIVE_FIXED: &[&str] = &["cut", "rename", "trash", "delete"];
+const ARCHIVE_FIXED: &[&str] = &["cut", "move-to", "rename", "trash", "delete"];
 pub const NOT_OFFERED: &str = "Choose a folder on this computer";
 const STRAY_BYTE: u32 = 0x10_FE00;
 const TRASH_FIXED: &[&str] = &[
+    "move-to",
     "rename",
     "compress",
     "open-with",
@@ -36,7 +37,7 @@ const TRASH_FIXED: &[&str] = &[
     "extract-here",
     "extract-to",
 ];
-const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename"];
+const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename", "move-to"];
 use crate::state::{
     Dialog, FocusArea, Glance, InlineEdit, InlineKind, PendingArchive, RenameProblem, Renamed,
     SavePlan, SpringTarget, Ui, plan_save,
@@ -633,13 +634,15 @@ pub fn command_allowed(ui: &Ui, id: &str) -> bool {
         return true;
     }
     let folder = match id {
-        "rename" => pane
+        "rename" | "move-to" => pane
             .cursor_entry()
             .and_then(|entry| entry.path().parent().map(Path::to_path_buf)),
         "paste" => pane.location.transfer_destination(),
         _ => pane.location.native_path().map(Path::to_path_buf),
     };
-    folder.map_or(id == "rename", |folder| can_write_into(&folder))
+    folder.map_or(matches!(id, "rename" | "move-to"), |folder| {
+        can_write_into(&folder)
+    })
 }
 
 pub fn start_rename(ui: &mut Ui) {
@@ -818,6 +821,44 @@ pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, dest: PathBuf, cut: bool) -
     }
     track_job(ui, id, label);
     id
+}
+
+pub fn start_move(ui: &mut Ui) {
+    if refused_in_archive(ui) || refused_in_trash(ui) || !command_allowed(ui, "move-to") {
+        return;
+    }
+    let paths = selected_paths(ui);
+    if !paths.is_empty() {
+        ui.moving = Some(paths);
+    }
+}
+
+pub fn move_destination(ui: &Ui) -> Result<PathBuf, &'static str> {
+    let files = ui.moving.as_deref().unwrap_or_default();
+    let Some(dest) = ui.pane().location.transfer_destination() else {
+        return Err("Files can’t be moved here");
+    };
+    if holds_itself(&dest, files) {
+        return Err("A folder can’t be moved into itself");
+    }
+    if files
+        .iter()
+        .all(|path| path.parent() == Some(dest.as_path()))
+    {
+        return Err("Open the folder to move to");
+    }
+    if !can_write_into(&dest) {
+        return Err("You can’t add files to this folder");
+    }
+    Ok(dest)
+}
+
+pub fn finish_move(ui: &mut Ui) {
+    let Ok(dest) = move_destination(ui) else {
+        return;
+    };
+    let files = droppable(&dest, &ui.moving.take().unwrap_or_default());
+    transfer(ui, rune::DragOperation::Move, dest, files);
 }
 
 pub fn copy_into(ui: &mut Ui, paths: Vec<PathBuf>, dest: PathBuf) {
@@ -3283,6 +3324,12 @@ pub const COMMANDS: &[Command] = &[
         shortcut: "Ctrl+V",
     },
     Command {
+        id: "move-to",
+        label: "Move To…",
+        category: "Files",
+        shortcut: "Ctrl+Shift+M",
+    },
+    Command {
         id: "trash",
         label: "Move to Trash",
         category: "Files",
@@ -3502,6 +3549,7 @@ fn browser_command(id: &str) -> bool {
             | "switch-pane"
             | "new-window"
             | "open-with"
+            | "move-to"
             | "open-terminal"
             | "scripts"
             | "pin"
@@ -3580,6 +3628,7 @@ pub fn run_command(ui: &mut Ui, id: &str) {
             }
         }
         "rename" => start_rename(ui),
+        "move-to" => start_move(ui),
         "new-folder" => new_folder(ui),
         "new-file" => new_file(ui),
         "cut" | "copy" | "paste" => ui

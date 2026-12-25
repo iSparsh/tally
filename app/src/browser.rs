@@ -74,6 +74,15 @@ const TILE_PAD: f32 = 8.0;
 const TILE_ICON_GLYPH_SCALE: f32 = 0.75;
 const TILE_ICON_GLYPH_MAX: f32 = 128.0;
 const EMBLEM_SIZE: f32 = 16.0;
+const EMBLEM_TILE_INSET: f32 = 0.18;
+const LINK_EMBLEM: Emblem = Emblem {
+    name: "emblem-symbolic-link",
+    png: include_bytes!("../assets/emblems/symbolic-link.png"),
+};
+const DRIVE_EMBLEM: Emblem = Emblem {
+    name: "drive-harddisk",
+    png: include_bytes!("../assets/emblems/drive.png"),
+};
 const DEFAULT_SCALE: f32 = 2.0;
 const WHEEL_ZOOM_DIRECTION: f32 = 1.0;
 
@@ -222,7 +231,7 @@ fn drag_paths(pane: &Pane, path: &Path, whole_selection: bool) -> Vec<PathBuf> {
 fn entry_opacity(s: &Ui, path: &Path) -> f32 {
     if s.dragging.contains(path) {
         DRAG_SOURCE_OPACITY
-    } else if crate::clipboard::is_cut(path) {
+    } else if crate::clipboard::is_cut(path) || s.moving_away(path) {
         CUT_OPACITY
     } else {
         1.0
@@ -1355,6 +1364,11 @@ fn generic_icon_names() -> Vec<&'static str> {
     vec!["text-x-generic"]
 }
 
+struct Emblem {
+    name: &'static str,
+    png: &'static [u8],
+}
+
 fn entry_visual(
     s: &Ui,
     pane: &Pane,
@@ -1395,27 +1409,34 @@ fn entry_visual(
     if !config.views.show_emblems {
         return visual;
     }
-    let (names, icon): (&[&str], &'static rune::Icon) = if entry.is_symlink() {
-        (&[], &crate::lucide::LINK)
+    let emblem = if entry.is_symlink() {
+        &LINK_EMBLEM
     } else if entry.is_dir()
         && s.drives
             .iter()
             .any(|d| d.mountpoint.as_ref() == Some(&entry.path()))
     {
-        (&["drive-harddisk-symbolic"], &crate::lucide::HARD_DRIVE)
+        &DRIVE_EMBLEM
     } else {
         return visual;
     };
     let side = EMBLEM_SIZE.min(size * 0.6);
+    let inset = if tile {
+        (size * EMBLEM_TILE_INSET).round()
+    } else {
+        0.0
+    };
+    let image = theme_image(s, &[emblem.name], side).unwrap_or_else(|| {
+        s.services
+            .images()
+            .load_scaled(emblem.png, side, display_scale())
+    });
     let badge = el()
         .size(side, side)
-        .center()
-        .radius(k.radius.sm)
-        .fill(k.c.bg_deep)
-        .child(theme_glyph(s, names, icon, side, k.c.icon_muted));
+        .pixels_fit(image.pixels(), rune::SurfaceFit::Fit);
     el().size(size, size)
         .child(visual)
-        .child(badge.absolute(0.0, size - side))
+        .child(badge.absolute(inset, size - side - inset))
 }
 
 fn system_icon(s: &Ui, entry: &Entry, side: f32) -> Option<rune::Image> {

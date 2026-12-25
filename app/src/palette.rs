@@ -1307,6 +1307,7 @@ pub fn command_ready(s: &Ui, id: &str) -> bool {
         "forward" => pane.history_index + 1 < pane.history.len(),
         "pin" => actions::folder_to_pin(s).is_some(),
         "open" => !pane.location.is_trash(),
+        "move-to" => !pane.selection.is_empty() && actions::command_allowed(s, id),
         "extract-here" | "extract-to" => {
             actions::command_allowed(s, id)
                 && (pane.location.is_archive()

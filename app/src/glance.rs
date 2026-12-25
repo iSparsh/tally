@@ -1,12 +1,11 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 use std::time::{Duration, Instant};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::lucide;
 use parking_lot::Mutex;
@@ -30,9 +29,7 @@ const PREVIEW_MIN_PX: f32 = 960.0;
 const PREVIEW_MAX_PX: f32 = 3200.0;
 const FALLBACK_LONG_SIDE: f32 = 1600.0;
 const DEFAULT_PIXEL_RATIO: f32 = 2.0;
-const PDF_JPEG_OPTIONS: &str = "quality=90";
-const PDF_BOX_W: (f32, f32, f32) = (0.64, 320.0, 900.0);
-const PDF_BOX_H: (f32, f32, f32) = (0.72, 240.0, 700.0);
+const PAGE_DETAIL_PX: u32 = 4800;
 const BAR_NAME_MAX_W: f32 = 480.0;
 const PILL_PAD: f32 = 2.0;
 const PILL_RADIUS: f32 = 8.0;
@@ -46,7 +43,7 @@ const SCRIM_ALPHA: f32 = 0.82;
 const TEXT_MAX_BYTES: usize = 512 * 1024;
 const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
-const TOOL_STDOUT_BYTES: usize = 64 * 1024;
+const PAGE_HEADER_BYTES: usize = 64;
 const FRAME_KEY: &str = "image-preview";
 const UNSUPPORTED: &str = "This file type isn’t supported";
 const PDF_ERROR: &str = "Could not render this page";
@@ -62,7 +59,7 @@ const DAMAGED_VIDEO: &str = "This file is damaged or isn’t a real video file."
 const SKIP_SECONDS: f64 = 5.0;
 const SKIP_HELP: &str = "Shift+← and Shift+→ skip 5 seconds";
 const CUT_NOTE: &str = "Only the start of this file is shown.";
-const PDF_PAGES_KEPT: usize = 8;
+const PAGES_KEPT: usize = 8;
 const NEXT_PREPARED: isize = 3;
 const PREPARED_AT_ONCE: usize = 4;
 const SPINNER_AFTER: Duration = Duration::from_millis(150);
@@ -118,9 +115,6 @@ struct Facts {
     info: Option<MediaInfo>,
     info_pending: bool,
     pdf_page: u32,
-    page_handle: Option<rune::Image>,
-    page_error: Option<String>,
-    page_pending: bool,
     poster: Option<PathBuf>,
 }
 
@@ -132,14 +126,44 @@ impl Facts {
             info: None,
             info_pending: false,
             pdf_page: 1,
-            page_handle: None,
-            page_error: None,
-            page_pending: false,
             poster: None,
         }
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct Page {
+    path: PathBuf,
+    stamp: Stamp,
+    number: u32,
+    px: u32,
+}
+
+impl Page {
+    fn covers(&self, other: &Page) -> bool {
+        self.px >= other.px && self.same_place(other)
+    }
+
+    fn same_place(&self, other: &Page) -> bool {
+        self.number == other.number && self.stamp == other.stamp && self.path == other.path
+    }
+}
+
+#[derive(Default)]
+pub struct Paper {
+    shown: Option<(Page, rune::Image)>,
+    asked: Option<Page>,
+    error: Option<String>,
+}
+
+#[cfg(test)]
+impl Paper {
+    pub fn shown_page(&self) -> Option<u32> {
+        self.shown.as_ref().map(|(page, _)| page.number)
+    }
+}
+
+static PAGES: Mutex<VecDeque<(Page, rune::Image)>> = Mutex::new(VecDeque::new());
 static PIXEL_RATIO: AtomicU32 = AtomicU32::new(DEFAULT_PIXEL_RATIO.to_bits());
 static FACTS: OnceLock<Mutex<Remembered>> = OnceLock::new();
 
@@ -312,7 +336,6 @@ struct Request {
     entry: Entry,
     member: Option<Member>,
     px: u32,
-    pdf_px: u32,
     ahead: bool,
     cancel: tally_core::plugins::CancelHandle,
 }
@@ -350,7 +373,6 @@ pub fn request_preview(ui: &mut Ui) {
     settle(ui);
     let wanted = wanted(ui);
     let px = preview_px(ui.window_size).round() as u32;
-    let pdf_px = pdf_px(ui.window_size);
     let mut started = Vec::new();
     let Some(glance) = &mut ui.glance else { return };
     let shown = glance.listed_path();
@@ -386,7 +408,6 @@ pub fn request_preview(ui: &mut Ui) {
                 entry,
                 member,
                 px,
-                pdf_px,
                 ahead,
                 cancel,
             },
@@ -420,7 +441,6 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
         mut entry,
         member,
         px,
-        pdf_px,
         ahead,
         cancel,
     } = request;
@@ -500,7 +520,7 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
     };
     update_facts(&path, stamp, |facts| facts.kind = Some(kind));
     if ahead {
-        prepare_facts(services, &path, stamp, kind, pdf_px);
+        prepare_facts(services, &path, stamp, kind, px);
     }
     Prepared::Ready(Box::new(Loaded {
         entry,
@@ -515,13 +535,19 @@ fn prepare_facts(
     path: &Path,
     stamp: Stamp,
     kind: Kind,
-    pdf_px: u32,
+    px: u32,
 ) {
     let facts = facts_at(path, stamp);
-    if kind == Kind::Pdf
-        && let Some(page) = claim_page(path, stamp)
-    {
-        draw_page(services, path, stamp, page, pdf_px);
+    if kind == Kind::Pdf {
+        let _ = read_page(
+            services,
+            &Page {
+                path: path.to_path_buf(),
+                stamp,
+                number: facts.pdf_page,
+                px,
+            },
+        );
     }
     if matches!(kind, Kind::Video | Kind::Audio) && facts.poster.is_none() {
         let poster = services.read_still(path, &services.config().thumbnails);
@@ -565,7 +591,6 @@ fn settle(ui: &mut Ui) {
 fn show_preview(ui: &mut Ui, entry: Entry, kind: Kind, playable: bool) {
     let config = ui.services.config();
     let path = entry.path();
-    let stamp = stamp_of(&entry);
     match kind {
         Kind::Folder => {
             ui.services.request_folder_size(
@@ -577,7 +602,7 @@ fn show_preview(ui: &mut Ui, entry: Entry, kind: Kind, playable: bool) {
         }
         Kind::Pdf => {
             ensure_media(ui, &entry);
-            ensure_pdf_page(ui, &entry, stamp);
+            ensure_page(ui);
         }
         Kind::Video if playable => {
             ensure_player(ui, &entry, false);
@@ -649,18 +674,6 @@ fn pixel_ratio() -> f32 {
 
 fn preview_px(window: [f32; 2]) -> f32 {
     (window[0].max(window[1]) * pixel_ratio()).clamp(PREVIEW_MIN_PX, PREVIEW_MAX_PX)
-}
-
-fn pdf_box(window: [f32; 2]) -> [f32; 2] {
-    let fit = |len: f32, (frac, lo, hi): (f32, f32, f32)| (len * frac).clamp(lo, hi);
-    [fit(window[0], PDF_BOX_W), fit(window[1], PDF_BOX_H)]
-}
-
-fn pdf_px(window: [f32; 2]) -> u32 {
-    let [w, h] = pdf_box(window);
-    (w.max(h) * pixel_ratio())
-        .clamp(PREVIEW_MIN_PX, PREVIEW_MAX_PX)
-        .round() as u32
 }
 
 pub fn picture_problem(path: &Path, error: &str) -> String {
@@ -767,20 +780,6 @@ impl<F: Fn(&mut Facts)> Drop for Settle<F> {
     }
 }
 
-fn keep_page(path: &Path) {
-    static KEPT: Mutex<VecDeque<PathBuf>> = Mutex::new(VecDeque::new());
-    let mut kept = KEPT.lock();
-    kept.retain(|other| other != path);
-    kept.push_back(path.to_path_buf());
-    while kept.len() > PDF_PAGES_KEPT {
-        if let Some(oldest) = kept.pop_front()
-            && let Some(facts) = facts_map().lock().facts.get_mut(&oldest)
-        {
-            facts.page_handle = None;
-        }
-    }
-}
-
 fn ensure_media(ui: &mut Ui, entry: &Entry) {
     let stamp = stamp_of(entry);
     let facts = facts_snapshot(entry);
@@ -815,79 +814,130 @@ fn ensure_media(ui: &mut Ui, entry: &Entry) {
     });
 }
 
-fn claim_page(path: &Path, stamp: Stamp) -> Option<u32> {
-    let facts = facts_at(path, stamp);
-    if facts.page_handle.is_some() || facts.page_pending {
-        return None;
+fn kept_page(wanted: &Page) -> Option<rune::Image> {
+    let mut pages = PAGES.lock();
+    let at = pages.iter().position(|(page, _)| page == wanted)?;
+    let found = pages.remove(at)?;
+    let image = found.1.clone();
+    pages.push_back(found);
+    Some(image)
+}
+
+fn read_page(services: &crate::services::Services, page: &Page) -> Result<rune::Image, String> {
+    if let Some(image) = kept_page(page) {
+        return Ok(image);
     }
-    update_facts(path, stamp, |facts| {
-        facts.page_error = None;
-        facts.page_pending = true;
-    });
-    Some(facts.pdf_page.max(1))
-}
-
-fn ensure_pdf_page(ui: &mut Ui, entry: &Entry, stamp: Stamp) {
-    let path = entry.path();
-    let Some(page) = claim_page(&path, stamp) else {
-        return;
-    };
-    let services = ui.services.clone();
-    let px = pdf_px(ui.window_size);
-    let settled = page_settled(&path, stamp, page);
-    ui.services.newest(ui.id, Lane::Page, move || {
-        draw_page(&services, &path, stamp, page, px);
-        drop(settled);
-        services.wake();
-        let _ = render_pdf_page(&path, stamp, page + 1, px);
-    });
-}
-
-fn page_settled(path: &Path, stamp: Stamp, page: u32) -> Settle<impl Fn(&mut Facts) + use<>> {
-    Settle {
-        path: path.to_path_buf(),
-        stamp,
-        clear: move |facts: &mut Facts| facts.page_pending &= facts.pdf_page != page,
-    }
-}
-
-fn draw_page(
-    services: &Arc<crate::services::Services>,
-    path: &Path,
-    stamp: Stamp,
-    page: u32,
-    px: u32,
-) {
-    let _settled = page_settled(path, stamp, page);
-    let drawn = crate::services::guarded(|| {
-        let page_path = render_pdf_page(path, stamp, page, px)?;
-        let image = services.images().file_scaled(&page_path, px as f32, 1.0);
-        let _ = image.wait();
-        Ok(image)
+    let image = crate::services::guarded(|| {
+        let (width, height, rgba) = render_page(page)?;
+        let image = services.images().rgba(width, height, rgba);
+        match image.wait() {
+            Ok(_) => Ok(image),
+            Err(_) => Err(PDF_ERROR.to_owned()),
+        }
     })
-    .unwrap_or_else(|_| Err(PDF_ERROR.into()));
-    let mut shown = false;
-    update_facts(path, stamp, |facts| {
-        if facts.pdf_page != page {
+    .unwrap_or_else(|_| Err(PDF_ERROR.into()))?;
+    image.warm();
+    let mut pages = PAGES.lock();
+    pages.push_back((page.clone(), image.clone()));
+    while pages.len() > PAGES_KEPT {
+        pages.pop_front();
+    }
+    Ok(image)
+}
+
+fn page_px(glance: &Glance, base: u32) -> u32 {
+    let across = FALLBACK_LONG_SIDE * glance.zoom.level() as f32 / 100.0 * pixel_ratio();
+    if across > base as f32 {
+        base.max(PAGE_DETAIL_PX)
+    } else {
+        base
+    }
+}
+
+fn ensure_page(ui: &mut Ui) {
+    let base = preview_px(ui.window_size).round() as u32;
+    let Some(glance) = &mut ui.glance else { return };
+    let plain = Page {
+        path: glance.entry.path(),
+        stamp: stamp_of(&glance.entry),
+        number: facts_snapshot(&glance.entry).pdf_page,
+        px: base,
+    };
+    let page = Page {
+        px: page_px(glance, base),
+        ..plain.clone()
+    };
+    let paper = &mut glance.paper;
+    if paper
+        .asked
+        .as_ref()
+        .is_some_and(|asked| asked.covers(&page))
+    {
+        return;
+    }
+    let turned = !paper
+        .shown
+        .as_ref()
+        .is_some_and(|(shown, _)| shown.same_place(&page));
+    if turned {
+        paper.error = None;
+        if let Some(image) = kept_page(&plain) {
+            paper.shown = Some((plain, image));
+        }
+    }
+    paper.asked = Some(page.clone());
+    if let Some(image) = kept_page(&page) {
+        show_page(ui, page, Ok(image), base);
+        return;
+    }
+    let services = ui.services.clone();
+    let wanted = page.clone();
+    ui.services.newest_offload(
+        ui.id,
+        Lane::Page,
+        move || read_page(&services, &wanted),
+        move |ui, _, read| show_page(ui, page, read, base),
+    );
+}
+
+fn show_page(ui: &mut Ui, page: Page, read: Result<rune::Image, String>, base: u32) {
+    let Some(glance) = &mut ui.glance else { return };
+    let paper = &mut glance.paper;
+    if paper.asked.as_ref() != Some(&page) {
+        return;
+    }
+    match read {
+        Ok(image) => paper.shown = Some((page.clone(), image)),
+        Err(error) => {
+            if !paper
+                .shown
+                .as_ref()
+                .is_some_and(|(shown, _)| shown.same_place(&page))
+            {
+                paper.error = Some(error);
+            }
             return;
         }
-        facts.page_pending = false;
-        shown = drawn.is_ok();
-        match drawn {
-            Ok(image) => {
-                facts.page_handle = Some(image);
-                facts.page_error = None;
-            }
-            Err(error) => {
-                facts.page_handle = None;
-                facts.page_error = Some(error);
-            }
+    }
+    let last = facts_snapshot(&glance.entry)
+        .info
+        .and_then(|info| info.pages)
+        .unwrap_or(u32::MAX);
+    let around: Vec<Page> = [page.number + 1, page.number - 1]
+        .into_iter()
+        .filter(|number| (1..=last).contains(number))
+        .map(|number| Page {
+            number,
+            px: base,
+            ..page.clone()
+        })
+        .collect();
+    let services = ui.services.clone();
+    ui.services.newest(ui.id, Lane::Page, move || {
+        for page in &around {
+            let _ = read_page(&services, page);
         }
     });
-    if shown {
-        keep_page(path);
-    }
-    services.wake();
 }
 
 fn pdf_page_step(ui: &mut Ui, delta: i32) -> bool {
@@ -905,17 +955,14 @@ fn pdf_page_step(ui: &mut Ui, delta: i32) -> bool {
     else {
         return false;
     };
-    let next = (facts.pdf_page.max(1) as i32 + delta).clamp(1, pages as i32) as u32;
-    if next == facts.pdf_page.max(1) {
+    let next = (facts.pdf_page as i32 + delta).clamp(1, pages as i32) as u32;
+    if next == facts.pdf_page {
         return false;
     }
     update_facts(&entry.path(), stamp, |facts| {
         facts.pdf_page = next;
-        facts.page_handle = None;
-        facts.page_error = None;
-        facts.page_pending = false;
     });
-    ensure_pdf_page(ui, &entry, stamp);
+    ensure_page(ui);
     true
 }
 
@@ -939,21 +986,26 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
     let entry = &glance.entry;
     let facts = facts_snapshot(entry);
     let kind = facts.kind.unwrap_or_else(|| kind_of(entry, None));
-    let pdf = kind == Kind::Pdf;
+    let pages = (kind == Kind::Pdf).then(|| page_count(&facts)).flatten();
     let chrome = k;
     let media = matches!(kind, Kind::Video | Kind::Audio);
     let framed = |body: El, on_key: fn(&mut Ui, &KeyEvent, &mut Tx) -> bool| {
-        frame(chrome, body, s, glance, pdf, media, on_key)
+        frame(chrome, body, s, glance, pages, media, on_key)
     };
 
     let root = match kind {
         Kind::Folder => framed(folder_card(s, k, entry), gallery_key),
-        Kind::Pdf => {
-            let thumb = (facts.pdf_page.max(1) == 1)
-                .then(|| pane_thumb(s, entry))
-                .flatten();
-            framed(pdf_card(s, k, glance, &facts, window, thumb), pdf_key)
-        }
+        Kind::Pdf => match pdf_picture(s, glance, &facts) {
+            Ok(shown) => {
+                let size = natural_size(None, shown);
+                picture(s, chrome, glance, shown, size, pages, window, pdf_key)
+            }
+            Err(Some(error)) => framed(failure_card(s, k, error, Some(Need::Poppler)), pdf_key),
+            Err(None) => framed(
+                spinner_card(k, glance.opened, "Loading page", 420.0, 360.0),
+                pdf_key,
+            ),
+        },
         Kind::Video => framed(video_card(s, k, glance, &facts, window), player_key),
         Kind::Audio => framed(audio_card(s, k, glance, &facts), player_key),
         Kind::Image => image_view(s, k, chrome, glance, &facts, window),
@@ -1019,7 +1071,7 @@ fn image_view(
     facts: &Facts,
     window: [f32; 2],
 ) -> El {
-    let framed = |body: El| frame(chrome, body, s, glance, false, false, gallery_key);
+    let framed = |body: El| frame(chrome, body, s, glance, None, false, gallery_key);
     let image = match &glance.content {
         GlanceContent::Image { image, .. } => image,
         GlanceContent::Error(message) => {
@@ -1052,6 +1104,47 @@ fn image_view(
         ));
     };
     let size = natural_size(facts.info.as_ref(), shown);
+    picture(s, chrome, glance, shown, size, None, window, gallery_key)
+}
+
+fn page_count(facts: &Facts) -> Option<(u32, u32)> {
+    let pages = facts.info.as_ref()?.pages.filter(|pages| *pages > 1)?;
+    Some((facts.pdf_page, pages))
+}
+
+fn pdf_picture<'a>(
+    s: &'a Ui,
+    glance: &'a Glance,
+    facts: &Facts,
+) -> Result<&'a rune::Image, Option<&'a str>> {
+    let paper = &glance.paper;
+    if let Some(error) = &paper.error {
+        return Err(Some(error));
+    }
+    let first = || {
+        (facts.pdf_page == 1)
+            .then(|| pane_thumb(s, &glance.entry))
+            .flatten()
+    };
+    paper
+        .shown
+        .as_ref()
+        .map(|(_, image)| image)
+        .or_else(first)
+        .ok_or(None)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn picture(
+    s: &Ui,
+    chrome: &Kit,
+    glance: &Glance,
+    shown: &rune::Image,
+    size: [f32; 2],
+    pages: Option<(u32, u32)>,
+    window: [f32; 2],
+    on_key: fn(&mut Ui, &KeyEvent, &mut Tx) -> bool,
+) -> El {
     let body = el()
         .key("glance-image")
         .pixels_fit(shown.pixels(), SurfaceFit::Fit);
@@ -1064,8 +1157,8 @@ fn image_view(
         body,
     )
     .on_close(close)
-    .on_key(gallery_key)
-    .leading(nav_pill(chrome, s, glance, false))
+    .on_key(on_key)
+    .leading(nav_pill(chrome, s, glance, pages))
     .trailing(open_pill(chrome, s, false))
     .build(&glance.zoom, chrome, window, false)
 }
@@ -1075,14 +1168,14 @@ fn frame(
     body: El,
     s: &Ui,
     glance: &Glance,
-    pdf: bool,
+    pages: Option<(u32, u32)>,
     media: bool,
     on_key: impl Fn(&mut Ui, &KeyEvent, &mut Tx) -> bool + 'static,
 ) -> El {
     PreviewFrame::new(body)
         .on_close(close)
         .on_key(on_key)
-        .leading(nav_pill(k, s, glance, pdf))
+        .leading(nav_pill(k, s, glance, pages))
         .trailing(open_pill(k, s, media))
         .build(k)
 }
@@ -1154,11 +1247,16 @@ fn open_glanced(s: &mut Ui) {
     actions::open_entry(s, glance.listed_path(), Default::default());
 }
 
-fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
+fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pages: Option<(u32, u32)>) -> El {
     let total = s.pane().shown.order.len();
-    if total < 2 {
+    if total < 2 && pages.is_none() {
         return row();
     }
+    let (page, last) = pages.unwrap_or((1, 1));
+    let place = match pages {
+        Some(_) => format!("Page {page} of {last}"),
+        None => format!("{} of {total}", glance.index + 1),
+    };
     let button =
         |icon, help: &'static str, shortcut: &'static str, disabled: bool, delta: isize| {
             IconButton::new(icon)
@@ -1167,7 +1265,7 @@ fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
                 .shortcut(shortcut)
                 .disabled(disabled)
                 .on_press(move |s: &mut Ui, tx: &mut Tx| {
-                    if !(pdf && pdf_page_step(s, delta as i32)) {
+                    if !(pages.is_some() && pdf_page_step(s, delta as i32)) {
                         step(s, delta, tx);
                     }
                 })
@@ -1180,11 +1278,11 @@ fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
             &lucide::CHEVRON_LEFT,
             "Previous",
             "Left",
-            glance.index == 0,
+            glance.index == 0 && page <= 1,
             -1,
         ))
         .child(
-            text(format!("{} of {total}", glance.index + 1))
+            text(place)
                 .font(k.ty.ui_compact.features("'tnum' 1"))
                 .color(k.c.text_muted)
                 .px(COUNTER_PAD_X),
@@ -1193,7 +1291,7 @@ fn nav_pill(k: &Kit, s: &Ui, glance: &Glance, pdf: bool) -> El {
             &lucide::CHEVRON_RIGHT,
             "Next",
             "Right",
-            glance.index + 1 >= total,
+            glance.index + 1 >= total && page >= last,
             1,
         ))
 }
@@ -1400,53 +1498,6 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
     card
 }
 
-fn pdf_card(
-    s: &Ui,
-    k: &Kit,
-    glance: &Glance,
-    facts: &Facts,
-    window: [f32; 2],
-    thumb: Option<&rune::Image>,
-) -> El {
-    if let Some(error) = &facts.page_error {
-        return failure_card(s, k, error, Some(Need::Poppler));
-    }
-    let [width, height] = pdf_box(window);
-    let shown = match facts.page_handle.as_ref() {
-        Some(image) if image.error().is_some() => {
-            return failure_card(s, k, PDF_ERROR, Some(Need::Poppler));
-        }
-        Some(image) if image.is_ready() => Some(image),
-        _ => thumb,
-    };
-    let Some(shown) = shown else {
-        return spinner_card(k, glance.opened, "Loading page", 420.0, 360.0);
-    };
-    let pages = facts.info.as_ref().and_then(|info| info.pages).unwrap_or(0);
-    let mut body = col().w(width).gap(8.0).items_center();
-    body = body.child(
-        el().key("glance-pdf-page")
-            .w(width)
-            .h(height)
-            .radius(k.radius.md)
-            .clip_rounded(k.radius.md)
-            .pixels_fit(shown.pixels(), SurfaceFit::Fit),
-    );
-    if pages > 1 {
-        body = body.child(
-            pill(k, "glance-page")
-                .px(TITLE_PAD_X)
-                .py(TITLE_PAD_Y)
-                .child(
-                    text(format!("Page {} of {pages}", facts.pdf_page.max(1)))
-                        .font(k.ty.text_small)
-                        .color(k.c.text_muted),
-                ),
-        );
-    }
-    body
-}
-
 fn player_kit(k: &Kit) -> Kit {
     let mut lifted = k.clone();
     lifted.c.layer_03 = k.c.icon_faint;
@@ -1549,6 +1600,12 @@ pub fn poll(ui: &mut Ui, tx: &mut Tx) -> bool {
         glance.playhead.late = true;
         return true;
     }
+    if glance.paper.shown.is_some() && !glance.zoom.gliding() {
+        ensure_page(ui);
+    }
+    let Some(glance) = &mut ui.glance else {
+        return false;
+    };
     let Some(player) = &glance.player else {
         return false;
     };
@@ -1957,74 +2014,48 @@ fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
     }
 }
 
-fn cache_root() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(|| std::env::temp_dir().join("tally-cache"))
-        .join("tally")
-}
-
-fn stamp_hash(stamp: Stamp) -> u64 {
-    let modified = stamp
-        .modified
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    stamp.size.hash(&mut hasher);
-    modified.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn pdf_cache_path(path: &Path, stamp: Stamp, page: u32, px: u32) -> PathBuf {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.to_string_lossy().hash(&mut hasher);
-    stamp_hash(stamp).hash(&mut hasher);
-    page.hash(&mut hasher);
-    px.hash(&mut hasher);
-    cache_root()
-        .join("pdf")
-        .join(format!("{:016x}.jpg", hasher.finish()))
-}
-
-fn render_pdf_page(path: &Path, stamp: Stamp, page: u32, px: u32) -> Result<PathBuf, String> {
-    let out = pdf_cache_path(path, stamp, page, px);
-    if tally_core::safe_fs::is_plain_file(&out) {
-        return Ok(out);
-    }
+fn render_page(page: &Page) -> Result<(u32, u32, Vec<u8>), String> {
     let Some(tool) = tally_core::xdg::which("pdftoppm") else {
         return Err("Install pdftoppm to preview PDF pages".into());
     };
-    if let Some(parent) = out.parent() {
-        tally_core::safe_fs::ensure_real_dir(parent).map_err(|e| e.to_string())?;
-    }
-    let temp = tally_core::safe_fs::temp_sibling(&out);
-    let prefix = temp.with_extension("");
-    let number = page.max(1).to_string();
+    let number = page.number.to_string();
+    let side = page.px as usize;
     let mut command = Command::new(tool);
     command
-        .args([
-            "-f",
-            &number,
-            "-l",
-            &number,
-            "-singlefile",
-            "-scale-to",
-            &px.to_string(),
-            "-jpeg",
-            "-jpegopt",
-            PDF_JPEG_OPTIONS,
-        ])
-        .arg(tally_core::process::path_arg(path))
-        .arg(&prefix);
-    let ran = tally_core::process::run_limited(&mut command, PDF_RENDER_TIMEOUT, TOOL_STDOUT_BYTES);
-    let rendered = ran.is_ok_and(|output| output.status.success())
-        && tally_core::thumbnails::settle(&temp, &out, px);
-    if rendered {
-        Ok(out)
-    } else {
-        let _ = std::fs::remove_file(&temp);
-        Err(format!("Could not render page {number}"))
+        .args(["-f", &number, "-l", &number, "-singlefile", "-scale-to"])
+        .arg(page.px.to_string())
+        .arg(tally_core::process::path_arg(&page.path));
+    tally_core::process::run_limited(
+        &mut command,
+        PDF_RENDER_TIMEOUT,
+        side * side * 3 + PAGE_HEADER_BYTES,
+    )
+    .ok()
+    .filter(|output| output.status.success())
+    .and_then(|output| pixels(&output.stdout))
+    .ok_or_else(|| format!("Could not render page {number}"))
+}
+
+fn pixels(ppm: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut parts = ppm.splitn(5, |byte| byte.is_ascii_whitespace());
+    if parts.next()? != b"P6" {
+        return None;
     }
+    let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse::<u32>().ok();
+    let (width, height, depth) = (number()?, number()?, number()?);
+    let rgb = parts.next()?;
+    let whole = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(3)?;
+    (depth == 255 && whole > 0 && rgb.len() == whole).then(|| {
+        let rgba = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[red, green, blue]| [red, green, blue, u8::MAX])
+            .collect();
+        (width, height, rgba)
+    })
 }
 
 #[cfg(test)]
@@ -2088,7 +2119,7 @@ mod tests {
                 Path::new(&format!("/tmp/tally-facts-{at}")),
                 stamp,
                 |facts| {
-                    facts.page_error = Some("kept".into());
+                    facts.poster = Some("kept".into());
                 },
             );
         }

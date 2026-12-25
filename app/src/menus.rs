@@ -58,7 +58,7 @@ fn leave_display(s: &mut Ui, tx: &mut Tx) {
     crate::keys::back_to_pane(s, tx);
 }
 
-fn command_shortcut(s: &Ui, id: &str) -> Option<String> {
+pub fn command_shortcut(s: &Ui, id: &str) -> Option<String> {
     let config = s.services.config();
     let chord = match config.keybinds.get(id) {
         Some(chords) => chords.first()?,
@@ -1205,6 +1205,14 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             s.context_menu = None;
                         }),
                 );
+            menu = menu.item(
+                menu_item(k, icons_on, "Move To…")
+                    .command_shortcut(s, "move-to")
+                    .on_select(|s: &mut Ui| {
+                        s.context_menu = None;
+                        actions::start_move(s);
+                    }),
+            );
             let inside_archive = s.pane().location.is_archive();
             for item in copy_as_items(k, icons_on) {
                 menu = menu.item(item);

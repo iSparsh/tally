@@ -224,6 +224,10 @@ pub static ARCHIVE_RESTORE: Icon = Icon::svg(
     "lucide-archive-restore",
     include_str!("../assets/lucide/archive-restore.svg"),
 );
+pub static FOLDER_INPUT: Icon = Icon::svg(
+    "lucide-folder-input",
+    include_str!("../assets/lucide/folder-input.svg"),
+);
 pub static FOLDER_OUTPUT: Icon = Icon::svg(
     "lucide-folder-output",
     include_str!("../assets/lucide/folder-output.svg"),

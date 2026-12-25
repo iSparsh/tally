@@ -38,6 +38,8 @@ const SETTINGS_MARGIN: f32 = 32.0;
 const SETTINGS_MARGIN_COMPACT: f32 = 8.0;
 pub const CHOOSER_NAME_KEY: &str = "chooser-name";
 pub const CHOOSER_ACCEPT_KEY: &str = "chooser-accept";
+pub const MOVE_ACCEPT_KEY: &str = "move-accept";
+const MOVE_ICON: f32 = 16.0;
 const CHOOSER_PAD: f32 = 12.0;
 const CHOOSER_GAP: f32 = 8.0;
 const CHOOSER_TOAST_TOP: f32 = crate::toolbar::TOOLBAR_HEIGHT * 2.0 + CHOOSER_PAD;
@@ -391,6 +393,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let mut content = workspace(s, cx, k);
     if s.chooser.is_some() {
         content = chooser(s, k, content, &mut layer);
+    }
+    if let Some(files) = &s.moving {
+        content = move_bar(s, k, content, files);
     }
 
     let status = el().h(edge_gutter());
@@ -906,6 +911,70 @@ fn chooser(s: &Ui, k: &Kit, browser: El, layer: &mut Vec<El>) -> El {
         .min_h(0.0)
         .child(browser)
         .child(footer)
+}
+
+fn move_bar(s: &Ui, k: &Kit, browser: El, files: &[std::path::PathBuf]) -> El {
+    let what = match files {
+        [file] => format!("“{}”", crate::diagnostics::shown_name(file)),
+        _ => format!("{} items", files.len()),
+    };
+    let dest = actions::move_destination(s);
+    let (title, problem) = match dest {
+        Ok(_) => (
+            format!("Move {what} to “{}”", s.pane().location.title()),
+            None,
+        ),
+        Err(problem) => (format!("Move {what}"), Some(problem)),
+    };
+    let mut accept = Button::new("Move Here")
+        .variant(ButtonVariant::Submit)
+        .disabled(problem.is_some())
+        .on_press(actions::finish_move);
+    if let Some(shortcut) = crate::menus::command_shortcut(s, "move-to") {
+        accept = accept.help("Move here").shortcut(shortcut);
+    }
+    let bar = row()
+        .key("move-bar")
+        .role("group")
+        .label(title.clone())
+        .w_full()
+        .pt(CHOOSER_PAD)
+        .px(CHOOSER_PAD)
+        .pb(CHOOSER_PAD - edge_gutter())
+        .gap(CHOOSER_GAP)
+        .items_center()
+        .child(rune::icon(&lucide::FOLDER_INPUT, MOVE_ICON).color(k.c.icon_muted))
+        .child(
+            text(title)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .truncate_middle()
+                .shrink(),
+        )
+        .children(problem.map(|problem| text(problem).font(k.ty.text_small).color(k.c.text_muted)))
+        .child(el().grow(1.0))
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .help("Cancel")
+                .shortcut("Esc")
+                .on_press(|s: &mut Ui| s.moving = None)
+                .build(k)
+                .press_scale(PRESS_SCALE),
+        )
+        .child(
+            accept
+                .build(k)
+                .press_scale(PRESS_SCALE)
+                .key(MOVE_ACCEPT_KEY),
+        );
+    col()
+        .key("moving")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(browser)
+        .child(bar)
 }
 
 fn sync_toast_pause(s: &mut Ui) {
