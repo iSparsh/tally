@@ -190,8 +190,8 @@ impl Seek for Sink {
 }
 
 enum Output {
-    Tar(tar::Builder<Frames>),
-    Zip(Option<zip::ZipWriter<Sink>>, File),
+    Tar(Box<tar::Builder<Frames>>),
+    Zip(Option<Box<zip::ZipWriter<Sink>>>, File),
 }
 
 struct Item {
@@ -238,9 +238,9 @@ fn reopened(
     Ok(file)
 }
 
-fn append_at(file: File, end: u64) -> Result<zip::ZipWriter<Sink>> {
+fn append_at(file: File, end: u64) -> Result<Box<zip::ZipWriter<Sink>>> {
     let mut place = file.try_clone()?;
-    let zip = zip::ZipWriter::new_append(Sink::new(file))?;
+    let zip = Box::new(zip::ZipWriter::new_append(Sink::new(file))?);
     place.set_len(end)?;
     place.seek(SeekFrom::Start(end))?;
     Ok(zip)
@@ -280,11 +280,15 @@ fn write(
         let place = file.try_clone()?;
         let zip = match &skip {
             Some(saved) => append_at(file, saved.length)?,
-            None => zip::ZipWriter::new(Sink::new(file)),
+            None => Box::new(zip::ZipWriter::new(Sink::new(file))),
         };
         Output::Zip(Some(zip), place)
     } else {
-        Output::Tar(tar::Builder::new(Frames::new(file, format, compression)?))
+        Output::Tar(Box::new(tar::Builder::new(Frames::new(
+            file,
+            format,
+            compression,
+        )?)))
     };
     let method = if compression == Compression::None {
         zip::CompressionMethod::Stored
