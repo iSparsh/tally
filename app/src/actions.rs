@@ -2050,7 +2050,7 @@ pub fn unmount_drive(ui: &mut Ui, drive: tally_core::mounts::Drive) {
 }
 
 pub fn command_label(ui: &Ui, command: &Command) -> &'static str {
-    let pinned = || folder_to_pin(ui).is_some_and(|folder| is_pinned(ui, &folder));
+    let pinned = || folder_to_pin(ui).is_some_and(|folder| is_pinned(ui, &Location::local(folder)));
     if command.id == "pin" && pinned() {
         UNPIN_LABEL
     } else {
@@ -2058,9 +2058,15 @@ pub fn command_label(ui: &Ui, command: &Command) -> &'static str {
     }
 }
 
-pub fn is_pinned(ui: &Ui, path: &Path) -> bool {
-    let uri = tally_core::location::file_uri(path);
-    ui.bookmarks.iter().any(|bookmark| bookmark.uri == uri)
+fn pin_uri(place: &Location) -> Option<String> {
+    match place {
+        Location::Remote { uri, .. } => Some(uri.clone()),
+        _ => place.native_path().map(tally_core::location::file_uri),
+    }
+}
+
+pub fn is_pinned(ui: &Ui, place: &Location) -> bool {
+    pin_uri(place).is_some_and(|uri| ui.bookmarks.iter().any(|bookmark| bookmark.uri == uri))
 }
 
 pub fn folder_to_pin(ui: &Ui) -> Option<PathBuf> {
@@ -2078,24 +2084,20 @@ pub fn folder_to_pin(ui: &Ui) -> Option<PathBuf> {
     (pane.selection.len() == 1 && folder).then_some(only)
 }
 
-pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {
-    let target = path.clone();
+pub fn toggle_pin(ui: &mut Ui, place: Location) {
+    let Some(uri) = pin_uri(&place) else { return };
+    let shown = tally_core::remote::prompt_location(&place.display_path());
+    let detail = shown.clone();
+    let name = place.title();
     ui.services.offload(
         ui.id,
         move || {
-            let uri = tally_core::location::file_uri(&target);
             tally_core::xdg::edit_bookmarks(|bookmarks| {
                 if let Some(index) = bookmarks.iter().position(|b| b.uri == uri) {
                     bookmarks.remove(index);
                     "Unpinned"
                 } else {
-                    bookmarks.push(tally_core::xdg::Bookmark {
-                        uri,
-                        label: target
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| target.display().to_string()),
-                    });
+                    bookmarks.push(tally_core::xdg::Bookmark { uri, label: name });
                     "Pinned to sidebar"
                 }
             })
@@ -2103,13 +2105,12 @@ pub fn toggle_pin(ui: &mut Ui, path: PathBuf) {
         move |ui, _, written| match written {
             Ok((bookmarks, title)) => {
                 ui.bookmarks = bookmarks;
-                toast(ui, title, Some(path.display().to_string()));
+                toast(ui, title, Some(shown));
             }
-            Err(e) => error_for_path(
+            Err(e) => error_with_location(
                 ui,
                 "Could not update bookmarks",
-                &path,
-                e.to_string(),
+                format!("{detail}: {e}"),
                 Some("Bookmarks"),
             ),
         },
@@ -3559,7 +3560,7 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         "scripts" => crate::palette::open_plugins(ui),
         "pin" => {
             if let Some(folder) = folder_to_pin(ui) {
-                toggle_pin(ui, folder);
+                toggle_pin(ui, Location::local(folder));
             }
         }
         "extract-here" => extract_here(ui),

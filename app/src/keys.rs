@@ -3933,9 +3933,47 @@ pub(crate) mod tests {
                 };
                 assert_eq!(label(&f.rt.state), "Pin to Sidebar");
                 f.rt.update(|s, _| crate::actions::run_command(s, "pin"));
-                until(&mut f, |s| crate::actions::is_pinned(s, &folder));
+                until(&mut f, |s| {
+                    crate::actions::is_pinned(s, &Location::local(folder.clone()))
+                });
                 assert_eq!(label(&f.rt.state), "Unpin from Sidebar");
                 f.rt.update(|s, _| crate::actions::run_command(s, "pin"));
+                until(&mut f, |s| s.bookmarks.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn a_saved_server_can_be_unpinned_from_its_menu() {
+        crate::isolated_test::run(
+            "keys::tests::a_saved_server_can_be_unpinned_from_its_menu",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let server = Location::Remote {
+                    uri: "sftp://me@nowhere.local/srv".into(),
+                    label: "Work".into(),
+                };
+                f.set(|s| crate::actions::toggle_pin(s, server.clone()));
+                until(&mut f, |s| s.bookmarks.len() == 1);
+                assert_eq!(f.rt.state.bookmarks[0].label, "Work");
+                f.set(|s| s.navigate(Location::Network));
+                f.frame();
+                let shown = f.rt.elements();
+                assert!(
+                    shown
+                        .iter()
+                        .any(|e| e.text.as_deref() == Some("sftp://me@nowhere.local/srv"))
+                );
+                let point = rune::PointerPress { x: 300.0, y: 200.0 };
+                f.set(|s| crate::actions::place_context(s, server.clone(), point));
+                f.frame();
+                let unpin =
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.label.as_deref() == Some("Unpin from Sidebar"))
+                        .expect("the menu can unpin it")
+                        .path;
+                f.rt.click(&unpin);
                 until(&mut f, |s| s.bookmarks.is_empty());
             },
         );

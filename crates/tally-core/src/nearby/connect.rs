@@ -16,6 +16,7 @@ const MOUNT_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_SLUG_LEN: usize = 48;
 const TALLY_MOUNTS_SUBDIR: &str = "tally/mounts";
+const WINDOWS_SHARE: &str = r"\\";
 const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -148,7 +149,7 @@ impl ConnectSpec {
         if !trimmed.contains("://")
             && !trimmed.contains('@')
             && !trimmed.contains('/')
-            && !trimmed.contains(':')
+            && !trimmed.contains([':', '\\'])
         {
             return None;
         }
@@ -164,12 +165,16 @@ impl ConnectSpec {
         if trimmed.is_empty() {
             return None;
         }
+        if let Some(share) = trimmed.strip_prefix(WINDOWS_SHARE) {
+            let address = format!("smb://{}", share.replace('\\', "/"));
+            return Self::parse_address_with_default(&address, default_protocol, default_tls);
+        }
         if let Some((scheme, rest)) = trimmed.split_once("://") {
             let (protocol, use_tls) = match scheme.to_ascii_lowercase().as_str() {
                 "sftp" | "ssh" => (ServerProtocol::Sftp, true),
                 "smb" | "cifs" => (ServerProtocol::Smb, false),
-                "davs" | "webdavs" => (ServerProtocol::WebDav, true),
-                "dav" | "webdav" => (ServerProtocol::WebDav, false),
+                "davs" | "webdavs" | "https" => (ServerProtocol::WebDav, true),
+                "dav" | "webdav" | "http" => (ServerProtocol::WebDav, false),
                 "ftps" | "ftpis" => (ServerProtocol::Ftp, true),
                 "ftp" => (ServerProtocol::Ftp, false),
                 "nfs" => (ServerProtocol::Nfs, false),
@@ -250,7 +255,7 @@ impl ConnectSpec {
     pub fn normalized(&self) -> Self {
         let mut out = self.clone();
         let raw = out.host.trim().to_string();
-        if (raw.contains("://") || raw.contains('@') || raw.contains('/') || raw.contains(':'))
+        if raw.contains(['@', '/', ':', '\\'])
             && let Some(parsed) = Self::parse_address_with_default(&raw, out.protocol, out.use_tls)
         {
             out.protocol = parsed.protocol;
@@ -972,6 +977,25 @@ pub fn slug_for(prefix: &str, raw: &str) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn browser_and_windows_addresses_are_understood() {
+        for (typed, uri) in [
+            ("https://cloud.local/dav", "davs://cloud.local/dav"),
+            ("http://cloud.local:8080/dav", "dav://cloud.local:8080/dav"),
+            (r"\\nas.local\share\Papers", "smb://nas.local/share/Papers"),
+        ] {
+            let spec = ConnectSpec {
+                host: typed.into(),
+                ..ConnectSpec::parse_uri("sftp://any").unwrap()
+            };
+            assert_eq!(spec.to_uri().unwrap(), uri, "{typed}");
+            assert_eq!(
+                ConnectSpec::parse_uri(typed).unwrap().to_uri().unwrap(),
+                uri
+            );
+        }
+    }
 
     #[test]
     fn connect_spec_parses_and_builds_uris_without_leaking_passwords() {

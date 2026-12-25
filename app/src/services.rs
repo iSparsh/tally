@@ -2164,10 +2164,6 @@ impl Services {
                                 .iter()
                                 .any(|r| r.id == id && r.source.path() != path);
                             if !still_present {
-                                if !catalog.store.broken {
-                                    catalog.store.remove_plugin(&id);
-                                    services.plugins_gen.fetch_add(1, Ordering::AcqRel);
-                                }
                                 catalog.runtime_errors.remove(&id);
                             }
                             catalog.store.clone()

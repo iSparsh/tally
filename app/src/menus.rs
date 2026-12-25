@@ -595,27 +595,21 @@ fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: 
         s.navigate(at.clone());
     }));
     menu = open_items(s, menu, k, icons_on, &place);
-    let pinned = place.native_path().map(|p| p.to_path_buf()).filter(|path| {
-        s.bookmarks.iter().any(|b| {
-            tally_core::xdg::location_for_bookmark(b)
-                .native_path()
-                .is_some_and(|p| p == path)
-        })
-    });
-    if let Some(path) = pinned {
+    if actions::is_pinned(s, &place) {
+        let pinned = place.clone();
         menu = menu
             .separator()
             .item(
                 menu_item(k, icons_on, "Unpin from Sidebar").on_select(move |s: &mut Ui| {
                     s.context_menu = None;
-                    actions::toggle_pin(s, path.clone());
+                    actions::toggle_pin(s, pinned.clone());
                 }),
             );
     } else if let Some(path) = place
         .native_path()
         .filter(|path| path.parent().is_some() && !s.places.iter().any(|(_, known)| known == path))
     {
-        let path = path.to_path_buf();
+        let path = Location::local(path);
         menu = menu
             .separator()
             .item(
@@ -1172,7 +1166,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 );
             }
             if is_dir && !inside_archive {
-                let label = if actions::is_pinned(s, &path) {
+                let label = if actions::is_pinned(s, &Location::local(path.clone())) {
                     "Unpin from Sidebar"
                 } else {
                     "Pin to Sidebar"
@@ -1180,7 +1174,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                 menu = menu.item(menu_item(k, icons_on, label).on_select({
                     let path = path.clone();
                     move |s: &mut Ui| {
-                        actions::toggle_pin(s, path.clone());
+                        actions::toggle_pin(s, Location::local(path.clone()));
                         s.context_menu = None;
                     }
                 }));

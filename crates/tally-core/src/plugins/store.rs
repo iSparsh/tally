@@ -121,11 +121,6 @@ impl PluginStore {
             .or_default()
             .insert(key.to_owned(), value);
     }
-
-    pub fn remove_plugin(&mut self, id: &str) {
-        self.enabled.remove(id);
-        self.settings.remove(id);
-    }
 }
 
 #[derive(Clone, Debug)]

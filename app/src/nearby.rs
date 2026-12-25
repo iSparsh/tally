@@ -63,7 +63,6 @@ pub struct NearbyState {
     pub receive_require_pin: bool,
     pub receive_dir: PathBuf,
     pub mount_busy: HashSet<String>,
-    pub error: Option<String>,
     pub pending_pins: VecDeque<(LocalSendPeer, Vec<PathBuf>, bool)>,
     pub pending_offers: VecDeque<(IncomingOffer, Instant)>,
 }
@@ -83,7 +82,6 @@ impl Default for NearbyState {
             receive_require_pin: false,
             receive_dir: default_receive_dir(),
             mount_busy: HashSet::new(),
-            error: None,
             pending_pins: VecDeque::new(),
             pending_offers: VecDeque::new(),
         }
@@ -417,7 +415,6 @@ struct PickerItem {
 pub fn refresh(s: &mut Ui, force_localsend: bool) {
     s.nearby.tailscale_loading = true;
     s.nearby.localsend_scanning = true;
-    s.nearby.error = None;
     s.services.refresh_nearby(s.id, force_localsend);
 }
 
@@ -523,7 +520,6 @@ pub fn toggle_receive(s: &mut Ui) {
     } else {
         let dest = s.nearby.receive_dir.clone();
         let pin = s.nearby.receive_require_pin;
-        s.nearby.error = None;
         s.services.start_localsend_receive(s.id, dest, pin);
     }
 }
@@ -620,7 +616,6 @@ pub fn open_cloud_remote(s: &mut Ui, remote: CloudRemote) {
     if s.nearby.mount_busy.contains(&key) {
         return;
     }
-    s.nearby.error = None;
     s.nearby.mount_busy.insert(key);
     s.services.mount_cloud_remote(s.id, remote, true);
 }
@@ -667,7 +662,6 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             detail,
             location,
         } => {
-            s.nearby.error = Some(detail.clone());
             actions::error_with_location(s, &title, detail, Some(location));
         }
         NearbyEvent::ReceiveStarted {
@@ -677,7 +671,6 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             expires_at,
             dest_dir,
         } => {
-            s.nearby.error = None;
             s.nearby.receiver = Some(ActiveReceive {
                 alias,
                 port,
@@ -688,13 +681,17 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             });
         }
         NearbyEvent::ReceiveStopped { reason } => {
-            s.nearby.receiver = None;
+            let started = s.nearby.receiver.take().is_some();
             while let Some((offer, _)) = s.nearby.pending_offers.pop_front() {
                 let _ = offer.decision.send(OfferDecision::Decline);
             }
             if let Some(msg) = reason {
-                s.nearby.error = Some(msg.clone());
-                actions::error_with_location(s, "Stopped receiving files", msg, Some("Receive"));
+                let title = if started {
+                    "Stopped receiving files"
+                } else {
+                    "Could not receive files"
+                };
+                actions::error_with_location(s, title, msg, Some("Receive"));
             }
         }
         NearbyEvent::ReceiveOffer(offer) => {
@@ -740,7 +737,6 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             if let Some(rx) = s.nearby.receiver.as_mut() {
                 rx.progress = None;
             }
-            s.nearby.error = Some(reason.clone());
             actions::error_with_location(s, "Transfer failed", reason, Some("Receive"));
         }
         NearbyEvent::LocalSendPinRequired { peer, paths, wrong } => {
@@ -768,7 +764,6 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             s.managed_mounts = managed_mounts;
             match result {
                 Ok(path) => {
-                    s.nearby.error = None;
                     if open {
                         s.navigate(Location::local(path));
                     }
@@ -777,7 +772,6 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
                     actions::toast(s, "Mount cancelled", Some(label));
                 }
                 Err(err) => {
-                    s.nearby.error = Some(err.clone());
                     actions::error_with_location(
                         s,
                         "Could not open drive",
@@ -797,11 +791,9 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             s.managed_mounts = managed_mounts;
             match result {
                 Ok(()) => {
-                    s.nearby.error = None;
                     actions::toast(s, "Disconnected", Some(label));
                 }
                 Err(err) => {
-                    s.nearby.error = Some(err.clone());
                     actions::error_with_location(
                         s,
                         "Could not disconnect",
@@ -1620,35 +1612,6 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
         .gap(PAGE_SECTION_GAP)
         .child(header);
 
-    if let Some(err) = &s.nearby.error {
-        content = content.child(
-            Callout::danger()
-                .title("Network")
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .child(
-                            text(err.clone())
-                                .font(k.ty.text_small)
-                                .color(k.c.text_base)
-                                .wrap_anywhere()
-                                .grow(1.0),
-                        )
-                        .child(
-                            IconButton::new(&lucide::X)
-                                .variant(IconButtonVariant::GhostMuted)
-                                .control_size(ControlSize::Small)
-                                .help("Dismiss")
-                                .on_press(|s: &mut Ui| s.nearby.error = None)
-                                .build(k),
-                        ),
-                )
-                .build(k),
-        );
-    }
-
     if let Some(rx) = &s.nearby.receiver {
         content = content.child(active_receive_strip(s, k, rx));
     }
@@ -2155,7 +2118,7 @@ fn servers_section(s: &Ui, k: &Kit) -> El {
                 format!("gvfs-{}", uri),
                 &lucide::SERVER,
                 name,
-                crate::diagnostics::sanitize_text(uri),
+                tally_core::remote::prompt_location(uri),
                 false,
                 row()
                     .gap(8.0)
@@ -2235,13 +2198,14 @@ fn servers_section(s: &Ui, k: &Kit) -> El {
             label: label.clone(),
         };
         let click_loc = open_loc.clone();
+        let menu_loc = open_loc.clone();
         rows.push(
             network_row(
                 k,
                 format!("saved-server-{uri}"),
                 &lucide::SERVER,
                 &bookmark.label,
-                crate::diagnostics::sanitize_text(&uri),
+                tally_core::remote::prompt_location(&uri),
                 false,
                 Button::new("Connect")
                     .variant(ButtonVariant::Neutral)
@@ -2249,7 +2213,10 @@ fn servers_section(s: &Ui, k: &Kit) -> El {
                     .on_press(move |s: &mut Ui| s.navigate(open_loc.clone()))
                     .build(k),
             )
-            .on_press(move |s: &mut Ui| s.navigate(click_loc.clone())),
+            .on_press(move |s: &mut Ui| s.navigate(click_loc.clone()))
+            .on_secondary_press(move |s: &mut Ui, point, _| {
+                actions::place_context(s, menu_loc.clone(), point);
+            }),
         );
     }
 
