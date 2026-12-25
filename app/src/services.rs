@@ -238,6 +238,14 @@ impl DriveAction {
 
 pub use tally_core::task::{HistoryDirection, Task as Operation};
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    #[default]
+    File,
+    Transfer,
+    Plugin,
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct JobView {
     pub queued: bool,
@@ -246,7 +254,7 @@ pub struct JobView {
     pub progress: Progress,
     pub running: bool,
     pub paused: bool,
-    pub unpausable: bool,
+    pub kind: JobKind,
     pub started: Option<Instant>,
     pub ended: Option<Instant>,
     pub heard: Option<Instant>,
@@ -260,8 +268,17 @@ pub struct JobView {
     pub origin: Option<Location>,
     pub diagnostic: Option<crate::diagnostics::ErrorReport>,
     pub seen: bool,
-    pub external: bool,
     pub note: Option<String>,
+}
+
+impl JobView {
+    pub fn is_plugin(&self) -> bool {
+        self.kind == JobKind::Plugin
+    }
+
+    pub fn pausable(&self) -> bool {
+        self.kind == JobKind::File
+    }
 }
 
 struct ThumbJob {
@@ -2142,11 +2159,17 @@ impl Services {
                     let save_error = {
                         let store_snapshot = {
                             let mut catalog = services.plugins.write();
-                            if !catalog.store.broken {
-                                catalog.store.remove_plugin(&id);
-                                services.plugins_gen.fetch_add(1, Ordering::AcqRel);
+                            let still_present = catalog
+                                .records
+                                .iter()
+                                .any(|r| r.id == id && r.source.path() != path);
+                            if !still_present {
+                                if !catalog.store.broken {
+                                    catalog.store.remove_plugin(&id);
+                                    services.plugins_gen.fetch_add(1, Ordering::AcqRel);
+                                }
+                                catalog.runtime_errors.remove(&id);
                             }
-                            catalog.runtime_errors.remove(&id);
                             catalog.store.clone()
                         };
                         let records = tally_core::plugins::discover(&store_snapshot);
@@ -2163,10 +2186,10 @@ impl Services {
                             store_snapshot.save().err()
                         }
                     };
-                    let closed_id = id.clone();
+                    let closed_path = path.clone();
                     services.push_followup(window, move |ui, _| {
                         if let Some(state) = ui.settings.as_mut()
-                            && state.plugin_detail.as_deref() == Some(closed_id.as_str())
+                            && state.plugin_detail.as_deref() == Some(closed_path.as_path())
                         {
                             state.plugin_detail = None;
                         }

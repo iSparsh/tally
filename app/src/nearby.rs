@@ -100,6 +100,15 @@ pub struct SendPickerState {
     pub plugin_loading: bool,
     pub plugin_targets: Vec<crate::plugins::SendChoice>,
     pub plugin_errors: Vec<String>,
+    pub plugin_cancel: Option<tally_core::plugins::CancelHandle>,
+}
+
+impl Drop for SendPickerState {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.plugin_cancel {
+            cancel.cancel();
+        }
+    }
 }
 
 impl SendPickerState {
@@ -116,6 +125,7 @@ impl SendPickerState {
             plugin_loading: false,
             plugin_targets: Vec::new(),
             plugin_errors: Vec::new(),
+            plugin_cancel: None,
         }
     }
 }
@@ -420,26 +430,31 @@ pub fn open_send_picker(s: &mut Ui, sources: Vec<PathBuf>) {
     let picker = SendPickerState::new(sources);
     let generation = picker.generation;
     s.send_picker = Some(picker);
-    let loading_plugins = crate::plugins::fetch_send_targets(s, generation);
+    let plugin_cancel = crate::plugins::fetch_send_targets(s, generation);
     if let Some(p) = s.send_picker.as_mut() {
-        p.plugin_loading = loading_plugins;
+        p.plugin_loading = plugin_cancel.is_some();
+        p.plugin_cancel = plugin_cancel;
     }
     sync_send_picker(s);
     refresh(s, false);
 }
 
-pub fn receive_plugin_send_targets(
+pub fn append_plugin_send_targets(
     s: &mut Ui,
     generation: u64,
     targets: Vec<crate::plugins::SendChoice>,
     errors: Vec<String>,
+    done: bool,
 ) {
     if let Some(picker) = s.send_picker.as_mut()
         && picker.generation == generation
     {
-        picker.plugin_loading = false;
-        picker.plugin_targets = targets;
-        picker.plugin_errors = errors;
+        picker.plugin_targets.extend(targets);
+        picker.plugin_errors.extend(errors);
+        if done {
+            picker.plugin_loading = false;
+            picker.plugin_cancel = None;
+        }
         sync_send_picker(s);
     }
 }
@@ -2783,7 +2798,7 @@ mod tests {
                 );
 
                 let generation = ui.send_picker.as_ref().unwrap().generation;
-                receive_plugin_send_targets(
+                append_plugin_send_targets(
                     &mut ui,
                     generation,
                     vec![crate::plugins::SendChoice {
@@ -2799,6 +2814,7 @@ mod tests {
                         icon: &lucide::PLUG,
                     }],
                     vec!["Wormhole: offline".into()],
+                    true,
                 );
                 let with_plugins = picker_items(&ui, "studio");
                 assert_eq!(with_plugins.len(), 1);
@@ -2974,7 +2990,7 @@ mod tests {
                     id: 99,
                     label: "Send to Pixel 9".into(),
                     running: true,
-                    unpausable: true,
+                    kind: crate::services::JobKind::Transfer,
                     started: Some(Instant::now() - Duration::from_secs(2)),
                     heard: Some(Instant::now()),
                     ..Default::default()

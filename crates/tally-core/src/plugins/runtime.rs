@@ -17,7 +17,7 @@ use rustix::process::{
 };
 use rustix::thread::set_no_new_privs;
 
-use super::manifest::{OutputMode, PluginSource, sanitize_line, sanitize_multiline};
+use super::manifest::{OutputMode, PluginSource, PreviewOutput, sanitize_line, sanitize_multiline};
 use super::protocol::{
     MAX_LINE_BYTES, MAX_PROGRESS_BYTES, MAX_PROGRESS_MESSAGES, Outcome, ParsedLine, PreviewContent,
     ProgressUpdate, Request, parse_reply_line,
@@ -44,9 +44,11 @@ const LANDLOCK_ADD_RULE: libc::c_long = 445;
 const LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
 const LANDLOCK_VERSION_FLAG: u32 = 1;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
-const LANDLOCK_FS_FILE_READ: u64 = (1 << 0) | (1 << 2);
+const LANDLOCK_FS_EXECUTE: u64 = 1 << 0;
+const LANDLOCK_FS_FILE_READ_NOEXEC: u64 = 1 << 2;
+const LANDLOCK_FS_FILE_READ: u64 = LANDLOCK_FS_EXECUTE | LANDLOCK_FS_FILE_READ_NOEXEC;
 const LANDLOCK_FS_DIR_READ: u64 = LANDLOCK_FS_FILE_READ | (1 << 3);
-const LANDLOCK_FS_RW: u64 = LANDLOCK_FS_DIR_READ
+const LANDLOCK_FS_HANDLED: u64 = LANDLOCK_FS_DIR_READ
     | (1 << 1)
     | (1 << 4)
     | (1 << 5)
@@ -57,6 +59,7 @@ const LANDLOCK_FS_RW: u64 = LANDLOCK_FS_DIR_READ
     | (1 << 10)
     | (1 << 11)
     | (1 << 12);
+const LANDLOCK_FS_RW_NOEXEC: u64 = LANDLOCK_FS_HANDLED & !LANDLOCK_FS_EXECUTE;
 const LANDLOCK_NET_ALL: u64 = 0b11;
 const SYSTEM_RO_PATHS: [&str; 8] = [
     "/usr",
@@ -120,7 +123,7 @@ pub struct ScriptResult {
 #[derive(Clone, Default)]
 pub struct CancelHandle {
     cancelled: Arc<AtomicBool>,
-    pid: Arc<Mutex<Option<i32>>>,
+    pids: Arc<Mutex<Vec<i32>>>,
 }
 
 impl CancelHandle {
@@ -130,10 +133,11 @@ impl CancelHandle {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        if let Some(raw) = *self.pid.lock().unwrap_or_else(PoisonError::into_inner)
-            && let Some(pid) = Pid::from_raw(raw)
-        {
-            let _ = kill_process_group(pid, Signal::KILL);
+        let pids = self.pids.lock().unwrap_or_else(PoisonError::into_inner);
+        for &raw in pids.iter() {
+            if let Some(pid) = Pid::from_raw(raw) {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
         }
     }
 
@@ -141,18 +145,25 @@ impl CancelHandle {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    fn attach(&self, child: &Child) {
+    fn attach(&self, child: &Child) -> i32 {
         let raw = child.id() as i32;
-        *self.pid.lock().unwrap_or_else(PoisonError::into_inner) = Some(raw);
+        self.pids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(raw);
         if self.is_cancelled()
             && let Some(pid) = Pid::from_raw(raw)
         {
             let _ = kill_process_group(pid, Signal::KILL);
         }
+        raw
     }
 
-    fn detach(&self) {
-        *self.pid.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    fn detach(&self, raw: i32) {
+        let mut pids = self.pids.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = pids.iter().position(|&p| p == raw) {
+            pids.swap_remove(pos);
+        }
     }
 }
 
@@ -194,9 +205,9 @@ pub fn run_script(
     let mut child = command
         .spawn()
         .map_err(|e| PluginError::plain(crate::process::refused(&command, e).to_string()))?;
-    cancel.attach(&child);
+    let child_pid = cancel.attach(&child);
     let gathered = gather_script(&mut child, timeout, cancel);
-    cancel.detach();
+    cancel.detach(child_pid);
 
     match gathered {
         Ok((status, stdout, stderr)) => {
@@ -293,7 +304,7 @@ pub fn call(
     let mut child = command
         .spawn()
         .map_err(|e| PluginError::plain(crate::process::refused(&command, e).to_string()))?;
-    cancel.attach(&child);
+    let child_pid = cancel.attach(&child);
     let write_timeout = timeout.map_or(STDIN_WRITE_TIMEOUT, |t| t.min(STDIN_WRITE_TIMEOUT));
     let write_result = match child.stdin.take() {
         Some(stdin) => write_request_bounded(stdin, line.as_bytes(), write_timeout, cancel),
@@ -311,7 +322,7 @@ pub fn call(
         ),
         Err(error) => Err(error),
     };
-    cancel.detach();
+    cancel.detach(child_pid);
     match result {
         Ok(outcome) => Ok(outcome),
         Err(error) => {
@@ -384,7 +395,7 @@ pub fn run_preview(
             ));
         }
     };
-    cancel.attach(&child);
+    let child_pid = cancel.attach(&child);
     let write_result = match child.stdin.take() {
         Some(stdin) => write_request_bounded(stdin, line.as_bytes(), PREVIEW_TIMEOUT, cancel),
         None => Ok(()),
@@ -402,10 +413,27 @@ pub fn run_preview(
         ),
         Err(error) => Err(error),
     };
-    cancel.detach();
+    cancel.detach(child_pid);
 
     match result {
         Ok(Outcome::Preview(content)) => {
+            let expected_output = record
+                .manifest
+                .as_ref()
+                .and_then(|m| m.preview.as_ref())
+                .map(|p| p.output);
+            let matches_declared = matches!(
+                (expected_output, &content),
+                (Some(PreviewOutput::Text), PreviewContent::Text(_))
+                    | (Some(PreviewOutput::Png), PreviewContent::Png { .. })
+                    | (None, _)
+            );
+            if !matches_declared {
+                let _ = crate::safe_fs::remove_whole(&out_dir);
+                return Err(PluginError::plain(
+                    "Preview plugin returned the wrong output format.",
+                ));
+            }
             if matches!(content, PreviewContent::Text(_)) {
                 let _ = crate::safe_fs::remove_whole(&out_dir);
             }
@@ -813,6 +841,13 @@ struct LandlockPathBeneath {
     parent_fd: i32,
 }
 
+#[derive(Clone, Copy)]
+enum LandlockAccess {
+    ReadExec,
+    ReadFileOnly,
+    WriteNoExec,
+}
+
 #[cfg_attr(not(test), expect(unsafe_code))]
 fn harden_previewer(
     command: &mut Command,
@@ -823,19 +858,20 @@ fn harden_previewer(
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    let mut landlock_paths: Vec<(CString, bool)> = Vec::with_capacity(SYSTEM_RO_PATHS.len() + 3);
+    let mut landlock_paths: Vec<(CString, LandlockAccess)> =
+        Vec::with_capacity(SYSTEM_RO_PATHS.len() + 3);
     for ro in SYSTEM_RO_PATHS {
         if let Ok(cpath) = CString::new(ro.as_bytes()) {
-            landlock_paths.push((cpath, false));
+            landlock_paths.push((cpath, LandlockAccess::ReadExec));
         }
     }
-    for (path, writable) in [
-        (&plugin_root, false),
-        (&input_file, false),
-        (&out_dir, true),
+    for (path, access) in [
+        (&plugin_root, LandlockAccess::ReadExec),
+        (&input_file, LandlockAccess::ReadFileOnly),
+        (&out_dir, LandlockAccess::WriteNoExec),
     ] {
         if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
-            landlock_paths.push((cpath, writable));
+            landlock_paths.push((cpath, access));
         }
     }
 
@@ -870,7 +906,7 @@ fn harden_previewer(
 }
 
 #[cfg_attr(not(test), expect(unsafe_code))]
-fn apply_preview_landlock(paths: &[(std::ffi::CString, bool)]) -> std::io::Result<()> {
+fn apply_preview_landlock(paths: &[(std::ffi::CString, LandlockAccess)]) -> std::io::Result<()> {
     let abi = unsafe {
         libc::syscall(
             LANDLOCK_CREATE_RULESET,
@@ -883,7 +919,7 @@ fn apply_preview_landlock(paths: &[(std::ffi::CString, bool)]) -> std::io::Resul
         return Ok(());
     }
     let attr = LandlockRulesetAttr {
-        fs: LANDLOCK_FS_RW,
+        fs: LANDLOCK_FS_HANDLED,
         net: if abi >= 4 { LANDLOCK_NET_ALL } else { 0 },
     };
     let size = if abi >= 4 {
@@ -896,8 +932,8 @@ fn apply_preview_landlock(paths: &[(std::ffi::CString, bool)]) -> std::io::Resul
         return Err(std::io::Error::last_os_error());
     }
     let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-    for (cpath, writable) in paths {
-        add_landlock_path(ruleset.as_raw_fd(), cpath, *writable);
+    for (cpath, access) in paths {
+        add_landlock_path(ruleset.as_raw_fd(), cpath, *access);
     }
     let restricted = unsafe { libc::syscall(LANDLOCK_RESTRICT_SELF, ruleset.as_raw_fd(), 0u32) };
     drop(ruleset);
@@ -908,7 +944,7 @@ fn apply_preview_landlock(paths: &[(std::ffi::CString, bool)]) -> std::io::Resul
 }
 
 #[cfg_attr(not(test), expect(unsafe_code))]
-fn add_landlock_path(ruleset_fd: i32, cpath: &std::ffi::CString, writable: bool) {
+fn add_landlock_path(ruleset_fd: i32, cpath: &std::ffi::CString, mode: LandlockAccess) {
     let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
     if fd < 0 {
         return;
@@ -917,12 +953,12 @@ fn add_landlock_path(ruleset_fd: i32, cpath: &std::ffi::CString, writable: bool)
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     let is_dir = unsafe { libc::fstat(owned.as_raw_fd(), st.as_mut_ptr()) == 0 }
         && (unsafe { st.assume_init().st_mode } & libc::S_IFMT) == libc::S_IFDIR;
-    let access = if writable {
-        LANDLOCK_FS_RW
-    } else if is_dir {
-        LANDLOCK_FS_DIR_READ
-    } else {
-        LANDLOCK_FS_FILE_READ
+    let access = match mode {
+        LandlockAccess::WriteNoExec => LANDLOCK_FS_RW_NOEXEC,
+        LandlockAccess::ReadFileOnly if is_dir => LANDLOCK_FS_FILE_READ_NOEXEC | (1 << 3),
+        LandlockAccess::ReadFileOnly => LANDLOCK_FS_FILE_READ_NOEXEC,
+        LandlockAccess::ReadExec if is_dir => LANDLOCK_FS_DIR_READ,
+        LandlockAccess::ReadExec => LANDLOCK_FS_FILE_READ,
     };
     let rule = LandlockPathBeneath {
         allowed_access: access,
@@ -1379,5 +1415,161 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
         let mut ignore = |_| {};
         let err = call(plugin_rec, &req, "done", &CancelHandle::new(), &mut ignore).unwrap_err();
         assert_eq!(err.message, "The program that runs it isn’t installed");
+    }
+
+    #[test]
+    fn previewer_enforces_wx_nested_png_dir_and_declared_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+
+        let nested_dir = plugins.join("example.nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(
+            nested_dir.join("plugin.toml"),
+            "name = \"Nested PNG\"\nrun = \"preview.py\"\n[preview]\nextensions = [\"nst\"]\noutput = \"png\"\n",
+        )
+        .unwrap();
+        write_exec(
+            &nested_dir.join("preview.py"),
+            r##"#!/usr/bin/env python3
+import json, os, subprocess, sys
+req = json.loads(sys.stdin.readline())
+out = req["out_dir"]
+helper = os.path.join(out, "helper.sh")
+with open(helper, "w") as fh:
+    fh.write("#!/bin/sh\nexit 0\n")
+os.chmod(helper, 0o755)
+try:
+    subprocess.run([helper], check=True)
+    exec_ok = True
+except PermissionError:
+    exec_ok = False
+if exec_ok:
+    print(json.dumps({"op": "error", "message": "out_dir was executable"}), flush=True)
+    sys.exit(0)
+sub = os.path.join(out, "sub")
+os.makedirs(sub, exist_ok=True)
+png = os.path.join(sub, "preview.png")
+with open(png, "wb") as fh:
+    fh.write(b"\x89PNG\r\n\x1a\n")
+print(json.dumps({"op": "preview", "png": "sub/preview.png"}), flush=True)
+"##,
+        );
+
+        let wrong_dir = plugins.join("example.wrongout");
+        std::fs::create_dir_all(&wrong_dir).unwrap();
+        std::fs::write(
+            wrong_dir.join("plugin.toml"),
+            "name = \"Wrong Output\"\nrun = \"preview.py\"\n[preview]\nextensions = [\"wrg\"]\noutput = \"text\"\n",
+        )
+        .unwrap();
+        write_exec(
+            &wrong_dir.join("preview.py"),
+            r#"#!/usr/bin/env python3
+import json, os, sys
+req = json.loads(sys.stdin.readline())
+png = os.path.join(req["out_dir"], "out.png")
+with open(png, "wb") as fh:
+    fh.write(b"\x89PNG\r\n\x1a\n")
+print(json.dumps({"op": "preview", "png": "out.png"}), flush=True)
+"#,
+        );
+
+        let sample_nst = dir.path().join("a.nst");
+        let sample_wrg = dir.path().join("b.wrg");
+        std::fs::write(&sample_nst, b"x").unwrap();
+        std::fs::write(&sample_wrg, b"x").unwrap();
+
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let nested_rec = found.iter().find(|r| r.id == "example.nested").unwrap();
+        let content = run_preview(
+            nested_rec,
+            &sample_nst,
+            300,
+            300,
+            Default::default(),
+            &CancelHandle::new(),
+        )
+        .unwrap();
+        match content {
+            PreviewContent::Png {
+                path: png_path,
+                dir: out_dir,
+            } => {
+                assert_eq!(png_path.file_name().unwrap(), "preview.png");
+                assert_ne!(png_path.parent().unwrap(), out_dir.as_path());
+                assert!(out_dir.exists());
+                crate::safe_fs::remove_whole(&out_dir).unwrap();
+                assert!(!out_dir.exists());
+            }
+            PreviewContent::Text(_) => panic!("expected png preview"),
+        }
+
+        let wrong_rec = found.iter().find(|r| r.id == "example.wrongout").unwrap();
+        let err = run_preview(
+            wrong_rec,
+            &sample_wrg,
+            300,
+            300,
+            Default::default(),
+            &CancelHandle::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("wrong output format"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn cancel_handle_stops_multiple_concurrent_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let slow_dir = plugins.join("example.slow");
+        std::fs::create_dir_all(&slow_dir).unwrap();
+        std::fs::write(
+            slow_dir.join("plugin.toml"),
+            "name = \"Slow\"\nrun = \"run.py\"\n[[actions]]\nid = \"go\"\nlabel = \"Go\"\n",
+        )
+        .unwrap();
+        write_exec(
+            &slow_dir.join("run.py"),
+            "#!/usr/bin/env python3\nimport sys, time\nsys.stdin.readline()\ntime.sleep(30)\n",
+        );
+
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let rec = found[0].clone();
+        let cancel = CancelHandle::new();
+        let req = Request::Run {
+            action: "go".into(),
+            paths: Vec::new(),
+            folder: None,
+            settings: Default::default(),
+            input: None,
+        };
+        let started = Instant::now();
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let rec = rec.clone();
+                let req = req.clone();
+                let cancel = cancel.clone();
+                std::thread::spawn(move || {
+                    let mut ignore = |_| {};
+                    call(&rec, &req, "done", &cancel, &mut ignore)
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(150));
+        cancel.cancel();
+        for h in handles {
+            let err = h.join().unwrap().unwrap_err();
+            assert!(err.cancelled);
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

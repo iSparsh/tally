@@ -152,7 +152,7 @@ impl Services {
             id,
             label,
             running: true,
-            unpausable: true,
+            kind: super::JobKind::Transfer,
             started: Some(now),
             heard: Some(now),
             destination: destination.clone(),

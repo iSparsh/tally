@@ -109,7 +109,7 @@ impl Pace {
 
 impl JobView {
     pub fn follow(&mut self, mut progress: tally_core::operations::Progress) {
-        if !self.external {
+        if !self.is_plugin() {
             Pace::follow(&mut self.pace, &progress);
             for path in std::mem::take(&mut progress.passed) {
                 self.pass(path);
@@ -147,7 +147,7 @@ impl JobView {
     }
 
     fn stalled(&self) -> bool {
-        !self.external
+        !self.is_plugin()
             && self.running
             && !self.paused
             && self.heard.is_some_and(|at| at.elapsed() >= STALLED_AFTER)
@@ -164,7 +164,7 @@ impl JobView {
                 .and_then(|at| SHOWN_AFTER.checked_sub(at.elapsed()));
             let stalled = self
                 .heard
-                .filter(|_| !self.paused && !self.external)
+                .filter(|_| !self.paused && !self.is_plugin())
                 .and_then(|at| STALLED_AFTER.checked_sub(at.elapsed()));
             let clock = ticking
                 .then(|| {
@@ -322,7 +322,7 @@ pub fn job_summary(job: &JobView, phase: JobPhase) -> String {
         }
         JobPhase::Queued => "Queued".into(),
         JobPhase::Preparing => {
-            if job.external {
+            if job.is_plugin() {
                 "Running".into()
             } else if p.done_bytes > 0 {
                 format!("Preparing… · {}", format_size(p.done_bytes))
@@ -331,7 +331,7 @@ pub fn job_summary(job: &JobView, phase: JobPhase) -> String {
             }
         }
         JobPhase::Failed { count } => {
-            if job.external {
+            if job.is_plugin() {
                 "Failed".into()
             } else {
                 format!("{count} failed")
@@ -339,7 +339,7 @@ pub fn job_summary(job: &JobView, phase: JobPhase) -> String {
         }
         JobPhase::Cancelled => "Cancelled".into(),
         JobPhase::Completed => {
-            if job.external {
+            if job.is_plugin() {
                 job.note.clone().unwrap_or_else(|| "Finished".into())
             } else {
                 match &job.report {
@@ -369,7 +369,7 @@ pub fn compact_status(phase: JobPhase) -> String {
 }
 
 fn compact_status_for(job: &JobView, phase: JobPhase) -> String {
-    if job.external {
+    if job.is_plugin() {
         return match phase {
             JobPhase::Preparing => "Running".into(),
             JobPhase::Completed => "Finished".into(),
@@ -456,7 +456,7 @@ fn job_facts(job: &JobView) -> Vec<(&'static str, String)> {
     let bytes = report.map_or(p.done_bytes, |report| report.bytes);
     let mut done = Vec::new();
     if job.running && p.total_items > 0 {
-        if job.external {
+        if job.is_plugin() {
             done.push(format!("{files} of {}", p.total_items));
         } else {
             done.push(format!("{files} of {} items", p.total_items));
@@ -471,7 +471,7 @@ fn job_facts(job: &JobView) -> Vec<(&'static str, String)> {
     if !done.is_empty() {
         facts.push(("Done", done.join(" · ")));
     }
-    if job.running && !job.external {
+    if job.running && !job.is_plugin() {
         let speed = job.pace.as_ref().and_then(Pace::speed);
         facts.push((
             "Speed",
@@ -571,7 +571,7 @@ fn job_details(k: &Kit, job: &JobView) -> El {
 }
 
 fn job_icon(job: &JobView) -> &'static Icon {
-    if job.external {
+    if job.is_plugin() {
         return &lucide::PLUG;
     }
     match job.label.as_str() {
@@ -605,7 +605,7 @@ fn waiting_for(job: &JobView) -> String {
 }
 
 fn progress_detail(job: &JobView, phase: JobPhase) -> Option<String> {
-    if job.external {
+    if job.is_plugin() {
         return match phase {
             JobPhase::Cancelling => Some("Stopping…".into()),
             JobPhase::Finishing => external_message(job).or_else(|| Some("Finishing…".into())),
@@ -1062,7 +1062,7 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     .child(phase_status(
                         k,
                         phase,
-                        if running || job.external {
+                        if running || job.is_plugin() {
                             compact_status_for(job, phase)
                         } else {
                             summary.clone()
@@ -1099,7 +1099,7 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             );
         }
         if !running
-            && job.external
+            && job.is_plugin()
             && phase == JobPhase::Completed
             && let Some(note) = &job.note
         {
@@ -1119,14 +1119,15 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         }
         if running {
             let mut controls = row().gap(JOB_ROW_GAP).justify_end();
-            if !job.external && !job.unpausable {
+            if job.pausable() {
                 controls = controls.child(
                     Button::new(if paused { "Resume" } else { "Pause" })
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(cancelling)
                         .on_press(move |s: &mut Ui| {
-                            if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id && !j.external)
+                            if let Some(job) =
+                                s.jobs.iter_mut().find(|j| j.id == id && j.pausable())
                             {
                                 job.paused = !job.paused;
                                 job.heard = Some(Instant::now());
@@ -1476,7 +1477,7 @@ mod tests {
             id: 99,
             label: "Slow Script".into(),
             running: true,
-            external: true,
+            kind: crate::services::JobKind::Plugin,
             started: Some(past),
             heard: Some(past),
             first: Some(PathBuf::from("/tmp/fixture/a.txt")),
