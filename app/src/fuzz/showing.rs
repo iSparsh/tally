@@ -132,7 +132,8 @@ fn settle(app: &mut App, limit: Duration) -> bool {
             .all(|pane| {
                 !pane.loading
                     && !pane.filling()
-                    && pane.miller.iter().all(|column| !column.loading)
+                    && (pane.view != tally_core::config::ViewMode::Miller
+                        || pane.miller.iter().all(|column| !column.loading))
                     && pane.search.as_ref().is_none_or(|search| search.done)
             });
         if ready {

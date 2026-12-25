@@ -445,6 +445,7 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
             Err(error) => Body::Failed(error),
         }),
         Kind::Text => Some(match services.read_text(&path, TEXT_MAX_BYTES) {
+            Ok(found) if found.text.is_empty() => Body::Failed(EMPTY_ERROR.into()),
             Ok(found) if text_is_binary(&found.text) => Body::Failed(BINARY_ERROR.into()),
             Ok(found) => match crate::table::read(&entry.name, &found.text, found.cut) {
                 Some(table) => Body::Table(table),

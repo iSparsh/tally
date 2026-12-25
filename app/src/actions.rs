@@ -2090,9 +2090,12 @@ pub fn folder_to_pin(ui: &Ui) -> Option<PathBuf> {
 
 pub fn toggle_pin(ui: &mut Ui, place: Location) {
     let Some(uri) = pin_uri(&place) else { return };
-    let shown = tally_core::remote::prompt_location(&place.display_path());
-    let detail = shown.clone();
     let name = place.title();
+    let shown = match place.native_path() {
+        Some(path) => path.display().to_string(),
+        None => name.clone(),
+    };
+    let detail = shown.clone();
     ui.services.offload(
         ui.id,
         move || {
