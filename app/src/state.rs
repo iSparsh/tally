@@ -94,9 +94,16 @@ pub struct MillerColumn {
     pub width: f32,
     pub loading: bool,
     pub error: Option<String>,
+    pub arrived: bool,
 }
 
 impl MillerColumn {
+    pub fn selected_row(&self) -> Option<usize> {
+        let selected = self.entries.position(self.selection.as_ref()?)?;
+        let mut order = self.shown.order.iter();
+        order.position(|row| *row == selected)
+    }
+
     fn show(&mut self, entries: Arc<Entries>, shown: Arc<Arrangement>) {
         discard(std::mem::replace(&mut self.entries, entries));
         discard(std::mem::replace(&mut self.shown, shown));
@@ -372,6 +379,7 @@ impl Pane {
             width: config.views.miller_column_width,
             loading: self.loading,
             error: self.error.clone(),
+            arrived: false,
         }
     }
 
@@ -429,6 +437,7 @@ impl Pane {
                 width: config.views.miller_column_width,
                 loading: kept.is_none(),
                 error: kept.and_then(|c| c.error.clone()),
+                arrived: false,
             });
             requests.push((id, location.clone()));
         }
@@ -447,6 +456,7 @@ impl Pane {
                 width: kept.width,
                 loading: kept.loading,
                 error: kept.error.clone(),
+                arrived: false,
             });
             requests.push((id, kept.location.clone()));
         }
@@ -496,6 +506,7 @@ impl Pane {
             width: config.views.miller_column_width,
             loading: true,
             error: None,
+            arrived: false,
         });
         self.miller_reveal = true;
         Some((id, location))
@@ -595,6 +606,7 @@ impl Pane {
         let shown = Arc::new(reply.shown.unwrap_or_else(|| how.apply(&entries)));
         column.show(entries.clone(), shown.clone());
         column.wanted = reply.wanted.clone();
+        column.arrived = column.loading;
         column.loading = false;
         column.error = listing.error.clone();
         if position != self.miller_active || column.location != self.location {

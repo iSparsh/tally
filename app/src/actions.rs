@@ -1037,6 +1037,7 @@ pub fn miller_poll(ui: &mut Ui, tx: &mut rune::Tx) -> bool {
     let config = ui.services.config();
     let window = ui.id;
     let now = std::time::Instant::now();
+    let line = crate::browser::row_height(config.views.density, config.miller_icon_size());
     let mut changed = false;
     let mut requests = Vec::new();
     for tab in &mut ui.tabs {
@@ -1055,6 +1056,18 @@ pub fn miller_poll(ui: &mut Ui, tx: &mut rune::Tx) -> bool {
                     .sum();
                 tx.scroll_to_x(format!("miller-{}-scroll", pane.id), before);
                 changed = true;
+            }
+            let lines = pane.page_lines.load(std::sync::atomic::Ordering::Relaxed);
+            let above = pane.miller.iter_mut().take(pane.miller_active);
+            for (index, column) in above.enumerate() {
+                if std::mem::take(&mut column.arrived)
+                    && let Some(row) = column.selected_row()
+                    && row >= lines
+                {
+                    let top = (row - lines / 2) as f32 * line;
+                    tx.scroll_to_y(format!("miller-{}-{index}-scroll", pane.id), top);
+                    changed = true;
+                }
             }
             let wanted = pane.miller_wanted();
             if wanted == pane.miller_child_path() {
@@ -4026,8 +4039,6 @@ mod tests {
         }
     }
 
-    const DROP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
     fn folder_ui(folder: &Path) -> Ui {
         WRITABLE.learn(folder);
         let note = folder.join("note.txt");
@@ -4149,11 +4160,10 @@ mod tests {
                 rune::Env::new(true, 1.0),
             );
             rt.poll = Some(crate::runtime::poll);
-            let deadline = std::time::Instant::now() + DROP_WAIT;
-            while writable && rt.state.jobs.is_empty() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+            crate::patience::wait_shown("the drop", || {
                 rt.frame(0.0);
-            }
+                rt.state.services.quiet(rt.state.id)
+            });
             assert_eq!(rt.state.jobs.is_empty(), !writable, "drop into {folder:?}");
 
             for label in ["New Folder", "New File"] {

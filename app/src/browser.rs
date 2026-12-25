@@ -1751,7 +1751,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                     },
                     move |s: &Ui, i| miller_row(s, pane_id, index, i, k, icon_size, height),
                 )
-                .reveal_selected(!marqueeing)
+                .reveal_selected(active && !marqueeing)
                 .virtual_rows_version(stamp)
                 .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
             let scroll_key = format!("miller-{}-{index}-scroll", pane.id);
