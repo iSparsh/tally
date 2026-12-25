@@ -1,6 +1,7 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::io::{self, Read, Write};
+use std::os::fd::BorrowedFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const PRIVATE_DIR_MODE: u32 = 0o700;
@@ -10,8 +11,34 @@ const DIR_ATTEMPTS: usize = 16;
 const NOT_REGULAR: &str = "not a regular file";
 
 pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+    rename_new_at(rustix::fs::CWD, from, to)
+}
+
+pub fn rename_new_at(at: BorrowedFd, from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    use rustix::io::Errno;
+    match renameat_with(at, from, at, to, RenameFlags::NOREPLACE) {
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+            rename_without_noreplace(at, from, to)
+        }
+        other => Ok(other?),
+    }
+}
+
+fn rename_without_noreplace(at: BorrowedFd, from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, linkat, renameat, statat, unlinkat};
+    use rustix::io::Errno;
+    match linkat(at, from, at, to, AtFlags::empty()) {
+        Ok(()) => Ok(unlinkat(at, from, AtFlags::empty()).inspect_err(|_| {
+            let _ = unlinkat(at, to, AtFlags::empty());
+        })?),
+        Err(Errno::EXIST) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(_) => match statat(at, to, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(Errno::NOENT) => Ok(renameat(at, from, at, to)?),
+            Err(e) => Err(e.into()),
+        },
+    }
 }
 
 pub fn random_token() -> String {
@@ -41,6 +68,37 @@ pub fn open_regular(path: &Path) -> io::Result<File> {
         }
         other => other,
     }?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR));
+    }
+    Ok(file)
+}
+
+pub fn make_writable(path: &Path) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
+}
+
+pub fn remove_whole(path: &Path) -> io::Result<()> {
+    if !path.symlink_metadata()?.is_dir() {
+        return fs::remove_file(path);
+    }
+    if fs::remove_dir_all(path).is_ok() {
+        return Ok(());
+    }
+    for entry in walkdir::WalkDir::new(path).into_iter().flatten() {
+        if entry.file_type().is_dir() {
+            make_writable(entry.path())?;
+        }
+    }
+    fs::remove_dir_all(path)
+}
+
+pub fn open_own(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(open_flags(false))
+        .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR));
     }
@@ -116,6 +174,21 @@ pub fn write_atomic(
         let _ = fs::remove_file(&temp);
     }
     outcome
+}
+
+pub fn save(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let permissions = fs::metadata(&target).map(|m| m.permissions()).ok();
+    write_atomic(&target, |file| {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.write_all(contents)?;
+        Ok(file.sync_data()?)
+    })
 }
 
 pub fn publish_temp(temp: &Path, target: &Path, max_bytes: u64) -> bool {
@@ -207,5 +280,26 @@ mod tests {
         let b = create_private_dir(dir.path(), "x").unwrap();
         assert_ne!(a, b);
         assert_eq!(fs::metadata(&a).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn renaming_without_noreplace_keeps_what_has_the_name_already() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = rustix::fs::CWD;
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("file"), "mine").unwrap();
+        std::os::unix::fs::symlink("nowhere", path("link")).unwrap();
+        fs::create_dir(path("folder")).unwrap();
+        fs::write(path("taken"), "theirs").unwrap();
+        for name in ["file", "link", "folder"] {
+            let refused = rename_without_noreplace(at, &path(name), &path("taken")).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+            let moved = path(&format!("new {name}"));
+            rename_without_noreplace(at, &path(name), &moved).unwrap();
+            assert!(path(name).symlink_metadata().is_err());
+            assert!(moved.symlink_metadata().is_ok());
+        }
+        assert_eq!(fs::read_to_string(path("taken")).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(path("new file")).unwrap(), "mine");
     }
 }

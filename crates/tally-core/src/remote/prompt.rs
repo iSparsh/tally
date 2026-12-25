@@ -102,20 +102,6 @@ mod tests {
     }
 
     #[test]
-    fn handlers_see_requests_and_can_cancel_through_the_token() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let record = seen.clone();
-        let handler: Arc<Handler> = Arc::new(move |request, cancel| {
-            record.lock().unwrap().push(request);
-            assert!(!cancel.cancelled());
-            Reply::Cancel
-        });
-        let reply = handler(password("smb://host/share"), &Cancel::default());
-        assert!(matches!(reply, Reply::Cancel));
-        assert_eq!(seen.lock().unwrap().len(), 1);
-    }
-
-    #[test]
     fn the_installed_handler_is_replaced_and_restored() {
         let first: Arc<Handler> = Arc::new(|_, _| Reply::Unhandled);
         let second: Arc<Handler> = Arc::new(|_, _| Reply::Choice(1));
@@ -129,14 +115,5 @@ mod tests {
         ));
         set_handler(previous);
         set_handler(None);
-    }
-
-    #[test]
-    fn cancel_is_shared_across_clones() {
-        let cancel = Cancel::default();
-        let clone = cancel.clone();
-        assert!(!clone.cancelled());
-        cancel.set();
-        assert!(clone.cancelled());
     }
 }

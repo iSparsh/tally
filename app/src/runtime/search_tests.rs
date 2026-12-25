@@ -9,6 +9,8 @@ use tally_core::search::{SearchControl, SearchEvent};
 use crate::services::Event;
 use crate::state::Ui;
 
+const STEP: f64 = 0.05;
+
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const CHILD: &str = "TALLY_SEARCH_TEST_ROOT";
 const FOLDER: [&str; 3] = ["alpha.txt", "beta.txt", "sub"];
@@ -42,6 +44,7 @@ fn isolated(test: impl FnOnce(&Path)) {
         ])
         .env_clear()
         .env(CHILD, root.path())
+        .env(crate::own_home::OWN_HOME, root.path())
         .env("HOME", root.path().join("home"))
         .env("DBUS_SESSION_BUS_ADDRESS", "");
     for key in [
@@ -78,7 +81,6 @@ fn poll(s: &mut Ui, _: f64, tx: &mut Tx) -> bool {
 
 struct Browser {
     rt: Runtime<Ui>,
-    now: f64,
 }
 
 impl Browser {
@@ -89,14 +91,13 @@ impl Browser {
         let mut rt = Runtime::new(ui, crate::view::view, SIZE, Env::new(dark, 1.0));
         rt.on_key = Some(crate::keys::on_key);
         rt.poll = Some(poll);
-        let mut browser = Self { rt, now: 0.0 };
+        let mut browser = Self { rt };
         browser.wait(|s| !s.pane().loading);
         browser
     }
 
     fn frame(&mut self) {
-        self.now += 0.05;
-        self.rt.frame(self.now);
+        self.rt.frame(STEP);
     }
 
     fn wait(&mut self, mut ready: impl FnMut(&Ui) -> bool) {
@@ -176,7 +177,7 @@ impl Browser {
             .rt
             .elements()
             .into_iter()
-            .filter(|e| e.role == "option")
+            .filter(|e| !e.exiting && e.role == "option")
             .filter_map(|e| e.label)
             .collect();
         labels.sort();
@@ -187,7 +188,7 @@ impl Browser {
         let pane = self.rt.state.pane();
         assert!(control.cancelled());
         assert!(pane.search.is_none() && pane.search_backup.is_none());
-        let mut names: Vec<_> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        let mut names: Vec<_> = pane.entries.iter().map(|e| &*e.name).collect();
         names.sort();
         assert_eq!(names, FOLDER);
     }
@@ -233,6 +234,93 @@ fn empty_search_and_clear_button_restore_folder_and_cancel_search() {
 }
 
 #[test]
+fn renaming_a_result_keeps_the_search_and_gives_the_folder_back() {
+    isolated(|home| {
+        let mut b = Browser::open(home, true);
+        b.type_text("gamma");
+        b.wait_search();
+        let gamma = b.rt.state.pane().entries.iter().next().unwrap().path();
+        b.rt.update(|s, _| {
+            let rename = crate::services::Operation::Rename {
+                path: gamma,
+                name: "gamma two.txt".into(),
+            };
+            let id = s.services.submit_operation(s.id, rename);
+            crate::actions::track_job(s, id, "Rename");
+        });
+        b.wait(|s| s.jobs.iter().all(|job| !job.running));
+        b.wait_search();
+        assert!(b.rt.state.search_open);
+        assert_eq!(b.rows(), ["gamma two.txt"]);
+        b.click("Clear");
+        b.wait(|s| !s.pane().loading);
+        assert_eq!(b.rows(), FOLDER);
+    });
+}
+
+#[test]
+fn the_selection_stays_put_when_a_result_is_renamed_or_removed() {
+    use crate::services::Operation;
+    isolated(|home| {
+        for name in ["pin_a.txt", "pin_b.txt", "pin_c.txt", "pin_d.txt"] {
+            std::fs::write(home.join(name), name).unwrap();
+        }
+        let mut b = Browser::open(home, true);
+        b.type_text("pin");
+        b.wait_search();
+        let run = |b: &mut Browser, operation: Operation| {
+            b.rt.update(|s, _| {
+                let id = s.services.submit_operation(s.id, operation);
+                crate::actions::track_job(s, id, "Change");
+            });
+            b.wait(|s| s.jobs.iter().all(|job| !job.running));
+            b.wait_search();
+            let pane = b.rt.state.pane();
+            let selected: Vec<_> = pane.selection.iter().collect();
+            assert_eq!(pane.cursor.as_ref(), selected.first());
+            selected
+        };
+        b.rt.update(|s, _| s.pane_mut().select_only(home.join("pin_c.txt")));
+        let rename = Operation::Rename {
+            path: home.join("pin_c.txt"),
+            name: "pin_zz.txt".into(),
+        };
+        assert_eq!(run(&mut b, rename), [home.join("pin_zz.txt")]);
+        b.rt.update(|s, _| s.pane_mut().select_only(home.join("pin_b.txt")));
+        let rows = b.rows();
+        let place = rows.iter().position(|row| row == "pin_b.txt").unwrap();
+        let next = rows.get(place + 1).or(rows.get(place.wrapping_sub(1)));
+        let next = home.join(next.unwrap());
+        let trash = Operation::Trash {
+            paths: vec![home.join("pin_b.txt")],
+        };
+        assert_eq!(run(&mut b, trash), [next]);
+    });
+}
+
+#[test]
+fn the_file_list_has_the_keyboard_after_a_found_folder_opens() {
+    isolated(|home| {
+        let mut b = Browser::open(home, true);
+        b.type_text("sub");
+        b.wait_search();
+        b.key(Key::Enter);
+        b.key(Key::Enter);
+        let sub = home.join("sub");
+        b.wait(|s| s.pane().location.native_path() == Some(sub.as_path()) && !s.pane().loading);
+        b.wait(|s| !s.search_open);
+        for _ in 0..10 {
+            b.frame();
+        }
+        let focused = b.rt.elements().into_iter().find(|e| e.focused);
+        let pane = crate::state::pane_focus_key(b.rt.state.pane().id);
+        assert_eq!(focused.and_then(|e| e.key), Some(pane));
+        b.key(Key::Text(" ".into()));
+        assert!(b.rt.state.glance.is_some());
+    });
+}
+
+#[test]
 fn switching_to_filter_and_escape_cancel_only_the_active_pane_and_restore_folder() {
     isolated(|home| {
         let mut b = Browser::open(home, true);
@@ -253,7 +341,7 @@ fn switching_to_filter_and_escape_cancel_only_the_active_pane_and_restore_folder
                 .pane()
                 .selection
                 .iter()
-                .eq([&home.join("alpha.txt")])
+                .eq([home.join("alpha.txt")])
         );
         b.assert_restored(&search);
         assert!(!other.cancelled());
@@ -262,7 +350,7 @@ fn switching_to_filter_and_escape_cancel_only_the_active_pane_and_restore_folder
             b.rt.state
                 .pane()
                 .visible_entries()
-                .map(|e| e.name.as_str())
+                .map(|e| &*e.name)
                 .eq(["alpha.txt"])
         );
 
@@ -332,7 +420,7 @@ fn late_palette_batch_done_and_failed_are_ignored_across_reopen() {
                 .unwrap()
                 .files
                 .iter()
-                .any(|e| e.name == "alpha.txt")
+                .any(|e| &*e.name == "alpha.txt")
         );
     });
 }
@@ -355,5 +443,28 @@ fn palette_and_pane_search_cancellation_are_isolated_per_window_including_detach
         assert!(!other.cancelled() && !pane_b.cancelled());
         b.rt.state.services.detach(b.rt.state.id);
         assert!(other.cancelled() && pane_b.cancelled());
+    });
+}
+
+#[test]
+fn palette_lists_the_closest_names_first_however_many_files_match_loosely() {
+    isolated(|home| {
+        for n in 0..90 {
+            std::fs::write(home.join(format!("LICENSE.vendor{n}")), b"fixture").unwrap();
+        }
+        let deep = home.join("sub/deeper");
+        std::fs::create_dir_all(deep.join("locked")).unwrap();
+        for file in ["locked.zip", "unlocked.txt", "locked-door.txt"] {
+            std::fs::write(deep.join(file), b"fixture").unwrap();
+        }
+        let mut b = Browser::open(home, true);
+        b.palette("locked");
+        b.wait(|s| s.palette.as_ref().unwrap().files_done);
+        let files = &b.rt.state.palette.as_ref().unwrap().files;
+        let names: Vec<_> = files.iter().take(4).map(|e| &*e.name).collect();
+        assert_eq!(
+            names,
+            ["locked", "locked.zip", "locked-door.txt", "unlocked.txt"]
+        );
     });
 }

@@ -1,0 +1,5 @@
+id = "tally.servers"
+name = "Network Servers"
+description = "Open SFTP, SMB, WebDAV, FTP and NFS folders."
+icon = "server"
+access = ["network"]

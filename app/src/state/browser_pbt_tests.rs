@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use tally_core::config::{Config, ViewMode};
@@ -11,10 +12,6 @@ use tear_pbt::prelude::*;
 use super::{CursorMove, Pane, Row, Tab, split_pane};
 
 const FOLDERS: [&str; 4] = ["/v", "/v/a", "/v/a/b", "/v/c"];
-const BASE_SEED: u64 = 0x7a11_0001;
-const MILLER_SEED: u64 = 0x7a11_0002;
-const VIEW_SEED: u64 = 0x7a11_0003;
-const UNMOUNT_SEED: u64 = 0x7a11_0006;
 const NAV_RUNS: usize = 120;
 const NAV_MAX_STEPS: usize = 20;
 const MILLER_RUNS: usize = 200;
@@ -41,7 +38,7 @@ enum SinglePaneAction {
 fn synthetic_entry(parent: &Path, name: &str, is_dir: bool, size: u64, id: u64) -> Entry {
     let modified = Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + id * 60));
     let mut entry = Entry::from_archive(parent, &[], name.to_owned(), is_dir, size, modified, 0);
-    entry.archive_index = None;
+    entry.set_archive_index(None);
     entry.dev = 1;
     entry.inode = id;
     entry
@@ -83,7 +80,7 @@ fn folder_entries(location: &Location) -> Vec<Entry> {
 fn synthetic_listing(location: &Location) -> Listing {
     Listing {
         location: location.clone(),
-        entries: folder_entries(location),
+        entries: Arc::new(folder_entries(location).into()),
         error: None,
     }
 }
@@ -134,10 +131,10 @@ fn assert_pane_invariants(pane: &Pane, step: usize) {
         pane.history
     );
 
-    let entry_paths: BTreeSet<&PathBuf> = pane.entries.iter().map(|e| &e.path).collect();
+    let entry_paths: BTreeSet<PathBuf> = pane.entries.iter().map(|e| e.path()).collect();
     for selected in &pane.selection {
         prop_assert!(
-            entry_paths.contains(selected),
+            entry_paths.contains(&selected),
             "step {step}: selected path {selected:?} missing from entries"
         );
     }
@@ -149,15 +146,15 @@ fn assert_pane_invariants(pane: &Pane, step: usize) {
     }
 
     let mut focus_rings = 0usize;
-    for entry in &pane.entries {
-        let shown = pane.shows_focus_ring(&entry.path);
+    for entry in pane.entries.iter() {
+        let shown = pane.shows_focus_ring(&entry.path());
         let expected =
-            pane.cursor.as_ref() == Some(&entry.path) && !pane.selection.contains(&entry.path);
+            pane.cursor.as_ref() == Some(&entry.path()) && !pane.selection.contains(entry.path());
         prop_assert_eq!(
             shown,
             expected,
             "step {step}: shows_focus_ring mismatch for {:?}",
-            entry.path
+            entry.path()
         );
         if shown {
             focus_rings += 1;
@@ -169,7 +166,7 @@ fn assert_pane_invariants(pane: &Pane, step: usize) {
     );
 
     let mut seen_order = BTreeSet::new();
-    for &idx in &pane.order {
+    for &idx in &pane.shown.order {
         prop_assert!(
             idx < pane.entries.len(),
             "step {step}: order index {idx} out of bounds {}",
@@ -181,7 +178,7 @@ fn assert_pane_invariants(pane: &Pane, step: usize) {
         );
     }
     let sort: Sort = pane.sort;
-    for pair in pane.order.windows(2) {
+    for pair in pane.shown.order.windows(2) {
         prop_assert!(
             tally_core::entry::compare(&pane.entries[pair[0]], &pane.entries[pair[1]], sort)
                 != std::cmp::Ordering::Greater,
@@ -190,7 +187,7 @@ fn assert_pane_invariants(pane: &Pane, step: usize) {
     }
 
     let mut row_entries = Vec::new();
-    for row in &pane.rows {
+    for row in &pane.shown.rows {
         if let Row::Entry(idx) = *row {
             prop_assert!(
                 idx < pane.entries.len(),
@@ -201,7 +198,7 @@ fn assert_pane_invariants(pane: &Pane, step: usize) {
     }
     prop_assert_eq!(
         row_entries.len(),
-        pane.order.len(),
+        pane.shown.order.len(),
         "step {step}: row entry count must match order len"
     );
     prop_assert_eq!(
@@ -221,7 +218,7 @@ fn navigate_pane(pane: &mut Pane, location: Location, config: &Config) {
     pane.loading = true;
     pane.error = None;
     pane.generation += 1;
-    pane.apply_listing(synthetic_listing(&location), config);
+    pane.apply_listing(synthetic_listing(&location), Default::default(), config);
 }
 
 #[test]
@@ -232,7 +229,7 @@ fn pbt_single_pane_navigation_selection_and_history() {
             let config = Config::default();
             let start = folder_location(0);
             let mut pane = Pane::new(1, start.clone(), &config);
-            pane.apply_listing(synthetic_listing(&start), &config);
+            pane.apply_listing(synthetic_listing(&start), Default::default(), &config);
             let mut existing: HashSet<Location> = (0..FOLDERS.len()).map(folder_location).collect();
             assert_pane_invariants(&pane, 0);
 
@@ -256,7 +253,11 @@ fn pbt_single_pane_navigation_selection_and_history() {
                             prop_assert_ne!(&target, &before_loc);
                             pane.loading = true;
                             pane.generation += 1;
-                            pane.apply_listing(synthetic_listing(&target), &config);
+                            pane.apply_listing(
+                                synthetic_listing(&target),
+                                Default::default(),
+                                &config,
+                            );
                         } else {
                             prop_assert_eq!(&pane.location, &before_loc);
                         }
@@ -270,7 +271,11 @@ fn pbt_single_pane_navigation_selection_and_history() {
                             prop_assert_ne!(&target, &before_loc);
                             pane.loading = true;
                             pane.generation += 1;
-                            pane.apply_listing(synthetic_listing(&target), &config);
+                            pane.apply_listing(
+                                synthetic_listing(&target),
+                                Default::default(),
+                                &config,
+                            );
                         } else {
                             prop_assert_eq!(&pane.location, &before_loc);
                         }
@@ -293,7 +298,7 @@ fn pbt_single_pane_navigation_selection_and_history() {
                         pane.move_cursor(delta, how);
                         match how {
                             CursorMove::Select => {
-                                if !pane.order.is_empty() {
+                                if !pane.shown.order.is_empty() {
                                     prop_assert_eq!(pane.selection.len(), 1);
                                     prop_assert_eq!(pane.anchor, pane.cursor);
                                 }
@@ -303,7 +308,7 @@ fn pbt_single_pane_navigation_selection_and_history() {
                                 prop_assert_eq!(&pane.anchor, &prev_anchor);
                             }
                             CursorMove::Extend => {
-                                if !pane.order.is_empty() {
+                                if !pane.shown.order.is_empty() {
                                     prop_assert!(pane.cursor.is_some());
                                     if let Some(c) = &pane.cursor {
                                         prop_assert!(pane.selection.contains(c));
@@ -327,7 +332,7 @@ fn pbt_single_pane_navigation_selection_and_history() {
                         cx.collect("select-all");
                         pane.select_all();
                         let expected: BTreeSet<PathBuf> =
-                            pane.visible_entries().map(|e| e.path.clone()).collect();
+                            pane.visible_entries().map(|e| e.path()).collect();
                         prop_assert_eq!(&pane.selection, &expected);
                     }
                     SinglePaneAction::InvertSelection => {
@@ -336,7 +341,7 @@ fn pbt_single_pane_navigation_selection_and_history() {
                         pane.invert_selection();
                         let expected: BTreeSet<PathBuf> = pane
                             .visible_entries()
-                            .map(|e| e.path.clone())
+                            .map(|e| e.path())
                             .filter(|p| !before.contains(p))
                             .collect();
                         prop_assert_eq!(&pane.selection, &expected);
@@ -353,15 +358,19 @@ fn pbt_single_pane_navigation_selection_and_history() {
                         if stale_loc != pane.location {
                             cx.collect("stale-other-listing");
                             let before_entries: Vec<PathBuf> =
-                                pane.entries.iter().map(|e| e.path.clone()).collect();
+                                pane.entries.iter().map(|e| e.path()).collect();
                             let before_selection = pane.selection.clone();
                             let before_cursor = pane.cursor.clone();
                             let before_anchor = pane.anchor.clone();
                             let before_loading = pane.loading;
                             let before_error = pane.error.clone();
-                            pane.apply_listing(synthetic_listing(&stale_loc), &config);
+                            pane.apply_listing(
+                                synthetic_listing(&stale_loc),
+                                Default::default(),
+                                &config,
+                            );
                             let after_entries: Vec<PathBuf> =
-                                pane.entries.iter().map(|e| e.path.clone()).collect();
+                                pane.entries.iter().map(|e| e.path()).collect();
                             prop_assert_eq!(after_entries, before_entries);
                             prop_assert_eq!(pane.selection, before_selection);
                             prop_assert_eq!(pane.cursor, before_cursor);
@@ -376,7 +385,6 @@ fn pbt_single_pane_navigation_selection_and_history() {
         },
     )
     .id("browser-single-pane-nav-selection-history")
-    .seed(BASE_SEED)
     .runs(NAV_RUNS)
     .failure_dir("none")
     .check();
@@ -420,10 +428,10 @@ fn reload_miller_pane(pane: &mut Pane, config: &Config, stale_ids: &mut Vec<u64>
     pane.generation += 1;
     let requests = pane.reset_miller(config);
     for (id, location) in requests {
-        pane.miller_listed(id, folder_entries(&location));
+        pane.miller_listed(id, synthetic_listing(&location), Default::default());
     }
     let current = pane.location.clone();
-    pane.apply_listing(synthetic_listing(&current), config);
+    pane.apply_listing(synthetic_listing(&current), Default::default(), config);
     stale_ids.retain(|id| !pane.miller.iter().any(|c| c.id == *id));
 }
 
@@ -502,7 +510,7 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>) {
                     && wanted != pane.miller_child_path()
                     && let Some((id, location)) = pane.miller_set_child(wanted, &config)
                 {
-                    pane.miller_listed(id, folder_entries(&location));
+                    pane.miller_listed(id, synthetic_listing(&location), Default::default());
                 }
                 pane.miller_enter();
             }
@@ -514,10 +522,7 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>) {
                 cx.collect("miller-select-active");
                 let count = pane.visible_entries().count();
                 if count > 0 {
-                    let path = pane
-                        .visible_entries()
-                        .nth(pick % count)
-                        .map(|e| e.path.clone());
+                    let path = pane.visible_entries().nth(pick % count).map(|e| e.path());
                     if let Some(path) = path {
                         pane.miller_select(pane.miller_active, path);
                     }
@@ -529,7 +534,7 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>) {
                     let pos = pane.miller_active - 1;
                     let count = pane.miller[pos].entries.len();
                     if count > 0 {
-                        let path = pane.miller[pos].entries[pick % count].path.clone();
+                        let path = pane.miller[pos].entries[pick % count].path();
                         pane.miller_select(pos, path);
                     }
                 }
@@ -538,15 +543,19 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>) {
                 if let Some(&stale_id) = stale_ids.last() {
                     cx.collect("stale-miller-column");
                     let before_entries: Vec<PathBuf> =
-                        pane.entries.iter().map(|e| e.path.clone()).collect();
+                        pane.entries.iter().map(|e| e.path()).collect();
                     let before_cols: Vec<(u64, Location, usize)> = pane
                         .miller
                         .iter()
                         .map(|c| (c.id, c.location.clone(), c.entries.len()))
                         .collect();
-                    pane.miller_listed(stale_id, folder_entries(&folder_location(folder_idx)));
+                    pane.miller_listed(
+                        stale_id,
+                        synthetic_listing(&folder_location(folder_idx)),
+                        Default::default(),
+                    );
                     let after_entries: Vec<PathBuf> =
-                        pane.entries.iter().map(|e| e.path.clone()).collect();
+                        pane.entries.iter().map(|e| e.path()).collect();
                     let after_cols: Vec<(u64, Location, usize)> = pane
                         .miller
                         .iter()
@@ -566,10 +575,10 @@ fn run_miller_sequence(cx: &mut PropCx<'_>, actions: Vec<MillerAction>) {
                 {
                     cx.collect("miller-stale-other-listing");
                     let before_entries: Vec<PathBuf> =
-                        pane.entries.iter().map(|e| e.path.clone()).collect();
-                    pane.apply_listing(synthetic_listing(&loc), &config);
+                        pane.entries.iter().map(|e| e.path()).collect();
+                    pane.apply_listing(synthetic_listing(&loc), Default::default(), &config);
                     let after_entries: Vec<PathBuf> =
-                        pane.entries.iter().map(|e| e.path.clone()).collect();
+                        pane.entries.iter().map(|e| e.path()).collect();
                     prop_assert_eq!(after_entries, before_entries);
                 }
             }
@@ -585,20 +594,6 @@ fn pbt_miller_column_chain_and_stale_column_rejection() {
         run_miller_sequence,
     )
     .id("browser-miller-columns-and-stale-ids")
-    .seed(MILLER_SEED + 10)
-    .runs(MILLER_RUNS)
-    .failure_dir("none")
-    .check();
-}
-
-#[test]
-fn pbt_miller_navigation_keeps_distinct_history_entries() {
-    property(
-        gens::vec(gen_miller_action(), 1..=MILLER_MAX_STEPS),
-        run_miller_sequence,
-    )
-    .id("browser-miller-navigation-history")
-    .seed(MILLER_SEED)
     .runs(MILLER_RUNS)
     .failure_dir("none")
     .check();
@@ -627,16 +622,11 @@ fn gen_unmount_action() -> Gen<UnmountAction> {
 }
 
 #[test]
-fn pbt_unmount_keeps_distinct_history_entries() {
-    unmount_property("browser-leave-unmounted-history", UNMOUNT_SEED);
-}
-
-#[test]
 fn pbt_unmount_only_resets_affected_panes() {
-    unmount_property("browser-unmount-split", UNMOUNT_SEED + 10);
+    unmount_property("browser-unmount-split");
 }
 
-fn unmount_property(id: &'static str, seed: u64) {
+fn unmount_property(id: &'static str) {
     property(
         gens::vec(gen_unmount_action(), 1..=UNMOUNT_MAX_STEPS),
         |cx, actions| {
@@ -693,7 +683,6 @@ fn unmount_property(id: &'static str, seed: u64) {
         },
     )
     .id(id)
-    .seed(seed)
     .runs(UNMOUNT_RUNS)
     .failure_dir("none")
     .check();
@@ -754,10 +743,12 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
             let loc = folder_location(0);
             let mut pane = Pane::new(11, loc.clone(), &config);
             let mut inode_epoch = 0u64;
-            pane.apply_listing(synthetic_listing(&loc), &config);
+            pane.apply_listing(synthetic_listing(&loc), Default::default(), &config);
             let tracked_dir = PathBuf::from("/v/a");
-            pane.folder_sizes
-                .insert(tracked_dir.clone(), (Some(100), Some(3)));
+            pane.folder_sizes.insert(
+                tracked_dir.clone(),
+                tally_core::entry::Measured::whole(100, 3),
+            );
             assert_pane_invariants(&pane, 0);
 
             for (step_idx, action) in actions.into_iter().enumerate() {
@@ -773,12 +764,12 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
                         cx.collect("set-group");
                         pane.group = group;
                         pane.rebuild_rows();
-                        for pair in pane.rows.windows(2) {
+                        for pair in pane.shown.rows.windows(2) {
                             if let (Row::Group(_), Row::Group(_)) = (&pair[0], &pair[1]) {
                                 prop_assert!(false, "step {step}: consecutive empty group header");
                             }
                         }
-                        if let Some(Row::Group(_)) = pane.rows.last() {
+                        if let Some(Row::Group(_)) = pane.shown.rows.last() {
                             prop_assert!(false, "step {step}: trailing empty group header");
                         }
                     }
@@ -804,7 +795,7 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
                     }
                     ViewStateAction::SelectRangeToVisible(pick) => {
                         let visible: Vec<PathBuf> =
-                            pane.visible_entries().map(|e| e.path.clone()).collect();
+                            pane.visible_entries().map(|e| e.path()).collect();
                         if !visible.is_empty() {
                             cx.collect("select-range");
                             let target = visible[pick % visible.len()].clone();
@@ -844,9 +835,10 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
                         pane.apply_listing(
                             Listing {
                                 location: loc.clone(),
-                                entries,
+                                entries: Arc::new(entries.into()),
                                 error: error.clone(),
                             },
+                            Default::default(),
                             &config,
                         );
                         prop_assert!(!pane.loading);
@@ -857,8 +849,10 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
                             prop_assert!(pane.folder_sizes.contains_key(&tracked_dir));
                         }
                         if !pane.folder_sizes.contains_key(&tracked_dir) {
-                            pane.folder_sizes
-                                .insert(tracked_dir.clone(), (Some(100), Some(3)));
+                            pane.folder_sizes.insert(
+                                tracked_dir.clone(),
+                                tally_core::entry::Measured::whole(100, 3),
+                            );
                         }
                     }
                     ViewStateAction::ApplyPendingSelection(pick) => {
@@ -867,20 +861,38 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
                         for entry in &mut entries {
                             entry.inode += inode_epoch * 100;
                         }
-                        let target = entries[pick % entries.len()].path.clone();
-                        pane.pending_selection = vec![target.clone()];
+                        let needle = pane.filter.as_ref().map(|f| f.to_lowercase());
+                        let matching: Vec<_> = entries
+                            .iter()
+                            .filter(|entry| {
+                                needle
+                                    .as_ref()
+                                    .is_none_or(|needle| entry.name.to_lowercase().contains(needle))
+                            })
+                            .map(|entry| entry.path())
+                            .collect();
+                        let target =
+                            (!matching.is_empty()).then(|| matching[pick % matching.len()].clone());
+                        pane.pending_selection = target.iter().cloned().collect();
                         pane.apply_listing(
                             Listing {
                                 location: loc.clone(),
-                                entries,
+                                entries: Arc::new(entries.into()),
                                 error: None,
                             },
+                            Default::default(),
                             &config,
                         );
                         prop_assert!(pane.pending_selection.is_empty());
-                        prop_assert_eq!(pane.cursor.as_ref(), Some(&target));
-                        prop_assert_eq!(pane.anchor.as_ref(), Some(&target));
-                        prop_assert!(pane.selection.contains(&target));
+                        if let Some(target) = target {
+                            prop_assert_eq!(pane.cursor.as_ref(), Some(&target));
+                            prop_assert_eq!(pane.anchor.as_ref(), Some(&target));
+                            prop_assert!(pane.selection.contains(&target));
+                        } else {
+                            prop_assert!(pane.cursor.is_none());
+                            prop_assert!(pane.anchor.is_none());
+                            prop_assert!(pane.selection.is_empty());
+                        }
                     }
                 }
                 assert_pane_invariants(&pane, step);
@@ -888,7 +900,6 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
         },
     )
     .id("browser-pane-sort-group-filter-stamps")
-    .seed(VIEW_SEED)
     .runs(VIEW_RUNS)
     .failure_dir("none")
     .check();

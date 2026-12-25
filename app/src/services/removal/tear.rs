@@ -344,17 +344,19 @@ struct Isolated {
     queue: crossbeam_channel::Receiver<Work>,
     _refresh: crossbeam_channel::Receiver<()>,
     _jobs: crossbeam_channel::Receiver<Job>,
+    _sizes: crossbeam_channel::Receiver<SizeJob>,
 }
 
 fn isolated_services() -> Isolated {
     let (refresh, refresh_rx) = crossbeam_channel::bounded(1);
     let (jobs, jobs_rx) = crossbeam_channel::unbounded();
+    let (sizes, sizes_rx) = crossbeam_channel::unbounded();
     let (operations, queue) = crossbeam_channel::unbounded();
     let services = Arc::new(Services {
         config: RwLock::new(Arc::new(Config::default())),
         state: Mutex::new(State::default()),
-        config_mtime: Mutex::new(None),
-        last_config_check: Mutex::new(Instant::now()),
+        saver: saver::Saver::new().0,
+        listings: Default::default(),
         registry: Arc::new(Registry::new()),
         inboxes: Mutex::default(),
         windows: Mutex::default(),
@@ -369,23 +371,44 @@ fn isolated_services() -> Isolated {
         frecency: OnceLock::new(),
         jobs,
         operations,
+        joined: Mutex::default(),
+        finding: Mutex::default(),
         removals: Mutex::default(),
         readers: Default::default(),
         thumb_pending: Mutex::default(),
+        sizes,
         size_pending: Mutex::default(),
+        visits: Mutex::default(),
+        newest: Default::default(),
+        palettes_opened: Default::default(),
         member_pending: Mutex::default(),
+        closed: Mutex::default(),
         searches: Mutex::default(),
         palette_searches: Mutex::default(),
         palette_indexes: Mutex::default(),
         op_controls: Mutex::default(),
+        claimed: Default::default(),
+        away: AtomicBool::new(false),
+        notice: Default::default(),
+        awake: Default::default(),
+        session: Default::default(),
+        session_file: Default::default(),
+        config_error: Default::default(),
         history: Mutex::default(),
         commands: Mutex::default(),
+        plugins: RwLock::default(),
+        bundled: parking_lot::RwLock::default(),
+        plugins_io: Mutex::default(),
+        plugins_gen: AtomicU64::new(0),
+        plugin_cancels: Mutex::default(),
+        nearby: nearby::NearbyServices::default(),
     });
     Isolated {
         services,
         queue,
         _refresh: refresh_rx,
         _jobs: jobs_rx,
+        _sizes: sizes_rx,
     }
 }
 
@@ -606,13 +629,7 @@ fn removal_skips_the_queue_only_when_no_running_job_could_touch_it() {
     property((jobs, gens::usize_range(0..=3)), |cx, (jobs, volume)| {
         let controls: Vec<OpControl> = jobs
             .iter()
-            .map(|scope| OpControl {
-                roots: Arc::default(),
-                scope: scope.operation().map(Arc::new),
-                window: 1,
-                cancel: Arc::default(),
-                paused: Arc::default(),
-            })
+            .map(|scope| OpControl::new(1, scope.operation().map(Arc::new), Arc::default()))
             .collect();
         let held = jobs.iter().any(|scope| scope.relevant(Some(volume)));
         cx.collect(match (held, jobs.is_empty()) {

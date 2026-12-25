@@ -1,14 +1,18 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rune::{AppSpec, TransientParent, WindowSpec};
 
 use crate::services::Services;
-use crate::state::Ui;
+use crate::state::{Leaving, Ui};
+
+const STOP_LIMIT: Duration = Duration::from_secs(5);
 
 pub fn spec() -> AppSpec<Ui> {
-    let appearance = tally_core::config::Config::load().config.appearance;
+    let config = Services::global().config();
+    let appearance = &config.appearance;
     AppSpec {
-        title: "Tally",
+        title: "Tally".into(),
         size: (appearance.window_width, appearance.window_height),
         min_size: Some((560.0, 380.0)),
         init: || Ui::new(None, None),
@@ -26,6 +30,7 @@ pub fn window_spec(key: impl Into<String>, state: Ui) -> WindowSpec<Ui> {
     let id = state.id;
     let services = state.services.clone();
     let app = rune::App::new(spec())
+        .on_field_menu(crate::menus::open_field_menu)
         .on_close(close_window)
         .keep_running()
         .on_window(move |handle| services.attach_window(id, handle.clone()));
@@ -43,6 +48,7 @@ pub fn chooser_spec(key: impl Into<String>, state: Ui) -> WindowSpec<Ui> {
         .as_ref()
         .is_some_and(|chooser| chooser.request.modal);
     let app = rune::App::new(spec())
+        .on_field_menu(crate::menus::open_field_menu)
         .on_close(close_window)
         .on_quit(quit_chooser)
         .keep_running();
@@ -79,13 +85,83 @@ pub fn close_window(s: &mut Ui, tx: &mut rune::Tx) {
     let chooser = s.chooser_request.take();
     if chooser.is_none() {
         crate::actions::save_layout(s);
+        if s.services.window_working(s.id) {
+            match s.services.other_window(s.id) {
+                Some(other) => hand_over(s, other),
+                None => return step_away(s),
+            }
+        }
     }
+    s.closed = true;
     s.services.registry.remove(s.id);
+    s.services.windows_changed();
     s.services.detach(s.id);
     if let Some(request) = chooser {
         s.services.release_chooser(request);
     }
-    if s.services.registry.list().is_empty() && !s.services.chooser_open() {
+    if s.services.registry.ids().is_empty() && !s.services.chooser_open() {
+        tx.quit();
+    }
+    s.services.wake();
+}
+
+fn hand_over(s: &mut Ui, other: u64) {
+    let jobs = s.jobs.extract_if(.., |job| job.running).collect();
+    let questions = std::mem::take(&mut s.conflicts);
+    s.services
+        .hand_over(s.id, other, jobs, questions, s.conflict_default.take());
+}
+
+fn step_away(s: &mut Ui) {
+    s.away = true;
+    s.leaving = None;
+    s.services.away.store(true, Ordering::Release);
+    if !s.services.all_apart()
+        && let Some((title, detail)) = crate::operations_ui::background_notice(s)
+    {
+        s.services.call_back(s.id, title, detail);
+    }
+}
+
+pub fn come_back(s: &mut Ui) {
+    s.away = false;
+    s.services.away.store(false, Ordering::Release);
+    s.services.show_window(s.id);
+    s.services.take_back_notice();
+}
+
+pub fn poll(s: &mut Ui, tx: &mut rune::Tx) {
+    match s.leaving {
+        Some(Leaving::Stopping { since }) => {
+            let Some(left) = STOP_LIMIT.checked_sub(since.elapsed()) else {
+                return tx.quit();
+            };
+            if !s.services.working() {
+                return tx.quit();
+            }
+            tx.wake_after(left);
+        }
+        Some(Leaving::Background) if s.services.other_window(s.id).is_none() => {
+            s.leaving = None;
+            return tx.close_window();
+        }
+        _ => (),
+    }
+    if !s.away {
+        return;
+    }
+    if let Some(other) = s.services.other_window(s.id) {
+        hand_over(s, other);
+    } else if !s.services.all_apart() {
+        return;
+    }
+    s.services.close_notice();
+    s.away = false;
+    s.services.away.store(false, Ordering::Release);
+    s.closed = true;
+    s.services.registry.remove(s.id);
+    s.services.detach(s.id);
+    if s.services.registry.ids().is_empty() && !s.services.chooser_open() {
         tx.quit();
     }
 }
@@ -133,5 +209,31 @@ mod tests {
         assert!(transient_parent("wayland:").is_none());
         assert!(transient_parent("x11:0").is_none());
         assert!(transient_parent("tally:owner").is_none());
+    }
+
+    #[test]
+    fn a_closed_window_is_not_kept_for_the_next_start() {
+        crate::isolated_test::run(
+            "windows::tests::a_closed_window_is_not_kept_for_the_next_start",
+            || {
+                let kept = Ui::new(None, None);
+                let closing = Ui::new(None, None);
+                let (kept_id, closing_id) = (kept.id, closing.id);
+                let services = kept.services.clone();
+                let mut rt = rune::Runtime::new(
+                    closing,
+                    crate::view::view,
+                    (1280.0, 800.0),
+                    rune::Env::new(true, 1.0),
+                );
+                rt.poll = Some(crate::runtime::poll);
+                assert_eq!(services.registry.ids().len(), 2);
+                rt.update(close_window);
+                rt.state.add_tab(tally_core::location::Location::Trash);
+                rt.frame(0.1);
+                assert!(!services.registry.ids().contains(&closing_id));
+                assert_eq!(services.registry.ids(), [kept_id]);
+            },
+        );
     }
 }

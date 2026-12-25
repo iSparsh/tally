@@ -1,0 +1,5 @@
+id = "tally.google-drive"
+name = "Google Drive"
+description = "Files stay online and load only when you open them."
+icon = "cloud"
+access = ["network", "exec:rclone"]

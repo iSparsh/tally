@@ -16,14 +16,41 @@ const ATTRIBUTES: &str = "standard::name,standard::type,standard::size,standard:
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(120);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(100);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Version {
     filesystem: Option<String>,
     id: Option<String>,
     etag: Option<String>,
+    #[serde(with = "file_type")]
     kind: gio::FileType,
     size: Option<u64>,
     modified: Option<u64>,
+}
+
+mod file_type {
+    use gio::FileType;
+    use gio::glib::translate::IntoGlib;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const KINDS: [FileType; 7] = [
+        FileType::Unknown,
+        FileType::Regular,
+        FileType::Directory,
+        FileType::SymbolicLink,
+        FileType::Special,
+        FileType::Shortcut,
+        FileType::Mountable,
+    ];
+
+    pub fn serialize<S: Serializer>(kind: &FileType, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_i32(kind.into_glib())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<FileType, D::Error> {
+        let written = i32::deserialize(from)?;
+        let known = KINDS.into_iter().find(|kind| kind.into_glib() == written);
+        Ok(known.unwrap_or(FileType::Unknown))
+    }
 }
 
 impl Version {
@@ -42,15 +69,18 @@ impl Version {
         }
     }
 
-    pub(crate) fn verify(&self, path: &std::path::Path) -> Result<()> {
-        let file = crate::operations::gio_file(path);
-        let info = file.query_info(
+    pub(crate) fn of(path: &std::path::Path) -> Result<Self> {
+        let info = crate::operations::gio_file(path).query_info(
             ATTRIBUTES,
             gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
             gio::Cancellable::NONE,
         )?;
+        Ok(Self::from_info(&info))
+    }
+
+    pub(crate) fn verify(&self, path: &std::path::Path) -> Result<()> {
         anyhow::ensure!(
-            self == &Self::from_info(&info),
+            self == &Self::of(path)?,
             "The remote item changed. Refresh the folder and try again."
         );
         Ok(())
@@ -104,11 +134,13 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
     };
     let mut out = Vec::new();
     while let Some(info) = children.next_file(Some(cancel))? {
+        let Some(name) = crate::named::name(&info) else {
+            continue;
+        };
         let child = children.child(&info);
         let mut entry = Entry::unlisted(PathBuf::from(child.uri().as_str()));
         entry.remote_version = Some(Box::new(Version::from_info(&info)));
-        entry.raw_name = info.name().into_os_string();
-        entry.name = entry.raw_name.to_string_lossy().into_owned();
+        entry.rename(name.as_os_str());
         entry.kind = match info.file_type() {
             gio::FileType::Directory => EntryKind::Dir,
             gio::FileType::SymbolicLink => EntryKind::Symlink,
@@ -116,11 +148,12 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
             _ => EntryKind::Other,
         };
         entry.size = info.attribute_uint64("standard::size");
-        entry.mime = info
-            .attribute_string("standard::content-type")
-            .map(|mime| mime.to_string());
+        entry.set_mime(
+            info.attribute_string("standard::content-type")
+                .map(|mime| mime.to_string()),
+        );
         if info.has_attribute("standard::symlink-target") {
-            entry.link_target = info.symlink_target();
+            entry.set_link_target(info.symlink_target());
         }
         entry.modified = info
             .has_attribute("time::modified")
@@ -129,9 +162,10 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
         entry.hidden = (info.has_attribute("standard::is-hidden") && info.is_hidden())
             || entry.name.starts_with('.');
         entry.backup = info.has_attribute("standard::is-backup") && info.is_backup();
-        entry.real_path = info
-            .attribute_string("standard::target-uri")
-            .and_then(|target| crate::location::uri_to_path(&target));
+        entry.set_real_path(
+            info.attribute_string("standard::target-uri")
+                .and_then(|target| crate::location::uri_to_path(&target)),
+        );
         out.push(entry);
     }
     Ok(out)
@@ -247,19 +281,26 @@ fn attach_with(
         agent,
     });
     let password = state.clone();
-    op.connect_ask_password(move |op, message, user, domain, flags| {
+    op.connect_local("ask-password", false, move |args| {
+        let op = args[0].get::<gio::MountOperation>().ok()?;
         op.stop_signal_emission_by_name("ask-password");
+        let text = |at: usize| args[at].get::<Option<String>>().ok().flatten();
+        let Ok(flags) = args[4].get::<gio::AskPasswordFlags>() else {
+            op.reply(gio::MountOperationResult::Aborted);
+            return None;
+        };
         AuthState::ask(
             &password,
-            op,
+            &op,
             prompt::Request::Password(prompt::Password {
                 location: password.location.clone(),
-                message: message.to_owned(),
-                user: user.to_owned(),
-                domain: domain.to_owned(),
+                message: text(1).unwrap_or_default(),
+                user: text(2).unwrap_or_default(),
+                domain: text(3).unwrap_or_default(),
                 flags: flags_from_gio(flags),
             }),
         );
+        None
     });
     let question = state.clone();
     op.connect_local("ask-question", false, move |args| {

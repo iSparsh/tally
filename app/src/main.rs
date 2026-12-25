@@ -1,13 +1,32 @@
+#![cfg_attr(not(test), forbid(unsafe_code))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::unreachable,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 mod actions;
+mod apart;
+mod arrivals;
 mod auth;
 mod browser;
+mod bundled;
 mod clipboard;
 mod decoder;
 mod depth;
 mod diagnostics;
 mod dialogs;
 mod drag_card;
+#[cfg(test)]
+mod fuzz;
 mod glance;
+mod icons;
 mod ipc;
 #[cfg(test)]
 mod isolated_test;
@@ -16,17 +35,26 @@ mod keys;
 mod lucide;
 mod marquee;
 mod menus;
+mod nearby;
 mod operations_ui;
+#[cfg(test)]
+#[path = "../../crates/tally-core/tests/own_home/mod.rs"]
+mod own_home;
 mod palette;
+mod plugins;
 mod portal;
 mod preview;
+mod row_key;
 mod runtime;
+mod selection;
 mod services;
 mod settings;
 mod shade;
 mod sidebar;
 mod state;
+mod table;
 mod tabs;
+mod thumbs;
 mod toolbar;
 mod view;
 mod watch;
@@ -37,15 +65,20 @@ use std::path::PathBuf;
 use rune::Tx;
 use tally_core::location::Location;
 
-use crate::services::Services;
+use crate::services::{AppCommand, Services};
 use crate::state::Ui;
 
 const SELF_EXE: &str = "/proc/self/exe";
+const APP_ID: &str = "dev.tally.Tally";
 
 fn main() {
+    tally_core::process::return_large_blocks();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some(tally_core::worker::FLAG) {
         std::process::exit(tally_core::worker::serve(&args[1..], decoder::decode));
+    }
+    if args.first().map(String::as_str) == Some(tally_core::background::FLAG) {
+        std::process::exit(tally_core::background::serve(&apart::Desktop::default()));
     }
     tally_core::worker::enable(SELF_EXE);
     init_logging();
@@ -71,11 +104,34 @@ fn main() {
             .map(PathBuf::from)
             .unwrap_or_else(tally_core::config::Config::path);
         let diagnostics = tally_core::config::Config::validate(&path);
+        let mut failed = false;
         if diagnostics.is_empty() {
             println!("{}: ok", path.display());
         } else {
             for d in diagnostics {
+                failed |= matches!(d.severity, tally_core::config::DiagnosticSeverity::Error);
                 println!("{:?}: {}: {}", d.severity, d.path, d.message);
+            }
+        }
+        if failed {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "plugin")
+        && args.get(pos + 1).map(String::as_str) == Some("validate")
+    {
+        let Some(path) = args.get(pos + 2).map(PathBuf::from) else {
+            eprintln!("missing plugin path");
+            std::process::exit(2);
+        };
+        match tally_core::plugins::validate_path(&path) {
+            Ok(manifest) => {
+                println!("{}: ok ({})", path.display(), manifest.id);
+            }
+            Err(error) => {
+                eprintln!("{}: {error:#}", path.display());
+                std::process::exit(1);
             }
         }
         return;
@@ -172,10 +228,11 @@ fn main() {
         .as_deref()
         .map(|s| Location::from_input(s, None));
 
-    if initial.is_none() && !new_window && ipc::focus().is_ok() {
+    let running = ipc::answers();
+    if running && initial.is_none() && !new_window && ipc::focus().is_ok() {
         return;
     }
-    if initial.is_some() || new_window {
+    if running && (initial.is_some() || new_window) {
         let request = if new_window {
             let mut def = tally_core::agent::WindowDef::single(
                 initial
@@ -204,7 +261,7 @@ fn main() {
     let _ = std::env::set_current_dir("/");
     let services = Services::global();
     auth::install();
-    drag_card::warm();
+    rune::set_app_id(APP_ID);
     let spec = windows::spec();
     let primary = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let app = rune::App::new(spec)
@@ -212,6 +269,16 @@ fn main() {
             let slot = primary.clone();
             move || {
                 let mut ui = Ui::new(initial.clone(), None);
+                if initial.is_none() && !new_window {
+                    let mut windows = ui.services.last_session().into_iter();
+                    if let Some(first) = windows.next() {
+                        ui.apply_def(first);
+                    }
+                    for def in windows {
+                        ui.services
+                            .push_command(AppCommand::OpenWindow { def, reply: None });
+                    }
+                }
                 slot.store(ui.id, std::sync::atomic::Ordering::Release);
                 for uri in inputs.iter().skip(1) {
                     ui.add_tab(Location::from_input(uri, None));
@@ -230,10 +297,20 @@ fn main() {
             move |handle| windows::attach(&services, &slot, handle)
         })
         .on_open_files(open_files)
-        .on_open_url(open_url);
+        .on_open_url(open_url)
+        .on_field_menu(menus::open_field_menu);
     #[cfg(target_os = "linux")]
     let _ = &services;
+    rune::fast_exit(put_away);
     app.run();
+    put_away();
+}
+
+fn put_away() {
+    ipc::stop();
+    Services::global().cleanup_nearby();
+    Services::global().flush_saves();
+    Services::global().finish_session();
     tally_core::archive::cleanup_temp();
 }
 
@@ -241,14 +318,8 @@ fn open_files(s: &mut Ui, paths: &[PathBuf], tx: &mut Tx) {
     for (index, path) in paths.iter().enumerate() {
         if index == 0 {
             actions::go_to_entry(s, path);
-        } else if path.is_dir() {
-            s.add_tab(tally_core::location::Location::local(path.clone()));
         } else {
-            s.add_tab(tally_core::location::Location::local(
-                path.parent()
-                    .unwrap_or(std::path::Path::new("/"))
-                    .to_path_buf(),
-            ));
+            s.add_tab(tally_core::location::Location::local(path.clone()));
         }
     }
     let _ = tx;
@@ -300,6 +371,7 @@ fn print_help() {
            tally --apply-window <json>\n\
            tally --ipc-json <json>\n\
            tally config validate [FILE]\n\
+           tally plugin validate <PATH>\n\
            tally --portal-only\n\n\
          FLAGS:\n\
            -n, --new-window   Open PATH in a new window\n\

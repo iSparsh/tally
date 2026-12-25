@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::entry::{GroupKey, SortKey};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct WindowDef {
     pub title: Option<String>,
@@ -15,7 +15,7 @@ pub struct WindowDef {
     pub preview_width: Option<f32>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TabDef {
     pub panes: Vec<PaneDef>,
@@ -23,7 +23,7 @@ pub struct TabDef {
     pub split: Option<f32>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PaneDef {
     pub location: String,
@@ -64,6 +64,7 @@ impl WindowDef {
             });
         }
         for tab in &mut self.tabs {
+            tab.panes.truncate(2);
             if tab.panes.is_empty() {
                 tab.panes.push(PaneDef {
                     location: "~".into(),
@@ -71,8 +72,14 @@ impl WindowDef {
                 });
             }
             tab.active_pane = tab.active_pane.min(tab.panes.len() - 1);
+            tab.split = tab.split.filter(|split| split.is_finite());
         }
         self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        self.size = self
+            .size
+            .filter(|size| size.iter().all(|side| side.is_finite()));
+        self.sidebar_width = self.sidebar_width.filter(|width| width.is_finite());
+        self.preview_width = self.preview_width.filter(|width| width.is_finite());
         self
     }
 }

@@ -6,7 +6,7 @@ members = ["app", "crates/*"]
 edition = "2024"
 version = "0.1.0-alpha.3"
 license = "MIT"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 description = "A fast, native file manager for Wayland"
 repository = "https://github.com/iSparsh/tally"
 authors = ["Tally contributors"]
@@ -17,9 +17,50 @@ categories = ["gui"]
 tally-core = { path = "crates/tally-core" }
 fff-search = "0.11"
 notify = "=9.0.0-rc.4"
-rune = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f", default-features = false, features = [
+    "accessibility",
+    "animated",
+    "animated-icons",
+    "autohint",
+    "avif",
+    "bmp",
+    "cpu-boot",
+    "dbus",
+    "desktop-shell",
+    "exr",
+    "gif",
+    "heif",
+    "icc",
+    "ico",
+    "icons",
+    "jpeg",
+    "json",
+    "jxl",
+    "layer-effects",
+    "media",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "svg",
+    "svg-raster",
+    "svg-text",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "tt-hinting",
+    "uber-shaders",
+    "virtual-list",
+    "webp",
+    "wgsl-compiler",
+] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f", default-features = false, features = [
+    "code-editor",
+    "extra-widgets",
+    "menu",
+    "shell-layout",
+    "sortable",
+] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -33,7 +74,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 parking_lot = "0.12"
 crossbeam-channel = "0.5"
 percent-encoding = "2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "qoi", "tga", "hdr"] }
 md5 = "0.7"
 zip = { version = "2", default-features = false, features = ["deflate", "bzip2", "zstd", "time"] }
 tar = "0.4"
@@ -49,16 +90,46 @@ shlex = "1"
 libc = "0.2"
 regex = "1"
 
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
-
 [profile.dev.package."*"]
 debug = false
 opt-level = 2
 
+[profile.dev.package.fff-search]
+debug-assertions = false
+
+[profile.test.package."*"]
+debug = false
+opt-level = 2
+debug-assertions = false
+
+[profile.test.package.glib]
+debug-assertions = true
+
+[profile.test.package.gio]
+debug-assertions = true
+
+[profile.fuzz]
+inherits = "dev"
+debug-assertions = false
+overflow-checks = true
+
+[profile.fuzz.package.glib]
+debug-assertions = true
+
+[profile.fuzz.package.gio]
+debug-assertions = true
+
+[profile.fuzz.package."*"]
+debug = false
+opt-level = 2
+
 [profile.release]
-codegen-units = 16
-incremental = true
-lto = "thin"
+codegen-units = 1
+lto = "fat"
+strip = "symbols"
+
+[profile.release.package.glib]
+debug-assertions = true
+
+[profile.release.package.gio]
+debug-assertions = true

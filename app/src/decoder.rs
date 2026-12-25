@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use tally_core::thumbnails::{IMAGE_MAX_ALLOC, IMAGE_MAX_PIXELS, IMAGE_MAX_SIDE};
-use tally_core::worker::{ANIMATION_MAX_BYTES, ANIMATION_MAX_FRAMES, Rgba};
+use tally_core::worker::{ANIMATION_MAX_BYTES, ANIMATION_MAX_FRAMES, Rgba, decode_builtin};
 
 const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -13,6 +13,16 @@ const WEBP_ANIMATION: &[u8] = b"ANIM";
 const APNG_CONTROL: &[u8] = b"acTL";
 const PNG_DATA: &[u8] = b"IDAT";
 const WEBP_HEADER_SCAN: usize = 256;
+const PLAIN_CODEC_MAGIC: &[&[u8]] = &[
+    b"II*\0",
+    b"MM\0*",
+    b"II+\0",
+    b"MM\0+",
+    b"qoif",
+    b"#?RADIANCE",
+    b"#?RGBE",
+];
+const SVG_FALLBACK_FONT: &str = "Inter";
 const BOM: char = '\u{feff}';
 const STREAM_OVER: u64 = 64 << 20;
 const MIN_DELAY_MS: u32 = 20;
@@ -25,6 +35,15 @@ pub enum Shown {
     Animated(Vec<u8>),
 }
 
+impl Shown {
+    pub fn image(self, images: &rune::ImageCache) -> rune::Image {
+        match self {
+            Self::Still(rgba) => images.rgba(rgba.width, rgba.height, rgba.pixels),
+            Self::Animated(apng) => images.load_with_limits(apng, motion_limits()),
+        }
+    }
+}
+
 fn still_limits() -> rune::ImageLimits {
     rune::ImageLimits::new()
         .with_max_source_side(IMAGE_MAX_SIDE)
@@ -33,7 +52,7 @@ fn still_limits() -> rune::ImageLimits {
         .with_first_frame_only(true)
 }
 
-pub fn motion_limits() -> rune::ImageLimits {
+fn motion_limits() -> rune::ImageLimits {
     rune::ImageLimits::new()
         .with_max_alloc(IMAGE_MAX_ALLOC)
         .with_stream_animations_over(STREAM_OVER)
@@ -62,11 +81,28 @@ fn may_move(bytes: &[u8]) -> bool {
         && find(bytes, APNG_CONTROL).is_some_and(|at| find(bytes, PNG_DATA).is_none_or(|d| at < d))
 }
 
+fn needs_image_crate(bytes: &[u8]) -> bool {
+    PLAIN_CODEC_MAGIC
+        .iter()
+        .any(|magic| bytes.starts_with(magic))
+}
+
+fn draw_svg(bytes: &[u8], max_px: u32) -> Result<Rgba> {
+    let options = rune_theme_opencode::FONTS.iter().fold(
+        rune::image::SvgRasterOptions::new(max_px).fallback_family(SVG_FALLBACK_FONT),
+        |options, &font| options.font_bytes(font),
+    );
+    let (width, height, pixels) =
+        rune::image::svg_rgba_with_options(bytes, &options).map_err(|e| anyhow!("{e}"))?;
+    Rgba::new(width, height, pixels, max_px)
+}
+
 pub fn decode(bytes: &[u8], max_px: u32, animate: bool) -> Result<Rgba> {
+    if needs_image_crate(bytes) {
+        return decode_builtin(bytes, max_px, animate);
+    }
     if looks_like_svg(bytes) {
-        let (width, height, pixels) =
-            rune::image::svg_rgba(bytes, max_px).map_err(|e| anyhow!("{e}"))?;
-        return Rgba::new(width, height, pixels, max_px);
+        return draw_svg(bytes, max_px);
     }
     if animate
         && may_move(bytes)
@@ -76,7 +112,9 @@ pub fn decode(bytes: &[u8], max_px: u32, animate: bool) -> Result<Rgba> {
     }
     let cache = rune::ImageCache::new(Arc::new(|| {}));
     let image = cache.load_scaled_with_limits(bytes.to_vec(), max_px as f32, 1.0, still_limits());
-    image.wait().map_err(|e| anyhow!("{e}"))?;
+    if let Err(error) = image.wait() {
+        return decode_builtin(bytes, max_px, animate).map_err(|_| anyhow!("{error}"));
+    }
     let (width, height, pixels) = image.to_rgba().context("decoding the image")?;
     Rgba::new(width, height, pixels, max_px)
 }
@@ -109,9 +147,8 @@ fn decode_motion(bytes: &[u8], max_px: u32) -> Result<Option<Rgba>> {
         let rgba = if (frame.width, frame.height) == (w, h) {
             frame.rgba
         } else {
-            rune::image::downsample_rgba(frame.width, frame.height, frame.rgba, w, h)
+            rune::image::downsample_rgba(frame.width, frame.height, &frame.rgba, w, h)
                 .map_err(|e| anyhow!("{e}"))?
-                .2
         };
         pixels.extend_from_slice(&rgba);
     }
@@ -207,5 +244,19 @@ mod tests {
         image.wait().unwrap();
         assert_eq!(image.frame_count(), 2);
         assert_eq!(image.frame_ends().unwrap(), [0.08, 0.16]);
+    }
+
+    #[test]
+    fn words_in_drawings_are_drawn() {
+        let svg = |family: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><text x="4" y="30" font-size="28" font-family="{family}" fill="#000">Hello</text></svg>"##
+            )
+        };
+        for family in ["sans-serif", "Arial", "No Such Face", "monospace"] {
+            let drawn = decode(svg(family).as_bytes(), 120, false).unwrap();
+            let inked = drawn.pixels.chunks(4).filter(|px| px[3] > 128).count();
+            assert!(inked > 100, "{family}: {inked}");
+        }
     }
 }

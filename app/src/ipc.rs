@@ -1,9 +1,11 @@
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use crossbeam_channel::RecvTimeoutError;
 use serde_json::{Value, json};
 
 use tally_core::agent::{ActionSpec, WindowDef};
@@ -11,7 +13,25 @@ use tally_core::ipc::{Request, Response, read_line, socket_path, write_line};
 
 use crate::services::{AppCommand, Services};
 
+const PING_LIMIT: Duration = Duration::from_secs(1);
+const REPLY_LIMIT: Duration = Duration::from_secs(15);
+const REQUEST_LIMIT: Duration = Duration::from_secs(10);
+const MAX_CONNECTIONS: usize = 64;
+
 static STARTED: OnceLock<()> = OnceLock::new();
+static SOCKET: OnceLock<(u64, u64)> = OnceLock::new();
+
+fn identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+pub fn stop() {
+    let path = socket_path();
+    if SOCKET.get().copied() == identity(&path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 pub fn start(services: std::sync::Arc<Services>) {
     if STARTED.set(()).is_err() {
@@ -34,23 +54,62 @@ pub fn start(services: std::sync::Arc<Services>) {
                 }
             };
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
-                let services = services.clone();
-                std::thread::spawn(move || {
-                    let _ = serve(stream, services);
-                });
+            if let Some(identity) = identity(&path) {
+                let _ = SOCKET.set(identity);
             }
-            let _ = std::fs::remove_file(path);
+            let live = Arc::new(AtomicUsize::new(0));
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                if live.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                    live.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(REPLY_LIMIT));
+                    let _ = write_line(&mut stream, &Response::err(0, "Tally is busy"));
+                    continue;
+                }
+                let services = services.clone();
+                let counted = live.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("tally-ipc-client".into())
+                    .spawn(move || {
+                        struct Slot(Arc<AtomicUsize>);
+                        impl Drop for Slot {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _slot = Slot(counted);
+                        let _ = serve(stream, services);
+                    });
+                if spawned.is_err() {
+                    live.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
         })
         .ok();
 }
 
 fn serve(mut stream: UnixStream, services: std::sync::Arc<Services>) -> Result<()> {
-    let request = read_line(&stream)?;
-    let response = dispatch(request, &services);
+    stream.set_read_timeout(Some(REQUEST_LIMIT))?;
+    stream.set_write_timeout(Some(REPLY_LIMIT))?;
+    let response = match read_line(&stream) {
+        Ok(request) => dispatch(request, &services),
+        Err(error) => Response::err(0, format!("invalid request: {error}")),
+    };
     write_line(&mut stream, &response)?;
     Ok(())
+}
+
+fn wait_reply<T>(
+    rx: &crossbeam_channel::Receiver<T>,
+    limit: Duration,
+    timeout: &str,
+    closed: &str,
+) -> Result<T, String> {
+    match rx.recv_timeout(limit) {
+        Ok(value) => Ok(value),
+        Err(RecvTimeoutError::Timeout) => Err(timeout.into()),
+        Err(RecvTimeoutError::Disconnected) => Err(closed.into()),
+    }
 }
 
 fn dispatch(request: Request, services: &Services) -> Response {
@@ -87,16 +146,24 @@ fn dispatch(request: Request, services: &Services) -> Response {
                         .and_then(Value::as_u64)
                         .or_else(|| services.registry.focused())
                         .unwrap_or(0);
+                    if !services.registry.contains(window) {
+                        return Response::err(id, "no such window");
+                    }
                     let (tx, rx) = crossbeam_channel::bounded(1);
                     services.push_command(AppCommand::SetWindow {
                         window,
                         def,
                         reply: Some(tx),
                     });
-                    match rx.recv_timeout(Duration::from_secs(5)) {
+                    match wait_reply(
+                        &rx,
+                        Duration::from_secs(5),
+                        "the window did not answer",
+                        "the window closed",
+                    ) {
                         Ok(Ok(())) => Ok(json!({ "window": window })),
                         Ok(Err(e)) => Err(e),
-                        Err(_) => Err("the window did not answer".into()),
+                        Err(e) => Err(e),
                     }
                 }
                 Err(e) => Err(format!("invalid window definition: {e}")),
@@ -109,15 +176,23 @@ fn dispatch(request: Request, services: &Services) -> Response {
             };
             match def {
                 Ok(def) => {
+                    if services.registry.ids().is_empty() {
+                        return Response::err(id, "Tally has no window");
+                    }
                     let (tx, rx) = crossbeam_channel::bounded(1);
                     services.push_command(AppCommand::OpenWindow {
                         def,
                         reply: Some(tx),
                     });
-                    match rx.recv_timeout(Duration::from_secs(5)) {
+                    match wait_reply(
+                        &rx,
+                        Duration::from_secs(5),
+                        "Tally did not open a window",
+                        "the window closed",
+                    ) {
                         Ok(Ok(id)) => Ok(json!({ "window": id })),
                         Ok(Err(e)) => Err(e),
-                        Err(_) => Err("Tally did not open a window".into()),
+                        Err(e) => Err(e),
                     }
                 }
                 Err(e) => Err(format!("invalid window definition: {e}")),
@@ -133,18 +208,30 @@ fn dispatch(request: Request, services: &Services) -> Response {
                     Ok(request) => request,
                     Err(e) => return Response::err(id, format!("invalid chooser request: {e}")),
                 };
-            if services.registry.list().is_empty() {
+            if services.registry.ids().is_empty() {
                 return Response::err(id, "Tally has no window".to_string());
             }
             let (tx, rx) = crossbeam_channel::bounded(1);
             services.push_command(AppCommand::Chooser { request, reply: tx });
-            match rx.recv_timeout(Duration::from_secs(86_400)) {
+            match wait_reply(
+                &rx,
+                Duration::from_secs(86_400),
+                "the chooser did not answer",
+                "the chooser closed",
+            ) {
                 Ok(response) => Ok(serde_json::to_value(response).unwrap_or(Value::Null)),
-                Err(_) => Err("the chooser did not answer".into()),
+                Err(e) => Err(e),
             }
         }
         "window.focus" => {
             let window = request.params.get("window").and_then(Value::as_u64);
+            if let Some(target) = window {
+                if !services.registry.contains(target) {
+                    return Response::err(id, "no such window");
+                }
+            } else if services.registry.ids().is_empty() {
+                return Response::err(id, "Tally has no window");
+            }
             services.push_command(AppCommand::Focus { window });
             Ok(Value::Null)
         }
@@ -156,11 +243,16 @@ fn dispatch(request: Request, services: &Services) -> Response {
                 .unwrap_or_default()
                 .to_string();
             let args = request.params.get("args").cloned().unwrap_or(Value::Null);
-            let window = request
-                .params
-                .get("window")
-                .and_then(Value::as_u64)
-                .or_else(|| services.registry.focused());
+            let requested = request.params.get("window").and_then(Value::as_u64);
+            if let Some(target) = requested
+                && !services.registry.contains(target)
+            {
+                return Response::err(id, "no such window");
+            }
+            if services.registry.ids().is_empty() {
+                return Response::err(id, "Tally has no window");
+            }
+            let window = requested.or_else(|| services.registry.focused());
             let (tx, rx) = crossbeam_channel::bounded(1);
             services.push_command(AppCommand::Action {
                 window,
@@ -168,10 +260,15 @@ fn dispatch(request: Request, services: &Services) -> Response {
                 args,
                 reply: Some(tx),
             });
-            match rx.recv_timeout(Duration::from_secs(10)) {
+            match wait_reply(
+                &rx,
+                Duration::from_secs(10),
+                "the window did not answer",
+                "the window closed",
+            ) {
                 Ok(Ok(value)) => Ok(value),
                 Ok(Err(e)) => Err(e),
-                Err(_) => Err("the window did not answer".into()),
+                Err(e) => Err(e),
             }
         }
         other => Err(format!("unknown method `{other}`")),
@@ -183,7 +280,7 @@ fn dispatch(request: Request, services: &Services) -> Response {
 }
 
 fn describe_value(services: &Services) -> Value {
-    let actions: Vec<ActionSpec> = crate::actions::COMMANDS
+    let mut actions: Vec<ActionSpec> = crate::actions::COMMANDS
         .iter()
         .map(|c| ActionSpec {
             id: c.id.into(),
@@ -193,6 +290,15 @@ fn describe_value(services: &Services) -> Value {
             args: None,
         })
         .collect();
+    for plugin_action in services.plugins().all_enabled_actions() {
+        actions.push(ActionSpec {
+            id: plugin_action.full_id,
+            label: plugin_action.label,
+            category: "Plugins".into(),
+            shortcut: None,
+            args: None,
+        });
+    }
     json!({
         "app": "tally",
         "version": tally_core::version(),
@@ -203,12 +309,19 @@ fn describe_value(services: &Services) -> Value {
 }
 
 fn request(method: &str, params: Value) -> Result<Value> {
+    request_within(method, params, REPLY_LIMIT)
+}
+
+pub fn answers() -> bool {
+    request_within("ping", Value::Null, PING_LIMIT).is_ok()
+}
+
+fn request_within(method: &str, params: Value, limit: Duration) -> Result<Value> {
     let id = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(1);
-    let response =
-        tally_core::ipc::send_request(&Request::new(id, method, params), Duration::from_secs(15))?;
+    let response = tally_core::ipc::send_request(&Request::new(id, method, params), limit)?;
     if response.ok {
         Ok(response.result.unwrap_or(Value::Null))
     } else {

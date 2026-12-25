@@ -1,19 +1,20 @@
 use crate::lucide;
 use rune::{Cx, El, TextEdit, el, row, text};
-use rune_kit::{
-    ControlSize, IconButton, IconButtonVariant, Kit, Popover, PopupItem, PopupList, TextInput,
-};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, PopupItem, PopupList, TextInput};
 
-use tally_core::config::TypingMode;
+use tally_core::config::{ToolbarItem, TypingMode};
 use tally_core::location::Location;
 
 use crate::actions;
+use crate::keys::vim::Hint;
 
 pub const TOOLBAR_HEIGHT: f32 = 40.0;
 const DIVIDER_HEIGHT: f32 = 16.0;
+const BREADCRUMBS_MIN: f32 = 160.0;
 const CRUMB_CHEVRON: f32 = 12.0;
 const STATUS_HEIGHT: f32 = 24.0;
 const STATUS_PAD_X: f32 = 12.0;
+const HINT_GAP: f32 = 4.0;
 const PROGRESS_LINE: f32 = 2.0;
 const PROGRESS_GLOW: f32 = 8.0;
 const PROGRESS_GLOW_ALPHA: f32 = 0.9;
@@ -21,21 +22,19 @@ const PROGRESS_FADE: f32 = 48.0;
 const PROGRESS_SEGMENT: f32 = 0.28;
 const PROGRESS_PERIOD: f64 = 1.6;
 const SCOPE_ICON_SIZE: f32 = 14.0;
-const VIEW_SWITCH_MIN_WIDTH: f32 = 520.0;
 const VIEW_SEGMENT: [f32; 2] = [28.0, 24.0];
-const FREE_SPACE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-use crate::state::{FocusArea, OperationsAnchor, Ui};
+use crate::state::{DropSite, FocusArea, Ui, stray};
 
 fn view_switch(s: &Ui, k: &Kit) -> El {
     use tally_core::config::ViewMode;
     const VIEWS: [(ViewMode, &str, &str); 3] = [
-        (ViewMode::Grid, "Grid", "Ctrl+1"),
-        (ViewMode::List, "List", "Ctrl+2"),
-        (ViewMode::Miller, "Columns", "Ctrl+3"),
+        (ViewMode::Grid, "Grid", "Alt+1"),
+        (ViewMode::List, "List", "Alt+2"),
+        (ViewMode::Miller, "Columns", "Alt+3"),
     ];
     let items: Vec<(&str, &'static rune::Icon)> = VIEWS
         .iter()
-        .map(|(view, label, _)| (*label, crate::menus::view_icon(*view)))
+        .map(|(view, label, _)| (*label, crate::icons::view(*view)))
         .collect();
     let selected = VIEWS.iter().position(|(view, _, _)| *view == s.pane().view);
     let mut control = rune_kit::SegmentedControl::icons_only(&items, selected)
@@ -61,109 +60,124 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
         .items_center()
         .fill(k.c.bg_deep);
 
-    let mut display_shown = false;
+    let compact = s.window_size[0] < crate::view::COMPACT_WIDTH;
+    let mut display_shown = compact && s.location_edit.is_some();
     let mut order = config.appearance.toolbar_order.clone();
-    if pane.location.is_trash() && !order.contains(&tally_core::config::ToolbarItem::EmptyTrash) {
-        let at = order
-            .iter()
-            .position(|item| matches!(item, tally_core::config::ToolbarItem::Sort))
-            .unwrap_or(order.len());
-        order.insert(at, tally_core::config::ToolbarItem::EmptyTrash);
-    }
-    if !order.contains(&tally_core::config::ToolbarItem::Preview) {
-        order.push(tally_core::config::ToolbarItem::Preview);
+    if !order.contains(&ToolbarItem::Preview) {
+        order.push(ToolbarItem::Preview);
     }
     for item in &order {
         bar = match item {
-            tally_core::config::ToolbarItem::Sidebar => {
+            ToolbarItem::Sidebar => {
                 if config.appearance.show_sidebar_button {
                     bar.child(
                         IconButton::new(&lucide::PANEL_LEFT)
                             .variant(IconButtonVariant::GhostMuted)
-                            .help("Toggle sidebar")
+                            .help("Show Sidebar")
                             .shortcut("F9")
                             .pressed(s.sidebar_open)
                             .on_press(|s: &mut Ui| actions::toggle_sidebar(s))
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 } else {
                     bar
                 }
             }
-            tally_core::config::ToolbarItem::Back => bar.child(
+            ToolbarItem::Back => bar.child(
                 IconButton::new(&lucide::ARROW_LEFT)
                     .variant(IconButtonVariant::GhostMuted)
                     .help("Back")
                     .shortcut("Alt+Left")
                     .disabled(pane.history_index == 0)
                     .on_press(|s: &mut Ui| s.go_back())
-                    .build(k),
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE),
             ),
-            tally_core::config::ToolbarItem::Forward => bar.child(
+            ToolbarItem::Forward => bar.child(
                 IconButton::new(&lucide::ARROW_RIGHT)
                     .variant(IconButtonVariant::GhostMuted)
                     .help("Forward")
                     .shortcut("Alt+Right")
                     .disabled(pane.history_index + 1 >= pane.history.len())
                     .on_press(|s: &mut Ui| s.go_forward())
-                    .build(k),
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE),
             ),
-            tally_core::config::ToolbarItem::Parent => {
-                if config.appearance.show_parent_button {
+            ToolbarItem::Parent => {
+                if config.appearance.show_parent_button && !compact {
                     bar.child(
                         IconButton::new(&lucide::ARROW_UP)
                             .variant(IconButtonVariant::GhostMuted)
-                            .help("Parent folder")
+                            .help("Parent Folder")
                             .shortcut("Alt+Up")
                             .on_press(|s: &mut Ui| s.go_up())
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 } else {
                     bar
                 }
             }
-            tally_core::config::ToolbarItem::Location => bar.child(
-                row()
-                    .key("location-slot")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .items_center()
-                    .child(location_bar(s, k)),
-            ),
-            tally_core::config::ToolbarItem::Search => {
-                if s.search_open {
+            ToolbarItem::Location => {
+                let shown = !(compact && s.search_open);
+                bar.children(shown.then(|| {
+                    row()
+                        .key("location-slot")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .items_center()
+                        .child(location_bar(s, k))
+                }))
+                .children(
+                    crate::operations_ui::active(s).then(|| crate::operations_ui::trigger(s, k)),
+                )
+            }
+            ToolbarItem::Search => {
+                if pane.location.is_network() {
+                    bar
+                } else if s.search_open {
                     bar.child(search_field(s, k))
+                } else if compact && s.location_edit.is_some() {
+                    bar
                 } else {
                     bar.child(
                         IconButton::new(&lucide::SEARCH)
                             .variant(IconButtonVariant::GhostMuted)
-                            .help("Search files")
+                            .help("Search Files")
                             .shortcut("Ctrl+F")
+                            .disabled(pane.location.is_network())
                             .on_press(|s: &mut Ui| {
                                 s.search_open = true;
                                 s.focus = FocusArea::Search;
                                 s.search_edit.focused = true;
                             })
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 }
             }
-            tally_core::config::ToolbarItem::NewFolder => {
-                if config.appearance.show_new_folder_button {
+            ToolbarItem::NewFolder => {
+                if config.appearance.show_new_folder_button
+                    && !compact
+                    && !pane.location.is_network()
+                {
                     bar.child(
                         IconButton::new(&lucide::FOLDER_PLUS)
                             .variant(IconButtonVariant::GhostMuted)
-                            .help("New folder")
+                            .help("New Folder")
                             .shortcut("Ctrl+Shift+N")
                             .disabled(!actions::command_allowed(s, "new-folder"))
                             .on_press(|s: &mut Ui| actions::new_folder(s))
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 } else {
                     bar
                 }
             }
-            tally_core::config::ToolbarItem::EmptyTrash => {
+            ToolbarItem::EmptyTrash => {
                 if pane.location.is_trash() {
                     bar.child(
                         IconButton::new(&lucide::TRASH_2)
@@ -171,19 +185,19 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                             .help("Empty Trash")
                             .disabled(pane.entries.is_empty())
                             .on_press(|s: &mut Ui| actions::empty_trash(s))
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 } else {
                     bar
                 }
             }
-            tally_core::config::ToolbarItem::Sort | tally_core::config::ToolbarItem::View => {
-                if display_shown {
+            ToolbarItem::Sort | ToolbarItem::View => {
+                if display_shown || pane.location.is_network() {
                     bar
                 } else {
                     display_shown = true;
-                    let switch = config.appearance.show_view_switch
-                        && s.window_size[0] >= VIEW_SWITCH_MIN_WIDTH;
+                    let switch = config.appearance.show_view_switch && !compact;
                     let bar = if switch {
                         bar.child(view_switch(s, k))
                     } else {
@@ -196,33 +210,20 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     }
                 }
             }
-            tally_core::config::ToolbarItem::Operations => {
-                let visible = match config.appearance.operations_button {
-                    tally_core::config::OperationsButton::Always => true,
-                    tally_core::config::OperationsButton::Busy => {
-                        s.operations_open || s.jobs.iter().any(|j| j.running)
-                    }
-                    tally_core::config::OperationsButton::Never => false,
-                };
-                if visible {
-                    bar.child(operations_trigger(s, k))
-                } else {
-                    bar
-                }
-            }
-            tally_core::config::ToolbarItem::Menu => {
-                bar.child(crate::menus::main_trigger(s, k, layer))
-            }
-            tally_core::config::ToolbarItem::Preview => {
-                if s.chooser.is_none() || crate::view::preview_fits(s) {
+            ToolbarItem::Menu => bar.child(crate::menus::main_trigger(s, k, layer)),
+            ToolbarItem::Preview => {
+                if !pane.location.is_network()
+                    && (s.chooser.is_none() || crate::view::preview_fits(s))
+                {
                     bar.child(
                         IconButton::new(&lucide::PANEL_RIGHT)
                             .variant(IconButtonVariant::GhostMuted)
-                            .help("Toggle preview")
+                            .help("Show Preview")
                             .shortcut("F8")
                             .pressed(s.preview_open)
                             .on_press(|s: &mut Ui| actions::toggle_preview(s))
-                            .build(k),
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
                     )
                 } else {
                     bar
@@ -230,7 +231,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             }
         };
     }
-    if s.location_edit.is_some() && !s.location_suggestions.is_empty() {
+    if s.dialog.is_none() && s.location_edit.is_some() && !s.location_suggestions.is_empty() {
         let items: Vec<PopupItem> = s
             .location_suggestions
             .iter()
@@ -241,13 +242,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             .width(420.0)
             .max_height(260.0)
             .items(items)
-            .on_choose(|s: &mut Ui, id, _| {
+            .active(s.location_highlight)
+            .on_choose(|s: &mut Ui, id, tx| {
                 if let Some(edit) = &mut s.location_edit {
-                    edit.text = id.trim_end_matches('/').to_string();
-                    edit.text.push('/');
-                    edit.anchor = edit.text.len();
-                    edit.focus = edit.text.len();
+                    edit.text = id.to_string();
                 }
+                commit_location(s, tx)
             })
             .build(k, layer);
     }
@@ -259,36 +259,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
     bar
 }
 
-fn operations_trigger(s: &Ui, k: &Kit) -> El {
-    let busy = s.jobs.iter().any(|job| job.running);
-    let open = s.operations_open && s.operations_anchor == OperationsAnchor::Toolbar;
-    let button = IconButton::new(&lucide::LIST_CHECKS)
-        .variant(if busy {
-            IconButtonVariant::Neutral
-        } else {
-            IconButtonVariant::GhostMuted
-        })
-        .help(if busy {
-            "File operations running"
-        } else {
-            "File operations"
-        })
-        .pressed(open)
-        .on_press(|s: &mut Ui| {
-            if s.operations_open && s.operations_anchor == OperationsAnchor::Toolbar {
-                s.operations_open = false;
-            } else {
-                s.operations_anchor = OperationsAnchor::Toolbar;
-                s.operations_open = true;
-            }
-        })
-        .build(k);
-    Popover::new(crate::operations_ui::TOOLBAR_POPOVER_KEY)
-        .trigger(button)
-        .open(open)
-        .build_trigger(k)
-}
-
 fn location_bar(s: &Ui, k: &Kit) -> El {
     let config = s.services.config();
     if let Some(edit) = s.location_edit.as_ref() {
@@ -296,34 +266,65 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
             .label("Location")
             .placeholder("Type a path or location")
             .leading_icon(&lucide::FOLDER)
-            .on_edit(|s: &mut Ui| s.location_edit.as_mut().unwrap())
-            .on_submit(|s: &mut Ui, _| commit_location(s))
-            .on_key(|s: &mut Ui, ev, _| match &ev.key {
+            .on_edit(|s: &mut Ui| match s.location_edit.as_mut() {
+                Some(edit) => edit,
+                None => stray(&mut s.stray),
+            })
+            .on_submit(|s: &mut Ui, tx| {
+                if let Some(chosen) = highlighted_location(s)
+                    && let Some(edit) = &mut s.location_edit
+                {
+                    edit.text = chosen;
+                }
+                commit_location(s, tx)
+            })
+            .on_key(|s: &mut Ui, ev, tx| match &ev.key {
+                rune::Key::Down | rune::Key::Up if !s.location_suggestions.is_empty() => {
+                    let count = s.location_suggestions.len();
+                    let down = matches!(ev.key, rune::Key::Down);
+                    s.location_highlight = Some(match s.location_highlight {
+                        Some(at) if down => (at + 1) % count,
+                        Some(at) => (at + count - 1) % count,
+                        None if down => 0,
+                        None => count - 1,
+                    });
+                    true
+                }
                 rune::Key::Escape => {
                     s.location_edit = None;
                     s.focus = FocusArea::View;
+                    crate::keys::back_to_pane(s, tx);
                     true
                 }
                 rune::Key::Tab | rune::Key::Right => {
-                    if let Some(suggestion) = s.location_suggestion.clone() {
-                        if let Some(edit) = &mut s.location_edit {
-                            edit.text = suggestion;
-                            edit.anchor = edit.text.len();
-                            edit.focus = edit.text.len();
-                        }
-                        true
-                    } else {
-                        false
+                    let tab = matches!(ev.key, rune::Key::Tab);
+                    let highlighted = highlighted_location(s);
+                    let Some(edit) = &mut s.location_edit else {
+                        return false;
+                    };
+                    let at_end = edit.anchor == edit.focus && edit.focus == edit.text.len();
+                    if (tab || at_end)
+                        && let Some(suggestion) =
+                            highlighted.or_else(|| s.location_suggestion.take())
+                    {
+                        edit.text = suggestion;
+                        edit.anchor = edit.text.len();
+                        edit.focus = edit.text.len();
+                        return true;
                     }
+                    tab
                 }
                 _ => false,
             })
-            .build(k);
+            .build(k)
+            .key("location-field")
+            .focus_return(crate::state::pane_focus_key(s.pane().id));
         return el()
             .key("location-edit")
             .grow(1.0)
-            .min_w(200.0)
-            .child(field);
+            .shrink()
+            .min_w(0.0)
+            .child(field.w_full().min_w(0.0));
     }
     if config.general.always_show_full_path {
         let path = s.pane().location.display_path();
@@ -331,7 +332,7 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
             k,
             el().key("location-full")
                 .grow(1.0)
-                .min_w(160.0)
+                .min_w(0.0)
                 .h(30.0)
                 .px(10.0)
                 .center_y()
@@ -359,7 +360,11 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
         label.clone_from(&drive.name);
         title.clone_from(&drive.name);
     }
-    if crumbs.len() > 3 && s.window_size[0] < 1120.0 {
+    let compact = s.window_size[0] < crate::view::COMPACT_WIDTH;
+    if compact && crumbs.len() > 1 {
+        crumbs.drain(..crumbs.len() - 2);
+        crumbs[0].0 = "…".into();
+    } else if crumbs.len() > 3 && s.window_size[0] < 1120.0 {
         let root = crumbs.first().cloned();
         let tail = crumbs.split_off(crumbs.len() - 2);
         crumbs = Vec::new();
@@ -372,7 +377,7 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
     let mut bar = row()
         .key("breadcrumbs")
         .grow(1.0)
-        .min_w(160.0)
+        .min_w(if compact { 0.0 } else { BREADCRUMBS_MIN })
         .h(30.0)
         .px(4.0)
         .items_center()
@@ -398,8 +403,11 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
             );
         }
         let last = i == last_crumb;
+        let folder = location.transfer_destination();
         let mut crumb = el()
             .key(format!("crumb-{i}"))
+            .shrink()
+            .min_w(0.0)
             .h(24.0)
             .px(7.0)
             .center()
@@ -417,21 +425,25 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
         if last {
             crumb = crate::depth::raised(k, crumb.fill(k.c.pressed));
         }
+        if let Some(folder) = folder {
+            crumb = crate::sidebar::folder_drop(k, s, crumb, folder, DropSite::PathBar);
+        }
         bar = bar.child(crumb);
     }
     crate::depth::sunken(k, bar)
 }
 
 fn search_field(s: &Ui, k: &Kit) -> El {
-    let placeholder = match s.search_scope {
+    let reach = s.search_reach();
+    let placeholder = match reach {
         TypingMode::Search => "Search files…",
         TypingMode::Filter => "Filter files…",
         TypingMode::TypeAhead => "Select names…",
     };
-    let recursive = s.search_scope == TypingMode::Search;
+    let recursive = reach == TypingMode::Search;
     let accent = k.c.icon_accent;
-    TextInput::new(&s.search_edit)
-        .label(match s.search_scope {
+    let field = TextInput::new(&s.search_edit)
+        .label(match reach {
             TypingMode::Search => "Search files",
             TypingMode::Filter => "Filter files",
             TypingMode::TypeAhead => "Select names",
@@ -451,7 +463,25 @@ fn search_field(s: &Ui, k: &Kit) -> El {
                 tx.focus("search-field", false);
             }
         })
-        .trailing(
+        .on_edit(|s: &mut Ui| &mut s.search_edit)
+        .on_change(|s: &mut Ui, _| actions::run_search(s))
+        .on_submit(|s: &mut Ui, tx| {
+            s.focus = FocusArea::View;
+            s.search_edit.focused = false;
+            crate::keys::back_to_pane(s, tx);
+        })
+        .on_key(|s: &mut Ui, ev, tx| {
+            if matches!(&ev.key, rune::Key::Escape) {
+                actions::clear_search(s);
+                s.focus = FocusArea::View;
+                crate::keys::back_to_pane(s, tx);
+                true
+            } else {
+                false
+            }
+        });
+    let field = if s.pane().location.native_path().is_some() {
+        field.trailing(
             IconButton::from_el_with(move |ink| {
                 rune::icon(&lucide::FOLDER_TREE, SCOPE_ICON_SIZE).color(if recursive {
                     accent
@@ -478,26 +508,19 @@ fn search_field(s: &Ui, k: &Kit) -> El {
             })
             .build(k),
         )
-        .on_edit(|s: &mut Ui| &mut s.search_edit)
-        .on_change(|s: &mut Ui, _| actions::run_search(s))
-        .on_submit(|s: &mut Ui, _| {
-            s.focus = FocusArea::View;
-            s.search_edit.focused = false;
-        })
-        .on_key(|s: &mut Ui, ev, tx| {
-            if matches!(&ev.key, rune::Key::Escape) {
-                actions::clear_search(s);
-                s.focus = FocusArea::View;
-                crate::keys::back_to_pane(s, tx);
-                true
-            } else {
-                false
-            }
-        })
-        .build(k)
-        .w(280.0)
-        .min_w(200.0)
-        .key("search-field")
+    } else {
+        field
+    };
+    let field = field.build(k).key("search-field");
+    if s.window_size[0] < crate::view::COMPACT_WIDTH {
+        field.grow(1.0).min_w(0.0)
+    } else {
+        field.w(280.0).min_w(200.0)
+    }
+}
+
+fn highlighted_location(s: &Ui) -> Option<String> {
+    s.location_suggestions.get(s.location_highlight?).cloned()
 }
 
 fn start_edit_location(s: &mut Ui) {
@@ -510,27 +533,25 @@ fn start_edit_location(s: &mut Ui) {
     s.focus = FocusArea::Location;
 }
 
-fn commit_location(s: &mut Ui) {
+fn commit_location(s: &mut Ui, tx: &mut rune::Tx) {
     let Some(edit) = s.location_edit.take() else {
         return;
     };
     let input = edit.text.trim().to_string();
     if input.is_empty() {
+        crate::keys::back_to_pane(s, tx);
         return;
     }
     let location = Location::from_input(&input, s.pane().location.native_path());
-    if let Location::Local(path) = &location
-        && path.is_file()
-    {
-        actions::go_to_entry(s, path);
-        s.focus = FocusArea::View;
-        return;
-    }
     s.navigate(location);
     s.focus = FocusArea::View;
+    crate::keys::back_to_pane(s, tx);
 }
 
 pub fn status_wanted(s: &Ui, pane: &crate::state::Pane, active: bool) -> bool {
+    if pane.location.is_network() {
+        return (active && s.status_note.is_some()) || pane.error.is_some();
+    }
     s.services.config().appearance.always_show_status_bar
         || (active && s.status_note.is_some())
         || pane.loading
@@ -564,19 +585,9 @@ fn search_progress(k: &Kit) -> El {
 }
 
 pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> El {
-    let selected = pane.selected_entries().len();
-    let total = pane.visible_entries().count();
-    let selected_size: u64 = pane
-        .selected_entries()
-        .iter()
-        .map(|e| {
-            if e.is_dir_like() {
-                e.folder_size.unwrap_or(0)
-            } else {
-                e.size
-            }
-        })
-        .sum();
+    let totals = pane.selected_totals();
+    let selected = totals.count;
+    let total = pane.shown.order.len();
     let matching = pane.search.is_some() || pane.filter.as_ref().is_some_and(|f| !f.is_empty());
     let noun = match (matching, total == 1) {
         (true, true) => "match",
@@ -584,17 +595,19 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
         (false, true) => "item",
         (false, false) => "items",
     };
-    let mut status = format!("{total} {noun}");
+    let more = if pane.search.as_ref().is_some_and(|search| search.capped) {
+        "+"
+    } else {
+        ""
+    };
+    let mut status = format!("{total}{more} {noun}");
     if selected > 0 {
         status.push_str(&format!(" · {selected} selected"));
-        if selected_size > 0 {
-            status.push_str(&format!(
-                " · {}",
-                tally_core::entry::format_size(selected_size)
-            ));
+        if totals.size > 0 {
+            status.push_str(&format!(" · {}", totals.size_label()));
         }
     }
-    if let Some((count, cut)) = crate::clipboard::summary() {
+    if let Some((count, cut)) = crate::clipboard::summary().filter(|_| s.chooser.is_none()) {
         status.push_str(&format!(
             " · {count} {}",
             if cut { "cut" } else { "copied" }
@@ -611,9 +624,17 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
         }
     }
     if let Some(error) = &pane.error {
-        status.push_str(&format!(" · {error}"));
+        status.push_str(&format!(
+            " · {}",
+            crate::diagnostics::folder_problem(&pane.location, error)
+        ));
     }
-    let free = pane.location.native_path().and_then(free_space);
+    let free = pane
+        .location
+        .native_path()
+        .filter(|_| s.chooser.as_ref().is_none_or(|c| c.request.save))
+        .and_then(|path| crate::services::FREE_SPACE.get(path))
+        .flatten();
     let trailing = free
         .map(|f| format!("{} free", tally_core::entry::format_size(f)))
         .unwrap_or_default();
@@ -622,6 +643,7 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
         .w_full()
         .h(STATUS_HEIGHT)
         .px(STATUS_PAD_X)
+        .gap(STATUS_PAD_X)
         .items_center()
         .justify_between()
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
@@ -633,36 +655,63 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
         )
         .child(match s.status_note.as_ref().filter(|_| active) {
             Some(note) => status_note(k, note),
-            None => text(status).font(k.ty.text_xsmall).color(k.c.text_muted),
+            None => text(status)
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink(),
         })
-        .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted))
+        .child(
+            row()
+                .gap(STATUS_PAD_X)
+                .min_w(0.0)
+                .shrink()
+                .children(crate::keys::vim::status(s, pane, active).map(|keys| vim_status(k, keys)))
+                .child(text(trailing).font(k.ty.text_xsmall).color(k.c.text_muted)),
+        )
 }
 
-fn free_space(path: &std::path::Path) -> Option<u64> {
-    use std::cell::RefCell;
-    use std::time::Instant;
-    thread_local! {
-        static CACHE: RefCell<Option<(std::path::PathBuf, Instant, Option<u64>)>> =
-            const { RefCell::new(None) };
-    }
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some((cached, at, free)) = cache.as_ref()
-            && cached == path
-            && at.elapsed() < FREE_SPACE_TTL
-        {
-            return *free;
-        }
-        let free = tally_core::mounts::capacity(path).1;
-        *cache = Some((path.to_path_buf(), Instant::now(), free));
-        free
-    })
+pub fn vim_status_chip(k: &Kit, keys: Vec<Hint>) -> El {
+    row()
+        .pin(None, None, Some(STATUS_PAD_X), Some(STATUS_PAD_X))
+        .h(STATUS_HEIGHT)
+        .px(STATUS_PAD_X)
+        .items_center()
+        .radius(k.radius.sm)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_muted)
+        .child(vim_status(k, keys))
+}
+
+fn vim_status(k: &Kit, keys: Vec<Hint>) -> El {
+    let label: Vec<String> = keys
+        .iter()
+        .map(|hint| format!("{} {}", hint.key, hint.does).trim_end().to_owned())
+        .collect();
+    let part = |words: String, color| text(words).font(k.ty.text_xsmall).color(color).truncate();
+    row()
+        .key("vim-status")
+        .role("status")
+        .label(label.join(", "))
+        .gap(STATUS_PAD_X)
+        .min_w(0.0)
+        .shrink()
+        .children(keys.into_iter().map(|hint| {
+            let shown = row().gap(HINT_GAP).child(part(hint.key, k.c.text_base));
+            if hint.does.is_empty() {
+                shown
+            } else {
+                shown.child(part(hint.does.to_owned(), k.c.text_muted))
+            }
+        }))
 }
 
 fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {
     let reveal = note.reveal.clone();
     row()
         .key("status-note")
+        .shrink()
+        .min_w(0.0)
         .h(20.0)
         .px(4.0)
         .gap(4.0)
@@ -680,6 +729,8 @@ fn status_note(k: &Kit, note: &crate::state::StatusNote) -> El {
         .child(
             text(note.text.clone())
                 .font(k.ty.text_xsmall)
-                .color(k.c.text_base),
+                .color(k.c.text_base)
+                .truncate_middle()
+                .shrink(),
         )
 }

@@ -1,11 +1,18 @@
 use gio::prelude::*;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use anyhow::{Context, Result, bail};
 
 use crate::location::{Location, uri_to_path};
 
+const USER_DIRS_FILE: &str = "user-dirs.dirs";
+const PROJECTS_KEY: &str = "XDG_PROJECTS_DIR";
+const TEMPLATES_SHOWN: usize = 6;
+const NO_HOME: &str = "/nonexistent";
+const SETTLED_MIMES: [&str; 3] = ["application/ogg", "image/png", "text/markdown"];
 const MIME_SNIFF_BYTES: usize = 4096;
 const NEUTRAL_DIR: &str = "/";
 
@@ -20,6 +27,7 @@ pub struct UserDirs {
     pub videos: Option<PathBuf>,
     pub public: Option<PathBuf>,
     pub templates: Option<PathBuf>,
+    pub projects: Option<PathBuf>,
 }
 
 impl UserDirs {
@@ -37,6 +45,7 @@ impl UserDirs {
         dirs.videos = dirs::video_dir();
         dirs.public = dirs::public_dir();
         dirs.templates = dirs::template_dir();
+        dirs.projects = listed_dir(PROJECTS_KEY, &home).filter(|dir| *dir != home);
         dirs
     }
 
@@ -50,6 +59,7 @@ impl UserDirs {
             ("Music", &self.music),
             ("Pictures", &self.pictures),
             ("Videos", &self.videos),
+            ("Projects", &self.projects),
             ("Public", &self.public),
         ] {
             if let Some(p) = dir
@@ -62,34 +72,53 @@ impl UserDirs {
     }
 
     pub fn templates(&self) -> Vec<PathBuf> {
-        let Some(dir) = &self.templates else {
+        let Some(dir) = self.templates.as_ref().filter(|dir| **dir != self.home) else {
             return Vec::new();
         };
         let Ok(read) = std::fs::read_dir(dir) else {
             return Vec::new();
         };
-        read.flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    || p.symlink_metadata()
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false)
-            })
-            .filter(|p| {
-                !p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-            })
-            .collect()
+        let mut found: Vec<PathBuf> = read
+            .flatten()
+            .filter(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"."))
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        found.sort_by_cached_key(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+        });
+        found.truncate(TEMPLATES_SHOWN);
+        found
     }
 }
 
+fn listed_dir(key: &str, home: &Path) -> Option<PathBuf> {
+    let listed = std::fs::read_to_string(xdg_config_home().join(USER_DIRS_FILE)).ok()?;
+    let value = listed.lines().rev().find_map(|line| {
+        let value = line.trim().strip_prefix(key)?.trim_start();
+        value
+            .strip_prefix('=')?
+            .trim()
+            .strip_prefix('"')?
+            .strip_suffix('"')
+    })?;
+    if let Some(within) = value.strip_prefix("$HOME") {
+        return Some(home.join(within.trim_start_matches('/')));
+    }
+    Some(PathBuf::from(value)).filter(|path| path.is_absolute())
+}
+
+pub(crate) fn user_folder(found: Option<PathBuf>) -> PathBuf {
+    found.unwrap_or_else(|| PathBuf::from(NO_HOME))
+}
+
 pub fn xdg_config_home() -> PathBuf {
-    dirs::config_dir().expect("missing user configuration directory")
+    user_folder(dirs::config_dir())
 }
 
 pub fn data_home() -> PathBuf {
-    dirs::data_dir().expect("missing user data directory")
+    user_folder(dirs::data_dir())
 }
 
 pub fn data_dirs() -> Vec<PathBuf> {
@@ -142,8 +171,51 @@ pub fn read_bookmarks_from(path: &Path) -> Vec<Bookmark> {
     out
 }
 
-pub fn write_bookmarks(bookmarks: &[Bookmark]) -> Result<()> {
-    write_bookmarks_to(&bookmarks_path(), bookmarks)
+pub fn edit_bookmarks<T>(edit: impl FnOnce(&mut Vec<Bookmark>) -> T) -> Result<(Vec<Bookmark>, T)> {
+    static EDITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _editing = EDITING.lock().unwrap_or_else(|held| held.into_inner());
+    let before = read_bookmarks();
+    let mut bookmarks = before.clone();
+    let out = edit(&mut bookmarks);
+    if bookmarks != before {
+        write_bookmarks_to(&bookmarks_path(), &bookmarks)?;
+    }
+    Ok((bookmarks, out))
+}
+
+pub fn follow_path(
+    path: &Path,
+    pairs: &[(PathBuf, PathBuf)],
+    mut label: Option<&mut String>,
+) -> PathBuf {
+    let mut path = path.to_owned();
+    for (from, to) in pairs {
+        if path == *from {
+            let named = from.file_name().map(|name| name.to_string_lossy());
+            if let Some(label) = label.as_deref_mut()
+                && named.as_deref() == Some(label.as_str())
+                && let Some(name) = to.file_name()
+            {
+                *label = name.to_string_lossy().into_owned();
+            }
+            path.clone_from(to);
+        } else if let Ok(rest) = path.strip_prefix(from) {
+            path = to.join(rest);
+        }
+    }
+    path
+}
+
+pub fn follow_moves(bookmarks: &mut [Bookmark], pairs: &[(PathBuf, PathBuf)]) {
+    for bookmark in bookmarks {
+        let Some(pinned) = uri_to_path(&bookmark.uri) else {
+            continue;
+        };
+        let path = follow_path(&pinned, pairs, Some(&mut bookmark.label));
+        if path != pinned {
+            bookmark.uri = crate::location::file_uri(&path);
+        }
+    }
 }
 
 pub fn write_bookmarks_to(path: &Path, bookmarks: &[Bookmark]) -> Result<()> {
@@ -182,17 +254,44 @@ fn themed_names(icon: gio::Icon) -> Vec<String> {
 }
 
 pub fn matches_mime(mime: &str, pattern: &str) -> bool {
+    if mime.contains('\0') || pattern.contains('\0') {
+        return false;
+    }
     if let Some(prefix) = pattern.strip_suffix('*') {
         return mime.starts_with(prefix);
     }
     gio::content_type_is_a(mime, pattern)
 }
 
-pub fn mime_icons(mime: &str) -> Vec<String> {
-    themed_names(gio::content_type_get_icon(mime))
+static MIME_ICONS: LazyLock<RwLock<HashMap<String, Arc<[String]>>>> =
+    LazyLock::new(RwLock::default);
+
+pub fn known_mime_icons(mime: &str) -> Option<Arc<[String]>> {
+    MIME_ICONS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(mime)
+        .cloned()
+}
+
+pub fn mime_icons(mime: &str) -> Arc<[String]> {
+    if mime.contains('\0') {
+        return Arc::from([]);
+    }
+    known_mime_icons(mime).unwrap_or_else(|| {
+        let icons: Arc<[String]> = themed_names(gio::content_type_get_icon(mime)).into();
+        MIME_ICONS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(mime.to_owned(), icons.clone());
+        icons
+    })
 }
 
 pub fn apps_for(mime: &str) -> Vec<AppEntry> {
+    if mime.contains('\0') {
+        return Vec::new();
+    }
     let mut apps: Vec<_> = gio::AppInfo::all_for_type(mime)
         .into_iter()
         .filter(|a| a.should_show())
@@ -211,17 +310,32 @@ pub fn apps_for(mime: &str) -> Vec<AppEntry> {
 }
 
 pub fn default_app(mime: &str) -> Option<String> {
+    if mime.contains('\0') {
+        return None;
+    }
     gio::AppInfo::default_for_type(mime, false)?
         .id()
         .map(|id| id.to_string())
 }
 
 pub fn filename_mime(path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    if path.as_os_str().as_bytes().contains(&0) {
+        return None;
+    }
     let (mime, uncertain) = gio::content_type_guess(Some(path), None);
-    (!uncertain).then(|| mime.to_string())
+    let settled = !uncertain
+        || SETTLED_MIMES
+            .iter()
+            .any(|known| gio::content_type_is_a(&mime, known));
+    settled.then(|| mime.to_string())
 }
 
 pub fn detect_mime(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    if path.as_os_str().as_bytes().contains(&0) {
+        return "application/octet-stream".into();
+    }
     if path.is_dir() {
         return "inode/directory".into();
     }
@@ -342,7 +456,7 @@ pub fn open_terminal(path: &Path, configured: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn run_in_terminal(path: &Path, configured: &str) -> Result<()> {
+pub fn run_in_terminal(path: &Path, args: &[String], configured: &str) -> Result<()> {
     let mut parts = if configured.trim().is_empty() {
         terminal().context("no terminal found")?
     } else {
@@ -370,6 +484,7 @@ pub fn run_in_terminal(path: &Path, configured: &str) -> Result<()> {
             cmd.arg("-e").arg(path);
         }
     }
+    cmd.args(args);
     crate::process::spawn_detached(&mut cmd)?;
     Ok(())
 }
@@ -473,6 +588,52 @@ mod tests {
                 .iter()
                 .any(|name| name == "application-pdf")
         );
+    }
+
+    #[test]
+    fn pins_stay_on_their_folders_through_moves_and_undo() {
+        use crate::operations::OpContext;
+        use crate::task::{HistoryDirection, Task};
+        let dir = tempfile::tempdir().unwrap();
+        let (work, other) = (dir.path().join("work"), dir.path().join("other"));
+        let inner = work.join("photos/2026");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let pin = |path: &Path| Bookmark {
+            uri: crate::location::file_uri(path),
+            label: path.file_name().unwrap().to_string_lossy().into_owned(),
+        };
+        let first = vec![pin(&work.join("photos")), pin(&inner), pin(&other)];
+        let mut pins = first.clone();
+        let moves = [
+            Task::Rename {
+                path: work.join("photos"),
+                name: "pictures".into(),
+            },
+            Task::Move {
+                paths: vec![work.join("pictures")],
+                dest: other.clone(),
+            },
+        ];
+        let mut undo = Vec::new();
+        for operation in moves {
+            let report = operation.perform(&OpContext::default());
+            assert!(report.ok(), "{:?}", report.failed);
+            follow_moves(&mut pins, operation.relocated(&report));
+            undo.push(operation.undoable(&report).unwrap());
+        }
+        assert_eq!(pins[0], pin(&other.join("pictures")));
+        assert_eq!(pins[1], pin(&other.join("pictures/2026")));
+        while let Some(action) = undo.pop() {
+            let operation = Task::History {
+                action,
+                direction: HistoryDirection::Undo,
+            };
+            let report = operation.perform(&OpContext::default());
+            assert!(report.ok(), "{:?}", report.failed);
+            follow_moves(&mut pins, operation.relocated(&report));
+        }
+        assert_eq!(pins, first);
     }
 
     #[test]

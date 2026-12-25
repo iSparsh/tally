@@ -1,6 +1,7 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
@@ -8,18 +9,26 @@ use rune::{Image, Player, TextEdit};
 use rune_kit::{FileNode, ImageZoom, TreeModel};
 use tally_core::agent::WindowDef;
 use tally_core::archive::{ArchiveFormat, Compression};
-use tally_core::config::{ChooserStart, Config, ViewMode};
-use tally_core::entry::{Entry, GroupKey, Sort};
-use tally_core::listing::Listing;
-use tally_core::location::{ArchiveLocation, Location};
+pub use tally_core::arrange::Row;
+use tally_core::arrange::{Arrange, Arrangement};
+use tally_core::config::{ChooserStart, Config, TypingMode, ViewMode};
+use tally_core::entry::{Entry, GroupKey, Measured, Sort, SortKey};
+use tally_core::listing::{Entries, ListOptions, Listing};
+use tally_core::location::Location;
 use tally_core::mounts::Drive;
 use tally_core::operations::{Conflict, ConflictChoice};
 use tally_core::state::FolderView;
 use tally_core::thumbnails::MediaInfo;
 
-use crate::services::{JobView, PortalRequest, PortalResponse, Services, WindowInfo};
+use crate::selection::Selection;
+use crate::services::{
+    JobView, ListRequest, PortalRequest, PortalResponse, Reply, Services, WindowInfo, discard,
+    next_id,
+};
+use crate::thumbs::Thumbs;
 
-const FALLBACK_NAME_MAX: usize = 255;
+const IN_PLACE: usize = 1000;
+const NEIGHBOUR_REACH: usize = 1000;
 
 #[derive(Clone, Debug)]
 pub struct StatusNote {
@@ -57,6 +66,8 @@ impl CursorMove {
 pub enum DropSite {
     Pane(u64),
     Sidebar,
+    PathBar,
+    Tree,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,38 +81,51 @@ pub fn pane_focus_key(pane_id: u64) -> String {
     format!("pane-focus-{pane_id}")
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OperationsAnchor {
-    #[default]
-    Toolbar,
-    Sidebar,
-}
-
-#[derive(Clone, Debug)]
-pub enum Row {
-    Group(String),
-    Entry(usize),
-}
-
 pub const MILLER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Clone, Debug)]
 pub struct MillerColumn {
     pub id: u64,
     pub location: Location,
-    pub entries: Vec<Entry>,
+    pub entries: Arc<Entries>,
+    pub shown: Arc<Arrangement>,
+    pub wanted: Option<Sender<u32>>,
     pub selection: Option<PathBuf>,
     pub width: f32,
     pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl MillerColumn {
+    fn show(&mut self, entries: Arc<Entries>, shown: Arc<Arrangement>) {
+        discard(std::mem::replace(&mut self.entries, entries));
+        discard(std::mem::replace(&mut self.shown, shown));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Stepping {
+    forward: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct SearchView {
-    pub results: Vec<Entry>,
     pub scanned: usize,
     pub done: bool,
     pub generation: u64,
     pub loading: bool,
+    pub interrupted: bool,
+    pub sort: Option<(SortKey, bool)>,
+    pub capped: bool,
+    pub kept: Option<Kept>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Kept {
+    selected: Vec<PathBuf>,
+    cursor: Option<PathBuf>,
+    nearby: Vec<PathBuf>,
+    marked: (usize, Option<PathBuf>),
 }
 
 #[derive(Clone, Debug)]
@@ -118,65 +142,102 @@ pub struct InlineEdit {
     pub edit: TextEdit,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub count: usize,
+    pub folders: usize,
+    pub unmeasured: usize,
+    pub partial: bool,
+    pub size: u64,
+}
+
+impl Totals {
+    pub fn size_label(&self) -> String {
+        crate::browser::size_label(self.size, self.partial)
+    }
+}
+
+type TotalsKey = (u64, usize, bool, usize);
+
 pub struct Pane {
     pub id: u64,
+    pub single: bool,
     pub location: Location,
     pub history: Vec<Location>,
     pub history_index: usize,
-    pub entries: Vec<Entry>,
-    pub order: Vec<usize>,
-    pub rows: Vec<Row>,
+    pub entries: Arc<Entries>,
+    pub shown: Arc<Arrangement>,
+    pub wanted: Option<Sender<u32>>,
+    pub stale: bool,
+    arranging: Option<u64>,
+    settling: Option<u64>,
+    stepping: Option<Stepping>,
     pub loading: bool,
     pub error: Option<String>,
     pub generation: u64,
+    visit: u64,
+    visited: Option<Location>,
+    pub arriving: bool,
     pub view: ViewMode,
     pub sort: Sort,
     pub group: GroupKey,
     pub show_hidden: bool,
-    pub selection: BTreeSet<PathBuf>,
+    pub selection: Selection,
+    totals: parking_lot::Mutex<Option<(TotalsKey, Totals)>>,
     pub cursor: Option<PathBuf>,
     pub anchor: Option<PathBuf>,
     pub scroll_key: String,
     pub filter: Option<String>,
     pub search: Option<SearchView>,
-    pub search_backup: Option<Vec<Entry>>,
+    pub search_backup: Option<(Arc<Entries>, Arc<Arrangement>)>,
     pub miller: Vec<MillerColumn>,
-    pub thumbnails: HashMap<PathBuf, Option<Image>>,
-    pub folder_sizes: HashMap<PathBuf, (Option<u64>, Option<u64>)>,
-    pub sizes_requested: HashSet<PathBuf>,
+    pub thumbnails: Thumbs,
+    pub folder_sizes: HashMap<PathBuf, Measured>,
     pub pending_selection: Vec<PathBuf>,
+    pub renamed: Vec<Renamed>,
     pub archive_password: Option<String>,
-    pub miller_scroll_end: bool,
+    pub query: String,
+    pub auto_select: bool,
+    pub miller_reveal: bool,
     pub miller_active: usize,
     pub miller_pending: Option<(PathBuf, Instant)>,
-}
-
-pub fn location_exists(location: &Location) -> bool {
-    match location {
-        Location::Local(path) => path.is_dir(),
-        Location::Archive(archive) => archive.source.is_file(),
-        _ => true,
-    }
+    pub grid_columns: AtomicUsize,
+    pub miller_room: AtomicUsize,
+    pub page_lines: AtomicUsize,
 }
 
 impl Pane {
+    pub fn miller_width(&self, wanted: f32) -> f32 {
+        let room = self.miller_room.load(std::sync::atomic::Ordering::Relaxed) as f32;
+        wanted.min(room).max(crate::browser::MILLER_MIN_WIDTH)
+    }
+
     pub fn new(id: u64, location: Location, config: &Config) -> Pane {
         let mut pane = Pane {
             id,
+            single: false,
             location: location.clone(),
             history: vec![location],
             history_index: 0,
-            entries: Vec::new(),
-            order: Vec::new(),
-            rows: Vec::new(),
+            entries: Default::default(),
+            shown: Default::default(),
+            wanted: None,
+            stale: false,
+            arranging: None,
+            settling: None,
+            stepping: None,
             loading: true,
             error: None,
             generation: 1,
+            visit: 0,
+            visited: None,
+            arriving: false,
             view: config.views.view_mode,
             sort: config.sort(),
             group: config.views.group_by,
             show_hidden: config.views.show_hidden,
-            selection: BTreeSet::new(),
+            selection: Selection::default(),
+            totals: Default::default(),
             cursor: None,
             anchor: None,
             scroll_key: format!("pane-{id}-scroll"),
@@ -184,14 +245,19 @@ impl Pane {
             search: None,
             search_backup: None,
             miller: Vec::new(),
-            thumbnails: HashMap::new(),
+            thumbnails: Thumbs::default(),
             folder_sizes: HashMap::new(),
-            sizes_requested: HashSet::new(),
             pending_selection: Vec::new(),
+            renamed: Vec::new(),
             archive_password: None,
-            miller_scroll_end: false,
+            query: String::new(),
+            auto_select: true,
+            miller_reveal: false,
             miller_active: 0,
             miller_pending: None,
+            grid_columns: AtomicUsize::new(0),
+            miller_room: AtomicUsize::new(usize::MAX),
+            page_lines: AtomicUsize::new(0),
         };
         pane.rebuild_rows();
         pane
@@ -200,20 +266,29 @@ impl Pane {
     pub fn detached(&self, id: u64) -> Pane {
         Pane {
             id,
+            single: self.single,
             location: self.location.clone(),
             history: self.history.clone(),
             history_index: self.history_index,
             entries: Default::default(),
-            order: Default::default(),
-            rows: Default::default(),
+            shown: Default::default(),
+            wanted: None,
+            stale: false,
+            arranging: None,
+            settling: None,
+            stepping: None,
             loading: true,
             error: None,
             generation: self.generation + 1,
+            visit: 0,
+            visited: None,
+            arriving: self.arriving,
             view: self.view,
             sort: self.sort,
             group: self.group,
             show_hidden: self.show_hidden,
             selection: self.selection.clone(),
+            totals: Default::default(),
             cursor: self.cursor.clone(),
             anchor: self.anchor.clone(),
             scroll_key: format!("pane-{id}-scroll"),
@@ -221,14 +296,23 @@ impl Pane {
             search: Default::default(),
             search_backup: Default::default(),
             miller: Default::default(),
-            thumbnails: HashMap::new(),
+            thumbnails: Thumbs::default(),
             folder_sizes: Default::default(),
-            sizes_requested: Default::default(),
             pending_selection: Vec::new(),
+            renamed: Vec::new(),
             archive_password: self.archive_password.clone(),
-            miller_scroll_end: self.miller_scroll_end,
+            query: if self.filter.is_some() {
+                self.query.clone()
+            } else {
+                String::new()
+            },
+            auto_select: self.auto_select,
+            miller_reveal: self.miller_reveal,
             miller_active: self.miller_active,
             miller_pending: None,
+            grid_columns: AtomicUsize::new(0),
+            miller_room: AtomicUsize::new(usize::MAX),
+            page_lines: AtomicUsize::new(0),
         }
     }
 
@@ -281,15 +365,27 @@ impl Pane {
         MillerColumn {
             id: self.id,
             location: self.location.clone(),
-            entries: self
-                .order
-                .iter()
-                .filter_map(|i| self.entries.get(*i))
-                .cloned()
-                .collect(),
+            entries: self.entries.clone(),
+            shown: self.shown.clone(),
+            wanted: self.wanted.clone(),
             selection,
             width: config.views.miller_column_width,
             loading: self.loading,
+            error: self.error.clone(),
+        }
+    }
+
+    pub fn show_lines(&self, height: f32, line: f32) {
+        let lines = (height / line.max(1.0)).floor().max(0.0) as usize;
+        self.page_lines
+            .store(lines, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn layout(&self) -> ViewMode {
+        if self.view == ViewMode::Miller && self.search.is_some() {
+            ViewMode::List
+        } else {
+            self.view
         }
     }
 
@@ -321,21 +417,43 @@ impl Pane {
                     .push(self.current_column(config, self.cursor.clone()));
                 continue;
             }
-            let id = crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let id = next_id();
             let kept = old.iter().find(|c| &c.location == location);
             self.miller.push(MillerColumn {
                 id,
                 location: location.clone(),
                 entries: kept.map(|c| c.entries.clone()).unwrap_or_default(),
+                shown: kept.map(|c| c.shown.clone()).unwrap_or_default(),
+                wanted: None,
                 selection: locations[index + 1].native_path().map(Path::to_path_buf),
                 width: config.views.miller_column_width,
                 loading: kept.is_none(),
+                error: kept.and_then(|c| c.error.clone()),
             });
             requests.push((id, location.clone()));
         }
         self.miller_active = last;
         self.miller_pending = None;
-        self.miller_scroll_end = true;
+        let child = self.miller_wanted().map(Location::local);
+        if let Some(kept) = child.and_then(|child| old.iter().find(|c| c.location == child)) {
+            let id = next_id();
+            self.miller.push(MillerColumn {
+                id,
+                location: kept.location.clone(),
+                entries: kept.entries.clone(),
+                shown: kept.shown.clone(),
+                wanted: None,
+                selection: None,
+                width: kept.width,
+                loading: kept.loading,
+                error: kept.error.clone(),
+            });
+            requests.push((id, kept.location.clone()));
+        }
+        let places = |columns: &[MillerColumn]| -> Vec<Location> {
+            columns.iter().map(|c| c.location.clone()).collect()
+        };
+        self.miller_reveal |= places(&old) != places(&self.miller);
         requests
     }
 
@@ -350,7 +468,7 @@ impl Pane {
         let cursor = self.cursor.as_ref()?;
         self.entry(cursor)
             .filter(|e| e.is_dir_like())
-            .map(|e| e.path.clone())
+            .map(|e| e.path())
     }
 
     pub fn miller_child_path(&self) -> Option<PathBuf> {
@@ -367,16 +485,19 @@ impl Pane {
         self.miller.truncate(self.miller_active + 1);
         self.miller_pending = None;
         let location = Location::local(path?);
-        let id = crate::services::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = next_id();
         self.miller.push(MillerColumn {
             id,
             location: location.clone(),
-            entries: Vec::new(),
+            entries: Default::default(),
+            shown: Default::default(),
+            wanted: None,
             selection: None,
             width: config.views.miller_column_width,
             loading: true,
+            error: None,
         });
-        self.miller_scroll_end = true;
+        self.miller_reveal = true;
         Some((id, location))
     }
 
@@ -386,14 +507,17 @@ impl Pane {
         };
         self.miller_active = position;
         self.location = column.location.clone();
-        self.entries = column.entries.clone();
+        let (entries, shown) = (column.entries.clone(), column.shown.clone());
+        self.wanted = column.wanted.clone();
         self.loading = column.loading;
+        let column_error = column.error.clone();
         self.history_replace_current();
-        self.error = None;
-        self.selection.clear();
-        self.cursor = None;
-        self.anchor = None;
-        self.rebuild_rows();
+        self.error = column_error;
+        self.replace_entries(entries, shown);
+        self.clear_selection();
+        if !self.shown.follows(&self.how()) {
+            self.rebuild_rows();
+        }
     }
 
     pub fn miller_select(&mut self, position: usize, path: PathBuf) {
@@ -405,6 +529,9 @@ impl Pane {
             self.miller
                 .truncate(position + 1 + usize::from(keeps_child));
             self.miller_focus_column(position);
+        }
+        if !self.is_shown(&path) {
+            return;
         }
         if let Some(column) = self.miller.get_mut(position) {
             column.selection = Some(path.clone());
@@ -428,11 +555,11 @@ impl Pane {
             column.selection = Some(cursor);
         }
         self.miller_focus_column(target);
-        let first = self.visible_entries().next().map(|e| e.path.clone());
+        let first = self.first_path();
         if let Some(first) = first {
             self.select_only(first);
         }
-        self.miller_scroll_end = true;
+        self.miller_reveal = true;
         true
     }
 
@@ -445,33 +572,45 @@ impl Pane {
         self.miller.truncate(position + 2);
         self.miller_focus_column(position);
         let target = remembered
-            .filter(|p| self.entries.iter().any(|e| &e.path == p))
-            .or_else(|| self.visible_entries().next().map(|e| e.path.clone()));
+            .filter(|p| self.entries.position(p).is_some())
+            .or_else(|| self.first_path());
         if let Some(path) = target {
             self.select_only(path);
         }
         true
     }
 
-    pub fn miller_listed(&mut self, id: u64, mut entries: Vec<Entry>) {
-        tally_core::entry::sort_entries(&mut entries, self.sort);
+    pub fn miller_listed(&mut self, id: u64, listing: Listing, reply: Reply) {
+        let how = Arrange {
+            filter: None,
+            sort: self.sort,
+            group: GroupKey::None,
+            ranked: false,
+        };
         let Some(position) = self.miller.iter().position(|c| c.id == id) else {
             return;
         };
         let column = &mut self.miller[position];
-        column.entries = entries.clone();
+        let entries = listing.entries;
+        let shown = Arc::new(reply.shown.unwrap_or_else(|| how.apply(&entries)));
+        column.show(entries.clone(), shown.clone());
+        column.wanted = reply.wanted.clone();
         column.loading = false;
+        column.error = listing.error.clone();
         if position != self.miller_active || column.location != self.location {
             return;
         }
-        self.entries = entries;
+        self.wanted = reply.wanted;
+        self.error = listing.error;
+        self.replace_entries(entries, shown);
         self.loading = false;
-        self.rebuild_rows();
-        if self.cursor.is_none() {
-            let first = self.visible_entries().next().map(|e| e.path.clone());
-            if let Some(first) = first {
-                self.select_only(first);
-            }
+        if !self.shown.follows(&self.how()) {
+            self.rebuild_rows();
+        }
+        if self.cursor.is_none()
+            && let Some(first) = self.first_path()
+        {
+            self.select_only(first);
         }
     }
 
@@ -501,6 +640,17 @@ impl Pane {
         }
     }
 
+    fn select_way_back(&mut self, left: &Location) {
+        let (Some(here), Some(there)) = (self.location.on_disk(), left.on_disk()) else {
+            return;
+        };
+        if let Ok(rest) = there.strip_prefix(&here)
+            && let Some(first) = rest.components().next()
+        {
+            self.pending_selection = vec![here.join(first)];
+        }
+    }
+
     fn enter_location(&mut self, location: Location) {
         let keep_password = matches!(
             (&self.location, &location),
@@ -511,15 +661,17 @@ impl Pane {
         }
         self.location = location;
         self.search = None;
-        self.search_backup = None;
+        self.stepping = None;
+        discard(self.search_backup.take());
         self.thumbnails.clear();
-        self.entries.clear();
-        self.rows.clear();
-        self.order.clear();
+        self.wanted = None;
+        self.empty_entries();
         self.clear_selection();
         self.pending_selection.clear();
+        self.renamed.clear();
         self.folder_sizes.clear();
         self.filter = None;
+        self.query.clear();
         self.loading = true;
     }
 
@@ -549,161 +701,537 @@ impl Pane {
         }
     }
 
-    pub fn apply_listing(&mut self, listing: Listing, config: &Config) {
+    fn leads_back_to(&self, location: &Location) -> bool {
+        self.stepping.as_ref().is_some_and(|Stepping { forward }| {
+            let left = if *forward {
+                self.history_index.checked_sub(1)
+            } else {
+                Some(self.history_index + 1)
+            };
+            left.and_then(|at| self.history.get(at)) == Some(location)
+        })
+    }
+
+    fn drop_missing_stop(&mut self) -> Option<bool> {
+        let Stepping { forward } = self.stepping.take()?;
+        if self.history.len() < 2 {
+            return None;
+        }
+        self.history.remove(self.history_index);
+        if forward {
+            self.history_index -= 1;
+        }
+        self.location = self.history[self.history_index].clone();
+        Some(forward)
+    }
+
+    pub fn opening(&self) -> bool {
+        self.loading && self.shown.rows.is_empty()
+    }
+
+    pub fn sorting(&self) -> Option<Sort> {
+        let Some(search) = &self.search else {
+            return Some(self.sort);
+        };
+        search.sort.map(|(key, descending)| Sort {
+            key,
+            descending,
+            ..self.sort
+        })
+    }
+
+    pub fn shows_location(&self) -> bool {
+        self.search.is_some() || self.location.is_recent() || self.location.is_trash()
+    }
+
+    pub fn sorted_by(&self, key: SortKey) -> bool {
+        self.sorting().is_some_and(|sort| sort.key == key)
+    }
+
+    pub fn how(&self) -> Arrange {
+        let (filter, group) = match self.search {
+            Some(_) => (None, GroupKey::None),
+            None => (self.filter.clone(), self.group),
+        };
+        Arrange {
+            filter,
+            sort: self.sorting().unwrap_or(self.sort),
+            group,
+            ranked: self.sorting().is_none(),
+        }
+    }
+
+    fn replace_entries(&mut self, entries: Arc<Entries>, shown: Arc<Arrangement>) {
+        discard(std::mem::replace(&mut self.entries, entries));
+        discard(std::mem::replace(&mut self.shown, shown));
+        self.stale = false;
+        self.arranging = None;
+        self.settling = None;
+    }
+
+    pub fn empty_entries(&mut self) {
+        self.replace_entries(Default::default(), Default::default());
+    }
+
+    pub fn shows_file(&self, path: &Path, stamp: (u64, Option<std::time::SystemTime>)) -> bool {
+        let columns = self.miller.iter().map(|column| &column.entries);
+        std::iter::once(&self.entries)
+            .chain(columns)
+            .filter_map(|entries| entries.find(path))
+            .any(|entry| (entry.size, entry.modified) == stamp)
+    }
+
+    fn carry_known(&mut self, entries: &Entries) {
+        let stamp = |e: &Entry| (e.dev, e.inode, e.size, e.modified);
+        let previous = self.entries.clone();
+        let same = |path: &Path| match (previous.find(path), entries.find(path)) {
+            (Some(old), Some(new)) => stamp(old) == stamp(new),
+            _ => false,
+        };
+        let (active, columns) = (self.miller_active, &self.miller);
+        let beside = |path: &Path| {
+            let mut others = columns.iter().enumerate().filter(|(at, _)| *at != active);
+            others.any(|(_, column)| column.entries.find(path).is_some())
+        };
+        self.thumbnails
+            .retain(|path, shown| shown && (same(path) || beside(path)));
+        self.folder_sizes.retain(|path, _| same(path));
+        for (path, found) in &self.folder_sizes {
+            if let Some(entry) = entries.find(path) {
+                entry.set_folder(*found);
+            }
+        }
+    }
+
+    pub fn apply_listing(&mut self, listing: Listing, reply: Reply, config: &Config) {
         if listing.location != self.location {
             let id = self.id;
-            if let Some(column) = self
+            if self
                 .miller
-                .iter_mut()
-                .find(|c| c.id == id && c.location == listing.location)
+                .iter()
+                .any(|c| c.id == id && c.location == listing.location)
             {
-                let mut entries = listing.entries;
-                tally_core::entry::sort_entries(&mut entries, self.sort);
-                column.entries = entries;
-                column.loading = false;
+                self.miller_listed(id, listing, reply);
             }
             return;
         }
+        let fresh = self.opening();
+        let (followed, neighbour) = if fresh {
+            (Vec::new(), None)
+        } else {
+            (
+                self.follow_renamed(&listing.entries),
+                self.neighbour(&listing.entries),
+            )
+        };
         self.loading = false;
+        self.stepping = None;
         self.error = listing.error.clone();
-        let mut entries = listing.entries;
-        if !self.thumbnails.is_empty() || !self.folder_sizes.is_empty() {
-            let stamp = |e: &Entry| (e.dev, e.inode, e.size, e.modified);
-            let previous: HashMap<_, _> = self
-                .entries
-                .iter()
-                .filter(|e| {
-                    self.thumbnails.contains_key(&e.path) || self.folder_sizes.contains_key(&e.path)
-                })
-                .map(|e| (&e.path, stamp(e)))
-                .collect();
-            let mut images = std::mem::take(&mut self.thumbnails);
-            let mut sizes = std::mem::take(&mut self.folder_sizes);
-            for entry in &mut entries {
-                if previous.get(&entry.path) != Some(&stamp(entry)) {
-                    continue;
-                }
-                if let Some(Some(image)) = images.remove(&entry.path) {
-                    self.thumbnails.insert(entry.path.clone(), Some(image));
-                }
-                if let Some(counts) = sizes.remove(&entry.path) {
-                    (entry.folder_size, entry.folder_items) = counts;
-                    self.folder_sizes.insert(entry.path.clone(), counts);
-                }
+        self.carry_known(&listing.entries);
+        self.wanted = reply.wanted;
+        match reply.shown {
+            Some(shown) => self.replace_entries(listing.entries, Arc::new(shown)),
+            None => {
+                self.replace_entries(listing.entries, Default::default());
+                self.rebuild_rows();
             }
         }
-        self.entries = entries;
+        if !self.shown.follows(&self.how()) {
+            self.rebuild_rows();
+        } else if self.sorts_by_size() && !self.folder_sizes.is_empty() {
+            self.reorder();
+        }
         self.retain_listing_selection();
+        for path in &followed {
+            self.selection.insert(path.clone());
+        }
+        if self.cursor.is_none() {
+            self.cursor = followed.into_iter().next().or(neighbour);
+            self.anchor = self.cursor.clone();
+        }
         if !self.pending_selection.is_empty() {
-            self.selection = self
+            let mut wanted = Selection::on(&self.entries);
+            let found: Vec<usize> = self
                 .pending_selection
                 .iter()
-                .filter(|p| self.entries.iter().any(|e| &e.path == *p))
-                .cloned()
+                .filter_map(|path| self.entries.position(path))
                 .collect();
+            found.iter().for_each(|i| wanted.mark(*i));
+            self.selection = wanted;
             self.cursor = self
                 .pending_selection
                 .first()
-                .filter(|p| self.entries.iter().any(|e| &e.path == *p))
+                .filter(|p| self.entries.position(p).is_some())
                 .cloned();
             self.anchor = self.cursor.clone();
             self.pending_selection.clear();
         }
-        self.rebuild_rows();
-        if self.cursor.is_none() {
-            let first = self.visible_entries().next().map(|e| e.path.clone());
-            self.cursor = first;
+        if self.auto_select && fresh {
+            if self.cursor.is_none() {
+                self.cursor = self.first_path();
+            }
+            if self.selection.is_empty()
+                && let Some(cursor) = self.cursor.clone()
+            {
+                self.selection.insert(cursor);
+            }
         }
-        if self.selection.is_empty()
-            && let Some(cursor) = self.cursor.clone()
-        {
-            self.selection.insert(cursor);
-        }
+        self.retain_shown();
         if self.view == ViewMode::Miller {
             let column = self.current_column(config, self.cursor.clone());
             match self.miller.get_mut(self.miller_active) {
                 Some(slot) if slot.location == self.location => {
-                    slot.entries = column.entries;
                     slot.loading = false;
                     slot.selection = column.selection;
+                    slot.wanted = column.wanted;
                 }
                 _ => {
                     self.miller = vec![column];
                     self.miller_active = 0;
                 }
             }
+            self.sync_column();
         }
-        self.request_sizes(config);
     }
 
-    pub fn rebuild_rows(&mut self) {
-        if self.search.is_some() {
-            self.order = (0..self.entries.len()).collect();
-            self.rows = self.order.iter().copied().map(Row::Entry).collect();
-            return;
+    pub fn show_found(&mut self, entries: Arc<Entries>, shown: Arrangement) {
+        self.replace_entries(entries, Arc::new(shown));
+        if self.sorting().is_some() {
+            self.rebuild_rows();
         }
-        let mut indices: Vec<usize> = (0..self.entries.len()).collect();
-        if let Some(filter) = &self.filter {
-            let needle = filter.to_lowercase();
-            indices.retain(|&i| self.entries[i].name.to_lowercase().contains(&needle));
+        if self.mark_kept() {
+            return self.retain_shown();
         }
-        let sort = self.sort;
-        indices
-            .sort_by(|&a, &b| tally_core::entry::compare(&self.entries[a], &self.entries[b], sort));
-        self.order = indices.clone();
-        self.rows.clear();
-        if self.group == GroupKey::None {
-            self.rows.extend(indices.into_iter().map(Row::Entry));
-        } else {
-            let ordered: Vec<Entry> = indices.iter().map(|&i| self.entries[i].clone()).collect();
-            let groups =
-                tally_core::entry::group_entries(&ordered, self.group, chrono::Local::now());
-            for group in groups {
-                if group.indices.is_empty() {
-                    continue;
-                }
-                self.rows.push(Row::Group(group.label));
-                for i in group.indices {
-                    self.rows.push(Row::Entry(indices[i]));
-                }
+        self.keep_a_cursor();
+        self.retain_shown();
+    }
+
+    pub fn search_ended(&mut self) {
+        let waiting = self.mark_kept();
+        let nearby = self
+            .search
+            .as_mut()
+            .and_then(|search| search.kept.take())
+            .map(|kept| kept.nearby)
+            .unwrap_or_default();
+        if waiting && self.selection.is_empty() && self.cursor.is_none() {
+            let near = nearby
+                .into_iter()
+                .find(|path| self.entries.position(path).is_some());
+            if let Some(near) = near {
+                self.select_only(near);
+            }
+            self.keep_a_cursor();
+        }
+    }
+
+    pub fn keep_for_search(&mut self, moved: &[(PathBuf, PathBuf)]) -> Kept {
+        let now = |path: &Path| {
+            moved
+                .iter()
+                .find_map(|(from, to)| {
+                    let rest = path.strip_prefix(from).ok()?;
+                    Some(if rest.as_os_str().is_empty() {
+                        to.clone()
+                    } else {
+                        to.join(rest)
+                    })
+                })
+                .unwrap_or_else(|| path.to_path_buf())
+        };
+        let marked = self.marked();
+        let earlier = self
+            .search
+            .as_mut()
+            .and_then(|search| search.kept.take())
+            .filter(|kept| kept.marked == marked);
+        let (selected, cursor, nearby) = match earlier {
+            Some(kept) => (kept.selected, kept.cursor, kept.nearby),
+            None => (
+                self.selection.iter().collect(),
+                self.cursor.clone(),
+                self.nearby().collect(),
+            ),
+        };
+        Kept {
+            selected: selected.iter().map(|path| now(path)).collect(),
+            cursor: cursor.as_deref().map(now),
+            nearby,
+            marked: (0, None),
+        }
+    }
+
+    fn marked(&self) -> (usize, Option<PathBuf>) {
+        (self.selection.len(), self.cursor.clone())
+    }
+
+    fn mark_kept(&mut self) -> bool {
+        let marked = self.marked();
+        let Some(search) = &mut self.search else {
+            return false;
+        };
+        let Some(mut kept) = search.kept.take_if(|kept| kept.marked == marked) else {
+            search.kept = None;
+            return false;
+        };
+        let mut wanted = Selection::on(&self.entries);
+        for place in kept
+            .selected
+            .iter()
+            .filter_map(|path| self.entries.position(path))
+        {
+            wanted.mark(place);
+        }
+        self.selection = wanted;
+        self.cursor = kept
+            .cursor
+            .clone()
+            .filter(|path| self.entries.position(path).is_some());
+        self.anchor = self.cursor.clone();
+        kept.marked = self.marked();
+        if let Some(search) = &mut self.search {
+            search.kept = Some(kept);
+        }
+        true
+    }
+
+    fn keep_a_cursor(&mut self) {
+        if self
+            .cursor
+            .as_ref()
+            .is_none_or(|cursor| self.entries.position(cursor).is_none())
+        {
+            match self.first_path() {
+                Some(first) => self.select_only(first),
+                None => self.clear_selection(),
             }
         }
     }
 
+    fn sync_column(&mut self) {
+        if self.view == ViewMode::Miller
+            && let Some(slot) = self.miller.get_mut(self.miller_active)
+            && slot.location == self.location
+        {
+            slot.show(self.entries.clone(), self.shown.clone());
+        }
+    }
+
+    pub fn filling(&self) -> bool {
+        self.wanted.is_some() && !(self.entries.detailed() && self.entries.typed())
+    }
+
+    fn can_arrange(&self) -> bool {
+        !self.filling() || self.how().ready(&self.entries)
+    }
+
+    pub fn rebuild_rows(&mut self) {
+        let uncovered = self.shown.covers() != self.entries.len();
+        if uncovered || (self.entries.len() <= IN_PLACE && self.can_arrange()) {
+            let shown = self.how().apply(&self.entries);
+            self.show(shown);
+        } else {
+            self.stale = true;
+            self.arranging = None;
+        }
+    }
+
+    pub fn locked(&self) -> bool {
+        self.location.is_archive()
+            && self
+                .error
+                .as_ref()
+                .is_some_and(|error| error.to_ascii_lowercase().contains("password"))
+    }
+
+    pub fn sorts_by_size(&self) -> bool {
+        self.sorted_by(SortKey::Size) || self.sorted_by(SortKey::Items)
+    }
+
+    pub fn reorder_when_needed(&mut self) {
+        if self.stale {
+            self.reorder();
+        }
+    }
+
+    pub fn reorder(&mut self) {
+        if self.entries.len() <= IN_PLACE {
+            self.rebuild_rows();
+        } else {
+            self.stale = true;
+        }
+    }
+
+    fn show(&mut self, shown: Arrangement) {
+        discard(std::mem::replace(&mut self.shown, Arc::new(shown)));
+        self.stale = false;
+        self.arranging = None;
+        self.retain_shown();
+        self.sync_column();
+    }
+
+    pub fn is_shown(&self, path: &Path) -> bool {
+        self.entries
+            .position(path)
+            .is_some_and(|index| self.shown.row_of(index).is_some())
+    }
+
+    pub fn retain_shown(&mut self) {
+        if self.selection.len() <= IN_PLACE {
+            self.selection.rebase(&self.entries);
+            self.selection.drop_missing();
+        }
+        if self.selection.based_on(&self.entries) {
+            let hidden: Vec<usize> = self
+                .selection
+                .indices()
+                .filter(|&index| self.shown.row_of(index).is_none())
+                .collect();
+            hidden
+                .into_iter()
+                .for_each(|index| self.selection.unmark(index));
+        }
+        if self
+            .cursor
+            .as_ref()
+            .is_some_and(|path| !self.is_shown(path))
+        {
+            self.cursor = self
+                .selection
+                .indices()
+                .min_by_key(|&index| self.shown.row_of(index))
+                .map(|index| self.entries[index].path())
+                .or_else(|| self.first_path());
+            self.anchor = self.cursor.clone();
+            if self.selection.is_empty()
+                && let Some(cursor) = self.cursor.clone()
+            {
+                self.selection.insert(cursor);
+            }
+        } else if self
+            .anchor
+            .as_ref()
+            .is_some_and(|path| !self.is_shown(path))
+        {
+            self.anchor = self.cursor.clone();
+        }
+    }
+
+    #[cfg(test)]
     pub fn visible_entries(&self) -> impl Iterator<Item = &Entry> {
-        self.rows.iter().filter_map(|row| match row {
+        self.shown.rows.iter().filter_map(|row| match row {
             Row::Entry(i) => self.entries.get(*i),
             Row::Group(_) => None,
         })
     }
 
-    pub fn scroll_key_for(&self) -> String {
-        format!("{}-{}", self.scroll_key, self.generation)
+    pub fn nth_visible(&self, nth: usize) -> Option<usize> {
+        match self.shown.rows.get(self.shown.nth_entry_row(nth)?)? {
+            Row::Entry(i) => Some(*i),
+            Row::Group(_) => None,
+        }
     }
 
-    pub fn entry(&self, path: &PathBuf) -> Option<&Entry> {
-        self.entries.iter().find(|e| &e.path == path)
+    pub fn visible_place(&self, path: &Path) -> Option<usize> {
+        let row = self.shown.row_of(self.entries.position(path)?)?;
+        Some(row - self.shown.headers_before(row))
+    }
+
+    pub fn first_path(&self) -> Option<PathBuf> {
+        let first = self.nth_visible(0)?;
+        self.entries.get(first).map(|e| e.path())
+    }
+
+    pub fn scroll_key_for(&self) -> String {
+        format!("{}-{}", self.scroll_key, self.visit)
+    }
+
+    pub fn entry(&self, path: &Path) -> Option<&Entry> {
+        self.entries.find(path)
+    }
+
+    pub fn is_selected(&self, index: usize) -> bool {
+        if self.selection.based_on(&self.entries) {
+            self.selection.has(index)
+        } else {
+            self.entries
+                .get(index)
+                .is_some_and(|entry| self.selection.contains(entry.path()))
+        }
     }
 
     pub fn selected_entries(&self) -> Vec<&Entry> {
-        self.entries
-            .iter()
-            .filter(|e| self.selection.contains(&e.path))
-            .collect()
+        if self.selection.based_on(&self.entries) {
+            self.selection
+                .indices()
+                .filter_map(|i| self.entries.get(i))
+                .collect()
+        } else {
+            self.selection
+                .iter()
+                .filter_map(|path| self.entries.find(&path))
+                .collect()
+        }
+    }
+
+    pub fn selected_totals(&self) -> Totals {
+        let key = (
+            self.selection.revision(),
+            Arc::as_ptr(&self.entries) as usize,
+            self.filling(),
+            self.folder_sizes.len(),
+        );
+        let mut known = self.totals.lock();
+        if let Some((held, totals)) = *known
+            && held == key
+            && self.selection.len() > IN_PLACE
+        {
+            return totals;
+        }
+        let mut totals = Totals::default();
+        for entry in self.selected_entries() {
+            totals.count += 1;
+            totals.folders += usize::from(entry.is_dir_like());
+            totals.unmeasured += usize::from(self.unmeasured(entry));
+            totals.partial |=
+                entry.is_dir_like() && (entry.folder_size().is_none() || entry.folder().partial);
+            totals.size += entry.measured_size();
+        }
+        *known = Some((key, totals));
+        totals
+    }
+
+    fn unmeasured(&self, entry: &Entry) -> bool {
+        if !entry.is_dir_like() || entry.folder_size().is_some() {
+            return false;
+        }
+        let path = entry.path();
+        path.is_absolute() && !self.folder_sizes.contains_key(&path)
     }
 
     pub fn cursor_entry(&self) -> Option<&Entry> {
         self.cursor.as_ref().and_then(|p| self.entry(p))
     }
 
+    pub(crate) fn drop_selection(&mut self) {
+        let previous = std::mem::replace(&mut self.selection, Selection::on(&self.entries));
+        if previous.len() > IN_PLACE {
+            discard(previous);
+        }
+    }
+
     pub fn select_only(&mut self, path: PathBuf) {
-        self.selection.clear();
+        self.drop_selection();
         self.selection.insert(path.clone());
         self.cursor = Some(path.clone());
         self.anchor = Some(path);
     }
 
     pub fn toggle_select(&mut self, path: PathBuf) {
+        if self.single && !self.selection.contains(&path) {
+            return self.select_only(path);
+        }
+        self.selection.rebase(&self.entries);
         if self.selection.contains(&path) {
             self.selection.remove(&path);
         } else {
@@ -714,44 +1242,49 @@ impl Pane {
     }
 
     pub fn select_range_to(&mut self, path: PathBuf) {
+        if self.single {
+            return self.select_only(path);
+        }
         let Some(anchor) = self.anchor.as_ref().or(self.cursor.as_ref()) else {
             self.select_only(path);
             return;
         };
-        let position = |target: &PathBuf| {
-            self.rows
-                .iter()
-                .position(|row| matches!(row, Row::Entry(i) if &self.entries[*i].path == target))
-        };
-        let Some(a) = position(anchor) else {
+        let row_of = |target: &Path| self.shown.row_of(self.entries.position(target)?);
+        let Some(a) = row_of(anchor) else {
             self.select_only(path);
             return;
         };
-        let Some(b) = position(&path) else {
+        let Some(b) = row_of(&path) else {
             return;
         };
-        for row in &self.rows[a.min(b)..=a.max(b)] {
-            if let Row::Entry(i) = row
-                && let Some(entry) = self.entries.get(*i)
-            {
-                self.selection.insert(entry.path.clone());
+        self.selection.rebase(&self.entries);
+        for row in &self.shown.rows[a.min(b)..=a.max(b)] {
+            if let Row::Entry(i) = row {
+                self.selection.mark(*i);
             }
         }
         self.cursor = Some(path);
     }
 
     pub fn move_cursor(&mut self, delta: isize, how: CursorMove) {
+        let last = self.shown.order.len().saturating_sub(1);
         let current = self
             .cursor
             .as_ref()
-            .and_then(|path| self.visible_entries().position(|entry| &entry.path == path))
-            .unwrap_or(0);
-        let next = current.saturating_add_signed(delta);
+            .and_then(|path| self.visible_place(path));
+        let next = match current {
+            Some(current) => current.saturating_add_signed(delta).min(last),
+            None if delta >= isize::MAX / 4 => last,
+            None => 0,
+        };
+        self.move_cursor_to(next, how);
+    }
+
+    pub fn move_cursor_to(&mut self, place: usize, how: CursorMove) {
+        let last = self.shown.order.len().saturating_sub(1);
         let Some(path) = self
-            .visible_entries()
-            .take(next.saturating_add(1))
-            .last()
-            .map(|entry| entry.path.clone())
+            .nth_visible(place.min(last))
+            .map(|i| self.entries[i].path())
         else {
             return;
         };
@@ -775,10 +1308,16 @@ impl Pane {
     }
 
     pub fn select_all(&mut self) {
-        self.selection = self.visible_entries().map(|e| e.path.clone()).collect();
+        if self.single {
+            return;
+        }
+        let mut every = Selection::on(&self.entries);
+        for &i in &self.shown.order {
+            every.mark(i);
+        }
+        self.selection = every;
         if self.cursor.is_none() {
-            let first = self.visible_entries().next().map(|e| e.path.clone());
-            self.cursor = first;
+            self.cursor = self.first_path();
         }
         if self.selection.is_empty()
             && let Some(cursor) = self.cursor.clone()
@@ -788,11 +1327,21 @@ impl Pane {
     }
 
     pub fn invert_selection(&mut self) {
-        let all: Vec<PathBuf> = self.visible_entries().map(|e| e.path.clone()).collect();
-        self.selection = all
-            .into_iter()
-            .filter(|p| !self.selection.contains(p))
-            .collect();
+        if self.single {
+            return;
+        }
+        self.selection.rebase(&self.entries);
+        let mut inverted = Selection::on(&self.entries);
+        let mut first = None;
+        for row in &self.shown.rows {
+            if let Row::Entry(i) = row
+                && !self.selection.has(*i)
+            {
+                first = first.or(Some(*i));
+                inverted.mark(*i);
+            }
+        }
+        self.selection = inverted;
         if self.selection.is_empty() {
             self.cursor = None;
             self.anchor = None;
@@ -801,23 +1350,62 @@ impl Pane {
             .as_ref()
             .is_none_or(|c| !self.selection.contains(c))
         {
-            self.cursor = self.selection.iter().next().cloned();
+            self.cursor = first.map(|i| self.entries[i].path());
             self.anchor = self.cursor.clone();
         }
     }
 
-    fn retain_listing_selection(&mut self) {
-        let paths = (self.selection.len() > 1).then(|| {
-            self.entries
-                .iter()
-                .map(|entry| &entry.path)
-                .collect::<HashSet<_>>()
+    fn follow_renamed(&mut self, entries: &Entries) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut waiting = std::mem::take(&mut self.renamed);
+        waiting.retain_mut(|renamed| {
+            if entries.find(&renamed.from).is_some() {
+                return true;
+            }
+            renamed.lost |= self.selection.contains(&renamed.from);
+            let wanted = renamed.lost
+                && (self.selection.is_empty() || self.selection.contains(&renamed.from));
+            if entries.find(&renamed.to).is_none() {
+                return true;
+            }
+            if wanted {
+                found.push(renamed.to.clone());
+            }
+            false
         });
-        let present = |path: &PathBuf| match &paths {
-            Some(paths) => paths.contains(path),
-            None => self.entries.iter().any(|entry| &entry.path == path),
-        };
-        self.selection.retain(present);
+        self.renamed = waiting;
+        found
+    }
+
+    fn neighbour(&self, entries: &Entries) -> Option<PathBuf> {
+        if entries.find(self.cursor.as_ref()?).is_some() {
+            return None;
+        }
+        self.nearby().find(|path| entries.find(path).is_some())
+    }
+
+    fn nearby(&self) -> impl Iterator<Item = PathBuf> {
+        let place = self
+            .cursor
+            .as_ref()
+            .and_then(|cursor| self.visible_place(cursor));
+        place
+            .into_iter()
+            .flat_map(|place| {
+                let after = place + 1..(place + 1 + NEIGHBOUR_REACH).min(self.shown.order.len());
+                let before = (place.saturating_sub(NEIGHBOUR_REACH)..place).rev();
+                after.chain(before)
+            })
+            .filter_map(|place| self.entries.get(self.nth_visible(place)?))
+            .map(Entry::path)
+    }
+
+    fn retain_listing_selection(&mut self) {
+        if self.selection.len() <= IN_PLACE {
+            self.selection.rebase(&self.entries);
+            self.selection.drop_missing();
+        }
+        let present = |path: &PathBuf| self.entries.position(path).is_some();
         if self.cursor.as_ref().is_some_and(|p| !present(p)) {
             self.cursor = None;
         }
@@ -828,28 +1416,20 @@ impl Pane {
 
     pub fn clear_search_state(&mut self) {
         self.search = None;
-        if let Some(entries) = self.search_backup.take() {
-            self.entries = entries;
+        if let Some((entries, shown)) = self.search_backup.take() {
+            self.replace_entries(entries, shown);
             self.retain_listing_selection();
         }
-        self.rebuild_rows();
+        if !self.shown.follows(&self.how()) {
+            self.rebuild_rows();
+        }
+        self.retain_shown();
     }
 
     pub fn clear_selection(&mut self) {
-        self.selection.clear();
+        self.drop_selection();
         self.cursor = None;
         self.anchor = None;
-    }
-
-    pub fn request_sizes(&mut self, config: &Config) {
-        if !config.views.calculate_folder_sizes {
-            return;
-        }
-        for entry in &self.entries {
-            if entry.is_dir_like() && !self.sizes_requested.contains(&entry.path) {
-                self.sizes_requested.insert(entry.path.clone());
-            }
-        }
     }
 
     pub fn view_folder_state(&self, config: &Config) -> FolderView {
@@ -868,6 +1448,19 @@ impl Pane {
     }
 }
 
+fn list_options(
+    config: &Config,
+    show_hidden: bool,
+    archive_password: Option<String>,
+) -> ListOptions {
+    ListOptions {
+        show_hidden,
+        show_backups: config.views.show_backups,
+        follow_links: config.advanced.follow_symlinks,
+        archive_password,
+    }
+}
+
 fn split_pane(source: &Pane, id: u64, config: &Config) -> Pane {
     let mut pane = Pane::new(id, source.location.clone(), config);
     pane.view = source.view;
@@ -875,11 +1468,12 @@ fn split_pane(source: &Pane, id: u64, config: &Config) -> Pane {
     pane.group = source.group;
     pane.show_hidden = source.show_hidden;
     pane.archive_password = source.archive_password.clone();
-    pane.selection.clear();
+    pane.clear_selection();
     pane
 }
 
 pub struct Tab {
+    pub id: u64,
     pub panes: Vec<Pane>,
     pub active: usize,
     pub split_ratio: f32,
@@ -888,6 +1482,7 @@ pub struct Tab {
 impl Tab {
     pub fn new(pane: Pane) -> Tab {
         Tab {
+            id: crate::services::next_id(),
             panes: vec![pane],
             active: 0,
             split_ratio: 0.5,
@@ -902,6 +1497,7 @@ impl Tab {
             .map(|(index, pane)| pane.detached(window * 16 + index as u64 + 1))
             .collect();
         Tab {
+            id: crate::services::next_id(),
             active: self.active.min(panes.len().saturating_sub(1)),
             panes,
             split_ratio: self.split_ratio,
@@ -922,17 +1518,48 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leaving {
+    Stopping { since: std::time::Instant },
+    Background,
+}
+
+pub struct Renamed {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub lost: bool,
+}
+
+impl Renamed {
+    pub fn new(from: PathBuf, to: PathBuf) -> Self {
+        Self {
+            from,
+            to,
+            lost: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum RenameProblem {
+    Find(String),
+    Replace(String),
+}
+
 pub enum Dialog {
+    Quit,
     ReplaceSave(Vec<PathBuf>),
     BatchRename {
         find: TextEdit,
         replace: TextEdit,
         regex: bool,
         keep_ext: bool,
+        problem: Option<RenameProblem>,
     },
     ConfirmDelete {
         targets: Vec<tally_core::operations::DeleteTarget>,
         in_trash: bool,
+        no_trash: bool,
     },
     EmptyTrash {
         targets: Vec<tally_core::operations::DeleteTarget>,
@@ -941,7 +1568,11 @@ pub enum Dialog {
     Properties {
         entry: Entry,
         info: Option<MediaInfo>,
+        measured: bool,
     },
+    SelectionProperties,
+    RestoreItem(Box<Entry>),
+    ClearRecent,
     Conflict {
         conflict: Conflict,
         apply_to_all: bool,
@@ -949,6 +1580,7 @@ pub enum Dialog {
     Password {
         action: PendingArchive,
         edit: TextEdit,
+        wrong: bool,
     },
     RemoteAuth {
         id: u64,
@@ -987,8 +1619,15 @@ pub enum Dialog {
     OpenWith {
         paths: Vec<PathBuf>,
     },
-    Scripts {
+    PluginInput {
+        plugin_id: String,
+        action_id: String,
+        input: tally_core::plugins::InputDef,
+        edit: TextEdit,
         paths: Vec<PathBuf>,
+        folder: Option<PathBuf>,
+        surface: tally_core::plugins::MenuSurface,
+        error: Option<String>,
     },
     Drop {
         paths: Vec<PathBuf>,
@@ -999,18 +1638,58 @@ pub enum Dialog {
         copy_state: rune_kit::CopyButtonState,
         copy_error: Option<String>,
     },
+    LocalSendPin {
+        peer: tally_core::nearby::localsend::LocalSendPeer,
+        paths: Vec<PathBuf>,
+        edit: TextEdit,
+        wrong: bool,
+    },
+    IncomingTransfer {
+        offer: Box<tally_core::nearby::localsend::IncomingOffer>,
+        dest: TextEdit,
+    },
+    ConnectServer(Box<crate::nearby::ConnectForm>),
+    SendFilesTo(Box<crate::nearby::SendFilesDialog>),
 }
 
 pub enum PendingArchive {
     Extract {
         archive: PathBuf,
         members: Option<Vec<String>>,
+        named: Vec<(String, String)>,
         dest: PathBuf,
     },
     Browse {
         pane: u64,
         source: PathBuf,
     },
+    Open {
+        location: tally_core::location::ArchiveLocation,
+        name: String,
+    },
+    Continue {
+        record: PathBuf,
+        archive: PathBuf,
+    },
+}
+
+impl PendingArchive {
+    pub fn archive(&self) -> &Path {
+        match self {
+            Self::Extract { archive, .. } | Self::Continue { archive, .. } => archive,
+            Self::Browse { source, .. } => source,
+            Self::Open { location, .. } => &location.source,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Playhead {
+    pub at: u64,
+    pub playing: bool,
+    pub loading: bool,
+    pub failed: bool,
+    pub late: bool,
 }
 
 pub struct Glance {
@@ -1019,12 +1698,39 @@ pub struct Glance {
     pub zoom: ImageZoom,
     pub content: GlanceContent,
     pub player: Option<Player>,
+    pub playhead: Playhead,
+    pub member: Option<PathBuf>,
+    pub opened: std::time::Instant,
+    pub settled: bool,
+    pub ahead: crate::glance::Ahead,
+}
+
+impl Glance {
+    pub fn new(entry: Entry, index: usize, ahead: crate::glance::Ahead) -> Self {
+        Self {
+            entry,
+            index,
+            zoom: ImageZoom::new(),
+            content: GlanceContent::Loading,
+            player: None,
+            playhead: Default::default(),
+            member: None,
+            opened: std::time::Instant::now(),
+            settled: false,
+            ahead,
+        }
+    }
+
+    pub fn listed_path(&self) -> PathBuf {
+        self.member.clone().unwrap_or_else(|| self.entry.path())
+    }
 }
 
 pub enum GlanceContent {
     Loading,
     Image { image: Image },
-    Text(String),
+    Text { content: rune::TextStr, cut: bool },
+    Table(crate::table::Table),
     Video,
     Error(String),
 }
@@ -1033,6 +1739,7 @@ pub struct ToastState {
     pub title: String,
     pub detail: Option<String>,
     pub error: Option<crate::diagnostics::ErrorReport>,
+    pub again: Option<(u64, tally_core::task::Retry)>,
 }
 
 #[derive(Default)]
@@ -1078,17 +1785,18 @@ impl ChooserFilter {
             || self
                 .globs
                 .iter()
-                .any(|g| g.is_match(std::path::Path::new(&entry.raw_name)))
-            || entry.mime.as_deref().is_some_and(|m| {
-                self.types
-                    .iter()
-                    .any(|t| tally_core::xdg::matches_mime(m, t))
-            })
+                .any(|g| g.is_match(std::path::Path::new(entry.raw_name())))
+            || (!self.types.is_empty()
+                && entry.mime().is_some_and(|m| {
+                    self.types
+                        .iter()
+                        .any(|t| tally_core::xdg::matches_mime(m, t))
+                }))
     }
 }
 
 pub struct ChooserState {
-    pub filter: ChooserFilter,
+    pub filter: Arc<ChooserFilter>,
     pub open_select: Option<usize>,
     pub request: PortalRequest,
     pub reply: Sender<PortalResponse>,
@@ -1104,6 +1812,8 @@ pub enum SaveNameError {
     Reserved,
     TooLong,
     Folder,
+    ReadOnlyFolder,
+    ReadOnlyFile,
 }
 
 impl SaveNameError {
@@ -1115,6 +1825,8 @@ impl SaveNameError {
             SaveNameError::Reserved => "“.” and “..” can’t be used as file names",
             SaveNameError::TooLong => "This name is too long for this folder",
             SaveNameError::Folder => "A folder already has this name",
+            SaveNameError::ReadOnlyFolder => "You can’t save in this folder",
+            SaveNameError::ReadOnlyFile => "You can’t replace this file",
         }
     }
 }
@@ -1131,6 +1843,35 @@ pub enum SaveStep {
     Refuse(String, SaveNameError),
     Confirm(Vec<PathBuf>),
     Accept(Vec<PathBuf>),
+}
+
+#[derive(Debug)]
+pub enum SavePlan {
+    Step(SaveStep),
+    Invalid(SaveNameError),
+}
+
+pub fn plan_save(
+    dir: &Path,
+    files: &[String],
+    typed: &str,
+    confirmed: Option<&[PathBuf]>,
+) -> SavePlan {
+    if !files.is_empty() {
+        return SavePlan::Step(save_files_step(dir, files, confirmed));
+    }
+    match save_target(dir, typed) {
+        Err(error) => SavePlan::Invalid(error),
+        Ok(SaveTarget::New(path)) => SavePlan::Step(SaveStep::Accept(vec![path])),
+        Ok(SaveTarget::Replace(path)) => {
+            let paths = vec![path];
+            SavePlan::Step(if confirmed == Some(paths.as_slice()) {
+                SaveStep::Accept(paths)
+            } else {
+                SaveStep::Confirm(paths)
+            })
+        }
+    }
 }
 
 fn save_files_step(dir: &Path, names: &[String], confirmed: Option<&[PathBuf]>) -> SaveStep {
@@ -1158,7 +1899,7 @@ pub fn name_max(dir: &Path) -> usize {
         .ok()
         .and_then(|s| usize::try_from(s.f_namemax).ok())
         .filter(|&n| n > 0)
-        .unwrap_or(FALLBACK_NAME_MAX)
+        .unwrap_or(tally_core::operations::NAME_MAX_BYTES)
 }
 
 pub fn save_name_error(dir: &Path, name: &str) -> Option<SaveNameError> {
@@ -1189,11 +1930,20 @@ fn save_path(dir: &Path, name: &str) -> Result<SaveTarget, SaveNameError> {
     if path.is_dir() {
         return Err(SaveNameError::Folder);
     }
-    Ok(if path.symlink_metadata().is_ok() {
-        SaveTarget::Replace(path)
+    let access = rustix::fs::Access::WRITE_OK;
+    let writable = |path: &Path| rustix::fs::access(path, access).is_ok();
+    if path.symlink_metadata().is_err() {
+        return if writable(dir) {
+            Ok(SaveTarget::New(path))
+        } else {
+            Err(SaveNameError::ReadOnlyFolder)
+        };
+    }
+    if writable(dir) || writable(&path) {
+        Ok(SaveTarget::Replace(path))
     } else {
-        SaveTarget::New(path)
-    })
+        Err(SaveNameError::ReadOnlyFile)
+    }
 }
 
 pub fn mnemonic_label(label: &str) -> String {
@@ -1210,26 +1960,21 @@ pub fn mnemonic_label(label: &str) -> String {
 }
 
 impl ChooserState {
-    pub fn save_step(&mut self, dir: &Path, confirmed: Option<&[PathBuf]>) -> SaveStep {
-        if !self.request.files.is_empty() {
-            return save_files_step(dir, &self.request.files, confirmed);
-        }
-        match save_target(dir, &self.name.text) {
-            Err(error) => {
+    pub fn follow(&mut self, plan: SavePlan) -> SaveStep {
+        match plan {
+            SavePlan::Step(step) => step,
+            SavePlan::Invalid(error) => {
                 self.name_error = Some(error);
                 self.name.focused = true;
                 SaveStep::Stay
             }
-            Ok(SaveTarget::New(path)) => SaveStep::Accept(vec![path]),
-            Ok(SaveTarget::Replace(path)) => {
-                let paths = vec![path];
-                if confirmed == Some(paths.as_slice()) {
-                    SaveStep::Accept(paths)
-                } else {
-                    SaveStep::Confirm(paths)
-                }
-            }
         }
+    }
+
+    #[cfg(test)]
+    fn save_step(&mut self, dir: &Path, confirmed: Option<&[PathBuf]>) -> SaveStep {
+        let plan = plan_save(dir, &self.request.files, &self.name.text, confirmed);
+        self.follow(plan)
     }
 
     pub fn name_changed(&mut self) {
@@ -1274,16 +2019,32 @@ fn normalize_chooser(request: &mut PortalRequest) -> ChooserFilter {
     ChooserFilter::new(request.current_filter.as_ref(), request.directory)
 }
 
+pub fn stem_selected(name: String, folder: bool) -> TextEdit {
+    let stem = match name.rfind('.') {
+        Some(dot) if dot > 0 && !folder => dot,
+        _ => name.len(),
+    };
+    let mut edit = TextEdit::new(name);
+    edit.anchor = 0;
+    edit.focus = stem;
+    edit
+}
+
+pub fn stray(edit: &mut TextEdit) -> &mut TextEdit {
+    *edit = TextEdit::default();
+    edit
+}
+
 pub struct Ui {
     pub changes: Option<crate::watch::Changes>,
     pub thumbnail_settings: tally_core::config::Thumbnails,
+    pub view_settings: tally_core::config::Views,
     pub id: u64,
     pub services: Arc<Services>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     pub focus: FocusArea,
     pub sidebar_open: bool,
-    pub collapsed_sections: std::collections::HashSet<&'static str>,
     pub sidebar_width: f32,
     pub scale_seen: f32,
     pub preview_open: bool,
@@ -1291,24 +2052,43 @@ pub struct Ui {
     pub location_edit: Option<TextEdit>,
     pub location_suggestions: Vec<String>,
     pub location_suggestion: Option<String>,
+    pub location_highlight: Option<usize>,
     pub location_suggest_query: Option<String>,
     pub search_edit: TextEdit,
+    pub search_pane: Option<u64>,
     pub search_open: bool,
-    pub search_scope: tally_core::config::TypingMode,
+    pub search_scope: TypingMode,
     pub palette: Option<crate::palette::PaletteState>,
+    pub send_picker: Option<crate::nearby::SendPickerState>,
+    pub nearby: crate::nearby::NearbyState,
     pub glance: Option<Glance>,
     pub dialog: Option<Dialog>,
     pub context_menu: Option<crate::menus::ContextMenuState>,
+    pub field_menu: Option<rune::FieldMenuRequest>,
     pub tab_drops: crate::tabs::TabDrops,
     pub menus: crate::menus::Menus,
     pub settings: Option<crate::settings::SettingsState>,
     pub operations_open: bool,
-    pub operations_anchor: OperationsAnchor,
     pub cancelling_jobs: HashSet<u64>,
     pub jobs: Vec<JobView>,
-    pub conflicts: Vec<(u64, Conflict, Sender<ConflictChoice>, bool)>,
+    pub jobs_shown: Vec<(bool, bool, u64)>,
+    pub conflicts: Vec<crate::services::Question>,
+    pub unfinished: Vec<tally_core::journal::Unfinished>,
+    pub locked: std::collections::VecDeque<(PendingArchive, bool)>,
+    pub untrashable: std::collections::VecDeque<Vec<tally_core::operations::DeleteTarget>>,
+    pub arrivals: Vec<crate::arrivals::Arrival>,
+    pub templates: Vec<PathBuf>,
+    pub name_next: Option<PathBuf>,
+    pub away: bool,
+    pub closed: bool,
+    pub tab_revealed: (usize, usize),
+    pub sidebar_tucked: bool,
+    pub preview_tucked: bool,
+    pub leaving: Option<Leaving>,
     pub conflict_default: Option<ConflictChoice>,
     pub overlay_was_open: bool,
+    pub ring_before: bool,
+    pub focus_lost: bool,
     pub toasts: rune_kit::ToastStack<ToastState>,
     pub toast_clock: Instant,
     pub toast_hovered: bool,
@@ -1318,30 +2098,43 @@ pub struct Ui {
     pub icon_size: Option<f32>,
     pub trash_hovered: bool,
     pub spring: Option<(SpringTarget, Instant)>,
-    pub dragging: HashSet<PathBuf>,
+    pub dragging: Selection,
     pub marquee: Option<crate::marquee::Marquee>,
     pub status_note: Option<StatusNote>,
     pub chooser_mode: bool,
-    pub window_def: WindowDef,
     pub title_override: Option<String>,
     pub pending_select: Option<PathBuf>,
     pub inline_edit: Option<InlineEdit>,
-    pub inline_scratch: TextEdit,
+    pub stray: TextEdit,
+    pub stray_zoom: ImageZoom,
+    pub stray_recorder: rune_kit::ShortcutRecorderState,
     pub drives: Vec<Drive>,
     pub remote_mounts: Vec<(String, String)>,
+    pub network_mounts: Vec<tally_core::mounts::NetworkMount>,
+    pub managed_mounts: Vec<tally_core::nearby::connect::ManagedMount>,
+    pub cloud_remotes: Vec<tally_core::nearby::rclone::CloudRemote>,
+    pub dropbox_folders: Vec<tally_core::nearby::rclone::DropboxFolder>,
+    pub missing: tally_core::needs::Missing,
+    pub window_focused: std::cell::Cell<bool>,
     pub drive_busy: HashSet<PathBuf>,
     pub remote_busy: HashSet<String>,
     pub bookmarks: Vec<tally_core::xdg::Bookmark>,
-    pub user_dirs: tally_core::xdg::UserDirs,
-    pub folder_tree: Option<TreeModel<FileNode<()>>>,
+    pub places: Arc<Vec<(String, PathBuf)>>,
+    pub folder_tree: TreeModel<FileNode<()>>,
+    pub folder_tree_ready: bool,
+    pub folder_tree_run: u64,
+    pub history_job: Option<u64>,
+    pub history_steps: std::collections::VecDeque<crate::services::HistoryDirection>,
     pub open_with_apps: Vec<tally_core::xdg::AppEntry>,
     pub open_with_default: Option<String>,
     pub open_with_filter: TextEdit,
+    pub open_with_height: f32,
     pub open_with_selected: usize,
     pub window_size: [f32; 2],
     pub last_frame_size: [f32; 2],
     pub typeahead: String,
     pub typeahead_at: Option<Instant>,
+    pub vim: crate::keys::vim::State,
     pub closed_tabs: Vec<Location>,
 }
 
@@ -1355,59 +2148,40 @@ fn remember_closed(closed: &mut Vec<Location>, tab: &Tab) {
 impl Ui {
     pub fn modal_open(&self) -> bool {
         self.palette.is_some()
+            || self.send_picker.is_some()
             || self.glance.is_some()
             || self.dialog.is_some()
             || self.settings.is_some()
+    }
+
+    pub fn managed_mount_path(&self, remote: &str) -> Option<PathBuf> {
+        self.managed_mounts.iter().find_map(|m| match &m.kind {
+            tally_core::nearby::connect::ManagedKind::Rclone { remote: r } if r == remote => {
+                Some(m.mountpoint.clone())
+            }
+            _ => None,
+        })
+    }
+
+    pub fn is_managed_mount(&self, path: &Path) -> bool {
+        self.managed_mounts.iter().any(|m| m.mountpoint == path)
     }
 
     pub fn new(initial: Option<Location>, chooser: Option<ChooserState>) -> Ui {
         let services = Services::global();
         let config = services.config();
         let id = services.registry.next_id();
-        let (location, pending_selection) = match initial {
-            Some(Location::Local(path)) if path.is_file() => {
-                if tally_core::archive::format_for(&path).is_some() {
-                    if services.config().general.browse_archives {
-                        (
-                            Location::Archive(ArchiveLocation {
-                                source: path,
-                                inner: Vec::new(),
-                            }),
-                            None,
-                        )
-                    } else {
-                        (
-                            Location::local(
-                                path.parent()
-                                    .unwrap_or_else(|| std::path::Path::new("/"))
-                                    .to_path_buf(),
-                            ),
-                            Some(path),
-                        )
-                    }
-                } else {
-                    (
-                        Location::local(
-                            path.parent()
-                                .unwrap_or_else(|| std::path::Path::new("/"))
-                                .to_path_buf(),
-                        ),
-                        Some(path),
-                    )
-                }
-            }
-            Some(other) => (other, None),
-            None => (Location::home(), None),
-        };
+        let location = initial.unwrap_or_else(Location::home);
         let mut pane = Pane::new(id * 16 + 1, location, &config);
         if chooser.is_some() {
             pane.view = config.chooser.view_mode;
             pane.sort.key = config.chooser.sort_by;
             pane.sort.descending = config.chooser.sort_descending;
             pane.show_hidden = config.chooser.show_hidden;
-        }
-        if let Some(path) = pending_selection {
-            pane.pending_selection.push(path);
+            pane.auto_select = false;
+            pane.single = chooser
+                .as_ref()
+                .is_some_and(|chooser| !chooser.request.multiple);
         }
         let mut ui = Ui::with_tabs(id, services, &config, chooser, vec![Tab::new(pane)]);
         ui.start_listing();
@@ -1452,40 +2226,69 @@ impl Ui {
         let mut ui = Ui {
             changes: None,
             thumbnail_settings: config.thumbnails.clone(),
+            view_settings: config.views.clone(),
             id,
             services,
             tabs,
             active_tab: 0,
             focus: FocusArea::View,
-            collapsed_sections: Default::default(),
             tab_drops: Default::default(),
-            sidebar_open: !chooser_mode
-                && config.appearance.show_sidebar
+            sidebar_open: config.appearance.show_sidebar
                 && config.appearance.window_width >= crate::view::NARROW_WIDTH,
-            sidebar_width: config.appearance.sidebar_width,
+            sidebar_width: config
+                .appearance
+                .sidebar_width
+                .clamp(crate::view::SIDEBAR_MIN, crate::view::SIDEBAR_MAX),
             scale_seen: 1.0,
-            preview_open: !chooser_mode && config.appearance.show_preview,
-            preview_width: config.appearance.preview_width,
+            preview_open: if chooser_mode {
+                config.chooser.show_preview
+            } else {
+                config.appearance.show_preview
+            },
+            preview_width: config.appearance.preview_width.clamp(
+                crate::view::PREVIEW_MIN_WIDTH,
+                crate::view::PREVIEW_MAX_WIDTH,
+            ),
             location_edit: None,
             location_suggestions: Vec::new(),
             location_suggestion: None,
+            location_highlight: None,
             location_suggest_query: None,
             search_edit: TextEdit::new(""),
+            search_pane: None,
             search_open: false,
             search_scope: config.general.typing,
             palette: None,
+            send_picker: None,
+            nearby: crate::nearby::NearbyState::default(),
             glance: None,
             dialog: None,
             context_menu: None,
+            field_menu: None,
             menus: crate::menus::Menus::default(),
             settings: None,
             operations_open: false,
-            operations_anchor: OperationsAnchor::Toolbar,
             cancelling_jobs: HashSet::new(),
             jobs: Vec::new(),
+            jobs_shown: Vec::new(),
             conflicts: Vec::new(),
+            unfinished: Vec::new(),
+            locked: Default::default(),
+            untrashable: Default::default(),
+            arrivals: Default::default(),
+            templates: Default::default(),
+            name_next: None,
+            away: false,
+            closed: false,
+            tab_revealed: (0, 1),
+            preview_tucked: false,
+            sidebar_tucked: config.appearance.show_sidebar
+                && config.appearance.window_width < crate::view::NARROW_WIDTH,
+            leaving: None,
             conflict_default: None,
             overlay_was_open: false,
+            ring_before: false,
+            focus_lost: false,
             toasts: Default::default(),
             toast_clock: Instant::now(),
             toast_hovered: false,
@@ -1495,25 +2298,37 @@ impl Ui {
             icon_size: None,
             trash_hovered: false,
             spring: None,
-            dragging: HashSet::new(),
+            dragging: Selection::default(),
             marquee: None,
             status_note: None,
             chooser_mode,
-            window_def: WindowDef::default(),
             title_override: None,
             pending_select: None,
             inline_edit: None,
-            inline_scratch: TextEdit::default(),
+            stray: TextEdit::default(),
+            stray_zoom: ImageZoom::new(),
+            stray_recorder: rune_kit::ShortcutRecorderState::new(None),
             drives: Vec::new(),
             remote_mounts: Vec::new(),
+            network_mounts: Vec::new(),
+            managed_mounts: Vec::new(),
+            cloud_remotes: Vec::new(),
+            dropbox_folders: Vec::new(),
+            missing: Default::default(),
+            window_focused: std::cell::Cell::new(true),
             drive_busy: HashSet::new(),
             remote_busy: HashSet::new(),
             bookmarks: Vec::new(),
-            user_dirs: tally_core::xdg::UserDirs::load(),
-            folder_tree: None,
+            places: Default::default(),
+            folder_tree: rune_kit::FileTree::new().build(Vec::<(String, ())>::new()),
+            folder_tree_ready: false,
+            folder_tree_run: 0,
+            history_job: None,
+            history_steps: std::collections::VecDeque::new(),
             open_with_apps: Vec::new(),
             open_with_default: None,
             open_with_filter: TextEdit::new(""),
+            open_with_height: 0.0,
             open_with_selected: 0,
             window_size: [
                 config.appearance.window_width,
@@ -1522,11 +2337,10 @@ impl Ui {
             last_frame_size: [0.0, 0.0],
             typeahead: String::new(),
             typeahead_at: None,
+            vim: Default::default(),
             closed_tabs: Vec::new(),
         };
-        if !crate::view::preview_fits(&ui) {
-            ui.preview_open = false;
-        }
+        ui.tuck_panels();
         ui.update_window_info();
         ui
     }
@@ -1538,12 +2352,12 @@ impl Ui {
         let start = chooser_start(&request, &config, last.as_deref());
         let mut request = request;
         let filter = normalize_chooser(&mut request);
-        let mut name = TextEdit::new(request.current_name.clone().unwrap_or_default());
+        let mut name = stem_selected(request.current_name.clone().unwrap_or_default(), false);
         name.focused = true;
         Ui::new(
             Some(start),
             Some(ChooserState {
-                filter,
+                filter: Arc::new(filter),
                 open_select: None,
                 request,
                 reply,
@@ -1551,6 +2365,41 @@ impl Ui {
                 name_error: None,
             }),
         )
+    }
+
+    pub fn nothing_to_choose(&self) -> Option<&'static str> {
+        let request = &self.chooser.as_ref()?.request;
+        if request.save {
+            return None;
+        }
+        if request.directory {
+            return Some("No folders here");
+        }
+        let (_, patterns) = request.current_filter.as_ref()?;
+        let anything = patterns
+            .iter()
+            .any(|(_, pattern)| matches!(pattern.as_str(), "*" | "*/*"));
+        (!anything).then_some("No files of this type here")
+    }
+
+    pub fn offers(&self, location: &Location) -> bool {
+        let Some(chooser) = &self.chooser else {
+            return true;
+        };
+        let request = &chooser.request;
+        location.is_native() || (location.is_recent() && !request.save && !request.directory)
+    }
+
+    pub fn chooser_ready(&self) -> bool {
+        let Some(chooser) = &self.chooser else {
+            return false;
+        };
+        let request = &chooser.request;
+        if request.save {
+            !request.files.is_empty() || !chooser.name.text.trim().is_empty()
+        } else {
+            request.directory || !self.pane().selection.is_empty()
+        }
     }
 
     pub fn remember_chooser_folder(&mut self) {
@@ -1568,6 +2417,18 @@ impl Ui {
 
     pub fn pane_mut(&mut self) -> &mut Pane {
         self.tabs[self.active_tab].active_pane_mut()
+    }
+
+    pub fn tab_index(&self, id: &str) -> Option<usize> {
+        let id: u64 = id.parse().ok()?;
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    pub fn pane_place(&self, id: u64) -> Option<(usize, usize)> {
+        self.tabs.iter().enumerate().find_map(|(index, tab)| {
+            let pane = tab.panes.iter().position(|pane| pane.id == id)?;
+            Some((index, pane))
+        })
     }
 
     pub fn tab(&self) -> &Tab {
@@ -1595,6 +2456,7 @@ impl Ui {
                     if pane.search.is_some() {
                         self.services.cancel_search(pane.id);
                         pane.clear_search_state();
+                        pane.query.clear();
                     }
                 }
             }
@@ -1612,7 +2474,10 @@ impl Ui {
 
     pub fn start_pane_listing(&mut self, pane_id: u64, config: &Config) {
         let saved = if config.views.remember_folder_views {
-            let uri = self.find_pane(pane_id).map(|p| p.location.uri());
+            let uri = self
+                .find_pane(pane_id)
+                .filter(|pane| pane.visited.as_ref() != Some(&pane.location))
+                .map(|pane| pane.location.uri());
             uri.and_then(|uri| self.services.state.lock().folder_views.get(&uri).cloned())
         } else {
             None
@@ -1630,35 +2495,46 @@ impl Ui {
             pane.sort.descending = view.descending;
             pane.group = view.group_by;
             pane.show_hidden = view.show_hidden;
+        } else if pane.visited.as_ref() != Some(&pane.location)
+            && pane.sort.key == SortKey::Location
+            && !pane.shows_location()
+        {
+            pane.sort = config.sort();
         }
         self.request_listing(pane_id, config);
     }
 
+    fn chooser_filter(&self) -> Option<Arc<ChooserFilter>> {
+        self.chooser.as_ref().map(|chooser| chooser.filter.clone())
+    }
+
     fn request_listing(&mut self, pane_id: u64, config: &Config) {
+        let (window, filter) = (self.id, self.chooser_filter());
         let Some(pane) = self.find_pane_mut(pane_id) else {
             return;
         };
         pane.loading = true;
         pane.error = None;
         pane.generation += 1;
-        let generation = pane.generation;
-        let location = pane.location.clone();
-        let show_hidden = pane.show_hidden;
-        let show_backups = config.views.show_backups;
-        let follow = config.advanced.follow_symlinks;
-        let archive_password = self
-            .find_pane(pane_id)
-            .and_then(|p| p.archive_password.clone());
-        self.services.start_listing(
-            self.id,
-            pane_id,
-            generation,
-            location,
-            show_hidden,
-            show_backups,
-            follow,
-            archive_password,
-        );
+        let moved = pane.visited.as_ref() != Some(&pane.location);
+        if moved {
+            pane.visited = Some(pane.location.clone());
+            pane.visit += 1;
+        }
+        let request = ListRequest {
+            window,
+            pane: pane_id,
+            generation: pane.generation,
+            location: pane.location.clone(),
+            opts: list_options(config, pane.show_hidden, pane.archive_password.clone()),
+            filter,
+            how: pane.how(),
+            whole: !pane.entries.is_empty(),
+        };
+        if moved {
+            self.services.leave(pane_id);
+        }
+        self.services.start_listing(request);
         self.start_miller(pane_id, config);
     }
 
@@ -1671,19 +2547,36 @@ impl Ui {
             return;
         }
         let show_hidden = pane.show_hidden;
-        let requests = pane.reset_miller(config);
-        for (id, location) in requests {
-            self.services.start_listing(
-                window,
-                id,
-                1,
-                location,
-                show_hidden,
-                config.views.show_backups,
-                config.advanced.follow_symlinks,
-                None,
-            );
+        let sort = pane.sort;
+        for (id, location) in pane.reset_miller(config) {
+            self.list_column(window, id, location, sort, show_hidden, config);
         }
+    }
+
+    pub fn list_column(
+        &self,
+        window: u64,
+        id: u64,
+        location: Location,
+        sort: Sort,
+        show_hidden: bool,
+        config: &Config,
+    ) {
+        self.services.start_listing(ListRequest {
+            window,
+            pane: id,
+            generation: 1,
+            location,
+            opts: list_options(config, show_hidden, None),
+            filter: self.chooser_filter(),
+            how: Arrange {
+                filter: None,
+                sort,
+                group: GroupKey::None,
+                ranked: false,
+            },
+            whole: false,
+        });
     }
 
     pub fn find_pane_mut(&mut self, pane_id: u64) -> Option<&mut Pane> {
@@ -1705,57 +2598,61 @@ impl Ui {
     }
 
     pub fn navigate(&mut self, location: Location) {
-        let config = self.services.config();
-        let (location, select) = match &location {
-            Location::Local(path) if path.is_file() => {
-                if tally_core::archive::format_for(path).is_some() && config.general.browse_archives
-                {
-                    (
-                        Location::Archive(ArchiveLocation {
-                            source: path.clone(),
-                            inner: Vec::new(),
-                        }),
-                        None,
-                    )
-                } else {
-                    (
-                        Location::local(
-                            path.parent()
-                                .unwrap_or_else(|| std::path::Path::new("/"))
-                                .to_path_buf(),
-                        ),
-                        Some(path.clone()),
-                    )
-                }
-            }
-            _ => (location, None),
-        };
-        if let Some(select) = select {
-            self.pending_select = Some(select);
+        if !self.offers(&location) {
+            crate::actions::toast(self, crate::actions::NOT_OFFERED, None);
+            return;
         }
+        if let Some(chooser) = &mut self.chooser {
+            chooser.name_changed();
+        }
+        let config = self.services.config();
+        self.vim.leave_folder();
         self.inline_edit = None;
         self.search_open = false;
         self.search_edit.replace_text("");
         self.search_edit.focused = false;
         self.focus = FocusArea::View;
+        let picking = self.chooser_mode;
         let pane = self.pane_mut();
+        let left = pane.location.clone();
         pane.history_push(location.clone());
         pane.enter_location(location.clone());
-        let config_limit = config.advanced.recent_locations;
-        if self.chooser_request.is_none() {
-            self.services
-                .state
-                .lock()
-                .remember_location(&location, config_limit);
-            self.services.save_state();
-            if self.window_size[0] < crate::view::NARROW_WIDTH {
-                self.sidebar_open = false;
-            }
+        if !picking {
+            pane.select_way_back(&left);
+        }
+        pane.arriving = true;
+        if self.window_size[0] < crate::view::NARROW_WIDTH {
+            self.sidebar_open = false;
         }
         let pane_id = self.pane().id;
         self.services.cancel_search(pane_id);
+        if location.is_network() {
+            crate::nearby::refresh(self, false);
+        }
         self.start_pane_listing(pane_id, &config);
         self.update_window_info();
+    }
+
+    pub fn remember_arrival(&mut self, pane_id: u64) {
+        let remembers = self.chooser_request.is_none();
+        let Some(pane) = self.find_pane_mut(pane_id) else {
+            return;
+        };
+        if pane.error.is_some() || !std::mem::take(&mut pane.arriving) || !remembers {
+            return;
+        }
+        let location = pane.location.clone();
+        if let Location::Archive(archive) = &location
+            && tally_core::archive::opened_from(&archive.source).is_some()
+        {
+            return;
+        }
+        let limit = self.services.config().advanced.recent_locations;
+        self.services
+            .state
+            .lock()
+            .remember_location(&location, limit);
+        self.services.save_state();
     }
 
     pub fn go_back(&mut self) {
@@ -1767,14 +2664,104 @@ impl Ui {
     }
 
     fn history_go(&mut self, forward: bool) {
+        self.vim.leave_folder();
         self.inline_edit = None;
-        if !self.pane_mut().history_step(forward, location_exists) {
+        let left = self.pane().location.clone();
+        if !self.pane_mut().history_step(forward, |_| true) {
             return;
         }
+        if !self.chooser_mode {
+            self.pane_mut().select_way_back(&left);
+        }
+        self.pane_mut().stepping = Some(Stepping { forward });
         self.search_open = false;
         self.search_edit = rune::TextEdit::new("");
         self.reload_current();
         self.update_window_info();
+    }
+
+    pub fn skip_missing_stop(&mut self, pane_id: u64) -> bool {
+        let Some(pane) = self.find_pane_mut(pane_id) else {
+            return false;
+        };
+        let Some(forward) = pane.drop_missing_stop() else {
+            return false;
+        };
+        if pane.history_step(forward, |_| true) {
+            pane.stepping = Some(Stepping { forward });
+        } else {
+            pane.enter_location(pane.location.clone());
+        }
+        let config = self.services.config();
+        self.start_pane_listing(pane_id, &config);
+        true
+    }
+
+    pub fn redirect(&mut self, pane_id: u64, location: Location, select: Option<PathBuf>) {
+        let config = self.services.config();
+        let Some(pane) = self.find_pane_mut(pane_id) else {
+            return;
+        };
+        if pane.leads_back_to(&location) {
+            self.skip_missing_stop(pane_id);
+            return;
+        }
+        let kept = std::mem::take(&mut pane.pending_selection);
+        pane.enter_location(location);
+        pane.history_replace_current();
+        pane.pending_selection = select.into_iter().chain(kept).collect();
+        self.start_pane_listing(pane_id, &config);
+    }
+
+    pub fn arrange_panes(&mut self) {
+        let window = self.id;
+        for pane in self.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+            let id = pane.id;
+            if pane.stale && pane.arranging.is_none() && pane.can_arrange() {
+                let token = next_id();
+                pane.stale = false;
+                pane.arranging = Some(token);
+                let (how, entries) = (pane.how(), pane.entries.clone());
+                self.services.offload(
+                    window,
+                    move || how.apply(&entries),
+                    move |ui, _, shown| {
+                        if let Some(pane) = ui.find_pane_mut(id)
+                            && pane.arranging == Some(token)
+                        {
+                            let stale = pane.stale;
+                            pane.show(shown);
+                            pane.stale = stale;
+                        }
+                    },
+                );
+            }
+            if !pane.loading && pane.settling.is_none() && !pane.selection.based_on(&pane.entries) {
+                let token = next_id();
+                pane.settling = Some(token);
+                let (mut selection, entries) = (pane.selection.clone(), pane.entries.clone());
+                let revision = selection.revision();
+                self.services.offload(
+                    window,
+                    move || {
+                        selection.rebase(&entries);
+                        selection.drop_missing();
+                        selection
+                    },
+                    move |ui, _, selection| {
+                        if let Some(pane) = ui.find_pane_mut(id)
+                            && pane.settling == Some(token)
+                        {
+                            pane.settling = None;
+                            if pane.selection.revision() == revision {
+                                discard(std::mem::replace(&mut pane.selection, selection));
+                                pane.retain_shown();
+                            }
+                        }
+                    },
+                );
+            }
+        }
     }
 
     pub fn reload_current(&mut self) {
@@ -1831,8 +2818,9 @@ impl Ui {
             return;
         }
         let removed = self.tabs.remove(index);
+        self.tab_drops.forget_split();
         for pane in &removed.panes {
-            self.services.cancel_search(pane.id);
+            self.services.leave_pane(pane);
         }
         if index < self.active_tab {
             self.active_tab -= 1;
@@ -1863,11 +2851,10 @@ impl Ui {
         } else {
             let active = tab.active.min(tab.panes.len() - 1);
             let kept = tab.panes.remove(active);
-            let dropped: Vec<u64> = tab.panes.iter().map(|pane| pane.id).collect();
-            tab.panes = vec![kept];
+            let dropped = std::mem::replace(&mut tab.panes, vec![kept]);
             tab.active = 0;
-            for id in dropped {
-                self.services.cancel_search(id);
+            for pane in &dropped {
+                self.services.leave_pane(pane);
             }
         }
         self.update_window_info();
@@ -1882,7 +2869,7 @@ impl Ui {
         }
         let removed = tab.panes.remove(pane);
         tab.active = 0;
-        self.services.cancel_search(removed.id);
+        self.services.leave_pane(&removed);
         self.update_window_info();
     }
 
@@ -1898,14 +2885,32 @@ impl Ui {
         self.update_window_info();
     }
 
+    pub fn search_reach(&self) -> TypingMode {
+        match self.search_scope {
+            TypingMode::Search if self.pane().location.native_path().is_none() => {
+                TypingMode::Filter
+            }
+            scope => scope,
+        }
+    }
+
     pub fn overlay_open(&self) -> bool {
         self.dialog.is_some()
             || !self.conflicts.is_empty()
             || self.glance.is_some()
             || self.palette.is_some()
+            || self.send_picker.is_some()
             || self.settings.is_some()
             || self.context_menu.is_some()
             || self.operations_open
+    }
+
+    pub fn drop_questions(&mut self, job: u64) {
+        let asking = self.conflicts.first().is_some_and(|(id, ..)| *id == job);
+        self.conflicts.retain(|(id, ..)| *id != job);
+        if asking && matches!(self.dialog, Some(Dialog::Conflict { .. })) {
+            self.dialog = None;
+        }
     }
 
     pub fn surface_conflict(&mut self) {
@@ -1991,6 +2996,19 @@ impl Ui {
         }
         let moved = self.tabs.remove(source).panes.remove(0);
         let target = if source < target { target - 1 } else { target };
+        self.split_with(target, moved, trailing);
+    }
+
+    pub fn move_pane_to_tab(&mut self, tab: usize, pane: usize, target: usize) {
+        if tab == target || self.tabs.get(target).is_none_or(|t| t.panes.len() != 1) {
+            return;
+        }
+        if let Some(moved) = self.take_pane(tab, pane) {
+            self.split_with(target, moved, true);
+        }
+    }
+
+    fn split_with(&mut self, target: usize, moved: Pane, trailing: bool) {
         let tab = &mut self.tabs[target];
         if trailing {
             tab.panes.push(moved);
@@ -2013,15 +3031,18 @@ impl Ui {
     }
 
     pub fn update_window_info(&mut self) {
+        if self.closed {
+            return;
+        }
         if self.chooser_request.is_some() {
             return;
         }
         let mut def = WindowDef {
             tabs: Vec::new(),
             active_tab: self.active_tab,
-            show_sidebar: Some(self.sidebar_open),
+            show_sidebar: Some(self.sidebar_open || self.sidebar_tucked),
             sidebar_width: Some(self.sidebar_width),
-            show_preview: Some(self.preview_open),
+            show_preview: Some(self.preview_open || self.preview_tucked),
             preview_width: Some(self.preview_width),
             size: Some(self.window_size),
             title: self.title_override.clone(),
@@ -2047,30 +3068,33 @@ impl Ui {
                     descending: Some(pane.sort.descending),
                     group: Some(pane.group.id().into()),
                     show_hidden: Some(pane.show_hidden),
-                    selection: pane
-                        .selection
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect(),
+                    selection: Vec::new(),
                     scroll: None,
                     miller_depth: None,
                 });
             }
             def.tabs.push(tab_def);
         }
-        self.window_def = def.clone();
         let title = self
             .title_override
             .clone()
             .unwrap_or_else(|| format!("{} - Tally", self.pane().location.title()));
-        self.services.registry.upsert(WindowInfo {
+        let picked = self
+            .tabs
+            .iter()
+            .map(|tab| tab.panes.iter().map(|p| p.selection.clone()).collect())
+            .collect();
+        let info = WindowInfo {
             id: self.id,
             title,
             definition: def,
             active_location: self.pane().location.uri(),
             active_pane: self.pane().location.title(),
             focused: self.services.registry.focused() == Some(self.id),
-        });
+        };
+        if self.services.registry.show(info, picked) {
+            self.services.windows_changed();
+        }
     }
 
     pub fn apply_def(&mut self, def: WindowDef) {
@@ -2080,27 +3104,7 @@ impl Ui {
         for tab_def in &def.tabs {
             let mut panes = Vec::new();
             for pane_def in &tab_def.panes {
-                let mut location = Location::from_input(&pane_def.location, None);
-                let mut pending = Vec::new();
-                if let Location::Local(path) = &location
-                    && path.is_file()
-                {
-                    if tally_core::archive::format_for(path).is_some()
-                        && config.general.browse_archives
-                    {
-                        location = Location::Archive(ArchiveLocation {
-                            source: path.clone(),
-                            inner: Vec::new(),
-                        });
-                    } else {
-                        pending.push(path.clone());
-                        location = Location::local(
-                            path.parent()
-                                .unwrap_or_else(|| std::path::Path::new("/"))
-                                .to_path_buf(),
-                        );
-                    }
-                }
+                let location = Location::from_input(&pane_def.location, None);
                 let id = self.services.registry.next_id() * 16 + panes.len() as u64 + 1;
                 let mut pane = Pane::new(id, location, &config);
                 if let Some(view) = pane_def
@@ -2130,17 +3134,20 @@ impl Ui {
                 if let Some(hidden) = pane_def.show_hidden {
                     pane.show_hidden = hidden;
                 }
-                pending.extend(pane_def.selection.iter().map(PathBuf::from));
-                pane.pending_selection = pending;
+                pane.pending_selection = pane_def.selection.iter().map(PathBuf::from).collect();
                 panes.push(pane);
             }
             if panes.is_empty() {
                 continue;
             }
             let mut tab = Tab {
+                id: crate::services::next_id(),
                 panes,
                 active: tab_def.active_pane,
-                split_ratio: tab_def.split.unwrap_or(0.5),
+                split_ratio: tab_def
+                    .split
+                    .unwrap_or(0.5)
+                    .clamp(crate::view::SPLIT_MIN, crate::view::SPLIT_MAX),
             };
             tab.active = tab.active.min(tab.panes.len() - 1);
             tabs.push(tab);
@@ -2148,8 +3155,19 @@ impl Ui {
         if tabs.is_empty() {
             return;
         }
+        for tab in &self.tabs {
+            for pane in &tab.panes {
+                self.services.leave_pane(pane);
+            }
+        }
         self.tabs = tabs;
         self.active_tab = def.active_tab.min(self.tabs.len() - 1);
+        self.inline_edit = None;
+        self.context_menu = None;
+        self.marquee = None;
+        self.spring = None;
+        self.dragging.clear();
+        self.pending_select = None;
         if let Some(title) = def.title.clone() {
             self.title_override = Some(title);
         }
@@ -2157,16 +3175,29 @@ impl Ui {
             self.sidebar_open = open;
         }
         if let Some(width) = def.sidebar_width {
-            self.sidebar_width = width;
+            self.sidebar_width = width.clamp(crate::view::SIDEBAR_MIN, crate::view::SIDEBAR_MAX);
         }
         if let Some(open) = def.show_preview {
             self.preview_open = open;
         }
         if let Some(width) = def.preview_width {
-            self.preview_width = width;
+            self.preview_width = width.clamp(
+                crate::view::PREVIEW_MIN_WIDTH,
+                crate::view::PREVIEW_MAX_WIDTH,
+            );
         }
+        self.tuck_panels();
         self.start_listing();
         self.update_window_info();
+    }
+
+    fn tuck_panels(&mut self) {
+        if self.sidebar_open && self.window_size[0] < crate::view::NARROW_WIDTH {
+            self.sidebar_tucked = std::mem::take(&mut self.sidebar_open);
+        }
+        if self.preview_open && !crate::view::preview_fits(self) {
+            self.preview_tucked = std::mem::take(&mut self.preview_open);
+        }
     }
 }
 
@@ -2194,6 +3225,19 @@ mod history_tests {
         (dir, root)
     }
 
+    fn fill_column(column: &mut MillerColumn, sort: tally_core::entry::Sort) {
+        let entries = list(&column.location, ListOptions::default()).entries;
+        let how = Arrange {
+            filter: None,
+            sort,
+            group: GroupKey::None,
+            ranked: false,
+        };
+        let shown = Arc::new(how.apply(&entries));
+        column.show(entries, shown);
+        column.loading = false;
+    }
+
     impl Harness {
         fn new() -> Harness {
             let (dir, root) = tree();
@@ -2217,15 +3261,13 @@ mod history_tests {
 
         fn fill(&mut self) {
             for column in &mut self.pane.miller {
-                let mut entries = list(&column.location, ListOptions::default()).entries;
-                tally_core::entry::sort_entries(&mut entries, self.pane.sort);
-                column.entries = entries;
-                column.loading = false;
+                fill_column(column, self.pane.sort);
             }
             let listing = list(&self.pane.location, ListOptions::default());
-            self.pane.apply_listing(listing, &self.config);
+            self.pane
+                .apply_listing(listing, Default::default(), &self.config);
             if self.pane.cursor.is_none() {
-                let first = self.pane.visible_entries().next().map(|e| e.path.clone());
+                let first = self.pane.visible_entries().next().map(|e| e.path());
                 if let Some(first) = first {
                     self.pane.select_only(first);
                 }
@@ -2248,7 +3290,9 @@ mod history_tests {
         }
 
         fn step(&mut self, forward: bool) -> bool {
-            let moved = self.pane.history_step(forward, location_exists);
+            let moved = self
+                .pane
+                .history_step(forward, crate::services::listings::location_exists);
             if moved {
                 self.reload();
             }
@@ -2278,16 +3322,13 @@ mod history_tests {
         fn fill_columns(&mut self) {
             for column in &mut self.pane.miller {
                 if column.loading {
-                    let mut entries = list(&column.location, ListOptions::default()).entries;
-                    tally_core::entry::sort_entries(&mut entries, self.pane.sort);
-                    column.entries = entries;
-                    column.loading = false;
+                    fill_column(column, self.pane.sort);
                 }
             }
             if self.pane.miller_active < self.pane.miller.len() && self.pane.cursor.is_none() {
                 self.pane.entries = self.pane.miller[self.pane.miller_active].entries.clone();
                 self.pane.rebuild_rows();
-                let first = self.pane.visible_entries().next().map(|e| e.path.clone());
+                let first = self.pane.visible_entries().next().map(|e| e.path());
                 if let Some(first) = first {
                     self.pane.select_only(first);
                 }
@@ -2317,15 +3358,17 @@ mod history_tests {
     fn listing_preserves_counts_only_for_the_same_directory() {
         let mut h = Harness::new();
         let path = h.root.join("a");
-        h.pane.folder_sizes.insert(path.clone(), (Some(1), Some(3)));
+        h.pane
+            .folder_sizes
+            .insert(path.clone(), Measured::whole(1, 3));
         h.reload();
         assert_eq!(
             h.pane
                 .entries
                 .iter()
-                .find(|e| e.path == path)
+                .find(|e| e.path() == path)
                 .unwrap()
-                .folder_items,
+                .folder_items(),
             Some(3)
         );
         std::fs::rename(&path, h.root.join("old")).unwrap();
@@ -2335,31 +3378,35 @@ mod history_tests {
     }
 
     #[test]
-    fn back_and_forward_walk_one_entry_per_press() {
+    fn a_refresh_keeps_folders_in_size_order() {
         let mut h = Harness::new();
-        let stops = ["a", "a/b", "f", "h", "a/e"];
-        let mut visited = vec![h.pane.location.clone()];
-        for stop in stops {
-            h.navigate(h.path(stop));
-            visited.push(h.pane.location.clone());
+        for name in ["few", "many", "none"] {
+            std::fs::create_dir(h.root.join(name)).unwrap();
         }
-        for expected in visited.iter().rev().skip(1) {
-            assert!(h.step(false));
-            assert_eq!(&h.pane.location, expected);
+        h.pane.view = ViewMode::List;
+        h.pane.sort = Sort {
+            key: SortKey::Items,
+            descending: true,
+            ..h.pane.sort
+        };
+        h.reload();
+        for (name, items) in [("few", 4), ("many", 9), ("none", 0)] {
+            let known = Measured::whole(items, items);
+            h.pane.folder_sizes.insert(h.root.join(name), known);
         }
-        for _ in 0..STEPS {
-            assert!(!h.step(false));
-            assert_eq!(h.pane.history_index, 0);
-            assert_eq!(h.pane.location, visited[0]);
-        }
-        for expected in visited.iter().skip(1) {
-            assert!(h.step(true));
-            assert_eq!(&h.pane.location, expected);
-        }
-        for _ in 0..STEPS {
-            assert!(!h.step(true));
-            assert_eq!(h.pane.history_index, visited.len() - 1);
-        }
+        let listing = list(&h.pane.location, ListOptions::default());
+        let reply = Reply {
+            shown: Some(h.pane.how().apply(&listing.entries)),
+            ..Reply::default()
+        };
+        h.pane.apply_listing(listing, reply, &h.config);
+        let shown: Vec<_> = h
+            .pane
+            .visible_entries()
+            .filter(|entry| entry.folder_items().is_some())
+            .map(|entry| entry.name.to_string())
+            .collect();
+        assert_eq!(shown, ["many", "few", "none"]);
     }
 
     #[test]
@@ -2416,41 +3463,6 @@ mod history_tests {
     }
 
     #[test]
-    fn deleted_folders_are_pruned_from_history() {
-        let mut h = Harness::new();
-        for stop in ["a", "a/b", "f", "h"] {
-            h.navigate(h.path(stop));
-        }
-        std::fs::remove_dir_all(h.root.join("a/b")).unwrap();
-        std::fs::remove_dir_all(h.root.join("f")).unwrap();
-        assert!(h.step(false));
-        assert_eq!(h.pane.location, h.path("a"));
-        assert!(!h.pane.history.contains(&h.path("f")));
-        assert!(!h.pane.history.contains(&h.path("a/b")));
-        assert!(h.step(false));
-        assert_eq!(h.pane.location, Location::local(h.root.clone()));
-        assert!(!h.step(false));
-        assert!(h.step(true));
-        assert_eq!(h.pane.location, h.path("a"));
-        assert!(h.step(true));
-        assert_eq!(h.pane.location, h.path("h"));
-        assert!(!h.step(true));
-    }
-
-    #[test]
-    fn all_missing_history_leaves_location_untouched() {
-        let mut h = Harness::new();
-        h.navigate(h.path("h"));
-        h.navigate(h.path("f"));
-        std::fs::remove_dir_all(h.root.join("h")).unwrap();
-        h.pane.history[0] = Location::local(h.root.join("gone"));
-        assert!(!h.step(false));
-        assert_eq!(h.pane.location, h.path("f"));
-        assert_eq!(h.pane.history.len(), 1);
-        assert_eq!(h.pane.history_index, 0);
-    }
-
-    #[test]
     fn mixed_navigation_keeps_every_invariant() {
         let mut h = Harness::new();
         let targets = ["a", "a/b", "a/b/c", "f", "f/g", "h", "a/e"];
@@ -2483,7 +3495,7 @@ mod history_tests {
                             .pane
                             .visible_entries()
                             .nth((seed >> 12) as usize % count)
-                            .map(|e| e.path.clone());
+                            .map(|e| e.path());
                         if let Some(pick) = pick {
                             h.pane.miller_select(h.pane.miller_active, pick);
                         }
@@ -2492,21 +3504,6 @@ mod history_tests {
             }
             h.check();
         }
-    }
-
-    #[test]
-    fn listing_for_a_location_left_behind_does_not_replace_entries() {
-        let mut h = Harness::new();
-        h.navigate(h.path("a/b"));
-        let previous = h.pane.location.clone();
-        assert!(h.left());
-        let before: Vec<_> = h.pane.entries.iter().map(|e| e.path.clone()).collect();
-        let stale = list(&previous, ListOptions::default());
-        h.pane.apply_listing(stale, &h.config);
-        let after: Vec<_> = h.pane.entries.iter().map(|e| e.path.clone()).collect();
-        assert_eq!(before, after);
-        assert_eq!(h.pane.location, h.path("a"));
-        h.check();
     }
 
     #[test]
@@ -2739,7 +3736,7 @@ mod save_tests {
         let mut edit = TextEdit::new(name.to_owned());
         edit.focused = true;
         let state = ChooserState {
-            filter: ChooserFilter::default(),
+            filter: Default::default(),
             open_select: None,
             request,
             reply,
@@ -2920,7 +3917,7 @@ mod detach_tests {
             Location::local(folder.clone()),
         ];
         pane.history_index = 1;
-        pane.entries = vec![Entry::from_path(selected.clone(), true)];
+        pane.entries = Arc::new(vec![Entry::from_path(selected.clone(), true)].into());
         pane.select_only(selected);
         pane.archive_password = Some("secret".into());
         pane
@@ -2932,6 +3929,7 @@ mod detach_tests {
         let first = configured_pane(21, &root, "one", ViewMode::Grid, SortKey::Size);
         let second = configured_pane(22, &root, "two", ViewMode::Miller, SortKey::Modified);
         let source = Tab {
+            id: crate::services::next_id(),
             panes: vec![first, second],
             active: 1,
             split_ratio: 0.62,
@@ -2960,8 +3958,8 @@ mod detach_tests {
             assert_eq!(pane.archive_password.as_deref(), Some("secret"));
             assert!(pane.loading);
             assert!(pane.entries.is_empty());
-            assert!(pane.order.is_empty());
-            assert!(pane.rows.is_empty());
+            assert!(pane.shown.order.is_empty());
+            assert!(pane.shown.rows.is_empty());
             assert!(pane.miller.is_empty());
             assert!(pane.search.is_none());
             assert!(pane.folder_sizes.is_empty());
@@ -3035,6 +4033,7 @@ mod tab_tests {
     #[test]
     fn closing_a_split_tab_remembers_the_focused_pane() {
         let tab = Tab {
+            id: crate::services::next_id(),
             panes: vec![
                 pane(1, "/first", ViewMode::List, SortKey::Name),
                 pane(2, "/focused", ViewMode::Grid, SortKey::Modified),

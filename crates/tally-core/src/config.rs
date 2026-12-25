@@ -1,12 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 
 use crate::entry::{GroupKey, SortKey};
 
 pub const SCHEMA_VERSION: u32 = 1;
+const BESIDE_LOCATION: &str = "operations";
 pub const GRID_ICON_SIZES: [f32; 5] = [48.0, 64.0, 96.0, 168.0, 256.0];
 pub const GRID_ICON_DEFAULT: f32 = 96.0;
 pub const LIST_ICON_SIZES: [f32; 5] = [16.0, 24.0, 32.0, 48.0, 64.0];
@@ -52,11 +54,11 @@ impl Default for Config {
 pub struct General {
     pub activation: ActivationMode,
     pub typing: TypingMode,
+    pub vim_keys: bool,
     pub drop_action: DropAction,
     pub browse_archives: bool,
     pub confirm_permanent_deletion: bool,
     pub confirm_drive_removal: bool,
-    pub show_permanent_deletion: bool,
     pub switch_to_new_tab: bool,
     pub single_window: bool,
     pub restore_last_window: bool,
@@ -65,8 +67,6 @@ pub struct General {
     pub always_show_full_path: bool,
     pub single_click_location_edit: bool,
     pub show_folder_in_title: bool,
-    pub use_native_frame: bool,
-    pub open_archives_in_place: bool,
     pub palette_search: PaletteSearch,
 }
 
@@ -75,11 +75,11 @@ impl Default for General {
         Self {
             activation: ActivationMode::DoubleClick,
             typing: TypingMode::Search,
+            vim_keys: false,
             drop_action: DropAction::Auto,
             browse_archives: true,
             confirm_permanent_deletion: true,
             confirm_drive_removal: true,
-            show_permanent_deletion: false,
             switch_to_new_tab: true,
             single_window: false,
             restore_last_window: false,
@@ -88,8 +88,6 @@ impl Default for General {
             always_show_full_path: false,
             single_click_location_edit: false,
             show_folder_in_title: true,
-            use_native_frame: true,
-            open_archives_in_place: true,
             palette_search: PaletteSearch::Home,
         }
     }
@@ -127,7 +125,7 @@ pub enum DropAction {
     Move,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
     pub color_scheme: ColorScheme,
@@ -149,18 +147,19 @@ pub struct Appearance {
     pub window_width: f32,
     pub window_height: f32,
     pub sidebar_tree: bool,
+    pub collapsed_sections: BTreeSet<String>,
     pub show_drives: bool,
     pub show_network: bool,
     pub show_recent: bool,
     pub show_preview: bool,
     pub preview_width: f32,
+    #[serde(deserialize_with = "movable_items")]
     pub toolbar_order: Vec<ToolbarItem>,
     pub show_sidebar_button: bool,
     pub show_parent_button: bool,
     pub show_new_folder_button: bool,
     pub show_sort_button: bool,
     pub show_view_switch: bool,
-    pub operations_button: OperationsButton,
     pub icon_theme: IconTheme,
     pub accent: Option<String>,
 }
@@ -186,6 +185,7 @@ impl Default for Appearance {
             window_width: 1180.0,
             window_height: 760.0,
             sidebar_tree: false,
+            collapsed_sections: BTreeSet::new(),
             show_drives: true,
             show_network: true,
             show_recent: true,
@@ -197,7 +197,6 @@ impl Default for Appearance {
             show_new_folder_button: true,
             show_sort_button: true,
             show_view_switch: true,
-            operations_button: OperationsButton::Busy,
             icon_theme: IconTheme::System,
             accent: None,
         }
@@ -251,14 +250,6 @@ pub enum ColorScheme {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum OperationsButton {
-    Always,
-    Busy,
-    Never,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum IconTheme {
     Tally,
     System,
@@ -277,9 +268,16 @@ pub enum ToolbarItem {
     EmptyTrash,
     Sort,
     View,
-    Operations,
     Menu,
     Preview,
+}
+
+fn movable_items<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<ToolbarItem>, D::Error> {
+    Vec::<String>::deserialize(from)?
+        .into_iter()
+        .filter(|name| name != BESIDE_LOCATION)
+        .map(|name| ToolbarItem::deserialize(name.into_deserializer()))
+        .collect()
 }
 
 impl ToolbarItem {
@@ -294,14 +292,13 @@ impl ToolbarItem {
             ToolbarItem::NewFolder,
             ToolbarItem::Sort,
             ToolbarItem::View,
-            ToolbarItem::Operations,
             ToolbarItem::Menu,
             ToolbarItem::Preview,
         ]
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Views {
     pub view_mode: ViewMode,
@@ -326,7 +323,6 @@ pub struct Views {
     pub hidden_last: bool,
     pub miller_column_width: f32,
     pub miller_show_parents: bool,
-    pub expandable_folders: bool,
     pub calculate_folder_sizes: bool,
     pub folder_size_limit: u64,
 }
@@ -356,7 +352,6 @@ impl Default for Views {
             hidden_last: false,
             miller_column_width: 240.0,
             miller_show_parents: true,
-            expandable_folders: false,
             calculate_folder_sizes: true,
             folder_size_limit: 1_000_000,
         }
@@ -457,7 +452,7 @@ impl Default for Columns {
             show_items: false,
             name_width: 0.0,
             type_width: 140.0,
-            size_width: 96.0,
+            size_width: 112.0,
             modified_width: 132.0,
             accessed_width: 156.0,
             created_width: 156.0,
@@ -549,7 +544,6 @@ impl Columns {
 pub struct Thumbnails {
     pub policy: ThumbnailPolicy,
     pub max_file_mib: u64,
-    pub cache_mib: u64,
     pub show_video: bool,
     pub show_pdf: bool,
 }
@@ -559,7 +553,6 @@ impl Default for Thumbnails {
         Self {
             policy: ThumbnailPolicy::Local,
             max_file_mib: 64,
-            cache_mib: 1024,
             show_video: true,
             show_pdf: true,
         }
@@ -619,8 +612,6 @@ pub struct Advanced {
     pub log_level: String,
     pub ipc: bool,
     pub listing_workers: usize,
-    pub thumbnail_workers: usize,
-    pub search_workers: usize,
     pub follow_symlinks: bool,
     pub recent_locations: usize,
 }
@@ -631,8 +622,6 @@ impl Default for Advanced {
             log_level: "info".into(),
             ipc: true,
             listing_workers: 0,
-            thumbnail_workers: 0,
-            search_workers: 0,
             follow_symlinks: true,
             recent_locations: 10,
         }
@@ -683,7 +672,7 @@ impl Config {
                 loaded.config = config;
                 loaded.warnings = warnings;
             }
-            Err(e) => loaded.error = Some(format!("{}: {e}", path.display())),
+            Err(e) => loaded.error = Some(format!("{e:#}")),
         }
         loaded
     }
@@ -693,7 +682,13 @@ impl Config {
         let config: Config = serde_ignored::deserialize(toml::Deserializer::new(text), |path| {
             unknown.push(path.to_string())
         })
-        .context("invalid TOML configuration")?;
+        .map_err(|error| {
+            let line = error
+                .span()
+                .and_then(|span| text.get(..span.start))
+                .map_or(1, |before| before.matches('\n').count() + 1);
+            anyhow::anyhow!("line {line}: {}", error.message())
+        })?;
         let mut warnings: Vec<String> = unknown
             .into_iter()
             .map(|p| format!("unknown setting `{p}`"))
@@ -749,15 +744,9 @@ impl Config {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
         let text = toml::to_string_pretty(self).context("serializing configuration")?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-        Ok(())
+        crate::safe_fs::save(path, text.as_bytes())
+            .with_context(|| format!("saving {}", path.display()))
     }
 
     pub fn sort(&self) -> crate::entry::Sort {
@@ -788,6 +777,12 @@ impl Config {
             MILLER_ICON_COMFORTABLE
         }
     }
+}
+
+pub fn set_aside(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".old");
+    name.into()
 }
 
 pub fn config_dir() -> PathBuf {
@@ -848,6 +843,21 @@ group_by = "type"
             warnings.iter().any(|w| w.contains("general.mystery")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn older_settings_with_a_movable_operations_button_still_load() {
+        let text = r#"
+[appearance]
+operations_button = "busy"
+toolbar_order = ["back", "location", "operations", "menu"]
+"#;
+        let (config, _) = Config::parse(text).unwrap();
+        assert_eq!(
+            config.appearance.toolbar_order,
+            [ToolbarItem::Back, ToolbarItem::Location, ToolbarItem::Menu]
+        );
+        assert!(Config::parse("[appearance]\ntoolbar_order = [\"nope\"]").is_err());
     }
 
     #[test]

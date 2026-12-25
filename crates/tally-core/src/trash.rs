@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
@@ -9,10 +10,14 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use chrono::{Local, TimeZone};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode, percent_decode_str, percent_encode};
+use serde::{Deserialize, Serialize};
 
 use crate::entry::Entry;
-use crate::operations::{CopyRecord, DeleteTarget, OpContext, OpReport, Progress};
+use crate::journal::Journal;
+use crate::operations::DeleteTarget;
+use crate::operations::{CopyRecord, OpContext, OpReport, Progress, written};
 use crate::safe_fs::{create_new_private, rename_new};
+use crate::task::Restoring;
 
 const FILES_DIR: &str = "files";
 const INFO_DIR: &str = "info";
@@ -21,6 +26,7 @@ const INFO_TEMP_SUFFIX: &str = ".trashinfo.tmp";
 const DIRECTORY_SIZES: &str = "directorysizes";
 const STICKY_BIT: u32 = 0o1000;
 const REMOVABLE_DIR_MODE: u32 = 0o700;
+const REMOVALS_PER_REPORT: u64 = 64;
 const ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 const PATH_ENCODE: &AsciiSet = &CONTROLS
@@ -40,10 +46,13 @@ const PATH_ENCODE: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrashItem {
+    #[serde(with = "written")]
     pub trashed_path: PathBuf,
+    #[serde(with = "written")]
     pub info_path: PathBuf,
+    #[serde(with = "written")]
     pub original_path: PathBuf,
     pub deleted_at: Option<SystemTime>,
     pub is_dir: bool,
@@ -52,9 +61,11 @@ pub struct TrashItem {
     pub receipt: Option<CopyRecord>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restored {
+    #[serde(with = "written")]
     pub original: PathBuf,
+    #[serde(with = "written")]
     pub target: PathBuf,
 }
 
@@ -77,17 +88,10 @@ pub fn list_entries() -> Result<Vec<Entry>> {
     let mut out = Vec::new();
     for item in list_items()? {
         let mut entry = Entry::from_path(&item.trashed_path, false);
-        entry.name = item
-            .original_path
-            .file_name()
-            .map_or_else(|| "Trash item".into(), |n| n.to_string_lossy().into_owned());
-        entry.raw_name = item
-            .original_path
-            .file_name()
-            .unwrap_or_default()
-            .to_owned();
-        entry.hidden = entry.name.starts_with('.');
-        entry.real_path = Some(item.original_path.clone());
+        let name = item.original_path.file_name();
+        entry.rename(name.unwrap_or("Trash item".as_ref()));
+        entry.retype();
+        entry.set_real_path(Some(item.original_path.clone()));
         entry.modified = item.deleted_at.or(entry.modified);
         entry.size = item.size;
         out.push(entry);
@@ -140,17 +144,20 @@ fn collect_items(roots: &[PathBuf]) -> Result<Vec<TrashItem>> {
         let Ok(read) = fs::read_dir(&files) else {
             continue;
         };
+        let mut sizes = DirectorySizes::open(root);
+        let mut present = HashSet::new();
         for item in read.flatten() {
             let name = item.file_name();
+            present.insert(name.clone());
             let trashed_path = files.join(&name);
             let info_path = info.join(info_file_name(&name));
-            let meta = parse_info(&info_path).ok();
+            let meta = read_info(&info_path).ok();
             let is_dir = trashed_path
                 .symlink_metadata()
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
             let size = if is_dir {
-                directory_size(&trashed_path).unwrap_or(0)
+                sizes.size_of(&trashed_path, &info_path)
             } else {
                 trashed_path
                     .symlink_metadata()
@@ -170,6 +177,7 @@ fn collect_items(roots: &[PathBuf]) -> Result<Vec<TrashItem>> {
                 receipt: None,
             });
         }
+        sizes.save(&present);
     }
     Ok(out)
 }
@@ -198,6 +206,15 @@ fn volume_root(root: &Path) -> Option<&Path> {
 }
 
 fn parse_info(path: &Path) -> Result<InfoMeta> {
+    let meta = read_info(path)?;
+    let parent = meta.path.parent().unwrap_or(Path::new("/"));
+    let root = path.parent().and_then(Path::parent);
+    let base = root.and_then(volume_root).unwrap_or(Path::new("/"));
+    check_parent_chain(base, parent.strip_prefix(base)?)?;
+    Ok(meta)
+}
+
+fn read_info(path: &Path) -> Result<InfoMeta> {
     let root = path
         .parent()
         .and_then(Path::parent)
@@ -246,12 +263,6 @@ fn parse_info(path: &Path) -> Result<InfoMeta> {
         ensure_volume(root, volume, None)?;
     }
     let path = base.join(&original);
-    if original.is_relative() {
-        check_parent_chain(base, original.parent().unwrap_or(Path::new("")))?;
-    } else {
-        let parent = original.parent().unwrap_or(Path::new("/"));
-        check_parent_chain(Path::new("/"), parent.strip_prefix("/")?)?;
-    }
     let deleted_at = deleted
         .and_then(|value| std::str::from_utf8(value).ok())
         .and_then(parse_local_time);
@@ -287,7 +298,10 @@ fn check_parent_chain(start: &Path, parent: &Path) -> Result<()> {
         match current.symlink_metadata() {
             Ok(m) if m.is_dir() => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-            _ => bail!("invalid folder in original path"),
+            Ok(_) => bail!("{} is not a real folder", current.display()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("checking {}", current.display()));
+            }
         }
     }
     Ok(())
@@ -309,48 +323,98 @@ fn ensure_volume(root: &Path, volume: &Path, expected: Option<u64>) -> Result<()
     Ok(())
 }
 
+pub(crate) type About<'a> = &'a dyn Fn(&TrashItem) -> io::Result<()>;
+
 pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
-    let mut report = OpReport {
-        operation: "Move to Trash".into(),
-        ..Default::default()
-    };
-    let total = paths.len() as u64;
-    for (done, path) in paths.iter().enumerate() {
+    let mut report = ctx.report_so_far("Move to Trash");
+    let total = report.items + paths.len() as u64;
+    for path in paths {
         if !ctx.wait_here() {
-            report.cancelled = true;
+            ctx.halt(&mut report);
             break;
         }
-        ctx.report(Progress {
-            operation: "Move to Trash".into(),
-            current: path.clone(),
-            done_items: done as u64,
-            total_items: total,
-            ..Progress::default()
-        });
+        report_progress(ctx, "Move to Trash", path, report.items, total);
+        if ctx.halt(&mut report) {
+            break;
+        }
         if crate::operations::is_remote(path) {
             use gio::prelude::*;
             match crate::operations::gio_file(path).trash(gio::Cancellable::NONE) {
-                Ok(()) => {
-                    report.succeeded += 1;
-                    report.items += 1;
+                Ok(()) => ctx.part(path, OpReport::one(), &mut report),
+                Err(e) => {
+                    if e.matches(gio::IOErrorEnum::NotSupported) {
+                        offer_delete(path, &mut report);
+                    }
+                    report.failed.push((path.clone(), e.to_string()));
                 }
-                Err(e) => report.failed.push((path.clone(), e.to_string())),
             }
             continue;
         }
-        match trash_one(path) {
-            Ok(item) => {
-                report.succeeded += 1;
-                report.items += 1;
-                report.trashed.push(item);
+        let part = |item: &TrashItem| OpReport {
+            trashed: vec![item.clone()],
+            ..OpReport::one()
+        };
+        let about =
+            |item: &TrashItem| ctx.expect(path, (Some(path), &item.trashed_path), part(item));
+        match trash_noted(path, &about) {
+            Ok(item) => report.absorb(part(&item)),
+            Err(e) => {
+                if e.is::<NoTrash>() {
+                    offer_delete(path, &mut report);
+                }
+                report.failed.push((path.clone(), format!("{e:#}")));
             }
-            Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
     }
     report
 }
 
+fn offer_delete(path: &Path, report: &mut OpReport) {
+    if let Ok(target) = DeleteTarget::found(path.to_owned()) {
+        report.no_trash.push(target);
+    }
+}
+
+#[derive(Debug)]
+struct NoTrash(String);
+
+impl std::fmt::Display for NoTrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoTrash {}
+
+fn no_trash(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::Unsupported
+                | io::ErrorKind::CrossesDevices
+        )
+    })
+}
+
+pub(crate) fn drop_orphan_info(trashed: &Path) {
+    let files = trashed
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == FILES_DIR);
+    if files
+        && trashed.symlink_metadata().is_err()
+        && let Ok(info) = find_info_for(trashed)
+    {
+        let _ = fs::remove_file(info);
+    }
+}
+
 pub fn trash_one(path: &Path) -> Result<TrashItem> {
+    trash_noted(path, &|_| Ok(()))
+}
+
+pub(crate) fn trash_noted(path: &Path, about: About) -> Result<TrashItem> {
     let parent = path
         .parent()
         .context("cannot trash a filesystem root")?
@@ -362,7 +426,26 @@ pub fn trash_one(path: &Path) -> Result<TrashItem> {
     );
     let root = ensure_trash_root(&topdir_for(&path))?;
     anyhow::ensure!(!path.starts_with(&root), "this item is already in Trash");
-    trash_one_at(&path, &root)
+    trash_into_slot(&path, &root, None, about)
+}
+
+pub(crate) fn trash_noted_slot(
+    path: &Path,
+    preferred: Option<(&Path, &Path)>,
+    about: About,
+) -> Result<TrashItem> {
+    let parent = path
+        .parent()
+        .context("cannot trash a filesystem root")?
+        .canonicalize()?;
+    let path = parent.join(path.file_name().context("invalid file name")?);
+    anyhow::ensure!(
+        !crate::remote::is_gvfs(&path),
+        "this network location needs desktop Trash support"
+    );
+    let root = ensure_trash_root(&topdir_for(&path))?;
+    anyhow::ensure!(!path.starts_with(&root), "this item is already in Trash");
+    trash_into_slot(&path, &root, preferred, about)
 }
 
 fn prepare(root: &Path) -> Result<()> {
@@ -379,6 +462,19 @@ fn prepare(root: &Path) -> Result<()> {
 }
 
 pub fn trash_one_at(path: &Path, root: &Path) -> Result<TrashItem> {
+    trash_into(path, root, &|_| Ok(()))
+}
+
+fn trash_into(path: &Path, root: &Path, about: About) -> Result<TrashItem> {
+    trash_into_slot(path, root, None, about)
+}
+
+fn trash_into_slot(
+    path: &Path,
+    root: &Path,
+    preferred: Option<(&Path, &Path)>,
+    about: About,
+) -> Result<TrashItem> {
     let path = std::path::absolute(path)?;
     let meta = path.symlink_metadata()?;
     if root.starts_with(&path) {
@@ -387,7 +483,12 @@ pub fn trash_one_at(path: &Path, root: &Path) -> Result<TrashItem> {
     if meta.is_dir() {
         crate::mounts::check_unmounted(&path)?;
     }
-    prepare(root)?;
+    if let Err(error) = prepare(root) {
+        if volume_root(root).is_some() && no_trash(&error) {
+            return Err(NoTrash(format!("There is no Trash on this drive: {error}")).into());
+        }
+        return Err(error);
+    }
     let files = root.join(FILES_DIR);
     let info = root.join(INFO_DIR);
     let base = path.file_name().context("path has no file name")?;
@@ -398,16 +499,39 @@ pub fn trash_one_at(path: &Path, root: &Path) -> Result<TrashItem> {
     let encoded = percent_encode(relative.as_os_str().as_bytes(), PATH_ENCODE);
     let stamp = Local::now().format("%Y-%m-%dT%H:%M:%S");
     let body = format!("[Trash Info]\nPath={encoded}\nDeletionDate={stamp}\n");
+    let preferred_name = preferred.and_then(|(trashed, info_path)| {
+        let name = trashed.file_name()?.to_owned();
+        (trashed.parent() == Some(files.as_path()) && info_path == info.join(info_file_name(&name)))
+            .then_some(name)
+    });
+    let mut names = preferred_name.into_iter();
     for counter in 1u64.. {
-        let mut name = base.to_owned();
-        if counter > 1 {
-            name.push(format!(".{counter}"));
-        }
+        let mut name = names.next().unwrap_or_else(|| {
+            let mut name = base.to_owned();
+            if counter > 1 {
+                name.push(format!(".{counter}"));
+            }
+            name
+        });
         if name.len() + INFO_SUFFIX.len() > 255 {
             name = crate::safe_fs::random_token().into();
         }
         let info_path = info.join(info_file_name(&name));
         let trashed_path = files.join(&name);
+        if info_path.symlink_metadata().is_ok() {
+            continue;
+        }
+        let item = TrashItem {
+            trashed_path: trashed_path.clone(),
+            info_path: info_path.clone(),
+            original_path: path.clone(),
+            deleted_at: Some(SystemTime::now()),
+            is_dir: meta.is_dir(),
+            size: meta.len(),
+            volume_device: volume_root(root).and_then(|_| root.metadata().ok().map(|m| m.dev())),
+            receipt: Some(CopyRecord::before(&path, &trashed_path)),
+        };
+        about(&item)?;
         let mut file = match create_new_private(&info_path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -421,18 +545,12 @@ pub fn trash_one_at(path: &Path, root: &Path) -> Result<TrashItem> {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 continue;
             }
+            if e.kind() == io::ErrorKind::CrossesDevices {
+                return Err(NoTrash("There is no Trash for this folder".into()).into());
+            }
             return Err(e.into());
         }
-        return Ok(TrashItem {
-            trashed_path,
-            info_path,
-            original_path: path,
-            deleted_at: Some(SystemTime::now()),
-            is_dir: meta.is_dir(),
-            size: meta.len(),
-            volume_device: volume_root(root).and_then(|_| root.metadata().ok().map(|m| m.dev())),
-            receipt: None,
-        });
+        return Ok(item);
     }
     bail!("no free Trash name")
 }
@@ -444,17 +562,24 @@ pub fn restore(items: &[TrashItem]) -> Result<usize> {
 pub(crate) fn restore_paths(items: &[TrashItem]) -> Result<Vec<PathBuf>> {
     let mut plans = Vec::with_capacity(items.len());
     for item in items {
-        plans.push(plan_restore(item)?);
+        plans.push(plan_restore(&item.trashed_path, item.volume_device)?);
     }
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut moved: Vec<(PathBuf, PathBuf, Vec<PathBuf>)> = Vec::new();
     for plan in &plans {
         match commit_restore(plan) {
-            Ok(target) => moved.push((target, plan.item.trashed_path.clone())),
+            Ok((target, created)) => moved.push((target, plan.trashed.clone(), created)),
             Err(e) => {
                 let mut stuck = Vec::new();
-                for (target, trashed) in moved.iter().rev() {
-                    if let Err(error) = crate::safe_fs::rename_new(target, trashed) {
-                        stuck.push(format!("{}: {error}", target.display()));
+                for (target, trashed, created) in moved.iter().rev() {
+                    match crate::safe_fs::rename_new(target, trashed) {
+                        Ok(()) => {
+                            for folder in created.iter().rev() {
+                                let _ = fs::remove_dir(folder);
+                            }
+                        }
+                        Err(error) => {
+                            stuck.push(format!("{}: {error}", target.display()));
+                        }
                     }
                 }
                 if stuck.is_empty() {
@@ -467,123 +592,278 @@ pub(crate) fn restore_paths(items: &[TrashItem]) -> Result<Vec<PathBuf>> {
     for plan in &plans {
         let _ = fs::remove_file(&plan.info_path);
     }
-    Ok(moved.into_iter().map(|(target, _)| target).collect())
+    Ok(moved.into_iter().map(|(target, _, _)| target).collect())
 }
 
 pub fn restore_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
-    let mut report = OpReport {
-        operation: "Undo Move to Trash".into(),
-        ..OpReport::default()
+    let resolved: Vec<PathBuf> = items
+        .iter()
+        .map(|item| {
+            if ctx.finished(&item.trashed_path) {
+                item.trashed_path.clone()
+            } else {
+                resolve_trashed(item)
+            }
+        })
+        .collect();
+    let items = items.iter().zip(&resolved).map(|(item, trashed)| Job {
+        trashed: trashed.as_path(),
+        volume: item.volume_device,
+        verify: None,
+        wanted: Some(item),
+    });
+    restore_each("Undo Move to Trash", items, ctx)
+}
+
+struct Job<'a> {
+    trashed: &'a Path,
+    volume: Option<u64>,
+    verify: Option<&'a DeleteTarget>,
+    wanted: Option<&'a TrashItem>,
+}
+
+fn resolve_trashed(item: &TrashItem) -> PathBuf {
+    let usable = |path: &Path| {
+        if path.symlink_metadata().is_err() {
+            return false;
+        }
+        if let Some(receipt) = item
+            .receipt
+            .as_ref()
+            .filter(|record| record.destination == item.trashed_path)
+            && !receipt.matches_at(path)
+        {
+            return false;
+        }
+        find_info_for(path)
+            .and_then(|info| parse_info(&info))
+            .is_ok_and(|meta| meta.path == item.original_path)
     };
+    if usable(&item.trashed_path) {
+        return item.trashed_path.clone();
+    }
+    let trashed_receipt = item
+        .receipt
+        .as_ref()
+        .filter(|record| record.destination == item.trashed_path);
+    if item.receipt.is_some() && trashed_receipt.is_none() {
+        return item.trashed_path.clone();
+    }
+    let Ok(all) = list_items() else {
+        return item.trashed_path.clone();
+    };
+    let mut found: Vec<PathBuf> = all
+        .into_iter()
+        .filter(|candidate| {
+            candidate.original_path == item.original_path
+                && candidate.trashed_path != item.trashed_path
+                && candidate.trashed_path.symlink_metadata().is_ok()
+                && trashed_receipt.is_none_or(|receipt| receipt.matches_at(&candidate.trashed_path))
+        })
+        .map(|candidate| candidate.trashed_path)
+        .collect();
+    found.sort();
+    found
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| item.trashed_path.clone())
+}
+
+pub fn restore_all(items: &[Restoring], ctx: &OpContext) -> OpReport {
+    let items = items.iter().map(|item| {
+        let target = &item.target;
+        Job {
+            trashed: target.path.as_path(),
+            volume: item.volume_device,
+            verify: Some(target),
+            wanted: None,
+        }
+    });
+    restore_each("Restore", items, ctx)
+}
+
+fn restore_each<'a>(
+    operation: &str,
+    items: impl ExactSizeIterator<Item = Job<'a>>,
+    ctx: &OpContext,
+) -> OpReport {
+    let mut report = ctx.report_so_far(operation);
     let total = items.len() as u64;
-    for item in items {
+    for job in items {
+        let trashed = job.trashed;
+        if ctx.finished(trashed) {
+            continue;
+        }
         if !ctx.wait_here() {
-            report.cancelled = true;
+            ctx.halt(&mut report);
             break;
         }
-        report_progress(ctx, "Restore", &item.trashed_path, report.items, total);
-        let restored = plan_restore(item).and_then(|plan| {
-            CopyRecord::track(&item.trashed_path, || commit_restore(&plan)).map(|r| (plan, r))
-        });
+        report_progress(ctx, "Restore", trashed, report.items, total);
+        if ctx.halt(&mut report) {
+            break;
+        }
+        let restored = job
+            .verify
+            .map_or(Ok(()), DeleteTarget::verify)
+            .and_then(|()| plan_restore(trashed, job.volume))
+            .and_then(|mut plan| {
+                if let Some(wanted) = job.wanted {
+                    let known = wanted
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.same_object(trashed));
+                    anyhow::ensure!(
+                        known || plan.target == wanted.original_path,
+                        "another item has taken its place in the Trash"
+                    );
+                    plan.target.clone_from(&wanted.original_path);
+                }
+                Ok(plan)
+            })
+            .and_then(|plan| restore_one(&plan, ctx));
         match restored {
-            Ok((plan, receipt)) => {
-                let _ = fs::remove_file(&plan.info_path);
-                let target = receipt.destination.clone();
-                report.receipts.push(receipt);
-                report.succeeded += 1;
-                report.items += 1;
-                report
-                    .moved
-                    .push((item.trashed_path.clone(), target.clone()));
-                report.created.push(target.clone());
-                report.restored.push(Restored {
-                    original: plan.target,
-                    target,
-                });
-            }
-            Err(e) => report
-                .failed
-                .push((item.trashed_path.clone(), format!("{e:#}"))),
+            Ok(part) => report.absorb(part),
+            Err(e) => report.failed.push((trashed.to_owned(), format!("{e:#}"))),
         }
     }
     report
 }
 
+fn restore_one(plan: &RestorePlan, ctx: &OpContext) -> Result<OpReport> {
+    let part = |receipt: &CopyRecord| OpReport {
+        moved: vec![(plan.trashed.clone(), receipt.destination.clone())],
+        created: vec![receipt.destination.clone()],
+        restored: vec![Restored {
+            original: plan.target.clone(),
+            target: receipt.destination.clone(),
+        }],
+        receipts: vec![receipt.clone()],
+        ..OpReport::one()
+    };
+    let mut created = Vec::new();
+    if let Err(error) = create_parent_chain(&plan.target, &mut created) {
+        for folder in created.iter().rev() {
+            let _ = fs::remove_dir(folder);
+        }
+        return Err(error);
+    }
+    let mut receipt = match CopyRecord::track(&plan.trashed, |before| {
+        move_restored(
+            &plan.trashed,
+            &plan.target,
+            Some(plan.device),
+            &|target| {
+                let mut record = before.at(target);
+                record.made_dirs.clone_from(&created);
+                let change = (Some(plan.trashed.as_path()), target);
+                ctx.expect(&plan.trashed, change, part(&record))
+            },
+            &mut Vec::new(),
+        )
+    }) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            for folder in created.iter().rev() {
+                let _ = fs::remove_dir(folder);
+            }
+            return Err(error);
+        }
+    };
+    receipt.made_dirs = created;
+    let _ = fs::remove_file(&plan.info_path);
+    Ok(part(&receipt))
+}
+
+pub fn restored_item(item: &Restoring, receipt: &CopyRecord) -> Option<TrashItem> {
+    let trashed_path = item.target.path.clone();
+    let root = trashed_path.parent()?.parent()?;
+    Some(TrashItem {
+        info_path: root
+            .join(INFO_DIR)
+            .join(info_file_name(trashed_path.file_name()?)),
+        original_path: receipt.destination.clone(),
+        deleted_at: None,
+        is_dir: item.is_dir,
+        size: item.size,
+        volume_device: item.volume_device,
+        receipt: Some(receipt.clone()),
+        trashed_path,
+    })
+}
+
+pub(crate) fn made_item(receipt: &CopyRecord) -> TrashItem {
+    let meta = receipt.destination.symlink_metadata().ok();
+    TrashItem {
+        trashed_path: PathBuf::new(),
+        info_path: PathBuf::new(),
+        original_path: receipt.destination.clone(),
+        deleted_at: None,
+        is_dir: meta.as_ref().is_some_and(std::fs::Metadata::is_dir),
+        size: meta.as_ref().map_or(0, std::fs::Metadata::len),
+        volume_device: None,
+        receipt: Some(receipt.clone()),
+    }
+}
+
 struct RestorePlan {
-    item: TrashItem,
+    trashed: PathBuf,
     info_path: PathBuf,
     target: PathBuf,
     device: u64,
 }
 
-fn plan_restore(item: &TrashItem) -> Result<RestorePlan> {
-    let info_path = find_info_for(&item.trashed_path)?;
+fn plan_restore(trashed: &Path, volume_device: Option<u64>) -> Result<RestorePlan> {
+    let info_path = find_info_for(trashed)?;
     let meta = parse_info(&info_path)?;
     let root = info_path
         .parent()
         .and_then(Path::parent)
         .context("invalid Trash folder")?;
     if let Some(volume) = volume_root(root) {
-        ensure_volume(root, volume, item.volume_device)?;
+        ensure_volume(root, volume, volume_device)?;
     }
     let device = root
         .metadata()
         .context("the Trash on this volume is no longer available")?
         .dev();
     Ok(RestorePlan {
-        item: item.clone(),
+        trashed: trashed.to_owned(),
         info_path,
         target: meta.path,
         device,
     })
 }
 
-fn commit_restore(plan: &RestorePlan) -> Result<PathBuf> {
-    move_restored(&plan.item.trashed_path, &plan.target, Some(plan.device))
-}
-
-pub fn restore_entry(entry: &Entry) -> Result<(Restored, TrashItem)> {
-    let info_path = find_info_for(&entry.path)?;
-    let meta = parse_info(&info_path)?;
-    let root = info_path
-        .parent()
-        .and_then(Path::parent)
-        .context("invalid Trash folder")?;
-    if let Some(volume) = volume_root(root) {
-        ensure_volume(root, volume, (entry.dev != 0).then_some(entry.dev))?;
+fn commit_restore(plan: &RestorePlan) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let mut created = Vec::new();
+    match move_restored(
+        &plan.trashed,
+        &plan.target,
+        Some(plan.device),
+        &|_| Ok(()),
+        &mut created,
+    ) {
+        Ok(target) => Ok((target, created)),
+        Err(error) => {
+            for folder in created.iter().rev() {
+                let _ = fs::remove_dir(folder);
+            }
+            Err(error)
+        }
     }
-    let device = root
-        .metadata()
-        .context("the Trash on this volume is no longer available")?
-        .dev();
-    let receipt = CopyRecord::track(&entry.path, || {
-        move_restored(&entry.path, &meta.path, Some(device))
-    })?;
-    let _ = fs::remove_file(&info_path);
-    let target = receipt.destination.clone();
-    Ok((
-        Restored {
-            original: meta.path,
-            target: target.clone(),
-        },
-        TrashItem {
-            trashed_path: entry.path.clone(),
-            info_path,
-            original_path: target,
-            deleted_at: None,
-            is_dir: entry.is_dir(),
-            size: entry.size,
-            volume_device: (entry.dev != 0).then_some(entry.dev),
-            receipt: Some(receipt),
-        },
-    ))
 }
 
-fn move_restored(trashed: &Path, original: &Path, device: Option<u64>) -> Result<PathBuf> {
+fn move_restored(
+    trashed: &Path,
+    original: &Path,
+    device: Option<u64>,
+    about: &dyn Fn(&Path) -> io::Result<()>,
+    created: &mut Vec<PathBuf>,
+) -> Result<PathBuf> {
     use rustix::fs::{Mode, OFlags, RenameFlags, fstat, openat, renameat_with};
     use rustix::io::Errno;
 
-    create_parent_chain(original)?;
+    create_parent_chain(original, created)?;
     let source_parent = trashed.parent().context("not inside a Trash folder")?;
     let target_parent = original.parent().context("original path has no parent")?;
     let source_fd = openat(
@@ -604,6 +884,7 @@ fn move_restored(trashed: &Path, original: &Path, device: Option<u64>) -> Result
     for _ in 0..32 {
         let target = crate::operations::unique_path(original);
         let name = target.file_name().context("invalid restore name")?;
+        about(&target)?;
         match renameat_with(
             &source_fd,
             source_name,
@@ -614,7 +895,7 @@ fn move_restored(trashed: &Path, original: &Path, device: Option<u64>) -> Result
             Ok(()) => return Ok(target),
             Err(e) if e == Errno::EXIST => last = e.into(),
             Err(e) => {
-                return Err(e).with_context(|| format!("restoring {}", trashed.display()));
+                return Err(e).with_context(|| format!("restoring to {}", target_parent.display()));
             }
         }
     }
@@ -636,7 +917,7 @@ fn open_dir_chain(path: &Path) -> io::Result<rustix::fd::OwnedFd> {
     Ok(fd)
 }
 
-fn create_parent_chain(path: &Path) -> Result<()> {
+fn create_parent_chain(path: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
     let parent = path.parent().context("original path has no parent")?;
     let mut current = PathBuf::new();
     for component in parent.components() {
@@ -653,6 +934,7 @@ fn create_parent_chain(path: &Path) -> Result<()> {
                         if !current.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                             bail!("{} is not a real folder", current.display());
                         }
+                        created.push(current.clone());
                     }
                     Err(e) => {
                         return Err(e).with_context(|| format!("checking {}", current.display()));
@@ -663,6 +945,14 @@ fn create_parent_chain(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn name_before(trashed: &Path) -> Option<OsString> {
+    if trashed.parent()?.file_name()? != FILES_DIR {
+        return None;
+    }
+    let meta = read_info(&find_info_for(trashed).ok()?).ok()?;
+    meta.path.file_name().map(ToOwned::to_owned)
 }
 
 pub fn find_info_for(trashed: &Path) -> Result<PathBuf> {
@@ -704,24 +994,29 @@ fn delete_checked<T>(
     path_of: impl Fn(&T) -> &PathBuf,
     verify: impl Fn(&T) -> Result<()>,
 ) -> OpReport {
-    let mut report = OpReport {
-        operation: "Delete".into(),
-        ..OpReport::default()
-    };
-    let total = targets.len() as u64;
+    let mut report = ctx.report_so_far("Delete");
     let mounts = removal_mounts();
+    let mut sweep =
+        Sweep::new(ctx, "Delete", targets.iter().map(|t| path_of(t).as_path())).forced();
+    let resumed = ctx.journal.as_ref().is_some_and(Journal::resumed);
     for target in targets {
         let path = path_of(target);
         if !ctx.wait_here() {
-            report.cancelled = true;
+            ctx.halt(&mut report);
             break;
         }
-        report_progress(ctx, "Delete", path, report.items, total);
-        match verify(target).and_then(|_| remove_trashed(roots, path, &mounts)) {
-            Ok(()) => {
-                report.succeeded += 1;
-                report.items += 1;
-            }
+        sweep.starting(path);
+        if ctx.halt(&mut report) {
+            break;
+        }
+        let checked = if resumed && gone(path) {
+            Ok(())
+        } else {
+            verify(target)
+        };
+        match checked.and_then(|_| remove_trashed(roots, path, &mounts, &mut sweep)) {
+            Ok(()) => ctx.part(path, OpReport::one(), &mut report),
+            Err(_) if ctx.halt(&mut report) => break,
             Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
     }
@@ -745,17 +1040,24 @@ fn empty_in(roots: &[PathBuf], ctx: &OpContext) -> OpReport {
         work.extend(read.flatten().map(|e| e.path()));
     }
     let mounts = removal_mounts();
-    let total = work.len() as u64;
+    let mut sweep = Sweep::new(ctx, "Empty Trash", work.iter().map(PathBuf::as_path)).forced();
     for path in &work {
         if !ctx.wait_here() {
             report.cancelled = true;
             return report;
         }
-        report_progress(ctx, "Empty Trash", path, report.items, total);
-        match remove_trashed(roots, path, &mounts) {
+        sweep.starting(path);
+        if ctx.halt(&mut report) {
+            return report;
+        }
+        match remove_trashed(roots, path, &mounts, &mut sweep) {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
+            }
+            Err(_) if ctx.cancelled() => {
+                report.cancelled = true;
+                return report;
             }
             Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
@@ -777,6 +1079,90 @@ fn report_progress(ctx: &OpContext, operation: &str, current: &Path, done: u64, 
         total_items: total,
         ..Progress::default()
     });
+}
+
+pub(crate) struct Sweep<'a> {
+    ctx: &'a OpContext,
+    operation: &'static str,
+    forced: bool,
+    done: u64,
+    total: u64,
+}
+
+impl<'a> Sweep<'a> {
+    pub(crate) fn new<'p>(
+        ctx: &'a OpContext,
+        operation: &'static str,
+        paths: impl Iterator<Item = &'p Path>,
+    ) -> Self {
+        let mut total = 0;
+        for path in paths {
+            for _ in walkdir::WalkDir::new(path).follow_links(false) {
+                if ctx.halted() {
+                    break;
+                }
+                total += 1;
+            }
+        }
+        Self {
+            ctx,
+            operation,
+            forced: false,
+            done: 0,
+            total,
+        }
+    }
+
+    fn forced(self) -> Self {
+        Self {
+            forced: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn starting(&self, path: &Path) {
+        report_progress(self.ctx, self.operation, path, self.done, self.total);
+    }
+
+    pub(crate) fn removed(&mut self, path: &Path) {
+        self.done += 1;
+        self.total = self.total.max(self.done);
+        if self.done.is_multiple_of(REMOVALS_PER_REPORT) {
+            self.starting(path);
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.ctx.wait_here() {
+            Ok(())
+        } else {
+            Err(io::Error::other("cancelled"))
+        }
+    }
+}
+
+pub(crate) fn sweep_tree(path: &Path, sweep: &mut Sweep) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() {
+        fs::remove_file(path)?;
+        sweep.removed(path);
+        return Ok(());
+    }
+    crate::mounts::check_unmounted(path)?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other("this folder cannot be deleted"));
+    };
+    let parent = parent.canonicalize()?;
+    let path = parent.join(name);
+    let parent = openat(
+        rustix::fs::CWD,
+        &parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    remove_in(&parent, name, &path, &removal_mounts(), sweep)
 }
 
 struct TrashedPath {
@@ -822,10 +1208,24 @@ fn locate_trashed(roots: &[PathBuf], path: &Path) -> Result<TrashedPath> {
     })
 }
 
-fn remove_trashed(roots: &[PathBuf], path: &Path, mounts: &[PathBuf]) -> Result<()> {
+fn remove_trashed(
+    roots: &[PathBuf],
+    path: &Path,
+    mounts: &[PathBuf],
+    sweep: &mut Sweep,
+) -> Result<()> {
     let located = locate_trashed(roots, path)?;
-    remove_in(&located.files, &located.name, &located.target, mounts)
-        .with_context(|| format!("could not remove {}", located.name.to_string_lossy()))?;
+    if let Err(error) = remove_in(
+        &located.files,
+        &located.name,
+        &located.target,
+        mounts,
+        sweep,
+    ) {
+        forget_directory_size(&located.root, &located.name);
+        return Err(error)
+            .with_context(|| format!("could not remove {}", located.name.to_string_lossy()));
+    }
     match fs::remove_file(
         located
             .root
@@ -875,7 +1275,9 @@ fn remove_ignoring_missing(path: &Path, mounts: &[PathBuf]) -> io::Result<()> {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    remove_in(&parent_fd, name, path, mounts)
+    let ctx = OpContext::default();
+    let mut sweep = Sweep::new(&ctx, "Delete", std::iter::once(path)).forced();
+    remove_in(&parent_fd, name, path, mounts, &mut sweep)
 }
 
 fn remove_in(
@@ -883,6 +1285,7 @@ fn remove_in(
     name: &OsStr,
     path: &Path,
     mounts: &[PathBuf],
+    sweep: &mut Sweep,
 ) -> io::Result<()> {
     use rustix::fs::{AtFlags, FileType, statat};
     use rustix::io::Errno;
@@ -893,7 +1296,9 @@ fn remove_in(
         Err(e) => return Err(e.into()),
     };
     if FileType::from_raw_mode(meta.st_mode) != FileType::Directory {
-        return unlink_at(dir, name, AtFlags::empty());
+        unlink_at(dir, name, AtFlags::empty(), sweep.forced)?;
+        sweep.removed(path);
+        return Ok(());
     }
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(mount) = mounted_subtree(&resolved, mounts) {
@@ -902,23 +1307,31 @@ fn remove_in(
             mount.display()
         )));
     }
-    let fd = open_dir_at(dir, name)?;
+    let fd = open_dir_at(dir, name, sweep.forced)?;
     let device = rustix::fs::fstat(&fd)?.st_dev;
     let mount = mount_id(&fd);
-    remove_children(&fd, device, mount, path, mounts)?;
-    unlink_at(dir, name, AtFlags::REMOVEDIR)
+    let within: Vec<PathBuf> = mounts
+        .iter()
+        .filter(|mount| mount.starts_with(path))
+        .cloned()
+        .collect();
+    remove_children(&fd, device, mount, path, &within, sweep)?;
+    unlink_at(dir, name, AtFlags::REMOVEDIR, sweep.forced)?;
+    sweep.removed(path);
+    Ok(())
 }
 
 fn unlink_at(
     dir: &rustix::fd::OwnedFd,
     name: &OsStr,
     flags: rustix::fs::AtFlags,
+    forced: bool,
 ) -> io::Result<()> {
     use rustix::fs::{Mode, fchmod, unlinkat};
     use rustix::io::Errno;
 
     match unlinkat(dir, name, flags) {
-        Err(e) if e == Errno::ACCESS || e == Errno::PERM => {
+        Err(e) if forced && (e == Errno::ACCESS || e == Errno::PERM) => {
             fchmod(dir, Mode::RWXU)?;
             Ok(unlinkat(dir, name, flags)?)
         }
@@ -926,13 +1339,17 @@ fn unlink_at(
     }
 }
 
-fn open_dir_at(parent: &rustix::fd::OwnedFd, name: &OsStr) -> io::Result<rustix::fd::OwnedFd> {
+fn open_dir_at(
+    parent: &rustix::fd::OwnedFd,
+    name: &OsStr,
+    forced: bool,
+) -> io::Result<rustix::fd::OwnedFd> {
     use rustix::fs::{AtFlags, Mode, OFlags, chmodat, openat};
     use rustix::io::Errno;
 
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match openat(parent, name, flags, Mode::empty()) {
-        Err(e) if e == Errno::ACCESS || e == Errno::PERM => {
+        Err(e) if forced && (e == Errno::ACCESS || e == Errno::PERM) => {
             chmodat(parent, name, Mode::RWXU, AtFlags::empty())?;
             Ok(openat(parent, name, flags, Mode::empty())?)
         }
@@ -955,6 +1372,7 @@ fn remove_children(
     mount: Option<u64>,
     path: &Path,
     mounts: &[PathBuf],
+    sweep: &mut Sweep,
 ) -> io::Result<()> {
     use rustix::fs::{AtFlags, Dir, FileType, statat};
     use rustix::io::Errno;
@@ -964,6 +1382,7 @@ fn remove_children(
         let Some(entry) = entries.next() else {
             return Ok(());
         };
+        sweep.check()?;
         let entry = entry?;
         let name = entry.file_name();
         let bytes = name.to_bytes();
@@ -984,7 +1403,7 @@ fn remove_children(
             Err(e) => return Err(e.into()),
         };
         if FileType::from_raw_mode(meta.st_mode) == FileType::Directory {
-            let fd = match open_dir_at(dir, name) {
+            let fd = match open_dir_at(dir, name, sweep.forced) {
                 Ok(fd) => fd,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -999,18 +1418,42 @@ fn remove_children(
                     child.display()
                 )));
             }
-            remove_children(&fd, device, mount, &child, mounts)?;
-            match unlink_at(dir, name, AtFlags::REMOVEDIR) {
+            remove_children(&fd, device, mount, &child, mounts, sweep)?;
+            match unlink_at(dir, name, AtFlags::REMOVEDIR, sweep.forced) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
-                Ok(()) => {}
+                Ok(()) => sweep.removed(&child),
             }
         } else {
-            match unlink_at(dir, name, AtFlags::empty()) {
+            match unlink_at(dir, name, AtFlags::empty(), sweep.forced) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
-                Ok(()) => {}
+                Ok(()) => sweep.removed(&child),
             }
+        }
+    }
+}
+
+fn gone(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+fn fresh(entry: &fs::DirEntry) -> bool {
+    entry
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age < ORPHAN_GRACE)
+}
+
+fn drop_stale_sizes(root: &Path) {
+    let suffix = format!("-{DIRECTORY_SIZES}");
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.as_bytes();
+        if name.starts_with(b".") && name.ends_with(suffix.as_bytes()) && !fresh(&entry) {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -1022,13 +1465,7 @@ fn purge_orphan_infos(root: &Path) -> usize {
     };
     let mut removed = 0;
     for entry in read.flatten() {
-        let fresh = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .is_some_and(|age| age < ORPHAN_GRACE);
-        if fresh {
+        if fresh(&entry) {
             continue;
         }
         let file_name = entry.file_name();
@@ -1037,15 +1474,78 @@ fn purge_orphan_infos(root: &Path) -> usize {
             .strip_suffix(INFO_SUFFIX.as_bytes())
             .or_else(|| file_name.strip_suffix(INFO_TEMP_SUFFIX.as_bytes()));
         let Some(stem) = stem else { continue };
-        let missing = matches!(
-            files.join(OsStr::from_bytes(stem)).symlink_metadata(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound
-        );
-        if missing && fs::remove_file(entry.path()).is_ok() {
+        if gone(&files.join(OsStr::from_bytes(stem))) && fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
     removed
+}
+
+struct DirectorySizes {
+    cache: PathBuf,
+    known: HashMap<Vec<u8>, (u64, u64)>,
+    learned: bool,
+}
+
+impl DirectorySizes {
+    fn open(root: &Path) -> Self {
+        let cache = root.join(DIRECTORY_SIZES);
+        let text = fs::read_to_string(&cache).unwrap_or_default();
+        let known = text
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(3, ' ');
+                let size = parts.next()?.parse().ok()?;
+                let stamp = parts.next()?.parse().ok()?;
+                Some((percent_decode_str(parts.next()?).collect(), (size, stamp)))
+            })
+            .collect();
+        Self {
+            cache,
+            known,
+            learned: false,
+        }
+    }
+
+    fn size_of(&mut self, folder: &Path, info: &Path) -> u64 {
+        let stamp = info
+            .symlink_metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok());
+        let (Some(stamp), Some(name)) = (stamp, folder.file_name()) else {
+            return directory_size(folder).unwrap_or(0);
+        };
+        let millis = stamp.as_millis() as u64;
+        if let Some((size, known)) = self.known.get(name.as_bytes())
+            && (*known == millis || *known == stamp.as_secs())
+        {
+            return *size;
+        }
+        let size = directory_size(folder).unwrap_or(0);
+        self.known.insert(name.as_bytes().to_vec(), (size, millis));
+        self.learned = true;
+        size
+    }
+
+    fn save(mut self, present: &HashSet<OsString>) {
+        if !self.learned {
+            return;
+        }
+        self.known
+            .retain(|name, _| present.contains(OsStr::from_bytes(name)));
+        let mut lines: Vec<String> = self
+            .known
+            .iter()
+            .map(|(name, (size, stamp))| {
+                format!("{size} {stamp} {}\n", percent_encode(name, PATH_ENCODE))
+            })
+            .collect();
+        lines.sort();
+        let _ = crate::safe_fs::write_atomic(&self.cache, |file| {
+            Ok(file.write_all(lines.concat().as_bytes())?)
+        });
+    }
 }
 
 fn forget_directory_size(root: &Path, name: &OsStr) {
@@ -1065,13 +1565,14 @@ fn forget_directory_size(root: &Path, name: &OsStr) {
     if kept.len() == text.lines().count() {
         return;
     }
+    drop_stale_sizes(root);
     let body = kept.iter().map(|l| format!("{l}\n")).collect::<String>();
     let _ = crate::safe_fs::write_atomic(&cache, |f| Ok(f.write_all(body.as_bytes())?));
 }
 
 pub fn ensure_trash_root(topdir: &Path) -> Result<PathBuf> {
     if crate::mounts::trash_disabled(topdir) {
-        bail!("Trash is turned off for this location");
+        return Err(NoTrash("Trash is turned off for this location".into()).into());
     }
     let home = home_trash();
     let existing = home
@@ -1190,6 +1691,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_drive_that_takes_no_trash_folder_is_told_apart_from_other_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let drive = dir.path().join("drive");
+        fs::create_dir(&drive).unwrap();
+        let file = dir.path().join("kept.txt");
+        fs::write(&file, "x").unwrap();
+        fs::set_permissions(&drive, fs::Permissions::from_mode(0o555)).unwrap();
+        if dir.path().metadata().unwrap().uid() == 0 {
+            return;
+        }
+        let root = drive.join(format!(".Trash-{}", rustix::process::getuid().as_raw()));
+        let refused = trash_one_at(&file, &root).unwrap_err();
+        let missing = trash_one_at(&dir.path().join("gone"), &root).unwrap_err();
+        fs::set_permissions(&drive, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(refused.is::<NoTrash>(), "{refused:#}");
+        assert!(!missing.is::<NoTrash>(), "{missing:#}");
+        assert!(file.exists());
+    }
+
+    #[test]
     fn trash_round_trip_with_isolated_home() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Trash");
@@ -1220,6 +1742,26 @@ mod tests {
         assert_eq!(fs::read_to_string(&source).unwrap(), "new");
         assert_eq!(fs::read_to_string(&expected).unwrap(), "old");
         assert_eq!(source, dir.path().join("note.txt"));
+    }
+
+    #[test]
+    fn the_original_place_is_known_after_a_file_takes_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trash");
+        fs::create_dir_all(root.join(FILES_DIR)).unwrap();
+        fs::create_dir_all(root.join(INFO_DIR)).unwrap();
+        let folder = dir.path().join("p");
+        let source = folder.join("note.txt");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&source, "old").unwrap();
+        let item = trash_one_at(&source, &root).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        fs::write(&folder, "now a file").unwrap();
+        let listed = collect_items(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(listed[0].original_path, source);
+        assert!(listed[0].deleted_at.is_some());
+        assert_ne!(restore(&[item]).ok(), Some(1));
+        assert!(listed[0].trashed_path.exists());
     }
 
     #[test]
@@ -1378,7 +1920,7 @@ mod tests {
 
     #[test]
     fn restore_refuses_an_original_folder_that_changed_volumes() {
-        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+        let Ok(other) = tempfile::tempdir_in(crate::own_home::other_drive()) else {
             return;
         };
         let (dir, root, _roots) = fixture();
@@ -1537,7 +2079,10 @@ mod tests {
         let item = trash_one_at(&source, &root).unwrap();
         let mut entry = Entry::from_path(item.trashed_path.clone(), false);
         entry.dev = entry.dev.saturating_add(1);
-        assert!(restore_entry(&entry).is_err());
+        let task = crate::task::Task::Restore {
+            items: vec![(&entry).into()],
+        };
+        assert!(!task.perform(&OpContext::default()).ok());
         assert!(item.trashed_path.exists());
     }
 
@@ -1811,7 +2356,9 @@ mod tests {
         fs::rename(root.join("files"), root.join("files-real")).unwrap();
         std::os::unix::fs::symlink(&victim, root.join("files")).unwrap();
         let target = root.join("files/item");
-        remove_in(&files, OsStr::new("item"), &target, &[]).unwrap();
+        let ctx = OpContext::default();
+        let mut sweep = Sweep::new(&ctx, "Delete", std::iter::once(target.as_path())).forced();
+        remove_in(&files, OsStr::new("item"), &target, &[], &mut sweep).unwrap();
         assert!(!root.join("files-real/item").exists());
         assert_eq!(fs::read_to_string(victim.join("keep")).unwrap(), "keep");
         assert!(!victim.join("item").exists());
@@ -1844,5 +2391,89 @@ mod tests {
             fs::read_to_string(outside.join("deep/keep.txt")).unwrap(),
             "keep"
         );
+    }
+
+    #[test]
+    fn trashinfo_and_directorysizes_handle_damaged_and_arbitrary_bytes() {
+        use tear_pbt::prelude::*;
+
+        const RUNS: usize = 200;
+
+        let info_structured = gens::tuple((
+            gens::bool(),
+            gens::bool(),
+            gens::bytes_len(0..=48),
+            gens::string().max_len(32),
+        ))
+        .map(|(header, absolute, path_bytes, date)| {
+            let mut out = Vec::new();
+            if header {
+                out.extend_from_slice(b"[Trash Info]\n");
+            }
+            out.extend_from_slice(b"Path=");
+            if absolute {
+                out.extend_from_slice(b"/tmp/");
+                for &b in &path_bytes {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+                        out.push(b);
+                    } else if b != 0 && b != b'\n' && b != b'\r' {
+                        out.extend_from_slice(format!("%{b:02X}").as_bytes());
+                    }
+                }
+            } else {
+                out.extend_from_slice(&path_bytes);
+            }
+            out.extend_from_slice(b"\nDeletionDate=");
+            out.extend_from_slice(date.as_bytes());
+            out.push(b'\n');
+            out
+        });
+        let info_gen = gens::frequency([(4, info_structured), (3, gens::bytes_len(0..=256))]);
+
+        let sizes_structured = gens::vec(
+            gens::tuple((
+                gens::string().max_len(12),
+                gens::string().max_len(12),
+                gens::string().max_len(24),
+            )),
+            0..=8,
+        )
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(a, b, c)| format!("{a} {b} {c}\n"))
+                .collect::<String>()
+                .into_bytes()
+        });
+        let sizes_gen = gens::frequency([(4, sizes_structured), (3, gens::bytes_len(0..=256))]);
+
+        property((info_gen, sizes_gen), |_, (info_bytes, sizes_bytes)| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("Trash");
+            fs::create_dir_all(root.join(FILES_DIR)).unwrap();
+            fs::create_dir_all(root.join(INFO_DIR)).unwrap();
+            let info_path = root.join(INFO_DIR).join("item.trashinfo");
+            fs::write(&info_path, &info_bytes).unwrap();
+            if let Ok(meta) = parse_info(&info_path) {
+                prop_assert!(meta.path.is_absolute());
+                prop_assert!(!meta.path.as_os_str().as_bytes().contains(&0));
+                prop_assert!(meta.path.components().all(|c| c != Component::ParentDir));
+            }
+            if let Ok(text) = std::str::from_utf8(&info_bytes) {
+                let _ = parse_local_time(text);
+            }
+
+            fs::write(root.join(DIRECTORY_SIZES), &sizes_bytes).unwrap();
+            let mut sizes = DirectorySizes::open(&root);
+            let folder = root.join(FILES_DIR).join("dir");
+            fs::create_dir(&folder).unwrap();
+            let _ = sizes.size_of(&folder, &info_path);
+            let mut present = HashSet::new();
+            present.insert(OsString::from("dir"));
+            sizes.save(&present);
+        })
+        .id("fuzz-trash-info-and-directorysizes")
+        .runs(RUNS)
+        .failure_dir("none")
+        .check();
     }
 }

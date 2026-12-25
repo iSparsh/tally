@@ -179,18 +179,24 @@ impl Trial {
         let found = self.jobs.iter().position(|job| job.id == id);
         prop_assert!(found.is_some(), "event-from-another-trial: {id}");
         let index = found.unwrap();
+        if let OpEvent::Adopted { job, .. } = event {
+            prop_assert_eq!(job.id, id, "adopted-as-itself");
+            prop_assert_eq!(window, self.jobs[index].window, "adopted-by-new-window");
+            prop_assert!(self.open[window], "adopted-by-open-window");
+            return;
+        }
         let finished = self.jobs[index].report.is_some();
         let earlier = self.jobs[..index].iter().all(|job| job.report.is_some());
         let event = match event {
             OpEvent::Done { report } if !finished => {
-                self.jobs[index].report = Some(report);
+                self.jobs[index].report = Some(*report);
                 None
             }
             event => Some(event),
         };
         prop_assert!(!finished, "silent-after-done: {event:?}");
         prop_assert!(
-            earlier,
+            earlier || self.jobs[index].cancelled && event.is_none(),
             "queue-order: job {id} spoke before earlier jobs finished"
         );
         let own = self.jobs[index].window;
@@ -201,7 +207,7 @@ impl Trial {
         prop_assert_eq!(window, own, "events-reach-own-window");
         prop_assert!(self.open[window], "closed-window-silent: {event:?}");
         match event {
-            OpEvent::Started | OpEvent::Progress(_) => {}
+            OpEvent::Started { .. } | OpEvent::Progress(_) => {}
             OpEvent::Conflict { conflict, reply } => {
                 let job = &self.jobs[index];
                 prop_assert!(self.question.is_none(), "one-question-at-a-time");
@@ -222,8 +228,8 @@ impl Trial {
                     reply,
                 });
             }
-            OpEvent::Done { .. } => {}
-            OpEvent::Password { .. } => prop_assert!(false, "unexpected-password"),
+            OpEvent::Done { .. } | OpEvent::Adopted { .. } => {}
+            OpEvent::Gone | OpEvent::Password { .. } => prop_assert!(false, "unexpected-password"),
         }
     }
 
@@ -344,14 +350,54 @@ impl Trial {
                 if self.open[1 - window] {
                     self.services.registry.focus(self.windows[1 - window]);
                 }
-                self.services.registry.remove(self.windows[window]);
-                self.services.detach(self.windows[window]);
-                self.open[window] = false;
-                for job in &mut self.jobs {
-                    if job.window == window && job.report.is_none() {
+                let other = 1 - window;
+                let live = |job: &&mut Job| job.window == window && job.report.is_none();
+                if self.open[other] {
+                    let question = self
+                        .question
+                        .take_if(|question| self.jobs[question.job].window == window);
+                    let views = self
+                        .jobs
+                        .iter()
+                        .filter(|job| job.window == window && job.report.is_none())
+                        .map(|job| JobView {
+                            id: job.id,
+                            running: true,
+                            ..Default::default()
+                        })
+                        .collect();
+                    let questions = question
+                        .map(|question| {
+                            let job = &self.jobs[question.job];
+                            let conflict = Conflict {
+                                destination: job.dst.join(question.source.file_name().unwrap()),
+                                source: question.source,
+                                is_dir: false,
+                                top_level: true,
+                            };
+                            (job.id, conflict, question.reply, false)
+                        })
+                        .into_iter()
+                        .collect();
+                    self.services.hand_over(
+                        self.windows[window],
+                        self.windows[other],
+                        views,
+                        questions,
+                        None,
+                    );
+                    for job in self.jobs.iter_mut().filter(live) {
+                        cx.collect("handed-over");
+                        job.window = other;
+                    }
+                } else {
+                    for job in self.jobs.iter_mut().filter(live) {
                         job.cancelled = true;
                     }
                 }
+                self.services.registry.remove(self.windows[window]);
+                self.services.detach(self.windows[window]);
+                self.open[window] = false;
             }
         }
         self.settle();
@@ -385,16 +431,17 @@ impl Trial {
         }
     }
 
+    fn controls_cleared(&self) -> bool {
+        let controls = self.services.op_controls.lock();
+        self.jobs.iter().all(|job| !controls.contains_key(&job.id))
+    }
+
     fn check_world(&self) {
-        let ids: Vec<u64> = self.jobs.iter().map(|job| job.id).collect();
-        prop_assert!(
-            self.services
-                .op_controls
-                .lock()
-                .keys()
-                .all(|id| !ids.contains(id)),
-            "controls-cleared"
-        );
+        let deadline = Instant::now() + QUIET;
+        while !self.controls_cleared() && Instant::now() < deadline {
+            std::thread::park_timeout(POLL);
+        }
+        prop_assert!(self.controls_cleared(), "controls-cleared");
         prop_assert!(
             self.services
                 .inboxes
@@ -483,7 +530,7 @@ impl Drop for Trial {
                     } = event
                         && let Some(job) = self.jobs.iter_mut().find(|job| job.id == id)
                     {
-                        job.report = Some(report);
+                        job.report = Some(*report);
                     }
                 }
             }

@@ -15,12 +15,14 @@ pub use safety::{
     Busy, BusyRoot, Holder, HolderReport, Reason, Removal, RemovalPlan, RootKind, holders, plan,
 };
 
+const MOUNT_TABLE: &str = "/proc/self/mountinfo";
 const UDISKS: &str = "org.freedesktop.UDisks2";
 const FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
 const ENCRYPTED: &str = "org.freedesktop.UDisks2.Encrypted";
 const SWAPSPACE: &str = "org.freedesktop.UDisks2.Swapspace";
 type Options = HashMap<&'static str, Value<'static>>;
 
+const WINDOWS_NAME_FSTYPES: &[&str] = &["vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"];
 const NETWORK_FSTYPES: &[&str] = &[
     "nfs",
     "nfs4",
@@ -34,6 +36,29 @@ const NETWORK_FSTYPES: &[&str] = &[
     "lustre",
     "davfs",
 ];
+
+const NETWORK_FUSE_FSTYPES: &[&str] = &[
+    "fuse.sshfs",
+    "fuse.rclone",
+    "fuse.s3fs",
+    "fuse.gcsfuse",
+    "fuse.protondrive",
+    "fuse.davfs2",
+    "fuse.curlftpfs",
+    "fuse.smbnetfs",
+    "fuse.ceph-fuse",
+    "fuse.glusterfs",
+    "fuse.juicefs",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkMount {
+    pub label: String,
+    pub mountpoint: PathBuf,
+    pub fstype: String,
+    pub source: String,
+    pub is_fuse: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct Drive {
@@ -137,7 +162,7 @@ pub struct MountSnapshot {
 
 impl MountSnapshot {
     pub fn read() -> std::io::Result<Self> {
-        let mounts = std::fs::read("/proc/self/mountinfo")?;
+        let mounts = std::fs::read(MOUNT_TABLE)?;
         Ok(Self {
             partitions: std::fs::read("/proc/partitions").unwrap_or_default(),
             table: mountinfo::MountTable::parse(&mounts),
@@ -150,6 +175,125 @@ impl MountSnapshot {
 
     pub fn removed(&self, current: &Self) -> Vec<PathBuf> {
         self.table.removed(&current.table)
+    }
+
+    pub fn network_mounts(&self) -> Vec<NetworkMount> {
+        extract_network_mounts(self.table.records())
+    }
+}
+
+pub fn network_folders_below(root: &Path) -> Vec<PathBuf> {
+    let Ok(snapshot) = MountSnapshot::read() else {
+        return Vec::new();
+    };
+    snapshot
+        .network_mounts()
+        .into_iter()
+        .map(|mount| mount.mountpoint)
+        .filter(|point| point != root && point.starts_with(root))
+        .collect()
+}
+
+fn extract_network_mounts(records: &[mountinfo::MountRecord]) -> Vec<NetworkMount> {
+    let mut by_point: HashMap<&Path, &mountinfo::MountRecord> = HashMap::new();
+    for rec in records {
+        let is_fuse = NETWORK_FUSE_FSTYPES.contains(&rec.fstype.as_str());
+        let is_net = NETWORK_FSTYPES.contains(&rec.fstype.as_str());
+        if !is_fuse && !is_net {
+            continue;
+        }
+        if is_ignored_network_mountpoint(&rec.mountpoint) {
+            continue;
+        }
+        match by_point.get(rec.mountpoint.as_path()) {
+            Some(prev) if prev.id >= rec.id => {}
+            _ => {
+                by_point.insert(rec.mountpoint.as_path(), rec);
+            }
+        }
+    }
+    let deduped: Vec<&mountinfo::MountRecord> = by_point.into_values().collect();
+    let mut out = Vec::new();
+    for rec in &deduped {
+        let is_child_automount = matches!(rec.fstype.as_str(), "cifs" | "smb3" | "smbfs")
+            && deduped.iter().any(|other| {
+                other.mountpoint != rec.mountpoint
+                    && other.fstype == rec.fstype
+                    && rec.mountpoint.starts_with(&other.mountpoint)
+            });
+        if is_child_automount {
+            continue;
+        }
+        let source = rec.source.display().to_string();
+        let label = rec
+            .mountpoint
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| source.clone());
+        let is_fuse = NETWORK_FUSE_FSTYPES.contains(&rec.fstype.as_str());
+        out.push(NetworkMount {
+            label,
+            mountpoint: rec.mountpoint.clone(),
+            fstype: rec.fstype.clone(),
+            source,
+            is_fuse,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.label
+            .to_lowercase()
+            .cmp(&b.label.to_lowercase())
+            .then_with(|| a.mountpoint.cmp(&b.mountpoint))
+    });
+    out
+}
+
+fn is_ignored_network_mountpoint(path: &Path) -> bool {
+    if path == Path::new("/") {
+        return true;
+    }
+    for prefix in ["/proc", "/sys", "/dev"] {
+        if path.starts_with(prefix) {
+            return true;
+        }
+    }
+    let text = path.to_string_lossy();
+    text.contains("/gvfs")
+}
+
+pub fn unmount_fuse(path: &Path) -> Result<()> {
+    let bin = crate::nearby::find_program("fusermount3")
+        .or_else(|| crate::nearby::find_program("fusermount"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("fusermount3 is not installed. Cannot disconnect FUSE mount.")
+        })?;
+    let output = std::process::Command::new(bin)
+        .arg("-u")
+        .arg(path)
+        .output()
+        .with_context(|| format!("failed to disconnect {}", path.display()))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if detail.is_empty() {
+            bail!("Could not disconnect {}", path.display());
+        }
+        bail!("{detail}");
+    }
+    Ok(())
+}
+
+pub fn follow(changed: impl Fn()) -> std::io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+
+    let table = std::fs::File::open(MOUNT_TABLE)?;
+    loop {
+        let mut watched = [PollFd::new(&table, PollFlags::PRI)];
+        match poll(&mut watched, None) {
+            Ok(_) => changed(),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
@@ -411,7 +555,7 @@ fn portable_drive(portable: &Portable) -> Drive {
     Drive {
         device: PathBuf::from(&portable.root),
         uuid: portable.root.clone(),
-        physical: OwnedObjectPath::try_from("/").expect("object path"),
+        physical: OwnedObjectPath::default(),
         ejectable: false,
         name: portable.name.clone(),
         mountpoint: None,
@@ -438,10 +582,6 @@ fn portable_drive(portable: &Portable) -> Drive {
 }
 
 impl Volumes {
-    pub fn pending() -> bool {
-        gio::glib::MainContext::default().pending()
-    }
-
     pub fn watch() -> Self {
         let dirty = std::rc::Rc::new(std::cell::Cell::new(true));
         let monitor = gio::VolumeMonitor::get();
@@ -498,10 +638,16 @@ impl Volumes {
         }
     }
 
-    pub fn dispatch(&self) -> Option<DesktopVolumes> {
+    pub fn follow(changed: impl Fn(DesktopVolumes)) -> ! {
+        let volumes = Self::watch();
         let ctx = gio::glib::MainContext::default();
-        while ctx.iteration(false) {}
-        self.1.replace(false).then(|| self.snapshot())
+        loop {
+            while ctx.iteration(false) {}
+            if volumes.1.replace(false) {
+                changed(volumes.snapshot());
+            }
+            ctx.iteration(true);
+        }
     }
 }
 
@@ -777,6 +923,16 @@ pub fn is_local(path: &Path) -> bool {
     mount_fstype(&text, &canonical).is_some_and(local_fstype)
 }
 
+pub(crate) fn takes_windows_names_only(folder: &Path) -> bool {
+    let (Ok(folder), Ok(text)) = (
+        folder.canonicalize(),
+        std::fs::read_to_string("/proc/self/mounts"),
+    ) else {
+        return false;
+    };
+    mount_fstype(&text, &folder).is_some_and(|fstype| WINDOWS_NAME_FSTYPES.contains(&fstype))
+}
+
 fn mount_fstype<'a>(mounts: &'a str, path: &Path) -> Option<&'a str> {
     let mut best: Option<(usize, &str)> = None;
     for line in mounts.lines() {
@@ -862,6 +1018,35 @@ mod tests {
         ));
         assert!(!notrash_mount(mounts, Path::new("/media/home/item")));
     }
+
+    #[test]
+    fn network_mounts_recognizes_fuse_and_kernel_shares_and_deduplicates_cifs_children() {
+        let raw = b"30 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            41 30 0:51 / /mnt/sshbox rw - fuse.sshfs alice@box:/srv rw\n\
+            42 30 0:52 / /run/user/1000/tally/mounts/cloud-gdrive rw - fuse.rclone gdrive: rw\n\
+            43 30 0:53 / /run/user/1000/gvfs/sftp:host=a rw - fuse.gvfsd-fuse gvfsd-fuse rw\n\
+            44 30 0:54 / /mnt/nas rw - cifs //nas.local/media rw\n\
+            45 44 0:55 / /mnt/nas/child rw - cifs //nas.local/media/child rw\n\
+            46 30 0:56 / /mnt/nfs rw - nfs4 server:/export rw\n";
+        let snapshot = MountSnapshot {
+            table: mountinfo::MountTable::parse(raw),
+            ..Default::default()
+        };
+        let mounts = snapshot.network_mounts();
+        let names: Vec<(&str, bool)> = mounts
+            .iter()
+            .map(|m| (m.label.as_str(), m.is_fuse))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("cloud-gdrive", true),
+                ("nas", false),
+                ("nfs", false),
+                ("sshbox", true),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -880,28 +1065,6 @@ mod device_tests {
             ..Default::default()
         };
         assert_eq!(snapshot(9).removed(&snapshot(10)), vec![path]);
-    }
-
-    #[test]
-    #[ignore]
-    fn inspect_live_devices() {
-        let bus = Connection::system().unwrap();
-        let mut checked = 0;
-        for d in Volumes::watch().snapshot().drives().unwrap() {
-            eprintln!("{} {:?} {:?}", d.name, d.device, d.mountpoint);
-            if d.mountpoint.is_none() {
-                continue;
-            }
-            let scan = safety::scan(&d).expect("removal snapshot matches live drive");
-            assert_eq!(scan.selected.physical, d.physical.as_str());
-            let path = block(&bus, &d).unwrap();
-            let proxy = Proxy::new(&bus, UDISKS, &path, FILESYSTEM).unwrap();
-            let mounts: Vec<Vec<u8>> = proxy.get_property("MountPoints").unwrap();
-            assert!(mounts.iter().any(|m| m.strip_suffix(&[0])
-                == Some(d.mountpoint.as_ref().unwrap().as_os_str().as_bytes())));
-            checked += 1;
-        }
-        assert!(checked > 0);
     }
 }
 

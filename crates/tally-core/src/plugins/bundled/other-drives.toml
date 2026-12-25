@@ -1,0 +1,5 @@
+id = "tally.other-drives"
+name = "Other Online Drives"
+description = "Dropbox, pCloud and other drives you added to rclone."
+icon = "cloud"
+access = ["network", "exec:rclone"]

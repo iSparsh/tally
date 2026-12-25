@@ -10,12 +10,13 @@ use tally_core::search::SearchOptions;
 
 use crate::actions::{self, COMMANDS};
 use crate::settings::SettingItem;
-use crate::state::Ui;
+use crate::state::{Ui, stray};
 
-/// File matches listed under the command sections.
 pub const FILE_LIMIT: usize = 6;
 pub const STREAM_LIMIT: usize = FILE_LIMIT * 8;
+const LIST_KEY: &str = "palette-list";
 const MATCH_LIMIT: usize = 40;
+const LOOSE_MATCH: u8 = 4;
 const SETTING_LIMIT: usize = 8;
 const SETTING_TITLE_FLOOR: u32 = 800;
 const SETTING_DESCRIPTION_SCORE: u32 = 300;
@@ -31,17 +32,21 @@ const LIST_PAD_TRAILING: f32 = 16.0;
 const LIST_PAD_BOTTOM: f32 = 12.0;
 const PANEL_MAX_HEIGHT: f32 = 600.0;
 const ROW_HEIGHT: f32 = 32.0;
+const ROW_ICON: f32 = 16.0;
 const HEAD_HEIGHT: f32 = 56.0;
 const FOOTER_HEIGHT: f32 = 36.0;
+const FOOTER_FULL_WIDTH: f32 = 440.0;
 const MODE_TABS_WIDTH: f32 = 168.0;
+const MODE_TABS_WIDE: f32 = 236.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PaletteMode {
     Search,
     Folders,
+    Plugins,
 }
 
-const MODES: [(PaletteMode, &str, &str, &str); 2] = [
+const MODES: [(PaletteMode, &str, &str, &str); 3] = [
     (
         PaletteMode::Search,
         "All",
@@ -54,6 +59,12 @@ const MODES: [(PaletteMode, &str, &str, &str); 2] = [
         "Ctrl+Shift+P",
         "Go to a folder or paste a path",
     ),
+    (
+        PaletteMode::Plugins,
+        "Plugins",
+        "",
+        "Search plugin and script actions",
+    ),
 ];
 
 impl PaletteMode {
@@ -61,8 +72,9 @@ impl PaletteMode {
         MODES.iter().position(|m| m.0 == self).unwrap_or(0)
     }
 
-    fn next(self) -> PaletteMode {
-        MODES[(self.index() + 1) % MODES.len()].0
+    fn next(self, show_plugins: bool) -> PaletteMode {
+        let len = if show_plugins { MODES.len() } else { 2 };
+        MODES[(self.index() + 1) % len].0
     }
 
     fn placeholder(self) -> &'static str {
@@ -80,6 +92,14 @@ pub struct PaletteState {
     pub files_loading: bool,
     pub generation: u64,
     pub searched: String,
+    pub paths: KnownPaths,
+}
+
+#[derive(Default)]
+pub struct KnownPaths {
+    query: String,
+    suggestions: Vec<String>,
+    exists: bool,
 }
 
 impl PaletteState {
@@ -96,15 +116,30 @@ impl PaletteState {
             files_loading: false,
             generation: 0,
             searched: String::new(),
+            paths: Default::default(),
         }
     }
 }
 
 enum Entry {
     Command(usize),
+    PluginAction {
+        full_id: String,
+        icon: &'static rune::Icon,
+    },
     Navigate(Location),
     Settings(usize),
     Setting(SettingItem),
+}
+
+fn match_icon(item: &Match) -> Option<&'static rune::Icon> {
+    match &item.entry {
+        Entry::Command(_) => crate::icons::action(&item.label),
+        Entry::PluginAction { icon, .. } => Some(*icon),
+        Entry::Navigate(_) => Some(&crate::lucide::FOLDER),
+        Entry::Settings(tab) => Some(crate::settings::TAB_ICONS[*tab]),
+        Entry::Setting(found) => Some(crate::settings::TAB_ICONS[found.tab]),
+    }
 }
 
 struct Match {
@@ -122,21 +157,14 @@ fn located_at(location: &Location) -> String {
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default(),
-        Location::Archive(a) => match a.inner.split_last() {
-            Some((_, rest)) => {
-                let mut parent = tally_core::location::display_local(&a.source);
-                if !rest.is_empty() {
-                    parent.push('/');
-                    parent.push_str(&rest.join("/"));
-                }
-                parent
-            }
-            None => a
-                .source
+        Location::Archive(a) => {
+            let mut inside = a.source.clone();
+            inside.extend(&a.inner);
+            tally_core::archive::shown_path(&inside)
                 .parent()
                 .map(tally_core::location::display_local)
-                .unwrap_or_default(),
-        },
+                .unwrap_or_default()
+        }
         Location::Remote { uri, .. } => uri.clone(),
         _ => String::new(),
     }
@@ -149,6 +177,7 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
             state
                 .recent_commands
                 .iter()
+                .filter(|id| s.chooser.is_none() || actions::command_allowed(s, id))
                 .take(5)
                 .cloned()
                 .collect::<Vec<_>>(),
@@ -164,7 +193,7 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
             continue;
         };
         out.push(Match {
-            label: command.label.to_owned(),
+            label: actions::command_label(s, command).to_owned(),
             detail: String::new(),
             category: "Recent".into(),
             shortcut: crate::settings::command_keycaps(&s.services.config(), command),
@@ -172,7 +201,8 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
             score: 3000 - rank as u32,
         });
     }
-    for (rank, location) in locations.into_iter().enumerate() {
+    let offered = locations.into_iter().filter(|location| s.offers(location));
+    for (rank, location) in offered.enumerate() {
         out.push(Match {
             label: location.title(),
             detail: located_at(&location),
@@ -184,18 +214,53 @@ fn push_recent(s: &Ui, out: &mut Vec<Match>) {
     }
 }
 
+fn known_paths<'a>(s: &'a Ui, query: &str) -> Option<&'a KnownPaths> {
+    let known = &s.palette.as_ref()?.paths;
+    (known.query == query.trim()).then_some(known)
+}
+
+fn look_up_paths(s: &mut Ui) {
+    let Some(palette) = &s.palette else { return };
+    let query = palette.edit.text.trim().to_owned();
+    if query.is_empty() || palette.paths.query == query {
+        return;
+    }
+    let cwd = s.pane().location.native_path().map(Path::to_path_buf);
+    s.services.offload(
+        s.id,
+        move || {
+            let typed = Location::from_input(&query, cwd.as_deref());
+            let (suggestions, _) = crate::runtime::path_suggestions(&query);
+            KnownPaths {
+                exists: typed.native_path().is_some_and(Path::exists),
+                suggestions,
+                query,
+            }
+        },
+        |s, _, known| {
+            if let Some(palette) = s.palette.as_mut()
+                && palette.edit.text.trim() == known.query
+            {
+                palette.paths = known;
+            }
+        },
+    );
+}
+
 fn push_paths(s: &Ui, query: &str, out: &mut Vec<Match>) {
     if !(query.starts_with('/') || query.starts_with('~')) {
         return;
     }
-    let (suggestions, _) = crate::runtime::path_suggestions(query);
-    for (rank, path) in suggestions.into_iter().take(PATH_SUGGESTIONS).enumerate() {
+    let Some(known) = known_paths(s, query) else {
+        return;
+    };
+    for (rank, path) in known.suggestions.iter().take(PATH_SUGGESTIONS).enumerate() {
         out.push(Match {
             label: path.clone(),
             detail: String::new(),
             category: "Path".into(),
             shortcut: Vec::new(),
-            entry: Entry::Navigate(Location::from_input(&path, s.pane().location.native_path())),
+            entry: Entry::Navigate(Location::from_input(path, s.pane().location.native_path())),
             score: 1100 - rank as u32,
         });
     }
@@ -207,10 +272,17 @@ fn folder_matches(s: &Ui, query: &str) -> Vec<Match> {
     let mut candidates: Vec<(String, String, &str, Location)> = Vec::new();
     let recent = s.services.state.lock().recent_decoded(RECENT_FOLDERS);
     for location in recent {
-        candidates.push((location.title(), located_at(&location), "Recent", location));
+        if s.offers(&location) {
+            candidates.push((location.title(), located_at(&location), "Recent", location));
+        }
     }
-    for (label, path) in s.user_dirs.places() {
-        candidates.push((label, String::new(), "Places", Location::local(path)));
+    for (label, path) in s.places.iter() {
+        candidates.push((
+            label.clone(),
+            String::new(),
+            "Places",
+            Location::local(path.clone()),
+        ));
     }
     for (label, path) in [
         ("Config", tally_core::config::config_dir()),
@@ -231,6 +303,39 @@ fn folder_matches(s: &Ui, query: &str) -> Vec<Match> {
         }
     }
     let mut out: Vec<Match> = Vec::new();
+    if s.chooser.is_none() {
+        let config = s.services.config();
+        let plugin_actions = s.services.plugins().all_enabled_actions();
+        for action in plugin_actions {
+            let score = if query.is_empty() {
+                950
+            } else {
+                tally_core::search::fuzzy_score(&action.label, query)
+                    .or_else(|| {
+                        tally_core::search::fuzzy_score(&action.plugin_name, query).map(|v| v / 2)
+                    })
+                    .unwrap_or(0)
+            };
+            if score > 0 {
+                let detail = if action.plugin_name == action.label {
+                    String::new()
+                } else {
+                    action.plugin_name
+                };
+                out.push(Match {
+                    label: action.label,
+                    detail,
+                    category: "Plugins".into(),
+                    shortcut: crate::settings::id_keycaps(&config, &action.full_id),
+                    entry: Entry::PluginAction {
+                        full_id: action.full_id,
+                        icon: action.icon,
+                    },
+                    score,
+                });
+            }
+        }
+    }
     if !query.is_empty() {
         out.push(Match {
             label: query.to_owned(),
@@ -329,9 +434,75 @@ fn push_settings(s: &Ui, query: &str, out: &mut Vec<Match>) {
     }
 }
 
+fn plugin_matches(s: &Ui, query: &str) -> Vec<Match> {
+    let query = query.trim().to_lowercase();
+    let config = s.services.config();
+    let mut actions =
+        crate::plugins::matching_menu_actions(s, tally_core::plugins::MenuSurface::File);
+    let background =
+        crate::plugins::matching_menu_actions(s, tally_core::plugins::MenuSurface::Background);
+    for item in background {
+        if !actions
+            .iter()
+            .any(|existing| existing.full_id == item.full_id)
+        {
+            actions.push(item);
+        }
+    }
+    let mut out = Vec::new();
+    for action in actions {
+        let score = if query.is_empty() {
+            1000
+        } else {
+            tally_core::search::fuzzy_score(&action.label, &query)
+                .or_else(|| {
+                    tally_core::search::fuzzy_score(&action.plugin_name, &query).map(|v| v / 2)
+                })
+                .or_else(|| {
+                    tally_core::search::fuzzy_score(&action.description, &query).map(|v| v / 3)
+                })
+                .unwrap_or(0)
+        };
+        if score > 0 {
+            let detail = if action.plugin_name == action.label {
+                String::new()
+            } else {
+                action.plugin_name
+            };
+            out.push(Match {
+                label: action.label,
+                detail,
+                category: "Plugins".into(),
+                shortcut: crate::settings::id_keycaps(&config, &action.full_id),
+                entry: Entry::PluginAction {
+                    full_id: action.full_id,
+                    icon: action.icon,
+                },
+                score,
+            });
+        }
+    }
+    out.sort_by_key(|m| std::cmp::Reverse(m.score));
+    if query.is_empty() || "manage plugins".contains(&query) || "plugins".contains(&query) {
+        out.push(Match {
+            label: "Manage Plugins".into(),
+            detail: "Settings".into(),
+            category: "Settings".into(),
+            shortcut: Vec::new(),
+            entry: Entry::Settings(crate::settings::PLUGINS_TAB),
+            score: 100,
+        });
+    }
+    out.truncate(MATCH_LIMIT);
+    out
+}
+
 fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
     if mode == PaletteMode::Folders {
         return folder_matches(s, query);
+    }
+    if mode == PaletteMode::Plugins {
+        return plugin_matches(s, query);
     }
     let raw = query.trim().to_owned();
     let query = raw.to_lowercase();
@@ -352,7 +523,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
         let score = if empty {
             1000
         } else {
-            tally_core::search::fuzzy_score(command.label, &query)
+            tally_core::search::fuzzy_score(actions::command_label(s, command), &query)
                 .or_else(|| {
                     tally_core::search::fuzzy_score(command.category, &query).map(|s| s / 2)
                 })
@@ -360,7 +531,7 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
         };
         if score > 0 {
             out.push(Match {
-                label: command.label.to_owned(),
+                label: actions::command_label(s, command).to_owned(),
                 detail: String::new(),
                 category: command.category.to_owned(),
                 shortcut: crate::settings::command_keycaps(&s.services.config(), command),
@@ -369,19 +540,42 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
             });
         }
     }
+    if s.chooser.is_none() {
+        let config = s.services.config();
+        let plugin_actions = s.services.plugins().all_enabled_actions();
+        for action in plugin_actions {
+            let score = if query.is_empty() {
+                950
+            } else {
+                tally_core::search::fuzzy_score(&action.label, &query)
+                    .or_else(|| {
+                        tally_core::search::fuzzy_score(&action.plugin_name, &query).map(|v| v / 2)
+                    })
+                    .unwrap_or(0)
+            };
+            if score > 0 {
+                let detail = if action.plugin_name == action.label {
+                    String::new()
+                } else {
+                    action.plugin_name
+                };
+                out.push(Match {
+                    label: action.label,
+                    detail,
+                    category: "Plugins".into(),
+                    shortcut: crate::settings::id_keycaps(&config, &action.full_id),
+                    entry: Entry::PluginAction {
+                        full_id: action.full_id,
+                        icon: action.icon,
+                    },
+                    score,
+                });
+            }
+        }
+    }
     if !query.is_empty() {
         push_settings(s, &query, &mut out);
-        for (label, index) in [
-            ("General", 0usize),
-            ("Appearance", 1),
-            ("Toolbar", 2),
-            ("Views", 3),
-            ("List Columns", 4),
-            ("Thumbnails", 5),
-            ("File Picker", 6),
-            ("Keybinds", 7),
-            ("Advanced", 8),
-        ] {
+        for (index, (label, _)) in crate::settings::TABS.iter().enumerate() {
             if label.to_lowercase().contains(&query) {
                 out.push(Match {
                     label: format!("Settings: {label}"),
@@ -394,14 +588,14 @@ fn matches(s: &Ui, query: &str, mode: PaletteMode) -> Vec<Match> {
             }
         }
     }
-    let path = Location::from_input(query.as_str(), s.pane().location.native_path());
+    let path = Location::from_input(raw.as_str(), s.pane().location.native_path());
     if !query.is_empty()
         && (query.contains('/')
             || query.starts_with('~')
-            || path.native_path().is_some_and(|p| p.exists()))
+            || known_paths(s, &raw).is_some_and(|known| known.exists))
     {
         out.push(Match {
-            label: format!("Go to {}", query),
+            label: format!("Go to {raw}"),
             detail: String::new(),
             category: "Path".into(),
             shortcut: Vec::new(),
@@ -437,22 +631,44 @@ fn proximity(path: &Path, near: Option<&Path>, home: Option<&Path>) -> u8 {
     }
 }
 
-pub fn sort_files(files: &mut [FileEntry], near: Option<&Path>) {
+fn name_match(name: &str, query: &str) -> u8 {
+    let name = name.to_lowercase();
+    let stem = name.split_once('.').map_or(name.as_str(), |(stem, _)| stem);
+    if name == query {
+        0
+    } else if stem == query {
+        1
+    } else if name.starts_with(query) {
+        2
+    } else if name.contains(query) {
+        3
+    } else {
+        LOOSE_MATCH
+    }
+}
+
+pub fn sort_files(files: &mut [FileEntry], query: &str, near: Option<&Path>) {
+    let query = query.trim().trim_end_matches('/').to_lowercase();
+    let wanted = query.rsplit('/').next().unwrap_or_default();
     let home = Location::home();
     let home = home.native_path();
     files.sort_by(|a, b| {
-        b.folder_items
-            .unwrap_or(0)
-            .cmp(&a.folder_items.unwrap_or(0))
-            .then_with(|| proximity(&a.path, near, home).cmp(&proximity(&b.path, near, home)))
+        let grade = name_match(&a.name, wanted);
+        grade
+            .cmp(&name_match(&b.name, wanted))
+            .then_with(|| match grade {
+                LOOSE_MATCH => b.score().cmp(&a.score()),
+                _ => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| proximity(&a.path(), near, home).cmp(&proximity(&b.path(), near, home)))
             .then_with(|| {
-                a.path
+                a.path()
                     .components()
                     .count()
-                    .cmp(&b.path.components().count())
+                    .cmp(&b.path().components().count())
             })
             .then_with(|| tally_core::entry::natural_cmp(&a.name, &b.name))
-            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.path().cmp(&b.path()))
     });
 }
 
@@ -461,6 +677,14 @@ fn scope_label(scope: PaletteSearch) -> &'static str {
         PaletteSearch::Folder => "This folder",
         PaletteSearch::Home => "Home",
         PaletteSearch::Computer => "Computer",
+    }
+}
+
+fn found_label(scope: PaletteSearch) -> &'static str {
+    match scope {
+        PaletteSearch::Folder => "Found in this folder",
+        PaletteSearch::Home => "Found in Home",
+        PaletteSearch::Computer => "Found on this computer",
     }
 }
 
@@ -481,6 +705,7 @@ fn search_root(s: &Ui, scope: PaletteSearch) -> Option<PathBuf> {
 }
 
 fn restart_files(s: &mut Ui) {
+    look_up_paths(s);
     let window = s.id;
     let near = s.pane().location.native_path().map(Path::to_path_buf);
     let Some(palette) = s.palette.as_mut() else {
@@ -544,6 +769,10 @@ pub fn open_folders(s: &mut Ui) {
     open_in(s, PaletteMode::Folders);
 }
 
+pub fn open_plugins(s: &mut Ui) {
+    open_in(s, PaletteMode::Plugins);
+}
+
 pub fn open_in(s: &mut Ui, mode: PaletteMode) {
     if s.palette.is_some() {
         set_mode(s, mode);
@@ -570,6 +799,7 @@ pub fn set_mode(s: &mut Ui, mode: PaletteMode) {
 
 pub fn close(s: &mut Ui, _tx: &mut Tx) {
     s.services.cancel_palette_search(s.id);
+    s.services.rest_palette_indexes();
     s.palette = None;
 }
 
@@ -624,6 +854,7 @@ fn drag_source(backing: Color, path: PathBuf) -> impl Fn(&Ui) -> Option<rune::Dr
 
 fn close_on_drag(s: &mut Ui, _: &mut Tx) {
     s.services.cancel_palette_search(s.id);
+    s.services.rest_palette_indexes();
     s.palette = None;
 }
 
@@ -636,12 +867,25 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
     let width = PANEL_WIDTH.min(s.window_size[0] - 32.0);
     let max_h = PANEL_MAX_HEIGHT.min(s.window_size[1] - 48.0);
     let searching = palette.mode == PaletteMode::Search;
-    let labels: Vec<&str> = MODES.iter().map(|m| m.1).collect();
+    let show_plugins = palette.mode == PaletteMode::Plugins
+        || (s.chooser.is_none() && s.services.plugins().has_any_enabled_actions());
+    let visible_modes = if show_plugins {
+        &MODES[..]
+    } else {
+        &MODES[..2]
+    };
+    let labels: Vec<&str> = visible_modes.iter().map(|m| m.1).collect();
     let mut tabs = SegmentedControl::new(&labels, Some(palette.mode.index()))
         .as_tabs()
-        .width(Some(MODE_TABS_WIDTH));
-    for (i, mode) in MODES.iter().enumerate() {
-        tabs = tabs.shortcut(i, mode.2);
+        .width(Some(if show_plugins {
+            MODE_TABS_WIDE
+        } else {
+            MODE_TABS_WIDTH
+        }));
+    for (i, mode) in visible_modes.iter().enumerate() {
+        if !mode.2.is_empty() {
+            tabs = tabs.shortcut(i, mode.2);
+        }
     }
     let tabs = tabs
         .on_pick(|s: &mut Ui, index, tx: &mut Tx| {
@@ -656,7 +900,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .items_center()
         .radius(k.radius.md)
         .fill(k.c.layer_01)
-        .on_press_tx(|s: &mut Ui, tx: &mut Tx| {
+        .on_press(|s: &mut Ui, tx: &mut Tx| {
             cycle_scope(s);
             tx.focus("palette-input", false);
         })
@@ -678,6 +922,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .label(match palette.mode {
             PaletteMode::Search => "Search commands, folders, and files",
             PaletteMode::Folders => "Search folders",
+            PaletteMode::Plugins => "Search plugin and script actions",
         })
         .autofocus()
         .leading_icon(&crate::lucide::SEARCH)
@@ -694,7 +939,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         });
     }
     let input = field
-        .on_edit(|s: &mut Ui| &mut s.palette.as_mut().unwrap().edit)
+        .on_edit(|s: &mut Ui| match s.palette.as_mut() {
+            Some(owner) => &mut owner.edit,
+            None => stray(&mut s.stray),
+        })
         .on_change(|s: &mut Ui, _| query_changed(s))
         .on_submit(|s: &mut Ui, tx: &mut Tx| run_selected(s, tx))
         .on_key(|s: &mut Ui, ev, tx: &mut Tx| palette_key(s, ev, tx))
@@ -748,14 +996,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             } else {
                 Color::TRANSPARENT
             })
-            .on_press_tx({
+            .on_press({
                 let query = palette.edit.text.clone();
                 move |s: &mut Ui, tx: &mut Tx| run_match(s, tx, &query, mode, index)
             })
-            .children(
-                matches!(item.entry, Entry::Setting(_))
-                    .then(|| icon(&crate::lucide::SETTINGS, 16.0).color(k.c.icon_muted)),
-            )
+            .child(match match_icon(item) {
+                Some(shown) => icon(shown, ROW_ICON).color(k.c.icon_muted),
+                None => el().size(ROW_ICON, ROW_ICON),
+            })
             .child(
                 text(item.label.clone())
                     .font(k.ty.ui_compact)
@@ -784,19 +1032,23 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         list = list.child(row);
     }
     if !files.is_empty() || palette.files_loading {
-        list = list.child(section(k, "palette-section-files".into(), "Files".into()));
+        list = list.child(section(
+            k,
+            "palette-section-files".into(),
+            found_label(palette.scope).into(),
+        ));
     }
     for (offset, entry) in files.iter().enumerate() {
         let index = matches.len() + offset;
         let active = index == selected;
         let parent = entry
-            .path
+            .path()
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default();
-        let path = entry.path.clone();
+        let path = entry.path();
         let file_row = row()
-            .key(format!("palette-file-{}", entry.path.display()))
+            .key(file_key(entry))
             .w_full()
             .h(ROW_HEIGHT)
             .px(8.0)
@@ -810,7 +1062,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             })
             .drag_out(drag_source(k.c.bg_base, path.clone()))
             .on_drag_start(close_on_drag)
-            .on_press_tx(move |s: &mut Ui, tx: &mut Tx| run_file(s, tx, path.clone()))
+            .on_press(move |s: &mut Ui, tx: &mut Tx| run_file(s, tx, path.clone()))
+            .child(crate::browser::entry_icon(s, entry, ROW_ICON, false))
             .child(
                 text(entry.name.clone())
                     .font(k.ty.ui_compact)
@@ -854,15 +1107,16 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .child(head)
         .child(el().w_full().h(1.0).fill(k.c.border_muted))
         .child(
-            list.key("palette-list")
+            list.key(LIST_KEY)
                 .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k).always_visible()),
         )
         .child(footer(
             k,
+            width >= k.text_size(FOOTER_FULL_WIDTH),
             palette.mode,
             match matches.get(selected) {
                 Some(Match {
-                    entry: Entry::Command(_),
+                    entry: Entry::Command(_) | Entry::PluginAction { .. },
                     ..
                 }) => "Run",
                 _ => "Open",
@@ -875,14 +1129,22 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         .open(true)
         .modal(true)
         .label("Command Palette")
-        .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
-        .layer_box(col())
-        .content(k.elevate(panel, &k.elevation.overlay).absolute(x, y))
+        .scrim(el().fill(k.c.scrim).transition(rune::Transition::none()))
+        .layer_box(
+            col()
+                .transition(rune::Transition::none())
+                .instant_entrances(),
+        )
+        .content(
+            k.elevate(panel, &k.elevation.overlay)
+                .absolute(x, y)
+                .transition(rune::Transition::none()),
+        )
         .on_close_tx(close)
         .build(layer);
 }
 
-fn footer(k: &Kit, mode: PaletteMode, enter: &str) -> El {
+fn footer(k: &Kit, roomy: bool, mode: PaletteMode, enter: &str) -> El {
     let hint = |keys: &[&str], label: &str| {
         row()
             .gap(4.0)
@@ -900,6 +1162,7 @@ fn footer(k: &Kit, mode: PaletteMode, enter: &str) -> El {
     let switch = match mode {
         PaletteMode::Search => "Folders",
         PaletteMode::Folders => "All",
+        PaletteMode::Plugins => "All",
     };
     row()
         .key("palette-footer")
@@ -910,7 +1173,7 @@ fn footer(k: &Kit, mode: PaletteMode, enter: &str) -> El {
         .items_center()
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
         .fill(k.c.bg_deep.mix(k.c.bg_base, 0.5))
-        .child(hint(&["↑", "↓"], "Navigate"))
+        .children(roomy.then(|| hint(&["↑", "↓"], "Navigate")))
         .child(hint(&["Return"], enter))
         .child(hint(&["Tab"], switch))
         .child(el().grow(1.0))
@@ -932,18 +1195,41 @@ fn total(s: &Ui) -> usize {
     matches(s, &palette.edit.text, palette.mode).len() + files(palette).len()
 }
 
+fn file_key(entry: &tally_core::Entry) -> String {
+    format!("palette-file-{}", entry.path().display())
+}
+
+fn show_selected(s: &Ui, tx: &mut Tx) {
+    let Some(palette) = &s.palette else { return };
+    let at = palette.selected;
+    if at == 0 {
+        return tx.scroll_to_y(LIST_KEY, 0.0);
+    }
+    let commands = matches(s, &palette.edit.text, palette.mode).len();
+    let key = match at.checked_sub(commands) {
+        None => format!("palette-row-{at}"),
+        Some(place) => match files(palette).get(place) {
+            Some(entry) => file_key(entry),
+            None => return,
+        },
+    };
+    tx.scroll_into_view_in(LIST_KEY, key);
+}
+
 fn palette_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let count = total(s);
+    let count = if ev.key == Key::Down { total(s) } else { 0 };
     let Some(palette) = s.palette.as_mut() else {
         return false;
     };
     match &ev.key {
         Key::Down => {
             palette.selected = (palette.selected + 1).min(count.saturating_sub(1));
+            show_selected(s, tx);
             true
         }
         Key::Up => {
             palette.selected = palette.selected.saturating_sub(1);
+            show_selected(s, tx);
             true
         }
         Key::Escape => {
@@ -954,7 +1240,9 @@ fn palette_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if ev.mods.shift {
                 cycle_scope(s);
             } else {
-                let next = palette.mode.next();
+                let show_plugins = palette.mode == PaletteMode::Plugins
+                    || (s.chooser.is_none() && s.services.plugins().has_any_enabled_actions());
+                let next = palette.mode.next(show_plugins);
                 set_mode(s, next);
             }
             true
@@ -976,7 +1264,7 @@ fn run_match(s: &mut Ui, tx: &mut Tx, query: &str, mode: PaletteMode, index: usi
     if index >= matches.len() {
         let files = s.palette.as_ref().map(files).unwrap_or_default();
         if let Some(entry) = files.get(index - matches.len()) {
-            let path = entry.path.clone();
+            let path = entry.path();
             run_file(s, tx, path);
         }
         return;
@@ -984,7 +1272,8 @@ fn run_match(s: &mut Ui, tx: &mut Tx, query: &str, mode: PaletteMode, index: usi
     let item = &matches[index];
     let entry = &item.entry;
     let action = match entry {
-        Entry::Command(i) => Some(COMMANDS[*i].id),
+        Entry::Command(i) => Some(COMMANDS[*i].id.to_owned()),
+        Entry::PluginAction { full_id, .. } => Some(full_id.clone()),
         _ => None,
     };
     let location = match entry {
@@ -1001,15 +1290,9 @@ fn run_match(s: &mut Ui, tx: &mut Tx, query: &str, mode: PaletteMode, index: usi
     };
     close(s, tx);
     if let Some(id) = action {
-        actions::run_command(s, id);
+        actions::run_command(s, &id);
     } else if let Some(location) = location {
-        match location.native_path() {
-            Some(path) if path.is_file() => {
-                let path = path.to_path_buf();
-                actions::go_to_entry(s, &path);
-            }
-            _ => s.navigate(location),
-        }
+        s.navigate(location);
     } else if let Some(tab) = settings {
         actions::show_settings(s, Some(tab));
     } else if let Some(item) = setting {
@@ -1017,11 +1300,21 @@ fn run_match(s: &mut Ui, tx: &mut Tx, query: &str, mode: PaletteMode, index: usi
     }
 }
 
-fn command_ready(s: &Ui, id: &str) -> bool {
+pub fn command_ready(s: &Ui, id: &str) -> bool {
     let pane = s.pane();
     match id {
         "back" => pane.history_index > 0,
         "forward" => pane.history_index + 1 < pane.history.len(),
+        "pin" => actions::folder_to_pin(s).is_some(),
+        "open" => !pane.location.is_trash(),
+        "extract-here" | "extract-to" => {
+            actions::command_allowed(s, id)
+                && (pane.location.is_archive()
+                    || (!pane.selection.is_empty()
+                        && pane.cursor_entry().is_some_and(|entry| {
+                            tally_core::archive::format_for(&entry.path()).is_some()
+                        })))
+        }
         _ => actions::command_allowed(s, id),
     }
 }

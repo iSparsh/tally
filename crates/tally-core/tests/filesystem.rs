@@ -1,14 +1,42 @@
+mod own_home;
+
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
 use tally_core::Entry;
-use tally_core::operations::{self, ConflictChoice, HistoryAction, OpContext};
+use tally_core::journal::Journal;
+use tally_core::operations::{self, ConflictChoice, Drafts, HistoryAction, OpContext};
+use tally_core::task::Task;
 use tally_core::trash;
+
+fn restore_entry(entry: &tally_core::Entry) -> anyhow::Result<(trash::Restored, trash::TrashItem)> {
+    use tally_core::operations::HistoryAction;
+    let task = tally_core::task::Task::Restore {
+        items: vec![entry.into()],
+    };
+    let mut report = task.perform(&Default::default());
+    if let Some((_, why)) = report.failed.pop() {
+        anyhow::bail!(why);
+    }
+    let Some(HistoryAction::Restore { mut items }) = task.undoable(&report) else {
+        anyhow::bail!("nothing was restored");
+    };
+    Ok((report.restored.remove(0), items.remove(0)))
+}
 
 fn replace() -> OpContext {
     OpContext {
         conflict: Some(Arc::new(|_| ConflictChoice::Replace)),
+        ..Default::default()
+    }
+}
+
+const LARGE: usize = 24 * 1024 * 1024;
+
+fn in_the_open() -> Drafts {
+    Drafts {
+        shown_from: 0,
         ..Default::default()
     }
 }
@@ -41,7 +69,7 @@ fn replacing_a_link_never_writes_through_it() {
 #[test]
 fn move_merge_keeps_skipped_files_and_undo_preserves_existing_children() {
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     for dst in [tmp.path().join("local"), other.path().join("cross")] {
         let src = tmp.path().join("folder");
         let target = dst.join("folder");
@@ -66,10 +94,13 @@ fn move_merge_keeps_skipped_files_and_undo_preserves_existing_children() {
         assert_eq!(fs::read_to_string(src.join("keep")).unwrap(), "mine");
         assert_eq!(fs::read_to_string(target.join("move")).unwrap(), "moved");
         assert!(
-            HistoryAction::Move { pairs: r.moved }
-                .reverse()
-                .unwrap()
-                .ok()
+            HistoryAction::Move {
+                pairs: r.moved,
+                emptied: r.emptied
+            }
+            .reverse()
+            .unwrap()
+            .ok()
         );
         assert_eq!(fs::read_to_string(target.join("keep")).unwrap(), "theirs");
         assert_eq!(fs::read_to_string(src.join("move")).unwrap(), "moved");
@@ -88,7 +119,7 @@ fn trash_info_round_trips_raw_bytes_after_reopening() {
         info.contains("Path=/") && info.contains("%FF%20%23%25"),
         "{info}"
     );
-    trash::restore_entry(&Entry::from_path(item.trashed_path, false)).unwrap();
+    restore_entry(&Entry::from_path(item.trashed_path, false)).unwrap();
     assert_eq!(fs::read_link(src).unwrap(), Path::new("missing"));
 }
 
@@ -113,7 +144,7 @@ fn copy_cancellation_preserves_existing_target_and_cleans_up() {
     let src = tmp.path().join("item");
     let dst = tmp.path().join("dst");
     fs::create_dir(&dst).unwrap();
-    fs::write(&src, "new").unwrap();
+    fs::write(&src, vec![7; LARGE]).unwrap();
     fs::write(dst.join("item"), "old").unwrap();
     let mut ctx = replace();
     let cancel = ctx.cancel.clone();
@@ -133,7 +164,13 @@ fn rename_cycles_and_dangling_link_collisions_are_lossless() {
     fs::write(&a, "a").unwrap();
     fs::write(&b, "b").unwrap();
     symlink("missing", &c).unwrap();
-    assert!(operations::batch_rename(&[(a.clone(), b.clone()), (b.clone(), c.clone())]).is_err());
+    assert!(
+        operations::batch_rename(
+            &[(a.clone(), b.clone()), (b.clone(), c.clone())],
+            &OpContext::default()
+        )
+        .is_err()
+    );
     assert_eq!(fs::read_link(&c).unwrap(), Path::new("missing"));
     let action = HistoryAction::Rename {
         pairs: vec![(a.clone(), b.clone()), (b.clone(), a.clone())],
@@ -143,6 +180,81 @@ fn rename_cycles_and_dangling_link_collisions_are_lossless() {
     action.reverse().unwrap();
     assert_eq!(fs::read_to_string(a).unwrap(), "a");
     assert_eq!(fs::read_to_string(b).unwrap(), "b");
+}
+
+#[test]
+fn a_refused_batch_rename_names_the_file_that_clashes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = |name: &str| tmp.path().join(name);
+    for name in ["img_1", "img_2", "pic_2"] {
+        fs::write(path(name), name).unwrap();
+    }
+    let pairs = [1, 2]
+        .map(|n| (path(&format!("img_{n}")), path(&format!("pic_{n}"))))
+        .to_vec();
+    let report = Task::BatchRename { pairs }.perform(&OpContext::default());
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, path("img_2"));
+    assert!(path("img_1").exists() && !path("pic_1").exists());
+}
+
+#[test]
+fn files_taken_out_of_trash_get_their_own_names_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Trash");
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let trashed: Vec<_> = ["one", "two", "three"]
+        .into_iter()
+        .map(|folder| {
+            let file = tmp.path().join(folder).join("memo.txt");
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            fs::write(&file, folder).unwrap();
+            trash::trash_one_at(&file, &root).unwrap().trashed_path
+        })
+        .collect();
+    let copied = operations::copy(&trashed[1..2], &out, &OpContext::default());
+    assert!(copied.ok(), "{copied:?}");
+    let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+    assert_eq!(read("memo.txt"), "two");
+    fs::remove_file(out.join("memo.txt")).unwrap();
+    let moved = operations::move_paths(&trashed, &out, &OpContext::default());
+    assert!(moved.ok(), "{moved:?}");
+    assert_eq!(read("memo.txt"), "one");
+    assert_eq!(read("memo (2).txt"), "two");
+    assert_eq!(read("memo (3).txt"), "three");
+}
+
+#[test]
+fn a_copy_replaced_within_its_own_job_is_left_out_of_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let files: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|folder| {
+            let file = tmp.path().join(folder).join("same.txt");
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            fs::write(&file, folder).unwrap();
+            file
+        })
+        .collect();
+    for moving in [false, true] {
+        let ctx = OpContext {
+            conflict: Some(Arc::new(|_| ConflictChoice::Replace)),
+            ..OpContext::default()
+        };
+        let report = if moving {
+            operations::move_paths(&files, &out, &ctx)
+        } else {
+            operations::copy(&files, &out, &ctx)
+        };
+        assert!(report.ok(), "{report:?}");
+        assert!(report.copied.is_empty() && report.receipts.is_empty());
+        assert!(report.moved.iter().all(|(from, _)| *from != files[0]));
+        assert_eq!(fs::read_to_string(out.join("same.txt")).unwrap(), "b");
+        fs::remove_file(out.join("same.txt")).unwrap();
+    }
 }
 
 #[test]
@@ -164,11 +276,11 @@ fn volume_trash_uses_top_directory_and_rejects_escaping_paths() {
             symlink(&folder, tmp.path().join("alias")).unwrap();
         }
         fs::write(&item.info_path, format!("[Trash Info]\nPath={path}\n")).unwrap();
-        assert!(trash::restore_entry(&entry).is_err());
+        assert!(restore_entry(&entry).is_err());
         assert!(item.trashed_path.exists());
     }
     fs::write(&item.info_path, format!("{info}Path=wrong\n")).unwrap();
-    trash::restore_entry(&entry).unwrap();
+    restore_entry(&entry).unwrap();
     assert_eq!(fs::read_to_string(&src).unwrap(), "data");
 }
 
@@ -183,12 +295,12 @@ fn gio_enumeration_preserves_newlines_tabs_and_link_identity() {
     assert!(
         entries
             .iter()
-            .any(|e| e.name == "line\nwith\ttab" && e.size == 5 && e.error.is_none())
+            .any(|e| &*e.name == "line\nwith\ttab" && e.size == 5 && e.error.is_none())
     );
     assert!(
         entries
             .iter()
-            .any(|e| e.is_symlink() && e.link_target.as_deref() == Some(Path::new("missing")))
+            .any(|e| e.is_symlink() && e.link_target() == Some(Path::new("missing")))
     );
 }
 
@@ -238,7 +350,10 @@ fn undo_move_never_replaces_a_new_file_at_the_source() {
     fs::create_dir(&dst).unwrap();
     symlink("missing", &src).unwrap();
     let moved = operations::move_paths(std::slice::from_ref(&src), &dst, &OpContext::default());
-    let action = HistoryAction::Move { pairs: moved.moved };
+    let action = HistoryAction::Move {
+        pairs: moved.moved,
+        emptied: moved.emptied,
+    };
     fs::write(&src, "new").unwrap();
     assert!(!action.reverse().unwrap().ok());
     assert_eq!(fs::read_to_string(&src).unwrap(), "new");
@@ -493,7 +608,10 @@ fn partial_undo_splits_redo_from_retry_without_moving_the_wrong_files() {
     fs::write(&b, "two").unwrap();
     let ctx = OpContext::default();
     let moved = operations::move_paths(&[a.clone(), b.clone()], &dest, &ctx);
-    let action = HistoryAction::Move { pairs: moved.moved };
+    let action = HistoryAction::Move {
+        pairs: moved.moved,
+        emptied: moved.emptied,
+    };
     fs::write(&a, "occupied").unwrap();
     let result = action.reverse().unwrap();
     assert!(!result.ok());
@@ -525,7 +643,10 @@ fn ftp_move_redoes_immediately_without_a_view_refresh() {
     let ctx = OpContext::default();
     let moved = operations::move_paths(std::slice::from_ref(&source), Path::new(&url), &ctx);
     assert!(moved.ok() && moved.moved.len() == 1, "{moved:?}");
-    let action = HistoryAction::Move { pairs: moved.moved };
+    let action = HistoryAction::Move {
+        pairs: moved.moved,
+        emptied: moved.emptied,
+    };
     fs::write(&source, b"occupied").unwrap();
     assert!(!action.reverse().unwrap().ok());
     assert_eq!(fs::read(&source).unwrap(), b"occupied");
@@ -624,7 +745,7 @@ fn move_refuses_a_destination_replaced_by_a_link_during_the_conflict_decision() 
 }
 
 #[test]
-fn a_failed_staged_copy_reports_nothing_and_removes_the_stage() {
+fn a_failed_folder_copy_keeps_the_finished_file_and_can_be_undone() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("folder");
@@ -653,15 +774,19 @@ fn a_failed_staged_copy_reports_nothing_and_removes_the_stage() {
     };
     let report = operations::copy(std::slice::from_ref(&source), &dest, &ctx);
     assert!(!report.ok(), "{report:?}");
-    assert_eq!(report.items, 0);
-    assert_eq!(report.bytes, 0);
+    assert_eq!((report.succeeded, report.items, report.bytes), (0, 1, 1));
+    assert_eq!(fs::read_dir(dest.join("folder")).unwrap().count(), 1);
+    let undo = operations::HistoryAction::Copy {
+        copies: report.copy_records(),
+    };
+    assert!(undo.reverse().unwrap().ok());
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
 }
 
 #[test]
 fn a_cross_device_move_refuses_a_folder_changed_while_it_copies() {
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let source = tmp.path().join("folder");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("a"), "a").unwrap();
@@ -678,17 +803,16 @@ fn a_cross_device_move_refuses_a_folder_changed_while_it_copies() {
         ..Default::default()
     };
     let report = operations::move_paths(std::slice::from_ref(&source), other.path(), &ctx);
-    assert!(!report.ok(), "{report:?}");
-    assert_eq!(report.items, 0);
+    assert!(!report.ok() && report.moved.is_empty(), "{report:?}");
     assert_eq!(fs::read_dir(&source).unwrap().count(), 3);
-    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+    assert!(fs::read_dir(other.path().join("folder")).unwrap().count() >= 2);
 }
 
 #[test]
 fn cancelling_at_the_end_of_a_cross_device_move_keeps_the_source() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let source = tmp.path().join("large");
     fs::File::create(&source)
         .unwrap()
@@ -730,7 +854,7 @@ fn a_cross_device_move_keeps_the_source_when_it_cannot_be_removed() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     if tmp.path().metadata().unwrap().dev() == other.path().metadata().unwrap().dev() {
         return;
     }
@@ -754,7 +878,7 @@ fn a_cross_device_move_keeps_the_source_when_it_cannot_be_removed() {
 #[test]
 fn cross_device_move_replaces_a_file_with_a_folder() {
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let source = tmp.path().join("folder");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("inside"), "data").unwrap();
@@ -772,7 +896,7 @@ fn cross_device_move_replaces_a_file_with_a_folder() {
 #[test]
 fn cross_device_move_replaces_a_link_with_a_folder_without_touching_its_target() {
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let outside = tmp.path().join("outside");
     fs::write(&outside, "outside").unwrap();
     let source = tmp.path().join("folder");
@@ -824,7 +948,7 @@ fn copy_progress_reports_the_estimated_total_bytes_and_items() {
 #[test]
 fn cross_device_move_keeps_a_symlink_link_only() {
     let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
     let target = tmp.path().join("target");
     let link = tmp.path().join("link");
     fs::write(&target, "data").unwrap();
@@ -838,4 +962,118 @@ fn cross_device_move_keeps_a_symlink_link_only() {
     assert_eq!(fs::read(&target).unwrap(), b"data");
     assert!(link.symlink_metadata().is_err());
     assert_eq!(fs::read_link(other.path().join("link")).unwrap(), target);
+}
+
+#[test]
+fn a_cancelled_folder_copy_keeps_finished_files_and_drops_the_part() {
+    use std::sync::atomic::Ordering;
+    for moving in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir_in(own_home::other_drive()).unwrap();
+        let source = tmp.path().join("album");
+        fs::create_dir_all(source.join("deep")).unwrap();
+        for name in ["one", "two", "deep/three"] {
+            fs::write(source.join(name), vec![5; LARGE]).unwrap();
+        }
+        let whole = LARGE as u64;
+        let ctx = OpContext {
+            drafts: in_the_open(),
+            ..Default::default()
+        };
+        let cancel = ctx.cancel.clone();
+        let ctx = OpContext {
+            progress: Some(Arc::new(move |progress| {
+                cancel.store(progress.done_bytes > whole, Ordering::Relaxed)
+            })),
+            ..ctx
+        };
+        let (paths, dest) = (vec![source.clone()], other.path().to_owned());
+        let task = if moving {
+            Task::Move { paths, dest }
+        } else {
+            Task::Copy { paths, dest }
+        };
+        let report = task.perform(&ctx);
+        assert!(report.cancelled && report.failed.is_empty(), "{report:?}");
+        assert_eq!((report.items, report.bytes), (1, whole));
+        let files = |root: &Path| -> Vec<_> {
+            walkdir::WalkDir::new(root)
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry.file_type().is_file())
+                .map(|entry| {
+                    (
+                        entry.file_name().to_owned(),
+                        entry.metadata().unwrap().len(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(files(&source).len(), 3);
+        let kept = files(&other.path().join("album"));
+        assert!(kept.len() == 1 && kept[0].1 == whole, "{kept:?}");
+        let undo = task.undoable(&report).unwrap();
+        assert!(undo.reverse().unwrap().ok());
+        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_part_that_belongs_to_another_app_is_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let long = "n".repeat(255);
+    for name in ["movie.mkv", long.as_str()] {
+        let source = tmp.path().join(name);
+        fs::write(&source, "whole").unwrap();
+        let theirs = dest.join("movie.mkv.part");
+        fs::write(&theirs, "a download").unwrap();
+        let ctx = OpContext {
+            drafts: in_the_open(),
+            ..Default::default()
+        };
+        let report = operations::copy(std::slice::from_ref(&source), &dest, &ctx);
+        assert!(report.ok(), "{:?}", report.failed);
+        assert_eq!(fs::read(dest.join(name)).unwrap(), b"whole");
+        assert_eq!(fs::read(&theirs).unwrap(), b"a download");
+    }
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 3);
+}
+
+#[test]
+fn trying_a_failed_folder_again_fills_in_what_is_missing_without_asking() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (source, dest) = (tmp.path().join("album"), tmp.path().join("dest"));
+    fs::create_dir(&dest).unwrap();
+    fs::create_dir(&source).unwrap();
+    for name in ["one", "two", "three", "four"] {
+        fs::write(source.join(name), name).unwrap();
+    }
+    let last = fs::read_dir(&source).unwrap().last().unwrap().unwrap();
+    let access = |mode| fs::set_permissions(last.path(), fs::Permissions::from_mode(mode));
+    access(0).unwrap();
+    let task = Task::Copy {
+        paths: vec![source.clone()],
+        dest: dest.clone(),
+    };
+    let report = task.perform(&OpContext::default());
+    assert_eq!((report.failed.len(), report.items), (1, 3));
+    access(0o600).unwrap();
+    let retry = report.again.unwrap();
+    let journal = Journal::begin_in(&tmp.path().join("records"), &retry.task).unwrap();
+    journal.begun(retry.begun).unwrap();
+    let ctx = OpContext {
+        journal: Some(journal),
+        conflict: Some(Arc::new(|conflict| panic!("asked about {conflict:?}"))),
+        ..Default::default()
+    };
+    let report = retry.task.perform(&ctx);
+    assert!(report.ok(), "{:?}", report.failed);
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dest.join("album")).unwrap().count(), 4);
 }

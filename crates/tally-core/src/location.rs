@@ -26,6 +26,7 @@ pub enum Location {
     Local(PathBuf),
     Trash,
     Recent,
+    Network,
     Remote {
         #[serde(
             serialize_with = "serialize_redacted",
@@ -74,6 +75,9 @@ impl Location {
         if let Some(path) = uri_to_path(uri) {
             return Some(Self::local(path));
         }
+        if matches!(uri, "network:///" | "network://" | "network:") {
+            return Some(Self::Network);
+        }
         let (scheme, _) = uri.split_once("://")?;
         if is_remote_scheme(scheme) {
             let uri = crate::remote::prompt_location(uri);
@@ -102,11 +106,15 @@ impl Location {
         {
             return Location::Recent;
         }
+        if lower == "network:///"
+            || lower == "network://"
+            || lower == "network:"
+            || lower == "network"
+        {
+            return Location::Network;
+        }
         if lower.starts_with("network://") {
-            return Location::Remote {
-                uri: "network:///".into(),
-                label: "Network".into(),
-            };
+            return Location::Network;
         }
         if let Some((scheme, _)) = input.split_once("://")
             && is_remote_scheme(scheme)
@@ -166,6 +174,7 @@ impl Location {
             }
             Location::Trash => "Trash".into(),
             Location::Recent => "Recent".into(),
+            Location::Network => "Network".into(),
             Location::Remote { label, uri } => {
                 if label.is_empty() {
                     remote_label(uri)
@@ -186,6 +195,7 @@ impl Location {
             Location::Local(path) => file_uri(path),
             Location::Trash => "trash:///".into(),
             Location::Recent => "recent:///".into(),
+            Location::Network => "network:///".into(),
             Location::Remote { uri, .. } => crate::remote::prompt_location(uri),
             Location::Archive(a) => {
                 let mut s = format!(
@@ -241,6 +251,10 @@ impl Location {
         matches!(self, Location::Recent)
     }
 
+    pub fn is_network(&self) -> bool {
+        matches!(self, Location::Network)
+    }
+
     pub fn is_archive(&self) -> bool {
         matches!(self, Location::Archive(_))
     }
@@ -249,11 +263,26 @@ impl Location {
         matches!(self, Location::Remote { .. })
     }
 
+    pub fn on_disk(&self) -> Option<PathBuf> {
+        match self {
+            Location::Local(path) => Some(path.clone()),
+            Location::Archive(archive) => {
+                let mut path = archive.source.clone();
+                path.extend(&archive.inner);
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
     pub fn parent(&self) -> Option<Location> {
         match self {
             Location::Local(path) => path.parent().map(|p| Location::local(p.to_path_buf())),
             Location::Archive(a) => {
                 if a.inner.is_empty() {
+                    if let Some(outer) = crate::archive::opened_from(&a.source) {
+                        return Some(Location::Archive(outer));
+                    }
                     a.source.parent().map(|p| Location::local(p.to_path_buf()))
                 } else {
                     let mut inner = a.inner.clone();
@@ -302,7 +331,18 @@ impl Location {
         match self {
             Location::Local(path) => local_breadcrumbs(path),
             Location::Archive(a) => {
-                let mut out = local_breadcrumbs(&a.source);
+                let mut out = match crate::archive::opened_from(&a.source) {
+                    Some(outer) => {
+                        let top = Location::Archive(ArchiveLocation {
+                            source: a.source.clone(),
+                            inner: Vec::new(),
+                        });
+                        let mut out = Location::Archive(outer).breadcrumbs();
+                        out.push((top.title(), top));
+                        out
+                    }
+                    None => local_breadcrumbs(&a.source),
+                };
                 let mut current = a.inner.clone();
                 let mut chain = Vec::new();
                 while !current.is_empty() {
@@ -627,6 +667,8 @@ mod tests {
     fn input_parses_virtual_and_local_locations() {
         assert_eq!(Location::from_input("trash:///", None), Location::Trash);
         assert_eq!(Location::from_input("recent:", None), Location::Recent);
+        assert_eq!(Location::from_input("network:///", None), Location::Network);
+        assert_eq!(Location::from_input("network:", None), Location::Network);
         assert_eq!(
             Location::from_input("~/x", None),
             Location::local(dirs::home_dir().unwrap().join("x"))

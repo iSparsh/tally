@@ -1,4 +1,7 @@
+mod bundled;
+
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use crate::lucide;
 use rune::{
@@ -6,27 +9,55 @@ use rune::{
     row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar,
-    SegmentedControl, ShortcutRecorderState, Slider, State, Switch, TextInput, headless,
-    shortcut_rejection_message,
+    Button, ButtonVariant, Callout, ColorPicker, ControlSize, Hsv, IconButton, IconButtonVariant,
+    Keybind, Kit, Placement, Popover, ScrollBar, SegmentedControl, ShortcutRecorderState, Slider,
+    Switch, TextInput, headless, shortcut_rejection_message,
 };
 
 use tally_core::config::{
     ActivationMode, ColorScheme, Config, DateFormat, Density, DropAction, FilenameTruncation,
-    IconTheme, OperationsButton, PaletteSearch, ThumbnailPolicy, TimeFormat, ToolbarItem,
-    TypingMode, ViewMode,
+    IconTheme, PaletteSearch, ThumbnailPolicy, TimeFormat, ToolbarItem, TypingMode, ViewMode,
 };
 use tally_core::entry::{GroupKey, SortKey};
+use tally_core::plugins::{Bundled, PluginRecord};
 
 use crate::actions;
+use crate::plugins::PluginCatalog;
 use crate::services::Services;
-use crate::state::Ui;
+use crate::state::{Ui, stray};
 
+const LOG_LEVELS: [(&str, &str); 6] = [
+    ("Off", "off"),
+    ("Errors", "error"),
+    ("Warnings", "warn"),
+    ("Info", "info"),
+    ("Debug", "debug"),
+    ("Trace", "trace"),
+];
 const ROW_PX: f32 = 12.0;
 const ROW_PY: f32 = 8.0;
 const ROW_MIN_H: f32 = 48.0;
 const ROW_GAP: f32 = 16.0;
+const ROW_LABEL_MIN: f32 = 200.0;
+const VIM_CHOICE_GAP: f32 = 8.0;
+const NAV_W: f32 = 240.0;
+const NARROW_NAV_W: f32 = 180.0;
+const COMPACT_NAV_W: f32 = 48.0;
+const PAGE_PX: f32 = 32.0;
+const NARROW_PAGE_PX: f32 = 16.0;
 const ACCENT_SWATCH: f32 = 20.0;
+const ACCENT_GAP: f32 = 12.0;
+const ACCENT_PAD: f32 = 12.0;
+const ACCENT_PICKER: [f32; 2] = [224.0, 144.0];
+const ACCENT_POPOVER: &str = "accent-picker";
+const ACCENT_SWATCHES: [&str; 8] = [
+    "#e5484d", "#f76b15", "#e2a336", "#30a46c", "#12a594", "#0090ff", "#8e4ec6", "#e93d82",
+];
+pub const ACCENTS: [&str; 8] = [
+    "ember", "blue", "mint", "coral", "lilac", "yuzu", "solaris", "apple",
+];
+const CRUMB_H: f32 = 24.0;
+const CRUMB_PX: f32 = 4.0;
 const SETTINGS_HEADER_H: f32 = 48.0;
 const SECTION_GAP: f32 = 24.0;
 const SECTION_GAP_FIRST: f32 = 8.0;
@@ -45,22 +76,44 @@ fn description_style(k: &Kit) -> TextStyle {
     k.ty.ui.lh(18.0)
 }
 
+const THUMBNAILS_TAB: usize = 5;
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
+pub const SHORTCUTS_TAB: usize = 7;
+pub const PLUGINS_TAB: usize = 8;
+#[cfg(test)]
+pub const ADVANCED_TAB: usize = 9;
+const PERMISSIONS_NOTE: &str = "Plugins run with your permissions.";
+const SANDBOX_NOTE: &str = "Previewers run in a restricted sandbox.";
+
+pub struct AccentPick {
+    hsv: Hsv,
+    hex: TextEdit,
+}
+
 pub struct SettingsState {
+    pub accent: Option<AccentPick>,
     pub tab: usize,
     pub cache_size: Option<u64>,
     pub search: TextEdit,
     pub terminal: TextEdit,
-    pub log_level: TextEdit,
     pub recorders: HashMap<String, ShortcutRecorderState>,
     pub conflict_owner: HashMap<String, String>,
     pub saved_at: HashMap<String, std::time::Instant>,
     pub highlight: Option<(String, std::time::Instant)>,
     pub restore_armed: Option<std::time::Instant>,
+    pub page: Option<PathBuf>,
+    pub looked_at: Option<std::time::Instant>,
+    pub plugin_fields: HashMap<(String, String), TextEdit>,
+    pub plugin_settings_undo: Option<(
+        String,
+        std::collections::BTreeMap<String, tally_core::plugins::SettingValue>,
+    )>,
 }
 
 impl SettingsState {
     pub fn new() -> SettingsState {
-        let config = Services::global().config();
+        let services = Services::global();
+        let config = services.config();
         let mut recorders = HashMap::new();
         for command in actions::COMMANDS {
             recorders.insert(
@@ -68,42 +121,78 @@ impl SettingsState {
                 ShortcutRecorderState::new(effective_shortcut(&config, command)),
             );
         }
+        let mut plugin_fields = HashMap::new();
+        {
+            let catalog = services.plugins();
+            for action in catalog.all_enabled_actions() {
+                let bound = config
+                    .keybinds
+                    .get(&action.full_id)
+                    .and_then(|list| list.first())
+                    .and_then(|s| s.parse().ok());
+                recorders.insert(action.full_id, ShortcutRecorderState::new(bound));
+            }
+            for record in &catalog.records {
+                let Some(manifest) = &record.manifest else {
+                    continue;
+                };
+                let values = record.settings_for(&catalog.store);
+                for def in &manifest.settings {
+                    if matches!(def.kind, tally_core::plugins::SettingKind::String { .. }) {
+                        let initial = values
+                            .get(&def.key)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        plugin_fields
+                            .insert((record.id.clone(), def.key.clone()), TextEdit::new(initial));
+                    }
+                }
+            }
+        }
         SettingsState {
+            accent: None,
             tab: 0,
             cache_size: None,
             search: TextEdit::new(""),
             terminal: TextEdit::new(config.general.terminal_command.clone()),
-            log_level: TextEdit::new(config.advanced.log_level.clone()),
             recorders,
             conflict_owner: HashMap::new(),
             saved_at: HashMap::new(),
             highlight: None,
             restore_armed: None,
+            page: None,
+            looked_at: None,
+            plugin_fields,
+            plugin_settings_undo: None,
         }
     }
 }
 
-const TABS: &[(&str, &str)] = &[
+const ROW_ICON: f32 = 16.0;
+
+pub const TABS: &[(&str, &str)] = &[
     ("General", "Opening, typing, drops"),
-    ("Appearance", "Theme, panes, chrome"),
+    ("Appearance", "Theme, size, panes"),
     ("Toolbar", "Buttons and order"),
     ("Views", "Mode, zoom, sorting"),
-    ("List Columns", "Details and widths"),
-    ("Thumbnails", "Policy and cache"),
-    ("File Picker", "Portal chooser"),
-    ("Keybinds", "Keyboard shortcuts"),
-    ("Advanced", "IPC and logging"),
+    ("List Columns", "Details and order"),
+    ("Thumbnails", "Previews and cache"),
+    ("File Picker", "Open and save windows"),
+    ("Keyboard Shortcuts", "Keys for every command"),
+    ("Plugins", "Devices, drives, scripts"),
+    ("Advanced", "Scripting and logs"),
 ];
 
-const TAB_ICONS: &[&rune::Icon] = &[
+pub const TAB_ICONS: &[&rune::Icon] = &[
     &lucide::SETTINGS,
-    &lucide::SUN_MOON,
-    &lucide::PANEL_LEFT,
+    &lucide::PALETTE,
+    &lucide::PANEL_TOP,
     &lucide::LAYOUT_GRID,
-    &lucide::LIST,
+    &lucide::TABLE_2,
     &lucide::IMAGE,
-    &lucide::FOLDER,
+    &lucide::FOLDER_OPEN,
     &lucide::KEYBOARD,
+    &lucide::PLUG,
     &lucide::SLIDERS_HORIZONTAL,
 ];
 
@@ -113,6 +202,7 @@ pub struct SettingItem {
     pub title: String,
     pub description: String,
     pub key: String,
+    pub page: Option<PathBuf>,
 }
 
 impl SettingItem {
@@ -121,7 +211,7 @@ impl SettingItem {
     }
 }
 
-type CachedIndex = (std::sync::Arc<Config>, std::rc::Rc<Vec<SettingItem>>);
+type CachedIndex = (std::sync::Arc<Config>, u64, std::rc::Rc<Vec<SettingItem>>);
 
 thread_local! {
     static CAPTURE: std::cell::RefCell<Option<Vec<SettingItem>>> = const { std::cell::RefCell::new(None) };
@@ -130,8 +220,13 @@ thread_local! {
     static INDEX: std::cell::RefCell<Option<CachedIndex>> = const { std::cell::RefCell::new(None) };
 }
 
-fn setting_key(tab: usize, title: &str) -> String {
-    let slug: String = title
+fn setting_key(tab: usize, page: Option<&Path>, title: &str) -> String {
+    let page = page
+        .and_then(Path::file_name)
+        .unwrap_or_default()
+        .to_string_lossy();
+    let slug: String = format!("{page} {title}")
+        .trim_start()
         .chars()
         .map(|c| {
             if c.is_alphanumeric() {
@@ -146,11 +241,12 @@ fn setting_key(tab: usize, title: &str) -> String {
 
 pub fn setting_index(s: &Ui) -> std::rc::Rc<Vec<SettingItem>> {
     let config = s.services.config();
+    let stamp = s.services.plugins_stamp();
     if let Some(cached) = INDEX.with(|i| {
         i.borrow()
             .as_ref()
-            .filter(|(c, _)| std::sync::Arc::ptr_eq(c, &config))
-            .map(|(_, items)| items.clone())
+            .filter(|(c, at, _)| std::sync::Arc::ptr_eq(c, &config) && *at == stamp)
+            .map(|(_, _, items)| items.clone())
     }) {
         return cached;
     }
@@ -161,17 +257,49 @@ pub fn setting_index(s: &Ui) -> std::rc::Rc<Vec<SettingItem>> {
         let _ = tab_body(tab, s, k, "", &state);
     }
     let items = std::rc::Rc::new(CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default());
-    INDEX.with(|i| *i.borrow_mut() = Some((config, items.clone())));
+    INDEX.with(|i| *i.borrow_mut() = Some((config, stamp, items.clone())));
     items
 }
 
+pub fn go(s: &mut Ui, tab: usize, page: Option<PathBuf>) {
+    let Some(state) = s.settings.as_mut() else {
+        return;
+    };
+    state.tab = tab;
+    state.page = page;
+    state.plugin_settings_undo = None;
+    state.looked_at = None;
+    if !state.search.text.is_empty() {
+        state.search.replace_text("");
+        state.search.focused = false;
+    }
+    if tab == PLUGINS_TAB && state.page.is_none() {
+        s.services.refresh_plugins();
+    }
+}
+
+pub fn open_plugin(s: &mut Ui, which: Bundled) {
+    actions::show_settings(s, None);
+    go(s, PLUGINS_TAB, Some(PathBuf::from(which.id())));
+}
+
+fn go_up(s: &mut Ui) -> bool {
+    let Some(tab) = s
+        .settings
+        .as_ref()
+        .filter(|state| state.page.is_some())
+        .map(|state| state.tab)
+    else {
+        return false;
+    };
+    go(s, tab, None);
+    true
+}
+
 pub fn reveal(s: &mut Ui, item: &SettingItem, tx: &mut Tx) {
-    actions::show_settings(s, Some(item.tab));
+    actions::show_settings(s, None);
+    go(s, item.tab, item.page.clone());
     if let Some(state) = s.settings.as_mut() {
-        if !state.search.text.is_empty() {
-            state.search.replace_text("");
-            state.search.focused = false;
-        }
         state.highlight = Some((item.key.clone(), std::time::Instant::now()));
     }
     tx.scroll_center(item.key.clone());
@@ -181,7 +309,24 @@ pub fn poll(s: &mut Ui, tx: &mut Tx) -> bool {
     let Some(state) = s.settings.as_mut() else {
         return false;
     };
-    if state.tab == 5 && state.cache_size.is_none() {
+    if matches!(state.tab, PLUGINS_TAB | THUMBNAILS_TAB) {
+        match state.looked_at.map(|at| at.elapsed()) {
+            Some(age) if age < LOOK_AGAIN => tx.wake_after(LOOK_AGAIN - age),
+            _ => {
+                state.looked_at = Some(std::time::Instant::now());
+                let plugins = state.tab == PLUGINS_TAB;
+                crate::bundled::look(s);
+                if plugins && crate::nearby::is_on(s, Bundled::Tailscale) {
+                    crate::nearby::ask_after_tailscale(s);
+                }
+                tx.wake_after(LOOK_AGAIN);
+            }
+        }
+    }
+    let Some(state) = s.settings.as_mut() else {
+        return false;
+    };
+    if state.tab == THUMBNAILS_TAB && state.cache_size.is_none() {
         state.cache_size = Some(u64::MAX);
         cache_task(s, false);
         return true;
@@ -200,14 +345,20 @@ pub fn poll(s: &mut Ui, tx: &mut Tx) -> bool {
     }
 }
 
-pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsState) -> El {
+pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsState) -> El {
     let k = crate::view::kit_for(s, cx);
     FLASH.with(|f| *f.borrow_mut() = settings.highlight.as_ref().map(|(key, _)| key.clone()));
     let query = settings.search.text.trim().to_lowercase();
+    let narrow = s.window_size[0] < crate::view::NARROW_WIDTH;
+    let compact = s.window_size[0] < crate::view::COMPACT_WIDTH;
 
     let mut nav = col()
         .key("settings-nav")
-        .w(240.0)
+        .w(match (compact, narrow) {
+            (true, _) => COMPACT_NAV_W,
+            (_, true) => NARROW_NAV_W,
+            _ => NAV_W,
+        })
         .h_full()
         .min_h(0.0)
         .px(8.0)
@@ -215,69 +366,77 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         .gap(2.0)
         .fill(k.c.layer_01)
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
-    nav = nav.child(
-        el().key("settings-search")
-            .w_full()
-            .h(SETTINGS_HEADER_H)
-            .center_y()
-            .child({
-                let mut input = TextInput::new(&settings.search)
-                    .width(None)
-                    .label("Search settings")
-                    .placeholder("Search settings")
-                    .leading_icon(&lucide::SEARCH)
-                    .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().search);
-                if !settings.search.text.is_empty() {
-                    input = input.clear_button().on_action(|s: &mut Ui, tx| {
-                        if let Some(state) = &mut s.settings {
-                            state.search.replace_text("");
-                            state.search.focused = true;
-                        }
-                        tx.focus("settings-search", true);
-                    });
-                }
-                input.build(k)
-            }),
-    );
+    let search = el()
+        .key("settings-search")
+        .h(SETTINGS_HEADER_H)
+        .center_y()
+        .child({
+            let mut input = TextInput::new(&settings.search)
+                .width(None)
+                .label("Search settings")
+                .placeholder("Search settings")
+                .leading_icon(&lucide::SEARCH)
+                .on_key(|s: &mut Ui, ev, _| wants_up(ev) && go_up(s))
+                .on_edit(|s: &mut Ui| match s.settings.as_mut() {
+                    Some(owner) => &mut owner.search,
+                    None => stray(&mut s.stray),
+                });
+            if !settings.search.text.is_empty() {
+                input = input.clear_button().on_action(|s: &mut Ui, tx| {
+                    if let Some(state) = &mut s.settings {
+                        state.search.replace_text("");
+                        state.search.focused = true;
+                    }
+                    tx.focus("settings-search", true);
+                });
+            }
+            input.build(k)
+        });
+    let (nav_search, page_search) = if compact {
+        (None, Some(search.grow(1.0).min_w(0.0)))
+    } else {
+        (Some(search.w_full()), None)
+    };
+    nav = match nav_search {
+        Some(search) => nav.child(search),
+        None => nav.pt(8.0),
+    };
+
+    let custom = s.services.config().appearance.accent.is_some();
+    accent_popover(k, custom, settings, layer);
 
     let mut nav_list = col().w_full().gap(2.0);
     for (index, (label, _description)) in TABS.iter().enumerate() {
         let active = query.is_empty() && settings.tab == index;
-        nav_list = nav_list.child(
-            row()
-                .key(format!("settings-tab-{index}"))
-                .w_full()
-                .h(32.0)
-                .px(8.0)
-                .gap(8.0)
-                .items_center()
-                .radius(k.radius.md)
-                .fill(if active {
-                    k.c.pressed
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .hover(if active { k.c.pressed } else { k.c.hover })
-                .on_press(move |s: &mut Ui| {
-                    if let Some(state) = &mut s.settings {
-                        state.tab = index;
-                        if !state.search.text.is_empty() {
-                            state.search.replace_text("");
-                            state.search.focused = false;
-                        }
-                    }
-                })
-                .child(rune::icon(TAB_ICONS[index], 16.0).color(if active {
-                    k.c.icon_base
-                } else {
-                    k.c.icon_muted
-                }))
-                .child(text(*label).font(k.ty.ui_compact).color(if active {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })),
-        );
+        let tab = row()
+            .key(format!("settings-tab-{index}"))
+            .w_full()
+            .h(32.0)
+            .px(8.0)
+            .gap(8.0)
+            .items_center()
+            .radius(k.radius.md)
+            .fill(if active {
+                k.c.pressed
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(if active { k.c.pressed } else { k.c.hover })
+            .on_press(move |s: &mut Ui| go(s, index, None))
+            .child(rune::icon(TAB_ICONS[index], 16.0).color(if active {
+                k.c.icon_base
+            } else {
+                k.c.icon_muted
+            }));
+        nav_list = nav_list.child(if compact {
+            tab.help(*label)
+        } else {
+            tab.child(text(*label).font(k.ty.ui_compact).color(if active {
+                k.c.text_base
+            } else {
+                k.c.text_muted
+            }))
+        });
     }
     nav = nav.child(
         col()
@@ -292,8 +451,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
     );
 
     let content = if query.is_empty() {
-        let (label, _) = TABS[settings.tab.min(TABS.len() - 1)];
-        let _ = label;
         let mut block = col().w_full().gap(8.0);
         if let Some(body) = tab_body(settings.tab, s, k, "", settings) {
             block = block.child(body);
@@ -309,7 +466,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
                     col()
                         .w_full()
                         .gap(8.0)
-                        .child(text(*label).font(k.ty.ui_compact).color(k.c.text_muted))
+                        .child(row().px(ROW_PX - CRUMB_PX).child(crumb(k, label, move |s| {
+                            go(s, index, None);
+                        })))
                         .child(body),
                 );
             }
@@ -339,66 +498,136 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
             row()
                 .w_full()
                 .justify_center()
-                .px(32.0)
+                .px(if narrow { NARROW_PAGE_PX } else { PAGE_PX })
                 .pt(8.0)
                 .pb(24.0)
                 .child(col().w_full().max_w(720.0).gap(8.0).child(content)),
         )
         .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k).always_visible());
-    let page = if query.is_empty() {
-        TABS[settings.tab.min(TABS.len() - 1)].0
+    let tab_name = TABS[settings.tab.min(TABS.len() - 1)].0;
+    let page = settings.page.as_ref().filter(|_| query.is_empty());
+    let on_plugins_tab = query.is_empty() && settings.tab == PLUGINS_TAB;
+    let armed = !on_plugins_tab
+        && settings
+            .restore_armed
+            .is_some_and(|at| at.elapsed() < RESTORE_CONFIRM);
+    let restore: Option<El> = if on_plugins_tab {
+        page.and_then(|detail_path| {
+            let catalog = s.services.plugins();
+            let record = catalog.record_by_path(detail_path)?;
+            let has_settings = !catalog.store.broken
+                && record.problem.is_none()
+                && record
+                    .manifest
+                    .as_ref()
+                    .is_some_and(|m| !m.settings.is_empty());
+            let pid_owned = record.id.clone();
+            drop(catalog);
+            if !has_settings {
+                return None;
+            }
+            let can_undo = settings
+                .plugin_settings_undo
+                .as_ref()
+                .is_some_and(|(id, _)| id == &pid_owned);
+            let label = if can_undo { "Undo" } else { "Restore defaults" };
+            let btn = if compact {
+                IconButton::new(&lucide::ROTATE_CCW)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .help(label)
+                    .on_press(move |s: &mut Ui| {
+                        if can_undo {
+                            undo_plugin_defaults(s, &pid_owned);
+                        } else {
+                            restore_plugin_defaults(s, &pid_owned);
+                        }
+                    })
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE)
+            } else {
+                Button::new(label)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .icon(&lucide::ROTATE_CCW)
+                    .on_press(move |s: &mut Ui| {
+                        if can_undo {
+                            undo_plugin_defaults(s, &pid_owned);
+                        } else {
+                            restore_plugin_defaults(s, &pid_owned);
+                        }
+                    })
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE)
+            };
+            Some(btn)
+        })
+    } else if page.is_some() {
+        None
     } else {
-        "Search"
-    };
-    let armed = settings
-        .restore_armed
-        .is_some_and(|at| at.elapsed() < RESTORE_CONFIRM);
-    let restore = Button::new(if armed {
-        "Restore all settings"
-    } else {
-        "Restore defaults"
-    })
-    .variant(if armed {
-        ButtonVariant::Danger
-    } else {
-        ButtonVariant::GhostMuted
-    })
-    .control_size(ControlSize::Small)
-    .icon(&lucide::ROTATE_CCW)
-    .on_press(move |s: &mut Ui| {
-        let Some(state) = s.settings.as_mut() else {
-            return;
-        };
-        if armed {
-            state.restore_armed = None;
-            s.services
-                .update_config(|c| *c = tally_core::config::Config::default());
+        let btn = Button::new(if armed {
+            "Restore all settings"
         } else {
-            state.restore_armed = Some(std::time::Instant::now());
-        }
-    })
-    .build(k);
+            "Restore defaults"
+        })
+        .variant(if armed {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::GhostMuted
+        })
+        .control_size(ControlSize::Small)
+        .icon(&lucide::ROTATE_CCW)
+        .on_press(move |s: &mut Ui| restore_defaults(s, armed))
+        .build(k)
+        .press_scale(crate::view::PRESS_SCALE);
+        let btn = if armed {
+            btn.no_press_on_return()
+        } else if compact {
+            IconButton::new(&lucide::ROTATE_CCW)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Restore defaults")
+                .on_press(move |s: &mut Ui| restore_defaults(s, armed))
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
+        } else {
+            btn
+        };
+        Some(btn)
+    };
     let header = row()
         .key("settings-header")
         .w_full()
         .h(SETTINGS_HEADER_H)
-        .pl(20.0)
-        .pr(10.0)
+        .pl(if compact { 8.0 } else { 20.0 - CRUMB_PX })
+        .pr(if compact { 8.0 } else { 10.0 })
         .gap(8.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .child(text("Settings").font(k.ty.ui).color(k.c.text_muted))
-        .child(text("/").font(k.ty.ui).color(k.c.text_faint))
-        .child(text(page).font(k.ty.ui_medium).color(k.c.text_base))
-        .child(el().grow(1.0))
-        .child(restore)
+        .children((compact && page.is_some()).then(|| {
+            IconButton::new(&lucide::CHEVRON_LEFT)
+                .variant(IconButtonVariant::GhostMuted)
+                .help(tab_name)
+                .shortcut("Alt+Left")
+                .on_press(|s: &mut Ui| {
+                    go_up(s);
+                })
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
+        }))
+        .children((!compact).then(|| breadcrumb(s, k, tab_name, page, !query.is_empty())))
+        .child(
+            page_search
+                .filter(|_| !armed)
+                .unwrap_or_else(|| el().grow(1.0)),
+        )
+        .children(restore)
         .child(
             IconButton::new(&lucide::X)
                 .variant(IconButtonVariant::GhostMuted)
                 .help("Close settings")
                 .shortcut("Esc")
                 .on_press(|s: &mut Ui| s.settings = None)
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         );
     row()
         .key("settings")
@@ -420,6 +649,138 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, _layer: &mut Vec<El>, settings: &SettingsSt
         .key_layer(settings_key)
 }
 
+fn crumb(k: &Kit, label: &str, press: impl Fn(&mut Ui) + 'static) -> El {
+    row()
+        .key(format!("crumb-{label}"))
+        .h(CRUMB_H)
+        .px(CRUMB_PX)
+        .items_center()
+        .radius(k.radius.sm)
+        .hover(k.c.hover)
+        .cursor(rune::Cursor::Pointer)
+        .role("link")
+        .label(label.to_owned())
+        .on_press(press)
+        .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted))
+}
+
+fn breadcrumb(s: &Ui, k: &Kit, tab_name: &str, page: Option<&PathBuf>, searching: bool) -> El {
+    let slash = || text("/").font(k.ty.ui).color(k.c.text_faint);
+    let here = |label: String| {
+        el().min_w(0.0).shrink().px(CRUMB_PX).child(
+            text(label)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .truncate(),
+        )
+    };
+    let mut path = row()
+        .key("settings-breadcrumb")
+        .role("navigation")
+        .min_w(0.0)
+        .shrink()
+        .gap(2.0)
+        .items_center()
+        .child(crumb(k, "Settings", |s| go(s, 0, None)))
+        .child(slash());
+    if searching {
+        return path.child(here("Search".into()));
+    }
+    let Some(page) = page else {
+        return path.child(here(tab_name.to_owned()));
+    };
+    path = path
+        .child(
+            crumb(k, tab_name, |s| {
+                go_up(s);
+            })
+            .shortcut_hint("Alt+Left"),
+        )
+        .child(slash());
+    path.child(here(s.services.plugins().record_by_path(page).map_or_else(
+        || {
+            page.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        },
+        |record| record.name.clone(),
+    )))
+}
+
+fn restore_defaults(s: &mut Ui, armed: bool) {
+    let Some(state) = s.settings.as_mut() else {
+        return;
+    };
+    if armed {
+        state.restore_armed = None;
+        s.services
+            .update_config(|c| *c = tally_core::config::Config::default());
+        let config = s.services.config();
+        if let Some(state) = s.settings.as_mut() {
+            state.conflict_owner.clear();
+            state.saved_at.clear();
+            for command in actions::COMMANDS {
+                if let Some(recorder) = state.recorders.get_mut(command.id) {
+                    recorder.finish_change(effective_shortcut(&config, command), Ok(()));
+                }
+            }
+        }
+        s.sidebar_open =
+            config.appearance.show_sidebar && s.window_size[0] >= crate::view::NARROW_WIDTH;
+        s.preview_open = config.appearance.show_preview && crate::view::preview_fits(s);
+        s.sidebar_width = config.appearance.sidebar_width;
+        s.preview_width = config.appearance.preview_width;
+        s.folder_tree_ready = false;
+        actions::ensure_folder_tree(s);
+    } else {
+        state.restore_armed = Some(std::time::Instant::now());
+    }
+}
+
+fn restore_plugin_defaults(s: &mut Ui, plugin_id: &str) {
+    let previous = s.services.reset_plugin_settings(plugin_id);
+    if let Some(state) = s.settings.as_mut() {
+        state.plugin_fields.retain(|(id, _), _| id != plugin_id);
+        state.plugin_settings_undo = previous.map(|prev| (plugin_id.to_owned(), prev));
+    }
+}
+
+fn undo_plugin_defaults(s: &mut Ui, plugin_id: &str) {
+    let saved = s.settings.as_mut().and_then(|state| {
+        if state
+            .plugin_settings_undo
+            .as_ref()
+            .is_some_and(|(id, _)| id == plugin_id)
+        {
+            state.plugin_settings_undo.take().map(|(_, values)| values)
+        } else {
+            None
+        }
+    });
+    if let Some(values) = saved {
+        s.services.restore_plugin_settings(plugin_id, values);
+        if let Some(state) = s.settings.as_mut() {
+            state.plugin_fields.retain(|(id, _), _| id != plugin_id);
+        }
+    }
+}
+
+fn clear_plugin_undo(s: &mut Ui, plugin_id: &str) {
+    if let Some(state) = s.settings.as_mut()
+        && state
+            .plugin_settings_undo
+            .as_ref()
+            .is_some_and(|(id, _)| id == plugin_id)
+    {
+        state.plugin_settings_undo = None;
+    }
+}
+
+fn wants_up(ev: &KeyEvent) -> bool {
+    ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift && ev.key == Key::Left
+}
+
 fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.cmd
         && !ev.mods.alt
@@ -430,7 +791,10 @@ fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("settings-search", true);
         return true;
     }
-    if ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd {
+    if wants_up(ev) {
+        return go_up(s);
+    }
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd || tx.text_focused() {
         return false;
     }
     let Key::Text(t) = &ev.key else { return false };
@@ -453,14 +817,15 @@ fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState
     CAPTURE_TAB.with(|t| t.set(index));
     match index {
         0 => general(s, k, query, settings),
-        1 => appearance(s, k, query),
+        1 => appearance(s, k, query, settings),
         2 => toolbar(s, k, query),
         3 => views(s, k, query),
         4 => columns(s, k, query),
-        5 => thumbnails(s, k, query),
+        THUMBNAILS_TAB => thumbnails(s, k, query),
         6 => chooser(s, k, query),
-        7 => keybinds(s, k, query, settings),
-        _ => advanced(s, k, query, settings),
+        SHORTCUTS_TAB => keybinds(s, k, query, settings),
+        PLUGINS_TAB => plugins_tab(s, k, query, settings),
+        _ => advanced(s, k, query),
     }
 }
 
@@ -515,6 +880,15 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
         })
         .build(segment_kit(k)),
     );
+    p.toggle(
+        "Vim keys",
+        "Move and act with letter keys instead of typing to search.",
+        c.vim_keys,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.general.vim_keys = !c.general.vim_keys)
+        },
+    );
     p.choice(
         "When dropping files",
         "Auto moves within a disk and copies across disks.",
@@ -547,16 +921,6 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
         |s: &mut Ui| {
             s.services
                 .update_config(|c| c.general.browse_archives = !c.general.browse_archives)
-        },
-    );
-    p.toggle(
-        "Open archives in place",
-        "Browse an archive where it sits instead of a copy.",
-        c.open_archives_in_place,
-        |s: &mut Ui| {
-            s.services.update_config(|c| {
-                c.general.open_archives_in_place = !c.general.open_archives_in_place
-            })
         },
     );
 
@@ -636,16 +1000,6 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
         },
     );
     p.toggle(
-        "Show permanent delete",
-        "Also offer Delete Permanently beside Trash.",
-        c.show_permanent_deletion,
-        |s: &mut Ui| {
-            s.services.update_config(|c| {
-                c.general.show_permanent_deletion = !c.general.show_permanent_deletion
-            })
-        },
-    );
-    p.toggle(
         "Remember opened files",
         "Add them to the shared recent files list.",
         c.remember_recent,
@@ -685,15 +1039,6 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
                 .update_config(|c| c.general.show_folder_in_title = !c.general.show_folder_in_title)
         },
     );
-    p.toggle(
-        "Use native window frame",
-        "Let the desktop draw the title bar and borders.",
-        c.use_native_frame,
-        |s: &mut Ui| {
-            s.services
-                .update_config(|c| c.general.use_native_frame = !c.general.use_native_frame)
-        },
-    );
 
     p.section("Commands");
     p.field(
@@ -705,16 +1050,20 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
                 .placeholder("$TERMINAL")
                 .label("Terminal command")
                 .reveal_caret_on_focus(true)
-                .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().terminal)
+                .on_edit(|s: &mut Ui| match s.settings.as_mut() {
+                    Some(owner) => &mut owner.terminal,
+                    None => stray(&mut s.stray),
+                })
                 .on_submit(|s: &mut Ui, _| commit_terminal(s))
                 .on_blur(|s: &mut Ui, _| commit_terminal(s))
-                .build(k),
+                .build(k)
+                .key("settings-terminal-field"),
         ),
     );
     p.finish()
 }
 
-fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
+fn appearance(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
     let c = &s.services.config().appearance;
     let mut p = Panel::new(k, query);
 
@@ -745,7 +1094,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     p.choice(
         "Accent",
         "Tints selection, focus and links.",
-        accent_swatches(&s.services.config(), k, k.dark),
+        accent_control(s, k, settings),
     );
     p.choice(
         "Icon theme",
@@ -798,7 +1147,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         },
     );
 
-    p.section("Chrome");
+    p.section("Window");
     p.toggle(
         "Always show tab bar",
         "Keep it visible with a single tab.",
@@ -830,7 +1179,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "Icons in context menus",
-        "Show a glyph beside each menu action.",
+        "Show an icon beside each menu action.",
         c.context_menu_icons,
         |s: &mut Ui| {
             s.services.update_config(|c| {
@@ -857,30 +1206,6 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 .update_config(|c| c.appearance.show_window_close = !c.appearance.show_window_close)
         },
     );
-    p.choice(
-        "Operations button",
-        "When the background activity button appears.",
-        SegmentedControl::new(
-            &["Always", "Busy", "Never"],
-            Some(match c.operations_button {
-                OperationsButton::Always => 0,
-                OperationsButton::Busy => 1,
-                OperationsButton::Never => 2,
-            }),
-        )
-        .fit()
-        .on_pick(|s: &mut Ui, i, _| {
-            s.services.update_config(move |c| {
-                c.appearance.operations_button = match i {
-                    0 => OperationsButton::Always,
-                    1 => OperationsButton::Busy,
-                    _ => OperationsButton::Never,
-                }
-            })
-        })
-        .build(segment_kit(k)),
-    );
-
     p.section("Toolbar");
     p.toggle(
         "Sidebar button",
@@ -904,7 +1229,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "New folder button",
-        "Show Create Folder in the toolbar.",
+        "Show New Folder in the toolbar.",
         c.show_new_folder_button,
         |s: &mut Ui| {
             s.services.update_config(|c| {
@@ -949,7 +1274,7 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         |s: &mut Ui| {
             s.services
                 .update_config(|c| c.appearance.sidebar_tree = !c.appearance.sidebar_tree);
-            s.folder_tree = None;
+            s.folder_tree_ready = false;
             actions::ensure_folder_tree(s);
         },
     );
@@ -980,19 +1305,6 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 .update_config(|c| c.appearance.show_recent = !c.appearance.show_recent)
         },
     );
-    p.slider(
-        "sidebar-width",
-        "Sidebar width",
-        160.0,
-        400.0,
-        c.sidebar_width,
-        " pt",
-        |s: &mut Ui, value| {
-            s.sidebar_width = value;
-            s.services
-                .update_config(move |c| c.appearance.sidebar_width = value);
-        },
-    );
     p.toggle(
         "Show preview",
         "Dock the side preview pane.",
@@ -1001,19 +1313,6 @@ fn appearance(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             s.services
                 .update_config(|c| c.appearance.show_preview = !c.appearance.show_preview);
             s.preview_open = !s.preview_open;
-        },
-    );
-    p.slider(
-        "preview-width",
-        "Preview width",
-        208.0,
-        800.0,
-        c.preview_width,
-        " pt",
-        |s: &mut Ui, value| {
-            s.preview_width = value;
-            s.services
-                .update_config(move |c| c.appearance.preview_width = value);
         },
     );
     p.finish()
@@ -1028,14 +1327,13 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             ToolbarItem::Sidebar => "Sidebar",
             ToolbarItem::Back => "Back",
             ToolbarItem::Forward => "Forward",
-            ToolbarItem::Parent => "Parent folder",
+            ToolbarItem::Parent => "Parent Folder",
             ToolbarItem::Location => "Location",
             ToolbarItem::Search => "Search",
-            ToolbarItem::NewFolder => "New folder",
+            ToolbarItem::NewFolder => "New Folder",
             ToolbarItem::EmptyTrash => "Empty Trash",
             ToolbarItem::Sort => "Sort",
             ToolbarItem::View => "View",
-            ToolbarItem::Operations => "Operations",
             ToolbarItem::Menu => "Menu",
             ToolbarItem::Preview => "Preview",
         };
@@ -1051,8 +1349,9 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                     }
                 })
             })
-            .build(k);
-        let down = IconButton::new(&lucide::ARROW_DOWN_TO_LINE)
+            .build(k)
+            .press_scale(crate::view::PRESS_SCALE);
+        let down = IconButton::new(&lucide::ARROW_DOWN)
             .variant(IconButtonVariant::GhostMuted)
             .help("Move down")
             .disabled(index + 1 >= order.len())
@@ -1063,7 +1362,8 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                     }
                 })
             })
-            .build(k);
+            .build(k)
+            .press_scale(crate::view::PRESS_SCALE);
         let item_row = row()
             .w_full()
             .min_h(ROW_MIN_H)
@@ -1071,6 +1371,7 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             .py(ROW_PY)
             .gap(ROW_GAP)
             .items_center()
+            .child(rune::icon(crate::icons::toolbar(item), ROW_ICON).color(k.c.icon_muted))
             .child(
                 text(label.to_owned())
                     .font(title_style(k))
@@ -1079,7 +1380,6 @@ fn toolbar(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             )
             .child(up)
             .child(down);
-        let _ = item;
         p.custom(label, "Move this toolbar button", item_row);
     }
     p.finish()
@@ -1145,14 +1445,11 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     p.section("Entries");
     p.toggle(
         "Show hidden files",
-        "Dotfiles and hidden folders.",
+        "Names that start with a dot.",
         c.show_hidden,
         |s: &mut Ui| {
             s.services
                 .update_config(|c| c.views.show_hidden = !c.views.show_hidden);
-            let hidden = !s.pane().show_hidden;
-            s.pane_mut().show_hidden = hidden;
-            s.start_listing();
         },
     );
     p.toggle(
@@ -1183,15 +1480,6 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         },
     );
     p.toggle(
-        "Expandable folders",
-        "Let folders open inside the list.",
-        c.expandable_folders,
-        |s: &mut Ui| {
-            s.services
-                .update_config(|c| c.views.expandable_folders = !c.views.expandable_folders)
-        },
-    );
-    p.toggle(
         "Show emblems",
         "Mark links, mounts and special files.",
         c.show_emblems,
@@ -1206,7 +1494,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         "Group by",
         "Type groups or date groups in List and Grid.",
         SegmentedControl::new(
-            &["None", "Type", "Date"],
+            &["None", "Type", "Modified"],
             Some(match c.group_by {
                 GroupKey::None => 0,
                 GroupKey::Type => 1,
@@ -1296,7 +1584,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "Size caption",
-        "Show the Size word above values.",
+        "Show the size under each name in the grid.",
         c.show_size_caption,
         |s: &mut Ui| {
             s.services
@@ -1305,7 +1593,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "Type caption",
-        "Show the Type word above values.",
+        "Show the type under each name in the grid.",
         c.show_type_caption,
         |s: &mut Ui| {
             s.services
@@ -1314,7 +1602,7 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "Modified caption",
-        "Show the Modified word above values.",
+        "Show the modified date under each name in the grid.",
         c.show_modified_caption,
         |s: &mut Ui| {
             s.services
@@ -1360,18 +1648,6 @@ fn views(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 .update_config(move |c| c.views.miller_icon_size = value);
         },
     );
-    p.slider(
-        "miller-column-width",
-        "Columns column width",
-        160.0,
-        640.0,
-        c.miller_column_width,
-        " pt",
-        |s: &mut Ui, value| {
-            s.services
-                .update_config(move |c| c.views.miller_column_width = value);
-        },
-    );
     p.toggle(
         "Show parent columns",
         "Keep parent folders visible in Columns.",
@@ -1411,104 +1687,53 @@ fn columns(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     let order = column_order(&config);
     let mut p = Panel::new(k, query);
 
-    p.section("Visible columns");
-    for key in [
-        SortKey::Type,
-        SortKey::Size,
-        SortKey::Modified,
-        SortKey::Accessed,
-        SortKey::Created,
-        SortKey::Owner,
-        SortKey::Group,
-        SortKey::Permissions,
-        SortKey::Location,
-        SortKey::Items,
-    ] {
+    p.section("Columns");
+    let last = order.len().saturating_sub(1);
+    for (position, key) in order.into_iter().enumerate() {
         let visible = c.visible(key);
-        p.toggle(
-            key.label(),
-            "Show this detail column in List view.",
-            visible,
-            move |s: &mut Ui| {
-                s.services.update_config(move |c| {
-                    let next = !c.columns.visible(key);
-                    c.columns.set_visible(key, next);
-                });
-            },
-        );
-    }
-
-    p.section("Order");
-    for (position, key) in order.iter().copied().enumerate() {
-        let width = c.width(key);
-        let row_key = key;
-        let description = if key == SortKey::Name {
-            "Fixed first column."
-        } else {
-            "Move left or right, and set its width."
+        let toggle = move |s: &mut Ui| {
+            s.services
+                .update_config(move |c| c.columns.set_visible(key, !c.columns.visible(key)));
         };
-        let mut item = col()
+        let step = |icon, help, enabled: bool, by| {
+            IconButton::new(icon)
+                .variant(IconButtonVariant::GhostMuted)
+                .help(help)
+                .disabled(!enabled)
+                .on_press(move |s: &mut Ui| move_column(s, key, by))
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
+        };
+        let item = row()
             .w_full()
             .min_h(ROW_MIN_H)
             .px(ROW_PX)
             .py(ROW_PY)
-            .gap(6.0);
-        let mut buttons = row().items_center().gap(2.0);
-        let mut left = IconButton::new(&lucide::ARROW_LEFT)
-            .variant(IconButtonVariant::GhostMuted)
-            .help("Move left");
-        left = if position > 0 {
-            left.on_press(move |s: &mut Ui| move_column(s, row_key, -1))
-        } else {
-            left.state(State::Disabled)
-        };
-        let mut right = IconButton::new(&lucide::ARROW_RIGHT)
-            .variant(IconButtonVariant::GhostMuted)
-            .help("Move right");
-        right = if position + 1 < order.len() {
-            right.on_press(move |s: &mut Ui| move_column(s, row_key, 1))
-        } else {
-            right.state(State::Disabled)
-        };
-        buttons = buttons.child(left.build(k)).child(right.build(k)).child(
-            text(key.label())
-                .font(title_style(k))
-                .color(k.c.text_base)
-                .grow(1.0),
-        );
-        item = item.child(buttons);
-        if key != SortKey::Name {
-            item = item.child(
+            .gap(ROW_GAP)
+            .items_center()
+            .child(rune::icon(crate::icons::field(key), ROW_ICON).color(k.c.icon_muted))
+            .child(
+                text(key.label())
+                    .font(title_style(k))
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .on_press(toggle),
+            )
+            .child(
                 row()
-                    .items_center()
-                    .gap(8.0)
-                    .pl(28.0)
-                    .child(
-                        text("Width")
-                            .font(description_style(k))
-                            .color(k.c.text_muted),
-                    )
-                    .child(
-                        Slider::new(format!("col-width-{}", key.id()), width)
-                            .label(format!("{} width", key.label()))
-                            .hide_label()
-                            .range(0.0..=400.0)
-                            .step(4.0)
-                            .width(160.0)
-                            .value_text(if width <= 0.0 {
-                                "Auto".to_owned()
-                            } else {
-                                format!("{width:.0}")
-                            })
-                            .on_change(move |s: &mut Ui, value, _| {
-                                s.services
-                                    .update_config(move |c| c.columns.set_width(row_key, value))
-                            })
-                            .build(k),
-                    ),
+                    .child(step(&lucide::ARROW_UP, "Move up", position > 0, -1))
+                    .child(step(&lucide::ARROW_DOWN, "Move down", position < last, 1)),
+            )
+            .child(
+                Switch::new(visible)
+                    .label(key.label())
+                    .hide_label()
+                    .on_toggle(toggle)
+                    .build(k),
             );
-        }
-        p.custom(key.label(), description, item);
+        p.custom(key.label(), "", item);
     }
     p.finish()
 }
@@ -1530,10 +1755,10 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     let c = &s.services.config().thumbnails;
     let mut p = Panel::new(k, query);
 
-    p.section("Policy");
+    p.section("Previews");
     p.choice(
         "Show thumbnails",
-        "Shared freedesktop cache, then built-in decoders.",
+        "Small previews in place of file icons. Local skips network folders.",
         SegmentedControl::new(
             &["Never", "Local", "All"],
             Some(match c.policy {
@@ -1556,7 +1781,7 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "Video frames",
-        "Generate a still for video files.",
+        "Show a frame from each video.",
         c.show_video,
         |s: &mut Ui| {
             s.services
@@ -1565,7 +1790,7 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     );
     p.toggle(
         "PDF first page",
-        "Render the first page when poppler is installed.",
+        "Show the first page of each PDF.",
         c.show_pdf,
         |s: &mut Ui| {
             s.services
@@ -1586,48 +1811,33 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
                 .update_config(move |c| c.thumbnails.max_file_mib = value as u64);
         },
     );
-    p.slider(
-        "thumbnail-cache-size",
-        "Cache budget",
-        64.0,
-        8192.0,
-        c.cache_mib as f32,
-        " MiB",
-        |s: &mut Ui, value| {
-            s.services
-                .update_config(move |c| c.thumbnails.cache_mib = value as u64);
-        },
-    );
-    p.custom(
+    let used = s
+        .settings
+        .as_ref()
+        .and_then(|state| state.cache_size)
+        .filter(|n| *n != u64::MAX)
+        .map(|n| format!("{} on disk", tally_core::entry::format_size(n)))
+        .unwrap_or_default();
+    p.action(
         "Thumbnail cache",
-        "Clear generated previews on disk.",
-        row()
-            .w_full()
-            .min_h(ROW_MIN_H)
-            .px(ROW_PX)
-            .py(ROW_PY)
-            .gap(ROW_GAP)
-            .items_center()
-            .child(
-                Button::new("Clear thumbnail cache")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Ui| cache_task(s, true))
-                    .build(k),
-            )
-            .child(
-                text(
-                    s.settings
-                        .as_ref()
-                        .and_then(|state| state.cache_size)
-                        .filter(|n| *n != u64::MAX)
-                        .map(|n| format!("{} on disk", tally_core::entry::format_size(n)))
-                        .unwrap_or_default(),
-                )
-                .font(description_style(k))
-                .color(k.c.text_muted),
-            ),
+        &used,
+        Button::new("Clear")
+            .help("Clear thumbnail cache")
+            .on_press(|s: &mut Ui| cache_task(s, true)),
     );
-    p.finish()
+    let panel = p.finish()?;
+    let notice = query
+        .is_empty()
+        .then(|| bundled::thumbnails_callout(s, k))
+        .flatten();
+    Some(match notice {
+        Some(notice) => col()
+            .w_full()
+            .gap(12.0)
+            .child(el().w_full().pt(8.0).child(notice))
+            .child(panel),
+        None => panel,
+    })
 }
 
 fn chooser(s: &Ui, k: &Kit, query: &str) -> Option<El> {
@@ -1761,6 +1971,17 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
     let mut p = Panel::new(k, query);
     let mut category = "";
 
+    if config.general.vim_keys {
+        p.section("Vim keys");
+        for binding in crate::keys::vim::BINDINGS {
+            p.custom(
+                &format!("Vim keys: {}", binding.does),
+                &binding.keys.join(" "),
+                vim_row(k, binding),
+            );
+        }
+    }
+
     for command in actions::COMMANDS {
         if command.category != category {
             category = command.category;
@@ -1813,6 +2034,7 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             .key(format!("shortcut-{}", command.id))
             .role("button")
             .label(command.label)
+            .focus_on_press()
             .radius(crate::keycaps::tray_radius(k))
             .cursor(rune::Cursor::Pointer)
             .focus_ring(1.5, 2.0, k.c.border_focus)
@@ -1824,10 +2046,8 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             move |s: &mut Ui| {
                 s.settings
                     .as_mut()
-                    .unwrap()
-                    .recorders
-                    .get_mut(&access_id)
-                    .unwrap()
+                    .and_then(|settings| settings.recorders.get_mut(&access_id))
+                    .unwrap_or(&mut s.stray_recorder)
             },
         )
         .label(command.label)
@@ -1842,7 +2062,7 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         if show_reset {
             control = control.child(
                 el().key(format!("reset-{}", command.id))
-                    .child(reset.build(k)),
+                    .child(reset.build(k).press_scale(crate::view::PRESS_SCALE)),
             );
         }
         if recorder.is_recording() && recorder.rejection().is_none() {
@@ -1895,17 +2115,631 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
                 .child(control),
         );
     }
+    let plugin_actions = s.services.plugins().all_enabled_actions();
+    if !plugin_actions.is_empty() {
+        p.section("Plugins");
+        for action in plugin_actions {
+            let Some(recorder) = settings.recorders.get(&action.full_id) else {
+                continue;
+            };
+            let owner = settings.conflict_owner.get(&action.full_id).cloned();
+            let change_id = action.full_id.clone();
+            let access_id = action.full_id.clone();
+            let labels = recorder.keycaps();
+            let face = if recorder.is_recording() && recorder.refused().is_none() {
+                crate::keycaps::listening(
+                    k,
+                    format!("keys-{}", action.full_id),
+                    "Press shortcut",
+                    &labels,
+                )
+            } else if labels.is_empty() {
+                crate::keycaps::placeholder(k, "Off")
+            } else {
+                crate::keycaps::tray(
+                    k,
+                    format!("keys-{}", action.full_id),
+                    crate::keycaps::KeySize::Small,
+                    &labels,
+                )
+            };
+            let visual = row()
+                .key(format!("shortcut-{}", action.full_id))
+                .role("button")
+                .label(action.label.clone())
+                .focus_on_press()
+                .radius(crate::keycaps::tray_radius(k))
+                .cursor(rune::Cursor::Pointer)
+                .focus_ring(1.5, 2.0, k.c.border_focus)
+                .child(face);
+            let recorder_el = headless::ShortcutRecorder::new(
+                format!("shortcut-{}", action.full_id),
+                recorder,
+                visual,
+                move |s: &mut Ui| {
+                    s.settings
+                        .as_mut()
+                        .and_then(|settings| settings.recorders.get_mut(&access_id))
+                        .unwrap_or(&mut s.stray_recorder)
+                },
+            )
+            .label(action.label.clone())
+            .allow_unmodified(true)
+            .on_change(move |s: &mut Ui, next, _tx| assign_shortcut(s, &change_id, next))
+            .build();
+            let saved = settings
+                .saved_at
+                .get(&action.full_id)
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1400));
+            let mut control = row().items_center().gap(4.0).child(recorder_el);
+            if saved {
+                control = control.child(rune::icon(&lucide::CHECK, 16.0).color(k.c.success.fg));
+            }
+            if let Some(rejection) = recorder.rejection() {
+                let copy = match (&owner, recorder.refused()) {
+                    (Some(owner), Some(chord)) => {
+                        format!("{} is used by {}.", chord.keycaps().join(" "), owner)
+                    }
+                    _ => shortcut_rejection_message(rejection, recorder.refused()),
+                };
+                control = control.child(crate::keycaps::rejection_alert(k, copy));
+            }
+            p.custom(
+                &action.label,
+                &action.plugin_name,
+                row()
+                    .w_full()
+                    .min_h(ROW_MIN_H)
+                    .px(ROW_PX)
+                    .py(ROW_PY)
+                    .gap(ROW_GAP)
+                    .items_center()
+                    .child(row_text(k, &action.label, &action.plugin_name))
+                    .child(control),
+            );
+        }
+    }
     p.finish()
 }
 
-fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
+fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
+    if query.is_empty()
+        && let Some(path) = &settings.page
+        && CAPTURE.with(|c| c.borrow().is_none())
+    {
+        return plugin_detail_page(s, k, settings, path);
+    }
+    let catalog = s.services.plugins();
+    let (included, installed): (Vec<_>, Vec<_>) = catalog
+        .records
+        .iter()
+        .partition(|record| record.source.bundled().is_some());
+    let mut p = Panel::new(k, query);
+    p.section("Included");
+    for record in included {
+        plugin_row(&mut p, s, &catalog, record);
+    }
+    p.section("Installed");
+    for record in &installed {
+        plugin_row(&mut p, s, &catalog, record);
+    }
+    let folder_note = if installed.is_empty() {
+        "Drop a script or plugin folder in here."
+    } else {
+        PERMISSIONS_NOTE
+    };
+    p.custom(
+        "Plugins folder",
+        folder_note,
+        row()
+            .w_full()
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .gap(ROW_GAP)
+            .items_center()
+            .child(row_text(k, "Plugins folder", folder_note))
+            .child(
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        IconButton::new(&lucide::REFRESH_CW)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .help("Reload plugins")
+                            .on_press(|s: &mut Ui| s.services.refresh_plugins())
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
+                    )
+                    .child(
+                        Button::new("Open Folder")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(crate::plugins::open_plugins_folder)
+                            .build(k)
+                            .press_scale(crate::view::PRESS_SCALE),
+                    ),
+            ),
+    );
+    if !query.is_empty() || CAPTURE.with(|c| c.borrow().is_some()) {
+        for record in &catalog.records {
+            p.page(Some(record.source.path()));
+            p.section(record.name.clone());
+            plugin_settings(&mut p, s, settings, &catalog, record);
+        }
+        p.page(None);
+    }
+    let store_error = catalog.store_error.clone();
+    let panel = p.finish();
+    if let Some(message) = store_error {
+        let mut out = col()
+            .w_full()
+            .gap(12.0)
+            .child(Callout::danger().description(message).build(k));
+        if let Some(panel) = panel {
+            out = out.child(panel);
+        }
+        return Some(out);
+    }
+    panel
+}
+
+fn plugin_enabled(catalog: &PluginCatalog, record: &PluginRecord) -> bool {
+    record.enabled && record.problem.is_none() && !catalog.store.broken
+}
+
+fn plugin_row(p: &mut Panel, s: &Ui, catalog: &PluginCatalog, record: &PluginRecord) {
+    let error = catalog
+        .row_error(record)
+        .map(crate::diagnostics::plain_cause);
+    let failed = error.is_some();
+    let enabled = plugin_enabled(catalog, record);
+    let standing = record
+        .source
+        .bundled()
+        .filter(|_| enabled)
+        .map(|which| crate::bundled::standing(s, which).note)
+        .filter(|note| !note.is_empty());
+    let about = record
+        .manifest
+        .as_ref()
+        .map(|m| m.description.clone())
+        .filter(|about| !about.is_empty())
+        .or_else(|| record.source.is_script().then(|| "Script".to_owned()))
+        .unwrap_or_default();
+    let note = error.or(standing).unwrap_or_else(|| about.clone());
+    let open_path = record.source.path().to_path_buf();
+    let toggle_id = record.id.clone();
+    let row = entry_row(
+        p.k,
+        EntryRow {
+            key: format!("plugin-row-{}", record.source.path().display()),
+            icon: crate::plugins::icon_for(
+                record.manifest.as_ref().and_then(|m| m.icon.as_deref()),
+                record.source.is_script(),
+            ),
+            title: record.name.clone(),
+            note,
+            failed,
+            on: enabled,
+            locked: record.problem.is_some() || catalog.store.broken,
+        },
+        move |s| s.services.set_plugin_enabled(s.id, &toggle_id, !enabled),
+        move |s| go(s, PLUGINS_TAB, Some(open_path.clone())),
+    );
+    p.custom(&record.name, &about, row);
+}
+
+fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, detail_path: &Path) -> Option<El> {
+    let catalog = s.services.plugins();
+    let Some(record) = catalog.record_by_path(detail_path) else {
+        return Some(
+            Callout::neutral()
+                .description("This plugin is no longer in the plugins folder.")
+                .build(k),
+        );
+    };
+    let error = catalog
+        .row_error(record)
+        .map(crate::diagnostics::plain_cause);
+    let enabled = plugin_enabled(&catalog, record);
+    let toggle_disabled = record.problem.is_some() || catalog.store.broken;
+    let toggle_id = record.id.clone();
+
+    let mut out = col().w_full().gap(12.0);
+    let switch = Switch::new(enabled)
+        .label(record.name.clone())
+        .hide_label()
+        .disabled(toggle_disabled)
+        .on_toggle(move |s: &mut Ui| {
+            s.services.set_plugin_enabled(s.id, &toggle_id, !enabled);
+        })
+        .build(k);
+
+    let mut summary = col().grow(1.0).min_w(0.0).gap(4.0).child(
+        text(record.name.clone())
+            .font(k.ty.body_medium)
+            .color(k.c.text_base)
+            .wrap_anywhere(),
+    );
+    if let Some(manifest) = &record.manifest {
+        let meta_parts: Vec<&str> = [manifest.version.as_str(), manifest.author.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect();
+        if !meta_parts.is_empty() {
+            summary = summary.child(
+                text(meta_parts.join(" · "))
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted),
+            );
+        }
+        if !manifest.description.is_empty() {
+            summary = summary.child(
+                text(manifest.description.clone())
+                    .font(description_style(k))
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        }
+    }
+    out = out.child(
+        row()
+            .w_full()
+            .px(ROW_PX)
+            .pt(SECTION_GAP_FIRST)
+            .gap(ROW_GAP)
+            .items_center()
+            .child(summary)
+            .child(switch),
+    );
+
+    if let Some(message) = error {
+        out = out.child(Callout::danger().description(message).build(k));
+    }
+
+    let which = record.source.bundled();
+    if let Some(callout) = which
+        .filter(|which| enabled && *which != Bundled::Servers)
+        .and_then(|which| crate::bundled::callout(s, k, which))
+    {
+        out = out.child(callout);
+    }
+
+    let mut p = Panel::new(k, "");
+    p.page(Some(detail_path));
+    p.section(match which {
+        Some(Bundled::Servers) => "Support",
+        Some(which) if which.is_drive() => "Drives",
+        _ => "Settings",
+    });
+    plugin_settings(&mut p, s, settings, &catalog, record);
+    if which.is_some() {
+        return Some(out.children(p.finish()));
+    }
+
+    p.section("Details");
+    let preview_only = record
+        .manifest
+        .as_ref()
+        .is_some_and(|m| m.preview.is_some() && m.actions.is_empty() && m.send.is_none());
+    let access_lines = record
+        .manifest
+        .as_ref()
+        .map(|m| tally_core::plugins::access_descriptions(&m.access))
+        .unwrap_or_default();
+    let perm_copy = if preview_only {
+        SANDBOX_NOTE.to_owned()
+    } else if access_lines.is_empty() {
+        PERMISSIONS_NOTE.to_owned()
+    } else {
+        format!("{} {}", access_lines.join(" "), PERMISSIONS_NOTE)
+    };
+    p.custom(
+        "Permissions",
+        &perm_copy,
+        row()
+            .w_full()
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .items_center()
+            .child(row_text(k, "Permissions", &perm_copy)),
+    );
+
+    let folder_to_open = record.source.root().to_path_buf();
+    let shown = crate::diagnostics::shown_path(record.source.path());
+    p.action(
+        "Location",
+        &shown,
+        Button::new("Open Folder").on_press(move |s: &mut Ui| {
+            s.dialog = None;
+            s.settings = None;
+            s.add_tabs(
+                [tally_core::location::Location::local(
+                    folder_to_open.clone(),
+                )],
+                true,
+            );
+        }),
+    );
+
+    let trash_path = record.source.path().to_path_buf();
+    let trash_id = record.id.clone();
+    let trash_name = record.name.clone();
+    p.action(
+        "Remove plugin",
+        "Moves this plugin to Trash. You can undo this.",
+        Button::new("Move to Trash").on_press(move |s: &mut Ui| {
+            s.services.trash_plugin(
+                s.id,
+                trash_path.clone(),
+                trash_id.clone(),
+                trash_name.clone(),
+            );
+        }),
+    );
+
+    if let Some(panel) = p.finish() {
+        out = out.child(panel);
+    }
+    Some(out)
+}
+
+fn plugin_settings(
+    p: &mut Panel,
+    s: &Ui,
+    settings: &SettingsState,
+    catalog: &PluginCatalog,
+    record: &PluginRecord,
+) {
+    let k = p.k;
+    let enabled = plugin_enabled(catalog, record);
+    if let Some(which) = record.source.bundled().filter(|_| enabled) {
+        bundled::rows(p, s, which);
+    }
+    let Some(manifest) = &record.manifest else {
+        return;
+    };
+    let values = record.settings_for(&catalog.store);
+    for def in &manifest.settings {
+        let pid = record.id.clone();
+        let key = def.key.clone();
+        match &def.kind {
+            tally_core::plugins::SettingKind::Bool { default } => {
+                let current = match values.get(&def.key) {
+                    Some(tally_core::plugins::SettingValue::Bool(v)) => *v,
+                    _ => *default,
+                };
+                p.custom(
+                    &def.label,
+                    &def.hint,
+                    row()
+                        .w_full()
+                        .min_h(ROW_MIN_H)
+                        .px(ROW_PX)
+                        .py(ROW_PY)
+                        .gap(ROW_GAP)
+                        .items_center()
+                        .child(row_text(k, &def.label, &def.hint))
+                        .child(
+                            Switch::new(current)
+                                .label(def.label.clone())
+                                .hide_label()
+                                .disabled(!enabled)
+                                .on_toggle(move |s: &mut Ui| {
+                                    clear_plugin_undo(s, &pid);
+                                    s.services.set_plugin_setting(
+                                        &pid,
+                                        &key,
+                                        tally_core::plugins::SettingValue::Bool(!current),
+                                    );
+                                })
+                                .build(k),
+                        ),
+                );
+            }
+            tally_core::plugins::SettingKind::Int {
+                min,
+                max,
+                step,
+                default,
+                unit,
+            } => {
+                let current = match values.get(&def.key) {
+                    Some(tally_core::plugins::SettingValue::Int(v)) => *v,
+                    _ => *default,
+                };
+                let step = *step;
+                let min_i = *min;
+                let max_i = *max;
+                let slider_key = format!("plugin-setting-{}-{}", record.id, def.key);
+                let display = if unit.is_empty() {
+                    format!("{current}")
+                } else if unit.starts_with('%') {
+                    format!("{current}{unit}")
+                } else {
+                    format!("{current} {unit}")
+                };
+                p.custom(
+                    &def.label,
+                    &def.hint,
+                    row()
+                        .w_full()
+                        .min_h(ROW_MIN_H)
+                        .px(ROW_PX)
+                        .py(ROW_PY)
+                        .gap(ROW_GAP)
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            row_text(k, &def.label, &def.hint)
+                                .w(ROW_LABEL_MIN)
+                                .min_w(ROW_LABEL_MIN),
+                        )
+                        .child(
+                            row()
+                                .gap(ROW_GAP)
+                                .grow(1.0)
+                                .justify_end()
+                                .items_center()
+                                .child(
+                                    row().w(64.0).justify_end().child(
+                                        text(display.clone())
+                                            .font(description_style(k).features("'tnum' 1"))
+                                            .color(k.c.text_muted),
+                                    ),
+                                )
+                                .child(
+                                    Slider::new(slider_key, current as f32)
+                                        .label(def.label.clone())
+                                        .hide_label()
+                                        .range(min_i as f32..=max_i as f32)
+                                        .width(160.0)
+                                        .value_text(display.clone())
+                                        .disabled(!enabled)
+                                        .on_change(move |s: &mut Ui, val, _| {
+                                            let clamped = tally_core::plugins::manifest::clamp_int(
+                                                val.round() as i64,
+                                                min_i,
+                                                max_i,
+                                                step,
+                                            );
+                                            clear_plugin_undo(s, &pid);
+                                            s.services.set_plugin_setting(
+                                                &pid,
+                                                &key,
+                                                tally_core::plugins::SettingValue::Int(clamped),
+                                            );
+                                        })
+                                        .build(k),
+                                ),
+                        ),
+                );
+            }
+            tally_core::plugins::SettingKind::String { placeholder, .. } => {
+                let edit_key = (record.id.clone(), def.key.clone());
+                let saved = values
+                    .get(&def.key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let fallback = TextEdit::new(&*saved);
+                let edit_ref = settings.plugin_fields.get(&edit_key).unwrap_or(&fallback);
+                let edit_id = edit_key.clone();
+                let submit_pid = pid.clone();
+                let submit_key = key.clone();
+                let blur_pid = pid.clone();
+                let blur_key = key.clone();
+                p.field(
+                    &def.label,
+                    &def.hint,
+                    TextInput::new(edit_ref)
+                        .width(None)
+                        .label(def.label.clone())
+                        .placeholder(placeholder.clone())
+                        .disabled(!enabled)
+                        .on_edit(move |s: &mut Ui| match s.settings.as_mut() {
+                            Some(st) => st
+                                .plugin_fields
+                                .entry(edit_id.clone())
+                                .or_insert_with(|| TextEdit::new(&*saved)),
+                            None => stray(&mut s.stray),
+                        })
+                        .on_submit(move |s: &mut Ui, _| {
+                            commit_plugin_string(s, &submit_pid, &submit_key)
+                        })
+                        .on_blur(move |s: &mut Ui, _| commit_plugin_string(s, &blur_pid, &blur_key))
+                        .build(k),
+                );
+            }
+            tally_core::plugins::SettingKind::Choice { options, default } => {
+                let current = values
+                    .get(&def.key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(default);
+                let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+                let chosen = options.iter().position(|o| o.value == current);
+                let opt_values: Vec<String> = options.iter().map(|o| o.value.clone()).collect();
+                p.choice(
+                    &def.label,
+                    &def.hint,
+                    SegmentedControl::new(&labels, chosen)
+                        .fit()
+                        .on_pick(move |s: &mut Ui, index, _| {
+                            if !enabled {
+                                return;
+                            }
+                            if let Some(val) = opt_values.get(index) {
+                                clear_plugin_undo(s, &pid);
+                                s.services.set_plugin_setting(
+                                    &pid,
+                                    &key,
+                                    tally_core::plugins::SettingValue::String(val.clone()),
+                                );
+                            }
+                        })
+                        .build(segment_kit(k)),
+                );
+            }
+        }
+    }
+}
+
+fn commit_plugin_string(s: &mut Ui, plugin_id: &str, key: &str) {
+    let id = (plugin_id.to_owned(), key.to_owned());
+    let edited = s.settings.as_ref().and_then(|st| st.plugin_fields.get(&id));
+    let Some(value) = edited.map(|edit| edit.text.clone()) else {
+        return;
+    };
+    match Bundled::from_id(plugin_id) {
+        Some(which) => bundled::commit(s, which, key, value),
+        None => save_plugin_string(s, plugin_id, key, value),
+    }
+}
+
+fn save_plugin_string(s: &mut Ui, plugin_id: &str, key: &str, value: String) {
+    clear_plugin_undo(s, plugin_id);
+    s.services.set_plugin_setting(
+        plugin_id,
+        key,
+        tally_core::plugins::SettingValue::String(value),
+    );
+}
+
+fn vim_row(k: &Kit, binding: &crate::keys::vim::Binding) -> El {
+    let mut caps = row().items_center().gap(VIM_CHOICE_GAP);
+    for (index, keys) in binding.keys.iter().enumerate() {
+        if index > 0 {
+            caps = caps.child(text("or").font(k.ty.text_xsmall).color(k.c.text_muted));
+        }
+        let parts: Vec<&str> = keys.split([' ', '+']).collect();
+        caps = caps.child(Keybind::new(&parts).keep_case().build(k));
+    }
+    row()
+        .w_full()
+        .min_h(ROW_MIN_H)
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(ROW_GAP)
+        .items_center()
+        .child(
+            text(binding.does)
+                .font(title_style(k))
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(caps)
+}
+fn advanced(s: &Ui, k: &Kit, query: &str) -> Option<El> {
     let c = &s.services.config().advanced;
     let mut p = Panel::new(k, query);
 
     p.section("System");
     p.toggle(
-        "Agent IPC",
-        "Let scripts drive Tally over a local socket.",
+        "Control from other programs",
+        "Let scripts and other programs control Tally.",
         c.ipc,
         |s: &mut Ui| {
             s.services
@@ -1913,8 +2747,8 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         },
     );
     p.toggle(
-        "Follow symlinks in listings",
-        "Classify links by their target.",
+        "Follow links",
+        "Show links as the file or folder they point to.",
         c.follow_symlinks,
         |s: &mut Ui| {
             s.services
@@ -1934,10 +2768,10 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
         },
     );
 
-    p.section("Workers");
+    p.section("Speed");
     p.slider(
         "listing-workers",
-        "Listing workers",
+        "Folders read at once",
         0.0,
         32.0,
         c.listing_workers as f32,
@@ -1947,75 +2781,101 @@ fn advanced(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
                 .update_config(move |c| c.advanced.listing_workers = value as usize);
         },
     );
-    p.slider(
-        "thumbnail-workers",
-        "Thumbnail workers",
-        0.0,
-        32.0,
-        c.thumbnail_workers as f32,
-        "",
-        |s: &mut Ui, value| {
-            s.services
-                .update_config(move |c| c.advanced.thumbnail_workers = value as usize);
-        },
-    );
-    p.slider(
-        "search-workers",
-        "Search workers",
-        0.0,
-        32.0,
-        c.search_workers as f32,
-        "",
-        |s: &mut Ui, value| {
-            s.services
-                .update_config(move |c| c.advanced.search_workers = value as usize);
-        },
-    );
 
     p.section("Logging");
     p.field(
         "Log level",
-        "Journal priority under systemd. Empty means info.",
+        "How much Tally writes to the system log.",
         el().key("settings-log-level").w_full().child(
-            TextInput::new(&settings.log_level)
-                .width(None)
-                .placeholder("info")
-                .label("Log level")
-                .reveal_caret_on_focus(true)
-                .on_edit(|s: &mut Ui| &mut s.settings.as_mut().unwrap().log_level)
-                .on_submit(|s: &mut Ui, _| commit_log_level(s))
-                .on_blur(|s: &mut Ui, _| commit_log_level(s))
-                .build(k),
+            SegmentedControl::new(
+                &LOG_LEVELS.map(|(label, _)| label),
+                LOG_LEVELS
+                    .iter()
+                    .position(|(_, level)| level.eq_ignore_ascii_case(c.log_level.trim())),
+            )
+            .label("Log level")
+            .width(None)
+            .on_pick(|s: &mut Ui, i, _| {
+                s.services
+                    .update_config(move |c| c.advanced.log_level = LOG_LEVELS[i].1.into())
+            })
+            .build(segment_kit(k)),
         ),
     );
-    p.custom(
-        "Configuration file",
-        "Open the folder holding config.toml.",
-        row()
-            .w_full()
-            .min_h(ROW_MIN_H)
-            .px(ROW_PX)
-            .py(ROW_PY)
-            .gap(ROW_GAP)
-            .items_center()
-            .child(
-                Button::new("Open config.toml")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Ui| {
-                        let path = s.services.config_path();
-                        let _ = tally_core::xdg::open_default(
-                            path.parent().unwrap_or(std::path::Path::new("/")),
-                        );
-                    })
-                    .build(k),
-            )
-            .child(
-                text(s.services.config_path().display().to_string())
-                    .font(description_style(k))
-                    .color(k.c.text_muted),
-            ),
+    p.action(
+        "Settings file",
+        &crate::diagnostics::shown_path(&s.services.config_path()),
+        Button::new("Open Folder").on_press(crate::actions::open_config_folder),
     );
     p.finish()
+}
+
+struct EntryRow {
+    key: String,
+    icon: &'static rune::Icon,
+    title: String,
+    note: String,
+    failed: bool,
+    on: bool,
+    locked: bool,
+}
+
+fn entry_row(
+    k: &Kit,
+    entry: EntryRow,
+    toggle: impl Fn(&mut Ui) + Clone + 'static,
+    open: impl Fn(&mut Ui) + 'static,
+) -> El {
+    let note_color = if entry.failed {
+        k.c.danger.fg
+    } else {
+        k.c.text_muted
+    };
+    row()
+        .key(entry.key)
+        .w_full()
+        .min_h(ROW_MIN_H)
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(12.0)
+        .items_center()
+        .radius(k.radius.md)
+        .hover(k.c.hover)
+        .role("button")
+        .label(format!("Open {}", entry.title))
+        .on_press(open)
+        .child(rune::icon(entry.icon, ROW_ICON).color(if entry.failed {
+            k.c.danger.icon
+        } else {
+            k.c.icon_muted
+        }))
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(entry.title.clone())
+                        .font(title_style(k))
+                        .color(k.c.text_base)
+                        .wrap(),
+                )
+                .children((!entry.note.is_empty()).then(|| {
+                    text(entry.note)
+                        .font(description_style(k))
+                        .color(note_color)
+                        .max_lines(2)
+                })),
+        )
+        .child(
+            Switch::new(entry.on)
+                .label(entry.title)
+                .hide_label()
+                .disabled(entry.locked)
+                .on_toggle(toggle)
+                .build(k),
+        )
+        .child(rune::icon(&lucide::CHEVRON_RIGHT, ROW_ICON).color(k.c.icon_muted))
 }
 
 fn section_heading(k: &Kit, title: &str, first: bool) -> El {
@@ -2046,12 +2906,12 @@ fn row_text(k: &Kit, title: &str, description: &str) -> El {
                 .color(k.c.text_base)
                 .wrap(),
         )
-        .child(
+        .children((!description.is_empty()).then(|| {
             text(description.to_owned())
                 .font(description_style(k))
                 .color(k.c.text_muted)
-                .wrap(),
-        )
+                .wrap_anywhere()
+        }))
 }
 
 fn interface_stepper(k: &Kit, scale: f32) -> El {
@@ -2072,7 +2932,8 @@ fn interface_stepper(k: &Kit, scale: f32) -> El {
                 .shortcut("Ctrl+Alt+Minus")
                 .disabled(scale <= first + 0.001)
                 .on_press(|s: &mut Ui| actions::step_interface_scale(s, -1))
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         )
         .child(
             el().w(56.0)
@@ -2087,7 +2948,8 @@ fn interface_stepper(k: &Kit, scale: f32) -> El {
                 .shortcut("Ctrl+Alt+Plus")
                 .disabled(scale >= last - 0.001)
                 .on_press(|s: &mut Ui| actions::step_interface_scale(s, 1))
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         )
         .child(
             Button::new("Reset")
@@ -2095,7 +2957,8 @@ fn interface_stepper(k: &Kit, scale: f32) -> El {
                 .control_size(ControlSize::Small)
                 .disabled((scale - 1.0).abs() < 0.001)
                 .on_press(|s: &mut Ui| actions::step_interface_scale(s, 0))
-                .build(k),
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         )
 }
 
@@ -2130,8 +2993,13 @@ fn choice_row(k: &Kit, title: &str, description: &str, control: El) -> El {
         .px(ROW_PX)
         .py(ROW_PY)
         .gap(ROW_GAP)
+        .flex_wrap()
         .items_center()
-        .child(row_text(k, title, description))
+        .child(
+            row_text(k, title, description)
+                .w(ROW_LABEL_MIN)
+                .min_w(ROW_LABEL_MIN),
+        )
         .child(control.label(title.to_owned()))
 }
 
@@ -2168,31 +3036,40 @@ fn slider_row(
         .px(ROW_PX)
         .py(ROW_PY)
         .gap(ROW_GAP)
+        .flex_wrap()
         .items_center()
         .child(
             text(title.to_owned())
                 .font(title_style(k))
                 .color(k.c.text_base)
+                .w(ROW_LABEL_MIN)
+                .min_w(ROW_LABEL_MIN)
                 .grow(1.0)
-                .min_w(0.0)
                 .wrap(),
         )
         .child(
-            row().w(96.0).justify_end().child(
-                text(shown.clone())
-                    .font(description_style(k))
-                    .color(k.c.text_muted),
-            ),
-        )
-        .child(
-            Slider::new(key.to_owned(), value)
-                .label(title.to_owned())
-                .hide_label()
-                .range(min..=max)
-                .width(180.0)
-                .value_text(shown)
-                .on_change(move |s: &mut Ui, value, _| on_change(s, value))
-                .build(k),
+            row()
+                .gap(ROW_GAP)
+                .grow(1.0)
+                .justify_end()
+                .items_center()
+                .child(
+                    row().w(96.0).justify_end().child(
+                        text(shown.clone())
+                            .font(description_style(k))
+                            .color(k.c.text_muted),
+                    ),
+                )
+                .child(
+                    Slider::new(key.to_owned(), value)
+                        .label(title.to_owned())
+                        .hide_label()
+                        .range(min..=max)
+                        .width(180.0)
+                        .value_text(shown)
+                        .on_change(move |s: &mut Ui, value, _| on_change(s, value))
+                        .build(k),
+                ),
         )
 }
 
@@ -2208,20 +3085,18 @@ fn commit_terminal(s: &mut Ui) {
     }
 }
 
-fn commit_log_level(s: &mut Ui) {
-    let value = s
-        .settings
-        .as_ref()
-        .map(|state| state.log_level.text.trim().to_owned())
-        .unwrap_or_default();
-    if s.services.config().advanced.log_level != value {
-        s.services
-            .update_config(move |config| config.advanced.log_level = value);
-    }
-}
-
 pub fn command_keycaps(config: &Config, command: &actions::Command) -> Vec<String> {
     effective_shortcut(config, command)
+        .map(|shortcut| shortcut.keycaps())
+        .unwrap_or_default()
+}
+
+pub fn id_keycaps(config: &Config, id: &str) -> Vec<String> {
+    config
+        .keybinds
+        .get(id)
+        .and_then(|bindings| bindings.first())
+        .and_then(|value| value.parse::<Shortcut>().ok())
         .map(|shortcut| shortcut.keycaps())
         .unwrap_or_default()
 }
@@ -2233,6 +3108,16 @@ fn effective_shortcut(config: &Config, command: &actions::Command) -> Option<Sho
     }
 }
 
+fn command_chords(config: &Config, command: &actions::Command) -> Vec<Shortcut> {
+    match config.keybinds.get(command.id) {
+        Some(bindings) => bindings
+            .iter()
+            .filter_map(|value| value.parse().ok())
+            .collect(),
+        None => default_shortcut(command).into_iter().collect(),
+    }
+}
+
 fn default_shortcut(command: &actions::Command) -> Option<Shortcut> {
     if command.shortcut.is_empty() {
         None
@@ -2241,11 +3126,7 @@ fn default_shortcut(command: &actions::Command) -> Option<Shortcut> {
     }
 }
 
-fn assign_shortcut(
-    ui: &mut Ui,
-    id: &'static str,
-    next: Option<&Shortcut>,
-) -> Result<(), ShortcutError> {
+fn assign_shortcut(ui: &mut Ui, id: &str, next: Option<&Shortcut>) -> Result<(), ShortcutError> {
     let next = next.cloned();
     let config = ui.services.config();
     if let Some(shortcut) = &next {
@@ -2253,7 +3134,7 @@ fn assign_shortcut(
             if command.id == id {
                 continue;
             }
-            if effective_shortcut(&config, command).as_ref() == Some(shortcut) {
+            if command_chords(&config, command).contains(shortcut) {
                 if let Some(state) = ui.settings.as_mut() {
                     state
                         .conflict_owner
@@ -2262,22 +3143,58 @@ fn assign_shortcut(
                 return Err(ShortcutError::Conflict);
             }
         }
+        let plugin_actions = ui.services.plugins().all_enabled_actions();
+        for action in plugin_actions {
+            if action.full_id == id {
+                continue;
+            }
+            let bound = config
+                .keybinds
+                .get(&action.full_id)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|v| v.parse::<Shortcut>().ok())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if bound.contains(shortcut) {
+                if let Some(state) = ui.settings.as_mut() {
+                    state
+                        .conflict_owner
+                        .insert(id.to_owned(), action.label.clone());
+                }
+                return Err(ShortcutError::Conflict);
+            }
+        }
     }
-    let Some(command) = actions::COMMANDS.iter().find(|command| command.id == id) else {
+    let default = actions::COMMANDS
+        .iter()
+        .find(|command| command.id == id)
+        .and_then(default_shortcut);
+    let is_builtin = actions::COMMANDS.iter().any(|command| command.id == id);
+    let is_plugin = ui
+        .services
+        .plugins()
+        .all_enabled_actions()
+        .iter()
+        .any(|action| action.full_id == id);
+    if !is_builtin && !is_plugin {
         return Err(ShortcutError::InvalidAccelerator(id.to_owned()));
-    };
-    let default = default_shortcut(command);
+    }
+    let owned_id = id.to_owned();
     ui.services.update_config(move |config| match &next {
         None => {
-            config.keybinds.insert(id.to_owned(), Vec::new());
+            if is_builtin {
+                config.keybinds.insert(owned_id, Vec::new());
+            } else {
+                config.keybinds.remove(&owned_id);
+            }
         }
-        Some(shortcut) if Some(shortcut) == default.as_ref() => {
-            config.keybinds.remove(id);
+        Some(shortcut) if is_builtin && Some(shortcut) == default.as_ref() => {
+            config.keybinds.remove(&owned_id);
         }
         Some(shortcut) => {
-            config
-                .keybinds
-                .insert(id.to_owned(), vec![shortcut.to_string()]);
+            config.keybinds.insert(owned_id, vec![shortcut.to_string()]);
         }
     });
     if let Some(state) = ui.settings.as_mut() {
@@ -2290,8 +3207,7 @@ fn assign_shortcut(
 }
 
 fn column_order(config: &Config) -> Vec<SortKey> {
-    const ALL: [SortKey; 11] = [
-        SortKey::Name,
+    const ALL: [SortKey; 10] = [
         SortKey::Type,
         SortKey::Size,
         SortKey::Modified,
@@ -2318,11 +3234,14 @@ fn move_column(ui: &mut Ui, key: SortKey, delta: isize) {
         let Some(position) = order.iter().position(|entry| *entry == key) else {
             return;
         };
-        let target = position as isize + delta;
-        if target < 0 || target >= order.len() as isize {
+        let Some(target) = position
+            .checked_add_signed(delta)
+            .filter(|target| *target < order.len())
+        else {
             return;
-        }
-        order.swap(position, target as usize);
+        };
+        order.swap(position, target);
+        order.insert(0, SortKey::Name);
         config.columns.order = order;
     });
 }
@@ -2331,8 +3250,9 @@ struct Panel<'a> {
     k: &'a Kit,
     query: &'a str,
     rows: Vec<El>,
-    section: Option<&'static str>,
+    section: Option<std::borrow::Cow<'static, str>>,
     section_rows: Vec<El>,
+    page: Option<PathBuf>,
 }
 
 impl<'a> Panel<'a> {
@@ -2343,12 +3263,17 @@ impl<'a> Panel<'a> {
             rows: Vec::new(),
             section: None,
             section_rows: Vec::new(),
+            page: None,
         }
     }
 
-    fn section(&mut self, title: &'static str) {
+    fn section(&mut self, title: impl Into<std::borrow::Cow<'static, str>>) {
         self.flush();
-        self.section = Some(title);
+        self.section = Some(title.into());
+    }
+
+    fn page(&mut self, page: Option<&Path>) {
+        self.page = page.map(Path::to_path_buf);
     }
 
     fn toggle(
@@ -2388,6 +3313,25 @@ impl<'a> Panel<'a> {
         }
     }
 
+    fn action(&mut self, title: &str, description: &str, button: Button) {
+        if let Some(key) = self.admit(title, description) {
+            let button = button
+                .variant(ButtonVariant::Neutral)
+                .build(self.k)
+                .press_scale(crate::view::PRESS_SCALE);
+            let row = row()
+                .w_full()
+                .min_h(ROW_MIN_H)
+                .px(ROW_PX)
+                .py(ROW_PY)
+                .gap(ROW_GAP)
+                .items_center()
+                .child(row_text(self.k, title, description))
+                .child(button);
+            self.push_row(key, row);
+        }
+    }
+
     fn field(&mut self, title: &str, description: &str, field: El) {
         if let Some(key) = self.admit(title, description) {
             let row = field_row(self.k, title, description, field);
@@ -2403,17 +3347,20 @@ impl<'a> Panel<'a> {
 
     fn admit(&mut self, title: &str, description: &str) -> Option<String> {
         let tab = CAPTURE_TAB.with(|t| t.get());
-        let key = setting_key(tab, title);
+        let key = setting_key(tab, self.page.as_deref(), title);
         let capturing = CAPTURE.with(|c| {
             let mut c = c.borrow_mut();
             match c.as_mut() {
                 Some(items) => {
-                    items.push(SettingItem {
-                        tab,
-                        title: title.to_owned(),
-                        description: description.to_owned(),
-                        key: key.clone(),
-                    });
+                    if items.iter().all(|item| item.key != key) {
+                        items.push(SettingItem {
+                            tab,
+                            title: title.to_owned(),
+                            description: description.to_owned(),
+                            key: key.clone(),
+                            page: self.page.clone(),
+                        });
+                    }
                     true
                 }
                 None => false,
@@ -2464,7 +3411,11 @@ impl<'a> Panel<'a> {
             card = card.child(entry);
         }
         let first = self.rows.is_empty();
-        self.rows.push(section_heading(self.k, title, first));
+        self.rows.push(if title.is_empty() {
+            el().h(SECTION_GAP_FIRST)
+        } else {
+            section_heading(self.k, &title, first)
+        });
         self.rows.push(crate::depth::raised(self.k, card));
     }
 
@@ -2478,75 +3429,130 @@ impl<'a> Panel<'a> {
     }
 }
 
-fn accent_swatches(config: &Config, k: &Kit, dark: bool) -> El {
-    let current = config.appearance.accent.clone().filter(|a| !a.is_empty());
-    let names = [
-        "ember", "blue", "mint", "coral", "lilac", "yuzu", "solaris", "apple",
-    ];
-    let swatch = |key: String, color: rune::Color, selected: bool, tip: String| {
-        el().key(key)
-            .role("radio")
-            .label(tip.clone())
-            .checked(selected)
-            .focus_selected(selected)
-            .focusable(true)
-            .size(ACCENT_SWATCH, ACCENT_SWATCH)
-            .radius(ACCENT_SWATCH / 2.0)
-            .fill(color)
-            .border(
-                if selected { 2.0 } else { 1.0 },
-                if selected {
-                    k.c.text_base
-                } else {
-                    k.c.border_muted
-                },
-            )
-            .cursor(rune::Cursor::Pointer)
-            .help(tip)
-    };
-    let default_color = rune_theme_opencode::kit(dark).c.bg_accent;
-    let mut row = row()
-        .role("radiogroup")
-        .label("Accent")
-        .focus_group()
-        .gap(8.0)
+fn accent_control(s: &Ui, k: &Kit, settings: &SettingsState) -> El {
+    let shown = settings
+        .accent
+        .as_ref()
+        .map_or_else(|| saved_accent(s, k.dark), |a| a.hsv.to_color());
+    let button = Button::new("Custom")
+        .variant(ButtonVariant::Neutral)
+        .icon(&lucide::PALETTE)
+        .on_press({
+            let dark = k.dark;
+            move |s: &mut Ui| toggle_accent(s, dark)
+        })
+        .build(k)
+        .press_scale(crate::view::PRESS_SCALE);
+    row()
         .items_center()
-        .py(2.0)
+        .gap(ACCENT_GAP)
         .child(
-            swatch(
-                "accent-default".into(),
-                default_color,
-                current.is_none(),
-                "Default".into(),
-            )
-            .on_press(|s: &mut Ui| s.services.update_config(|c| c.appearance.accent = None)),
+            el().key("accent-shown")
+                .size(ACCENT_SWATCH, ACCENT_SWATCH)
+                .radius(ACCENT_SWATCH / 2.0)
+                .fill(shown)
+                .border(1.0, k.c.border_base)
+                .a11y_hidden(),
         )
         .child(
-            text("Default")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .a11y_hidden()
-                .mr(8.0),
-        );
-    for name in names {
-        let color = rune_theme_opencode::scale(name, dark, 9);
-        let mut tip = name.to_string();
-        tip[..1].make_ascii_uppercase();
-        row = row.child(
-            swatch(
-                format!("accent-{name}"),
-                color,
-                current.as_deref() == Some(name),
-                tip,
-            )
-            .on_press(move |s: &mut Ui| {
-                let name = name.to_string();
-                s.services
-                    .update_config(move |c| c.appearance.accent = Some(name));
-            }),
+            Popover::new(ACCENT_POPOVER)
+                .trigger(button)
+                .open(settings.accent.is_some())
+                .build_trigger(k),
+        )
+}
+
+pub fn close(s: &mut Ui) {
+    let palette = s.settings.as_mut().and_then(|state| state.accent.take());
+    if palette.is_none() {
+        s.settings = None;
+    }
+}
+
+fn saved_accent(s: &Ui, dark: bool) -> rune::Color {
+    let config = s.services.config();
+    let picked = config
+        .appearance
+        .accent
+        .as_deref()
+        .and_then(rune::color::hex);
+    picked.unwrap_or_else(|| crate::view::accent_fill(s, dark))
+}
+
+fn toggle_accent(s: &mut Ui, dark: bool) {
+    let current = saved_accent(s, dark);
+    let Some(state) = s.settings.as_mut() else {
+        return;
+    };
+    state.accent = match state.accent {
+        Some(_) => None,
+        None => {
+            let hsv = Hsv::from_hex(&current.hex()[..7]).unwrap_or_default();
+            Some(AccentPick {
+                hsv,
+                hex: TextEdit::new(hsv.hex()),
+            })
+        }
+    };
+}
+
+fn preview_accent(s: &mut Ui, hsv: Hsv) {
+    if let Some(pick) = s.settings.as_mut().and_then(|state| state.accent.as_mut()) {
+        pick.hsv = hsv;
+    }
+}
+
+fn accent_popover(k: &Kit, custom: bool, settings: &SettingsState, layer: &mut Vec<El>) {
+    let Some(pick) = &settings.accent else {
+        return;
+    };
+    let mut picker = ColorPicker::new(pick.hsv)
+        .size(ACCENT_PICKER[0], ACCENT_PICKER[1])
+        .swatches(
+            ACCENT_SWATCHES
+                .iter()
+                .filter_map(|code| Hsv::from_hex(code)),
+        )
+        .hex_field(&pick.hex, |s: &mut Ui| {
+            match s.settings.as_mut().and_then(|state| state.accent.as_mut()) {
+                Some(pick) => &mut pick.hex,
+                None => stray(&mut s.stray),
+            }
+        })
+        .on_change(|s: &mut Ui, hsv, _| preview_accent(s, hsv))
+        .on_cancel(|s: &mut Ui, hsv, _| preview_accent(s, hsv))
+        .on_commit(|s: &mut Ui, hsv, _| {
+            preview_accent(s, hsv);
+            s.services
+                .update_config(move |c| c.appearance.accent = Some(hsv.hex()));
+        });
+    if custom {
+        picker = picker.footer(
+            Button::new("Use Default")
+                .variant(ButtonVariant::Ghost)
+                .icon(&lucide::ROTATE_CCW)
+                .on_press(|s: &mut Ui| {
+                    if let Some(state) = s.settings.as_mut() {
+                        state.accent = None;
+                    }
+                    s.services.update_config(|c| c.appearance.accent = None);
+                })
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         );
     }
-    row
+    Popover::new(ACCENT_POPOVER)
+        .open(true)
+        .label("Accent")
+        .placement(Placement::BottomEnd)
+        .padding(ACCENT_PAD)
+        .on_close(|s: &mut Ui| {
+            if let Some(state) = s.settings.as_mut() {
+                state.accent = None;
+            }
+        })
+        .child(picker.build(k))
+        .build_overlay(k, layer);
 }
 
 fn recorder_hint(k: &Kit, key: String, cap: &str, label: &str) -> El {
@@ -2570,7 +3576,7 @@ fn recorder_hint(k: &Kit, key: String, cap: &str, label: &str) -> El {
 
 pub fn segment_kit(k: &Kit) -> &Kit {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, OnceLock, PoisonError};
     if !k.dark {
         return k;
     }
@@ -2578,7 +3584,7 @@ pub fn segment_kit(k: &Kit) -> &Kit {
     let mut cache = CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .unwrap();
+        .unwrap_or_else(PoisonError::into_inner);
     cache.entry(k as *const Kit as usize).or_insert_with(|| {
         let mut lifted = k.clone();
         lifted.c.bg_base = k.c.layer_03;

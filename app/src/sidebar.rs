@@ -1,16 +1,23 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rune::{Cx, DropFeedback, El, Icon, col, el, row};
-use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
+use rune_kit::shell::{Sidebar, SidebarHeader, SidebarRow};
 use rune_kit::{FileNode, Tree, TreeItem};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
 
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
+use tally_core::nearby::tailscale::{TailscalePeer, TailscaleState};
+use tally_core::plugins::Bundled;
 
 use crate::actions;
+use crate::menus::TailnetTarget;
+use crate::services::{IS_FOLDER, WRITABLE};
 use crate::state::{Dialog, DropSite, SpringTarget, Ui};
 
+const RING_WIDTH: f32 = 2.0;
+const TREE_SHARE: f32 = 0.5;
+const SECTION_GAP: f32 = 2.0;
 const ROW_HEIGHT: f32 = 32.0;
 const DRIVE_ROW_HEIGHT: f32 = 44.0;
 const ICON_SIZE: f32 = 16.0;
@@ -33,12 +40,18 @@ const REMOVABLE: Glyph = Glyph(
 );
 const LOCKED: Glyph = Glyph(&["channel-secure-symbolic"], &crate::lucide::LOCK);
 const TRASH: Glyph = Glyph(&["user-trash-symbolic"], &crate::lucide::TRASH_2);
+const SERVER: Glyph = Glyph(&["network-server-symbolic"], &crate::lucide::SERVER);
 const PINNED: Glyph = Glyph(&["folder-symbolic"], &crate::lucide::FOLDER);
 const NETWORK: Glyph = Glyph(&["network-workgroup-symbolic"], &crate::lucide::GLOBE);
 const REMOTE: Glyph = Glyph(
     &["folder-remote-symbolic", "network-server-symbolic"],
     &crate::lucide::SERVER,
 );
+const CLOUD: Glyph = Glyph(&[], &crate::lucide::CLOUD);
+const COMPUTER: Glyph = Glyph(&["computer-symbolic"], &crate::lucide::MONITOR);
+const PHONE: Glyph = Glyph(&["phone-symbolic"], &crate::lucide::SMARTPHONE);
+const CONNECT: Glyph = Glyph(&[], &crate::lucide::PLUG);
+const QUIET_ROW: f32 = 0.55;
 const EJECT_NAMES: &[&str] = &["media-eject-symbolic"];
 
 fn with_glyph(row: SidebarRow, s: &Ui, k: &Kit, glyph: Glyph) -> SidebarRow {
@@ -73,25 +86,84 @@ fn with_centered_glyph(
     row.avatar(icon.offset(0.0, k.caption().line_height / 2.0))
 }
 
-fn section(s: &Ui, title: &str, key: &'static str) -> SidebarSection {
-    SidebarSection::new(title)
-        .key(key)
-        .collapsed(s.collapsed_sections.contains(key))
-        .on_toggle(move |s: &mut Ui, _| {
-            if !s.collapsed_sections.remove(key) {
-                s.collapsed_sections.insert(key);
-            }
-        })
+fn tree_height(s: &Ui, k: &Kit) -> f32 {
+    let row = rune_kit::TreeStyle::from_kit(k).row_height;
+    let room = (s.window_size[1] * TREE_SHARE / row).floor().max(1.0);
+    room.min(s.folder_tree.visible_len() as f32) * row
 }
 
-fn spring_section(s: &Ui, key: &'static str, section: SidebarSection, k: &Kit) -> El {
-    let el = section.build(k);
-    if !s.collapsed_sections.contains(key) {
-        return el;
+struct Section {
+    title: &'static str,
+    key: &'static str,
+    menu: Option<fn(&mut Ui, rune::PointerPress)>,
+    rows: Vec<El>,
+}
+
+impl Section {
+    fn new(title: &'static str, key: &'static str) -> Self {
+        Self {
+            title,
+            key,
+            menu: None,
+            rows: Vec::new(),
+        }
     }
-    el.on_drop_hover_within(move |s: &mut Ui, over, tx| {
-        actions::spring_hover(s, SpringTarget::Section(key), over, tx)
-    })
+
+    fn menu(mut self, open: fn(&mut Ui, rune::PointerPress)) -> Self {
+        self.menu = Some(open);
+        self
+    }
+
+    fn row(mut self, row: El) -> Self {
+        self.rows.push(row);
+        self
+    }
+
+    fn build(self, s: &Ui, k: &Kit) -> El {
+        let key = self.key;
+        let collapsed = s
+            .services
+            .config()
+            .appearance
+            .collapsed_sections
+            .contains(key);
+        let header = SidebarHeader::new(self.title)
+            .collapsed(collapsed)
+            .on_toggle(move |s: &mut Ui, _| {
+                s.services.update_config(move |c| {
+                    let folded = &mut c.appearance.collapsed_sections;
+                    if !folded.remove(key) {
+                        folded.insert(key.into());
+                    }
+                });
+            })
+            .build(k);
+        let header = match self.menu {
+            Some(open) => header.on_secondary_press(move |s: &mut Ui, point, _| open(s, point)),
+            None => header,
+        };
+        let section = col()
+            .key(key)
+            .role("group")
+            .label(self.title)
+            .w_full()
+            .gap(SECTION_GAP)
+            .motion(k.motion.disclosure)
+            .child(
+                col()
+                    .key("section-top")
+                    .w_full()
+                    .fill(k.c.bg_deep)
+                    .sticky_top(0.0)
+                    .child(header),
+            );
+        if !collapsed {
+            return section.children(self.rows);
+        }
+        section.on_drop_hover_within(move |s: &mut Ui, over, tx| {
+            actions::spring_hover(s, SpringTarget::Section(key), over, tx)
+        })
+    }
 }
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
@@ -104,10 +176,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .header_padding(4.0, 6.0)
         .row_gap(1.0);
 
-    let mut places = section(s, "Places", "places");
+    let mut places = Section::new("Places", "places");
     let current = &s.pane().location;
     let home = Location::home();
-    if config.appearance.show_recent {
+    if config.appearance.show_recent && s.offers(&Location::Recent) {
         places = places.row(nav_row_selected(
             k,
             s,
@@ -121,13 +193,13 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     places = places.row(nav_row_selected(
         k, s, "Home", HOME, &home, current, ROW_HEIGHT,
     ));
-    for (label, path) in s.user_dirs.places().into_iter().skip(1) {
+    for (label, path) in s.places.iter().skip(1) {
         places = places.row(nav_row_selected(
             k,
             s,
-            &label,
-            place_icon(&label),
-            &Location::local(path),
+            label.as_str(),
+            place_icon(label),
+            &Location::local(path.clone()),
             current,
             ROW_HEIGHT,
         ));
@@ -141,52 +213,68 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         current,
         ROW_HEIGHT,
     ));
-    places = places.row(nav_row_selected(
-        k,
-        s,
-        "Trash",
-        TRASH,
-        &Location::Trash,
-        current,
-        ROW_HEIGHT,
-    ));
-    sidebar = sidebar.child(spring_section(s, "places", places, k));
+    if s.offers(&Location::Trash) {
+        places = places.row(nav_row_selected(
+            k,
+            s,
+            "Trash",
+            TRASH,
+            &Location::Trash,
+            current,
+            ROW_HEIGHT,
+        ));
+    }
+    sidebar = sidebar.child(places.build(s, k));
 
-    if config.appearance.sidebar_tree
-        && let Some(_tree) = &s.folder_tree
-    {
+    if config.appearance.sidebar_tree && s.folder_tree_ready {
+        let kit = k.clone();
         let tree_el = Tree::new(
-            |s: &Ui| s.folder_tree.as_ref().expect("tree"),
-            |s: &mut Ui| s.folder_tree.as_mut().expect("tree"),
+            |s: &Ui| &s.folder_tree,
+            |s: &mut Ui| &mut s.folder_tree,
             |n: &FileNode<()>| n.label(),
         )
         .row(TreeItem::file)
+        .row_el(move |s: &Ui, _, row, el| {
+            let path = crate::actions::tree_path(row.id);
+            folder_drop(&kit, s, el, path, DropSite::Tree)
+        })
         .on_select(|s: &mut Ui, id, tx| {
-            s.navigate(Location::local(std::path::PathBuf::from(id)));
+            s.navigate(Location::local(crate::actions::tree_path(id)));
             tx.blur();
         })
+        .on_toggle(|s: &mut Ui, id, open, _| {
+            if open && !s.folder_tree.has_children(id) {
+                actions::refresh_folder_tree(s, vec![actions::tree_path(id)]);
+            }
+        })
+        .on_menu(|s: &mut Ui, id, point, _| {
+            actions::place_context(s, Location::local(crate::actions::tree_path(id)), point)
+        })
         .build(s, k)
-        .h(280.0)
+        .h(tree_height(s, k))
         .w_full();
-        let section = section(s, "Folders", "folders").row(tree_el);
-        sidebar = sidebar.child(spring_section(s, "folders", section, k));
+        let section = Section::new("Folders", "folders").row(tree_el);
+        sidebar = sidebar.child(section.build(s, k));
     }
 
     if !s.bookmarks.is_empty() {
-        let mut pins = section(s, "Pinned", "pins");
+        let mut pins = Section::new("Pinned", "pins");
         for bookmark in &s.bookmarks {
             let location = tally_core::xdg::location_for_bookmark(bookmark);
+            if !s.offers(&location) {
+                continue;
+            }
             pins = pins.row(nav_row_selected(
                 k,
                 s,
                 &bookmark.label,
-                PINNED,
+                if location.is_remote() { SERVER } else { PINNED },
                 &location,
                 current,
                 ROW_HEIGHT,
             ));
         }
-        sidebar = sidebar.child(spring_section(s, "pins", pins, k));
+        sidebar = sidebar.child(pins.build(s, k));
     }
 
     let listed: Vec<&Drive> = s
@@ -195,24 +283,25 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .filter(|d| d.mountpoint.as_deref() != Some(std::path::Path::new("/")))
         .collect();
     if config.appearance.show_drives && !listed.is_empty() {
-        let mut drives = section(s, "Drives", "drives");
+        let mut drives = Section::new("Drives", "drives");
         for drive in listed {
             drives = drives.row(drive_row(k, s, drive, current));
         }
-        sidebar = sidebar.child(spring_section(s, "drives", drives, k));
+        sidebar = sidebar.child(drives.build(s, k));
     }
 
-    if config.appearance.show_network {
-        let mut remote = section(s, "Remote", "remote");
+    if let Some(tailnet) = tailnet_section(s, k, current) {
+        sidebar = sidebar.child(tailnet.build(s, k));
+    }
+
+    if config.appearance.show_network && s.offers(&Location::Network) {
+        let mut remote = Section::new("Remote", "remote");
         remote = remote.row(nav_row_selected(
             k,
             s,
             "Network",
             NETWORK,
-            &Location::Remote {
-                uri: "network:///".into(),
-                label: "Network".into(),
-            },
+            &Location::Network,
             current,
             ROW_HEIGHT,
         ));
@@ -251,8 +340,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             }
             let tip = remote_tooltip(uri, waiting, working, active_transfer);
             remote = remote.row(
-                remote_row
-                    .build(k)
+                arrow_stop(k, remote_row.build(k))
                     .help(tip)
                     .on_secondary_press(move |s: &mut Ui, point, _| {
                         actions::place_context(s, menu.clone(), point)
@@ -260,11 +348,128 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     .key(format!("mount-{uri}")),
             );
         }
-        sidebar = sidebar.child(spring_section(s, "remote", remote, k));
-    }
-
-    if let Some(indicator) = crate::operations_ui::sidebar_indicator(s, k) {
-        sidebar = sidebar.footer(indicator);
+        for mount in &s.network_mounts {
+            if s.is_managed_mount(&mount.mountpoint) {
+                continue;
+            }
+            let loc = Location::local(mount.mountpoint.clone());
+            let selected = current.same_folder(&loc);
+            let menu = loc.clone();
+            let busy = s
+                .nearby
+                .mount_busy
+                .contains(&mount.mountpoint.display().to_string());
+            let mut mount_row = SidebarRow::new(&mount.label).selected(selected).on_select(
+                move |s: &mut Ui, tx| {
+                    s.navigate(loc.clone());
+                    tx.blur();
+                },
+            );
+            if busy {
+                mount_row = with_centered_glyph(mount_row, s, k, REMOTE, selected)
+                    .height(DRIVE_ROW_HEIGHT)
+                    .subtitle("Disconnecting…")
+                    .subtitle_color(k.c.text_muted)
+                    .trailing(removal_loader(
+                        k,
+                        "Disconnecting",
+                        "Disconnecting mount…",
+                        false,
+                    ));
+            } else {
+                mount_row = with_glyph(mount_row, s, k, REMOTE).height(ROW_HEIGHT);
+                if mount.is_fuse {
+                    let disc_path = mount.mountpoint.clone();
+                    let disc_label = mount.label.clone();
+                    let btn = IconButton::new(&crate::lucide::UNPLUG)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .help("Disconnect")
+                        .on_press(move |s: &mut Ui| {
+                            crate::nearby::disconnect_network_mount(
+                                s,
+                                disc_path.clone(),
+                                disc_label.clone(),
+                            );
+                        })
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE);
+                    mount_row = mount_row.trailing(row().child(btn));
+                }
+            }
+            remote = remote.row(
+                arrow_stop(k, mount_row.build(k))
+                    .help(format!("{} ({})", mount.source, mount.fstype))
+                    .on_secondary_press(move |s: &mut Ui, point, _| {
+                        actions::place_context(s, menu.clone(), point)
+                    })
+                    .key(format!("netmount-{}", mount.mountpoint.display())),
+            );
+        }
+        for cloud in &s.cloud_remotes {
+            let mounted = s.managed_mount_path(&cloud.name);
+            let selected = mounted
+                .as_ref()
+                .is_some_and(|p| current.same_folder(&Location::local(p.clone())));
+            let key = format!("cloud:{}", cloud.name);
+            let busy = s.nearby.mount_busy.contains(&key);
+            let open_cloud = cloud.clone();
+            let mut cloud_row =
+                SidebarRow::new(&cloud.name)
+                    .selected(selected)
+                    .on_select(move |s: &mut Ui, tx| {
+                        crate::nearby::open_cloud_remote(s, open_cloud.clone());
+                        tx.blur();
+                    });
+            if busy {
+                cloud_row = with_centered_glyph(cloud_row, s, k, CLOUD, selected)
+                    .height(DRIVE_ROW_HEIGHT)
+                    .subtitle("Connecting…")
+                    .subtitle_color(k.c.text_muted)
+                    .trailing(removal_loader(
+                        k,
+                        "Connecting",
+                        "Mounting online drive…",
+                        false,
+                    ));
+            } else {
+                cloud_row = with_glyph(cloud_row, s, k, CLOUD).height(ROW_HEIGHT);
+                if let Some(mp) = mounted {
+                    let disc_label = cloud.name.clone();
+                    let btn = IconButton::new(&crate::lucide::UNPLUG)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .help("Disconnect")
+                        .on_press(move |s: &mut Ui| {
+                            crate::nearby::disconnect_network_mount(
+                                s,
+                                mp.clone(),
+                                disc_label.clone(),
+                            );
+                        })
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE);
+                    cloud_row = cloud_row.trailing(row().child(btn));
+                }
+            }
+            remote = remote.row(
+                arrow_stop(k, cloud_row.build(k))
+                    .help(cloud.provider_label.clone())
+                    .key(format!("cloud-{}", cloud.name)),
+            );
+        }
+        for dropbox in &s.dropbox_folders {
+            remote = remote.row(nav_row_selected(
+                k,
+                s,
+                &dropbox.label,
+                CLOUD,
+                &Location::local(dropbox.path.clone()),
+                current,
+                ROW_HEIGHT,
+            ));
+        }
+        sidebar = sidebar.child(remote.build(s, k));
     }
 
     col()
@@ -273,6 +478,115 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .h_full()
         .fill(k.c.bg_deep)
         .child(sidebar.build(k))
+}
+
+fn tailnet_section(s: &Ui, k: &Kit, current: &Location) -> Option<Section> {
+    let wanted = s.services.bundled();
+    if !wanted.is_on(Bundled::Tailscale)
+        || !wanted.tailnet_in_sidebar
+        || !s.nearby.tailscale_loaded
+        || !s.offers(&Location::Network)
+        || s.nearby.tailscale == TailscaleState::NotInstalled
+    {
+        return None;
+    }
+    let mut section = Section::new("Tailnet", "tailnet")
+        .menu(|s, point| actions::tailnet_context(s, TailnetTarget::Section, point));
+    let Some(peers) = crate::nearby::tailnet_peers(s) else {
+        return Some(section.row(tailnet_off_row(s, k)));
+    };
+    let shown: Vec<&TailscalePeer> = peers
+        .iter()
+        .filter(|peer| peer.online || wanted.tailnet_offline)
+        .collect();
+    if shown.is_empty() {
+        section = section.row(
+            SidebarRow::new("No devices online")
+                .height(ROW_HEIGHT)
+                .build(k)
+                .opacity(QUIET_ROW),
+        );
+    }
+    for peer in shown {
+        section = section.row(tailnet_row(s, k, peer, current));
+    }
+    Some(section)
+}
+
+fn tailnet_off_row(s: &Ui, k: &Kit) -> El {
+    let standing = crate::bundled::standing(s, Bundled::Tailscale);
+    let asking = s.nearby.tailscale_asking.is_some();
+    let ask = match standing.fix {
+        Some(crate::bundled::Fix::Ask(ask) | crate::bundled::Fix::Run(_, Some(ask))) => Some(ask),
+        _ => None,
+    };
+    let label = ask.map_or("Tailscale Settings", crate::bundled::ask_label);
+    let mut row = with_centered_glyph(SidebarRow::new(label), s, k, CONNECT, false)
+        .height(DRIVE_ROW_HEIGHT)
+        .subtitle(standing.note)
+        .subtitle_color(k.c.text_muted)
+        .on_select(move |s: &mut Ui, tx| {
+            match ask {
+                Some(ask) => crate::bundled::ask(s, ask),
+                None => crate::settings::open_plugin(s, Bundled::Tailscale),
+            }
+            tx.blur();
+        });
+    if asking {
+        row = row.trailing(removal_loader(
+            k,
+            "Asking Tailscale",
+            "Asking Tailscale…",
+            false,
+        ));
+    }
+    arrow_stop(k, row.build(k))
+        .key("tailnet-off")
+        .on_secondary_press(|s: &mut Ui, point, _| {
+            actions::tailnet_context(s, TailnetTarget::Section, point)
+        })
+}
+
+fn tailnet_row(s: &Ui, k: &Kit, peer: &TailscalePeer, current: &Location) -> El {
+    let place = crate::nearby::device_place(s, peer);
+    let selected = place.as_ref().is_some_and(|at| match (at, current) {
+        (Location::Remote { uri: root, .. }, Location::Remote { uri, .. }) => {
+            tally_core::mounts::root_covers(root, uri)
+        }
+        _ => false,
+    });
+    let glyph = if peer.is_mobile { PHONE } else { COMPUTER };
+    let open = peer.clone();
+    let id = peer.id.clone();
+    let mut row = with_glyph(SidebarRow::new(&peer.label), s, k, glyph)
+        .height(ROW_HEIGHT)
+        .selected(selected)
+        .on_select(move |s: &mut Ui, tx| {
+            crate::nearby::open_device(s, &open);
+            tx.blur();
+        })
+        .build(k)
+        .help(if peer.online {
+            format!("{}\n{}", peer.host, peer.address())
+        } else {
+            format!("{}\nOffline", peer.host)
+        })
+        .on_secondary_press(move |s: &mut Ui, point, _| {
+            actions::tailnet_context(s, TailnetTarget::Device(id.clone()), point)
+        });
+    if !peer.online {
+        row = row.opacity(QUIET_ROW);
+    }
+    if peer.can_taildrop {
+        row = crate::nearby::device_drop(
+            s,
+            k,
+            row,
+            &peer.id,
+            crate::nearby::DeviceSendTarget::Tailscale(peer.clone()),
+        );
+    }
+    arrow_stop(k, crate::browser::no_autoscroll(row)).key(format!("tailnet-{}", peer.id))
 }
 
 fn place_icon(label: &str) -> Glyph {
@@ -284,6 +598,7 @@ fn place_icon(label: &str) -> Glyph {
         "Music" => Glyph(&["folder-music-symbolic"], &lucide::MUSIC),
         "Pictures" => Glyph(&["folder-pictures-symbolic"], &lucide::IMAGE),
         "Videos" => Glyph(&["folder-videos-symbolic"], &lucide::VIDEO),
+        "Projects" => Glyph(&["folder-projects-symbolic"], &lucide::FOLDER_TREE),
         "Public" => Glyph(&["folder-publicshare-symbolic"], &lucide::USERS),
         "Templates" => Glyph(&["folder-templates-symbolic"], &lucide::FOLDER),
         _ => PINNED,
@@ -405,7 +720,7 @@ fn drive_tooltip(drive: &Drive, condition: DriveCondition) -> String {
     if let Some(mountpoint) = &drive.mountpoint {
         lines.push(format!(
             "Mounted at {}",
-            crate::diagnostics::sanitize_path(mountpoint)
+            crate::diagnostics::shown_path(mountpoint)
         ));
     }
     if let (Some(used), Some(free)) = (drive.used, drive.free) {
@@ -525,7 +840,7 @@ fn nav_row_selected(
     } else {
         location
             .native_path()
-            .filter(|p| tally_core::mounts::writable(p) && p.is_dir())
+            .filter(|p| IS_FOLDER.get(p) == Some(true) && WRITABLE.get(p) == Some(true))
             .map_or(DropTarget::None, |p| DropTarget::Folder(p.to_path_buf()))
     };
     let label: String = label.into();
@@ -552,7 +867,12 @@ enum DropTarget {
     Folder(std::path::PathBuf),
 }
 
+fn arrow_stop(k: &Kit, row: El) -> El {
+    k.focus_ring(row.no_focus_follows(), RING_WIDTH, -RING_WIDTH)
+}
+
 fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
+    let row = arrow_stop(k, crate::browser::no_autoscroll(row));
     match &target {
         DropTarget::None => row,
         DropTarget::Trash => {
@@ -562,39 +882,35 @@ fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
                     s.trash_hovered = false;
                     actions::drop_to_trash(s, files);
                 })
-                .drop_feedback(|_: &Ui, _| DropFeedback::new(Some(rune::DragOperation::Move)));
+                .drop_feedback(|_: &Ui, _| DropFeedback::move_files().accepts(actions::DROPS));
             if s.trash_hovered {
                 row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
             } else {
                 row
             }
         }
-        DropTarget::Folder(path) => {
-            let spring = SpringTarget::Folder(path.clone(), DropSite::Sidebar);
-            let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
-            let hover = spring;
-            let path = path.clone();
-            let refuse = path.clone();
-            let feedback = path.clone();
-            let row = row
-                .accepts_drag(move |_: &Ui, paths| {
-                    !paths
-                        .iter()
-                        .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
-                })
-                .on_drop_files(move |s: &mut Ui, files, tx| {
-                    actions::drop_into(s, path.clone(), files, tx.drag_mods())
-                })
-                .on_drop_hover(move |s: &mut Ui, over, tx| {
-                    actions::spring_hover(s, hover.clone(), over, tx)
-                })
-                .drop_feedback(move |s: &Ui, info| actions::drop_feedback(s, &feedback, info));
-            if hot {
-                row.fill(crate::shade::drop_target(k)).radius(k.radius.md)
-            } else {
-                row
-            }
-        }
+        DropTarget::Folder(path) => folder_drop(k, s, row, path.clone(), DropSite::Sidebar),
+    }
+}
+
+pub(crate) fn folder_drop(k: &Kit, s: &Ui, target: El, path: PathBuf, site: DropSite) -> El {
+    let spring = SpringTarget::Folder(path.clone(), site);
+    let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
+    let refuse = path.clone();
+    let feedback = path.clone();
+    let target = target
+        .accepts_drag(move |_: &Ui, paths| actions::takes_from(&refuse, paths))
+        .on_drop_files(move |s: &mut Ui, files, tx| actions::drop_into(s, path.clone(), files, tx))
+        .on_drop_hover(move |s: &mut Ui, over, tx| {
+            actions::spring_hover(s, spring.clone(), over, tx)
+        })
+        .drop_feedback(move |s: &Ui, info| actions::drop_feedback(s, &feedback, info));
+    if hot {
+        target
+            .fill(crate::shade::drop_target(k))
+            .radius(k.radius.md)
+    } else {
+        target
     }
 }
 

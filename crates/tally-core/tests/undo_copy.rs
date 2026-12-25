@@ -1,3 +1,5 @@
+mod own_home;
+
 use std::fs;
 
 use tally_core::operations::{self, HistoryAction, OpContext};

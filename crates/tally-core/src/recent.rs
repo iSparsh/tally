@@ -4,10 +4,12 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use gio::{glib::BookmarkFile, prelude::*};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const APP: &str = "Tally";
+const MIME_SPACE: &str = "http://www.freedesktop.org/standards/shared-mime-info";
 
 struct RecentItem {
     href: String,
@@ -34,24 +36,64 @@ fn load(path: &Path) -> Result<(BookmarkFile, Option<gio::glib::GString>)> {
 }
 
 fn list_items() -> Result<Vec<RecentItem>> {
-    let (book, _) = load(&xbel_path())?;
-    Ok(book
-        .uris()
-        .into_iter()
-        .map(|uri| RecentItem {
-            href: uri.to_string(),
-            title: book.title(Some(&uri)).ok().map(|t| t.to_string()),
-            visited: book
-                .visited_date_time(&uri)
-                .ok()
-                .map(|d| d.to_unix())
-                .and_then(crate::entry::system_time_from_unix),
-            modified: book
-                .modified_date_time(&uri)
-                .ok()
-                .map(|d| d.to_unix())
-                .and_then(crate::entry::system_time_from_unix),
-            mime: book.mime_type(&uri).ok().map(|m| m.to_string()),
+    match std::fs::read_to_string(xbel_path()) {
+        Ok(text) => parse(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn xml_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let valid = |c: char| {
+        matches!(
+            c,
+            '\u{9}'
+                | '\u{A}'
+                | '\u{D}'
+                | '\u{20}'..='\u{D7FF}'
+                | '\u{E000}'..='\u{FFFD}'
+                | '\u{10000}'..='\u{10FFFF}'
+        )
+    };
+    if text.chars().all(valid) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.chars().filter(|&c| valid(c)).collect())
+    }
+}
+
+fn parse(text: &str) -> Result<Vec<RecentItem>> {
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let cleaned = xml_text(text);
+    let document = roxmltree::Document::parse_with_options(&cleaned, options)?;
+    let root = document.root_element();
+    ensure!(root.has_tag_name("xbel"), "invalid recent files list");
+    Ok(root
+        .children()
+        .filter(|node| node.has_tag_name("bookmark"))
+        .filter_map(|node| {
+            let date = |name| {
+                let written = chrono::DateTime::parse_from_rfc3339(node.attribute(name)?).ok()?;
+                crate::entry::system_time_from_unix(written.timestamp())
+            };
+            Some(RecentItem {
+                href: node.attribute("href")?.to_owned(),
+                title: node
+                    .children()
+                    .find(|child| child.has_tag_name("title"))
+                    .and_then(|title| title.text())
+                    .map(str::to_owned),
+                visited: date("visited"),
+                modified: date("modified"),
+                mime: node
+                    .descendants()
+                    .find(|child| child.has_tag_name((MIME_SPACE, "mime-type")))
+                    .and_then(|mime| mime.attribute("type"))
+                    .map(str::to_owned),
+            })
         })
         .collect())
 }
@@ -76,11 +118,15 @@ pub fn list_entries() -> Result<Vec<Entry>> {
         if let Some(title) = &item.title
             && !title.is_empty()
         {
-            entry.name = title.clone();
+            let (hidden, backup) = (entry.hidden, entry.backup);
+            entry.rename(title.as_ref());
+            (entry.hidden, entry.backup) = (hidden, backup);
         }
         entry.modified = item.visited.or(item.modified);
-        entry.mime = item.mime.clone().or(entry.mime);
-        entry.real_path = Some(path);
+        if item.mime.is_some() {
+            entry.set_mime(item.mime.clone());
+        }
+        entry.set_real_path(Some(path));
         out.push(entry);
     }
     Ok(out)
@@ -88,12 +134,12 @@ pub fn list_entries() -> Result<Vec<Entry>> {
 
 pub fn merge_folders(entries: &mut Vec<Entry>, folders: Vec<(PathBuf, SystemTime)>) {
     for (path, visited) in folders {
-        if !path.is_dir() || entries.iter().any(|e| e.path == path) {
+        if !path.is_dir() || entries.iter().any(|e| e.is_at(&path)) {
             continue;
         }
         let mut entry = Entry::from_path(&path, true);
         entry.modified = Some(visited);
-        entry.real_path = Some(path);
+        entry.set_real_path(Some(path));
         entries.push(entry);
     }
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.modified));
@@ -139,13 +185,47 @@ fn register(book: &mut BookmarkFile, path: &Path) {
         book.set_mime_type(&uri, &crate::xdg::detect_mime(path));
     }
     book.add_application(&uri, Some(APP), Some("tally %u"));
-    book.set_visited_date_time(&uri, &gio::glib::DateTime::now_utc().unwrap());
+    if let Ok(now) = gio::glib::DateTime::now_utc() {
+        book.set_visited_date_time(&uri, &now);
+    }
 }
 
 pub fn add(path: &Path) -> Result<()> {
     ensure!(path.is_absolute(), "invalid recent file path");
     update(&xbel_path(), |book| {
         register(book, path);
+        Ok(())
+    })
+}
+
+pub fn follow_moves(pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let left: HashSet<&Path> = pairs.iter().map(|(from, _)| from.as_path()).collect();
+    let moved: Vec<_> = list_items()?
+        .into_iter()
+        .filter_map(|item| {
+            let path = uri_to_path(&item.href)?;
+            if !path.ancestors().any(|folder| left.contains(folder)) {
+                return None;
+            }
+            let mut title = item.title;
+            let next = crate::xdg::follow_path(&path, pairs, title.as_mut());
+            (next != path && path.symlink_metadata().is_err()).then_some((item.href, next, title))
+        })
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    update(&xbel_path(), |book| {
+        for (uri, path, title) in &moved {
+            if !book.has_item(uri) {
+                continue;
+            }
+            let next = file_uri(path);
+            book.move_item(uri, Some(&next))?;
+            if let Some(title) = title {
+                book.set_title(Some(&next), title);
+            }
+        }
         Ok(())
     })
 }
@@ -196,11 +276,48 @@ mod tests {
         let (book, _) = load(&path).unwrap();
         book.has_application(remote, "Editor").unwrap();
         book.has_group(remote, "notes").unwrap();
+        let written = String::from_utf8(book.to_data().unwrap().to_vec()).unwrap();
+        let kept = parse(&written).unwrap();
+        let kept = kept.iter().find(|item| item.href == remote).unwrap();
         assert_eq!(
-            book.visited_date_time(remote).unwrap().to_unix(),
-            1735689600
+            kept.visited,
+            crate::entry::system_time_from_unix(1735689600)
         );
         book.has_application(&file_uri(&local), APP).unwrap();
+    }
+
+    #[test]
+    fn entries_with_missing_details_are_still_listed() {
+        let items = parse(
+            r#"<xbel version="1.0" xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info">
+            <bookmark href="file:///bare"/>
+            <bookmark href="file:///empty" visited="" modified="never"><title/><info><metadata owner="a"/></info></bookmark>
+            <bookmark/>
+            <bookmark href="file:///full" visited="2026-12-12T13:36:32.403621Z"><title>A &amp; B</title><info><metadata><mime:mime-type type="image/jpeg"/></metadata></info></bookmark>
+            </xbel>"#,
+        )
+        .unwrap();
+        let names: Vec<_> = items.iter().map(|item| item.href.as_str()).collect();
+        assert_eq!(names, ["file:///bare", "file:///empty", "file:///full"]);
+        assert!(
+            items[..2].iter().all(|item| {
+                item.title.is_none() && item.visited.is_none() && item.mime.is_none()
+            })
+        );
+        assert_eq!(items[2].title.as_deref(), Some("A & B"));
+        assert_eq!(items[2].mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(
+            items[2].visited,
+            crate::entry::system_time_from_unix(1797082592)
+        );
+    }
+
+    #[test]
+    fn parse_handles_non_xml_characters_written_by_glib() {
+        let text = "<xbel version=\"1.0\"><bookmark href=\"file:///tmp/a\"><title>\u{fffe}Hi</title></bookmark></xbel>";
+        let items = parse(text).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title.as_deref(), Some("Hi"));
     }
 
     #[test]
@@ -226,10 +343,10 @@ mod tests {
             ],
         );
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].path, extra);
+        assert_eq!(entries[0].path(), extra);
         assert_eq!(entries[0].modified, Some(newer));
-        assert_eq!(entries.iter().filter(|e| e.path == listed).count(), 1,);
-        assert!(entries.iter().any(|e| e.path == file && !e.is_dir()));
+        assert_eq!(entries.iter().filter(|e| e.path() == listed).count(), 1,);
+        assert!(entries.iter().any(|e| e.path() == file && !e.is_dir()));
     }
 
     #[test]
@@ -250,7 +367,7 @@ mod tests {
         let mut entries = Vec::new();
         merge_folders(&mut entries, state.recent_folders());
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].path, dir.path());
+        assert_eq!(entries[0].path(), dir.path());
         assert!(entries[0].is_dir());
         assert!(entries[0].modified.is_some());
     }
@@ -273,5 +390,116 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn parse_and_update_handle_missing_fields_and_arbitrary_bytes() {
+        use tear_pbt::prelude::*;
+
+        const RUNS: usize = 250;
+        const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbel version="1.0" xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks" xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info">
+  <bookmark href="file:///tmp/one" added="2025-01-01T00:00:00Z" modified="2025-01-01T00:00:00Z" visited="2025-01-01T00:00:00Z">
+    <title>One</title>
+    <info>
+      <metadata owner="http://freedesktop.org">
+        <mime:mime-type type="text/plain"/>
+        <bookmark:applications>
+          <bookmark:application name="Editor" exec="&apos;editor %u&apos;" modified="2025-01-01T00:00:00Z" count="1"/>
+        </bookmark:applications>
+      </metadata>
+    </info>
+  </bookmark>
+</xbel>"#;
+
+        let xbel_fields = gens::tuple((
+            gens::bool(),
+            gens::bool(),
+            gens::bool(),
+            gens::bool(),
+            gens::bool(),
+            gens::string().max_len(24),
+            gens::string().max_len(24),
+        ))
+        .map(
+                |(has_href, has_title, has_visited, has_mime, has_apps, title, visited)| {
+                    let href = if has_href {
+                        r#" href="file:///tmp/a""#
+                    } else {
+                        ""
+                    };
+                    let vis = if has_visited {
+                        format!(r#" visited="{}""#, visited.replace(['"', '<', '&'], ""))
+                    } else {
+                        String::new()
+                    };
+                    let title_el = if has_title {
+                        format!(
+                            "<title>{}</title>",
+                            title.replace(['<', '>', '&'], "")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let mime_el = if has_mime {
+                        r#"<mime:mime-type type="text/plain"/>"#
+                    } else {
+                        ""
+                    };
+                    let apps_el = if has_apps {
+                        r#"<bookmark:applications><bookmark:application name="App" exec="app %u" count="1"/></bookmark:applications>"#
+                    } else {
+                        ""
+                    };
+                    format!(
+                        r#"<xbel version="1.0" xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks" xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info"><bookmark{href}{vis}>{title_el}<info><metadata owner="http://freedesktop.org">{mime_el}{apps_el}</metadata></info></bookmark></xbel>"#
+                    )
+                    .into_bytes()
+                },
+            );
+
+        let mutated = gens::tuple((gens::usize_range(0..=SAMPLE.len()), gens::bytes_len(0..=64)))
+            .map(|(at, patch)| {
+                let mut bytes = SAMPLE.as_bytes().to_vec();
+                let at = at.min(bytes.len());
+                bytes.truncate(at);
+                bytes.extend_from_slice(&patch);
+                bytes
+            });
+
+        let input = gens::frequency([
+            (4, xbel_fields),
+            (3, mutated),
+            (3, gens::bytes_len(0..=256)),
+        ]);
+
+        property(input, |_, bytes| {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let _ = parse(text);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("recently-used.xbel");
+            std::fs::write(&path, &bytes).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let target = dir.path().join("added.txt");
+            let outcome = update(&path, |book| {
+                register(book, &target);
+                Ok(())
+            });
+            match outcome {
+                Ok(()) => {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let items = parse(&text).unwrap();
+                    prop_assert!(items.iter().any(|item| item.href == file_uri(&target)));
+                }
+                Err(_) => {
+                    prop_assert_eq!(std::fs::read(&path).unwrap(), before);
+                }
+            }
+        })
+        .id("fuzz-recent-parse-and-update")
+        .runs(RUNS)
+        .failure_dir("none")
+        .check();
     }
 }

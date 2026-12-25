@@ -1,34 +1,47 @@
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use crossbeam_channel::Sender;
 use rune::{
-    Align, Anim, Color, Cx, DropFeedback, El, GrowthSpec, ScrollSpec, Tx, col, el, row, text,
+    Align, Anim, Color, Cx, DropFeedback, El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, row,
+    text,
 };
 use rune_kit::{Kit, Spinner, TextInput};
 use rune_theme_opencode::file_icons;
 
-use tally_core::config::{Config, Density, IconTheme, ViewMode};
-use tally_core::entry::{Entry, EntryKind, SortKey, format_size, format_time};
+use tally_core::config::{Columns, Config, DateFormat, Density, IconTheme, TimeFormat, ViewMode};
+use tally_core::entry::{Entry, GroupKey, Sort, SortKey, format_size, format_time};
+use tally_core::listing::Entries;
 use tally_core::location::Location;
 
 use crate::actions;
 use crate::drag_card::{self, CardStyle};
 use crate::marquee;
-use crate::state::{DropSite, InlineEdit, InlineKind, Pane, Row, SpringTarget, Ui};
+use crate::row_key::RowKey;
+use crate::selection::Selection;
+use crate::state::{DropSite, InlineEdit, InlineKind, Pane, Row, SpringTarget, Ui, stray};
 
+const NEED_WIDTH: f32 = 420.0;
 const ROW_HEIGHT_COMPACT: f32 = 28.0;
 const ROW_HEIGHT_COMFORTABLE: f32 = 36.0;
 const ROW_ICON_PADDING: f32 = 8.0;
 pub(crate) const GROUP_HEADER_HEIGHT: f32 = 32.0;
 const COLUMN_HEADER_HEIGHT: f32 = 28.0;
-const MILLER_MIN_WIDTH: f32 = 180.0;
+pub const MILLER_MIN_WIDTH: f32 = 180.0;
+const MILLER_MAX_WIDTH: f32 = 640.0;
 const NAME_MIN_WIDTH: f32 = 180.0;
+const COLUMN_MIN_WIDTH: f32 = 48.0;
+const LONG_DATE_WIDTH: f32 = 156.0;
+const LOCATION_MIN_WIDTH: f32 = 140.0;
 const NAME_MAX_WIDTH: f32 = 720.0;
 const BANNER_HEIGHT: f32 = 36.0;
 const BANNER_PAD_X: f32 = 12.0;
 const BANNER_ACTION_GAP: f32 = 12.0;
 const NUMERIC_TRAIL: f32 = 16.0;
+const THOUSAND: u64 = 1_000;
+const MILLION: u64 = 1_000_000;
 const COLUMN_PRIORITY: [SortKey; 10] = [
     SortKey::Modified,
     SortKey::Size,
@@ -42,10 +55,14 @@ const COLUMN_PRIORITY: [SortKey; 10] = [
     SortKey::Permissions,
 ];
 const MILLER_SPINNER_SIZE: f32 = 16.0;
+const READING_SPINNER_SIZE: f32 = 18.0;
+const READING_GRACE: f32 = 0.15;
 const MILLER_CHEVRON: f32 = 12.0;
 const ROW_PAD_X: f32 = 8.0;
 pub(crate) const LIST_INSET: f32 = 4.0;
 const ROW_GAP: f32 = 8.0;
+const COLUMN_GRIP: f32 = 12.0;
+const COLUMN_DIVIDER: f32 = 12.0;
 pub(crate) const GRID_PAD: f32 = 16.0;
 pub(crate) const GRID_GAP: f32 = 4.0;
 pub(crate) const GRID_ROW_GAP: f32 = 12.0;
@@ -67,7 +84,26 @@ pub(crate) fn display_scale() -> f32 {
 }
 
 fn label_line_height() -> f32 {
-    let style = rune_theme_opencode::kit(true).ty.text_small;
+    line_height(rune_theme_opencode::kit(true).ty.text_small)
+}
+
+fn caption_line_height() -> f32 {
+    line_height(rune_theme_opencode::kit(true).ty.text_xsmall)
+}
+
+fn grid_captions(pane: &Pane, config: &Config) -> usize {
+    [
+        pane.search.is_some(),
+        config.views.show_size_caption,
+        config.views.show_type_caption,
+        config.views.show_modified_caption,
+    ]
+    .into_iter()
+    .filter(|on| *on)
+    .count()
+}
+
+fn line_height(style: rune::TextStyle) -> f32 {
     if style.line_height > 0.0 {
         style.line_height
     } else {
@@ -101,13 +137,17 @@ pub fn row_height(density: Density, icon: f32) -> f32 {
     snap4(base.max(icon + ROW_ICON_PADDING))
 }
 
-pub fn grid_layout(width: f32, icon: f32) -> GridLayout {
+pub fn grid_layout(width: f32, icon: f32, captions: usize) -> GridLayout {
     let tile_w = snap4((icon + TILE_EXTRA_WIDTH).max(TILE_MIN_WIDTH));
     let available = (width - GRID_PAD * 2.0).max(tile_w);
     let columns = (((available + GRID_GAP) / (tile_w + GRID_GAP)).floor() as usize)
         .clamp(1, GRID_MAX_COLUMNS);
     let cell_w = (available / columns as f32).floor().max(tile_w);
-    let label_h = TILE_LABEL_LINES * label_line_height();
+    let caption_h = match captions {
+        0 => 0.0,
+        lines => TILE_PAD + lines as f32 * caption_line_height(),
+    };
+    let label_h = TILE_LABEL_LINES * label_line_height() + caption_h;
     GridLayout {
         columns,
         tile_w,
@@ -126,6 +166,10 @@ fn wheel_zoom(ev_dy: f32) -> f32 {
 
 fn hoverable(k: &Kit, e: El) -> El {
     k.interactive(e.hover_group().hover_motion(Anim::INSTANT, Anim::INSTANT))
+}
+
+pub(crate) fn no_autoscroll(e: El) -> El {
+    e.on_middle_press(|_: &mut Ui| ())
 }
 
 fn is_drop_target(s: &Ui, pane_id: u64, path: &Path) -> bool {
@@ -150,10 +194,8 @@ fn drag_source(e: El, s: &Ui, k: &Kit, pane_id: u64, path: &Path, whole_selectio
         .on_drag_start(move |s: &mut Ui, _| {
             s.dragging = s
                 .find_pane(pane_id)
-                .map(|pane| drag_paths(pane, &lifted, whole_selection))
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+                .map(|pane| dragged(pane, &lifted, whole_selection))
+                .unwrap_or_default();
             s.tab_drops.dragged_folders = s
                 .find_pane(pane_id)
                 .map(|pane| crate::tabs::dragged_folders(pane, &s.dragging))
@@ -165,12 +207,16 @@ fn drag_source(e: El, s: &Ui, k: &Kit, pane_id: u64, path: &Path, whole_selectio
         })
 }
 
-fn drag_paths(pane: &Pane, path: &Path, whole_selection: bool) -> Vec<PathBuf> {
+fn dragged(pane: &Pane, path: &Path, whole_selection: bool) -> Selection {
     if whole_selection && pane.selection.contains(path) {
-        pane.selection.iter().cloned().collect()
+        pane.selection.clone()
     } else {
-        vec![path.to_path_buf()]
+        std::iter::once(path.to_path_buf()).collect()
     }
+}
+
+fn drag_paths(pane: &Pane, path: &Path, whole_selection: bool) -> Vec<PathBuf> {
+    dragged(pane, path, whole_selection).iter().collect()
 }
 
 fn entry_opacity(s: &Ui, path: &Path) -> f32 {
@@ -209,18 +255,17 @@ fn with_card(
 }
 
 fn find_entry<'a>(pane: &'a Pane, path: &Path) -> Option<&'a Entry> {
-    pane.entries
-        .iter()
-        .chain(pane.miller.iter().flat_map(|column| column.entries.iter()))
-        .find(|e| e.path == path)
+    std::iter::once(&pane.entries)
+        .chain(pane.miller.iter().map(|column| &column.entries))
+        .find_map(|entries| entries.find(path))
 }
 
 fn drag_visual(s: &Ui, pane: &Pane, entry: &Entry) -> drag_card::Visual {
-    if let Some(Some(image)) = pane.thumbnails.get(&entry.path) {
+    if let Some(Some(image)) = pane.thumbnails.get(&entry.path()) {
         return drag_card::Visual::Picture(image.clone());
     }
     if let Some(image) = system_icon(s, entry, drag_card::VISUAL)
-        && image.wait().is_ok()
+        && image.size().is_some()
     {
         return drag_card::Visual::Picture(image);
     }
@@ -232,13 +277,9 @@ fn folder_drop(e: El, pane_id: u64, target: PathBuf) -> El {
     let hover = target.clone();
     let feedback = target.clone();
     e.on_drop_files(move |s: &mut Ui, files, tx| {
-        actions::drop_files(s, pane_id, Some(target.clone()), files, tx.drag_mods())
+        actions::drop_files(s, pane_id, Some(target.clone()), files, tx)
     })
-    .accepts_drag(move |_: &Ui, paths| {
-        !paths
-            .iter()
-            .any(|p| *p == refuse || p.parent() == Some(refuse.as_path()))
-    })
+    .accepts_drag(move |_: &Ui, paths| actions::takes_from(&refuse, paths))
     .on_drop_hover(move |s: &mut Ui, over, tx: &mut Tx| {
         actions::spring_hover(
             s,
@@ -252,14 +293,16 @@ fn folder_drop(e: El, pane_id: u64, target: PathBuf) -> El {
 
 fn background_drop(e: El, pane_id: u64, current: Option<PathBuf>) -> El {
     let feedback = current.clone();
+    let target = current.clone();
     e.on_drop_files(move |s: &mut Ui, files, tx| {
-        actions::drop_files(s, pane_id, None, files, tx.drag_mods())
+        actions::drop_files(s, pane_id, target.clone(), files, tx)
     })
     .accepts_drag(move |_: &Ui, paths| {
         let Some(current) = &current else {
             return true;
         };
-        !paths.iter().all(|p| p.parent() == Some(current.as_path()))
+        !actions::holds_itself(current, paths)
+            && !paths.iter().all(|p| p.parent() == Some(current.as_path()))
     })
     .drop_feedback(move |s: &Ui, info| match &feedback {
         Some(dest) => actions::drop_feedback(s, dest, info),
@@ -301,6 +344,16 @@ fn current_folder(pane: &Pane) -> Option<PathBuf> {
     pane.location.transfer_destination()
 }
 
+fn reading(k: &Kit, size: f32) -> El {
+    col().w_full().center().animated_changes().child(
+        col()
+            .transition(Transition::opacity())
+            .enter_delay(READING_GRACE)
+            .time_scale(1.0 / crate::view::ANIMATION_SPEED)
+            .child(Spinner::new().size(size).build(k)),
+    )
+}
+
 pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     let config = s.services.config();
     let k = crate::view::kit_for(s, cx);
@@ -308,40 +361,44 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
     let Some(pane) = s.find_pane(pane_id) else {
         return el();
     };
-    if pane.view == ViewMode::Miller {
-        return miller(s, cx, pane, &config);
+    if pane.location.is_network() {
+        return crate::nearby::network_page(s, cx, pane_id);
+    }
+    let view = pane.layout();
+    if view == ViewMode::Miller {
+        return crate::view::landing(col(), pane)
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(place_banner(s, pane, k))
+            .child(miller(s, cx, pane, &config).grow(1.0));
     }
     let viewport = cx
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
         .unwrap_or(FALLBACK_VIEWPORT);
-    let columns = if pane.view == ViewMode::List {
-        fitted_columns(&config, viewport[0])
+    let columns = if view == ViewMode::List {
+        fitted_columns(&config, viewport[0], pane.shows_location())
     } else {
         Vec::new()
     };
-    let header = if pane.view == ViewMode::List {
-        let header = list_header(pane, k, &config, &columns);
-        match s.tab().panes.iter().position(|p| p.id == pane_id) {
-            Some(index) => crate::tabs::pane_grip(header, index),
-            None => header,
-        }
+    let header = if view == ViewMode::List {
+        let header = list_header(pane, k, &config, &columns, viewport[0]);
+        crate::tabs::pane_grip(header, pane_id)
     } else {
         el()
     };
-    let body = if pane.view == ViewMode::Grid {
+    let body = if view == ViewMode::Grid {
         grid(s, cx, pane, k, &config, focused, viewport[1])
     } else {
         list(s, pane, k, &config, &columns, focused, viewport)
     };
-    let archive = archive_banner(s, pane, k)
-        .or_else(|| trash_banner(pane, k))
-        .unwrap_or_else(el);
     let draft = draft_inline(s, pane).map_or_else(el, |inline| {
-        if pane.view == ViewMode::Grid {
+        if view == ViewMode::Grid {
             let layout = grid_layout(
                 cx.layout_size(&format!("{}-scroll", pane.scroll_key_for()))
                     .map_or(900.0, |size| size[0]),
                 grid_icon_size(s, &config),
+                grid_captions(pane, &config),
             );
             draft_tile(s, inline, k, grid_icon_size(s, &config), layout)
         } else {
@@ -350,23 +407,47 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
             draft_row(s, inline, k, icon_size, height)
         }
     });
-    col()
+    let area = crate::view::landing(col(), pane)
         .key(format!("browser-{pane_id}"))
         .w_full()
         .h_full()
         .min_h(0.0)
         .fill(k.c.bg_base)
         .on_drop_files(move |s: &mut Ui, files, tx| {
-            actions::drop_files(s, pane_id, None, files, tx.drag_mods())
-        })
-        .child(archive)
+            actions::drop_files(s, pane_id, None, files, tx)
+        });
+    area.child(place_banner(s, pane, k))
         .child(header)
         .child(draft)
         .child(body)
 }
 
-fn fitted_columns(config: &Config, width: f32) -> Vec<SortKey> {
-    let mut available = (width - (ROW_PAD_X + LIST_INSET) * 2.0 - NAME_MIN_WIDTH).max(0.0);
+type Column = (SortKey, f32);
+
+fn long_dates(config: &Config) -> bool {
+    config.views.date_format == DateFormat::Iso && config.views.time_format == TimeFormat::H12
+}
+
+fn least_width(config: &Config, key: SortKey) -> f32 {
+    let dated = matches!(
+        key,
+        SortKey::Modified | SortKey::Accessed | SortKey::Created
+    );
+    if dated && long_dates(config) {
+        LONG_DATE_WIDTH
+    } else {
+        COLUMN_MIN_WIDTH
+    }
+}
+
+fn fitted_columns(config: &Config, width: f32, located: bool) -> Vec<Column> {
+    let usual = Columns::default();
+    let place = if located {
+        LOCATION_MIN_WIDTH + ROW_GAP
+    } else {
+        0.0
+    };
+    let mut available = (width - (ROW_PAD_X + LIST_INSET) * 2.0 - NAME_MIN_WIDTH - place).max(0.0);
     let visible: Vec<SortKey> = config
         .columns
         .visible_columns()
@@ -380,22 +461,23 @@ fn fitted_columns(config: &Config, width: f32) -> Vec<SortKey> {
             .position(|p| p == key)
             .unwrap_or(COLUMN_PRIORITY.len())
     });
-    let mut kept = Vec::new();
+    let mut kept: Vec<Column> = Vec::new();
     for key in ranked {
-        let column = config.columns.width(key).max(48.0) + ROW_GAP;
-        if column > available {
-            continue;
+        let least = least_width(config, key);
+        let fitting = [config.columns.width(key), usual.width(key)]
+            .map(|width| width.max(least))
+            .into_iter()
+            .find(|width| width + ROW_GAP <= available);
+        if let Some(width) = fitting {
+            available -= width + ROW_GAP;
+            kept.push((key, width));
         }
-        available -= column;
-        kept.push(key);
     }
-    visible
-        .into_iter()
-        .filter(|key| kept.contains(key))
-        .collect()
+    kept.sort_by_key(|(key, _)| visible.iter().position(|shown| shown == key));
+    kept
 }
 
-fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey]) -> El {
+fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[Column], room: f32) -> El {
     let mut header = row()
         .key("list-header")
         .w_full()
@@ -405,19 +487,30 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey]) -> El
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .fill(k.c.bg_base);
-    let name = header_cell(
-        pane.id,
-        "Name",
-        SortKey::Name,
-        pane.sort.key,
-        pane.sort.descending,
-        k,
-        true,
+    let name = header_cell(pane.id, "Name", SortKey::Name, pane.sorting(), k, true);
+    let located = pane.shows_location();
+    let spare = columns.iter().fold(
+        room - (ROW_PAD_X + LIST_INSET) * 2.0,
+        |spare, (_, width)| spare - width - ROW_GAP,
     );
-    let located = shows_location(pane);
+    let least_name = NAME_MIN_WIDTH
+        + if located {
+            LOCATION_MIN_WIDTH + ROW_GAP
+        } else {
+            0.0
+        };
+    let flexes = move |spare: f32| {
+        let name = if located {
+            (spare - ROW_GAP) / 2.0
+        } else {
+            spare
+        };
+        name < NAME_MAX_WIDTH
+    };
     header = header.child(name.key("name").max_w(NAME_MAX_WIDTH));
-    for key in columns.iter().copied() {
-        let width = config.columns.width(key).max(48.0);
+    for (key, width) in columns.iter().copied() {
+        let least = least_width(config, key);
+        let most = (width + spare - least_name).max(least);
         let cell = el()
             .key(format!("column-{key:?}"))
             .w(width)
@@ -426,57 +519,60 @@ fn list_header(pane: &Pane, k: &Kit, config: &Config, columns: &[SortKey]) -> El
                 pane.id,
                 column_label(pane, key),
                 key,
-                pane.sort.key,
-                pane.sort.descending,
+                pane.sorting(),
                 k,
                 false,
             )))
             .child(
-                el().absolute(width - 3.0, 0.0)
-                    .w(6.0)
-                    .h_full()
-                    .cursor(rune::Cursor::ResizeEw)
-                    .on_drag(move |s: &mut Ui, drag, _| match drag.phase {
-                        rune::Phase::Down => drag.data = width,
-                        rune::Phase::Move => {
-                            let next = (drag.data + drag.dx).clamp(64.0, 2048.0);
-                            s.services
-                                .update_config_silent(move |c| c.columns.set_width(key, next));
-                        }
-                        rune::Phase::Up => s.services.save_config(),
-                    }),
+                el().absolute(
+                    if flexes(spare) { 0.0 } else { width + ROW_GAP }
+                        - (COLUMN_GRIP + ROW_GAP) / 2.0,
+                    0.0,
+                )
+                .key("column-grip")
+                .w(COLUMN_GRIP)
+                .h_full()
+                .center()
+                .child(el().size(1.0, COLUMN_DIVIDER).fill(k.c.border_base))
+                .cursor(rune::Cursor::ResizeEw)
+                .on_drag(move |s: &mut Ui, drag, _| match drag.phase {
+                    rune::Phase::Down => drag.data = width,
+                    rune::Phase::Move => {
+                        let pull = match (flexes(spare + width - drag.data), located) {
+                            (true, true) => -2.0,
+                            (true, false) => -1.0,
+                            (false, _) => 1.0,
+                        };
+                        let next = (drag.data + drag.dx * pull).clamp(least, most);
+                        s.services
+                            .update_config_silent(move |c| c.columns.set_width(key, next));
+                    }
+                    rune::Phase::Up => s.services.save_config(),
+                }),
             );
         header = header.child(cell);
     }
     if located {
         header = header.child(
-            row()
-                .key("location")
-                .grow(1.0)
-                .min_w(140.0)
-                .h_full()
-                .items_center()
-                .child(
-                    text(if pane.location.is_trash() {
-                        "Original Location"
-                    } else {
-                        "Location"
-                    })
-                    .font(k.ty.text_xsmall_medium)
-                    .color(k.c.text_muted),
-                ),
+            header_cell(
+                pane.id,
+                column_label(pane, SortKey::Location),
+                SortKey::Location,
+                pane.sorting(),
+                k,
+                true,
+            )
+            .key("location")
+            .min_w(LOCATION_MIN_WIDTH),
         );
     }
     header
 }
 
-fn shows_location(pane: &Pane) -> bool {
-    pane.search.is_some() || pane.location.is_recent() || pane.location.is_trash()
-}
-
-fn column_label(pane: &Pane, key: SortKey) -> &'static str {
+pub fn column_label(pane: &Pane, key: SortKey) -> &'static str {
     match key {
         SortKey::Modified if pane.location.is_trash() => "Deleted",
+        SortKey::Location if pane.location.is_trash() => "Original Location",
         _ => key.label(),
     }
 }
@@ -485,12 +581,12 @@ fn header_cell(
     pane_id: u64,
     label: &str,
     key: SortKey,
-    current: SortKey,
-    descending: bool,
+    sort: Option<Sort>,
     k: &Kit,
     grow: bool,
 ) -> El {
-    let active = key == current;
+    let sort = sort.filter(|sort| sort.key == key);
+    let active = sort.is_some();
     let mut cell = row()
         .h_full()
         .items_center()
@@ -509,9 +605,9 @@ fn header_cell(
                     k.c.text_muted
                 }),
         );
-    if active {
+    if let Some(sort) = sort {
         cell = cell.child(
-            text(if descending { "↓" } else { "↑" })
+            text(if sort.descending { "↓" } else { "↑" })
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted),
         );
@@ -526,76 +622,69 @@ fn header_cell(
     }
 }
 
-fn list_row_key(path: &Path) -> String {
-    format!("e{}", path.to_string_lossy())
+fn list_row_key(pane: Option<&Pane>, row: usize) -> RowKey {
+    let place = pane.and_then(|pane| match pane.shown.rows.get(row)? {
+        Row::Group(_) => Some(RowKey::indexed('g', row)),
+        Row::Entry(index) => pane
+            .entries
+            .keys()
+            .get(*index)
+            .map(|key| RowKey::entry(*key)),
+    });
+    place.unwrap_or_else(|| RowKey::indexed('x', row))
 }
 
-fn grid_row_key(row_index: usize, first: &Path) -> String {
-    format!("gr{row_index}-{}", first.to_string_lossy())
+fn cursor_index(pane: &Pane) -> Option<usize> {
+    pane.entries.position(pane.cursor.as_ref()?)
 }
 
-fn grid_selected_key(pane: &Pane, columns: usize, grouped: Option<&[GridRow]>) -> Option<String> {
-    let cursor = pane.cursor.as_ref()?;
-    let Some(grouped) = grouped else {
-        let index = pane
-            .order
-            .iter()
-            .position(|i| pane.entries.get(*i).is_some_and(|e| &e.path == cursor))?;
-        let row_index = index / columns;
-        let first = pane
-            .order
-            .get(row_index * columns)
-            .and_then(|i| pane.entries.get(*i))?;
-        return Some(grid_row_key(row_index, &first.path));
-    };
-    let index = pane.entries.iter().position(|e| &e.path == cursor)?;
-    for (row_index, row) in grouped.iter().enumerate() {
-        if let GridRow::Tiles(items) = row
-            && items.contains(&index)
-        {
-            return Some(format!(
-                "gt{row_index}-{}",
-                items.first().copied().unwrap_or(0)
-            ));
-        }
+fn want(pane: &Pane, index: usize) {
+    want_from(pane.wanted.as_ref(), &pane.entries, index)
+}
+
+fn want_from(wanted: Option<&Sender<u32>>, entries: &Entries, index: usize) {
+    if let Some(wanted) = wanted
+        && let Some(entry) = entries.get(index)
+        && !(entry.has_details() && entry.has_mime())
+    {
+        let _ = wanted.try_send(index as u32);
     }
-    None
 }
 
-fn miller_selected_key(pane: &Pane, column_index: usize) -> Option<String> {
-    let cursor = pane.cursor.as_ref()?;
-    let index = pane
-        .order
-        .iter()
-        .position(|i| pane.entries.get(*i).is_some_and(|e| &e.path == cursor))?;
-    Some(format!("miller-{}-{column_index}-{index}", pane.id))
+fn miller_row_key(pane: Option<&Pane>, column: usize, active: bool, row: usize) -> RowKey {
+    let place = pane.and_then(|pane| {
+        let index = miller_index(pane, column, active, row)?;
+        let entries = if active {
+            &pane.entries
+        } else {
+            &pane.miller.get(column)?.entries
+        };
+        entries.keys().get(index).map(|key| RowKey::entry(*key))
+    });
+    place.unwrap_or_else(|| RowKey::indexed('x', row))
 }
 
 fn list(
     s: &Ui,
     pane: &Pane,
-    k: &Kit,
-    config: &Config,
-    columns: &[SortKey],
+    k: &'static Kit,
+    config: &Arc<Config>,
+    columns: &[Column],
     focused: bool,
     viewport: [f32; 2],
 ) -> El {
-    if pane.loading && pane.rows.is_empty() {
-        return col().w_full().h_full().center().child(
-            Spinner::new()
-                .size(18.0)
-                .build(k)
-                .time_scale(1.0 / crate::view::ANIMATION_SPEED),
-        );
+    if pane.opening() {
+        return reading(k, READING_SPINNER_SIZE).h_full();
     }
-    let count = pane.rows.len();
+    let count = pane.shown.rows.len();
+    let version = pane.shown.stamp();
     let icon_size = config.list_icon_size();
     let height = row_height(config.views.density, icon_size);
+    pane.show_lines(viewport[1], height);
     let key_prefix = pane.id;
-    let kit = k.clone();
     let cfg = config.clone();
     let cols = columns.to_vec();
-    let selected_key = pane.cursor.as_deref().map(list_row_key);
+    let selected_key = cursor_index(pane).map(|i| RowKey::entry(pane.entries.keys()[i]));
     let reveal = s.marquee.as_ref().is_none_or(|m| !m.active_in(pane.id));
     let rows = col()
         .key(format!("{}-rows", pane.scroll_key_for()))
@@ -606,40 +695,31 @@ fn list(
         .px(LIST_INSET)
         .py(LIST_INSET)
         .growth(GrowthSpec::default())
-        .virtual_rows(
+        .virtual_rows_key_with(
             count,
             height,
-            move |s: &Ui, i| {
-                let pane = s.find_pane(key_prefix);
-                match pane.and_then(|p| p.rows.get(i)) {
-                    Some(Row::Group(label)) => format!("g{i}-{label}").into(),
-                    Some(Row::Entry(index)) => pane
-                        .and_then(|p| p.entries.get(*index))
-                        .map(|e| list_row_key(&e.path))
-                        .unwrap_or_else(|| format!("x{i}"))
-                        .into(),
-                    None => format!("x{i}").into(),
-                }
+            move |s: &Ui, i, emit| {
+                emit(list_row_key(s.find_pane(key_prefix), i).as_str());
             },
             move |s: &Ui, i| {
-                let pane = s.find_pane(key_prefix).expect("pane");
-                match pane.rows.get(i) {
-                    Some(Row::Group(label)) => group_header(label, &kit),
+                let Some(pane) = s.find_pane(key_prefix) else {
+                    return el();
+                };
+                match pane.shown.rows.get(i) {
+                    Some(Row::Group(label)) => group_header(label, k),
                     Some(Row::Entry(index)) => {
                         let joined = |j: Option<usize>| {
-                            j.and_then(|j| pane.rows.get(j))
+                            j.and_then(|j| pane.shown.rows.get(j))
                                 .is_some_and(|row| match row {
-                                    Row::Entry(other) => {
-                                        pane.selection.contains(&pane.entries[*other].path)
-                                    }
+                                    Row::Entry(other) => pane.is_selected(*other),
                                     Row::Group(_) => false,
                                 })
                         };
                         list_row(
                             s,
                             pane,
-                            &pane.entries[*index],
-                            &kit,
+                            *index,
+                            k,
                             &cfg,
                             &cols,
                             icon_size,
@@ -652,16 +732,18 @@ fn list(
                 }
             },
         )
+        .virtual_rows_version(version)
         .virtual_row_heights(move |s: &Ui, i| {
-            match s.find_pane(key_prefix).and_then(|p| p.rows.get(i)) {
+            match s.find_pane(key_prefix).and_then(|p| p.shown.rows.get(i)) {
                 Some(Row::Group(_)) => GROUP_HEADER_HEIGHT,
                 _ => height,
             }
         })
+        .virtual_row_heights_version((version, height.to_bits()))
         .reveal_selected(reveal)
-        .virtual_selected_row(selected_key.as_deref());
-    if pane.rows.is_empty() && !pane.loading {
-        return pane_scroll(pane).child(empty_state(pane, k));
+        .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
+    if pane.shown.rows.is_empty() && !pane.loading {
+        return pane_scroll(pane).child(empty_state(s, pane, k));
     }
     marquee::attach(
         pane_scroll(pane),
@@ -697,17 +779,19 @@ fn group_header(label: &str, k: &Kit) -> El {
 fn list_row(
     s: &Ui,
     pane: &Pane,
-    entry: &Entry,
+    index: usize,
     k: &Kit,
     config: &Config,
-    columns: &[SortKey],
+    columns: &[Column],
     icon_size: f32,
     height: f32,
     focused: bool,
     joined: [bool; 2],
 ) -> El {
-    let path = entry.path.clone();
-    let selected = pane.selection.contains(&path);
+    let entry = &pane.entries[index];
+    want(pane, index);
+    let path = entry.path();
+    let selected = pane.is_selected(index);
     let pane_id = pane.id;
     let dropping = entry.is_dir_like() && is_drop_target(s, pane_id, &path);
     let press = {
@@ -716,7 +800,7 @@ fn list_row(
     };
     let open = {
         let path = path.clone();
-        move |s: &mut Ui, tx: &mut Tx| actions::open_entry(s, path.clone(), tx.mods())
+        move |s: &mut Ui, tx: &mut Tx| actions::double_click_entry(s, path.clone(), tx.mods())
     };
     let context = context_handler(pane_id, path.clone());
     let mut r = hoverable(
@@ -741,8 +825,8 @@ fn list_row(
     } else {
         Color::TRANSPARENT
     })
-    .on_press_tx(press)
-    .on_double_press_tx(open)
+    .on_press(press)
+    .on_double_press(open)
     .on_secondary_press(context);
     if selected && !dropping && joined.contains(&true) {
         let [top, bottom] = joined.map(|j| if j { 0.0 } else { k.radius.md });
@@ -758,11 +842,12 @@ fn list_row(
         r = folder_drop(r, pane_id, path.clone());
     }
     if entry.is_dir_like()
+        && !pane.location.is_archive()
         && !pane.folder_sizes.contains_key(&path)
         && config.views.calculate_folder_sizes
     {
         s.services
-            .request_folder_size(s.id, path.clone(), config.views.folder_size_limit);
+            .request_folder_size(s.id, pane_id, path.clone(), config.views.folder_size_limit);
     }
     let item = row()
         .key(format!("{}-item", path.to_string_lossy()))
@@ -772,22 +857,24 @@ fn list_row(
         .cursor(rune::Cursor::Default)
         .child(entry_visual(s, pane, entry, k, config, icon_size, false));
     let item = match renaming(s, pane_id, &path) {
-        Some(inline) => item
-            .grow(1.0)
-            .child(inline_input(inline, k, height - ROW_INPUT_INSET * 2.0).grow(1.0)),
+        Some(inline) => item.grow(1.0).child(
+            inline_input(inline, k, height - ROW_INPUT_INSET * 2.0)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        ),
         None => item.child(name_text(entry, k, config).shrink()),
     };
-    let located = shows_location(pane);
+    let located = pane.shows_location();
     let name_cell = row()
         .key("name")
         .grow(1.0)
         .min_w(120.0)
         .max_w(NAME_MAX_WIDTH)
         .items_center()
-        .child(item);
+        .child(no_autoscroll(item));
     r = r.child(name_cell);
-    for key in columns.iter().copied() {
-        let width = config.columns.width(key).max(48.0);
+    for (key, width) in columns.iter().copied() {
         r = r.child(
             row()
                 .key(format!("column-{key:?}"))
@@ -818,9 +905,7 @@ fn list_row(
     }
     if located {
         let parent = entry
-            .real_path
-            .as_ref()
-            .unwrap_or(&entry.path)
+            .place()
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default();
@@ -828,7 +913,7 @@ fn list_row(
             row()
                 .key("location")
                 .grow(1.0)
-                .min_w(140.0)
+                .min_w(LOCATION_MIN_WIDTH)
                 .pr(ROW_PAD_X)
                 .items_center()
                 .child(
@@ -851,37 +936,37 @@ fn renaming<'a>(s: &'a Ui, pane_id: u64, path: &Path) -> Option<&'a InlineEdit> 
 fn inline_input(inline: &InlineEdit, k: &Kit, height: f32) -> El {
     TextInput::new(&inline.edit)
         .width(None)
+        .label("Name")
         .height(height)
         .autofocus()
         .on_edit(|s: &mut Ui| match &mut s.inline_edit {
             Some(inline) => &mut inline.edit,
-            None => &mut s.inline_scratch,
+            None => stray(&mut s.stray),
         })
-        .on_submit(|s: &mut Ui, _| actions::commit_inline_edit(s))
+        .on_submit(|s: &mut Ui, _| actions::submit_inline_edit(s))
         .on_focus_change(|s: &mut Ui, focused, _| {
-            if !focused {
+            if !focused && s.field_menu.is_none() {
                 actions::commit_inline_edit(s);
             }
         })
-        .on_key(|s: &mut Ui, ev, _| {
+        .on_key(|s: &mut Ui, ev, tx| {
             if matches!(&ev.key, rune::Key::Escape) {
                 actions::cancel_inline_edit(s);
+                crate::keys::back_to_pane(s, tx);
                 true
             } else {
                 false
             }
         })
         .build(k)
+        .key("inline-name")
+        .focus_return(crate::state::pane_focus_key(inline.pane))
 }
 
 fn draft_entry(inline: &InlineEdit) -> Entry {
-    let mut entry = Entry::from_path("/", false);
-    entry.name = inline.edit.text.clone();
-    entry.kind = if matches!(inline.kind, InlineKind::NewFile) {
-        EntryKind::File
-    } else {
-        EntryKind::Dir
-    };
+    let folder = !matches!(inline.kind, InlineKind::NewFile);
+    let mut entry = Entry::from_archive(Path::new("/"), &[], String::new(), folder, 0, None, 0);
+    entry.rename(inline.edit.text.as_ref());
     entry
 }
 
@@ -925,7 +1010,7 @@ fn name_text(entry: &Entry, k: &Kit, config: &Config) -> El {
     let mut t = text(entry.name.clone())
         .font(k.ty.ui_compact)
         .color(k.c.text_base)
-        .help_when_truncated(entry.name.clone());
+        .help_when_truncated(crate::view::wrappable(&entry.name));
     t = match config.views.filename_truncation {
         tally_core::config::FilenameTruncation::Middle => t.truncate_middle(),
         tally_core::config::FilenameTruncation::End => t.truncate(),
@@ -943,6 +1028,12 @@ fn pane_scroll(pane: &Pane) -> El {
             .min_h(0.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
+            })
+            .scroll_anchor_off_top()
+            .scroll_margin(if pane.group == GroupKey::None {
+                0.0
+            } else {
+                GROUP_HEADER_HEIGHT
             })
             .on_press(move |s: &mut Ui| {
                 s.focus_pane_id(id);
@@ -974,7 +1065,7 @@ fn tile_row(layout: GridLayout) -> El {
 
 fn tile_cell(layout: GridLayout, entry: &Entry, tile: El) -> El {
     row()
-        .key(format!("cell-{}", entry.path.to_string_lossy()))
+        .key(format!("cell-{}", entry.path().to_string_lossy()))
         .size(layout.cell_w, layout.tile_h)
         .justify_center()
         .items_start()
@@ -985,78 +1076,98 @@ fn grid(
     s: &Ui,
     cx: &mut Cx<Ui>,
     pane: &Pane,
-    k: &Kit,
-    config: &Config,
+    k: &'static Kit,
+    config: &Arc<Config>,
     focused: bool,
     viewport_h: f32,
 ) -> El {
-    if pane.loading && pane.entries.is_empty() {
-        return col().w_full().h_full().center().child(
-            Spinner::new()
-                .size(18.0)
-                .build(k)
-                .time_scale(1.0 / crate::view::ANIMATION_SPEED),
-        );
+    if pane.opening() {
+        return reading(k, READING_SPINNER_SIZE).h_full();
     }
     let width = cx
         .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
         .map_or(900.0, |s| s[0]);
-    let layout = grid_layout(width, grid_icon_size(s, config));
+    let layout = grid_layout(
+        width,
+        grid_icon_size(s, config),
+        grid_captions(pane, config),
+    );
+    pane.grid_columns
+        .store(layout.columns, std::sync::atomic::Ordering::Relaxed);
     let columns = layout.columns;
-    if pane.group != tally_core::entry::GroupKey::None {
-        return grid_grouped(s, pane, k, config, layout, focused, viewport_h);
-    }
-    let count = pane.order.len();
-    let row_count = count.div_ceil(columns);
+    let grid_rows = Arc::new(GridRows::new(pane, columns));
+    let grouped = pane.shown.headers() > 0;
+    let row_height = layout.tile_h + GRID_ROW_GAP;
+    pane.show_lines(viewport_h, row_height);
+    let version = (pane.shown.stamp(), columns);
     let key_prefix = pane.id;
-    let kit = k.clone();
     let cfg = config.clone();
-    let selected_key = grid_selected_key(pane, columns, None);
+    let source = grid_rows.clone();
+    let source_key = grid_rows.clone();
+    let heights = grid_rows.clone();
+    let selected_key = cursor_index(pane)
+        .and_then(|i| pane.shown.row_of(i))
+        .and_then(|row| grid_row_key(pane, &grid_rows, grid_rows.holding(row)?));
     let reveal = s.marquee.as_ref().is_none_or(|m| !m.active_in(pane.id));
+    let pad = if grouped { 0.0 } else { GRID_PAD };
     let rows = col()
         .key(format!("{}-grid-rows", pane.scroll_key_for()))
         .role("listbox")
         .label(pane.location.title())
         .multiselectable(true)
         .w_full()
-        .pt(GRID_PAD)
-        .pb(GRID_PAD)
+        .pt(pad)
+        .pb(pad)
         .growth(GrowthSpec::default())
-        .virtual_rows(
-            row_count,
-            layout.tile_h + GRID_ROW_GAP,
-            move |s: &Ui, row_index| {
-                let pane = s.find_pane(key_prefix);
-                let first = pane
-                    .and_then(|p| {
-                        p.order
-                            .get(row_index * columns)
-                            .and_then(|i| p.entries.get(*i))
-                    })
-                    .map(|e| grid_row_key(row_index, &e.path))
-                    .unwrap_or_else(|| format!("x{row_index}"));
-                first.into()
+        .virtual_rows_key_with(
+            grid_rows.count,
+            row_height,
+            move |s: &Ui, index, emit| {
+                let key = s
+                    .find_pane(key_prefix)
+                    .and_then(|pane| grid_row_key(pane, &source_key, index))
+                    .unwrap_or_else(|| RowKey::indexed('x', index));
+                emit(key.as_str());
             },
-            move |s: &Ui, row_index| {
-                let pane = s.find_pane(key_prefix).expect("pane");
-                let mut r = tile_row(layout);
-                for col_index in 0..columns {
-                    let index = row_index * columns + col_index;
-                    if let Some(entry) = pane.order.get(index).and_then(|i| pane.entries.get(*i)) {
-                        r = r.child(tile_cell(
-                            layout,
-                            entry,
-                            grid_tile(s, pane, entry, &kit, &cfg, layout, focused),
-                        ));
+            move |s: &Ui, index| {
+                let Some(pane) = s.find_pane(key_prefix) else {
+                    return el();
+                };
+                match source.get(index) {
+                    Some(GridRow::Group(header)) => match &pane.shown.rows[header] {
+                        Row::Group(label) => {
+                            row().w_full().px(GRID_PAD).child(group_header(label, k))
+                        }
+                        Row::Entry(_) => el(),
+                    },
+                    Some(GridRow::Tiles(tiles)) => {
+                        let mut r = tile_row(layout);
+                        for row in &pane.shown.rows[tiles] {
+                            if let Row::Entry(i) = row {
+                                r = r.child(tile_cell(
+                                    layout,
+                                    &pane.entries[*i],
+                                    grid_tile(s, pane, *i, k, &cfg, layout, focused),
+                                ));
+                            }
+                        }
+                        r
                     }
+                    None => el(),
                 }
-                r
             },
         )
+        .virtual_rows_version(version)
+        .virtual_row_heights(move |_s: &Ui, index| match heights.get(index) {
+            Some(GridRow::Group(_)) => GROUP_HEADER_HEIGHT,
+            Some(GridRow::Tiles(_)) => row_height,
+            None => 0.0,
+        })
+        .virtual_row_heights_version((version, row_height.to_bits()))
         .reveal_selected(reveal)
-        .virtual_selected_row(selected_key.as_deref());
-    if count == 0 && !pane.loading {
-        return pane_scroll(pane).child(empty_state(pane, k));
+        .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
+    if pane.shown.rows.is_empty() && !pane.loading {
+        return pane_scroll(pane).child(empty_state(s, pane, k));
     }
     marquee::attach(
         pane_scroll(pane),
@@ -1077,25 +1188,28 @@ fn grid_icon_size(s: &Ui, config: &Config) -> f32 {
 fn grid_tile(
     s: &Ui,
     pane: &Pane,
-    entry: &Entry,
+    index: usize,
     k: &Kit,
     config: &Config,
     layout: GridLayout,
     focused: bool,
 ) -> El {
-    let path = entry.path.clone();
-    let selected = pane.selection.contains(&path);
+    let entry = &pane.entries[index];
+    want(pane, index);
+    let path = entry.path();
+    let selected = pane.is_selected(index);
     let pane_id = pane.id;
     let icon_size = grid_icon_size(s, config);
     let dropping = entry.is_dir_like() && is_drop_target(s, pane_id, &path);
     if entry.is_dir_like()
+        && !pane.location.is_archive()
         && !pane.folder_sizes.contains_key(&path)
         && config.views.calculate_folder_sizes
     {
         s.services
-            .request_folder_size(s.id, path.clone(), config.views.folder_size_limit);
+            .request_folder_size(s.id, pane_id, path.clone(), config.views.folder_size_limit);
     }
-    let mut tile = hoverable(
+    let mut tile = no_autoscroll(hoverable(
         k,
         col()
             .key(format!("tile-{}", path.to_string_lossy()))
@@ -1108,7 +1222,7 @@ fn grid_tile(
             .gap(TILE_PAD)
             .items_center()
             .radius(k.radius.md),
-    )
+    ))
     .fill(if dropping {
         crate::shade::drop_target(k)
     } else if selected {
@@ -1117,13 +1231,13 @@ fn grid_tile(
         Color::TRANSPARENT
     })
     .cursor(rune::Cursor::Default)
-    .on_press_tx({
+    .on_press({
         let path = path.clone();
         move |s: &mut Ui, tx: &mut Tx| actions::click_entry(s, pane_id, path.clone(), tx.mods())
     })
-    .on_double_press_tx({
+    .on_double_press({
         let path = path.clone();
-        move |s: &mut Ui, tx: &mut Tx| actions::open_entry(s, path.clone(), tx.mods())
+        move |s: &mut Ui, tx: &mut Tx| actions::double_click_entry(s, path.clone(), tx.mods())
     })
     .on_secondary_press(context_handler(pane_id, path.clone()));
     tile = drag_source(tile, s, k, pane_id, &path, true);
@@ -1142,7 +1256,8 @@ fn grid_tile(
         .align(Align::Center)
         .w_full()
         .max_lines(2)
-        .help_when_truncated(entry.name.clone());
+        .wrap_anywhere()
+        .help_when_truncated(crate::view::wrappable(&entry.name));
     label = match config.views.filename_truncation {
         tally_core::config::FilenameTruncation::Middle => label.elide_middle(),
         tally_core::config::FilenameTruncation::End => label,
@@ -1151,50 +1266,56 @@ fn grid_tile(
         Some(inline) => tile.child(inline_input(inline, k, TILE_INPUT_HEIGHT)),
         None => tile.child(label),
     };
+    let mut captions = Vec::new();
     if pane.search.is_some() {
-        let parent = entry
-            .path
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        tile = tile.child(
-            text(parent)
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .center()
-                .truncate_middle(),
+        captions.push(
+            entry
+                .path()
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
         );
     }
-    let mut captions = Vec::new();
-    if config.views.show_size_caption && !entry.is_dir_like() {
-        captions.push(format_size(entry.size));
+    if config.views.show_size_caption {
+        captions.push(detail_value(entry, SortKey::Size));
     }
     if config.views.show_type_caption {
-        captions.push(entry.type_label());
+        captions.extend(entry.known_type_label());
     }
-    if config.views.show_modified_caption {
-        captions.push(format_time(
+    if config.views.show_modified_caption && entry.has_details() {
+        let when = format_time(
             entry.modified,
             config.views.date_format,
             config.views.time_format,
-        ));
+        );
+        captions.push(match when.split_once(' ') {
+            Some((day, _)) if long_dates(config) => day.to_owned(),
+            _ => when,
+        });
     }
     if !captions.is_empty() {
-        tile = tile.child(
-            text(captions.join(" · "))
+        tile = tile.child(col().w_full().children(captions.into_iter().map(|caption| {
+            text(caption)
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
-                .center()
-                .truncate(),
-        );
+                .align(Align::Center)
+                .w_full()
+                .truncate_middle()
+        })));
     }
     tile
 }
 
 static USER_DIRS: OnceLock<tally_core::xdg::UserDirs> = OnceLock::new();
 
+pub fn learn_user_dirs() {
+    USER_DIRS.get_or_init(tally_core::xdg::UserDirs::load);
+}
+
 fn special_folder_icons(path: &Path) -> &'static [&'static str] {
-    let dirs = USER_DIRS.get_or_init(tally_core::xdg::UserDirs::load);
+    let Some(dirs) = USER_DIRS.get() else {
+        return &[];
+    };
     if path == dirs.home {
         return &["user-home", "folder-home"];
     }
@@ -1215,28 +1336,23 @@ fn special_folder_icons(path: &Path) -> &'static [&'static str] {
         &["folder-publicshare"]
     } else if matches(&dirs.templates) {
         &["folder-templates"]
+    } else if matches(&dirs.projects) {
+        &["folder-projects"]
     } else {
         &[]
     }
 }
 
-fn system_icon_names(entry: &Entry) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    if entry.is_dir_like() {
-        names.extend(
-            special_folder_icons(&entry.path)
-                .iter()
-                .map(|n| (*n).to_owned()),
-        );
-        names.push("folder".into());
-        names.push("inode-directory".into());
-        return names;
-    }
-    if let Some(mime) = entry.mime.as_deref().filter(|m| !m.is_empty()) {
-        return tally_core::xdg::mime_icons(mime);
-    }
-    names.push("text-x-generic".into());
-    names
+fn folder_icon_names(path: &Path) -> Vec<&'static str> {
+    special_folder_icons(path)
+        .iter()
+        .copied()
+        .chain(["folder", "inode-directory"])
+        .collect()
+}
+
+fn generic_icon_names() -> Vec<&'static str> {
+    vec!["text-x-generic"]
 }
 
 fn entry_visual(
@@ -1248,11 +1364,11 @@ fn entry_visual(
     size: f32,
     tile: bool,
 ) -> El {
-    let thumb = pane.thumbnails.get(&entry.path).and_then(|i| i.as_ref());
-    if !pane.thumbnails.contains_key(&entry.path) && !entry.is_dir_like() {
+    let thumb = pane.thumbnails.get(&entry.path()).and_then(|i| i.as_ref());
+    if entry.has_details() && !entry.is_dir_like() && !pane.thumbnails.contains_key(&entry.path()) {
         s.services.request_thumbnail(
             s.id,
-            entry.path.clone(),
+            entry.path(),
             false,
             &config.thumbnails,
             (entry.size, entry.modified),
@@ -1280,16 +1396,13 @@ fn entry_visual(
         return visual;
     }
     let (names, icon): (&[&str], &'static rune::Icon) = if entry.is_symlink() {
-        (&["emblem-symbolic-link"], &crate::lucide::LINK)
+        (&[], &crate::lucide::LINK)
     } else if entry.is_dir()
         && s.drives
             .iter()
-            .any(|d| d.mountpoint.as_ref() == Some(&entry.path))
+            .any(|d| d.mountpoint.as_ref() == Some(&entry.path()))
     {
-        (
-            &["drive-harddisk-symbolic", "drive-harddisk"],
-            &crate::lucide::HARD_DRIVE,
-        )
+        (&["drive-harddisk-symbolic"], &crate::lucide::HARD_DRIVE)
     } else {
         return visual;
     };
@@ -1309,8 +1422,15 @@ fn system_icon(s: &Ui, entry: &Entry, side: f32) -> Option<rune::Image> {
     if s.services.config().appearance.icon_theme != IconTheme::System {
         return None;
     }
-    let names = system_icon_names(entry);
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let known = entry
+        .known_mime()
+        .filter(|mime| !entry.is_dir_like() && !mime.is_empty())
+        .and_then(tally_core::xdg::known_mime_icons);
+    let refs = match &known {
+        Some(names) => names.iter().map(String::as_str).collect(),
+        None if entry.is_dir_like() => folder_icon_names(&entry.path()),
+        None => generic_icon_names(),
+    };
     let image = s
         .services
         .images()
@@ -1331,6 +1451,18 @@ pub(crate) fn theme_image(s: &Ui, names: &[&str], size: f32) -> Option<rune::Ima
     (!image.is_not_found()).then_some(image)
 }
 
+pub(crate) fn folder_icon(s: &Ui, path: &Path, size: f32) -> El {
+    match theme_image(s, &folder_icon_names(path), size) {
+        Some(image) => el()
+            .size(size, size)
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+        None => rune::icon(
+            file_icons::folder(&crate::diagnostics::shown_name(path), false),
+            size,
+        ),
+    }
+}
+
 pub(crate) fn theme_glyph(
     s: &Ui,
     names: &[&str],
@@ -1338,19 +1470,13 @@ pub(crate) fn theme_glyph(
     size: f32,
     color: Color,
 ) -> El {
-    if s.services.config().appearance.icon_theme == IconTheme::System {
-        let image = s
-            .services
-            .images()
-            .themed_icon(names, None, size, display_scale());
-        if !image.is_not_found() {
-            return el()
-                .size(size, size)
-                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
-                .pixels_tint(color);
-        }
+    match theme_image(s, names, size) {
+        Some(image) => el()
+            .size(size, size)
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+            .pixels_tint(color),
+        None => rune::icon(fallback, size).color(color),
     }
-    rune::icon(fallback, size).color(color)
 }
 
 fn builtin_icon(entry: &Entry) -> &'static rune::Icon {
@@ -1378,21 +1504,44 @@ pub(crate) fn entry_icon(s: &Ui, entry: &Entry, size: f32, tile: bool) -> El {
     rune::icon(builtin_icon(entry), size)
 }
 
-pub fn items_label(items: u64) -> String {
+pub fn items_label(items: u64, partial: bool) -> String {
     match items {
-        0 => "Empty".into(),
-        1 => "1 item".into(),
-        n => format!("{n} items"),
+        0 if !partial => "Empty".into(),
+        1 if !partial => "1 item".into(),
+        n => format!("{} items", items_count(n, partial)),
     }
 }
 
+pub fn items_count(items: u64, partial: bool) -> String {
+    match items {
+        n if !partial => n.to_string(),
+        0 => "0+".into(),
+        n if n % MILLION == 0 => format!("{}M+", n / MILLION),
+        n if n % THOUSAND == 0 => format!("{}k+", n / THOUSAND),
+        n => format!("{n}+"),
+    }
+}
+
+pub fn size_label(size: u64, partial: bool) -> String {
+    format!("{}{}", format_size(size), if partial { "+" } else { "" })
+}
+
 pub fn detail_value(entry: &Entry, key: SortKey) -> String {
+    let named = matches!(
+        key,
+        SortKey::Name | SortKey::Type | SortKey::Location | SortKey::Items
+    );
+    if !named && !entry.has_details() {
+        return String::new();
+    }
     match key {
-        SortKey::Name => entry.name.clone(),
-        SortKey::Type => entry.type_label(),
+        SortKey::Name => entry.name.to_string(),
+        SortKey::Type => entry.known_type_label().unwrap_or_default(),
         SortKey::Size => {
             if entry.is_dir_like() {
-                entry.folder_items.map(items_label).unwrap_or_default()
+                let found = entry.folder();
+                let label = |items| items_label(items, found.partial);
+                found.items.map(label).unwrap_or_default()
             } else {
                 format_size(entry.size)
             }
@@ -1425,24 +1574,69 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
         SortKey::Group => entry.group(),
         SortKey::Permissions => entry.permissions(),
         SortKey::Location => entry
-            .real_path
-            .as_ref()
-            .unwrap_or(&entry.path)
+            .place()
             .parent()
             .map(tally_core::location::display_local)
             .unwrap_or_default(),
-        SortKey::Items => entry
-            .folder_items
-            .map(|n| n.to_string())
-            .unwrap_or_default(),
+        SortKey::Items => {
+            let found = entry.folder();
+            let count = |items| items_count(items, found.partial);
+            found.items.map(count).unwrap_or_default()
+        }
     }
 }
 
-fn empty_state(pane: &Pane, k: &Kit) -> El {
+fn empty_state(s: &Ui, pane: &Pane, k: &Kit) -> El {
+    if pane.locked() {
+        let pane_id = pane.id;
+        return col()
+            .w_full()
+            .h_full()
+            .center()
+            .gap(12.0)
+            .child(rune::icon(&crate::lucide::LOCK, 32.0).color(k.c.icon_muted))
+            .child(
+                text(tally_core::archive::PASSWORD_NEEDED)
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                rune_kit::Button::new("Enter Password…")
+                    .variant(rune_kit::ButtonVariant::Neutral)
+                    .on_press(move |s: &mut Ui| actions::ask_to_unlock(s, pane_id))
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE)
+                    .key("pane-unlock"),
+            );
+    }
     if let Some(error) = &pane.error {
+        if let tally_core::location::Location::Remote { uri, .. } = &pane.location
+            && let Some(need) = s.missing.for_address(uri)
+        {
+            return col()
+                .w_full()
+                .h_full()
+                .center()
+                .px(16.0)
+                .gap(12.0)
+                .child(rune::icon(&crate::lucide::SERVER, 32.0).color(k.c.icon_muted))
+                .child(
+                    text(format!("Install {} to open this address", need.label()))
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted)
+                        .center(),
+                )
+                .children(s.missing.command(need).map(|command| {
+                    el().w_full()
+                        .max_w(NEED_WIDTH)
+                        .child(crate::bundled::command_line(k, command))
+                }));
+        }
         let location = pane.location.clone();
         let err = error.clone();
-        let display_error = crate::diagnostics::sanitize_text(error);
+        let display_error = crate::diagnostics::sanitize_text(&crate::diagnostics::folder_problem(
+            &location, error,
+        ));
         return col()
             .w_full()
             .h_full()
@@ -1470,6 +1664,7 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
                         actions::open_error_report(s, report);
                     })
                     .build(k)
+                    .press_scale(crate::view::PRESS_SCALE)
                     .key("pane-error-more-info"),
             );
     }
@@ -1482,7 +1677,12 @@ fn empty_state(pane: &Pane, k: &Kit) -> El {
     } else if pane.location.is_trash() {
         "Trash is empty"
     } else {
-        "This folder is empty"
+        s.nothing_to_choose()
+            .unwrap_or(if pane.location.is_recent() {
+                "No recent files"
+            } else {
+                "This folder is empty"
+            })
     };
     col()
         .w_full()
@@ -1500,13 +1700,15 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
     let count = pane.miller.len().max(1);
     let active_index = pane.miller_active.min(count - 1);
     let marqueeing = s.marquee.as_ref().is_some_and(|m| m.active_in(pane.id));
+    if let Some([room, _]) = cx.layout_size(&format!("miller-{}-scroll", pane.id)) {
+        pane.miller_room.store(room as usize, Ordering::Relaxed);
+    }
     let mut columns = row().w_full().h_full().min_h(0.0);
+    let mut before = None;
     for index in 0..count {
         let column = pane.miller.get(index);
         let active = index == active_index;
-        let width = column
-            .map_or(config.views.miller_column_width, |c| c.width)
-            .max(MILLER_MIN_WIDTH);
+        let width = pane.miller_width(column.map_or(config.views.miller_column_width, |c| c.width));
         let location = column.map_or_else(|| pane.location.clone(), |c| c.location.clone());
         let row_count = miller_len(pane, index, active);
         let loading = if active {
@@ -1515,19 +1717,22 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
             column.is_some_and(|c| c.loading)
         };
         let pane_id = pane.id;
-        let kit = k.clone();
         let body = if loading && row_count == 0 {
-            col().w_full().grow(1.0).center().child(
-                Spinner::new()
-                    .size(MILLER_SPINNER_SIZE)
-                    .build(k)
-                    .time_scale(1.0 / crate::view::ANIMATION_SPEED),
-            )
+            reading(k, MILLER_SPINNER_SIZE).grow(1.0)
+        } else if active && pane.error.is_some() {
+            empty_state(s, pane, k).grow(1.0).min_h(0.0).px(LIST_INSET)
         } else {
             let selected_key = if active {
-                miller_selected_key(pane, index)
+                cursor_index(pane).map(|index| RowKey::entry(pane.entries.keys()[index]))
             } else {
-                None
+                column.and_then(|column| {
+                    let index = column.entries.position(column.selection.as_ref()?)?;
+                    Some(RowKey::entry(column.entries.keys()[index]))
+                })
+            };
+            let stamp = match column {
+                Some(column) if !active => column.shown.stamp(),
+                _ => pane.shown.stamp(),
             };
             let rows = col()
                 .key(format!("miller-{}-{index}-rows", pane.id))
@@ -1537,39 +1742,42 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                 .w_full()
                 .px(LIST_INSET)
                 .growth(GrowthSpec::default())
-                .virtual_rows(
+                .virtual_rows_key_with(
                     row_count,
                     height,
-                    move |_s: &Ui, i| format!("miller-{pane_id}-{index}-{i}").into(),
-                    move |s: &Ui, i| miller_row(s, pane_id, index, i, &kit, icon_size, height),
+                    move |s: &Ui, i, emit| {
+                        let pane = s.find_pane(pane_id);
+                        emit(miller_row_key(pane, index, active, i).as_str());
+                    },
+                    move |s: &Ui, i| miller_row(s, pane_id, index, i, k, icon_size, height),
                 )
-                .reveal_selected(active && !marqueeing)
-                .virtual_selected_row(selected_key.as_deref());
+                .reveal_selected(!marqueeing)
+                .virtual_rows_version(stamp)
+                .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
             let scroll_key = format!("miller-{}-{index}-scroll", pane.id);
             let viewport = cx.layout_size(&scroll_key).unwrap_or([width, 0.0]);
-            let scroll = background_drop(
-                col()
-                    .key(scroll_key.clone())
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .on_secondary_press(move |s: &mut Ui, point, _| {
-                        actions::context_for(s, pane_id, None, point)
-                    })
-                    .on_wheel(move |s: &mut Ui, ev, _| {
-                        if ev.mods.cmd || ev.mods.ctrl {
-                            actions::zoom(s, wheel_zoom(ev.dy));
-                            true
-                        } else {
-                            false
-                        }
-                    }),
-                pane_id,
-                location.transfer_destination(),
-            );
+            if active {
+                pane.show_lines(viewport[1], height);
+            }
+            let scroll = col()
+                .key(scroll_key.clone())
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .on_secondary_press(move |s: &mut Ui, point, _| {
+                    actions::context_for(s, pane_id, None, point)
+                })
+                .on_wheel(move |s: &mut Ui, ev, _| {
+                    if ev.mods.cmd || ev.mods.ctrl {
+                        actions::zoom(s, wheel_zoom(ev.dy));
+                        true
+                    } else {
+                        false
+                    }
+                });
             if active {
                 marquee::attach(
                     scroll,
@@ -1589,7 +1797,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
             }
         };
         let last = index + 1 == count;
-        let frame = col()
+        let frame = background_drop(col(), pane_id, location.transfer_destination())
             .key(format!("miller-{}-{index}", pane.id))
             .w(width)
             .h_full()
@@ -1621,17 +1829,30 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                                     k.c.text_muted
                                 })
                                 .truncate(),
-                        ),
+                        )
+                        .children((!last).then(|| {
+                            miller_grip(index, width)
+                                .key("column-grip")
+                                .absolute(width - COLUMN_GRIP, 0.0)
+                                .w(COLUMN_GRIP)
+                        })),
                 )
                 .child(
                     draft_inline(s, pane)
                         .filter(|_| active)
                         .map_or_else(el, |inline| draft_row(s, inline, k, icon_size, height)),
                 )
-                .child(body),
+                .child(body)
+                .children(before.map(|before| {
+                    miller_grip(index - 1, before)
+                        .key("column-edge")
+                        .absolute(-LIST_INSET, 0.0)
+                        .w(2.0 * LIST_INSET)
+                })),
         );
+        before = Some(width);
     }
-    col()
+    crate::view::landing(col(), pane)
         .key(format!("miller-{}-scroll", pane.id))
         .w_full()
         .h_full()
@@ -1640,24 +1861,43 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
         .child(columns)
 }
 
+fn miller_grip(index: usize, width: f32) -> El {
+    el().h_full()
+        .cursor(rune::Cursor::ResizeEw)
+        .on_drag(move |s: &mut Ui, drag, _| match drag.phase {
+            rune::Phase::Down => drag.data = width,
+            rune::Phase::Move => {
+                let next = (drag.data + drag.dx / (index + 1) as f32)
+                    .clamp(MILLER_MIN_WIDTH, MILLER_MAX_WIDTH);
+                for pane in s.tabs.iter_mut().flat_map(|tab| tab.panes.iter_mut()) {
+                    for column in &mut pane.miller {
+                        column.width = next;
+                    }
+                }
+                s.services
+                    .update_config_silent(move |c| c.views.miller_column_width = next);
+            }
+            rune::Phase::Up => s.services.save_config(),
+        })
+}
+
 fn miller_len(pane: &Pane, column_index: usize, active: bool) -> usize {
     if active {
-        pane.order.len()
+        pane.shown.order.len()
     } else {
         pane.miller
             .get(column_index)
-            .map_or(0, |column| column.entries.len())
+            .map_or(0, |column| column.shown.order.len())
     }
 }
 
-fn miller_entry(pane: &Pane, column_index: usize, active: bool, index: usize) -> Option<&Entry> {
-    if active {
-        pane.order.get(index).and_then(|i| pane.entries.get(*i))
+fn miller_index(pane: &Pane, column_index: usize, active: bool, place: usize) -> Option<usize> {
+    let shown = if active {
+        &pane.shown
     } else {
-        pane.miller
-            .get(column_index)
-            .and_then(|column| column.entries.get(index))
-    }
+        &pane.miller.get(column_index)?.shown
+    };
+    shown.order.get(place).copied()
 }
 
 fn miller_row(
@@ -1673,17 +1913,24 @@ fn miller_row(
         return el();
     };
     let active = column_index == pane.miller_active.min(pane.miller.len().saturating_sub(1));
-    let Some(entry) = miller_entry(pane, column_index, active, index) else {
+    let Some(position) = miller_index(pane, column_index, active, index) else {
         return el();
     };
-    let path = entry.path.clone();
+    let column = pane.miller.get(column_index);
+    let (entries, wanted) = match column {
+        Some(column) if !active => (&column.entries, column.wanted.as_ref()),
+        _ => (&pane.entries, pane.wanted.as_ref()),
+    };
+    let Some(entry) = entries.get(position) else {
+        return el();
+    };
+    want_from(wanted, entries, position);
+    let path = entry.path();
     let dropping = entry.is_dir_like() && is_drop_target(s, pane_id, &path);
     let selected = if active {
-        pane.selection.contains(&path)
+        pane.is_selected(position)
     } else {
-        pane.miller
-            .get(column_index)
-            .is_some_and(|column| column.selection.as_ref() == Some(&path))
+        column.is_some_and(|column| column.selection.as_ref() == Some(&path))
     };
     let location = pane
         .miller
@@ -1744,11 +1991,12 @@ fn miller_row(
     if entry.is_dir_like() {
         r = folder_drop(r, pane_id, path.clone());
     }
-    let item = row().gap(6.0).items_center().shrink().child(if active {
-        entry_visual(s, pane, entry, k, &s.services.config(), icon_size, false)
-    } else {
-        entry_icon(s, entry, icon_size, false)
-    });
+    let config = s.services.config();
+    let item = row()
+        .gap(6.0)
+        .items_center()
+        .shrink()
+        .child(entry_visual(s, pane, entry, k, &config, icon_size, false));
     let item = match renaming(s, pane_id, &path) {
         Some(inline) => item
             .grow(1.0)
@@ -1759,10 +2007,10 @@ fn miller_row(
                 .color(k.c.text_base)
                 .truncate()
                 .shrink()
-                .help_when_truncated(entry.name.clone()),
+                .help_when_truncated(crate::view::wrappable(&entry.name)),
         ),
     };
-    let r = r.child(item.grow(1.0));
+    let r = r.child(row().grow(1.0).min_w(0.0).child(no_autoscroll(item)));
     if entry.is_dir_like() {
         r.child(theme_glyph(
             s,
@@ -1781,118 +2029,138 @@ fn miller_row(
 }
 
 pub(crate) enum GridRow {
-    Group(String),
-    Tiles(Vec<usize>),
+    Group(usize),
+    Tiles(Range<usize>),
 }
 
-pub(crate) fn build_grid_rows(pane: &Pane, columns: usize) -> Vec<GridRow> {
-    let mut rows = Vec::new();
-    let mut tiles = Vec::new();
-    for row in &pane.rows {
-        match row {
-            Row::Group(label) => {
-                if !tiles.is_empty() {
-                    rows.push(GridRow::Tiles(std::mem::take(&mut tiles)));
-                }
-                rows.push(GridRow::Group(label.clone()));
-            }
-            Row::Entry(index) => {
-                tiles.push(*index);
-                if tiles.len() >= columns {
-                    rows.push(GridRow::Tiles(std::mem::take(&mut tiles)));
-                }
-            }
+struct GridSection {
+    start: usize,
+    header: Option<usize>,
+    rows: Range<usize>,
+}
+
+pub(crate) fn lines_away(pane: &Pane, columns: usize, lines: isize) -> Option<isize> {
+    let row = pane.shown.row_of(cursor_index(pane)?)?;
+    let place = |row: usize| (row - pane.shown.headers_before(row)) as isize;
+    let target = GridRows::new(pane, columns).moved(row, lines)?;
+    Some(place(target) - place(row))
+}
+
+pub(crate) struct GridRows {
+    columns: usize,
+    sections: Vec<GridSection>,
+    pub count: usize,
+}
+
+impl GridRows {
+    pub fn new(pane: &Pane, columns: usize) -> Self {
+        let mut count = 0;
+        let mut sections = Vec::new();
+        for (header, rows) in pane.shown.sections() {
+            let start = count;
+            count += usize::from(header.is_some()) + rows.len().div_ceil(columns);
+            sections.push(GridSection {
+                start,
+                header,
+                rows,
+            });
+        }
+        Self {
+            columns,
+            sections,
+            count,
         }
     }
-    if !tiles.is_empty() {
-        rows.push(GridRow::Tiles(tiles));
+
+    pub fn get(&self, index: usize) -> Option<GridRow> {
+        if index >= self.count {
+            return None;
+        }
+        let section = &self.sections[self.sections.partition_point(|s| s.start <= index) - 1];
+        let line = match (section.header, index - section.start) {
+            (Some(header), 0) => return Some(GridRow::Group(header)),
+            (Some(_), line) => line - 1,
+            (None, line) => line,
+        };
+        let first = section.rows.start + line * self.columns;
+        Some(GridRow::Tiles(
+            first..(first + self.columns).min(section.rows.end),
+        ))
     }
-    rows
+
+    fn holding(&self, row: usize) -> Option<usize> {
+        let section = self.sections.iter().find(|s| s.rows.contains(&row))?;
+        let line = (row - section.rows.start) / self.columns;
+        Some(section.start + usize::from(section.header.is_some()) + line)
+    }
+
+    fn moved(&self, row: usize, lines: isize) -> Option<usize> {
+        let mut line = self.holding(row)?;
+        let tiles = |line| match self.get(line)? {
+            GridRow::Tiles(tiles) => Some(tiles),
+            GridRow::Group(_) => None,
+        };
+        let column = row - tiles(line)?.start;
+        for _ in 0..lines.unsigned_abs() {
+            line = line.checked_add_signed(lines.signum())?;
+            if matches!(self.get(line)?, GridRow::Group(_)) {
+                line = line.checked_add_signed(lines.signum())?;
+            }
+        }
+        let landed = tiles(line)?;
+        Some((landed.start + column).min(landed.end - 1))
+    }
+
+    pub fn between(
+        &self,
+        top: f32,
+        bottom: f32,
+        start: f32,
+        row_height: f32,
+        mut each: impl FnMut(Range<usize>, f32),
+    ) {
+        let mut y = start;
+        for section in &self.sections {
+            if section.header.is_some() {
+                y += GROUP_HEADER_HEIGHT;
+            }
+            let lines = section.rows.len().div_ceil(self.columns);
+            let first = ((top - y) / row_height).floor().max(0.0) as usize;
+            let last = ((bottom - y) / row_height).ceil().max(0.0) as usize;
+            for line in first..last.min(lines) {
+                let from = section.rows.start + line * self.columns;
+                each(
+                    from..(from + self.columns).min(section.rows.end),
+                    y + line as f32 * row_height,
+                );
+            }
+            y += lines as f32 * row_height;
+        }
+    }
 }
 
-fn grid_grouped(
-    s: &Ui,
-    pane: &Pane,
-    k: &Kit,
-    config: &Config,
-    layout: GridLayout,
-    focused: bool,
-    viewport_h: f32,
-) -> El {
-    let grid_rows = Arc::new(build_grid_rows(pane, layout.columns));
-    let key_prefix = pane.id;
-    let kit = k.clone();
-    let cfg = config.clone();
-    let source = grid_rows.clone();
-    let source_key = grid_rows.clone();
-    let heights = grid_rows.clone();
-    let selected_key = grid_selected_key(pane, layout.columns, Some(&grid_rows));
-    let reveal = s.marquee.as_ref().is_none_or(|m| !m.active_in(pane.id));
-    let rows = col()
-        .key(format!("{}-grid-rows", pane.scroll_key_for()))
-        .role("listbox")
-        .label(pane.location.title())
-        .multiselectable(true)
-        .w_full()
-        .growth(GrowthSpec::default())
-        .virtual_rows(
-            grid_rows.len(),
-            layout.tile_h + GRID_ROW_GAP,
-            move |_s: &Ui, index| match source_key.get(index) {
-                Some(GridRow::Group(label)) => format!("gg{index}-{label}").into(),
-                Some(GridRow::Tiles(items)) => {
-                    format!("gt{index}-{}", items.first().copied().unwrap_or(0)).into()
-                }
-                None => format!("gx{index}").into(),
-            },
-            move |s: &Ui, index| {
-                let pane = s.find_pane(key_prefix).expect("pane");
-                match source.get(index) {
-                    Some(GridRow::Group(label)) => {
-                        row().w_full().px(GRID_PAD).child(group_header(label, &kit))
-                    }
-                    Some(GridRow::Tiles(items)) => {
-                        let mut r = tile_row(layout);
-                        for item in items {
-                            if let Some(entry) = pane.entries.get(*item) {
-                                r = r.child(tile_cell(
-                                    layout,
-                                    entry,
-                                    grid_tile(s, pane, entry, &kit, &cfg, layout, focused),
-                                ));
-                            }
-                        }
-                        r
-                    }
-                    None => el(),
-                }
-            },
-        )
-        .virtual_row_heights(move |_s: &Ui, index| match heights.get(index) {
-            Some(GridRow::Group(_)) => GROUP_HEADER_HEIGHT,
-            Some(GridRow::Tiles(_)) => layout.tile_h + GRID_ROW_GAP,
-            None => 0.0,
-        })
-        .reveal_selected(reveal)
-        .virtual_selected_row(selected_key.as_deref());
-    marquee::attach(
-        pane_scroll(pane),
-        rows,
-        s,
-        k,
-        key_prefix,
-        format!("{}-scroll", pane.scroll_key_for()),
-        marquee::Layout::Grid(layout),
-        viewport_h,
-    )
+fn grid_row_key(pane: &Pane, rows: &GridRows, index: usize) -> Option<RowKey> {
+    Some(match rows.get(index)? {
+        GridRow::Group(_) => RowKey::indexed('g', index),
+        GridRow::Tiles(tiles) => match pane.shown.rows.get(tiles.start)? {
+            Row::Entry(i) => RowKey::entry(pane.entries.keys()[*i]),
+            Row::Group(_) => return None,
+        },
+    })
 }
 
-fn trash_banner(pane: &Pane, k: &Kit) -> Option<El> {
+fn place_banner(s: &Ui, pane: &Pane, k: &Kit) -> El {
+    archive_banner(s, pane, k)
+        .or_else(|| trash_banner(s, pane, k))
+        .unwrap_or_else(el)
+}
+
+fn trash_banner(s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
     if !pane.location.is_trash() || pane.entries.is_empty() {
         return None;
     }
     let count = pane.entries.len();
-    let size: u64 = pane.entries.iter().map(|e| e.size).sum();
+    let size = pane.entries.total().unwrap_or_default();
     let label = format!(
         "Trash · {} · {}",
         if count == 1 {
@@ -1903,7 +2171,7 @@ fn trash_banner(pane: &Pane, k: &Kit) -> Option<El> {
         tally_core::entry::format_size(size),
     );
     Some(
-        banner(k, "trash-banner", &crate::lucide::TRASH_2, label).child(
+        banner(s, k, "trash-banner", &crate::lucide::TRASH_2, label).child(
             row()
                 .gap(BANNER_ACTION_GAP)
                 .child(
@@ -1912,24 +2180,32 @@ fn trash_banner(pane: &Pane, k: &Kit) -> Option<El> {
                         .help("Put the selected items back where they were")
                         .disabled(pane.selection.is_empty())
                         .on_press(|s: &mut Ui| actions::restore_selection(s))
-                        .build(k),
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE),
                 )
                 .child(
                     rune_kit::Button::new("Empty Trash…")
                         .variant(rune_kit::ButtonVariant::Neutral)
                         .on_press(|s: &mut Ui| actions::empty_trash(s))
-                        .build(k),
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE),
                 ),
         ),
     )
 }
 
-fn banner(k: &Kit, key: &str, icon: &'static rune::Icon, label: String) -> El {
+fn banner(s: &Ui, k: &Kit, key: &str, icon: &'static rune::Icon, label: String) -> El {
+    let split = s.tab().panes.len() > 1;
     row()
         .key(key)
         .w_full()
         .h(BANNER_HEIGHT)
-        .px(BANNER_PAD_X)
+        .pl(BANNER_PAD_X)
+        .pr(if split {
+            crate::tabs::PANE_CLOSE_ROOM
+        } else {
+            BANNER_PAD_X
+        })
         .gap(8.0)
         .items_center()
         .fill(k.c.layer_01)
@@ -1944,29 +2220,34 @@ fn banner(k: &Kit, key: &str, icon: &'static rune::Icon, label: String) -> El {
         )
 }
 
-fn archive_banner(_s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
+fn archive_banner(s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
     let Location::Archive(a) = &pane.location else {
         return None;
     };
     let catalog = tally_core::archive::cached_catalog(&a.source)?;
-    let files = catalog.members.iter().filter(|m| !m.is_dir).count();
+    let files = catalog.files;
     let label = format!(
-        "{} · {} · {} files · {}",
+        "{} · {} · {} · {}",
         catalog
             .source
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Archive".into()),
         catalog.format.label(),
-        files,
+        if files == 1 {
+            "1 file".into()
+        } else {
+            format!("{files} files")
+        },
         tally_core::entry::format_size(catalog.compressed_size),
     );
     Some(
-        banner(k, "archive-banner", &crate::lucide::ARCHIVE, label).child(
+        banner(s, k, "archive-banner", &crate::lucide::ARCHIVE, label).child(
             rune_kit::Button::new("Extract All")
                 .variant(rune_kit::ButtonVariant::Ghost)
-                .on_press(|s: &mut Ui| actions::extract_here(s))
-                .build(k),
+                .on_press(|s: &mut Ui| actions::extract_all_here(s))
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
         ),
     )
 }

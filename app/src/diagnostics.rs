@@ -3,10 +3,33 @@ use std::sync::OnceLock;
 
 use chrono::Local;
 use regex::Regex;
+use rustix::io::Errno;
 use tally_core::location::Location;
 use tally_core::operations::OpReport;
 
-pub const MAX_REPORT_ITEMS: usize = 20;
+pub const OS_ERROR: &str = " (os error ";
+const GONE: &str = "It is no longer there";
+const FOLDER_GONE: &str = "This folder does not exist";
+const ARCHIVE_GONE: &str = "This archive no longer exists";
+const CAUSES: &[(Errno, &str)] = &[
+    (Errno::NOSPC, "The drive is full"),
+    (Errno::DQUOT, "Your storage limit is reached"),
+    (Errno::ROFS, "The drive is read-only"),
+    (Errno::IO, "The drive had a read or write error"),
+    (Errno::NODEV, "The drive was disconnected"),
+    (Errno::NXIO, "The drive was disconnected"),
+    (Errno::NOTCONN, "The drive was disconnected"),
+    (Errno::STALE, "The drive was disconnected"),
+    (Errno::TIMEDOUT, "The drive stopped responding"),
+    (Errno::HOSTDOWN, "The drive stopped responding"),
+    (Errno::FBIG, "The file is too large for this drive"),
+    (Errno::NAMETOOLONG, "The name is too long for this drive"),
+    (Errno::NOENT, GONE),
+    (Errno::ACCESS, "You don’t have permission"),
+    (Errno::PERM, "This isn’t allowed here"),
+    (Errno::BUSY, "It is in use"),
+];
+const MAX_REPORT_ITEMS: usize = 20;
 const TOAST_TOKEN_MAX_CHARS: usize = 32;
 const REDACTED: &str = "[redacted]";
 const REDACTED_EMAIL: &str = "[redacted-email]";
@@ -37,7 +60,7 @@ impl ErrorReport {
         let summary = if summary_raw.trim().is_empty() {
             title.clone()
         } else {
-            sanitize_inline(&summary_raw)
+            sentence_case(sanitize_inline(&summary_raw))
         };
         Self {
             title,
@@ -119,10 +142,10 @@ impl ErrorReport {
         };
         let summary = match report.failed.first() {
             Some((path, err)) if path.as_os_str().is_empty() => err.clone(),
-            Some((path, err)) if count == 1 => format!("{}: {err}", sanitize_path(path)),
+            Some((path, err)) if count == 1 => format!("{}: {err}", item_name(path)),
             Some((path, err)) => format!(
                 "{}: {err} (and {} more)",
-                sanitize_path(path),
+                item_name(path),
                 count.saturating_sub(1)
             ),
             None => "The operation did not complete.".into(),
@@ -146,7 +169,10 @@ impl ErrorReport {
         if self.summary.is_empty() || self.summary == self.title {
             None
         } else {
-            Some(elide_long_tokens(&self.summary, TOAST_TOKEN_MAX_CHARS))
+            Some(elide_long_tokens(
+                &plain_cause(&self.summary),
+                TOAST_TOKEN_MAX_CHARS,
+            ))
         }
     }
 
@@ -214,8 +240,74 @@ pub fn sanitize_path(path: &Path) -> String {
     sanitize_path_str(&path.display().to_string())
 }
 
+pub fn shown_path(path: &Path) -> String {
+    escape_control_whitespace(&path.to_string_lossy())
+}
+
+pub fn shown_name(path: &Path) -> String {
+    escape_control_whitespace(
+        &path
+            .file_name()
+            .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy()),
+    )
+}
+
 pub fn sanitize_path_str(input: &str) -> String {
     escape_control_whitespace(&sanitize_text(input))
+}
+
+fn item_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
+    format!("“{}”", sanitize_path_str(&name))
+}
+
+pub fn root_cause(error: &anyhow::Error) -> String {
+    plain_cause(&error.root_cause().to_string())
+}
+
+pub fn plain_cause(message: &str) -> String {
+    sentence_case(without_code(message))
+}
+
+fn sentence_case(mut message: String) -> String {
+    let first = message.split(' ').next().unwrap_or_default();
+    if !first.is_empty() && first.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        message[..1].make_ascii_uppercase();
+    }
+    message
+}
+
+fn without_code(message: &str) -> String {
+    let Some((before, after)) = message.rsplit_once(OS_ERROR) else {
+        return message.to_owned();
+    };
+    let Some((code, rest)) = after.split_once(')') else {
+        return message.to_owned();
+    };
+    let cause = code.parse::<i32>().ok().and_then(|code| {
+        CAUSES
+            .iter()
+            .find(|(known, _)| known.raw_os_error() == code)
+    });
+    match (before.rsplit_once(": "), cause) {
+        (Some((subject, _)), Some((_, cause))) => format!("{subject}: {cause}{rest}"),
+        (None, Some((_, cause))) => format!("{cause}{rest}"),
+        (_, None) => format!("{before}{rest}"),
+    }
+}
+
+pub fn folder_problem(location: &Location, message: &str) -> String {
+    let cause = plain_cause(message);
+    if !cause.ends_with(GONE) {
+        return cause;
+    }
+    if location.is_archive() {
+        ARCHIVE_GONE.to_owned()
+    } else {
+        FOLDER_GONE.to_owned()
+    }
 }
 
 pub fn sanitize_inline(input: &str) -> String {
@@ -310,6 +402,7 @@ struct Patterns {
     run_user: Regex,
 }
 
+#[expect(clippy::unwrap_used)]
 fn patterns() -> &'static Patterns {
     static PATTERNS: OnceLock<Patterns> = OnceLock::new();
     PATTERNS.get_or_init(|| Patterns {

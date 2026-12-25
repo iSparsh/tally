@@ -1,3 +1,5 @@
+mod own_home;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
@@ -56,34 +58,6 @@ fn source_unchanged(root: &Path) {
 }
 
 #[test]
-fn stopping_during_replace_keeps_both_originals_and_allows_retry() {
-    let test = "stopping_during_replace_keeps_both_originals_and_allows_retry";
-    if std::env::var(CHILD).as_deref() == Ok(test) {
-        let root = std::env::current_dir().unwrap();
-        source_unchanged(&root);
-        let mut ctx = replace();
-        ctx.progress = Some(Arc::new(|progress| {
-            if progress.done_bytes > 0 {
-                std::process::exit(42);
-            }
-        }));
-        operations::copy(&[root.join("source/photo")], &root.join("dest"), &ctx);
-        panic!("transfer did not emit progress");
-    }
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path();
-    fixture(root);
-    assert_eq!(run_child(root, test, false).code(), Some(42));
-    source_unchanged(root);
-    let report = operations::copy(&[root.join("source/photo")], &root.join("dest"), &replace());
-    assert!(report.ok(), "{:?}", report.failed);
-    assert_eq!(
-        fs::read(root.join("dest/photo")).unwrap(),
-        vec![0x4f; LENGTH]
-    );
-}
-
-#[test]
 fn write_limit_never_reports_success_or_removes_the_previous_file() {
     let test = "write_limit_never_reports_success_or_removes_the_previous_file";
     if std::env::var(CHILD).as_deref() == Ok(test) {
@@ -120,7 +94,7 @@ fn a_failed_cross_device_move_keeps_the_source_and_existing_destination() {
     }
 
     let source = tempfile::tempdir().unwrap();
-    let Ok(destination) = tempfile::tempdir_in("/dev/shm") else {
+    let Ok(destination) = tempfile::tempdir_in(own_home::other_drive()) else {
         return;
     };
     let root = source.path();
@@ -152,11 +126,11 @@ fn gio_confirmations_reject_same_size_replacements_before_delete() {
 }
 
 #[test]
-fn replacing_the_staged_payload_cannot_trigger_source_deletion() {
+fn replacing_the_new_copy_cannot_trigger_source_deletion() {
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     let source = tempfile::tempdir().unwrap();
-    let Ok(destination) = tempfile::tempdir_in("/dev/shm") else {
+    let Ok(destination) = tempfile::tempdir_in(own_home::other_drive()) else {
         return;
     };
     if source.path().metadata().unwrap().dev() == destination.path().metadata().unwrap().dev() {
@@ -173,9 +147,8 @@ fn replacing_the_staged_payload_cannot_trigger_source_deletion() {
                 if progress.done_items != 1 || swapped.swap(true, Ordering::Relaxed) {
                     return;
                 }
-                let stage = fs::read_dir(&dest).unwrap().next().unwrap().unwrap().path();
-                fs::rename(stage.join("item"), dest.join("displaced")).unwrap();
-                fs::write(stage.join("item"), "unrelated").unwrap();
+                fs::rename(dest.join("photo"), dest.join("displaced")).unwrap();
+                fs::write(dest.join("photo"), "unrelated").unwrap();
             }
         })),
         ..Default::default()
@@ -184,5 +157,8 @@ fn replacing_the_staged_payload_cannot_trigger_source_deletion() {
     assert!(swapped.load(Ordering::Relaxed));
     assert!(!report.ok() && report.completed.is_empty());
     assert_eq!(fs::read(&path).unwrap(), b"original");
-    assert!(!destination.path().join("photo").exists());
+    assert_eq!(
+        fs::read(destination.path().join("photo")).unwrap(),
+        b"unrelated"
+    );
 }

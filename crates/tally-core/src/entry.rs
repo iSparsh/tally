@@ -1,7 +1,12 @@
 use std::cmp::Ordering;
-use std::ffi::OsString;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Datelike, Local};
@@ -16,12 +21,8 @@ pub enum LinkState {
     Inaccessible,
 }
 
-#[derive(Clone, Debug)]
-pub struct Entry {
-    pub path: PathBuf,
-    pub name: String,
-    pub raw_name: OsString,
-    pub kind: EntryKind,
+#[derive(Clone, Debug, Default)]
+pub struct Details {
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub accessed: Option<SystemTime>,
@@ -29,20 +30,146 @@ pub struct Entry {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    pub nlink: u64,
+    pub nlink: u32,
     pub inode: u64,
     pub dev: u64,
     pub(crate) remote_version: Option<Box<crate::remote::Version>>,
-    pub link_target: Option<PathBuf>,
+    pub error: Option<Box<str>>,
+}
+
+static UNREAD: Details = Details {
+    size: 0,
+    modified: None,
+    accessed: None,
+    created: None,
+    mode: 0,
+    uid: 0,
+    gid: 0,
+    nlink: 1,
+    inode: 0,
+    dev: 0,
+    remote_version: None,
+    error: None,
+};
+
+const FOLDER_MIME: &str = "inode/directory";
+const UNCOUNTED: u64 = u64::MAX;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Measured {
+    pub size: Option<u64>,
+    pub items: Option<u64>,
+    pub partial: bool,
+}
+
+impl Measured {
+    pub fn whole(size: u64, items: u64) -> Self {
+        Self {
+            size: Some(size),
+            items: Some(items),
+            partial: false,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Flag(AtomicBool);
+
+impl Clone for Flag {
+    fn clone(&self) -> Self {
+        Self(AtomicBool::new(self.0.load(AtomicOrdering::Relaxed)))
+    }
+}
+
+#[derive(Debug)]
+struct Count(AtomicU64);
+
+#[derive(Debug, Default)]
+struct Score(AtomicU32);
+
+impl Clone for Score {
+    fn clone(&self) -> Self {
+        Self(AtomicU32::new(self.0.load(AtomicOrdering::Relaxed)))
+    }
+}
+
+impl Default for Count {
+    fn default() -> Self {
+        Self(AtomicU64::new(UNCOUNTED))
+    }
+}
+
+impl Clone for Count {
+    fn clone(&self) -> Self {
+        Self(AtomicU64::new(self.0.load(AtomicOrdering::Relaxed)))
+    }
+}
+
+impl Count {
+    fn get(&self) -> Option<u64> {
+        let value = self.0.load(AtomicOrdering::Relaxed);
+        (value != UNCOUNTED).then_some(value)
+    }
+
+    fn set(&self, value: Option<u64>) {
+        self.0
+            .store(value.unwrap_or(UNCOUNTED), AtomicOrdering::Relaxed);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    folder: Arc<OsStr>,
+    pub name: Box<str>,
+    rare: Option<Box<Rare>>,
+    details: OnceLock<Details>,
+    mime: OnceLock<Option<&'static Mime>>,
+    folder_size: Count,
+    folder_items: Count,
+    folder_partial: Flag,
+    score: Score,
+    pub kind: EntryKind,
     pub link_state: LinkState,
-    pub mime: Option<String>,
     pub hidden: bool,
     pub backup: bool,
-    pub folder_size: Option<u64>,
-    pub folder_items: Option<u64>,
-    pub archive_index: Option<usize>,
-    pub real_path: Option<PathBuf>,
-    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Rare {
+    leaf: Option<Box<OsStr>>,
+    raw_name: Option<Box<OsStr>>,
+    link_target: Option<PathBuf>,
+    archive_index: Option<usize>,
+    real_path: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+struct Mime {
+    name: String,
+    label: Option<String>,
+}
+
+pub(crate) fn split_path(path: &Path) -> (&OsStr, &OsStr) {
+    let bytes = path.as_os_str().as_bytes();
+    let start = bytes.iter().rposition(|c| *c == b'/').map_or(0, |i| i + 1);
+    let (folder, leaf) = bytes.split_at(start);
+    (OsStr::from_bytes(folder), OsStr::from_bytes(leaf))
+}
+
+impl std::ops::Deref for Entry {
+    type Target = Details;
+
+    fn deref(&self) -> &Details {
+        self.details.get().unwrap_or(&UNREAD)
+    }
+}
+
+impl std::ops::DerefMut for Entry {
+    fn deref_mut(&mut self) -> &mut Details {
+        self.details.get_or_init(|| UNREAD.clone());
+        #[expect(clippy::expect_used)]
+        self.details.get_mut().expect("details were just filled")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,80 +210,200 @@ impl Entry {
         type_label(self)
     }
 
+    pub fn known_type_label(&self) -> Option<String> {
+        plain_label(self).or_else(|| match self.mime.get()? {
+            Some(mime) => Some(mime.label.clone().unwrap_or_else(|| extension_label(self))),
+            None => Some(extension_label(self)),
+        })
+    }
+
     pub fn size_or_folder(&self) -> Option<u64> {
         if self.is_dir_like() {
-            self.folder_size
+            self.folder_size()
         } else {
             Some(self.size)
         }
     }
 
+    pub(crate) fn described(
+        path: PathBuf,
+        folder: bool,
+        size: u64,
+        modified: Option<SystemTime>,
+    ) -> Entry {
+        let mut entry = Self::unlisted(path);
+        entry.kind = if folder {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        };
+        entry.size = size;
+        entry.modified = modified;
+        entry
+    }
+
     pub(crate) fn unlisted(path: PathBuf) -> Entry {
-        let raw_name = path
-            .file_name()
-            .map(OsString::from)
-            .unwrap_or_else(|| path.as_os_str().to_owned());
-        let name = raw_name.to_string_lossy().into_owned();
-        Entry {
-            path,
-            hidden: name.starts_with('.'),
-            backup: name.ends_with('~') && !name.starts_with('.'),
-            name,
-            raw_name,
-            kind: EntryKind::Other,
-            size: 0,
-            modified: None,
-            accessed: None,
-            created: None,
-            mode: 0,
-            uid: 0,
-            gid: 0,
-            nlink: 1,
-            inode: 0,
-            dev: 0,
-            remote_version: None,
-            link_target: None,
-            link_state: LinkState::Unchecked,
-            mime: None,
-            folder_size: None,
-            folder_items: None,
-            archive_index: None,
-            real_path: None,
-            error: None,
+        let (folder, leaf) = split_path(&path);
+        let mut entry = Self::named(folder.into(), leaf);
+        let raw = path.file_name().unwrap_or(path.as_os_str());
+        if raw != leaf {
+            entry.rename(raw);
         }
+        entry
+    }
+
+    fn named(folder: Arc<OsStr>, leaf: &OsStr) -> Entry {
+        let mut entry = Entry {
+            folder,
+            name: Box::default(),
+            rare: None,
+            details: OnceLock::new(),
+            mime: OnceLock::new(),
+            folder_size: Count::default(),
+            folder_items: Count::default(),
+            folder_partial: Flag::default(),
+            score: Score::default(),
+            kind: EntryKind::Other,
+            link_state: LinkState::Unchecked,
+            hidden: false,
+            backup: false,
+        };
+        match leaf.to_str() {
+            Some(name) => entry.name = name.into(),
+            None => {
+                entry.rare().leaf = Some(leaf.into());
+                entry.rename(leaf);
+            }
+        }
+        entry.hidden = entry.name.starts_with('.');
+        entry.backup = entry.name.ends_with('~') && !entry.hidden;
+        entry
+    }
+
+    fn rare(&mut self) -> &mut Rare {
+        self.rare.get_or_insert_default()
+    }
+
+    pub fn rename(&mut self, name: &OsStr) {
+        if self.rare.as_ref().is_none_or(|rare| rare.leaf.is_none()) {
+            self.rare().leaf = Some(OsStr::new(&*self.name).into());
+        }
+        self.rare().raw_name = name.to_str().is_none().then(|| name.into());
+        self.name = name.to_string_lossy().into();
+        self.hidden = self.name.starts_with('.');
+        self.backup = self.name.ends_with('~') && !self.hidden;
+    }
+
+    fn leaf(&self) -> &OsStr {
+        self.rare
+            .as_ref()
+            .and_then(|rare| rare.leaf.as_deref())
+            .unwrap_or_else(|| OsStr::new(&*self.name))
+    }
+
+    pub fn path(&self) -> PathBuf {
+        let leaf = self.leaf();
+        let mut path = OsString::with_capacity(self.folder.len() + leaf.len());
+        path.push(&self.folder);
+        path.push(leaf);
+        path.into()
+    }
+
+    pub fn is_at(&self, path: &Path) -> bool {
+        split_path(path) == (&*self.folder, self.leaf())
+    }
+
+    pub(crate) fn parts(&self) -> (&OsStr, &OsStr) {
+        (&self.folder, self.leaf())
+    }
+
+    pub fn link_target(&self) -> Option<&Path> {
+        self.rare.as_ref()?.link_target.as_deref()
+    }
+
+    pub(crate) fn set_link_target(&mut self, target: Option<PathBuf>) {
+        if target.is_some() || self.rare.is_some() {
+            self.rare().link_target = target;
+        }
+    }
+
+    pub fn real_path(&self) -> Option<&Path> {
+        self.rare.as_ref()?.real_path.as_deref()
+    }
+
+    pub fn place(&self) -> PathBuf {
+        match self.real_path() {
+            Some(path) => path.to_path_buf(),
+            None => self.path(),
+        }
+    }
+
+    pub fn set_real_path(&mut self, path: Option<PathBuf>) {
+        if path.is_some() || self.rare.is_some() {
+            self.rare().real_path = path;
+        }
+    }
+
+    pub fn archive_index(&self) -> Option<usize> {
+        self.rare.as_ref()?.archive_index
+    }
+
+    pub fn set_archive_index(&mut self, index: Option<usize>) {
+        if index.is_some() || self.rare.is_some() {
+            self.rare().archive_index = index;
+        }
+    }
+
+    pub(crate) fn listed(
+        folder: Arc<OsStr>,
+        leaf: &OsStr,
+        kind: EntryKind,
+        follow_links: bool,
+    ) -> Entry {
+        let mut entry = Self::named(folder, leaf);
+        entry.kind = kind;
+        entry.resolve_link(follow_links);
+        entry
     }
 
     pub fn from_path(path: impl Into<PathBuf>, follow_links: bool) -> Entry {
         let path = path.into();
         let mut entry = Self::unlisted(path.clone());
         match std::fs::symlink_metadata(&path) {
-            Ok(meta) => entry.apply_metadata(&meta),
-            Err(e) => entry.error = Some(e.to_string()),
-        }
-        if entry.kind == EntryKind::Symlink {
-            entry.link_target = std::fs::read_link(&path).ok();
-            if follow_links {
-                entry.link_state = match std::fs::metadata(&path) {
-                    Ok(target) if target.is_dir() => {
-                        entry.mime = Some("inode/directory".into());
-                        LinkState::Folder
-                    }
-                    Ok(_) => LinkState::File,
-                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) => LinkState::Loop,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        LinkState::Missing
-                    }
-                    Err(_) => LinkState::Inaccessible,
-                };
+            Ok(meta) => {
+                entry.kind = meta.file_type().into();
+                entry.details = OnceLock::from(Details::from(&meta));
             }
+            Err(e) => entry.error = Some(e.to_string().into()),
         }
-        entry.mime = entry.mime.or_else(|| crate::xdg::filename_mime(&path));
+        entry.resolve_link(follow_links);
+        entry.mime();
         entry
+    }
+
+    fn resolve_link(&mut self, follow_links: bool) {
+        if self.kind != EntryKind::Symlink {
+            return;
+        }
+        let path = self.path();
+        self.set_link_target(std::fs::read_link(&path).ok());
+        if !follow_links {
+            return;
+        }
+        self.link_state = match std::fs::metadata(&path) {
+            Ok(target) if target.is_dir() => LinkState::Folder,
+            Ok(_) => LinkState::File,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => LinkState::Loop,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                LinkState::Missing
+            }
+            Err(_) => LinkState::Inaccessible,
+        };
     }
 
     pub fn from_archive(
@@ -173,74 +420,108 @@ impl Entry {
             path.push(part);
         }
         path.push(&name);
-        let raw_name = OsString::from(&name);
-        let mime = if is_dir {
-            Some("inode/directory".into())
+        let mut entry = Self::unlisted(path);
+        if *entry.name != *name {
+            entry.rename(OsStr::new(&name));
+        }
+        entry.backup = name.ends_with('~');
+        entry.kind = if is_dir {
+            EntryKind::Dir
         } else {
-            let (guess, _) = gio::content_type_guess(Some(Path::new(&name)), None);
-            (!gio::content_type_is_unknown(&guess)).then(|| guess.to_string())
+            EntryKind::File
         };
-        Entry {
-            path,
-            hidden: name.starts_with('.'),
-            backup: name.ends_with('~'),
-            name,
-            raw_name,
-            kind: if is_dir {
-                EntryKind::Dir
-            } else {
-                EntryKind::File
-            },
-            size,
-            modified,
-            accessed: None,
-            created: None,
-            mode: 0,
-            uid: 0,
-            gid: 0,
-            nlink: 1,
-            inode: 0,
-            dev: 0,
-            remote_version: None,
-            link_target: None,
-            link_state: LinkState::Unchecked,
-            mime,
-            folder_size: None,
-            folder_items: None,
-            archive_index: Some(index),
-            real_path: None,
-            error: None,
+        entry.size = size;
+        entry.modified = modified;
+        entry.set_archive_index(Some(index));
+        if !is_dir && !entry.name.contains('\0') {
+            entry.set_mime(crate::xdg::filename_mime(Path::new(&*entry.name)));
+        }
+        entry
+    }
+
+    pub fn has_details(&self) -> bool {
+        self.details.get().is_some()
+    }
+
+    pub fn has_mime(&self) -> bool {
+        self.mime.get().is_some()
+    }
+
+    pub fn read_details(&self) {
+        self.details
+            .get_or_init(|| Details::of(std::fs::symlink_metadata(self.path())));
+    }
+
+    pub(crate) fn read_details_at(&self, folder: &impl AsFd) {
+        self.details
+            .get_or_init(|| Details::at(folder, self.leaf()).unwrap_or_else(Details::failed));
+    }
+
+    pub fn mime(&self) -> Option<&str> {
+        self.mime
+            .get_or_init(|| {
+                if self.is_dir_like() {
+                    return Some(Mime::of(FOLDER_MIME));
+                }
+                crate::xdg::filename_mime(Path::new(&*self.name)).map(|mime| Mime::of(&mime))
+            })
+            .map(|mime| mime.name.as_str())
+    }
+
+    pub(crate) fn retype(&mut self) {
+        self.mime = OnceLock::new();
+        self.mime();
+    }
+
+    pub fn known_mime(&self) -> Option<&str> {
+        self.mime.get()?.map(|mime| mime.name.as_str())
+    }
+
+    pub(crate) fn set_mime(&mut self, mime: Option<String>) {
+        self.mime = OnceLock::from(mime.as_deref().map(Mime::of));
+    }
+
+    pub fn raw_name(&self) -> &OsStr {
+        self.rare
+            .as_ref()
+            .and_then(|rare| rare.raw_name.as_deref())
+            .unwrap_or_else(|| OsStr::new(&*self.name))
+    }
+
+    pub fn folder_size(&self) -> Option<u64> {
+        self.folder_size.get()
+    }
+
+    pub fn folder_items(&self) -> Option<u64> {
+        self.folder_items.get()
+    }
+
+    pub fn folder(&self) -> Measured {
+        Measured {
+            size: self.folder_size(),
+            items: self.folder_items(),
+            partial: self.folder_partial.0.load(AtomicOrdering::Relaxed),
         }
     }
 
-    fn apply_metadata(&mut self, meta: &Metadata) {
-        self.size = meta.len();
-        self.modified = meta.modified().ok();
-        self.accessed = meta.accessed().ok();
-        self.created = meta.created().ok();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            self.mode = meta.mode();
-            self.uid = meta.uid();
-            self.gid = meta.gid();
-            self.nlink = meta.nlink();
-            self.inode = meta.ino();
-            self.dev = meta.dev();
-        }
-        let ft = meta.file_type();
-        self.kind = if ft.is_symlink() {
-            EntryKind::Symlink
-        } else if ft.is_dir() {
-            EntryKind::Dir
-        } else if ft.is_file() {
-            EntryKind::File
-        } else {
-            EntryKind::Other
-        };
-        if ft.is_dir() {
-            self.mime = Some("inode/directory".into());
-        }
+    pub fn set_folder(&self, found: Measured) {
+        self.folder_size.set(found.size);
+        self.folder_items.set(found.items);
+        self.folder_partial
+            .0
+            .store(found.partial, AtomicOrdering::Relaxed);
+    }
+
+    pub fn score(&self) -> u32 {
+        self.score.0.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn set_score(&self, score: u32) {
+        self.score.0.store(score, AtomicOrdering::Relaxed);
+    }
+
+    pub fn measured_size(&self) -> u64 {
+        self.size_or_folder().unwrap_or(0)
     }
 
     pub fn permissions(&self) -> String {
@@ -256,26 +537,112 @@ impl Entry {
     }
 }
 
-pub fn type_label(entry: &Entry) -> String {
-    if entry.kind == EntryKind::Dir {
-        return "Folder".into();
+impl Details {
+    fn of(meta: std::io::Result<Metadata>) -> Details {
+        match meta {
+            Ok(meta) => Details::from(&meta),
+            Err(error) => Details::failed(error),
+        }
     }
-    if entry.kind == EntryKind::Symlink {
-        return match entry.link_state {
+
+    fn failed(error: impl std::fmt::Display) -> Details {
+        Details {
+            error: Some(error.to_string().into()),
+            ..UNREAD.clone()
+        }
+    }
+
+    fn at(folder: &impl AsFd, name: &OsStr) -> std::io::Result<Details> {
+        use rustix::fs::{AtFlags, StatxFlags, StatxTimestamp};
+        let stat = rustix::fs::statx(
+            folder,
+            name,
+            AtFlags::SYMLINK_NOFOLLOW,
+            StatxFlags::BASIC_STATS | StatxFlags::BTIME,
+        )?;
+        let known = StatxFlags::from_bits_retain(stat.stx_mask);
+        let time = |at: StatxTimestamp| {
+            let nanos = std::time::Duration::from_nanos(at.tv_nsec.into());
+            system_time_from_unix(at.tv_sec).and_then(|time| time.checked_add(nanos))
+        };
+        Ok(Details {
+            size: stat.stx_size,
+            modified: time(stat.stx_mtime),
+            accessed: time(stat.stx_atime),
+            created: known
+                .contains(StatxFlags::BTIME)
+                .then(|| time(stat.stx_btime))
+                .flatten(),
+            mode: stat.stx_mode.into(),
+            uid: stat.stx_uid,
+            gid: stat.stx_gid,
+            nlink: stat.stx_nlink,
+            inode: stat.stx_ino,
+            dev: rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+            remote_version: None,
+            error: None,
+        })
+    }
+}
+
+impl From<&Metadata> for Details {
+    fn from(meta: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Details {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            accessed: meta.accessed().ok(),
+            created: meta.created().ok(),
+            mode: meta.mode(),
+            uid: meta.uid(),
+            gid: meta.gid(),
+            nlink: meta.nlink() as u32,
+            inode: meta.ino(),
+            dev: meta.dev(),
+            remote_version: None,
+            error: None,
+        }
+    }
+}
+
+impl From<std::fs::FileType> for EntryKind {
+    fn from(kind: std::fs::FileType) -> Self {
+        if kind.is_symlink() {
+            EntryKind::Symlink
+        } else if kind.is_dir() {
+            EntryKind::Dir
+        } else if kind.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        }
+    }
+}
+
+pub fn type_label(entry: &Entry) -> String {
+    entry.mime();
+    entry.known_type_label().unwrap_or_default()
+}
+
+fn plain_label(entry: &Entry) -> Option<String> {
+    let label = match entry.kind {
+        EntryKind::Dir => "Folder",
+        EntryKind::Symlink => match entry.link_state {
             LinkState::Folder => "Link to folder",
             LinkState::Missing | LinkState::Loop => "Broken link",
             LinkState::Inaccessible => "Inaccessible link",
             _ => "Symbolic link",
+        },
+        EntryKind::File if entry.name.ends_with(crate::operations::draft::PART_SUFFIX) => {
+            "Unfinished file"
         }
-        .into();
-    }
-    if let Some(mime) = &entry.mime
-        && let Some(label) = mime_label(mime)
-    {
-        return label;
-    }
-    let ext = entry
-        .path
+        EntryKind::File | EntryKind::Other => return None,
+    };
+    Some(label.into())
+}
+
+fn extension_label(entry: &Entry) -> String {
+    let ext = Path::new(&*entry.name)
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_uppercase())
         .unwrap_or_default();
@@ -286,23 +653,33 @@ pub fn type_label(entry: &Entry) -> String {
     }
 }
 
-fn mime_label(mime: &str) -> Option<String> {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    thread_local! {
-        static LABELS: RefCell<HashMap<String, String>> = RefCell::default();
-    }
-    if mime.is_empty() || mime.contains('\0') || gio::content_type_is_unknown(mime) {
-        return None;
-    }
-    Some(LABELS.with_borrow_mut(|cache| {
-        if let Some(label) = cache.get(mime) {
-            return label.clone();
+static MIMES: LazyLock<RwLock<HashMap<&'static str, &'static Mime>>> =
+    LazyLock::new(RwLock::default);
+
+impl Mime {
+    fn of(name: &str) -> &'static Mime {
+        let known = MIMES.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mime) = known.get(name) {
+            return mime;
         }
-        let label = gio::content_type_get_description(mime).to_string();
-        cache.insert(mime.to_owned(), label.clone());
-        label
-    }))
+        drop(known);
+        let valid = !(name.is_empty() || name.contains('\0'));
+        if valid {
+            crate::xdg::mime_icons(name);
+        }
+        let named = valid && !gio::content_type_is_unknown(name);
+        let label = named.then(|| gio::content_type_get_description(name).to_string());
+        let mut known = MIMES.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mime) = known.get(name) {
+            return mime;
+        }
+        let mime: &'static Mime = Box::leak(Box::new(Mime {
+            name: name.to_owned(),
+            label,
+        }));
+        known.insert(&mime.name, mime);
+        mime
+    }
 }
 
 pub fn mode_string(mode: u32, kind: EntryKind) -> String {
@@ -461,7 +838,7 @@ impl GroupKey {
         match self {
             GroupKey::None => "None",
             GroupKey::Type => "Type",
-            GroupKey::Modified => "Date Modified",
+            GroupKey::Modified => "Modified",
         }
     }
 }
@@ -513,7 +890,7 @@ pub fn compare(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
         }
     }
     let ord = match sort.key {
-        SortKey::Name => entry_name_cmp(a, b),
+        SortKey::Name => compare_names(a, b),
         SortKey::Type => natural_cmp(&a.type_label(), &b.type_label()),
         SortKey::Size => a
             .size_or_folder()
@@ -525,19 +902,28 @@ pub fn compare(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
         SortKey::Owner => natural_cmp(&a.owner(), &b.owner()),
         SortKey::Group => natural_cmp(&a.group(), &b.group()),
         SortKey::Permissions => natural_cmp(&a.permissions(), &b.permissions()),
-        SortKey::Location => natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy()),
+        SortKey::Location => compare_places(a, b),
         SortKey::Items => a
-            .folder_items
+            .folder_items()
             .unwrap_or(0)
-            .cmp(&b.folder_items.unwrap_or(0)),
+            .cmp(&b.folder_items().unwrap_or(0)),
     };
     let ord = if sort.descending { ord.reverse() } else { ord };
     if ord == Ordering::Equal {
-        let tie = entry_name_cmp(a, b);
+        let tie = compare_names(a, b);
         if sort.descending { tie.reverse() } else { tie }
     } else {
         ord
     }
+}
+
+pub(crate) fn compare_places(a: &Entry, b: &Entry) -> Ordering {
+    let (a, b) = (a.place(), b.place());
+    let folder = |path: &Path| path.parent().map(|p| p.to_string_lossy().into_owned());
+    natural_cmp(
+        &folder(&a).unwrap_or_default(),
+        &folder(&b).unwrap_or_default(),
+    )
 }
 
 fn cmp_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Ordering {
@@ -557,7 +943,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
         .then_with(|| a.cmp(b))
 }
 
-fn split_extension(name: &str) -> (&str, &str) {
+pub(crate) fn split_extension(name: &str) -> (&str, &str) {
     let bytes = name.as_bytes();
     for (i, c) in name.char_indices().rev() {
         if i == 0 {
@@ -632,7 +1018,7 @@ fn digit_run_end(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn chain_end(bytes: &[u8], mut i: usize) -> (usize, usize) {
+pub(crate) fn chain_end(bytes: &[u8], mut i: usize) -> (usize, usize) {
     let mut segments = 1;
     i = digit_run_end(bytes, i);
     while i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
@@ -707,18 +1093,18 @@ fn folded_cmp(a: &str, b: &str) -> Ordering {
         .cmp(b.chars().flat_map(char::to_lowercase))
 }
 
-fn entry_name_cmp(a: &Entry, b: &Entry) -> Ordering {
+pub(crate) fn compare_names(a: &Entry, b: &Entry) -> Ordering {
     natural_cmp(&a.name, &b.name)
         .then_with(|| {
-            a.raw_name
+            a.raw_name()
                 .as_encoded_bytes()
-                .cmp(b.raw_name.as_encoded_bytes())
+                .cmp(b.raw_name().as_encoded_bytes())
         })
         .then_with(|| {
-            a.path
+            a.path()
                 .as_os_str()
                 .as_encoded_bytes()
-                .cmp(b.path.as_os_str().as_encoded_bytes())
+                .cmp(b.path().as_os_str().as_encoded_bytes())
         })
 }
 
@@ -728,16 +1114,14 @@ pub struct EntryGroup {
     pub indices: Vec<usize>,
 }
 
-pub fn group_entries(entries: &[Entry], group: GroupKey, now: DateTime<Local>) -> Vec<EntryGroup> {
-    if group == GroupKey::None {
-        return vec![EntryGroup {
-            label: String::new(),
-            indices: (0..entries.len()).collect(),
-        }];
-    }
+pub fn group_entries<'a>(
+    entries: impl IntoIterator<Item = &'a Entry>,
+    group: GroupKey,
+    now: DateTime<Local>,
+) -> Vec<EntryGroup> {
     let mut out: Vec<EntryGroup> = Vec::new();
     let mut lookup: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, entry) in entries.iter().enumerate() {
+    for (i, entry) in entries.into_iter().enumerate() {
         let label = match group {
             GroupKey::None => String::new(),
             GroupKey::Type => entry.type_label(),
@@ -789,11 +1173,35 @@ pub fn group_entries(entries: &[Entry], group: GroupKey, now: DateTime<Local>) -
     out
 }
 
+fn local_time(time: SystemTime) -> Option<DateTime<Local>> {
+    use chrono::TimeZone;
+    let (secs, nanos) = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => (i64::try_from(after.as_secs()).ok()?, after.subsec_nanos()),
+        Err(before) => {
+            let dur = before.duration();
+            let secs = i64::try_from(dur.as_secs()).ok()?;
+            let nanos = dur.subsec_nanos();
+            if nanos == 0 {
+                (secs.checked_neg()?, 0)
+            } else {
+                (secs.checked_neg()?.checked_sub(1)?, 1_000_000_000 - nanos)
+            }
+        }
+    };
+    Local.timestamp_opt(secs, nanos).earliest()
+}
+
 pub fn date_group(time: Option<SystemTime>, now: DateTime<Local>) -> &'static str {
     let Some(time) = time else {
         return "Unknown Date";
     };
-    let dt: DateTime<Local> = time.into();
+    let Some(dt) = local_time(time) else {
+        return if time < SystemTime::UNIX_EPOCH {
+            "Older"
+        } else {
+            "Future"
+        };
+    };
     let today = now.date_naive();
     let day = dt.date_naive();
     if day > today {
@@ -832,7 +1240,9 @@ pub fn relative_time(time: Option<SystemTime>, now: DateTime<Local>) -> String {
     let Some(time) = time else {
         return "Unknown".into();
     };
-    let dt: DateTime<Local> = time.into();
+    let Some(dt) = local_time(time) else {
+        return "Unknown".into();
+    };
     let secs = (now - dt).num_seconds();
     if secs.abs() < 60 {
         "Just now".into()
@@ -875,7 +1285,9 @@ pub fn format_time(
     let Some(time) = time else {
         return String::new();
     };
-    let dt: DateTime<Local> = time.into();
+    let Some(dt) = local_time(time) else {
+        return String::new();
+    };
     match format {
         crate::config::DateFormat::Iso => match clock {
             crate::config::TimeFormat::H24 => dt.format("%Y-%m-%d %H:%M").to_string(),
@@ -930,7 +1342,7 @@ mod tests {
                 None,
                 0,
             );
-            assert_eq!(entry.mime.as_deref(), Some(expected));
+            assert_eq!(entry.mime(), Some(expected));
         }
     }
 
@@ -1099,7 +1511,7 @@ mod tests {
         };
         let mut sorted = entries.clone();
         sort_entries(&mut sorted, ascending);
-        let names: Vec<&str> = sorted.iter().map(|e| e.name.as_str()).collect();
+        let names: Vec<&str> = sorted.iter().map(|e| &*e.name).collect();
         assert_eq!(
             names,
             ["archive", "Projects", "notes.txt", "README", ".zshrc"]
@@ -1112,7 +1524,7 @@ mod tests {
                 ..ascending
             },
         );
-        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        let names: Vec<&str> = entries.iter().map(|e| &*e.name).collect();
         assert_eq!(
             names,
             ["Projects", "archive", "README", "notes.txt", ".zshrc"]
@@ -1182,5 +1594,70 @@ mod tests {
         assert_eq!(date_group(Some(today.into()), now), "Today");
         assert_eq!(date_group(Some(yesterday.into()), now), "Yesterday");
         assert_eq!(date_group(None, now), "Unknown Date");
+    }
+
+    #[test]
+    fn entries_keep_the_exact_path_they_were_given() {
+        const PIECES: [&[u8]; 10] = [
+            b"/",
+            b"//",
+            b"a",
+            b"b c",
+            b".",
+            b"..",
+            b"~",
+            b"\xff",
+            "é".as_bytes(),
+            b".x",
+        ];
+        let path_of = |mut seed: usize| {
+            let mut path = Vec::new();
+            while seed > 0 {
+                path.extend_from_slice(PIECES[seed % PIECES.len()]);
+                seed /= PIECES.len();
+            }
+            PathBuf::from(OsStr::from_bytes(&path))
+        };
+        for seed in 1..20_000 {
+            let path = path_of(seed);
+            let entry = Entry::unlisted(path.clone());
+            assert_eq!(entry.path().as_os_str(), path.as_os_str());
+            assert!(entry.is_at(&path));
+            let expected = path.file_name().unwrap_or(path.as_os_str());
+            assert_eq!(entry.raw_name(), expected);
+            let mut renamed = entry.clone();
+            renamed.rename("shown".as_ref());
+            renamed.rename(OsStr::from_bytes(b"\xfe"));
+            assert_eq!(renamed.path().as_os_str(), path.as_os_str());
+            assert_eq!(renamed.raw_name(), OsStr::from_bytes(b"\xfe"));
+        }
+    }
+
+    #[test]
+    fn archive_nul_names_and_extreme_dates_never_panic() {
+        let now = Local::now();
+        let far_past = system_time_from_unix(i64::MIN / 2);
+        let far_future = system_time_from_unix(i64::MAX / 2);
+        let entry = Entry::from_archive(
+            Path::new("/z.zip"),
+            &[],
+            "a\0b.txt".into(),
+            false,
+            10,
+            far_past,
+            0,
+        );
+        assert!(entry.known_mime().is_none());
+        assert_eq!(date_group(far_past, now), "Older");
+        assert_eq!(date_group(far_future, now), "Future");
+        assert_eq!(relative_time(far_past, now), "Unknown");
+        assert_eq!(
+            format_time(
+                far_past,
+                crate::config::DateFormat::Iso,
+                crate::config::TimeFormat::H24
+            ),
+            ""
+        );
     }
 }

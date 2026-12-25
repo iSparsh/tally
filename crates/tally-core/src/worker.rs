@@ -1,13 +1,16 @@
+use std::ffi::CStr;
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use image::ImageReader;
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageFormat, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{self, ArchiveFormat, Member};
@@ -30,6 +33,15 @@ const HEADER_BYTES: usize = 8;
 const ERROR_CHARS: usize = 160;
 const STOPPED: &str = "The preview helper stopped while reading this file";
 
+const HEADER_SCAN: usize = 64;
+const AVIF_BRANDS: &[&[u8]] = &[b"avif", b"avis"];
+const HEIF_BRANDS: &[&[u8]] = &[
+    b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1",
+];
+const DAV1D_LIBRARY: &CStr = c"libdav1d.so.7";
+const HEIF_LIBRARY: &CStr = c"libheif.so.1";
+const HEIF_INIT: &CStr = c"heif_init";
+const TGA_HEADER_BYTES: usize = 18;
 const SYS_CREATE_RULESET: libc::c_long = 444;
 const SYS_RESTRICT_SELF: libc::c_long = 446;
 const CREATE_RULESET_VERSION: u32 = 1;
@@ -63,11 +75,15 @@ impl Rgba {
     ) -> Result<Rgba> {
         let fits = (1..=max_px).contains(&width) && (1..=max_px).contains(&height);
         let frames = delays_ms.len().max(1) as u64;
-        let frame_bytes = u64::from(width) * u64::from(height) * 4;
-        let total = frame_bytes * frames;
+        let total = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))
+            .and_then(|frame| frame.checked_mul(frames));
         let within = delays_ms.len() <= ANIMATION_MAX_FRAMES
-            && (frames == 1 || total <= ANIMATION_MAX_BYTES as u64);
-        if !fits || !within || pixels.len() as u64 != total {
+            && total.is_some_and(|total| {
+                (frames == 1 || total <= ANIMATION_MAX_BYTES as u64) && pixels.len() as u64 == total
+            });
+        if !fits || !within {
             bail!("the decoded image has the wrong size");
         }
         Ok(Rgba {
@@ -180,6 +196,10 @@ pub fn enable(program: impl Into<PathBuf>) {
     let _ = PROGRAM.set(program.into());
 }
 
+pub(crate) fn program() -> Option<&'static Path> {
+    PROGRAM.get().map(PathBuf::as_path)
+}
+
 pub fn limits() -> Limits {
     Limits {
         cpu_seconds: Some(CPU_SECONDS),
@@ -262,10 +282,56 @@ fn read_capped(input: File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn header_size(bytes: &[u8]) -> Result<(u32, u32)> {
+fn looks_like_tga(bytes: &[u8]) -> bool {
+    bytes.len() > TGA_HEADER_BYTES
+        && bytes[1] <= 1
+        && matches!(bytes[2], 1..=3 | 9..=11)
+        && matches!(bytes[16], 8 | 15 | 16 | 24 | 32)
+        && bytes[12..14] != [0, 0]
+        && bytes[14..16] != [0, 0]
+}
+
+fn reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    if reader.format().is_none() && looks_like_tga(bytes) {
+        reader.set_format(ImageFormat::Tga);
+    }
     reader.limits(thumbnails::image_limits());
-    reader.into_dimensions().context("reading the image header")
+    Ok(reader)
+}
+
+fn header_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    reader(bytes)?
+        .into_dimensions()
+        .context("reading the image header")
+}
+
+fn srgb(linear: f32) -> f32 {
+    if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn is_linear(image: &DynamicImage) -> bool {
+    matches!(
+        image,
+        DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)
+    )
+}
+
+fn displayable(image: DynamicImage) -> RgbaImage {
+    if !is_linear(&image) {
+        return image.into_rgba8();
+    }
+    let mut linear = image.into_rgba32f();
+    for pixel in linear.pixels_mut() {
+        for channel in &mut pixel.0[..3] {
+            *channel = srgb(channel.clamp(0.0, 1.0));
+        }
+    }
+    DynamicImage::ImageRgba32F(linear).into_rgba8()
 }
 
 pub fn decode_builtin(bytes: &[u8], max_px: u32, _animate: bool) -> Result<Rgba> {
@@ -273,16 +339,59 @@ pub fn decode_builtin(bytes: &[u8], max_px: u32, _animate: bool) -> Result<Rgba>
     if u64::from(width) * u64::from(height) > thumbnails::IMAGE_MAX_PIXELS {
         bail!("the image is too large to preview");
     }
-    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    reader.limits(thumbnails::image_limits());
-    let image = reader.decode().context("decoding the image")?;
-    let image = if image.width().max(image.height()) > max_px {
-        image.thumbnail(max_px, max_px)
-    } else {
+    let image = reader(bytes)?.decode().context("decoding the image")?;
+    let image = if image.width().max(image.height()) <= max_px {
         image
+    } else if is_linear(&image) {
+        image.resize(max_px, max_px, FilterType::Triangle)
+    } else {
+        image.thumbnail(max_px, max_px)
     };
-    let rgba = image.into_rgba8();
+    let rgba = displayable(image);
     Rgba::new(rgba.width(), rgba.height(), rgba.into_raw(), max_px)
+}
+
+fn load_library(name: &CStr) -> Option<*mut libc::c_void> {
+    #[cfg_attr(not(test), expect(unsafe_code))]
+    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+    (!handle.is_null()).then_some(handle)
+}
+
+#[cfg_attr(not(test), expect(unsafe_code))]
+fn load_heif() {
+    let Some(library) = load_library(HEIF_LIBRARY) else {
+        return;
+    };
+    let symbol = unsafe { libc::dlsym(library, HEIF_INIT.as_ptr()) };
+    if !symbol.is_null() {
+        let init: unsafe extern "C" fn(*mut libc::c_void) -> HeifError =
+            unsafe { std::mem::transmute(symbol) };
+        unsafe { init(std::ptr::null_mut()) };
+    }
+}
+
+fn load_codecs(input: &File) {
+    let mut head = [0; HEADER_SCAN];
+    let read = input.read_at(&mut head, 0).unwrap_or(0);
+    let head = &head[..read];
+    if head.get(4..8) != Some(b"ftyp") {
+        return;
+    }
+    let brands = |known: &[&[u8]]| head[8..].chunks(4).any(|brand| known.contains(&brand));
+    if brands(AVIF_BRANDS) {
+        if load_library(DAV1D_LIBRARY).is_none() {
+            load_heif();
+        }
+    } else if brands(HEIF_BRANDS) {
+        load_heif();
+    }
+}
+
+#[repr(C)]
+struct HeifError {
+    code: libc::c_int,
+    subcode: libc::c_int,
+    message: *const libc::c_char,
 }
 
 #[repr(C)]
@@ -292,12 +401,9 @@ struct RulesetAttr {
     scoped: u64,
 }
 
+#[cfg_attr(not(test), expect(unsafe_code))]
 pub fn lockdown() -> Result<bool> {
-    unsafe {
-        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-            bail!(std::io::Error::last_os_error());
-        }
-    }
+    rustix::thread::set_no_new_privs(true)?;
     let abi = unsafe {
         libc::syscall(
             SYS_CREATE_RULESET,
@@ -341,6 +447,7 @@ pub fn serve(args: &[String], decode: Decoder) -> i32 {
     let outcome = (|| -> Result<Vec<u8>> {
         let job: Job = serde_json::from_str(args.first().context("no job was given")?)?;
         let input = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+        load_codecs(&input);
         lockdown()?;
         job.perform(input, decode)
     })();
@@ -408,6 +515,8 @@ mod tests {
         let mut lying = Rgba::new(1, 1, vec![0; 4], 4).unwrap().encode();
         lying[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Rgba::decode(lying, 4).is_err());
+        assert!(Rgba::animated(u32::MAX, u32::MAX, Vec::new(), Vec::new(), 0).is_err());
+        assert!(Rgba::animated(u32::MAX, u32::MAX, Vec::new(), Vec::new(), u32::MAX).is_err());
     }
 
     #[test]
@@ -449,5 +558,39 @@ mod tests {
         let input = File::open(png(dir.path(), 4, 4)).unwrap();
         let error = run_program(&helper, Job::Size, input).unwrap_err();
         assert_eq!(error.to_string(), "/");
+    }
+
+    #[test]
+    fn rgba_wire_decode_handles_arbitrary_and_mutated_bytes() {
+        use tear_pbt::prelude::*;
+
+        const RUNS: usize = 300;
+
+        let valid = Rgba::animated(2, 2, vec![7; 32], vec![20, 40], 16)
+            .unwrap()
+            .encode();
+        let mutated = gens::tuple((gens::usize_range(0..=valid.len()), gens::bytes_len(0..=32)))
+            .map(move |(cut, patch)| {
+                let mut bytes = valid.clone();
+                bytes.truncate(cut.min(bytes.len()));
+                bytes.extend_from_slice(&patch);
+                bytes
+            });
+        let payload = gens::frequency([(3, mutated), (3, gens::bytes_len(0..=256))]);
+        let max_px = gens::constant_from([0u32, 1, 16, 256, u32::MAX]);
+
+        property((payload, max_px), |_, (bytes, max_px)| {
+            if let Ok(rgba) = Rgba::decode(bytes, max_px) {
+                prop_assert!(rgba.width >= 1 && rgba.width <= max_px);
+                prop_assert!(rgba.height >= 1 && rgba.height <= max_px);
+                prop_assert_eq!(rgba.pixels.len(), rgba.frame_bytes() * rgba.frame_count());
+                let again = Rgba::decode(rgba.clone().encode(), max_px).unwrap();
+                prop_assert_eq!(again, rgba);
+            }
+        })
+        .id("fuzz-worker-rgba-wire-decode")
+        .runs(RUNS)
+        .failure_dir("none")
+        .check();
     }
 }

@@ -1,10 +1,11 @@
 use std::fmt::Write as _;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use resvg::tiny_skia::{
     FillRule, FilterQuality, Mask, PathBuilder, Pixmap, PixmapPaint, Rect, Transform,
 };
 use resvg::usvg;
+use resvg::usvg::fontdb::Database;
 use rune::{Color, DragImage, Icon, Image};
 use rune_kit::Kit;
 
@@ -24,6 +25,8 @@ const FAN_PIVOT: f32 = 1.8;
 const MARGIN: f32 = 16.0;
 const CANVAS: f32 = CARD + MARGIN * 2.0;
 const FONT_FAMILIES: &str = "Inter, 'Noto Sans', 'DejaVu Sans', sans-serif";
+const BUNDLED_LETTERS: std::ops::Range<char> = '\0'..'\u{500}';
+const BUNDLED_PUNCTUATION: std::ops::Range<char> = '\u{2010}'..'\u{2030}';
 
 #[derive(Clone, Copy)]
 pub struct CardStyle {
@@ -75,12 +78,17 @@ pub fn image(
     };
     let angles = fan(count);
     let front = angles.last().copied().unwrap_or(0.0);
-    render_svg(&mut pixmap, &card_svg(&style, icon, name, &angles), scale)?;
+    render_svg(
+        &mut pixmap,
+        &card_svg(&style, icon, name, &angles),
+        name,
+        scale,
+    )?;
     if let Visual::Picture(picture) = &visual {
         draw_picture(&mut pixmap, picture, style.image_radius, scale, front)?;
     }
     if count > 1 {
-        render_svg(&mut pixmap, &badge_svg(&style, count, front), scale)?;
+        render_svg(&mut pixmap, &badge_svg(&style, count, front), "", scale)?;
     }
     let png = encode(&pixmap)?;
     let mut hotspot = resvg::tiny_skia::Point::from_xy(CARD / 2.0, VISUAL_TOP + VISUAL / 2.0);
@@ -136,8 +144,12 @@ fn card_group(angle: f32) -> String {
     )
 }
 
-fn render_svg(pixmap: &mut Pixmap, svg: &str, scale: f32) -> Option<()> {
-    let tree = usvg::Tree::from_str(svg, &options()).ok()?;
+fn render_svg(pixmap: &mut Pixmap, svg: &str, text: &str, scale: f32) -> Option<()> {
+    let options = usvg::Options {
+        fontdb: fonts_for(text),
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_str(svg, &options).ok()?;
     resvg::render(
         &tree,
         Transform::from_scale(scale, scale),
@@ -146,21 +158,38 @@ fn render_svg(pixmap: &mut Pixmap, svg: &str, scale: f32) -> Option<()> {
     Some(())
 }
 
-fn options() -> usvg::Options<'static> {
-    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    let fonts = FONTS.get_or_init(|| {
-        let mut db = usvg::fontdb::Database::new();
+fn bundled(text: &str) -> bool {
+    text.chars()
+        .all(|c| BUNDLED_LETTERS.contains(&c) || BUNDLED_PUNCTUATION.contains(&c))
+}
+
+fn bundled_fonts() -> Database {
+    let mut db = Database::new();
+    for &font in rune_theme_opencode::FONTS {
+        db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(font)));
+    }
+    db
+}
+
+fn fonts_for(text: &str) -> Arc<Database> {
+    static BUNDLED: LazyLock<Arc<Database>> = LazyLock::new(|| Arc::new(bundled_fonts()));
+    static INSTALLED: LazyLock<Arc<Database>> = LazyLock::new(|| {
+        let mut db = bundled_fonts();
         db.load_system_fonts();
         Arc::new(db)
     });
-    usvg::Options {
-        fontdb: fonts.clone(),
-        ..usvg::Options::default()
+    if bundled(text) {
+        BUNDLED.clone()
+    } else {
+        INSTALLED.clone()
     }
 }
 
-pub fn warm() {
-    std::thread::spawn(|| drop(options()));
+pub fn prepare(name: &str) {
+    if !bundled(name) {
+        let name = name.to_owned();
+        std::thread::spawn(move || drop(fonts_for(&name)));
+    }
 }
 
 fn open_svg() -> String {

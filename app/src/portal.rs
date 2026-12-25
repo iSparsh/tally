@@ -303,18 +303,17 @@ async fn choose(
     }
     match response {
         Ok(response) if !response.cancelled => {
-            results.insert("uris".into(), strings_value(response.uris));
-            if let Some(filter) = response.current_filter {
-                results.insert(
-                    "current_filter".into(),
-                    OwnedValue::try_from(zbus::zvariant::Value::from(filter)).unwrap(),
-                );
+            let Some(uris) = owned(response.uris) else {
+                return (2, results);
+            };
+            results.insert("uris".into(), uris);
+            if let Some(filter) = response.current_filter.and_then(owned) {
+                results.insert("current_filter".into(), filter);
             }
-            if !response.choices.is_empty() {
-                results.insert(
-                    "choices".into(),
-                    OwnedValue::try_from(zbus::zvariant::Value::from(response.choices)).unwrap(),
-                );
+            if !response.choices.is_empty()
+                && let Some(choices) = owned(response.choices)
+            {
+                results.insert("choices".into(), choices);
             }
             (0, results)
         }
@@ -366,8 +365,8 @@ fn option_bytes(options: &HashMap<String, OwnedValue>, key: &str) -> Option<Vec<
         .and_then(|v| Vec::<u8>::try_from(v.clone()).ok())
 }
 
-fn strings_value(values: Vec<String>) -> OwnedValue {
-    OwnedValue::try_from(zbus::zvariant::Value::from(values)).expect("owned URI strings")
+fn owned(value: impl Into<zbus::zvariant::Value<'static>>) -> Option<OwnedValue> {
+    OwnedValue::try_from(value.into()).ok()
 }
 
 fn forward(

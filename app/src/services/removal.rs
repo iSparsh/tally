@@ -24,7 +24,15 @@ impl Removal {
 
     fn run(self, error: Option<String>) -> Event {
         match self {
-            Self::Check(drive) if error.is_none() => {
+            Self::Check(drive) => {
+                if let Some(reason) = error {
+                    return Event::DriveDone {
+                        device: drive.device,
+                        name: drive.name,
+                        action: DriveAction::Eject,
+                        result: Err(reason),
+                    };
+                }
                 if let Err(reason) = guarded(|| drive.plan(mounts::Removal::Eject))
                     .and_then(|plan| plan.map_err(|e| e.to_string()))
                 {
@@ -41,12 +49,6 @@ impl Removal {
                 let result = perform(error, || tally_core::remote::unmount(&uri));
                 Event::DisconnectDone { uri, result }
             }
-            Self::Check(drive) => Event::DriveDone {
-                device: drive.device,
-                name: drive.name,
-                action: DriveAction::Eject,
-                result: Err(error.unwrap()),
-            },
             Self::Drive(drive, action) => {
                 let result = perform(error, || {
                     match action {
@@ -74,6 +76,11 @@ impl Removal {
 
 fn removal_error(root: Option<&Path>, error: &anyhow::Error) -> String {
     let mut message = format!("{error:#}");
+    for cause in error.chain() {
+        if let Some(zbus::Error::MethodError(name, Some(_), _)) = cause.downcast_ref() {
+            message = message.replace(&format!("{name}: "), "");
+        }
+    }
     let Some(root) = root else { return message };
     let busy = error.chain().any(|cause| {
         matches!(cause.downcast_ref::<zbus::Error>(), Some(zbus::Error::MethodError(name, ..))
@@ -109,7 +116,7 @@ fn perform(error: Option<String>, work: impl FnOnce() -> anyhow::Result<()>) -> 
 static REMOVING: Mutex<()> = Mutex::new(());
 
 pub(super) enum Work {
-    Files(OperationRequest),
+    Files(Box<OperationRequest>),
     Remove {
         window: u64,
         id: u64,
@@ -197,8 +204,15 @@ impl Removals {
     }
 }
 
-impl Operation {
-    pub(super) fn affected_roots(&self, roots: &[PathBuf]) -> Arc<[PathBuf]> {
+pub(super) trait Reach {
+    fn affected_roots(&self, roots: &[PathBuf]) -> Arc<[PathBuf]>;
+    fn touches(&self, root: &Path) -> bool;
+    fn small(&self) -> Option<Vec<PathBuf>>;
+    fn clear_of(&self, path: &Path) -> bool;
+}
+
+impl Reach for Operation {
+    fn affected_roots(&self, roots: &[PathBuf]) -> Arc<[PathBuf]> {
         if matches!(self, Self::History { .. }) {
             return Arc::default();
         }
@@ -210,7 +224,7 @@ impl Operation {
     }
 
     fn touches(&self, root: &Path) -> bool {
-        let covered = |path: &PathBuf| {
+        let covered = |path: &Path| {
             if root.is_absolute() {
                 path.starts_with(root) || root.starts_with(path)
             } else {
@@ -224,19 +238,49 @@ impl Operation {
                 sources: paths,
                 dest,
                 ..
-            } => covered(dest) || paths.iter().any(covered),
+            } => covered(dest) || paths.iter().any(|path| covered(path)),
             Self::Delete { targets, .. } => targets.iter().any(|target| covered(&target.path)),
-            Self::Trash { paths } => paths.iter().any(covered),
+            Self::Trash { paths } => paths.iter().any(|path| covered(path)),
             Self::CreateDir { parent, .. } | Self::CreateFile { parent, .. } => covered(parent),
             Self::CreateLink { target, link, .. } => covered(target) || covered(link),
             Self::Rename { path, .. } => covered(path),
             Self::BatchRename { pairs } => pairs.iter().any(|(a, b)| covered(a) || covered(b)),
             Self::Extract { archive, dest, .. } => covered(archive) || covered(dest),
-            Self::Restore { entries } => entries
-                .iter()
-                .any(|entry| covered(&entry.path) || entry.real_path.as_ref().is_some_and(covered)),
+            Self::Restore { items } => items.iter().any(|item| {
+                covered(&item.target.path) || item.held_at.as_deref().is_some_and(covered)
+            }),
             Self::History { .. } => true,
         }
+    }
+
+    fn small(&self) -> Option<Vec<PathBuf>> {
+        match self {
+            Self::Rename { path, name } => Some(vec![path.clone(), path.with_file_name(name)]),
+            Self::CreateDir { parent, name } | Self::CreateFile { parent, name, .. } => {
+                Some(vec![parent.join(name)])
+            }
+            _ => None,
+        }
+        .filter(|paths| paths.iter().all(|path| path.is_absolute()))
+    }
+
+    fn clear_of(&self, path: &Path) -> bool {
+        let (Self::Copy { paths, dest } | Self::Move { paths, dest }) = self else {
+            return !self.touches(path);
+        };
+        let meets = |other: &Path| path.starts_with(other) || other.starts_with(path);
+        let arriving = path
+            .strip_prefix(dest)
+            .ok()
+            .and_then(|inside| inside.iter().next())
+            .is_some_and(|name| {
+                paths.iter().any(|source| {
+                    source.file_stem().is_some_and(|stem| {
+                        name.as_encoded_bytes().starts_with(stem.as_encoded_bytes())
+                    })
+                })
+            });
+        !arriving && !dest.starts_with(path) && !paths.iter().any(|source| meets(source))
     }
 }
 
@@ -302,12 +346,19 @@ impl Services {
 
     pub(super) fn run_work(&self, work: Work) {
         match work {
-            Work::Files(OperationRequest {
-                window,
-                id,
-                operation,
-            }) => {
-                if guarded(|| self.execute_operation(window, id, operation)).is_err() {
+            Work::Files(request) => {
+                let OperationRequest {
+                    window,
+                    id,
+                    operation,
+                    record,
+                } = *request;
+
+                if guarded(|| {
+                    self.execute_operation(window, id, Arc::unwrap_or_clone(operation), record)
+                })
+                .is_err()
+                {
                     self.finish_operation(
                         window,
                         id,
@@ -389,6 +440,24 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_runs_beside_a_copy_only_when_they_share_nothing() {
+        let running = copy("/slow/tree", "/home/pb");
+        for (path, clear) in [
+            ("/home/pb/f1.txt", true),
+            ("/home/other", true),
+            ("/slow/tree2", true),
+            ("/home/pb/tree", false),
+            ("/home/pb/tree (2)/a", false),
+            ("/home/pb", false),
+            ("/home", false),
+            ("/slow/tree/d1", false),
+            ("/slow", false),
+        ] {
+            assert_eq!(running.clear_of(Path::new(path)), clear, "{path}");
+        }
+    }
+
+    #[test]
     fn queued_copy_tracks_both_endpoints_before_progress_arrives() {
         let roots = [
             "/media/photos",
@@ -462,13 +531,8 @@ mod tests {
 
     #[test]
     fn removal_waits_only_behind_work_on_its_volume_or_of_unknown_scope() {
-        let control = |scope: Option<Operation>| OpControl {
-            roots: Arc::default(),
-            scope: scope.map(Arc::new),
-            window: 1,
-            cancel: Arc::default(),
-            paused: Arc::default(),
-        };
+        let control =
+            |scope: Option<Operation>| OpControl::new(1, scope.map(Arc::new), Arc::default());
         let root = Path::new("/media/backup");
         let unrelated = [control(Some(copy("/media/photos/a", "/home/test")))];
         assert!(idle(unrelated.iter(), root));

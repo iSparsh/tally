@@ -1,11 +1,13 @@
 const ISOLATED: &str = "TALLY_ISOLATED_TEST";
-const FORWARDED: [&str; 6] = [
+const FORWARDED: [&str; 8] = [
     "PBT_REPLAY",
     "PBT_SEED",
     "PBT_MAX_RUNS",
     "PBT_STATS",
     "PBT_FAILURE_DIR",
     "PBT_PROFILE",
+    "TALLY_RENDER_DIR",
+    "TALLY_NEARBY_SHOTS_DIR",
 ];
 
 pub fn run(name: &str, test: impl FnOnce()) {
@@ -36,6 +38,7 @@ pub fn run(name: &str, test: impl FnOnce()) {
         ])
         .env_clear()
         .env(ISOLATED, name)
+        .env(crate::own_home::OWN_HOME, dir.path())
         .env("HOME", &home)
         .env("TMPDIR", dir.path())
         .env("XDG_CONFIG_HOME", home.join("config"))
@@ -44,6 +47,7 @@ pub fn run(name: &str, test: impl FnOnce()) {
         .env("XDG_STATE_HOME", home.join("state"))
         .env("XDG_RUNTIME_DIR", home.join("runtime"))
         .env("TALLY_TRASH_DIR", &trash)
+        .env("TALLY_TAILSCALE_SOCK", home.join("no-tailscale"))
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={}", home.join("no-bus").display()),

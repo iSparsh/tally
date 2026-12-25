@@ -1,0 +1,36 @@
+id = "tally.tailscale"
+name = "Tailscale"
+description = "Open and send files to your own devices anywhere."
+icon = "monitor"
+access = ["selection", "network", "exec:tailscale"]
+
+[[settings]]
+key = "sidebar"
+label = "Show devices in sidebar"
+type = "bool"
+default = true
+
+[[settings]]
+key = "offline"
+label = "Show offline devices"
+type = "bool"
+default = false
+
+[[settings]]
+key = "protocol"
+label = "Open devices with"
+hint = "Auto uses SMB for Windows and SFTP for the rest."
+type = "choice"
+default = "auto"
+options = [
+  { value = "auto", label = "Auto" },
+  { value = "sftp", label = "SFTP" },
+  { value = "smb", label = "SMB" },
+]
+
+[[settings]]
+key = "user"
+label = "User name"
+hint = "Your login on those devices, when it is not the same as here."
+type = "string"
+placeholder = "Same as here"

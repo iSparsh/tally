@@ -7,6 +7,7 @@ use crossbeam_channel::Sender;
 
 use crate::entry::Entry;
 use crate::listing::ListOptions;
+use crate::nearby::rclone::{MountedDrive, RcloneClient};
 
 #[derive(Clone, Debug)]
 pub struct SearchOptions {
@@ -34,8 +35,14 @@ impl Default for SearchOptions {
 #[derive(Clone, Debug)]
 pub enum SearchEvent {
     Batch(Vec<Entry>),
-    Progress { scanned: usize },
-    Done { scanned: usize, elapsed: Duration },
+    Progress {
+        scanned: usize,
+    },
+    Done {
+        scanned: usize,
+        elapsed: Duration,
+        capped: bool,
+    },
     Failed(String),
 }
 
@@ -62,10 +69,17 @@ struct Scan<'a> {
     scanned: usize,
     batch: Vec<Entry>,
     found: usize,
+    loose: usize,
+    capped: bool,
 }
 
 impl Scan<'_> {
     fn consider(&mut self, path: &Path, name: &str) -> bool {
+        let follow = self.opts.list.follow_links;
+        self.consider_as(name, || Entry::from_path(path, follow))
+    }
+
+    fn consider_as(&mut self, name: &str, describe: impl FnOnce() -> Entry) -> bool {
         self.scanned += 1;
         if self.scanned.is_multiple_of(512) {
             let _ = self.events.send(SearchEvent::Progress {
@@ -81,16 +95,26 @@ impl Scan<'_> {
         if !self.opts.list.show_hidden && name.starts_with('.') {
             return false;
         }
-        let mut entry = Entry::from_path(path, self.opts.list.follow_links);
+        if name.to_lowercase().contains(self.query) {
+            if self.found == self.opts.max_results {
+                self.capped = true;
+                return true;
+            }
+            self.found += 1;
+        } else if self.loose < self.opts.max_results {
+            self.loose += 1;
+        } else {
+            self.capped = true;
+            return false;
+        }
+        let mut entry = describe();
         entry.hidden = name.starts_with('.');
-        entry.path = path.to_path_buf();
-        entry.folder_items = Some(score as u64);
+        entry.set_score(score);
         self.batch.push(entry);
-        self.found += 1;
         if self.batch.len() >= 128 {
             self.flush();
         }
-        self.found >= self.opts.max_results
+        false
     }
 
     fn flush(&mut self) {
@@ -106,7 +130,24 @@ impl Scan<'_> {
         let _ = self.events.send(SearchEvent::Done {
             scanned: self.scanned,
             elapsed: started.elapsed(),
+            capped: self.capped,
         });
+    }
+
+    fn ask_drive(&mut self, root: &Path, drive: &MountedDrive) -> Result<(), String> {
+        let hidden = self.opts.list.show_hidden;
+        let control = self.control;
+        RcloneClient::default().list_names(drive, &control.cancel, |found| {
+            if !hidden && found.path.split('/').any(|part| part.starts_with('.')) {
+                return true;
+            }
+            let path = root.join(&found.path);
+            let modified = found.modified();
+            let size = found.size.max(0) as u64;
+            !self.consider_as(&found.name, || {
+                Entry::described(path, found.is_dir, size, modified)
+            })
+        })
     }
 
     fn walk_jwalk(&mut self, root: &Path) -> bool {
@@ -121,11 +162,16 @@ impl Scan<'_> {
             .skip_hidden(!self.opts.list.show_hidden)
             .follow_links(self.opts.list.follow_links)
             .process_read_dir(move |_, _, _, children| {
-                children.retain(|child| match child {
-                    Ok(entry) => !skip.iter().any(|skipped| entry.path() == *skipped),
-                    Err(_) => true,
-                });
-                children.sort_by_key(|child| match child {
+                if !skip.is_empty() {
+                    children.retain(|child| match child {
+                        Ok(entry) => !skip.contains(&entry.path()),
+                        Err(_) => true,
+                    });
+                }
+                if priority.is_empty() {
+                    return;
+                }
+                children.sort_by_cached_key(|child| match child {
                     Ok(entry) => {
                         let path = entry.path();
                         if priority
@@ -209,8 +255,15 @@ pub fn run(
         let _ = events.send(SearchEvent::Done {
             scanned: 0,
             elapsed: started.elapsed(),
+            capped: false,
         });
         return;
+    }
+    let mut opts = opts;
+    let drive = crate::nearby::rclone::drive_holding(&root);
+    if drive.is_none() {
+        opts.skip
+            .extend(crate::mounts::network_folders_below(&root));
     }
     let mut scan = Scan {
         query: &query,
@@ -220,7 +273,20 @@ pub fn run(
         scanned: 0,
         batch: Vec::new(),
         found: 0,
+        loose: 0,
+        capped: false,
     };
+    if let Some(drive) = drive
+        && RcloneClient::default().is_installed()
+    {
+        match scan.ask_drive(&root, &drive) {
+            Ok(()) => scan.finish(started),
+            Err(error) => {
+                let _ = events.send(SearchEvent::Failed(error));
+            }
+        }
+        return;
+    }
     if opts.respect_ignore {
         let mut skip = opts.skip.clone();
         let near = opts.priority.iter().find(|near| {
@@ -292,10 +358,7 @@ pub fn fuzzy_score(name: &str, query: &str) -> Option<u32> {
 
 pub fn sort_hits(entries: &mut [Entry]) {
     entries.sort_by(|a, b| {
-        let score = b
-            .folder_items
-            .unwrap_or(0)
-            .cmp(&a.folder_items.unwrap_or(0));
+        let score = b.score().cmp(&a.score());
         if score == std::cmp::Ordering::Equal {
             crate::entry::natural_cmp(&a.name, &b.name)
         } else {
@@ -343,7 +406,7 @@ mod integration_tests {
         let mut names = Vec::new();
         while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
             if let SearchEvent::Batch(entries) = event {
-                names.extend(entries.into_iter().map(|e| e.name));
+                names.extend(entries.into_iter().map(|e| e.name.to_string()));
             }
         }
         names.sort();
@@ -365,11 +428,75 @@ mod integration_tests {
         let mut names = Vec::new();
         while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
             if let SearchEvent::Batch(entries) = event {
-                names.extend(entries.into_iter().map(|e| e.name));
+                names.extend(entries.into_iter().map(|e| e.name.to_string()));
             }
         }
         names.sort();
         names
+    }
+
+    #[test]
+    fn loose_matches_do_not_crowd_out_a_name_that_contains_the_query() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("deep")).unwrap();
+        for n in 0..9 {
+            std::fs::write(dir.path().join(format!("l-o-c-k-{n}")), "a").unwrap();
+        }
+        std::fs::write(dir.path().join("deep/lock"), "a").unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        run(
+            dir.path().to_path_buf(),
+            "lock".into(),
+            SearchOptions {
+                max_results: 3,
+                ..SearchOptions::default()
+            },
+            SearchControl::default(),
+            tx,
+        );
+        let mut whole = true;
+        let names: Vec<_> = rx
+            .iter()
+            .filter_map(|event| match event {
+                SearchEvent::Batch(entries) => Some(entries),
+                SearchEvent::Done { capped, .. } => {
+                    whole = !capped;
+                    None
+                }
+                _ => None,
+            })
+            .flatten()
+            .map(|e| e.name.to_string())
+            .collect();
+        assert_eq!(names.len(), 4);
+        assert!(!whole);
+        assert!(names.iter().any(|name| name == "lock"));
+    }
+
+    #[test]
+    fn a_search_that_finds_exactly_its_limit_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        for (files, cut) in [(3, false), (4, true)] {
+            for n in 0..files {
+                std::fs::write(dir.path().join(format!("lock-{n}")), "a").unwrap();
+            }
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let opts = SearchOptions {
+                max_results: 3,
+                ..SearchOptions::default()
+            };
+            let control = SearchControl::default();
+            run(dir.path().into(), "lock".into(), opts, control, tx);
+            let mut found = 0;
+            for event in rx {
+                match event {
+                    SearchEvent::Batch(entries) => found += entries.len(),
+                    SearchEvent::Done { capped, .. } => assert_eq!(capped, cut),
+                    _ => {}
+                }
+            }
+            assert_eq!(found, 3);
+        }
     }
 
     #[test]
