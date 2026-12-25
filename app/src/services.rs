@@ -157,6 +157,7 @@ pub enum Event {
         drives: Vec<tally_core::mounts::Drive>,
         remote: Vec<(String, String)>,
         network_mounts: Vec<tally_core::mounts::NetworkMount>,
+        managed_mounts: Vec<tally_core::nearby::connect::ManagedMount>,
         cloud_remotes: Vec<tally_core::nearby::rclone::CloudRemote>,
         dropbox_folders: Vec<tally_core::nearby::rclone::DropboxFolder>,
         places: Arc<Vec<(String, PathBuf)>>,
@@ -245,6 +246,7 @@ pub struct JobView {
     pub progress: Progress,
     pub running: bool,
     pub paused: bool,
+    pub unpausable: bool,
     pub started: Option<Instant>,
     pub ended: Option<Instant>,
     pub heard: Option<Instant>,
@@ -407,7 +409,9 @@ pub struct Services {
     pub history: Mutex<History>,
     commands: Mutex<VecDeque<AppCommand>>,
     plugins: RwLock<crate::plugins::PluginCatalog>,
-    plugin_cancels: Mutex<HashMap<u64, tally_core::plugins::CancelHandle>>,
+    plugins_io: Mutex<()>,
+    plugins_gen: AtomicU64,
+    plugin_cancels: Mutex<HashMap<u64, (tally_core::plugins::CancelHandle, bool)>>,
     pub nearby: nearby::NearbyServices,
 }
 
@@ -783,6 +787,8 @@ impl Services {
             history: Mutex::new(History::default()),
             commands: Mutex::new(VecDeque::new()),
             plugins: RwLock::new(crate::plugins::PluginCatalog::default()),
+            plugins_io: Mutex::default(),
+            plugins_gen: AtomicU64::new(0),
             plugin_cancels: Mutex::new(HashMap::new()),
             nearby: nearby::NearbyServices::default(),
         });
@@ -903,6 +909,7 @@ impl Services {
                         .chain(remote.iter().map(|(_, uri)| PathBuf::from(uri)))
                         .collect();
                     let network_mounts = previous.network_mounts();
+                    let managed_mounts = worker.managed_mounts_snapshot();
                     let cloud_remotes = tally_core::nearby::rclone::discover_remotes();
                     let dropbox_folders = tally_core::nearby::rclone::discover_dropbox_folders();
                     let bookmarks = tally_core::xdg::read_bookmarks();
@@ -914,6 +921,7 @@ impl Services {
                                 drives: drives.clone(),
                                 remote: remote.clone(),
                                 network_mounts: network_mounts.clone(),
+                                managed_mounts: managed_mounts.clone(),
                                 cloud_remotes: cloud_remotes.clone(),
                                 dropbox_folders: dropbox_folders.clone(),
                                 bookmarks: bookmarks.clone(),
@@ -1891,7 +1899,7 @@ impl Services {
     }
 
     pub fn cancel_operation(&self, id: u64) {
-        if let Some(cancel) = self.plugin_cancels.lock().get(&id).cloned() {
+        if let Some((cancel, _)) = self.plugin_cancels.lock().get(&id).cloned() {
             cancel.cancel();
             return;
         }
@@ -1938,11 +1946,24 @@ impl Services {
     pub fn refresh_plugins(&self) {
         let services = self.shared();
         self.background(move || {
+            let _io = services.plugins_io.lock();
+            let start_gen = services.plugins_gen.load(Ordering::Acquire);
             let fresh = crate::plugins::PluginCatalog::load();
             {
                 let mut current = services.plugins.write();
                 let errors = std::mem::take(&mut current.runtime_errors);
-                *current = fresh;
+                if services.plugins_gen.load(Ordering::Acquire) == start_gen {
+                    *current = fresh;
+                } else {
+                    let store = current.store.clone();
+                    let store_error = current.store_error.clone();
+                    let records = tally_core::plugins::discover(&store);
+                    let watched_dirs =
+                        crate::plugins::PluginCatalog::compute_watched_dirs(&records);
+                    current.records = records;
+                    current.watched_dirs = watched_dirs;
+                    current.store_error = store_error;
+                }
                 let ids: HashSet<&str> = current.records.iter().map(|r| r.id.as_str()).collect();
                 current.runtime_errors = errors
                     .into_iter()
@@ -1953,8 +1974,32 @@ impl Services {
         });
     }
 
+    pub fn plugins_store_error(&self) -> Option<String> {
+        self.plugins.read().store_error.clone()
+    }
+
+    pub fn reset_plugins_store(&self) {
+        let services = self.shared();
+        self.background(move || {
+            let _io = services.plugins_io.lock();
+            let fresh_store = tally_core::plugins::PluginStore::default();
+            if let Err(error) = fresh_store.save() {
+                services.report_plugins_save_error(error.to_string());
+                return;
+            }
+            services.plugins_gen.fetch_add(1, Ordering::AcqRel);
+            let fresh = crate::plugins::PluginCatalog::load();
+            {
+                let mut current = services.plugins.write();
+                *current = fresh;
+            }
+            services.wake();
+        });
+    }
+
     #[cfg(test)]
     pub fn reload_plugins_sync(&self) {
+        let _io = self.plugins_io.lock();
         let fresh = crate::plugins::PluginCatalog::load();
         let mut current = self.plugins.write();
         let errors = std::mem::take(&mut current.runtime_errors);
@@ -1966,9 +2011,40 @@ impl Services {
             .collect();
     }
 
+    fn save_plugins_store_async(&self) {
+        let services = self.shared();
+        self.background(move || {
+            let _io = services.plugins_io.lock();
+            let snapshot = services.plugins.read().store.clone();
+            if snapshot.broken {
+                return;
+            }
+            if let Err(error) = snapshot.save() {
+                services.report_plugins_save_error(error.to_string());
+            }
+        });
+    }
+
+    fn report_plugins_save_error(&self, message: String) {
+        tracing::warn!("saving plugins.toml: {message}");
+        let target = self.registry.focused().or_else(|| self.registry.first());
+        if let Some(window) = target {
+            self.push_followup(window, move |ui, _| {
+                crate::actions::error_toast(
+                    ui,
+                    crate::diagnostics::ErrorReport::new("Could not save plugin settings", message)
+                        .target_path(&tally_core::plugins::state_path()),
+                );
+            });
+        }
+    }
+
     pub fn set_plugin_enabled(&self, id: &str, enabled: bool) {
-        let snapshot = {
+        {
             let mut catalog = self.plugins.write();
+            if catalog.store.broken {
+                return;
+            }
             catalog.store.set_enabled(id, enabled);
             for record in &mut catalog.records {
                 if record.id == id {
@@ -1976,13 +2052,9 @@ impl Services {
                 }
             }
             catalog.runtime_errors.remove(id);
-            catalog.store.clone()
-        };
-        self.background(move || {
-            if let Err(error) = snapshot.save() {
-                tracing::warn!("saving plugins.toml: {error:#}");
-            }
-        });
+            self.plugins_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        self.save_plugins_store_async();
         self.wake();
     }
 
@@ -1992,8 +2064,11 @@ impl Services {
         key: &str,
         value: tally_core::plugins::SettingValue,
     ) {
-        let snapshot = {
+        {
             let mut catalog = self.plugins.write();
+            if catalog.store.broken {
+                return;
+            }
             let clamped = catalog
                 .record(plugin_id)
                 .and_then(|r| r.manifest.as_ref())
@@ -2001,27 +2076,127 @@ impl Services {
                 .map(|def| def.clamp(Some(&value)))
                 .unwrap_or(value);
             catalog.store.set_setting(plugin_id, key, clamped);
-            catalog.store.clone()
-        };
-        self.background(move || {
-            if let Err(error) = snapshot.save() {
-                tracing::warn!("saving plugins.toml: {error:#}");
-            }
-        });
+            self.plugins_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        self.save_plugins_store_async();
         self.wake();
     }
 
-    pub fn remove_plugin(&self, id: &str) -> anyhow::Result<()> {
-        let snapshot = {
+    pub fn reset_plugin_settings(
+        &self,
+        plugin_id: &str,
+    ) -> Option<std::collections::BTreeMap<String, tally_core::plugins::SettingValue>> {
+        let previous = {
             let mut catalog = self.plugins.write();
-            tally_core::plugins::remove_plugin(id, &mut catalog.store)?;
-            catalog.runtime_errors.remove(id);
-            catalog.records = tally_core::plugins::discover(&catalog.store);
-            catalog.store.clone()
+            if catalog.store.broken {
+                return None;
+            }
+            let prev = catalog.store.settings.remove(plugin_id)?;
+            if prev.is_empty() {
+                return None;
+            }
+            self.plugins_gen.fetch_add(1, Ordering::AcqRel);
+            prev
         };
-        snapshot.save()?;
+        self.save_plugins_store_async();
         self.wake();
-        Ok(())
+        Some(previous)
+    }
+
+    pub fn restore_plugin_settings(
+        &self,
+        plugin_id: &str,
+        values: std::collections::BTreeMap<String, tally_core::plugins::SettingValue>,
+    ) {
+        {
+            let mut catalog = self.plugins.write();
+            if catalog.store.broken {
+                return;
+            }
+            let clamped = catalog
+                .record(plugin_id)
+                .and_then(|r| r.manifest.as_ref())
+                .map(|m| m.clamped_settings(Some(&values)))
+                .unwrap_or(values);
+            catalog.store.settings.insert(plugin_id.to_owned(), clamped);
+            self.plugins_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        self.save_plugins_store_async();
+        self.wake();
+    }
+
+    pub fn trash_plugin(&self, window: u64, path: PathBuf, id: String, name: String) {
+        let services = self.shared();
+        self.background(
+            move || match tally_core::plugins::trash_plugin_path(&path) {
+                Ok(trashed) => {
+                    services.history.lock().done(
+                        HistoryAction::Trash {
+                            items: vec![trashed],
+                        },
+                        false,
+                    );
+                    let _io = services.plugins_io.lock();
+                    let save_error = {
+                        let store_snapshot = {
+                            let mut catalog = services.plugins.write();
+                            if !catalog.store.broken {
+                                catalog.store.remove_plugin(&id);
+                                services.plugins_gen.fetch_add(1, Ordering::AcqRel);
+                            }
+                            catalog.runtime_errors.remove(&id);
+                            catalog.store.clone()
+                        };
+                        let records = tally_core::plugins::discover(&store_snapshot);
+                        let watched_dirs =
+                            crate::plugins::PluginCatalog::compute_watched_dirs(&records);
+                        {
+                            let mut catalog = services.plugins.write();
+                            catalog.records = records;
+                            catalog.watched_dirs = watched_dirs;
+                        }
+                        if store_snapshot.broken {
+                            None
+                        } else {
+                            store_snapshot.save().err()
+                        }
+                    };
+                    let closed_id = id.clone();
+                    services.push_followup(window, move |ui, _| {
+                        if let Some(state) = ui.settings.as_mut()
+                            && state.plugin_detail.as_deref() == Some(closed_id.as_str())
+                        {
+                            state.plugin_detail = None;
+                        }
+                        crate::actions::toast(ui, &format!("Moved “{name}” to Trash"), None);
+                        if let Some(error) = save_error {
+                            crate::actions::error_toast(
+                                ui,
+                                crate::diagnostics::ErrorReport::new(
+                                    "Could not save plugin settings",
+                                    error.to_string(),
+                                )
+                                .target_path(&tally_core::plugins::state_path()),
+                            );
+                        }
+                    });
+                    services.wake();
+                }
+                Err(error) => {
+                    let target = path.clone();
+                    services.push_followup(window, move |ui, _| {
+                        crate::actions::error_toast(
+                            ui,
+                            crate::diagnostics::ErrorReport::new(
+                                "Could not move plugin to Trash",
+                                error.to_string(),
+                            )
+                            .target_path(&target),
+                        );
+                    });
+                }
+            },
+        );
     }
 
     pub fn record_plugin_error(&self, id: &str, message: String) {
@@ -2038,8 +2213,15 @@ impl Services {
         }
     }
 
-    pub fn register_plugin_cancel(&self, job_id: u64, cancel: tally_core::plugins::CancelHandle) {
-        self.plugin_cancels.lock().insert(job_id, cancel);
+    pub fn register_plugin_cancel(
+        &self,
+        job_id: u64,
+        cancel: tally_core::plugins::CancelHandle,
+        cancel_on_quit: bool,
+    ) {
+        self.plugin_cancels
+            .lock()
+            .insert(job_id, (cancel, cancel_on_quit));
     }
 
     pub fn unregister_plugin_cancel(&self, job_id: u64) {

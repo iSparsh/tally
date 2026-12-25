@@ -272,7 +272,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     }
 
     if config.appearance.show_network && s.offers(&Location::Network) {
-        let mut remote = Section::new("Network", "remote");
+        let mut remote = Section::new("Remote", "remote");
         remote = remote.row(nav_row_selected(
             k,
             s,
@@ -326,7 +326,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             );
         }
         for mount in &s.network_mounts {
-            if s.services.is_managed_mount(&mount.mountpoint) {
+            if s.is_managed_mount(&mount.mountpoint) {
                 continue;
             }
             let loc = Location::local(mount.mountpoint.clone());
@@ -384,7 +384,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             );
         }
         for cloud in &s.cloud_remotes {
-            let mounted = s.services.managed_mount_path(&cloud.name);
+            let mounted = s.managed_mount_path(&cloud.name);
             let selected = mounted
                 .as_ref()
                 .is_some_and(|p| current.same_folder(&Location::local(p.clone())));

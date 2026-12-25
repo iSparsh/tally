@@ -121,14 +121,19 @@ pub struct ContextMenuState {
 
 pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool) -> El {
     let icons_on = s.services.config().appearance.context_menu_icons;
-    let open = s.menus.display_open;
     let pane = s.pane();
+    let disabled = pane.location.is_network();
+    let open = s.menus.display_open && !disabled;
     let icon = if beside_switch {
         &lucide::ARROW_UP_DOWN
     } else {
         icons::view(pane.view)
     };
     let toggle = |s: &mut Ui| {
+        if s.pane().location.is_network() {
+            close_display(s);
+            return;
+        }
         if s.menus.display_open {
             close_display(s);
         } else {
@@ -143,6 +148,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
                 IconButtonVariant::GhostMuted
             })
             .help("Sort and group")
+            .disabled(disabled)
             .on_press(toggle)
             .build(k)
             .press_scale(crate::view::PRESS_SCALE)
@@ -158,6 +164,7 @@ pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool
                 rune::icon(&crate::lucide::CHEVRON_DOWN, DISCLOSURE_SIZE).color(ink)
             })
             .help("View, sort and group")
+            .disabled(disabled)
             .on_press(toggle)
             .build(k)
             .press_scale(crate::view::PRESS_SCALE)
@@ -1196,8 +1203,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                     s,
                     tally_core::plugins::MenuSurface::File,
                 );
-                let has_send = s.services.plugins().has_send_plugins();
-                if !matched.is_empty() || has_send {
+                if !matched.is_empty() {
                     menu = menu.separator();
                     for action in matched.iter().take(crate::plugins::INLINE_MENU_LIMIT) {
                         let plugin_id = action.plugin_id.clone();
@@ -1223,14 +1229,6 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             |s: &mut Ui| {
                                 s.context_menu = None;
                                 crate::palette::open_plugins(s);
-                            },
-                        ));
-                    }
-                    if has_send {
-                        menu = menu.item(menu_item(k, icons_on, "Send to…").on_select(
-                            |s: &mut Ui| {
-                                s.context_menu = None;
-                                crate::plugins::open_send_dialog(s);
                             },
                         ));
                     }

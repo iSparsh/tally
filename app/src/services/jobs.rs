@@ -133,8 +133,10 @@ impl Services {
         for control in self.op_controls.lock().values() {
             control.put_down();
         }
-        for cancel in self.plugin_cancels.lock().values() {
-            cancel.cancel();
+        for (cancel, cancel_on_quit) in self.plugin_cancels.lock().values() {
+            if *cancel_on_quit {
+                cancel.cancel();
+            }
         }
     }
 

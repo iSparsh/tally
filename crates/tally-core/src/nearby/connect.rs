@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, percent_encode};
+use sha2::{Digest, Sha256};
 
 use crate::nearby::{clean_display_text, find_program};
 
@@ -142,6 +145,25 @@ impl ConnectSpec {
         if trimmed.is_empty() {
             return None;
         }
+        if !trimmed.contains("://")
+            && !trimmed.contains('@')
+            && !trimmed.contains('/')
+            && !trimmed.contains(':')
+        {
+            return None;
+        }
+        Self::parse_address_with_default(trimmed, ServerProtocol::Sftp, true)
+    }
+
+    pub fn parse_address_with_default(
+        raw: &str,
+        default_protocol: ServerProtocol,
+        default_tls: bool,
+    ) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
         if let Some((scheme, rest)) = trimmed.split_once("://") {
             let (protocol, use_tls) = match scheme.to_ascii_lowercase().as_str() {
                 "sftp" | "ssh" => (ServerProtocol::Sftp, true),
@@ -192,48 +214,73 @@ impl ConnectSpec {
             });
         }
 
-        if let Some((left, path_part)) = trimmed.split_once(':')
-            && !left.contains('/')
-            && !left.is_empty()
-            && (path_part.is_empty()
-                || path_part.starts_with('/')
-                || path_part.starts_with('~')
-                || !path_part.chars().all(|c| c.is_ascii_digit()))
-        {
-            let (username, host) = match left.rsplit_once('@') {
-                Some((user, host)) => (user.to_string(), host.to_string()),
-                None => (String::new(), left.to_string()),
-            };
-            if !is_valid_host(&host) {
-                return None;
+        let before_slash = trimmed.split('/').next().unwrap_or(trimmed);
+        let (username, remainder) = match before_slash.rfind('@') {
+            Some(at_idx) => {
+                let userinfo = &trimmed[..at_idx];
+                let user = userinfo.split(':').next().unwrap_or("");
+                (user.to_string(), &trimmed[at_idx + 1..])
             }
-            return Some(Self {
-                protocol: ServerProtocol::Sftp,
-                host,
-                port: None,
-                path: path_part.to_string(),
-                username,
-                use_tls: true,
-                use_sshfs: false,
-                display_name: String::new(),
-                save_bookmark: false,
-            });
+            None => (String::new(), trimmed),
+        };
+        if remainder.is_empty() {
+            return None;
         }
 
-        None
+        let (host, port, raw_path) = split_host_port_path(remainder)?;
+        let path = if default_protocol == ServerProtocol::Smb {
+            raw_path.trim_start_matches('/').to_string()
+        } else {
+            raw_path
+        };
+
+        Some(Self {
+            protocol: default_protocol,
+            host,
+            port,
+            path,
+            username,
+            use_tls: default_tls,
+            use_sshfs: false,
+            display_name: String::new(),
+            save_bookmark: false,
+        })
+    }
+
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        let raw = out.host.trim().to_string();
+        if (raw.contains("://") || raw.contains('@') || raw.contains('/') || raw.contains(':'))
+            && let Some(parsed) = Self::parse_address_with_default(&raw, out.protocol, out.use_tls)
+        {
+            out.protocol = parsed.protocol;
+            out.use_tls = parsed.use_tls;
+            out.host = parsed.host;
+            if parsed.port.is_some() {
+                out.port = parsed.port;
+            }
+            if !parsed.username.is_empty() {
+                out.username = parsed.username;
+            }
+            if !parsed.path.is_empty() {
+                out.path = parsed.path;
+            }
+        }
+        out
     }
 
     pub fn to_uri(&self) -> Result<String, String> {
-        let host = self.host.trim();
+        let spec = self.normalized();
+        let host = spec.host.trim();
         if host.is_empty() {
             return Err("Enter a server address.".into());
         }
         if !is_valid_host(host) {
             return Err("Server address contains invalid characters.".into());
         }
-        let scheme = self.protocol.scheme(self.use_tls);
+        let scheme = spec.protocol.scheme(spec.use_tls);
         let mut out = format!("{scheme}://");
-        let user = self.username.trim();
+        let user = spec.username.trim();
         if !user.is_empty() {
             if user.contains(['\r', '\n', '/', '@', ':']) {
                 return Err("Username contains invalid characters.".into());
@@ -248,14 +295,14 @@ impl ConnectSpec {
         } else {
             out.push_str(host);
         }
-        if let Some(port) = self.port
+        if let Some(port) = spec.port
             && port != 0
-            && port != self.protocol.default_port()
+            && port != spec.protocol.default_port()
         {
             out.push(':');
             out.push_str(&port.to_string());
         }
-        let raw_path = self.path.trim();
+        let raw_path = spec.path.trim();
         if raw_path.is_empty() {
             out.push('/');
         } else {
@@ -268,31 +315,39 @@ impl ConnectSpec {
     }
 
     pub fn effective_label(&self) -> String {
-        let custom = clean_display_text(&self.display_name);
+        let spec = self.normalized();
+        let custom = clean_display_text(&spec.display_name);
         if !custom.is_empty() {
             return custom;
         }
-        let host = clean_display_text(&self.host);
-        if self.protocol == ServerProtocol::Smb {
-            let share = self.path.trim().trim_matches('/');
+        let host = clean_display_text(&spec.host);
+        if spec.protocol == ServerProtocol::Smb {
+            let share = spec.path.trim().trim_matches('/');
             if let Some(first) = share.split('/').next().filter(|s| !s.is_empty()) {
                 return format!("{first} on {host}");
             }
         }
         if host.is_empty() {
-            self.protocol.label().to_string()
+            spec.protocol.label().to_string()
         } else {
             host
         }
     }
 
     pub fn sshfs_target(&self) -> Result<String, String> {
-        let host = self.host.trim();
+        let spec = self.normalized();
+        let host = spec.host.trim();
         if host.is_empty() || !is_valid_host(host) {
             return Err("Enter a valid server address.".into());
         }
-        let user = self.username.trim();
-        let path = self.path.trim();
+        let user = spec.username.trim();
+        if !user.is_empty() && !is_valid_username(user) {
+            return Err("Username contains invalid characters.".into());
+        }
+        let path = spec.path.trim();
+        if path.chars().any(|c| c.is_control()) {
+            return Err("Folder path contains invalid characters.".into());
+        }
         let prefix = if user.is_empty() {
             host.to_string()
         } else {
@@ -300,6 +355,64 @@ impl ConnectSpec {
         };
         Ok(format!("{prefix}:{path}"))
     }
+}
+
+fn split_host_port_path(raw: &str) -> Option<(String, Option<u16>, String)> {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if !is_valid_host(addr) {
+            return None;
+        }
+        if let Some(colon_rest) = after.strip_prefix(':') {
+            if colon_rest.starts_with('/') || colon_rest.starts_with('~') {
+                return Some((addr.to_string(), None, colon_rest.to_string()));
+            }
+            let (port_part, path_part) = match colon_rest.find('/') {
+                Some(idx) => (&colon_rest[..idx], &colon_rest[idx..]),
+                None => (colon_rest, ""),
+            };
+            if let Ok(port) = port_part.parse::<u16>() {
+                return Some((addr.to_string(), Some(port), path_part.to_string()));
+            }
+            return Some((addr.to_string(), None, colon_rest.to_string()));
+        }
+        if after.is_empty() || after.starts_with('/') {
+            return Some((addr.to_string(), None, after.to_string()));
+        }
+        return None;
+    }
+
+    let first_slash = raw.find('/');
+    let before_slash = first_slash.map_or(raw, |idx| &raw[..idx]);
+    if let Some((left, right)) = before_slash.split_once(':') {
+        let is_bare_ipv6 = before_slash.matches(':').count() > 1 && first_slash.is_none();
+        if !is_bare_ipv6 && !left.is_empty() {
+            let after_colon = &raw[left.len() + 1..];
+            if right.is_empty() || after_colon.starts_with('/') || after_colon.starts_with('~') {
+                if !is_valid_host(left) {
+                    return None;
+                }
+                return Some((left.to_string(), None, after_colon.to_string()));
+            }
+            if let Ok(port) = right.parse::<u16>() {
+                if !is_valid_host(left) {
+                    return None;
+                }
+                let path = first_slash.map_or("", |idx| &raw[idx..]);
+                return Some((left.to_string(), Some(port), path.to_string()));
+            }
+            if !right.contains(':') && is_valid_host(left) {
+                return Some((left.to_string(), None, after_colon.to_string()));
+            }
+        }
+    }
+
+    let (hostport, path) = match first_slash {
+        Some(idx) => (&raw[..idx], &raw[idx..]),
+        None => (raw, ""),
+    };
+    let (host, port) = split_host_port(hostport)?;
+    Some((host, port, path.to_string()))
 }
 
 fn split_host_port(hostport: &str) -> Option<(String, Option<u16>)> {
@@ -334,9 +447,26 @@ fn split_host_port(hostport: &str) -> Option<(String, Option<u16>)> {
 
 fn is_valid_host(host: &str) -> bool {
     !host.is_empty()
+        && !host.starts_with('-')
         && !host.chars().any(|c| {
             c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#')
         })
+}
+
+fn is_valid_username(user: &str) -> bool {
+    !user.is_empty()
+        && !user.starts_with('-')
+        && !user
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | ':'))
+}
+
+fn is_valid_remote_name(remote: &str) -> bool {
+    !remote.is_empty()
+        && !remote.starts_with('-')
+        && !remote
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
 }
 
 pub fn sshfs_available() -> bool {
@@ -374,6 +504,12 @@ pub struct ManagedMount {
 type MountCheckFn = fn(&Path) -> bool;
 type UnmountFn = fn(&Path) -> Result<(), String>;
 
+#[derive(Debug)]
+pub struct RunningMount {
+    pub record: ManagedMount,
+    child: Child,
+}
+
 pub struct ManagedMounts {
     base_dir: PathBuf,
     entries: Vec<ManagedMount>,
@@ -409,6 +545,18 @@ impl ManagedMounts {
         }
     }
 
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    pub fn mount_check(&self) -> MountCheckFn {
+        self.mount_check
+    }
+
+    pub fn unmount_fn(&self) -> UnmountFn {
+        self.unmount_fn
+    }
+
     pub fn list(&self) -> Vec<ManagedMount> {
         self.entries.clone()
     }
@@ -424,6 +572,35 @@ impl ManagedMounts {
         })
     }
 
+    pub fn mountpoint_for_sshfs(&self, target: &str) -> Option<PathBuf> {
+        self.entries.iter().find_map(|m| match &m.kind {
+            ManagedKind::Sshfs { target: t } if t == target => Some(m.mountpoint.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn insert(&mut self, running: RunningMount) -> PathBuf {
+        let mountpoint = running.record.mountpoint.clone();
+        self.entries.retain(|m| m.mountpoint != mountpoint);
+        self.entries.push(running.record);
+        self.children.insert(mountpoint.clone(), running.child);
+        mountpoint
+    }
+
+    pub fn take_running(&mut self, mountpoint: &Path) -> Option<RunningMount> {
+        let idx = self
+            .entries
+            .iter()
+            .position(|m| m.mountpoint == mountpoint)?;
+        let record = self.entries.remove(idx);
+        let child = self.children.remove(mountpoint)?;
+        Some(RunningMount { record, child })
+    }
+
+    pub fn restore(&mut self, running: RunningMount) {
+        self.insert(running);
+    }
+
     pub fn mount_rclone(
         &mut self,
         remote: &str,
@@ -437,50 +614,16 @@ impl ManagedMounts {
         {
             return Ok(existing);
         }
-        let slug = slug_for("cloud", remote);
-        let mountpoint = self.prepare_mountpoint(&slug)?;
-
-        let mut cmd = Command::new(rclone_bin);
-        for (key, _) in std::env::vars_os() {
-            if key
-                .to_str()
-                .is_some_and(|k| k.starts_with("RCLONE_") && k != "RCLONE_CONFIG")
-            {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.arg("mount")
-            .arg(format!("{remote}:"))
-            .arg(&mountpoint)
-            .arg("--vfs-cache-mode")
-            .arg("full")
-            .arg("--dir-cache-time")
-            .arg("30s")
-            .arg("--poll-interval")
-            .arg("15s")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        if let Some(cfg) = config_path {
-            cmd.arg("--config").arg(cfg);
-        }
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start rclone mount: {e}"))?;
-        self.wait_for_mount(
-            child,
-            mountpoint.clone(),
-            ManagedMount {
-                id: format!("rclone:{remote}"),
-                label: clean_display_text(label),
-                mountpoint,
-                kind: ManagedKind::Rclone {
-                    remote: remote.to_string(),
-                },
-            },
+        let running = start_rclone_mount(
+            &self.base_dir,
+            remote,
+            label,
+            rclone_bin,
+            config_path,
+            self.mount_check,
             cancel,
-        )
+        )?;
+        Ok(self.insert(running))
     }
 
     pub fn mount_sshfs(
@@ -490,54 +633,193 @@ impl ManagedMounts {
         cancel: &AtomicBool,
     ) -> Result<PathBuf, String> {
         let target = spec.sshfs_target()?;
-        if let Some(existing) = self.entries.iter().find_map(|m| match &m.kind {
-            ManagedKind::Sshfs { target: t } if *t == target => Some(m.mountpoint.clone()),
-            _ => None,
-        }) && (self.mount_check)(&existing)
+        if let Some(existing) = self.mountpoint_for_sshfs(&target)
+            && (self.mount_check)(&existing)
         {
             return Ok(existing);
         }
-        let slug = slug_for("sshfs", &spec.effective_label());
-        let mountpoint = self.prepare_mountpoint(&slug)?;
-
-        let mut cmd = Command::new(sshfs_bin);
-        cmd.arg("-f")
-            .arg("-o")
-            .arg("reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,BatchMode=yes")
-            .arg(&target)
-            .arg(&mountpoint)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        if let Some(port) = spec.port
-            && port != 0
-            && port != ServerProtocol::Sftp.default_port()
-        {
-            cmd.arg("-p").arg(port.to_string());
-        }
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start sshfs: {e}"))?;
-        self.wait_for_mount(
-            child,
-            mountpoint.clone(),
-            ManagedMount {
-                id: format!("sshfs:{target}"),
-                label: spec.effective_label(),
-                mountpoint,
-                kind: ManagedKind::Sshfs { target },
-            },
-            cancel,
-        )
+        let running = start_sshfs_mount(&self.base_dir, spec, sshfs_bin, self.mount_check, cancel)?;
+        Ok(self.insert(running))
     }
 
     pub fn unmount(&mut self, mountpoint: &Path) -> Result<(), String> {
-        if !self.is_managed(mountpoint) {
+        let Some(running) = self.take_running(mountpoint) else {
             return Err("Mount is not managed by Tally.".into());
+        };
+        match finish_unmount_running(mountpoint, running, self.unmount_fn) {
+            Ok(()) => Ok(()),
+            Err(failed) => {
+                let (err, restored) = *failed;
+                self.restore(restored);
+                Err(err)
+            }
         }
-        let unmount_result = (self.unmount_fn)(mountpoint);
-        if let Some(mut child) = self.children.remove(mountpoint) {
+    }
+
+    pub fn unmount_all(&mut self) {
+        let targets: Vec<PathBuf> = self.entries.iter().map(|m| m.mountpoint.clone()).collect();
+        for mountpoint in targets {
+            let _ = self.unmount(&mountpoint);
+        }
+        for (_, mut child) in self.children.drain() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.entries.clear();
+    }
+}
+
+impl Drop for ManagedMounts {
+    fn drop(&mut self) {
+        self.unmount_all();
+    }
+}
+
+pub fn start_rclone_mount(
+    base_dir: &Path,
+    remote: &str,
+    label: &str,
+    rclone_bin: &Path,
+    config_path: Option<&Path>,
+    mount_check: MountCheckFn,
+    cancel: &AtomicBool,
+) -> Result<RunningMount, String> {
+    if !is_valid_remote_name(remote) {
+        return Err("Remote name contains invalid characters.".into());
+    }
+    let slug = slug_for_key("cloud", remote, remote);
+    let mountpoint = prepare_mountpoint(base_dir, &slug)?;
+
+    let mut cmd = Command::new(rclone_bin);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|k| k.starts_with("RCLONE_") && k != "RCLONE_CONFIG")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.arg("mount")
+        .arg("--vfs-cache-mode")
+        .arg("full")
+        .arg("--dir-cache-time")
+        .arg("30s")
+        .arg("--poll-interval")
+        .arg("15s");
+    if let Some(cfg) = config_path {
+        cmd.arg("--config").arg(cfg);
+    }
+    cmd.arg("--")
+        .arg(format!("{remote}:"))
+        .arg(&mountpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start rclone mount: {e}"))?;
+    let last_stderr = child.stderr.take().map(spawn_stderr_drain);
+    wait_for_mount(
+        child,
+        last_stderr,
+        mountpoint.clone(),
+        ManagedMount {
+            id: format!("rclone:{remote}"),
+            label: clean_display_text(label),
+            mountpoint,
+            kind: ManagedKind::Rclone {
+                remote: remote.to_string(),
+            },
+        },
+        mount_check,
+        cancel,
+    )
+}
+
+pub fn start_sshfs_mount(
+    base_dir: &Path,
+    spec: &ConnectSpec,
+    sshfs_bin: &Path,
+    mount_check: MountCheckFn,
+    cancel: &AtomicBool,
+) -> Result<RunningMount, String> {
+    let target = spec.sshfs_target()?;
+    let slug = slug_for_key("sshfs", &spec.effective_label(), &target);
+    let mountpoint = prepare_mountpoint(base_dir, &slug)?;
+
+    let mut cmd = Command::new(sshfs_bin);
+    cmd.arg("-f")
+        .arg("-o")
+        .arg("reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,BatchMode=yes");
+    if let Some(port) = spec.port
+        && port != 0
+        && port != ServerProtocol::Sftp.default_port()
+    {
+        cmd.arg("-p").arg(port.to_string());
+    }
+    cmd.arg("--")
+        .arg(&target)
+        .arg(&mountpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start sshfs: {e}"))?;
+    let last_stderr = child.stderr.take().map(spawn_stderr_drain);
+    wait_for_mount(
+        child,
+        last_stderr,
+        mountpoint.clone(),
+        ManagedMount {
+            id: format!("sshfs:{target}"),
+            label: spec.effective_label(),
+            mountpoint,
+            kind: ManagedKind::Sshfs { target },
+        },
+        mount_check,
+        cancel,
+    )
+}
+
+pub fn finish_unmount(
+    mountpoint: &Path,
+    child: Option<Child>,
+    unmount_fn: UnmountFn,
+) -> Result<(), String> {
+    let unmount_result = unmount_fn(mountpoint);
+    if let Some(mut child) = child {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+    if unmount_result.is_ok() {
+        let _ = fs::remove_dir(mountpoint);
+    }
+    unmount_result
+}
+
+pub fn finish_unmount_running(
+    mountpoint: &Path,
+    running: RunningMount,
+    unmount_fn: UnmountFn,
+) -> Result<(), Box<(String, RunningMount)>> {
+    let RunningMount { record, mut child } = running;
+    match unmount_fn(mountpoint) {
+        Ok(()) => {
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 match child.try_wait() {
@@ -552,89 +834,92 @@ impl ManagedMounts {
                     }
                 }
             }
-        }
-        if unmount_result.is_ok() {
-            self.entries.retain(|m| m.mountpoint != mountpoint);
             let _ = fs::remove_dir(mountpoint);
+            Ok(())
         }
-        unmount_result
-    }
-
-    pub fn unmount_all(&mut self) {
-        let targets: Vec<PathBuf> = self.entries.iter().map(|m| m.mountpoint.clone()).collect();
-        for mountpoint in targets {
-            let _ = self.unmount(&mountpoint);
-        }
-        for (_, mut child) in self.children.drain() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        self.entries.clear();
-    }
-
-    fn prepare_mountpoint(&self, slug: &str) -> Result<PathBuf, String> {
-        fs::create_dir_all(&self.base_dir)
-            .map_err(|e| format!("Could not create mount folder: {e}"))?;
-        let mountpoint = self.base_dir.join(slug);
-        fs::create_dir_all(&mountpoint).map_err(|e| format!("Could not create mountpoint: {e}"))?;
-        Ok(mountpoint)
-    }
-
-    fn wait_for_mount(
-        &mut self,
-        mut child: Child,
-        mountpoint: PathBuf,
-        record: ManagedMount,
-        cancel: &AtomicBool,
-    ) -> Result<PathBuf, String> {
-        let deadline = Instant::now() + MOUNT_TIMEOUT;
-        while Instant::now() < deadline {
-            if cancel.load(Ordering::Acquire) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = fs::remove_dir(&mountpoint);
-                return Err("Mount cancelled.".into());
-            }
-            if (self.mount_check)(&mountpoint) {
-                self.entries.retain(|m| m.mountpoint != mountpoint);
-                self.entries.push(record);
-                self.children.insert(mountpoint.clone(), child);
-                return Ok(mountpoint);
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let stderr = read_child_stderr(&mut child);
-                    let _ = fs::remove_dir(&mountpoint);
-                    return Err(if stderr.is_empty() {
-                        format!("Mount exited with status {status}.")
-                    } else {
-                        stderr
-                    });
-                }
-                Ok(None) => std::thread::sleep(MOUNT_POLL_INTERVAL),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_dir(&mountpoint);
-                    return Err(format!("Mount process failed: {e}"));
-                }
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_dir(&mountpoint);
-        Err("Timed out waiting for mount to become ready.".into())
+        Err(err) => Err(Box::new((err, RunningMount { record, child }))),
     }
 }
 
-fn read_child_stderr(child: &mut Child) -> String {
-    use std::io::Read;
-    let Some(mut stderr) = child.stderr.take() else {
-        return String::new();
-    };
-    let mut buf = String::new();
-    let _ = stderr.read_to_string(&mut buf);
-    clean_display_text(buf.lines().last().unwrap_or(""))
+fn prepare_mountpoint(base_dir: &Path, slug: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(base_dir).map_err(|e| format!("Could not create mount folder: {e}"))?;
+    let mountpoint = base_dir.join(slug);
+    fs::create_dir_all(&mountpoint).map_err(|e| format!("Could not create mountpoint: {e}"))?;
+    Ok(mountpoint)
+}
+
+fn spawn_stderr_drain(stderr: ChildStderr) -> Arc<Mutex<String>> {
+    let last_line = Arc::new(Mutex::new(String::new()));
+    let slot = last_line.clone();
+    let _ = std::thread::Builder::new()
+        .name("tally-mount-stderr".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let cleaned = clean_display_text(&line);
+                        if !cleaned.is_empty()
+                            && let Ok(mut guard) = slot.lock()
+                        {
+                            *guard = cleaned;
+                        }
+                    }
+                }
+            }
+        });
+    last_line
+}
+
+fn wait_for_mount(
+    mut child: Child,
+    last_stderr: Option<Arc<Mutex<String>>>,
+    mountpoint: PathBuf,
+    record: ManagedMount,
+    mount_check: MountCheckFn,
+    cancel: &AtomicBool,
+) -> Result<RunningMount, String> {
+    let deadline = Instant::now() + MOUNT_TIMEOUT;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir(&mountpoint);
+            return Err("Mount cancelled.".into());
+        }
+        if mount_check(&mountpoint) {
+            return Ok(RunningMount { record, child });
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                std::thread::sleep(Duration::from_millis(20));
+                let stderr = last_stderr
+                    .as_ref()
+                    .and_then(|s| s.lock().ok().map(|g| g.clone()))
+                    .unwrap_or_default();
+                let _ = fs::remove_dir(&mountpoint);
+                return Err(if stderr.is_empty() {
+                    format!("Mount exited with status {status}.")
+                } else {
+                    stderr
+                });
+            }
+            Ok(None) => std::thread::sleep(MOUNT_POLL_INTERVAL),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir(&mountpoint);
+                return Err(format!("Mount process failed: {e}"));
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir(&mountpoint);
+    Err("Timed out waiting for mount to become ready.".into())
 }
 
 fn default_unmount_fuse(path: &Path) -> Result<(), String> {
@@ -649,6 +934,15 @@ fn is_mountpoint_in_proc(mountpoint: &Path) -> bool {
         .network_mounts()
         .iter()
         .any(|m| m.mountpoint == mountpoint)
+}
+
+pub fn slug_for_key(prefix: &str, raw: &str, unique_key: &str) -> String {
+    let base = slug_for(prefix, raw);
+    let digest = Sha256::digest(unique_key.as_bytes());
+    format!(
+        "{base}-{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
 }
 
 pub fn slug_for(prefix: &str, raw: &str) -> String {
@@ -704,6 +998,36 @@ mod tests {
         assert_eq!(smb.path, "Shared Docs");
         assert_eq!(smb.effective_label(), "Shared Docs on files.local");
         assert_eq!(smb.to_uri().unwrap(), "smb://files.local/Shared%20Docs");
+
+        let ftp_with_pw = ConnectSpec::parse_uri("ftp://bob:hunter2@nowhere.local").unwrap();
+        assert_eq!(ftp_with_pw.protocol, ServerProtocol::Ftp);
+        assert_eq!(ftp_with_pw.username, "bob");
+        assert_eq!(ftp_with_pw.host, "nowhere.local");
+        assert_eq!(ftp_with_pw.path, "");
+        assert_eq!(ftp_with_pw.to_uri().unwrap(), "ftp://bob@nowhere.local/");
+        assert!(!ftp_with_pw.effective_label().contains("hunter2"));
+
+        let smb_slash = ConnectSpec {
+            protocol: ServerProtocol::Smb,
+            host: "nowhere.local/share".into(),
+            ..Default::default()
+        };
+        assert_eq!(smb_slash.to_uri().unwrap(), "smb://nowhere.local/share");
+        assert_eq!(smb_slash.effective_label(), "share on nowhere.local");
+
+        let sftp_slash = ConnectSpec {
+            protocol: ServerProtocol::Sftp,
+            host: "nowhere.local/home/me".into(),
+            ..Default::default()
+        };
+        assert_eq!(sftp_slash.to_uri().unwrap(), "sftp://nowhere.local/home/me");
+
+        let nfs_colon = ConnectSpec {
+            protocol: ServerProtocol::Nfs,
+            host: "nowhere.local:/export".into(),
+            ..Default::default()
+        };
+        assert_eq!(nfs_colon.to_uri().unwrap(), "nfs://nowhere.local/export");
     }
 
     #[test]
@@ -721,7 +1045,7 @@ mod tests {
         let fake_rclone = dir.path().join("fake-rclone");
         fs::write(
             &fake_rclone,
-            "#!/bin/sh\nmkdir -p \"$3\"\ntouch \"$3/.mounted\"\nwhile [ -f \"$3/.mounted\" ]; do sleep 0.05; done\n",
+            "#!/bin/sh\nfor mp; do :; done\nmkdir -p \"$mp\"\ntouch \"$mp/.mounted\"\nwhile [ -f \"$mp/.mounted\" ]; do sleep 0.05; done\n",
         )
         .unwrap();
         fs::set_permissions(&fake_rclone, fs::Permissions::from_mode(0o755)).unwrap();
@@ -755,5 +1079,153 @@ mod tests {
         assert!(mgr.list().is_empty());
         assert!(!mp.exists());
         assert!(external.exists());
+    }
+
+    #[test]
+    fn rclone_mount_drains_large_stderr_without_blocking_and_respects_cancel() {
+        fn ready_when_marker_exists(path: &Path) -> bool {
+            path.join(".mounted").exists()
+        }
+        fn never_ready(_path: &Path) -> bool {
+            false
+        }
+        fn fake_unmount(path: &Path) -> Result<(), String> {
+            let _ = fs::remove_file(path.join(".mounted"));
+            Ok(())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mounts_root = dir.path().join("mounts");
+        let noisy = dir.path().join("noisy-rclone");
+        fs::write(
+            &noisy,
+            "#!/bin/sh\n\
+             for mp; do :; done\n\
+             mkdir -p \"$mp\"\n\
+             touch \"$mp/.mounted\"\n\
+             i=0\n\
+             while [ $i -lt 2048 ]; do\n\
+               printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n' >&2\n\
+               i=$((i + 1))\n\
+             done\n\
+             touch \"$mp/.drained\"\n\
+             while [ -f \"$mp/.mounted\" ]; do sleep 0.05; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&noisy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let running = start_rclone_mount(
+            &mounts_root,
+            "noisy",
+            "Noisy",
+            &noisy,
+            None,
+            ready_when_marker_exists,
+            &cancel,
+        )
+        .unwrap();
+        let mp = running.record.mountpoint.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mp.join(".drained").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mp.join(".drained").exists());
+        finish_unmount_running(&mp, running, fake_unmount).unwrap();
+
+        let slow = dir.path().join("slow-rclone");
+        fs::write(&slow, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+        let cancel_slow = Arc::new(AtomicBool::new(false));
+        let trigger = cancel_slow.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(180));
+            trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = start_rclone_mount(
+            &mounts_root,
+            "slow",
+            "Slow",
+            &slow,
+            None,
+            never_ready,
+            &cancel_slow,
+        )
+        .err()
+        .unwrap();
+        handle.join().unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn rejects_option_injection_disambiguates_slugs_and_keeps_child_on_failed_unmount() {
+        let bad_host = ConnectSpec {
+            protocol: ServerProtocol::Sftp,
+            host: "-oProxyCommand=id".into(),
+            ..Default::default()
+        };
+        assert!(bad_host.to_uri().is_err());
+        assert!(bad_host.sshfs_target().is_err());
+
+        let bad_user = ConnectSpec {
+            protocol: ServerProtocol::Sftp,
+            host: "box.local".into(),
+            username: "-evil".into(),
+            ..Default::default()
+        };
+        assert!(bad_user.sshfs_target().is_err());
+
+        let bad_path = ConnectSpec {
+            protocol: ServerProtocol::Sftp,
+            host: "box.local".into(),
+            path: "/ok\n-oEvil".into(),
+            ..Default::default()
+        };
+        assert!(bad_path.sshfs_target().is_err());
+
+        fn ready_when_marker_exists(path: &Path) -> bool {
+            path.join(".mounted").exists()
+        }
+        fn busy_unmount(_path: &Path) -> Result<(), String> {
+            Err("Device or resource busy".into())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mounts_root = dir.path().join("mounts");
+        let fake_rclone = dir.path().join("fake-rclone");
+        fs::write(
+            &fake_rclone,
+            "#!/bin/sh\nfor mp; do :; done\nmkdir -p \"$mp\"\ntouch \"$mp/.mounted\"\nwhile [ -f \"$mp/.mounted\" ]; do sleep 0.05; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_rclone, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut mgr =
+            ManagedMounts::with_hooks(mounts_root, ready_when_marker_exists, busy_unmount);
+        let cancel = AtomicBool::new(false);
+        let mp1 = mgr
+            .mount_rclone("my_drive", "my_drive", &fake_rclone, None, &cancel)
+            .unwrap();
+        let mp2 = mgr
+            .mount_rclone("my-drive", "my-drive", &fake_rclone, None, &cancel)
+            .unwrap();
+        assert_ne!(mp1, mp2);
+        assert_eq!(mgr.list().len(), 2);
+
+        let err = mgr.unmount(&mp1).unwrap_err();
+        assert!(err.contains("busy"), "{err}");
+        assert!(mgr.is_managed(&mp1));
+        assert!(mgr.children.contains_key(&mp1));
+        assert!(
+            mgr.children
+                .get_mut(&mp1)
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none()
+        );
+        drop(mgr);
     }
 }

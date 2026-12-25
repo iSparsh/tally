@@ -177,7 +177,7 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             .filter_map(|file| file.parent())
             .map(PathBuf::from),
     );
-    paths.extend(s.services.plugins().watched_dirs());
+    paths.extend(s.services.plugins().watched_dirs().iter().cloned());
     let mut add_folder = |id: u64, path: PathBuf, is_recent: bool, loading: bool| {
         if let Some(parent) = path.parent() {
             paths.insert(parent.to_owned());

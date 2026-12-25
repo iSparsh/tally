@@ -318,7 +318,7 @@ fn workspace(s: &Ui, cx: &mut Cx<Ui>, k: &Kit) -> El {
         None
     };
     let panes = tab_panes(s, cx);
-    let preview = if s.preview_open && preview_fits(s) {
+    let preview = if s.preview_open && !s.pane().location.is_network() && preview_fits(s) {
         Some(crate::preview::view(s, cx))
     } else {
         None
@@ -918,12 +918,20 @@ fn sync_toast_pause(s: &mut Ui) {
 
 fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     let settings = crate::operations_ui::broken_settings(s, k);
-    if s.toasts.entries().is_empty() && s.unfinished.is_empty() && settings.is_none() {
+    let plugins = crate::operations_ui::broken_plugins(s, k);
+    if s.toasts.entries().is_empty()
+        && s.unfinished.is_empty()
+        && settings.is_none()
+        && plugins.is_none()
+    {
         return;
     }
     let mut region = rune_kit::ToastRegion::new();
     if let Some(settings) = settings {
         region = region.toast(settings);
+    }
+    if let Some(plugins) = plugins {
+        region = region.toast(plugins);
     }
     for card in crate::operations_ui::unfinished(s, k) {
         region = region.toast(card);

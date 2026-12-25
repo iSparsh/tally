@@ -1,14 +1,15 @@
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
 use rustix::process::{
     Pid, PidfdFlags, Resource, Rlimit, Signal, getpid, getppid, kill_process_group, nice,
@@ -23,14 +24,16 @@ use super::protocol::{
 };
 use super::store::PluginRecord;
 
-pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
 pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
+const TARGETS_TIMEOUT: Duration = Duration::from_secs(15);
+const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const REAP_GRACE: Duration = Duration::from_millis(250);
 const POLL_SLICE: Duration = Duration::from_millis(50);
+const SCRIPT_EXIT_DRAIN: Duration = Duration::from_millis(50);
 const READ_CHUNK: usize = 16 * 1024;
 const STDERR_CAP: usize = 8 * 1024;
 const STDERR_LINES: usize = 64;
 const SCRIPT_STDOUT_CAP: usize = 64 * 1024;
-const PLUGIN_OPEN_FILES: u64 = 256;
 const PREVIEW_CPU_SECONDS: u64 = 10;
 const PREVIEW_DATA_BYTES: u64 = 1 << 30;
 const PREVIEW_FILE_BYTES: u64 = 32 << 20;
@@ -171,7 +174,7 @@ pub fn run_script(
         .first()
         .map(|a| a.output)
         .unwrap_or(OutputMode::Silent);
-    let timeout = Duration::from_secs(manifest.timeout_secs);
+    let timeout = manifest.timeout_secs.map(Duration::from_secs);
 
     let mut command = Command::new(executable);
     command
@@ -265,7 +268,15 @@ pub fn call(
             "Scripts do not speak the JSON protocol.",
         ));
     }
-    let timeout = Duration::from_secs(manifest.timeout_secs);
+    let timeout = match request {
+        Request::Targets { .. } => Some(
+            manifest
+                .timeout_secs
+                .map(Duration::from_secs)
+                .unwrap_or(TARGETS_TIMEOUT),
+        ),
+        _ => manifest.timeout_secs.map(Duration::from_secs),
+    };
     let mut line = serde_json::to_string(request)
         .map_err(|e| PluginError::plain(format!("Could not encode request: {e}")))?;
     line.push('\n');
@@ -283,19 +294,23 @@ pub fn call(
         .spawn()
         .map_err(|e| PluginError::plain(format!("Could not start {}: {e}", record.name)))?;
     cancel.attach(&child);
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(line.as_bytes());
-        let _ = stdin.flush();
-    }
-    let result = read_oneshot_outcome(
-        &mut child,
-        expected,
-        MAX_LINE_BYTES,
-        timeout,
-        cancel,
-        None,
-        on_progress,
-    );
+    let write_timeout = timeout.map_or(STDIN_WRITE_TIMEOUT, |t| t.min(STDIN_WRITE_TIMEOUT));
+    let write_result = match child.stdin.take() {
+        Some(stdin) => write_request_bounded(stdin, line.as_bytes(), write_timeout, cancel),
+        None => Ok(()),
+    };
+    let result = match write_result {
+        Ok(()) => read_oneshot_outcome(
+            &mut child,
+            expected,
+            MAX_LINE_BYTES,
+            timeout,
+            cancel,
+            None,
+            on_progress,
+        ),
+        Err(error) => Err(error),
+    };
     cancel.detach();
     match result {
         Ok(outcome) => Ok(outcome),
@@ -324,9 +339,21 @@ pub fn run_preview(
     let plugin_root = record.source.root().to_path_buf();
     let canonical_input = std::fs::canonicalize(input_file)
         .map_err(|e| PluginError::plain(format!("Could not read {}: {e}", input_file.display())))?;
+    let Some(path_str) = canonical_input.to_str().map(str::to_owned) else {
+        let _ = crate::safe_fs::remove_whole(&out_dir);
+        return Err(PluginError::plain(
+            "This previewer cannot open files whose names are not valid UTF-8.",
+        ));
+    };
+    let Some(out_dir_str) = out_dir.to_str().map(str::to_owned) else {
+        let _ = crate::safe_fs::remove_whole(&out_dir);
+        return Err(PluginError::plain(
+            "Preview folder path is not valid UTF-8.",
+        ));
+    };
     let request = Request::Preview {
-        path: canonical_input.display().to_string(),
-        out_dir: out_dir.display().to_string(),
+        path: path_str,
+        out_dir: out_dir_str,
         width,
         height,
         settings,
@@ -359,20 +386,23 @@ pub fn run_preview(
         }
     };
     cancel.attach(&child);
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(line.as_bytes());
-        let _ = stdin.flush();
-    }
+    let write_result = match child.stdin.take() {
+        Some(stdin) => write_request_bounded(stdin, line.as_bytes(), PREVIEW_TIMEOUT, cancel),
+        None => Ok(()),
+    };
     let mut no_progress = |_| {};
-    let result = read_oneshot_outcome(
-        &mut child,
-        "preview",
-        MAX_LINE_BYTES,
-        PREVIEW_TIMEOUT,
-        cancel,
-        Some(&out_dir),
-        &mut no_progress,
-    );
+    let result = match write_result {
+        Ok(()) => read_oneshot_outcome(
+            &mut child,
+            "preview",
+            MAX_LINE_BYTES,
+            Some(PREVIEW_TIMEOUT),
+            cancel,
+            Some(&out_dir),
+            &mut no_progress,
+        ),
+        Err(error) => Err(error),
+    };
     cancel.detach();
 
     match result {
@@ -403,7 +433,7 @@ fn read_oneshot_outcome(
     child: &mut Child,
     expected: &str,
     max_line: usize,
-    timeout: Duration,
+    timeout: Option<Duration>,
     cancel: &CancelHandle,
     out_dir: Option<&Path>,
     on_progress: &mut dyn FnMut(ProgressUpdate),
@@ -415,8 +445,7 @@ fn read_oneshot_outcome(
     let mut buf = Vec::new();
     let mut stderr_kept = Vec::new();
     let mut status: Option<ExitStatus> = None;
-    let hard_deadline = Instant::now() + TRANSFER_TIMEOUT;
-    let mut deadline = (Instant::now() + timeout).min(hard_deadline);
+    let mut deadline = timeout.map(|t| Instant::now() + t);
     let mut progress_count = 0usize;
     let mut progress_bytes = 0usize;
 
@@ -447,10 +476,14 @@ fn read_oneshot_outcome(
                         ));
                     }
                     on_progress(update);
-                    deadline = (Instant::now() + timeout).min(hard_deadline);
+                    if let Some(t) = timeout {
+                        deadline = Some(Instant::now() + t);
+                    }
                 }
                 Ok(ParsedLine::Final(outcome)) => {
-                    let _ = child.try_wait();
+                    drop(stdout);
+                    drop(stderr);
+                    reap_after_reply(child, &exited);
                     return Ok(outcome);
                 }
                 Err(error) => {
@@ -476,6 +509,7 @@ fn read_oneshot_outcome(
                     if let Ok(ParsedLine::Final(outcome)) =
                         parse_reply_line(&text, expected, out_dir)
                     {
+                        reap_after_reply(child, &exited);
                         return Ok(outcome);
                     }
                     return Err(PluginError::with_stderr(
@@ -500,14 +534,21 @@ fn read_oneshot_outcome(
         if cancel.is_cancelled() {
             return Err(PluginError::cancelled());
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(PluginError::with_stderr(
-                format!("Timed out after {} seconds", timeout.as_secs()),
-                &stderr_kept,
-            ));
-        }
-        let wait = (deadline - now).min(POLL_SLICE);
+        let wait = if let Some(limit) = deadline {
+            let now = Instant::now();
+            if now >= limit {
+                return Err(PluginError::with_stderr(
+                    format!(
+                        "Timed out after {} seconds",
+                        timeout.map_or(0, |t| t.as_secs())
+                    ),
+                    &stderr_kept,
+                ));
+            }
+            (limit - now).min(POLL_SLICE)
+        } else {
+            POLL_SLICE
+        };
         let [exit_ready, out_ready, err_ready] = poll_three(
             [
                 status.is_none().then_some(exited.as_fd()),
@@ -538,9 +579,88 @@ fn read_oneshot_outcome(
     }
 }
 
+fn write_request_bounded(
+    stdin: ChildStdin,
+    bytes: &[u8],
+    timeout: Duration,
+    cancel: &CancelHandle,
+) -> std::result::Result<(), PluginError> {
+    let fd = OwnedFd::from(stdin);
+    let flags = fcntl_getfl(&fd).map_err(|e| PluginError::plain(format!("stdin flags: {e}")))?;
+    fcntl_setfl(&fd, flags | OFlags::NONBLOCK)
+        .map_err(|e| PluginError::plain(format!("stdin nonblock: {e}")))?;
+    let deadline = Instant::now() + timeout;
+    let mut written = 0usize;
+
+    while written < bytes.len() {
+        if cancel.is_cancelled() {
+            return Err(PluginError::cancelled());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(PluginError::plain(format!(
+                "Timed out sending request after {} seconds",
+                timeout.as_secs()
+            )));
+        }
+        let wait = (deadline - now).min(POLL_SLICE);
+        let mut fds = [PollFd::from_borrowed_fd(fd.as_fd(), PollFlags::OUT)];
+        let ts = Timespec::try_from(wait)
+            .map_err(|e| PluginError::plain(format!("Poll timeout: {e}")))?;
+        match poll(&mut fds, Some(&ts)) {
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(error) => return Err(PluginError::plain(format!("Poll failed: {error}"))),
+        }
+        let revents = fds[0].revents();
+        if revents.is_empty() {
+            continue;
+        }
+        if !revents.contains(PollFlags::OUT)
+            && (revents.contains(PollFlags::ERR) || revents.contains(PollFlags::HUP))
+        {
+            break;
+        }
+        match rustix::io::write(&fd, &bytes[written..]) {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(Errno::AGAIN | Errno::INTR) => {}
+            Err(Errno::PIPE) => break,
+            Err(error) => {
+                return Err(PluginError::plain(format!(
+                    "Could not write plugin request: {error}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reap_after_reply(child: &mut Child, exited: &OwnedFd) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    let deadline = Instant::now() + REAP_GRACE;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait = (deadline - now).min(POLL_SLICE);
+        let mut fds = [PollFd::from_borrowed_fd(exited.as_fd(), PollFlags::IN)];
+        if let Ok(ts) = Timespec::try_from(wait) {
+            let _ = poll(&mut fds, Some(&ts));
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+    }
+    crate::process::kill_group(child);
+    let _ = child.wait();
+}
+
 fn gather_script(
     child: &mut Child,
-    timeout: Duration,
+    timeout: Option<Duration>,
     cancel: &CancelHandle,
 ) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), PluginError> {
     let exited = pidfd_open(Pid::from_child(child), PidfdFlags::empty())
@@ -550,23 +670,40 @@ fn gather_script(
     let mut out_kept = Vec::new();
     let mut err_kept = Vec::new();
     let mut status = None;
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut drain_until: Option<Instant> = None;
 
     while status.is_none() || stdout.is_some() || stderr.is_some() {
         if cancel.is_cancelled() {
             return Err(PluginError::cancelled());
         }
         let now = Instant::now();
-        if now >= deadline {
-            if status.is_some() {
-                break;
-            }
+        if let Some(until) = drain_until
+            && now >= until
+        {
+            break;
+        }
+        if status.is_none()
+            && let Some(limit) = deadline
+            && now >= limit
+        {
             return Err(PluginError::with_stderr(
-                format!("Timed out after {} seconds", timeout.as_secs()),
+                format!(
+                    "Timed out after {} seconds",
+                    timeout.map_or(0, |t| t.as_secs())
+                ),
                 &err_kept,
             ));
         }
-        let wait = (deadline - now).min(POLL_SLICE);
+        let mut wait = POLL_SLICE;
+        if status.is_none()
+            && let Some(limit) = deadline
+        {
+            wait = wait.min(limit.saturating_duration_since(now));
+        }
+        if let Some(until) = drain_until {
+            wait = wait.min(until.saturating_duration_since(now));
+        }
         let [exit_ready, out_ready, err_ready] = poll_three(
             [
                 status.is_none().then_some(exited.as_fd()),
@@ -576,20 +713,26 @@ fn gather_script(
             wait,
         )
         .map_err(|e| PluginError::with_stderr(format!("Poll failed: {e}"), &err_kept))?;
-        if out_ready
-            && let Some(stream) = &mut stdout
-            && !drain_capped(stream, &mut out_kept, SCRIPT_STDOUT_CAP)
-        {
-            stdout = None;
+        let mut read_any = false;
+        if out_ready && let Some(stream) = &mut stdout {
+            read_any = true;
+            if !drain_capped(stream, &mut out_kept, SCRIPT_STDOUT_CAP) {
+                stdout = None;
+            }
         }
-        if err_ready
-            && let Some(stream) = &mut stderr
-            && !drain_capped(stream, &mut err_kept, STDERR_CAP)
-        {
-            stderr = None;
+        if err_ready && let Some(stream) = &mut stderr {
+            read_any = true;
+            if !drain_capped(stream, &mut err_kept, STDERR_CAP) {
+                stderr = None;
+            }
         }
         if exit_ready {
             status = child.wait().ok();
+            if status.is_some() {
+                drain_until = Some(Instant::now() + SCRIPT_EXIT_DRAIN);
+            }
+        } else if status.is_some() && !read_any {
+            break;
         }
     }
     let Some(status) = status else {
@@ -651,26 +794,9 @@ fn poll_three(
 
 #[cfg_attr(not(test), expect(unsafe_code))]
 fn harden_plugin(command: &mut Command) {
-    let parent = getpid();
     unsafe {
         command.pre_exec(move || {
             let _ = setsid();
-            let cap = |resource, value: u64| {
-                let _ = setrlimit(
-                    resource,
-                    Rlimit {
-                        current: Some(value),
-                        maximum: Some(value),
-                    },
-                );
-            };
-            cap(Resource::Core, 0);
-            cap(Resource::Nofile, PLUGIN_OPEN_FILES);
-            set_parent_process_death_signal(Some(Signal::KILL))?;
-            set_no_new_privs(true)?;
-            if getppid() != Some(parent) {
-                return Err(Errno::SRCH.into());
-            }
             Ok(())
         });
     }
@@ -1018,5 +1144,203 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
         )
         .unwrap();
         assert_eq!(res, PreviewContent::Text("blocked".into()));
+    }
+
+    #[test]
+    fn non_utf8_paths_work_in_scripts_and_fail_cleanly_in_previewer() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+
+        let bad_name = OsString::from_vec(b"photo-\xff.bin".to_vec());
+        let bad_file = dir.path().join(&bad_name);
+        std::fs::write(&bad_file, b"exact-bytes").unwrap();
+
+        write_exec(
+            &plugins.join("read-bytes.py"),
+            "#!/usr/bin/env python3\n# tally.output = toast\nimport os, sys\nwith open(os.fsencode(sys.argv[1]), 'rb') as fh:\n    print(fh.read().decode('ascii'))\n",
+        );
+
+        let preview = plugins.join("example.utf8prev");
+        std::fs::create_dir_all(&preview).unwrap();
+        std::fs::write(
+            preview.join("plugin.toml"),
+            "name = \"Prev\"\nrun = \"p.py\"\n[preview]\nextensions = [\"bin\"]\noutput = \"text\"\n",
+        )
+        .unwrap();
+        write_exec(
+            &preview.join("p.py"),
+            "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.readline()\nprint(json.dumps({'op': 'preview', 'text': 'should-not-run'}))\n",
+        );
+
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let script = found.iter().find(|r| r.id == "script.read-bytes").unwrap();
+        let ok = run_script(
+            script,
+            std::slice::from_ref(&bad_file),
+            dir.path(),
+            None,
+            &CancelHandle::new(),
+        )
+        .unwrap();
+        assert_eq!(ok.message.as_deref(), Some("exact-bytes"));
+
+        let prev = found.iter().find(|r| r.id == "example.utf8prev").unwrap();
+        let err = run_preview(
+            prev,
+            &bad_file,
+            300,
+            300,
+            Default::default(),
+            &CancelHandle::new(),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("UTF-8"));
+    }
+
+    #[test]
+    fn script_finishes_with_detached_child_and_keeps_user_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+
+        let pid_file = dir.path().join("child.pid");
+        write_exec(
+            &plugins.join("detach.sh"),
+            &format!(
+                "#!/bin/sh\n# tally.output = toast\npython3 -c 'import time; time.sleep(30)' &\necho $! > {:?}\necho launched\n",
+                pid_file
+            ),
+        );
+        write_exec(
+            &plugins.join("check-privs.py"),
+            "#!/usr/bin/env python3\n# tally.output = toast\nimport resource\nwith open('/proc/self/status') as fh:\n    nnp = [l.strip() for l in fh if l.startswith('NoNewPrivs:')][0]\nnofile = resource.getrlimit(resource.RLIMIT_NOFILE)[0]\nprint(f'{nnp} nofile={nofile}')\n",
+        );
+
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let detach = found.iter().find(|r| r.id == "script.detach").unwrap();
+        assert_eq!(detach.manifest.as_ref().unwrap().timeout_secs, None);
+
+        let started = Instant::now();
+        let res = run_script(detach, &[], dir.path(), None, &CancelHandle::new()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(res.message.as_deref(), Some("launched"));
+
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+        unsafe {
+            libc::kill(child_pid, libc::SIGKILL);
+        }
+        assert!(alive, "detached child should survive script exit");
+
+        let check = found.iter().find(|r| r.id == "script.check-privs").unwrap();
+        let privs = run_script(check, &[], dir.path(), None, &CancelHandle::new()).unwrap();
+        let msg = privs.message.unwrap();
+        assert!(msg.contains("NoNewPrivs:0"), "unexpected status: {msg}");
+        let nofile: u64 = msg.split("nofile=").nth(1).unwrap().trim().parse().unwrap();
+        assert!(nofile > 256, "unexpected RLIMIT_NOFILE: {nofile}");
+    }
+
+    #[test]
+    fn oneshot_plugin_reaps_lingering_child_and_bounds_unread_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let scripts = dir.path().join("scripts");
+        let linger_dir = plugins.join("example.linger");
+        std::fs::create_dir_all(&linger_dir).unwrap();
+        let pid_file = dir.path().join("linger.pid");
+        std::fs::write(
+            linger_dir.join("plugin.toml"),
+            "name = \"Linger\"\nrun = \"run.py\"\n[[actions]]\nid = \"go\"\nlabel = \"Go\"\n",
+        )
+        .unwrap();
+        write_exec(
+            &linger_dir.join("run.py"),
+            &format!(
+                "#!/usr/bin/env python3\nimport json, os, sys, time\nsys.stdin.readline()\nopen({:?}, 'w').write(str(os.getpid()))\nprint(json.dumps({{'op': 'done', 'message': 'finished'}}), flush=True)\ntime.sleep(30)\n",
+                pid_file
+            ),
+        );
+
+        let block_dir = plugins.join("example.block");
+        std::fs::create_dir_all(&block_dir).unwrap();
+        std::fs::write(
+            block_dir.join("plugin.toml"),
+            "name = \"Block\"\nrun = \"run.py\"\ntimeout_secs = 1\n[[actions]]\nid = \"go\"\nlabel = \"Go\"\n",
+        )
+        .unwrap();
+        write_exec(
+            &block_dir.join("run.py"),
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n",
+        );
+
+        let found = discover_in(&plugins, &scripts, &PluginStore::default());
+        let linger = found.iter().find(|r| r.id == "example.linger").unwrap();
+        let req = Request::Run {
+            action: "go".into(),
+            paths: Vec::new(),
+            folder: None,
+            settings: Default::default(),
+            input: None,
+        };
+        let started = Instant::now();
+        let mut ignore = |_| {};
+        let out = call(linger, &req, "done", &CancelHandle::new(), &mut ignore).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            out,
+            Outcome::Done {
+                message: Some("finished".into()),
+                copy: None,
+            }
+        );
+        let linger_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(
+            unsafe { libc::kill(linger_pid, 0) },
+            0,
+            "lingering plugin child must be killed and reaped"
+        );
+
+        let blocker = found.iter().find(|r| r.id == "example.block").unwrap();
+        let huge_paths: Vec<String> = (0..3000)
+            .map(|i| format!("/tmp/very-long-path-segment-for-pipe-buffer-fill-{i:06}.bin"))
+            .collect();
+        let huge_req = Request::Run {
+            action: "go".into(),
+            paths: huge_paths,
+            folder: None,
+            settings: Default::default(),
+            input: None,
+        };
+        let started = Instant::now();
+        let err = call(
+            blocker,
+            &huge_req,
+            "done",
+            &CancelHandle::new(),
+            &mut ignore,
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(
+            err.message.contains("Timed out"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 }

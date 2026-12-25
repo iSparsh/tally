@@ -33,7 +33,7 @@ xz2.workspace = true
 zstd.workspace = true
 shlex.workspace = true
 libc.workspace = true
-rustix = { version = "1", features = ["event", "fs", "process", "stdio", "thread"] }
+rustix = { version = "1", features = ["event", "fs", "process", "rand", "stdio", "thread"] }
 zbus.workspace = true
 gio = { version = "0.22.11", features = ["v2_76"] }
 png = "0.18"

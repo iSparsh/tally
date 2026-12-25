@@ -1,16 +1,19 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tally_core::nearby::connect::{
-    ConnectSpec, ManagedMounts, fusermount_available, sshfs_available,
+    ConnectSpec, ManagedMount, ManagedMounts, finish_unmount_running, fusermount_available,
+    sshfs_available, start_rclone_mount, start_sshfs_mount,
 };
 use tally_core::nearby::localsend::{
-    DEFAULT_PORT, DEFAULT_RECEIVE_DURATION, IncomingOffer, LocalSendError, LocalSendPeer,
-    LocalSendReceiver, Protocol, ReceiverConfig, ReceiverEvent, discover_on_lan, send_files,
+    DEFAULT_PORT, DEFAULT_RECEIVE_DURATION, DEFAULT_SESSION_IDLE_TIMEOUT, IncomingOffer,
+    LocalSendError, LocalSendPeer, LocalSendReceiver, OfferDecision, Protocol, ReceiverConfig,
+    ReceiverEvent, discover_on_lan, generate_pin, send_files,
 };
 use tally_core::nearby::rclone::{CloudRemote, RcloneClient};
 use tally_core::nearby::tailscale::{
@@ -29,8 +32,14 @@ pub enum NearbyEvent {
     TailscaleLoaded {
         state: TailscaleState,
         waiting: Vec<WaitingFile>,
+        waiting_error: Option<String>,
     },
-    LocalSendPeers(Vec<LocalSendPeer>),
+    LocalSendPeers(Result<Vec<LocalSendPeer>, String>),
+    ActionError {
+        title: String,
+        detail: String,
+        location: &'static str,
+    },
     ReceiveStarted {
         alias: String,
         port: u16,
@@ -60,18 +69,22 @@ pub enum NearbyEvent {
         label: String,
         result: Result<PathBuf, String>,
         open: bool,
+        managed_mounts: Vec<ManagedMount>,
     },
     UnmountDone {
         path: PathBuf,
         label: String,
         result: Result<(), String>,
+        managed_mounts: Vec<ManagedMount>,
     },
 }
 
 #[derive(Default)]
 pub struct NearbyServices {
     managed_mounts: Mutex<ManagedMounts>,
+    mount_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     receiver: Mutex<Option<LocalSendReceiver>>,
+    receive_jobs: Mutex<HashMap<String, (u64, String, usize)>>,
     localsend_cache: Mutex<Option<(Instant, Vec<LocalSendPeer>)>>,
     localsend_scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
@@ -79,6 +92,9 @@ pub struct NearbyServices {
 impl NearbyServices {
     pub fn cleanup(&self) {
         if let Some(cancel) = self.localsend_scan_cancel.lock().take() {
+            cancel.store(true, Ordering::Release);
+        }
+        for cancel in self.mount_cancels.lock().drain().map(|(_, c)| c) {
             cancel.store(true, Ordering::Release);
         }
         if let Some(mut rx) = self.receiver.lock().take() {
@@ -105,28 +121,19 @@ fn to_op_progress(operation: &str, p: &TransferProgress) -> Progress {
     }
 }
 
-fn generate_pin() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1357, |d| d.subsec_nanos());
-    let mixed = nanos.wrapping_mul(2_654_435_761) ^ std::process::id().wrapping_mul(40_503);
-    format!("{:04}", mixed % 10_000)
-}
-
 impl Services {
     pub fn cleanup_nearby(&self) {
         self.nearby.cleanup();
     }
 
-    pub fn managed_mount_path(&self, remote: &str) -> Option<PathBuf> {
-        self.nearby
-            .managed_mounts
-            .lock()
-            .mountpoint_for_rclone(remote)
+    pub fn managed_mounts_snapshot(&self) -> Vec<ManagedMount> {
+        self.nearby.managed_mounts.lock().list()
     }
 
-    pub fn is_managed_mount(&self, path: &Path) -> bool {
-        self.nearby.managed_mounts.lock().is_managed(path)
+    pub fn cancel_mount(&self, key: &str) {
+        if let Some(cancel) = self.nearby.mount_cancels.lock().get(key) {
+            cancel.store(true, Ordering::Release);
+        }
     }
 
     fn begin_nearby_job(
@@ -134,6 +141,7 @@ impl Services {
         window: u64,
         label: String,
         destination: Option<PathBuf>,
+        items: Vec<PathBuf>,
     ) -> (u64, Arc<AtomicBool>) {
         let id = next_id();
         let control = OpControl::new(window, None, Arc::from([]));
@@ -144,6 +152,7 @@ impl Services {
             id,
             label,
             running: true,
+            unpausable: true,
             started: Some(now),
             heard: Some(now),
             destination: destination.clone(),
@@ -163,10 +172,7 @@ impl Services {
             window,
             Event::Op {
                 id,
-                event: OpEvent::Started {
-                    destination,
-                    items: Vec::new(),
-                },
+                event: OpEvent::Started { destination, items },
             },
         );
         (id, cancel)
@@ -205,14 +211,27 @@ impl Services {
         self.background(move || {
             let client = TailscaleClient::default();
             let state = client.status();
-            let waiting = if matches!(state, TailscaleState::Ready { .. }) {
-                client.waiting_files().unwrap_or_default()
+            let (waiting, waiting_error) = if matches!(
+                state,
+                TailscaleState::Ready {
+                    taildrop_enabled: true,
+                    ..
+                }
+            ) {
+                match client.waiting_files() {
+                    Ok(files) => (files, None),
+                    Err(err) => (Vec::new(), Some(err.to_string())),
+                }
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
             svc.push(
                 window,
-                Event::Nearby(NearbyEvent::TailscaleLoaded { state, waiting }),
+                Event::Nearby(NearbyEvent::TailscaleLoaded {
+                    state,
+                    waiting,
+                    waiting_error,
+                }),
             );
         });
 
@@ -220,7 +239,10 @@ impl Services {
             && let Some((at, peers)) = self.nearby.localsend_cache.lock().clone()
             && at.elapsed() < LOCALSEND_CACHE_TTL
         {
-            self.push(window, Event::Nearby(NearbyEvent::LocalSendPeers(peers)));
+            self.push(
+                window,
+                Event::Nearby(NearbyEvent::LocalSendPeers(Ok(peers))),
+            );
             return;
         }
 
@@ -237,22 +259,37 @@ impl Services {
         let svc = self.clone();
         self.background(move || {
             let alias = default_device_name();
-            let peers = discover_on_lan(&alias, &cancel).unwrap_or_default();
+            let result = discover_on_lan(&alias, &cancel);
             if !cancel.load(Ordering::Acquire) {
-                *svc.nearby.localsend_cache.lock() = Some((Instant::now(), peers.clone()));
-                svc.push(window, Event::Nearby(NearbyEvent::LocalSendPeers(peers)));
+                match result {
+                    Ok(peers) => {
+                        *svc.nearby.localsend_cache.lock() = Some((Instant::now(), peers.clone()));
+                        svc.push(
+                            window,
+                            Event::Nearby(NearbyEvent::LocalSendPeers(Ok(peers))),
+                        );
+                    }
+                    Err(err) => {
+                        svc.push(
+                            window,
+                            Event::Nearby(NearbyEvent::LocalSendPeers(Err(err.to_string()))),
+                        );
+                    }
+                }
             }
         });
     }
 
     pub fn send_taildrop(self: &Arc<Self>, window: u64, peer: TailscalePeer, paths: Vec<PathBuf>) {
         let label = format!("Send to {}", peer.label);
-        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None);
+        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None, paths.clone());
         let svc = self.clone();
         self.background(move || {
             let client = TailscaleClient::default();
             let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
+            let mut sent_items = 0usize;
             let result = client.send_files(&peer.id, &paths, &cancel, |p| {
+                sent_items = p.done_items as usize;
                 if last_tick.elapsed() >= PROGRESS_THROTTLE || p.done_bytes == p.total_bytes {
                     last_tick = Instant::now();
                     svc.push(
@@ -267,29 +304,38 @@ impl Services {
             match result {
                 Ok(_) => svc.finish_nearby_job(window, id, label, paths.len(), Vec::new(), false),
                 Err(TailscaleError::Cancelled) => {
-                    svc.finish_nearby_job(window, id, label, 0, Vec::new(), true)
+                    svc.finish_nearby_job(window, id, label, sent_items, Vec::new(), true)
                 }
                 Err(TailscaleError::NeedsPermission { command }) => {
-                    let first = paths
-                        .first()
+                    let failed_item = paths
+                        .get(sent_items)
+                        .or_else(|| paths.first())
                         .cloned()
                         .unwrap_or_else(|| PathBuf::from(&peer.label));
                     let msg = format!(
                         "Tailscale needs permission for your account. Run in terminal: {command}"
                     );
-                    svc.finish_nearby_job(window, id, label, 0, vec![(first, msg)], false);
+                    svc.finish_nearby_job(
+                        window,
+                        id,
+                        label,
+                        sent_items,
+                        vec![(failed_item, msg)],
+                        false,
+                    );
                 }
                 Err(err) => {
-                    let first = paths
-                        .first()
+                    let failed_item = paths
+                        .get(sent_items)
+                        .or_else(|| paths.first())
                         .cloned()
                         .unwrap_or_else(|| PathBuf::from(&peer.label));
                     svc.finish_nearby_job(
                         window,
                         id,
                         label,
-                        0,
-                        vec![(first, err.to_string())],
+                        sent_items,
+                        vec![(failed_item, err.to_string())],
                         false,
                     );
                 }
@@ -306,12 +352,18 @@ impl Services {
     ) {
         let had_pin = pin.as_deref().is_some_and(|p| !p.is_empty());
         let label = format!("Send to {}", peer.alias);
-        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None);
+        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None, paths.clone());
         let svc = self.clone();
         self.background(move || {
             let alias = default_device_name();
             let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
+            let mut sent_items = 0usize;
+            let mut total_items = paths.len();
             let result = send_files(&peer, &alias, &paths, pin.as_deref(), &cancel, |p| {
+                sent_items = p.done_items as usize;
+                if p.total_items > 0 {
+                    total_items = p.total_items as usize;
+                }
                 if last_tick.elapsed() >= PROGRESS_THROTTLE || p.done_bytes == p.total_bytes {
                     last_tick = Instant::now();
                     svc.push(
@@ -324,9 +376,9 @@ impl Services {
                 }
             });
             match result {
-                Ok(_) => svc.finish_nearby_job(window, id, label, paths.len(), Vec::new(), false),
+                Ok(_) => svc.finish_nearby_job(window, id, label, total_items, Vec::new(), false),
                 Err(LocalSendError::Cancelled) => {
-                    svc.finish_nearby_job(window, id, label, 0, Vec::new(), true)
+                    svc.finish_nearby_job(window, id, label, sent_items, Vec::new(), true)
                 }
                 Err(LocalSendError::PinRequired) => {
                     svc.op_controls.lock().remove(&id);
@@ -347,16 +399,17 @@ impl Services {
                     );
                 }
                 Err(err) => {
-                    let first = paths
-                        .first()
+                    let failed_item = paths
+                        .get(sent_items)
+                        .or_else(|| paths.first())
                         .cloned()
                         .unwrap_or_else(|| PathBuf::from(&peer.alias));
                     svc.finish_nearby_job(
                         window,
                         id,
                         label,
-                        0,
-                        vec![(first, err.to_string())],
+                        sent_items,
+                        vec![(failed_item, err.to_string())],
                         false,
                     );
                 }
@@ -366,12 +419,14 @@ impl Services {
 
     pub fn send_rclone(self: &Arc<Self>, window: u64, remote: CloudRemote, paths: Vec<PathBuf>) {
         let label = format!("Upload to {}", remote.name);
-        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None);
+        let (id, cancel) = self.begin_nearby_job(window, label.clone(), None, paths.clone());
         let svc = self.clone();
         self.background(move || {
             let client = RcloneClient::default();
             let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
+            let mut sent_items = 0usize;
             let result = client.send_files(&remote.name, &paths, &cancel, |p| {
+                sent_items = p.done_items as usize;
                 if last_tick.elapsed() >= PROGRESS_THROTTLE || p.done_items == p.total_items {
                     last_tick = Instant::now();
                     svc.push(
@@ -389,14 +444,22 @@ impl Services {
                 }
                 Err(err) if cancel.load(Ordering::Acquire) => {
                     let _ = err;
-                    svc.finish_nearby_job(window, id, label, 0, Vec::new(), true)
+                    svc.finish_nearby_job(window, id, label, sent_items, Vec::new(), true)
                 }
                 Err(err) => {
-                    let first = paths
-                        .first()
+                    let failed_item = paths
+                        .get(sent_items)
+                        .or_else(|| paths.first())
                         .cloned()
                         .unwrap_or_else(|| PathBuf::from(&remote.name));
-                    svc.finish_nearby_job(window, id, label, 0, vec![(first, err)], false);
+                    svc.finish_nearby_job(
+                        window,
+                        id,
+                        label,
+                        sent_items,
+                        vec![(failed_item, err)],
+                        false,
+                    );
                 }
             }
         });
@@ -404,7 +467,12 @@ impl Services {
 
     pub fn save_taildrop_file(self: &Arc<Self>, window: u64, file: WaitingFile, dest_dir: PathBuf) {
         let label = format!("Save {}", file.name);
-        let (id, cancel) = self.begin_nearby_job(window, label.clone(), Some(dest_dir.clone()));
+        let (id, cancel) = self.begin_nearby_job(
+            window,
+            label.clone(),
+            Some(dest_dir.clone()),
+            vec![PathBuf::from(&file.name)],
+        );
         let svc = self.clone();
         self.background(move || {
             let client = TailscaleClient::default();
@@ -426,10 +494,17 @@ impl Services {
                 Ok(_) => {
                     svc.finish_nearby_job(window, id, label, 1, Vec::new(), false);
                     let state = client.status();
-                    let waiting = client.waiting_files().unwrap_or_default();
+                    let (waiting, waiting_error) = match client.waiting_files() {
+                        Ok(files) => (files, None),
+                        Err(err) => (Vec::new(), Some(err.to_string())),
+                    };
                     svc.push(
                         window,
-                        Event::Nearby(NearbyEvent::TailscaleLoaded { state, waiting }),
+                        Event::Nearby(NearbyEvent::TailscaleLoaded {
+                            state,
+                            waiting,
+                            waiting_error,
+                        }),
                     );
                 }
                 Err(TailscaleError::Cancelled) => {
@@ -453,14 +528,53 @@ impl Services {
         let svc = self.clone();
         self.background(move || {
             let client = TailscaleClient::default();
-            let _ = client.discard_waiting_file(&name);
+            if let Err(err) = client.discard_waiting_file(&name) {
+                svc.push(
+                    window,
+                    Event::Nearby(NearbyEvent::ActionError {
+                        title: format!("Could not discard {name}"),
+                        detail: err.to_string(),
+                        location: "Taildrop",
+                    }),
+                );
+            }
             let state = client.status();
-            let waiting = client.waiting_files().unwrap_or_default();
+            let (waiting, waiting_error) = match client.waiting_files() {
+                Ok(files) => (files, None),
+                Err(err) => (Vec::new(), Some(err.to_string())),
+            };
             svc.push(
                 window,
-                Event::Nearby(NearbyEvent::TailscaleLoaded { state, waiting }),
+                Event::Nearby(NearbyEvent::TailscaleLoaded {
+                    state,
+                    waiting,
+                    waiting_error,
+                }),
             );
         });
+    }
+
+    pub fn accept_localsend_offer(
+        self: &Arc<Self>,
+        window: u64,
+        offer: IncomingOffer,
+        dest_dir: PathBuf,
+    ) {
+        let label = format!("Receive from {}", offer.sender_alias);
+        let items: Vec<PathBuf> = offer
+            .files
+            .iter()
+            .map(|f| PathBuf::from(&f.display_name))
+            .collect();
+        let (id, cancel) =
+            self.begin_nearby_job(window, label.clone(), Some(dest_dir.clone()), items);
+        self.nearby
+            .receive_jobs
+            .lock()
+            .insert(offer.session_id.clone(), (id, label, 0));
+        let _ = offer
+            .decision
+            .send(OfferDecision::Accept { dest_dir, cancel });
     }
 
     pub fn start_localsend_receive(
@@ -475,7 +589,22 @@ impl Services {
                 existing.stop();
             }
             let alias = default_device_name();
-            let pin = require_pin.then(generate_pin);
+            let pin = if require_pin {
+                match generate_pin() {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        svc.push(
+                            window,
+                            Event::Nearby(NearbyEvent::ReceiveStopped {
+                                reason: Some(err.to_string()),
+                            }),
+                        );
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let config = ReceiverConfig {
                 alias: alias.clone(),
                 dest_dir: dest_dir.clone(),
@@ -485,6 +614,7 @@ impl Services {
                 protocol: Protocol::Https,
                 multicast: true,
                 duration: DEFAULT_RECEIVE_DURATION,
+                session_idle_timeout: DEFAULT_SESSION_IDLE_TIMEOUT,
             };
             let started = LocalSendReceiver::start(config.clone())
                 .or_else(|_| LocalSendReceiver::start(ReceiverConfig { port: 0, ..config }));
@@ -508,6 +638,7 @@ impl Services {
                     let _ = std::thread::Builder::new()
                         .name("tally-localsend-events".into())
                         .spawn(move || {
+                            let mut last_tick = Instant::now() - PROGRESS_THROTTLE;
                             for event in events {
                                 match event {
                                     ReceiverEvent::Offer(offer) => {
@@ -516,17 +647,57 @@ impl Services {
                                             Event::Nearby(NearbyEvent::ReceiveOffer(offer)),
                                         );
                                     }
-                                    ReceiverEvent::Progress { progress, .. } => {
+                                    ReceiverEvent::Progress {
+                                        session_id,
+                                        progress,
+                                    } => {
+                                        if let Some((job_id, label, done)) = forward_svc
+                                            .nearby
+                                            .receive_jobs
+                                            .lock()
+                                            .get_mut(&session_id)
+                                        {
+                                            *done = progress.done_items as usize;
+                                            if last_tick.elapsed() >= PROGRESS_THROTTLE
+                                                || progress.done_bytes == progress.total_bytes
+                                            {
+                                                last_tick = Instant::now();
+                                                forward_svc.push(
+                                                    window,
+                                                    Event::Op {
+                                                        id: *job_id,
+                                                        event: OpEvent::Progress(to_op_progress(
+                                                            label, &progress,
+                                                        )),
+                                                    },
+                                                );
+                                            }
+                                        }
                                         forward_svc.push(
                                             window,
                                             Event::Nearby(NearbyEvent::ReceiveProgress(progress)),
                                         );
                                     }
                                     ReceiverEvent::Completed {
+                                        session_id,
                                         sender_alias,
                                         saved_files,
-                                        ..
                                     } => {
+                                        if let Some((job_id, label, _)) = forward_svc
+                                            .nearby
+                                            .receive_jobs
+                                            .lock()
+                                            .remove(&session_id)
+                                        {
+                                            forward_svc.finish_nearby_job(
+                                                window,
+                                                job_id,
+                                                label,
+                                                saved_files.len(),
+                                                Vec::new(),
+                                                false,
+                                            );
+                                        }
                                         forward_svc.push(
                                             window,
                                             Event::Nearby(NearbyEvent::ReceiveCompleted {
@@ -535,13 +706,48 @@ impl Services {
                                             }),
                                         );
                                     }
-                                    ReceiverEvent::Failed { reason, .. } => {
-                                        forward_svc.push(
-                                            window,
-                                            Event::Nearby(NearbyEvent::ReceiveFailed { reason }),
-                                        );
+                                    ReceiverEvent::Failed {
+                                        session_id,
+                                        reason,
+                                        cancelled,
+                                    } => {
+                                        if let Some((job_id, label, done)) = forward_svc
+                                            .nearby
+                                            .receive_jobs
+                                            .lock()
+                                            .remove(&session_id)
+                                        {
+                                            let failed = if cancelled {
+                                                Vec::new()
+                                            } else {
+                                                vec![(PathBuf::from(&label), reason.clone())]
+                                            };
+                                            forward_svc.finish_nearby_job(
+                                                window, job_id, label, done, failed, cancelled,
+                                            );
+                                        }
+                                        if !cancelled {
+                                            forward_svc.push(
+                                                window,
+                                                Event::Nearby(NearbyEvent::ReceiveFailed {
+                                                    reason,
+                                                }),
+                                            );
+                                        }
                                     }
                                     ReceiverEvent::Stopped { reason } => {
+                                        for (_, (job_id, label, done)) in
+                                            forward_svc.nearby.receive_jobs.lock().drain()
+                                        {
+                                            forward_svc.finish_nearby_job(
+                                                window,
+                                                job_id,
+                                                label,
+                                                done,
+                                                Vec::new(),
+                                                true,
+                                            );
+                                        }
                                         let msg = match reason {
                                             tally_core::nearby::localsend::StopReason::Manual => {
                                                 None
@@ -595,6 +801,11 @@ impl Services {
     pub fn mount_cloud_remote(self: &Arc<Self>, window: u64, remote: CloudRemote, open: bool) {
         let key = format!("cloud:{}", remote.name);
         let label = remote.name.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.nearby
+            .mount_cancels
+            .lock()
+            .insert(key.clone(), cancel.clone());
         let svc = self.clone();
         self.background(move || {
             let client = RcloneClient::default();
@@ -606,16 +817,34 @@ impl Services {
                     "fusermount3 is not installed. Install fuse3 to mount online drives.".into(),
                 ),
                 Some(bin) => {
-                    let cancel = AtomicBool::new(false);
-                    svc.nearby.managed_mounts.lock().mount_rclone(
-                        &remote.name,
-                        &remote.name,
-                        &bin,
-                        client.config_path.as_deref(),
-                        &cancel,
-                    )
+                    let (existing, base_dir, mount_check) = {
+                        let guard = svc.nearby.managed_mounts.lock();
+                        (
+                            guard.mountpoint_for_rclone(&remote.name),
+                            guard.base_dir().to_path_buf(),
+                            guard.mount_check(),
+                        )
+                    };
+                    if let Some(mp) = existing
+                        && mount_check(&mp)
+                    {
+                        Ok(mp)
+                    } else {
+                        start_rclone_mount(
+                            &base_dir,
+                            &remote.name,
+                            &remote.name,
+                            &bin,
+                            client.config_path.as_deref(),
+                            mount_check,
+                            &cancel,
+                        )
+                        .map(|running| svc.nearby.managed_mounts.lock().insert(running))
+                    }
                 }
             };
+            svc.nearby.mount_cancels.lock().remove(&key);
+            let managed_mounts = svc.managed_mounts_snapshot();
             if result.is_ok() {
                 svc.refresh_places();
             }
@@ -626,6 +855,7 @@ impl Services {
                     label,
                     result,
                     open,
+                    managed_mounts,
                 }),
             );
         });
@@ -634,6 +864,11 @@ impl Services {
     pub fn mount_sshfs_server(self: &Arc<Self>, window: u64, spec: ConnectSpec) {
         let label = spec.effective_label();
         let key = format!("sshfs:{label}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.nearby
+            .mount_cancels
+            .lock()
+            .insert(key.clone(), cancel.clone());
         let svc = self.clone();
         self.background(move || {
             let result = match find_program("sshfs") {
@@ -644,14 +879,30 @@ impl Services {
                 Some(_) if !fusermount_available() => {
                     Err("fusermount3 is not installed. Install fuse3 to mount with sshfs.".into())
                 }
-                Some(bin) => {
-                    let cancel = AtomicBool::new(false);
-                    svc.nearby
-                        .managed_mounts
-                        .lock()
-                        .mount_sshfs(&spec, &bin, &cancel)
-                }
+                Some(bin) => match spec.sshfs_target() {
+                    Err(e) => Err(e),
+                    Ok(target) => {
+                        let (existing, base_dir, mount_check) = {
+                            let guard = svc.nearby.managed_mounts.lock();
+                            (
+                                guard.mountpoint_for_sshfs(&target),
+                                guard.base_dir().to_path_buf(),
+                                guard.mount_check(),
+                            )
+                        };
+                        if let Some(mp) = existing
+                            && mount_check(&mp)
+                        {
+                            Ok(mp)
+                        } else {
+                            start_sshfs_mount(&base_dir, &spec, &bin, mount_check, &cancel)
+                                .map(|running| svc.nearby.managed_mounts.lock().insert(running))
+                        }
+                    }
+                },
             };
+            svc.nearby.mount_cancels.lock().remove(&key);
+            let managed_mounts = svc.managed_mounts_snapshot();
             if result.is_ok() {
                 svc.refresh_places();
             }
@@ -662,6 +913,7 @@ impl Services {
                     label,
                     result,
                     open: true,
+                    managed_mounts,
                 }),
             );
         });
@@ -670,15 +922,22 @@ impl Services {
     pub fn unmount_network_mount(self: &Arc<Self>, window: u64, path: PathBuf, label: String) {
         let svc = self.clone();
         self.background(move || {
-            let result = {
-                let mut managed = svc.nearby.managed_mounts.lock();
-                if managed.is_managed(&path) {
-                    managed.unmount(&path)
-                } else {
-                    drop(managed);
-                    tally_core::mounts::unmount_fuse(&path).map_err(|e| e.to_string())
-                }
+            let (taken, unmount_fn) = {
+                let mut guard = svc.nearby.managed_mounts.lock();
+                (guard.take_running(&path), guard.unmount_fn())
             };
+            let result = match taken {
+                Some(running) => match finish_unmount_running(&path, running, unmount_fn) {
+                    Ok(()) => Ok(()),
+                    Err(failed) => {
+                        let (err, restored) = *failed;
+                        svc.nearby.managed_mounts.lock().restore(restored);
+                        Err(err)
+                    }
+                },
+                None => tally_core::mounts::unmount_fuse(&path).map_err(|e| e.to_string()),
+            };
+            let managed_mounts = svc.managed_mounts_snapshot();
             if result.is_ok() {
                 svc.refresh_places();
             }
@@ -688,6 +947,7 @@ impl Services {
                     path,
                     label,
                     result,
+                    managed_mounts,
                 }),
             );
         });

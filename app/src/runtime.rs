@@ -98,6 +98,13 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         });
         changed = true;
     }
+    let (surfaced, offer_wake) = crate::nearby::surface_queued_dialogs(s);
+    if surfaced {
+        changed = true;
+    }
+    if let Some(wait) = offer_wake {
+        tx.wake_after(wait);
+    }
     if !sizes.is_empty() {
         if let Some(Dialog::Properties {
             entry, measured, ..
@@ -642,6 +649,7 @@ fn handle_event(
             drives,
             remote,
             network_mounts,
+            managed_mounts,
             cloud_remotes,
             dropbox_folders,
             bookmarks,
@@ -670,6 +678,7 @@ fn handle_event(
             }
             s.remote_mounts = remote;
             s.network_mounts = network_mounts;
+            s.managed_mounts = managed_mounts;
             s.cloud_remotes = cloud_remotes;
             s.dropbox_folders = dropbox_folders;
             s.bookmarks = bookmarks;

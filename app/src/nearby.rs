@@ -1,14 +1,14 @@
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use rune::{
     Anim, Color, Cx, DropFeedback, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row,
     text,
 };
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, Checkbox, ControlSize, Divider,
-    IconButton, IconButtonVariant, Kit, Progress, ScrollBar, Spinner, Switch, TextInput, headless,
+    Badge, Button, ButtonVariant, Callout, Checkbox, ControlSize, Divider, IconButton,
+    IconButtonVariant, Kit, Progress, ScrollBar, Spinner, Switch, TextInput, headless,
 };
 use tally_core::entry::format_size;
 use tally_core::location::{Location, display_local};
@@ -24,7 +24,7 @@ use crate::services::NearbyEvent;
 use crate::state::{Dialog, Ui, stray};
 
 const PICKER_WIDTH: f32 = 520.0;
-const PICKER_MAX_HEIGHT: f32 = 500.0;
+const PICKER_MAX_HEIGHT: f32 = 560.0;
 const PICKER_HEAD_HEIGHT: f32 = 52.0;
 const PICKER_FOOTER_HEIGHT: f32 = 36.0;
 const PICKER_ROW_HEIGHT: f32 = 36.0;
@@ -38,6 +38,7 @@ const PAGE_SECTION_GAP: f32 = 20.0;
 const PAGE_ROW_MIN_H: f32 = 48.0;
 const PAGE_ROW_PX: f32 = 12.0;
 const PAGE_ROW_PY: f32 = 8.0;
+const QUEUED_OFFER_TTL: Duration = Duration::from_secs(58);
 
 #[derive(Clone, Debug)]
 pub struct ActiveReceive {
@@ -54,13 +55,17 @@ pub struct NearbyState {
     pub tailscale_loaded: bool,
     pub tailscale_loading: bool,
     pub waiting_files: Vec<WaitingFile>,
+    pub waiting_error: Option<String>,
     pub localsend_peers: Vec<LocalSendPeer>,
+    pub localsend_error: Option<String>,
     pub localsend_scanning: bool,
     pub receiver: Option<ActiveReceive>,
     pub receive_require_pin: bool,
     pub receive_dir: PathBuf,
     pub mount_busy: HashSet<String>,
     pub error: Option<String>,
+    pub pending_pins: VecDeque<(LocalSendPeer, Vec<PathBuf>, bool)>,
+    pub pending_offers: VecDeque<(IncomingOffer, Instant)>,
 }
 
 impl Default for NearbyState {
@@ -70,21 +75,31 @@ impl Default for NearbyState {
             tailscale_loaded: false,
             tailscale_loading: false,
             waiting_files: Vec::new(),
+            waiting_error: None,
             localsend_peers: Vec::new(),
+            localsend_error: None,
             localsend_scanning: false,
             receiver: None,
             receive_require_pin: false,
             receive_dir: default_receive_dir(),
             mount_busy: HashSet::new(),
             error: None,
+            pending_pins: VecDeque::new(),
+            pending_offers: VecDeque::new(),
         }
     }
 }
 
 pub struct SendPickerState {
+    pub generation: u64,
     pub sources: Vec<PathBuf>,
     pub edit: TextEdit,
-    pub selected: usize,
+    pub selected_key: Option<String>,
+    pub seen_categories: Vec<&'static str>,
+    pub seen_keys: Vec<String>,
+    pub plugin_loading: bool,
+    pub plugin_targets: Vec<crate::plugins::SendChoice>,
+    pub plugin_errors: Vec<String>,
 }
 
 impl SendPickerState {
@@ -92,9 +107,15 @@ impl SendPickerState {
         let mut edit = TextEdit::new("");
         edit.focused = true;
         Self {
+            generation: crate::services::next_id(),
             sources,
             edit,
-            selected: 0,
+            selected_key: None,
+            seen_categories: Vec::new(),
+            seen_keys: Vec::new(),
+            plugin_loading: false,
+            plugin_targets: Vec::new(),
+            plugin_errors: Vec::new(),
         }
     }
 }
@@ -109,6 +130,7 @@ pub struct ConnectForm {
     pub name: TextEdit,
     pub use_tls: bool,
     pub use_sshfs: bool,
+    pub sshfs_available: bool,
     pub save_bookmark: bool,
     pub error: Option<String>,
 }
@@ -126,6 +148,7 @@ impl Default for ConnectForm {
             name: TextEdit::new(""),
             use_tls: true,
             use_sshfs: false,
+            sshfs_available: false,
             save_bookmark: false,
             error: None,
         }
@@ -133,21 +156,33 @@ impl Default for ConnectForm {
 }
 
 impl ConnectForm {
-    pub fn apply_uri_if_pasted(&mut self) {
+    pub fn apply_address_input(&mut self) {
         let raw = self.host.text.trim().to_string();
-        if !raw.contains("://") && !(raw.contains('@') && raw.contains(':')) {
+        if !raw.contains("://") && !raw.contains('@') && !raw.contains('/') && !raw.contains(':') {
             return;
         }
-        let Some(parsed) = ConnectSpec::parse_uri(&raw) else {
+        let Some(parsed) =
+            ConnectSpec::parse_address_with_default(&raw, self.protocol, self.use_tls)
+        else {
             return;
         };
         self.protocol = parsed.protocol;
         self.host.replace_text(&parsed.host);
-        self.port
-            .replace_text(parsed.port.map(|p| p.to_string()).unwrap_or_default());
-        self.path.replace_text(&parsed.path);
-        self.username.replace_text(&parsed.username);
+        if let Some(port) = parsed.port {
+            self.port.replace_text(port.to_string());
+        } else if raw.contains("://") {
+            self.port.replace_text("");
+        }
+        if !parsed.path.is_empty() {
+            self.path.replace_text(&parsed.path);
+        }
+        if !parsed.username.is_empty() {
+            self.username.replace_text(&parsed.username);
+        }
         self.use_tls = parsed.use_tls;
+        if self.protocol != ServerProtocol::Sftp {
+            self.use_sshfs = false;
+        }
         self.error = None;
     }
 
@@ -182,6 +217,168 @@ impl ConnectForm {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum DeviceSendTarget {
+    Tailscale(TailscalePeer),
+    LocalSend(LocalSendPeer),
+}
+
+impl DeviceSendTarget {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Tailscale(peer) => &peer.label,
+            Self::LocalSend(peer) => &peer.alias,
+        }
+    }
+
+    pub fn allows_folders(&self) -> bool {
+        matches!(self, Self::LocalSend(_))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SendFileChoice {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SendFilesDialog {
+    pub generation: u64,
+    pub target: DeviceSendTarget,
+    pub folder: PathBuf,
+    pub entries: Vec<SendFileChoice>,
+    pub selected: HashSet<PathBuf>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+fn read_send_folder_choices(folder: &std::path::Path) -> Result<Vec<SendFileChoice>, String> {
+    let read = std::fs::read_dir(folder).map_err(|e| format!("Could not read folder: {e}"))?;
+    let mut entries = Vec::new();
+    for item in read.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        if !meta.is_file() && !meta.is_dir() {
+            continue;
+        }
+        entries.push(SendFileChoice {
+            name,
+            path: item.path(),
+            is_dir: meta.is_dir(),
+            size: if meta.is_file() { meta.len() } else { 0 },
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(entries)
+}
+
+fn default_send_browse_folder(s: &Ui) -> PathBuf {
+    for loc in s.pane().history.iter().rev() {
+        if let Some(path) = loc.native_path() {
+            return path.to_path_buf();
+        }
+    }
+    for tab in &s.tabs {
+        for pane in &tab.panes {
+            if let Some(path) = pane.location.native_path() {
+                return path.to_path_buf();
+            }
+        }
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub fn open_send_files_dialog(s: &mut Ui, target: DeviceSendTarget) {
+    let folder = default_send_browse_folder(s);
+    let generation = crate::services::next_id();
+    s.context_menu = None;
+    s.send_picker = None;
+    s.palette = None;
+    s.dialog = Some(Dialog::SendFilesTo(Box::new(SendFilesDialog {
+        generation,
+        target,
+        folder: folder.clone(),
+        entries: Vec::new(),
+        selected: HashSet::new(),
+        loading: true,
+        error: None,
+    })));
+    load_send_files_folder(s, generation, folder);
+}
+
+pub fn browse_send_files_folder(s: &mut Ui, folder: PathBuf) {
+    let generation = crate::services::next_id();
+    if let Some(Dialog::SendFilesTo(dialog)) = &mut s.dialog {
+        dialog.generation = generation;
+        dialog.folder = folder.clone();
+        dialog.entries.clear();
+        dialog.loading = true;
+        dialog.error = None;
+    } else {
+        return;
+    }
+    load_send_files_folder(s, generation, folder);
+}
+
+fn load_send_files_folder(s: &mut Ui, generation: u64, folder: PathBuf) {
+    s.services.offload(
+        s.id,
+        move || read_send_folder_choices(&folder),
+        move |s, _, result| {
+            if let Some(Dialog::SendFilesTo(dialog)) = &mut s.dialog
+                && dialog.generation == generation
+            {
+                dialog.loading = false;
+                match result {
+                    Ok(entries) => {
+                        dialog.entries = entries;
+                        dialog.error = None;
+                    }
+                    Err(err) => {
+                        dialog.entries.clear();
+                        dialog.error = Some(err);
+                    }
+                }
+            }
+        },
+    );
+}
+
+pub fn toggle_send_file_selection(s: &mut Ui, path: PathBuf) {
+    if let Some(Dialog::SendFilesTo(dialog)) = &mut s.dialog
+        && !dialog.selected.remove(&path)
+    {
+        dialog.selected.insert(path);
+    }
+}
+
+pub fn submit_send_files_dialog(s: &mut Ui) {
+    let Some(Dialog::SendFilesTo(dialog)) = s.dialog.take() else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = dialog.selected.into_iter().collect();
+    paths.sort();
+    if paths.is_empty() {
+        return;
+    }
+    match dialog.target {
+        DeviceSendTarget::Tailscale(peer) => s.services.send_taildrop(s.id, peer, paths),
+        DeviceSendTarget::LocalSend(peer) => s.services.send_localsend(s.id, peer, paths, None),
+    }
+}
+
 #[derive(Clone)]
 enum SendTarget {
     Tailscale(TailscalePeer),
@@ -189,9 +386,16 @@ enum SendTarget {
     CloudRemote(CloudRemote),
     DropboxFolder(PathBuf),
     ServerMount(PathBuf),
+    Plugin {
+        plugin_id: String,
+        target_id: String,
+        label: String,
+        ready: bool,
+    },
 }
 
 struct PickerItem {
+    key: String,
     category: &'static str,
     label: String,
     detail: String,
@@ -213,8 +417,57 @@ pub fn open_send_picker(s: &mut Ui, sources: Vec<PathBuf>) {
     }
     s.context_menu = None;
     s.palette = None;
-    s.send_picker = Some(SendPickerState::new(sources));
+    let picker = SendPickerState::new(sources);
+    let generation = picker.generation;
+    s.send_picker = Some(picker);
+    let loading_plugins = crate::plugins::fetch_send_targets(s, generation);
+    if let Some(p) = s.send_picker.as_mut() {
+        p.plugin_loading = loading_plugins;
+    }
+    sync_send_picker(s);
     refresh(s, false);
+}
+
+pub fn receive_plugin_send_targets(
+    s: &mut Ui,
+    generation: u64,
+    targets: Vec<crate::plugins::SendChoice>,
+    errors: Vec<String>,
+) {
+    if let Some(picker) = s.send_picker.as_mut()
+        && picker.generation == generation
+    {
+        picker.plugin_loading = false;
+        picker.plugin_targets = targets;
+        picker.plugin_errors = errors;
+        sync_send_picker(s);
+    }
+}
+
+fn sync_send_picker(s: &mut Ui) {
+    let query = match s.send_picker.as_ref() {
+        Some(p) => p.edit.text.clone(),
+        None => return,
+    };
+    let items = picker_items(s, &query);
+    let Some(picker) = s.send_picker.as_mut() else {
+        return;
+    };
+    for item in &items {
+        if !picker.seen_categories.contains(&item.category) {
+            picker.seen_categories.push(item.category);
+        }
+        if !picker.seen_keys.contains(&item.key) {
+            picker.seen_keys.push(item.key.clone());
+        }
+    }
+    let keep = picker
+        .selected_key
+        .as_ref()
+        .is_some_and(|key| items.iter().any(|item| &item.key == key));
+    if !keep {
+        picker.selected_key = items.first().map(|item| item.key.clone());
+    }
 }
 
 pub fn open_send_picker_for_selection(s: &mut Ui) {
@@ -238,6 +491,15 @@ pub fn open_connect_dialog(s: &mut Ui) {
     s.send_picker = None;
     s.palette = None;
     s.dialog = Some(Dialog::ConnectServer(Box::default()));
+    s.services.offload(
+        s.id,
+        tally_core::nearby::connect::sshfs_available,
+        |s, _, available| {
+            if let Some(Dialog::ConnectServer(form)) = &mut s.dialog {
+                form.sshfs_available = available;
+            }
+        },
+    );
 }
 
 pub fn toggle_receive(s: &mut Ui) {
@@ -262,7 +524,7 @@ pub fn accept_incoming_transfer(s: &mut Ui) {
         dest_dir
     };
     s.nearby.receive_dir = dest_dir.clone();
-    let _ = offer.decision.send(OfferDecision::Accept { dest_dir });
+    s.services.accept_localsend_offer(s.id, *offer, dest_dir);
 }
 
 pub fn decline_incoming_transfer(s: &mut Ui) {
@@ -295,7 +557,7 @@ pub fn submit_connect_server(s: &mut Ui) {
     let Some(Dialog::ConnectServer(form)) = &mut s.dialog else {
         return;
     };
-    form.apply_uri_if_pasted();
+    form.apply_address_input();
     let spec = match form.to_spec() {
         Ok(spec) => spec,
         Err(err) => {
@@ -317,22 +579,25 @@ pub fn submit_connect_server(s: &mut Ui) {
     if save {
         let save_uri = uri.clone();
         let save_label = label.clone();
-        let _ = tally_core::xdg::edit_bookmarks(|bookmarks| {
-            if !bookmarks.iter().any(|b| b.uri == save_uri) {
-                bookmarks.push(tally_core::xdg::Bookmark {
-                    uri: save_uri,
-                    label: save_label,
-                });
-            }
+        let svc = s.services.clone();
+        s.services.background(move || {
+            let _ = tally_core::xdg::edit_bookmarks(|bookmarks| {
+                if !bookmarks.iter().any(|b| b.uri == save_uri) {
+                    bookmarks.push(tally_core::xdg::Bookmark {
+                        uri: save_uri,
+                        label: save_label,
+                    });
+                }
+            });
+            svc.refresh_places();
         });
-        s.services.refresh_places();
     }
     s.dialog = None;
     s.navigate(Location::Remote { uri, label });
 }
 
 pub fn open_cloud_remote(s: &mut Ui, remote: CloudRemote) {
-    if let Some(existing) = s.services.managed_mount_path(&remote.name) {
+    if let Some(existing) = s.managed_mount_path(&remote.name) {
         s.navigate(Location::local(existing));
         return;
     }
@@ -356,15 +621,39 @@ pub fn disconnect_network_mount(s: &mut Ui, path: PathBuf, label: String) {
 
 pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
     match event {
-        NearbyEvent::TailscaleLoaded { state, waiting } => {
+        NearbyEvent::TailscaleLoaded {
+            state,
+            waiting,
+            waiting_error,
+        } => {
             s.nearby.tailscale = state;
             s.nearby.tailscale_loaded = true;
             s.nearby.tailscale_loading = false;
             s.nearby.waiting_files = waiting;
+            s.nearby.waiting_error = waiting_error;
+            sync_send_picker(s);
         }
-        NearbyEvent::LocalSendPeers(peers) => {
-            s.nearby.localsend_peers = peers;
+        NearbyEvent::LocalSendPeers(result) => {
+            match result {
+                Ok(peers) => {
+                    s.nearby.localsend_peers = peers;
+                    s.nearby.localsend_error = None;
+                }
+                Err(err) => {
+                    s.nearby.localsend_peers.clear();
+                    s.nearby.localsend_error = Some(err);
+                }
+            }
             s.nearby.localsend_scanning = false;
+            sync_send_picker(s);
+        }
+        NearbyEvent::ActionError {
+            title,
+            detail,
+            location,
+        } => {
+            s.nearby.error = Some(detail.clone());
+            actions::error_with_location(s, &title, detail, Some(location));
         }
         NearbyEvent::ReceiveStarted {
             alias,
@@ -385,6 +674,9 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
         }
         NearbyEvent::ReceiveStopped { reason } => {
             s.nearby.receiver = None;
+            while let Some((offer, _)) = s.nearby.pending_offers.pop_front() {
+                let _ = offer.decision.send(OfferDecision::Decline);
+            }
             if let Some(msg) = reason {
                 s.nearby.error = Some(msg.clone());
                 actions::error_with_location(s, "Stopped receiving files", msg, Some("Receive"));
@@ -392,11 +684,12 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
         }
         NearbyEvent::ReceiveOffer(offer) => {
             if s.dialog.is_some() {
-                let _ = offer.decision.send(OfferDecision::Decline);
+                let sender = offer.sender_alias.clone();
+                s.nearby.pending_offers.push_back((offer, Instant::now()));
                 actions::toast(
                     s,
-                    "Declined incoming transfer while another dialog was open",
-                    None,
+                    "Incoming transfer waiting",
+                    Some(format!("From {sender} — finish the open dialog to respond")),
                 );
                 return;
             }
@@ -436,6 +729,10 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             actions::error_with_location(s, "Transfer failed", reason, Some("Receive"));
         }
         NearbyEvent::LocalSendPinRequired { peer, paths, wrong } => {
+            if s.dialog.is_some() {
+                s.nearby.pending_pins.push_back((peer, paths, wrong));
+                return;
+            }
             let mut edit = TextEdit::new("");
             edit.focused = true;
             s.dialog = Some(Dialog::LocalSendPin {
@@ -450,14 +747,19 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             label,
             result,
             open,
+            managed_mounts,
         } => {
             s.nearby.mount_busy.remove(&key);
+            s.managed_mounts = managed_mounts;
             match result {
                 Ok(path) => {
                     s.nearby.error = None;
                     if open {
                         s.navigate(Location::local(path));
                     }
+                }
+                Err(err) if err == "Mount cancelled." => {
+                    actions::toast(s, "Mount cancelled", Some(label));
                 }
                 Err(err) => {
                     s.nearby.error = Some(err.clone());
@@ -474,8 +776,10 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             path,
             label,
             result,
+            managed_mounts,
         } => {
             s.nearby.mount_busy.remove(&path.display().to_string());
+            s.managed_mounts = managed_mounts;
             match result {
                 Ok(()) => {
                     s.nearby.error = None;
@@ -493,6 +797,49 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             }
         }
     }
+}
+
+pub fn surface_queued_dialogs(s: &mut Ui) -> (bool, Option<Duration>) {
+    let mut changed = false;
+    let mut kept = VecDeque::with_capacity(s.nearby.pending_offers.len());
+    while let Some((offer, arrived)) = s.nearby.pending_offers.pop_front() {
+        if arrived.elapsed() >= QUEUED_OFFER_TTL {
+            let _ = offer.decision.send(OfferDecision::Decline);
+            changed = true;
+        } else {
+            kept.push_back((offer, arrived));
+        }
+    }
+    s.nearby.pending_offers = kept;
+
+    if s.dialog.is_none() {
+        if let Some((peer, paths, wrong)) = s.nearby.pending_pins.pop_front() {
+            let mut edit = TextEdit::new("");
+            edit.focused = true;
+            s.dialog = Some(Dialog::LocalSendPin {
+                peer,
+                paths,
+                edit,
+                wrong,
+            });
+            changed = true;
+        } else if let Some((offer, _)) = s.nearby.pending_offers.pop_front() {
+            let dest = TextEdit::new(s.nearby.receive_dir.display().to_string());
+            s.dialog = Some(Dialog::IncomingTransfer {
+                offer: Box::new(offer),
+                dest,
+            });
+            changed = true;
+        }
+    }
+
+    let next_wake = s
+        .nearby
+        .pending_offers
+        .iter()
+        .map(|(_, arrived)| QUEUED_OFFER_TTL.saturating_sub(arrived.elapsed()))
+        .min();
+    (changed, next_wake)
 }
 
 fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
@@ -525,6 +872,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
             };
             if matches_query(&peer.label, &detail) {
                 out.push(PickerItem {
+                    key: format!("ts:{}", peer.id),
                     category: "Devices",
                     label: peer.label.clone(),
                     detail,
@@ -544,6 +892,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
         };
         if matches_query(&peer.alias, &detail) {
             out.push(PickerItem {
+                key: format!("ls:{}:{}", peer.fingerprint, peer.address),
                 category: "Devices",
                 label: peer.alias.clone(),
                 detail,
@@ -560,10 +909,13 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
 
     for remote in &s.cloud_remotes {
         if matches_query(&remote.name, &remote.provider_label) {
+            let detail =
+                cloud_remote_detail(remote, false, s.managed_mount_path(&remote.name).is_some());
             out.push(PickerItem {
+                key: format!("cloud:{}", remote.name),
                 category: "Online Drives",
                 label: remote.name.clone(),
-                detail: remote.provider_label.clone(),
+                detail,
                 icon: &lucide::CLOUD,
                 muted: false,
                 target: SendTarget::CloudRemote(remote.clone()),
@@ -575,6 +927,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
         let detail = tally_core::location::display_local(&folder.path);
         if matches_query(&folder.label, &detail) {
             out.push(PickerItem {
+                key: format!("dropbox:{}", folder.path.display()),
                 category: "Online Drives",
                 label: folder.label.clone(),
                 detail,
@@ -588,6 +941,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
     for (name, uri) in &s.remote_mounts {
         if matches_query(name, uri) {
             out.push(PickerItem {
+                key: format!("remote:{uri}"),
                 category: "Servers",
                 label: name.clone(),
                 detail: uri.clone(),
@@ -599,12 +953,13 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
     }
 
     for mount in &s.network_mounts {
-        if s.services.is_managed_mount(&mount.mountpoint) {
+        if s.is_managed_mount(&mount.mountpoint) {
             continue;
         }
         let detail = mount.source.clone();
         if matches_query(&mount.label, &detail) {
             out.push(PickerItem {
+                key: format!("mount:{}", mount.mountpoint.display()),
                 category: "Servers",
                 label: mount.label.clone(),
                 detail,
@@ -613,6 +968,59 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
                 target: SendTarget::ServerMount(mount.mountpoint.clone()),
             });
         }
+    }
+
+    if let Some(picker) = s.send_picker.as_ref() {
+        for choice in &picker.plugin_targets {
+            let detail = if choice.target.detail.is_empty() {
+                if choice.target.ready {
+                    choice.provider_label.clone()
+                } else {
+                    format!("{} · Unavailable", choice.provider_label)
+                }
+            } else if choice.target.ready {
+                format!("{} · {}", choice.provider_label, choice.target.detail)
+            } else {
+                format!(
+                    "{} · {} · Unavailable",
+                    choice.provider_label, choice.target.detail
+                )
+            };
+            if matches_query(&choice.target.label, &detail) {
+                out.push(PickerItem {
+                    key: format!("plugin:{}:{}", choice.plugin_id, choice.target.id),
+                    category: "Plugins",
+                    label: choice.target.label.clone(),
+                    detail,
+                    icon: choice.icon,
+                    muted: !choice.target.ready,
+                    target: SendTarget::Plugin {
+                        plugin_id: choice.plugin_id.clone(),
+                        target_id: choice.target.id.clone(),
+                        label: choice.target.label.clone(),
+                        ready: choice.target.ready,
+                    },
+                });
+            }
+        }
+    }
+
+    if let Some(picker) = s.send_picker.as_ref()
+        && !picker.seen_keys.is_empty()
+    {
+        out.sort_by_key(|item| {
+            let cat_pos = picker
+                .seen_categories
+                .iter()
+                .position(|&c| c == item.category)
+                .unwrap_or(usize::MAX);
+            let key_pos = picker
+                .seen_keys
+                .iter()
+                .position(|k| k == &item.key)
+                .unwrap_or(usize::MAX);
+            (cat_pos, key_pos)
+        });
     }
 
     out
@@ -634,22 +1042,13 @@ fn dispatch_send(s: &mut Ui, tx: &mut Tx, sources: Vec<PathBuf>, target: SendTar
                 );
                 return;
             }
-            if sources.iter().any(|p| p.is_dir()) {
-                actions::error_with_location(
-                    s,
-                    "Taildrop sends files only",
-                    "Compress the folder first, or send it with LocalSend.",
-                    Some("Taildrop"),
-                );
-                return;
-            }
             s.services.send_taildrop(s.id, peer, sources);
         }
         SendTarget::LocalSend(peer) => {
             s.services.send_localsend(s.id, peer, sources, None);
         }
         SendTarget::CloudRemote(remote) => {
-            if let Some(mountpoint) = s.services.managed_mount_path(&remote.name) {
+            if let Some(mountpoint) = s.managed_mount_path(&remote.name) {
                 actions::copy_into(s, sources, mountpoint);
             } else {
                 s.services.send_rclone(s.id, remote, sources);
@@ -661,7 +1060,33 @@ fn dispatch_send(s: &mut Ui, tx: &mut Tx, sources: Vec<PathBuf>, target: SendTar
         SendTarget::ServerMount(dest) => {
             actions::copy_into(s, sources, dest);
         }
+        SendTarget::Plugin {
+            plugin_id,
+            target_id,
+            label,
+            ready,
+        } => {
+            if !ready {
+                actions::error_with_location(
+                    s,
+                    "Destination unavailable",
+                    format!("{label} is not ready to receive files."),
+                    Some("Send"),
+                );
+                return;
+            }
+            crate::plugins::send_to_target(s, plugin_id, target_id, label, sources);
+        }
     }
+}
+
+fn selected_index(items: &[PickerItem], selected_key: Option<&str>) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    selected_key
+        .and_then(|key| items.iter().position(|item| item.key == key))
+        .or(Some(0))
 }
 
 fn run_selected(s: &mut Ui, tx: &mut Tx) {
@@ -669,12 +1094,14 @@ fn run_selected(s: &mut Ui, tx: &mut Tx) {
         return;
     };
     let items = picker_items(s, &picker.edit.text);
-    if items.is_empty() {
+    let Some(key) = picker.selected_key.as_deref() else {
         return;
-    }
-    let idx = picker.selected.min(items.len() - 1);
+    };
+    let Some(item) = items.iter().find(|item| item.key == key) else {
+        return;
+    };
     let sources = picker.sources.clone();
-    let target = items[idx].target.clone();
+    let target = item.target.clone();
     dispatch_send(s, tx, sources, target);
 }
 
@@ -682,31 +1109,34 @@ fn picker_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(picker) = s.send_picker.as_ref() else {
         return false;
     };
-    let count = picker_items(s, &picker.edit.text).len();
+    let items = picker_items(s, &picker.edit.text);
+    let count = items.len();
     match &ev.key {
         Key::Escape => {
             close_send_picker(s, tx);
             true
         }
         Key::Down => {
-            if count > 0
-                && let Some(p) = s.send_picker.as_mut()
-            {
-                p.selected = (p.selected + 1) % count;
-                tx.scroll_into_view(format!("send-row-{}", p.selected));
+            if count > 0 {
+                let current = selected_index(&items, picker.selected_key.as_deref()).unwrap_or(0);
+                let next = (current + 1) % count;
+                let next_key = items[next].key.clone();
+                if let Some(p) = s.send_picker.as_mut() {
+                    p.selected_key = Some(next_key.clone());
+                }
+                tx.scroll_into_view(format!("send-row-{next_key}"));
             }
             true
         }
         Key::Up => {
-            if count > 0
-                && let Some(p) = s.send_picker.as_mut()
-            {
-                p.selected = if p.selected == 0 {
-                    count - 1
-                } else {
-                    p.selected - 1
-                };
-                tx.scroll_into_view(format!("send-row-{}", p.selected));
+            if count > 0 {
+                let current = selected_index(&items, picker.selected_key.as_deref()).unwrap_or(0);
+                let next = if current == 0 { count - 1 } else { current - 1 };
+                let next_key = items[next].key.clone();
+                if let Some(p) = s.send_picker.as_mut() {
+                    p.selected_key = Some(next_key.clone());
+                }
+                tx.scroll_into_view(format!("send-row-{next_key}"));
             }
             true
         }
@@ -721,7 +1151,7 @@ fn picker_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &SendPickerState) {
     let k = crate::view::kit_for(s, cx);
     let items = picker_items(s, &picker.edit.text);
-    let selected = picker.selected.min(items.len().saturating_sub(1));
+    let selected = selected_index(&items, picker.selected_key.as_deref());
     let width = PICKER_WIDTH.min(s.window_size[0] - 32.0);
     let max_h = PICKER_MAX_HEIGHT.min(s.window_size[1] - 48.0);
     let summary = summarize_sources(&picker.sources);
@@ -740,8 +1170,8 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
                 p.edit.text.clear();
                 p.edit.anchor = 0;
                 p.edit.focus = 0;
-                p.selected = 0;
             }
+            sync_send_picker(s);
             tx.focus(PICKER_INPUT_KEY, false);
         });
     }
@@ -751,16 +1181,15 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
             None => stray(&mut s.stray),
         })
         .on_change(|s: &mut Ui, _| {
-            if let Some(p) = s.send_picker.as_mut() {
-                p.selected = 0;
-            }
+            sync_send_picker(s);
         })
         .on_submit(|s: &mut Ui, tx: &mut Tx| run_selected(s, tx))
         .on_key(|s: &mut Ui, ev, tx: &mut Tx| picker_key(s, ev, tx))
         .build(k)
         .key(PICKER_INPUT_KEY);
 
-    let scanning = s.nearby.tailscale_loading || s.nearby.localsend_scanning;
+    let scanning =
+        s.nearby.tailscale_loading || s.nearby.localsend_scanning || picker.plugin_loading;
     let refresh_btn = if scanning {
         el().size(28.0, 28.0)
             .center()
@@ -800,7 +1229,7 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
             last_category = item.category;
             list = list.child(section_label(k, item.category));
         }
-        let active = index == selected;
+        let active = selected == Some(index);
         let sources = picker.sources.clone();
         let target = item.target.clone();
         let label_color = if item.muted {
@@ -809,7 +1238,7 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
             k.c.text_base
         };
         let row_el = row()
-            .key(format!("send-row-{index}"))
+            .key(format!("send-row-{}", item.key))
             .w_full()
             .h(PICKER_ROW_HEIGHT)
             .px(8.0)
@@ -850,6 +1279,21 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
                     .truncate(),
             );
         list = list.child(row_el);
+    }
+
+    for err in &picker.plugin_errors {
+        list = list
+            .child(el().h(4.0))
+            .child(Callout::warning().description(err.clone()).build(k));
+    }
+
+    if let Some(err) = &s.nearby.localsend_error {
+        list = list.child(el().h(4.0)).child(
+            Callout::warning()
+                .title("LocalSend scan failed")
+                .description(err.clone())
+                .build(k),
+        );
     }
 
     if let Some(hint) = tailscale_picker_hint(k, &s.nearby.tailscale, s.nearby.tailscale_loaded) {
@@ -1082,14 +1526,6 @@ pub fn offer_summary(offer: &IncomingOffer) -> String {
     }
 }
 
-pub fn open_folder_for_path(s: &mut Ui, path: &Path) {
-    if path.is_dir() {
-        s.navigate(Location::local(path.to_path_buf()));
-    } else if let Some(parent) = path.parent() {
-        s.navigate(Location::local(parent.to_path_buf()));
-    }
-}
-
 pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
     let k = crate::view::kit_for(s, cx);
     let scanning = s.nearby.tailscale_loading || s.nearby.localsend_scanning;
@@ -1204,6 +1640,13 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
 
     if !s.nearby.waiting_files.is_empty() {
         content = content.child(waiting_files_section(s, k));
+    } else if let Some(err) = &s.nearby.waiting_error {
+        content = content.child(
+            Callout::warning()
+                .title("Could not check Taildrop inbox")
+                .description(err.clone())
+                .build(k),
+        );
     }
 
     content = content.child(devices_section(s, k));
@@ -1300,7 +1743,7 @@ fn active_receive_strip(s: &Ui, k: &Kit, rx: &ActiveReceive) -> El {
             Button::new("Open Folder")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut Ui| open_folder_for_path(s, &dest))
+                .on_press(move |s: &mut Ui| s.navigate(Location::local(dest.clone())))
                 .build(k),
         )
         .child(
@@ -1404,6 +1847,14 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
     {
         section = section.child(status_banner);
     }
+    if let Some(err) = &s.nearby.localsend_error {
+        section = section.child(
+            Callout::warning()
+                .title("Could not scan for LocalSend devices")
+                .description(err.clone())
+                .build(k),
+        );
+    }
 
     let mut rows = Vec::new();
     if let TailscaleState::Ready { peers, .. } = &s.nearby.tailscale {
@@ -1420,26 +1871,38 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
                 format!("Tailscale · {} · Asleep", os_label(&peer.os))
             };
             let trailing = if !peer.online {
-                Badge::new("Asleep").variant(BadgeVariant::Subtle).build(k)
-            } else if matches!(
-                peer.os.to_ascii_lowercase().as_str(),
-                "linux" | "macos" | "windows"
-            ) && !peer.host.is_empty()
-            {
-                let uri = format!("sftp://{}/", peer.host);
-                let label = peer.label.clone();
-                Button::new("Open SFTP")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut Ui| {
-                        s.navigate(Location::Remote {
-                            uri: uri.clone(),
-                            label: label.clone(),
-                        });
-                    })
-                    .build(k)
-            } else {
                 el()
+            } else {
+                let mut actions_row = row().gap(8.0).items_center();
+                if let Some(uri) = peer.default_browse_uri() {
+                    let label = peer.label.clone();
+                    actions_row = actions_row.child(
+                        Button::new("Browse Files")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut Ui| {
+                                s.navigate(Location::Remote {
+                                    uri: uri.clone(),
+                                    label: label.clone(),
+                                });
+                            })
+                            .build(k),
+                    );
+                }
+                let send_peer = peer.clone();
+                actions_row = actions_row.child(
+                    Button::new("Send Files…")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut Ui| {
+                            open_send_files_dialog(
+                                s,
+                                DeviceSendTarget::Tailscale(send_peer.clone()),
+                            );
+                        })
+                        .build(k),
+                );
+                actions_row
             };
             let mut item = network_row(
                 k,
@@ -1467,14 +1930,7 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
                     })
                     .on_drop_files(move |s: &mut Ui, paths, _| {
                         let files: Vec<PathBuf> = paths.to_vec();
-                        if files.iter().any(|p| p.is_dir()) {
-                            actions::error_with_location(
-                                s,
-                                "Taildrop sends files only",
-                                "Compress the folder first, or send it with LocalSend.",
-                                Some("Taildrop"),
-                            );
-                        } else if !files.is_empty() {
+                        if !files.is_empty() {
                             s.services.send_taildrop(s.id, drop_peer.clone(), files);
                         }
                     });
@@ -1495,6 +1951,7 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
             &lucide::WIFI
         };
         let drop_peer = peer.clone();
+        let send_peer = peer.clone();
         let item = network_row(
             k,
             format!("ls-peer-{}", peer.fingerprint),
@@ -1502,8 +1959,12 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
             &peer.alias,
             subtitle,
             false,
-            Badge::new("LocalSend")
-                .variant(BadgeVariant::Subtle)
+            Button::new("Send Files…")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut Ui| {
+                    open_send_files_dialog(s, DeviceSendTarget::LocalSend(send_peer.clone()));
+                })
                 .build(k),
         )
         .help(format!(
@@ -1549,24 +2010,52 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
     section
 }
 
+fn cloud_remote_detail(remote: &CloudRemote, busy: bool, mounted: bool) -> String {
+    let same = remote.name.eq_ignore_ascii_case(&remote.provider_label);
+    if busy {
+        if same {
+            "Connecting…".to_string()
+        } else {
+            format!("{} · Connecting…", remote.provider_label)
+        }
+    } else if mounted {
+        if same {
+            "Connected".to_string()
+        } else {
+            format!("{} · Connected", remote.provider_label)
+        }
+    } else if same {
+        "Online drive".to_string()
+    } else {
+        remote.provider_label.clone()
+    }
+}
+
 fn online_drives_section(s: &Ui, k: &Kit) -> El {
     let mut rows = Vec::new();
     for remote in &s.cloud_remotes {
-        let mounted = s.services.managed_mount_path(&remote.name);
+        let mounted = s.managed_mount_path(&remote.name);
         let key = format!("cloud:{}", remote.name);
         let busy = s.nearby.mount_busy.contains(&key);
-        let subtitle = if busy {
-            format!("{} · Connecting…", remote.provider_label)
-        } else if mounted.is_some() {
-            format!("{} · Connected", remote.provider_label)
-        } else {
-            remote.provider_label.clone()
-        };
+        let subtitle = cloud_remote_detail(remote, busy, mounted.is_some());
         let open_remote = remote.clone();
         let trailing = if busy {
-            el().size(24.0, 24.0)
-                .center()
-                .child(Spinner::new().size(14.0).build(k))
+            let cancel_key = key.clone();
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    el().size(20.0, 20.0)
+                        .center()
+                        .child(Spinner::new().size(14.0).build(k)),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut Ui| s.services.cancel_mount(&cancel_key))
+                        .build(k),
+                )
         } else if let Some(mp) = mounted.clone() {
             let open_mp = mp.clone();
             let disc_label = remote.name.clone();
@@ -1678,7 +2167,7 @@ fn servers_section(s: &Ui, k: &Kit) -> El {
     }
 
     for mount in &s.network_mounts {
-        if s.services.is_managed_mount(&mount.mountpoint) {
+        if s.is_managed_mount(&mount.mountpoint) {
             continue;
         }
         let open_mp = mount.mountpoint.clone();
@@ -2049,6 +2538,7 @@ mod tests {
                     let theme = if dark { "dark" } else { "light" };
                     let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
                     populate_ui(&mut ui, dark);
+                    ui.preview_open = true;
                     ui.pane_mut().location = Location::Network;
                     ui.pane_mut().loading = false;
                     let _ = ui.services.drain(ui.id);
@@ -2057,6 +2547,17 @@ mod tests {
                         Runtime::new(ui, crate::view::view, SHOT_SIZE, Env::new(dark, 1.0));
                     rt.on_key = Some(crate::keys::on_key);
                     settle(&mut rt);
+
+                    let net_texts: Vec<String> = rt
+                        .elements()
+                        .into_iter()
+                        .filter_map(|e| e.text.or(e.label))
+                        .collect();
+                    assert!(net_texts.iter().any(|t| t == "Browse Files"));
+                    assert!(net_texts.iter().any(|t| t == "Send Files…"));
+                    assert!(!net_texts.iter().any(|t| t == "Open SFTP"));
+                    assert!(!net_texts.iter().any(|t| t == "Select a file to preview"));
+                    assert!(net_texts.iter().any(|t| t == "Online drive"));
 
                     let sig = save_shot(&mut rt, &format!("network-{theme}"));
                     if dark {
@@ -2090,24 +2591,81 @@ mod tests {
 
                     rt.update(|s, _| {
                         s.pane_mut().location = Location::local(dir.path().to_path_buf());
-                        s.send_picker = Some(SendPickerState::new(vec![sample.clone()]));
+                        let mut picker = SendPickerState::new(vec![sample.clone()]);
+                        picker.plugin_targets = vec![crate::plugins::SendChoice {
+                            plugin_id: "flux".into(),
+                            provider_label: "Flux".into(),
+                            target: tally_core::plugins::SendTarget {
+                                id: "studio".into(),
+                                label: "Studio Box".into(),
+                                detail: "LAN".into(),
+                                icon: None,
+                                ready: true,
+                            },
+                            icon: &lucide::PLUG,
+                        }];
+                        s.send_picker = Some(picker);
+                        sync_send_picker(s);
                     });
                     settle(&mut rt);
                     let picker_sig = save_shot(&mut rt, &format!("send-picker-{theme}"));
                     assert_ne!(picker_sig, sig);
+
+                    rt.update(|s, _| {
+                        let peer = s.nearby.localsend_peers[0].clone();
+                        s.dialog = Some(Dialog::SendFilesTo(Box::new(SendFilesDialog {
+                            generation: 1,
+                            target: DeviceSendTarget::LocalSend(peer),
+                            folder: dir.path().to_path_buf(),
+                            entries: vec![
+                                SendFileChoice {
+                                    name: "Album".into(),
+                                    path: dir.path().join("Album"),
+                                    is_dir: true,
+                                    size: 0,
+                                },
+                                SendFileChoice {
+                                    name: "proposal.pdf".into(),
+                                    path: sample.clone(),
+                                    is_dir: false,
+                                    size: 2_450_000,
+                                },
+                            ],
+                            selected: HashSet::from([sample.clone()]),
+                            loading: false,
+                            error: None,
+                        })));
+                        s.send_picker = None;
+                    });
+                    settle(&mut rt);
+                    let pick_files_sig = save_shot(&mut rt, &format!("send-files-{theme}"));
+                    assert_ne!(pick_files_sig, sig);
+
+                    rt.update(|s, _| {
+                        s.dialog = None;
+                        s.send_picker = Some(SendPickerState::new(vec![sample.clone()]));
+                        sync_send_picker(s);
+                    });
+                    settle(&mut rt);
 
                     rt.key(KeyEvent {
                         key: Key::Down,
                         mods: Mods::default(),
                     });
                     settle(&mut rt);
-                    assert_eq!(rt.state.send_picker.as_ref().unwrap().selected, 1);
+                    assert_eq!(
+                        rt.state
+                            .send_picker
+                            .as_ref()
+                            .and_then(|p| p.selected_key.as_deref()),
+                        Some("ts:n2")
+                    );
 
                     rt.update(|s, _| {
                         if let Some(p) = s.send_picker.as_mut() {
                             p.edit.replace_text("ipad");
-                            p.selected = 0;
                         }
+                        sync_send_picker(s);
                     });
                     settle(&mut rt);
                     assert_eq!(picker_items(&rt.state, "ipad").len(), 1);
@@ -2123,7 +2681,7 @@ mod tests {
                         let mut form = ConnectForm::default();
                         form.host
                             .replace_text("sftp://alice@nas.local:2222/srv/media");
-                        form.apply_uri_if_pasted();
+                        form.apply_address_input();
                         assert_eq!(form.protocol, ServerProtocol::Sftp);
                         assert_eq!(form.host.text, "nas.local");
                         assert_eq!(form.port.text, "2222");
@@ -2180,5 +2738,275 @@ mod tests {
                 assert_ne!(dark_sig, light_sig);
             },
         );
+    }
+
+    #[test]
+    fn send_picker_keeps_selected_target_and_row_position_when_late_devices_arrive() {
+        crate::isolated_test::run(
+            "nearby::tests::send_picker_keeps_selected_target_and_row_position_when_late_devices_arrive",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let sample = dir.path().join("doc.pdf");
+                std::fs::write(&sample, b"x").unwrap();
+
+                let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                ui.cloud_remotes = vec![CloudRemote {
+                    name: "Google Drive".into(),
+                    backend: "drive".into(),
+                    provider_label: "Google Drive".into(),
+                }];
+                ui.send_picker = Some(SendPickerState::new(vec![sample]));
+                sync_send_picker(&mut ui);
+                assert_eq!(
+                    ui.send_picker
+                        .as_ref()
+                        .and_then(|p| p.selected_key.as_deref()),
+                    Some("cloud:Google Drive")
+                );
+
+                let (ts_peers, ls_peers) = sample_peers();
+                ui.nearby.tailscale = TailscaleState::Ready {
+                    taildrop_enabled: true,
+                    peers: ts_peers,
+                };
+                ui.nearby.tailscale_loaded = true;
+                ui.nearby.localsend_peers = ls_peers;
+                sync_send_picker(&mut ui);
+
+                let items = picker_items(&ui, "");
+                assert_eq!(items[0].key, "cloud:Google Drive");
+                assert_eq!(
+                    ui.send_picker
+                        .as_ref()
+                        .and_then(|p| p.selected_key.as_deref()),
+                    Some("cloud:Google Drive")
+                );
+
+                let generation = ui.send_picker.as_ref().unwrap().generation;
+                receive_plugin_send_targets(
+                    &mut ui,
+                    generation,
+                    vec![crate::plugins::SendChoice {
+                        plugin_id: "flux".into(),
+                        provider_label: "Flux".into(),
+                        target: tally_core::plugins::SendTarget {
+                            id: "studio".into(),
+                            label: "Studio Box".into(),
+                            detail: "LAN".into(),
+                            icon: None,
+                            ready: true,
+                        },
+                        icon: &lucide::PLUG,
+                    }],
+                    vec!["Wormhole: offline".into()],
+                );
+                let with_plugins = picker_items(&ui, "studio");
+                assert_eq!(with_plugins.len(), 1);
+                assert_eq!(with_plugins[0].category, "Plugins");
+                assert_eq!(with_plugins[0].key, "plugin:flux:studio");
+                assert_eq!(
+                    ui.send_picker.as_ref().unwrap().plugin_errors,
+                    vec!["Wormhole: offline"]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn queued_pin_and_incoming_offer_do_not_clobber_active_dialog() {
+        crate::isolated_test::run(
+            "nearby::tests::queued_pin_and_incoming_offer_do_not_clobber_active_dialog",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                let mut rt = Runtime::new(ui, crate::view::view, SHOT_SIZE, Env::new(true, 1.0));
+                let (_, ls_peers) = sample_peers();
+                let peer = ls_peers[0].clone();
+                let (offer_tx, offer_rx) = crossbeam_channel::bounded(1);
+                let offer = IncomingOffer {
+                    session_id: "sess-q1".into(),
+                    sender_alias: "Work Phone".into(),
+                    sender_model: "Pixel 9".into(),
+                    sender_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+                    files: vec![tally_core::nearby::localsend::IncomingFileMeta {
+                        id: "1".into(),
+                        relative_path: PathBuf::from("photo.jpg"),
+                        display_name: "photo.jpg".into(),
+                        size: 512,
+                    }],
+                    total_bytes: 512,
+                    default_dest: dir.path().to_path_buf(),
+                    decision: offer_tx,
+                };
+
+                rt.update(|s, tx| {
+                    s.dialog = Some(Dialog::ClearRecent);
+                    handle_event(
+                        s,
+                        NearbyEvent::LocalSendPinRequired {
+                            peer: peer.clone(),
+                            paths: vec![dir.path().join("a.txt")],
+                            wrong: false,
+                        },
+                        tx,
+                    );
+                    handle_event(s, NearbyEvent::ReceiveOffer(offer), tx);
+                });
+
+                assert!(matches!(rt.state.dialog, Some(Dialog::ClearRecent)));
+                assert_eq!(rt.state.nearby.pending_pins.len(), 1);
+                assert_eq!(rt.state.nearby.pending_offers.len(), 1);
+                assert!(offer_rx.try_recv().is_err());
+
+                rt.update(|s, _| {
+                    s.dialog = None;
+                    let (changed, _) = surface_queued_dialogs(s);
+                    assert!(changed);
+                });
+                assert!(matches!(rt.state.dialog, Some(Dialog::LocalSendPin { .. })));
+
+                rt.update(|s, _| {
+                    s.dialog = None;
+                    let (changed, _) = surface_queued_dialogs(s);
+                    assert!(changed);
+                });
+                assert!(matches!(
+                    rt.state.dialog,
+                    Some(Dialog::IncomingTransfer { .. })
+                ));
+
+                let (stale_tx, stale_rx) = crossbeam_channel::bounded(1);
+                let stale_offer = IncomingOffer {
+                    session_id: "sess-stale".into(),
+                    sender_alias: "Old Sender".into(),
+                    sender_model: String::new(),
+                    sender_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21)),
+                    files: Vec::new(),
+                    total_bytes: 0,
+                    default_dest: dir.path().to_path_buf(),
+                    decision: stale_tx,
+                };
+                rt.update(|s, _| {
+                    s.dialog = Some(Dialog::ClearRecent);
+                    s.nearby
+                        .pending_offers
+                        .push_back((stale_offer, Instant::now() - Duration::from_secs(60)));
+                    let (changed, _) = surface_queued_dialogs(s);
+                    assert!(changed);
+                });
+                assert!(matches!(stale_rx.try_recv(), Ok(OfferDecision::Decline)));
+                assert!(rt.state.nearby.pending_offers.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn surfaced_discovery_inbox_and_discard_errors_show_in_ui() {
+        crate::isolated_test::run(
+            "nearby::tests::surfaced_discovery_inbox_and_discard_errors_show_in_ui",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                ui.pane_mut().location = Location::Network;
+                ui.pane_mut().loading = false;
+                let mut rt = Runtime::new(ui, crate::view::view, SHOT_SIZE, Env::new(true, 1.0));
+
+                rt.update(|s, tx| {
+                    handle_event(
+                        s,
+                        NearbyEvent::TailscaleLoaded {
+                            state: TailscaleState::Ready {
+                                taildrop_enabled: true,
+                                peers: Vec::new(),
+                            },
+                            waiting: Vec::new(),
+                            waiting_error: Some("Operator permission required".into()),
+                        },
+                        tx,
+                    );
+                    handle_event(
+                        s,
+                        NearbyEvent::LocalSendPeers(Err("No network interface available".into())),
+                        tx,
+                    );
+                    handle_event(
+                        s,
+                        NearbyEvent::ActionError {
+                            title: "Could not discard file.txt".into(),
+                            detail: "Taildrop rejected delete".into(),
+                            location: "Taildrop",
+                        },
+                        tx,
+                    );
+                });
+                settle(&mut rt);
+
+                let texts: Vec<String> = rt
+                    .elements()
+                    .into_iter()
+                    .filter_map(|e| e.text.or(e.label))
+                    .collect();
+                assert!(
+                    texts
+                        .iter()
+                        .any(|t| t.contains("Operator permission required"))
+                );
+                assert!(
+                    texts
+                        .iter()
+                        .any(|t| t.contains("No network interface available"))
+                );
+                assert!(texts.iter().any(|t| t.contains("Taildrop rejected delete")));
+            },
+        );
+    }
+
+    #[test]
+    fn unpausable_job_hides_pause_button_and_keeps_cancel() {
+        crate::isolated_test::run(
+            "nearby::tests::unpausable_job_hides_pause_button_and_keeps_cancel",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let mut ui = Ui::new(Some(Location::local(dir.path().to_path_buf())), None);
+                ui.window_size = [SHOT_SIZE.0, SHOT_SIZE.1];
+                ui.last_frame_size = [SHOT_SIZE.0, SHOT_SIZE.1];
+                ui.jobs.push(crate::services::JobView {
+                    id: 99,
+                    label: "Send to Pixel 9".into(),
+                    running: true,
+                    unpausable: true,
+                    started: Some(Instant::now() - Duration::from_secs(2)),
+                    heard: Some(Instant::now()),
+                    ..Default::default()
+                });
+                ui.operations_open = true;
+                let mut rt = Runtime::new(ui, crate::view::view, SHOT_SIZE, Env::new(true, 1.0));
+                settle(&mut rt);
+
+                let labels: Vec<String> = rt
+                    .elements()
+                    .into_iter()
+                    .filter_map(|e| e.label.or(e.text))
+                    .collect();
+                assert!(labels.iter().any(|l| l == "Send to Pixel 9"));
+                assert!(labels.iter().any(|l| l == "Cancel"));
+                assert!(!labels.iter().any(|l| l == "Pause" || l == "Resume"));
+            },
+        );
+    }
+
+    #[test]
+    fn connect_dialog_parses_url_on_submit_without_mangling_typing_or_leaking_password() {
+        let mut form = ConnectForm::default();
+        form.host.replace_text("ftp://bob:hunter2@nowhere.local");
+        form.apply_address_input();
+        assert_eq!(form.protocol, ServerProtocol::Ftp);
+        assert_eq!(form.username.text, "bob");
+        assert_eq!(form.host.text, "nowhere.local");
+        assert_eq!(form.path.text, "");
+        let spec = form.to_spec().unwrap();
+        assert_eq!(spec.to_uri().unwrap(), "ftp://bob@nowhere.local/");
+        assert_eq!(spec.effective_label(), "nowhere.local");
+        assert!(!spec.to_uri().unwrap().contains("hunter2"));
     }
 }
