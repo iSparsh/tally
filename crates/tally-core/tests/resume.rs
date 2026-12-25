@@ -21,6 +21,7 @@ const AGE: u64 = 60;
 const PACKED: usize = 3 * 1024 * 1024;
 const PACK_STOPS: [u64; 5] = [0, 1, 700_000, 2_000_000, 3_500_000];
 const MANY: usize = 400;
+const LOCKS_CLEAR: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Arbitrary)]
 enum Meddling {
@@ -578,7 +579,14 @@ fn queued_jobs_come_back_in_the_order_they_were_asked_for() {
         let journal = Journal::begin_in(&private.path().join("records"), &task).unwrap();
         journal.queued().unwrap();
     }
-    let found = journal::unfinished_in(&private.path().join("records"));
+    let asked = std::time::Instant::now();
+    let found = loop {
+        let found = journal::unfinished_in(&private.path().join("records"));
+        if found.len() == names.len() || asked.elapsed() > LOCKS_CLEAR {
+            break found;
+        }
+        std::thread::yield_now();
+    };
     let order: Vec<String> = found
         .iter()
         .map(|record| match &record.task {

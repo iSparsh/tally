@@ -701,6 +701,17 @@ impl Pane {
         }
     }
 
+    fn leads_back_to(&self, location: &Location) -> bool {
+        self.stepping.as_ref().is_some_and(|Stepping { forward }| {
+            let left = if *forward {
+                self.history_index.checked_sub(1)
+            } else {
+                Some(self.history_index + 1)
+            };
+            left.and_then(|at| self.history.get(at)) == Some(location)
+        })
+    }
+
     fn drop_missing_stop(&mut self) -> Option<bool> {
         let Stepping { forward } = self.stepping.take()?;
         if self.history.len() < 2 {
@@ -2686,6 +2697,10 @@ impl Ui {
         let Some(pane) = self.find_pane_mut(pane_id) else {
             return;
         };
+        if pane.leads_back_to(&location) {
+            self.skip_missing_stop(pane_id);
+            return;
+        }
         let kept = std::mem::take(&mut pane.pending_selection);
         pane.enter_location(location);
         pane.history_replace_current();

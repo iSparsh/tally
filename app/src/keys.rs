@@ -3951,6 +3951,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn back_passes_a_file_stop_that_was_left_before_it_resolved() {
+        let mut f = Fixture::new(&[]);
+        std::fs::create_dir(f.path("sub")).unwrap();
+        std::fs::write(f.path("sub/a.txt"), "x").unwrap();
+        let first = f.rt.state.pane().location.clone();
+        let sub = Location::local(f.path("sub"));
+        let file = Location::local(f.path("sub/a.txt"));
+        f.rt.update(|s, _| {
+            s.navigate(file);
+            s.navigate(sub.clone());
+        });
+        until(&mut f, |s| !s.pane().loading);
+        assert_eq!(f.rt.state.pane().location, sub);
+        f.set(|s| s.go_back());
+        until(&mut f, |s| !s.pane().loading && s.pane().location == first);
+        f.set(|s| s.go_forward());
+        until(&mut f, |s| !s.pane().loading && s.pane().location == sub);
+    }
+
+    #[test]
     fn a_saved_server_can_be_unpinned_from_its_menu() {
         crate::isolated_test::run(
             "keys::tests::a_saved_server_can_be_unpinned_from_its_menu",
