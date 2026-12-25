@@ -2323,7 +2323,7 @@ mod tests {
         let src = dir.path().join("big.bin");
         let dst = dir.path().join("dst");
         std::fs::create_dir_all(&dst).unwrap();
-        std::fs::write(&src, vec![0xABu8; 256 * 1024]).unwrap();
+        std::fs::write(&src, vec![0xABu8; 8 * 1024 * 1024]).unwrap();
 
         let mut rx = loopback_receiver(&dst, None, Protocol::Https);
         let peer = peer_for(&rx);
@@ -2359,7 +2359,12 @@ mod tests {
         });
 
         let send_cancel = AtomicBool::new(false);
-        let send_res = send_files(&peer, "Sender", &[src], None, &send_cancel, |_| {});
+        let held_until = Instant::now() + Duration::from_secs(5);
+        let send_res = send_files(&peer, "Sender", &[src], None, &send_cancel, |_| {
+            while !rx_cancel.load(Ordering::Acquire) && Instant::now() < held_until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
         let saw_cancelled = approver.join().unwrap();
         assert!(send_res.is_err());
         assert!(saw_cancelled);
