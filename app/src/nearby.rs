@@ -41,6 +41,8 @@ const PAGE_SECTION_GAP: f32 = 20.0;
 const PAGE_ROW_MIN_H: f32 = 48.0;
 const PAGE_ROW_PX: f32 = 12.0;
 const PAGE_ROW_PY: f32 = 8.0;
+const PAGE_ROW_NAME_W: f32 = 176.0;
+const PAGE_TITLE_W: f32 = 176.0;
 const SIGN_IN_REFRESH: Duration = Duration::from_secs(3);
 const SIGN_IN_WAIT: Duration = Duration::from_secs(5 * 60);
 const TAILNET_REFRESH: Duration = Duration::from_secs(60);
@@ -1775,13 +1777,14 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
     let header = row()
         .key("network-header")
         .w_full()
+        .flex_wrap()
         .items_center()
         .gap(12.0)
         .child(
             col()
                 .gap(2.0)
+                .w(PAGE_TITLE_W)
                 .grow(1.0)
-                .min_w(0.0)
                 .child(
                     text("Network")
                         .font(rune::TextStyle {
@@ -1797,20 +1800,28 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
                         .color(k.c.text_muted)
                 })),
         )
-        .children(wanted.localsend.then_some(receive_toggle))
-        .child(refresh_control)
         .child(
-            IconButton::new(&lucide::SETTINGS)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Network Settings")
-                .on_press(|s: &mut Ui| {
-                    actions::show_settings(s, Some(crate::settings::NETWORK_TAB))
-                })
-                .build(k)
-                .press_scale(crate::view::PRESS_SCALE),
-        )
-        .children(wanted.servers.then_some(connect_btn));
+            row()
+                .shrink()
+                .min_w(0.0)
+                .flex_wrap()
+                .items_center()
+                .gap(12.0)
+                .children(wanted.localsend.then_some(receive_toggle))
+                .child(refresh_control)
+                .child(
+                    IconButton::new(&lucide::SETTINGS)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help("Network Settings")
+                        .on_press(|s: &mut Ui| {
+                            actions::show_settings(s, Some(crate::settings::NETWORK_TAB))
+                        })
+                        .build(k)
+                        .press_scale(crate::view::PRESS_SCALE),
+                )
+                .children(wanted.servers.then_some(connect_btn)),
+        );
 
     let mut content = col()
         .w_full()
@@ -1838,6 +1849,7 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
     } else if !wanted.servers && s.cloud_remotes.is_empty() && s.dropbox_folders.is_empty() {
         content = content.child(
             text("Everything here is turned off in Network settings.")
+                .wrap()
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
                 .px(4.0),
@@ -1977,6 +1989,7 @@ fn receive_panel(k: &Kit, rx: &ActiveReceive) -> El {
                     text(detail)
                         .font(k.ty.text_small.features("'tnum' 1"))
                         .color(k.c.text_muted)
+                        .wrap()
                         .center(),
                 ),
         );
@@ -2232,6 +2245,7 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
         };
         section = section.child(
             text(empty_text)
+                .wrap()
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
                 .px(4.0),
@@ -2487,6 +2501,7 @@ fn servers_section(s: &Ui, k: &Kit) -> El {
             )
             .child(
                 text("No servers connected. Use Connect to Server to open SFTP, SMB, WebDAV, FTP, or NFS.")
+                    .wrap()
                     .font(k.ty.text_small)
                     .color(k.c.text_muted)
                     .px(4.0),
@@ -2553,24 +2568,32 @@ fn network_row(
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
             .child(icon(glyph, 16.0).color(icon_color))
             .child(
-                col()
-                    .gap(2.0)
+                row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(8.0)
                     .grow(1.0)
                     .min_w(0.0)
                     .child(
-                        text(title.to_owned())
-                            .font(k.ty.ui_compact)
-                            .color(title_color)
-                            .truncate(),
+                        col()
+                            .gap(2.0)
+                            .w(PAGE_ROW_NAME_W)
+                            .grow(1.0)
+                            .child(
+                                text(title.to_owned())
+                                    .font(k.ty.ui_compact)
+                                    .color(title_color)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(subtitle)
+                                    .font(k.ty.text_xsmall)
+                                    .color(k.c.text_faint)
+                                    .truncate(),
+                            ),
                     )
-                    .child(
-                        text(subtitle)
-                            .font(k.ty.text_xsmall)
-                            .color(k.c.text_faint)
-                            .truncate(),
-                    ),
-            )
-            .child(trailing),
+                    .child(trailing),
+            ),
     )
 }
 
