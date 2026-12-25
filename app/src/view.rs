@@ -40,6 +40,7 @@ pub const CHOOSER_NAME_KEY: &str = "chooser-name";
 pub const CHOOSER_ACCEPT_KEY: &str = "chooser-accept";
 const CHOOSER_PAD: f32 = 12.0;
 const CHOOSER_GAP: f32 = 8.0;
+const CHOOSER_TOAST_TOP: f32 = crate::toolbar::TOOLBAR_HEIGHT * 2.0 + CHOOSER_PAD;
 const CHOOSER_LINE_GAP: f32 = 4.0;
 const CHOOSER_SELECT_WIDTH: f32 = 176.0;
 const PANE_RING_WIDTH: f32 = 2.0;
@@ -927,6 +928,9 @@ fn toasts(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         return;
     }
     let mut region = rune_kit::ToastRegion::new();
+    if s.chooser.is_some() {
+        region = region.pin(None, Some(CHOOSER_TOAST_TOP), Some(CHOOSER_PAD), None);
+    }
     if let Some(settings) = settings {
         region = region.toast(settings);
     }
