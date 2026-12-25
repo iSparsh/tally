@@ -1996,6 +1996,16 @@ mod tests {
     }
 
     #[test]
+    fn a_device_tree_source_opens_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.dts");
+        std::fs::write(&path, "/dts-v1/;\n/ {\n\tmodel = \"board\";\n};\n").unwrap();
+        let entry = Entry::from_path(&path, true);
+        let mime = tally_core::xdg::detect_mime(&path);
+        assert!(kind_of(&entry, Some(&mime)) == Kind::Text, "{mime}");
+    }
+
+    #[test]
     fn remembered_file_facts_stay_bounded() {
         let kept = FACTS_KEPT;
         for at in 0..kept * 3 {

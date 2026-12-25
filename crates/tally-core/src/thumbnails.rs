@@ -193,14 +193,15 @@ fn thumbnail_info(path: &Path) -> Result<png::Info<'static>> {
 
 pub fn is_audio(path: &Path, mime: &str) -> bool {
     mime.starts_with("audio/")
-        || path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| {
-                AUDIO_EXT
-                    .iter()
-                    .any(|known| ext.eq_ignore_ascii_case(known))
-            })
+        || !mime.starts_with("text/")
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    AUDIO_EXT
+                        .iter()
+                        .any(|known| ext.eq_ignore_ascii_case(known))
+                })
 }
 
 fn has_film_strip(cache: &Path) -> bool {
