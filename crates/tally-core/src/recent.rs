@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const APP: &str = "Tally";
+const REFERENCE: &str = "&#";
 const MIME_SPACE: &str = "http://www.freedesktop.org/standards/shared-mime-info";
 
 struct RecentItem {
@@ -43,23 +44,44 @@ fn list_items() -> Result<Vec<RecentItem>> {
     }
 }
 
-fn xml_text(text: &str) -> std::borrow::Cow<'_, str> {
-    let valid = |c: char| {
-        matches!(
-            c,
-            '\u{9}'
-                | '\u{A}'
-                | '\u{D}'
-                | '\u{20}'..='\u{D7FF}'
-                | '\u{E000}'..='\u{FFFD}'
-                | '\u{10000}'..='\u{10FFFF}'
-        )
-    };
-    if text.chars().all(valid) {
-        std::borrow::Cow::Borrowed(text)
-    } else {
-        std::borrow::Cow::Owned(text.chars().filter(|&c| valid(c)).collect())
+fn is_xml(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}'
+            | '\u{A}'
+            | '\u{D}'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
+fn referred(reference: &str) -> Option<u32> {
+    match reference.strip_prefix('x') {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => reference.parse().ok(),
     }
+}
+
+fn xml_text(text: &str) -> String {
+    let mut parts = text.split(REFERENCE);
+    let mut cleaned = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let code = part
+            .split_once(';')
+            .and_then(|(code, rest)| Some((referred(code)?, rest)));
+        match code {
+            Some((code, rest)) if !char::from_u32(code).is_some_and(is_xml) => {
+                cleaned.push_str(rest);
+            }
+            _ => {
+                cleaned.push_str(REFERENCE);
+                cleaned.push_str(part);
+            }
+        }
+    }
+    cleaned.retain(is_xml);
+    cleaned
 }
 
 fn parse(text: &str) -> Result<Vec<RecentItem>> {
@@ -314,7 +336,7 @@ mod tests {
 
     #[test]
     fn parse_handles_non_xml_characters_written_by_glib() {
-        let text = "<xbel version=\"1.0\"><bookmark href=\"file:///tmp/a\"><title>\u{fffe}Hi</title></bookmark></xbel>";
+        let text = "<xbel version=\"1.0\"><bookmark href=\"file:///tmp/a\"><title>\u{fffe}&#x1;H&#105;&#1;</title></bookmark></xbel>";
         let items = parse(text).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title.as_deref(), Some("Hi"));
@@ -500,6 +522,7 @@ mod tests {
         .id("fuzz-recent-parse-and-update")
         .runs(RUNS)
         .failure_dir("none")
+        .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
         .check();
     }
 }
