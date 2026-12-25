@@ -466,6 +466,7 @@ fn place_icon(label: &str) -> Glyph {
         "Music" => Glyph(&["folder-music-symbolic"], &lucide::MUSIC),
         "Pictures" => Glyph(&["folder-pictures-symbolic"], &lucide::IMAGE),
         "Videos" => Glyph(&["folder-videos-symbolic"], &lucide::VIDEO),
+        "Projects" => Glyph(&["folder-projects-symbolic"], &lucide::FOLDER_TREE),
         "Public" => Glyph(&["folder-publicshare-symbolic"], &lucide::USERS),
         "Templates" => Glyph(&["folder-templates-symbolic"], &lucide::FOLDER),
         _ => PINNED,

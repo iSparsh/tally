@@ -2389,6 +2389,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn compress_starts_from_the_format_and_level_used_last() {
+        crate::isolated_test::run(
+            "keys::tests::compress_starts_from_the_format_and_level_used_last",
+            || {
+                use tally_core::archive::{ArchiveFormat, Compression};
+                let mut f = Fixture::new(&["a.txt"]);
+                let source = f.path("a.txt");
+                f.set(|s| {
+                    s.pane_mut().select_only(source.clone());
+                    crate::actions::compress_dialog(s);
+                    let Some(Dialog::Compress {
+                        name,
+                        format,
+                        compression,
+                        ..
+                    }) = &mut s.dialog
+                    else {
+                        panic!("no dialog");
+                    };
+                    (*format, *compression) = (ArchiveFormat::TarGz, Compression::Maximum);
+                    name.replace_text("first");
+                    crate::actions::confirm_compress(s);
+                });
+                until(&mut f, |s| !s.services.working() && !s.pane().loading);
+                f.set(|s| {
+                    s.pane_mut().select_only(source);
+                    crate::actions::compress_dialog(s);
+                });
+                assert!(matches!(
+                    &f.rt.state.dialog,
+                    Some(Dialog::Compress {
+                        name,
+                        format: ArchiveFormat::TarGz,
+                        compression: Compression::Maximum,
+                        ..
+                    }) if name.text == "a.tar.gz"
+                ));
+            },
+        );
+    }
+
+    #[test]
     fn compress_never_offers_or_accepts_a_taken_name() {
         let mut f = Fixture::new(&["big.bin", "big.zip", "big (2).zip"]);
         let source = f.path("big.bin");
@@ -2489,8 +2531,13 @@ pub(crate) mod tests {
                     let at = spot(&mut f, column);
                     f.rt.drop_files(vec![from], Some(at));
                     until(&mut f, |s| {
-                        folder.join(&name).exists() && !s.services.working()
+                        folder.join(&name).exists()
+                            && !s.services.working()
+                            && s.arrivals.is_empty()
+                            && !s.pane().loading
                     });
+                    f.set(|s| s.pane_mut().select_only(last.clone()));
+                    until(&mut f, |s| place(s, &last).is_some());
                 }
                 let column = place(&f.rt.state, &top).unwrap();
                 let at = spot(&mut f, column);
@@ -2776,6 +2823,214 @@ pub(crate) mod tests {
                 assert!(f.path("box/kept").exists() && new.exists());
                 undo(&mut f);
                 assert!(old.exists() && !new.exists());
+            },
+        );
+    }
+
+    #[test]
+    fn a_missing_trash_offers_to_delete_only_what_stayed() {
+        crate::isolated_test::run(
+            "keys::tests::a_missing_trash_offers_to_delete_only_what_stayed",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                let (moved, stayed) = (f.path("a.txt"), f.path("b.txt"));
+                let report = tally_core::operations::OpReport {
+                    failed: vec![(stayed.clone(), "no Trash".into())],
+                    no_trash: vec![
+                        tally_core::operations::DeleteTarget::local(stayed.clone()).unwrap(),
+                    ],
+                    ..Default::default()
+                };
+                f.set(|s| assert!(crate::actions::offer_delete(s, &report)));
+                until(&mut f, |s| s.dialog.is_some());
+                f.assert_return_never_confirms("Delete Permanently", |s| {
+                    matches!(s.dialog, Some(Dialog::ConfirmDelete { .. })) && stayed.exists()
+                });
+                f.set(crate::actions::confirm_delete);
+                until(&mut f, |s| !s.services.working());
+                assert!(!stayed.exists() && moved.exists());
+            },
+        );
+    }
+
+    #[test]
+    fn pasted_files_are_selected_unless_the_person_moved_on() {
+        crate::isolated_test::run(
+            "keys::tests::pasted_files_are_selected_unless_the_person_moved_on",
+            || {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                let (here, a, b) = (f.path(""), f.path("a.txt"), f.path("b.txt"));
+                let paste = |f: &mut Fixture, then: Option<PathBuf>| {
+                    f.set(|s| {
+                        crate::actions::paste_paths(s, vec![a.clone()], here.clone(), false);
+                        if let Some(path) = then {
+                            s.pane_mut().select_only(path);
+                        }
+                    });
+                    until(f, |s| {
+                        !s.services.working() && !s.pane().loading && s.arrivals.is_empty()
+                    });
+                };
+                paste(&mut f, None);
+                let copy = f.path("a (2).txt");
+                until(&mut f, |s| s.pane().cursor.as_ref() == Some(&copy));
+                assert_eq!(f.rt.state.pane().selection.len(), 1);
+                paste(&mut f, Some(b.clone()));
+                let second = f.path("a (3).txt");
+                until(&mut f, |s| s.pane().entry(&second).is_some());
+                assert_eq!(f.rt.state.pane().cursor.as_ref(), Some(&b));
+            },
+        );
+    }
+
+    #[test]
+    fn clicking_an_address_suggestion_goes_there_and_tab_only_completes() {
+        let mut f = Fixture::new(&[]);
+        std::fs::create_dir(f.path("Inner")).unwrap();
+        let typed = f.path("In").display().to_string();
+        let wanted = format!("{}/", f.path("Inner").display());
+        let outer = f.rt.state.pane().location.title();
+        let ask = |f: &mut Fixture| {
+            let ctrl = Mods {
+                ctrl: true,
+                ..Mods::default()
+            };
+            f.press_with(Key::Command('l'), ctrl);
+            f.set(|s| s.location_edit.as_mut().unwrap().replace_text(&typed));
+            until(f, |s| s.location_suggestions.contains(&wanted));
+        };
+        ask(&mut f);
+        f.press(Key::Tab);
+        assert_eq!(f.rt.state.location_edit.as_ref().unwrap().text, wanted);
+        assert_eq!(f.rt.state.pane().location.title(), outer);
+        f.press(Key::Escape);
+        ask(&mut f);
+        let item =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(wanted.as_str()))
+                .expect("the suggestion is listed");
+        let _ = f.rt.try_click(&item.path);
+        f.frame();
+        assert!(f.rt.state.location_edit.is_none());
+        assert_eq!(f.rt.state.pane().location.title(), "Inner");
+    }
+
+    #[test]
+    fn pasting_a_path_as_text_goes_to_it() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let inner = f.path("Inner");
+        std::fs::create_dir(&inner).unwrap();
+        let file = inner.join("b c.txt");
+        std::fs::write(&file, "x").unwrap();
+        let outer = f.rt.state.pane().location.clone();
+        let paste = |f: &mut Fixture, text: &str| {
+            let clipboard = rune::clipboard::memory();
+            clipboard.set_text(text);
+            f.rt.use_clipboard(&clipboard);
+            f.press_with(
+                Key::Command('v'),
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            );
+        };
+        for text in ["a.txt", "not a path", "/no/such/place"] {
+            paste(&mut f, text);
+            std::thread::sleep(SETTLE_WAIT);
+            f.rt.update(|s, tx| {
+                crate::runtime::poll(s, 0.0, tx);
+            });
+            f.frame();
+            assert_eq!(f.rt.state.pane().location, outer, "{text}");
+        }
+        paste(&mut f, &tally_core::location::file_uri(&file));
+        until(&mut f, |s| {
+            s.pane().location == Location::local(inner.clone())
+                && s.pane().cursor.as_ref() == Some(&file)
+        });
+        let back = format!("{}\n", f.path("").display());
+        paste(&mut f, &back);
+        until(&mut f, |s| s.pane().location == outer);
+    }
+
+    #[test]
+    fn a_zip_under_an_unusual_name_opens_as_an_archive() {
+        let mut f = Fixture::new(&[]);
+        let package = f.path("package.xdc");
+        let plain = f.path("a.txt");
+        std::fs::write(&plain, "inside").unwrap();
+        tally_core::archive::create(
+            std::slice::from_ref(&plain),
+            &package,
+            tally_core::archive::ArchiveFormat::Zip,
+            tally_core::archive::Compression::Fast,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        f.set(|s| s.reload_current());
+        until(&mut f, |s| s.pane().entry(&package).is_some());
+        f.set(|s| s.pane_mut().select_only(package.clone()));
+        f.press(Key::Enter);
+        until(&mut f, |s| {
+            s.pane().location.is_archive() && !s.pane().loading && s.pane().entries.len() == 1
+        });
+    }
+
+    #[test]
+    fn a_template_is_copied_here_ready_to_rename() {
+        crate::isolated_test::run(
+            "keys::tests::a_template_is_copied_here_ready_to_rename",
+            || {
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+                let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+                std::fs::write(
+                    config.join("user-dirs.dirs"),
+                    "XDG_TEMPLATES_DIR=\"$HOME/Templates\"\n",
+                )
+                .unwrap();
+                std::fs::create_dir(home.join("Templates")).unwrap();
+                std::fs::write(home.join("Templates/Letter.txt"), "Dear").unwrap();
+                let mut f = Fixture::new(&["a.txt"]);
+                f.set(|s| {
+                    let pane = s.pane().id;
+                    let point = rune::PointerPress { x: 600.0, y: 400.0 };
+                    crate::actions::context_for(s, pane, None, point);
+                });
+                until(&mut f, |s| !s.templates.is_empty());
+                let item =
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.role == "menuitem" && e.label.as_deref() == Some("Letter"))
+                        .expect("the template is in the menu");
+                let _ = f.rt.try_click(&item.path);
+                until(&mut f, |s| s.inline_edit.is_some());
+                assert_eq!(
+                    f.rt.state.inline_edit.as_ref().unwrap().edit.text,
+                    "Letter.txt"
+                );
+                assert_eq!(std::fs::read(f.path("Letter.txt")).unwrap(), b"Dear");
+            },
+        );
+    }
+
+    #[test]
+    fn the_projects_folder_named_by_the_desktop_is_a_place() {
+        crate::isolated_test::run(
+            "keys::tests::the_projects_folder_named_by_the_desktop_is_a_place",
+            || {
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+                let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+                std::fs::write(
+                    config.join("user-dirs.dirs"),
+                    "XDG_PROJECTS_DIR=\"$HOME/Code\"\n",
+                )
+                .unwrap();
+                std::fs::create_dir(home.join("Code")).unwrap();
+                let places = tally_core::xdg::UserDirs::load().places();
+                assert!(places.contains(&("Projects".into(), home.join("Code"))));
             },
         );
     }

@@ -44,6 +44,7 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     s.services.refresh_places();
     s.services.refresh_plugins();
     s.services.background(crate::browser::learn_user_dirs);
+    actions::read_templates(s);
     if s.chooser_request.is_none() {
         actions::ensure_folder_tree(s);
     }
@@ -87,6 +88,16 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     for event in events {
         changed = true;
         handle_event(s, event, tx, &mut sizes);
+    }
+    if s.dialog.is_none()
+        && let Some(targets) = s.untrashable.pop_front()
+    {
+        s.dialog = Some(Dialog::ConfirmDelete {
+            targets,
+            in_trash: false,
+            no_trash: true,
+        });
+        changed = true;
     }
     if s.dialog.is_none()
         && let Some((action, wrong)) = s.locked.pop_front()
@@ -238,6 +249,15 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     {
         s.pane_mut().select_only(selected);
         s.pending_select = None;
+        changed = true;
+    }
+    if let Some(named) = s.name_next.clone()
+        && !s.pane().loading
+        && s.pane().cursor.as_ref() == Some(&named)
+        && s.pane().entries.position(&named).is_some()
+    {
+        s.name_next = None;
+        actions::start_rename(s);
         changed = true;
     }
     changed |= crate::watch::poll(s, tx, changed);
@@ -750,6 +770,7 @@ fn handle_event(
                 s.locked.push_back((action, wrong));
             }
             OpEvent::Gone => {
+                crate::arrivals::forget(s, id);
                 s.cancelling_jobs.remove(&id);
                 s.jobs.retain(|job| job.id != id);
             }
@@ -787,7 +808,8 @@ fn handle_event(
                         pane.renamed.clear();
                     }
                 }
-                if failed {
+                let offered = actions::offer_delete(s, &report);
+                if failed && !offered {
                     actions::error_for_op(s, id, &label, &report);
                 }
                 actions::history_done(s, id, !failed && !report.cancelled);
@@ -811,8 +833,14 @@ fn handle_event(
                     });
                     tx.wake_after(STATUS_NOTE_TTL);
                 }
+                crate::arrivals::select(s, id, &report);
                 actions::refresh_after_job(s, &report.moved);
-                actions::refresh_around(s, &report);
+                let origin = s
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .and_then(|j| j.origin.clone());
+                actions::refresh_around(s, &report, origin.as_ref());
             }
         },
     }

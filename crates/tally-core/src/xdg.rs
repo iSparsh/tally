@@ -8,6 +8,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::location::{Location, uri_to_path};
 
+const USER_DIRS_FILE: &str = "user-dirs.dirs";
+const PROJECTS_KEY: &str = "XDG_PROJECTS_DIR";
+const TEMPLATES_SHOWN: usize = 10;
 const NO_HOME: &str = "/nonexistent";
 const SETTLED_MIMES: [&str; 3] = ["application/ogg", "image/png", "text/markdown"];
 const MIME_SNIFF_BYTES: usize = 4096;
@@ -24,6 +27,7 @@ pub struct UserDirs {
     pub videos: Option<PathBuf>,
     pub public: Option<PathBuf>,
     pub templates: Option<PathBuf>,
+    pub projects: Option<PathBuf>,
 }
 
 impl UserDirs {
@@ -41,6 +45,7 @@ impl UserDirs {
         dirs.videos = dirs::video_dir();
         dirs.public = dirs::public_dir();
         dirs.templates = dirs::template_dir();
+        dirs.projects = listed_dir(PROJECTS_KEY, &home).filter(|dir| *dir != home);
         dirs
     }
 
@@ -54,6 +59,7 @@ impl UserDirs {
             ("Music", &self.music),
             ("Pictures", &self.pictures),
             ("Videos", &self.videos),
+            ("Projects", &self.projects),
             ("Public", &self.public),
         ] {
             if let Some(p) = dir
@@ -66,26 +72,41 @@ impl UserDirs {
     }
 
     pub fn templates(&self) -> Vec<PathBuf> {
-        let Some(dir) = &self.templates else {
+        let Some(dir) = self.templates.as_ref().filter(|dir| **dir != self.home) else {
             return Vec::new();
         };
         let Ok(read) = std::fs::read_dir(dir) else {
             return Vec::new();
         };
-        read.flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    || p.symlink_metadata()
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false)
-            })
-            .filter(|p| {
-                !p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-            })
-            .collect()
+        let mut found: Vec<PathBuf> = read
+            .flatten()
+            .filter(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"."))
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        found.sort_by_cached_key(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+        });
+        found.truncate(TEMPLATES_SHOWN);
+        found
     }
+}
+
+fn listed_dir(key: &str, home: &Path) -> Option<PathBuf> {
+    let listed = std::fs::read_to_string(xdg_config_home().join(USER_DIRS_FILE)).ok()?;
+    let value = listed.lines().rev().find_map(|line| {
+        let value = line.trim().strip_prefix(key)?.trim_start();
+        value
+            .strip_prefix('=')?
+            .trim()
+            .strip_prefix('"')?
+            .strip_suffix('"')
+    })?;
+    if let Some(within) = value.strip_prefix("$HOME") {
+        return Some(home.join(within.trim_start_matches('/')));
+    }
+    Some(PathBuf::from(value)).filter(|path| path.is_absolute())
 }
 
 pub(crate) fn user_folder(found: Option<PathBuf>) -> PathBuf {

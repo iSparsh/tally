@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use rune::{ClipboardOffer, Tx};
 use std::collections::HashSet;
 use std::sync::Arc;
-use tally_core::location::{file_uri, uri_to_path};
+use tally_core::location::{Location, file_uri, uri_to_path};
 
 use crate::actions;
 use crate::state::Ui;
@@ -176,14 +176,43 @@ fn uri_list_files(data: &[u8]) -> Option<Vec<PathBuf>> {
     (!paths.is_empty()).then_some(paths)
 }
 
-pub fn paste(s: &mut Ui, tx: &mut Tx) {
+fn takes_files(s: &mut Ui) -> bool {
     if s.pane().location.transfer_destination().is_none() {
         actions::toast(s, "Paste needs a folder", None);
+        return false;
+    }
+    actions::command_allowed(s, "paste")
+}
+
+fn go_to_path(s: &mut Ui, text: &str, current: impl Fn(&Ui) -> bool + Send + 'static) {
+    let text = text.trim();
+    let named = ["/", "~/", "file://"]
+        .iter()
+        .any(|start| text.starts_with(start));
+    if !named || text.lines().count() > 1 {
         return;
     }
-    if !actions::command_allowed(s, "paste") {
+    let Some(path) = Location::from_input(text, None)
+        .native_path()
+        .map(Path::to_path_buf)
+    else {
         return;
-    }
+    };
+    s.services.offload(
+        s.id,
+        move || {
+            let found = path.symlink_metadata().is_ok().then(|| path.is_dir());
+            (path, found)
+        },
+        move |s, _, (path, found)| match found {
+            Some(true) if current(s) => s.navigate(Location::local(path)),
+            Some(false) if current(s) => actions::go_to_entry(s, &path),
+            _ => {}
+        },
+    );
+}
+
+pub fn paste(s: &mut Ui, tx: &mut Tx) {
     let pane_id = s.pane().id;
     let location = s.pane().location.clone();
     let current = move |ui: &Ui| ui.pane().id == pane_id && ui.pane().location == location;
@@ -192,6 +221,9 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
             return;
         }
         if let Some(data) = data {
+            if !takes_files(s) {
+                return;
+            }
             if let Some((paths, cut)) = gnome_files(&data) {
                 paste_files(s, paths, cut);
             } else {
@@ -213,6 +245,9 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                 .into_iter()
                 .find(|format| offered.iter().any(|m| m.eq_ignore_ascii_case(format)));
             if format.is_some() || !content.files().is_empty() {
+                if !takes_files(s) {
+                    return;
+                }
                 let cut_mime = offered.iter().any(|mime| mime == KDE);
                 let fallback = format.is_none().then(|| content.files().to_vec());
                 tx.read_clipboard_format(
@@ -244,6 +279,9 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                 return;
             }
             if let Some(image) = content.image() {
+                if !takes_files(s) {
+                    return;
+                }
                 let Some(parent) = s.pane().location.native_path().map(Path::to_path_buf) else {
                     actions::toast(s, "Paste needs a local folder", None);
                     return;
@@ -258,6 +296,7 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                         (parent, name.to_string_lossy().into_owned())
                     },
                     move |s, _, (parent, name)| {
+                        let into = parent.clone();
                         let id = s.services.submit_operation(
                             s.id,
                             crate::services::Operation::CreateFile {
@@ -266,10 +305,13 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                                 contents: png.into(),
                             },
                         );
+                        crate::arrivals::expect(s, id, &[&into]);
                         actions::track_job(s, id, "Paste Image");
                     },
                 );
+                return;
             }
+            go_to_path(s, content.text(), current);
         });
     });
 }

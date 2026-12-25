@@ -1286,6 +1286,17 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
                             actions::new_file(s);
                         }),
                 );
+            for template in &s.templates {
+                let name = template.file_stem().unwrap_or_default();
+                let item = MenuItem::new(name.to_string_lossy().into_owned());
+                let template = template.clone();
+                menu = menu.item(with_icon(item, icons_on, &lucide::FILE_TEXT).on_select(
+                    move |s: &mut Ui| {
+                        s.context_menu = None;
+                        actions::new_from_template(s, template.clone());
+                    },
+                ));
+            }
         }
         if pastes {
             menu = menu.item(

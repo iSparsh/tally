@@ -15,17 +15,29 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub fn rename_new_at(at: BorrowedFd, from: &Path, to: &Path) -> io::Result<()> {
-    use rustix::fs::{AtFlags, RenameFlags, renameat, renameat_with, statat};
+    use rustix::fs::{RenameFlags, renameat_with};
     use rustix::io::Errno;
     match renameat_with(at, from, at, to, RenameFlags::NOREPLACE) {
         Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
-            match statat(at, to, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
-                Err(Errno::NOENT) => Ok(renameat(at, from, at, to)?),
-                Err(e) => Err(e.into()),
-            }
+            rename_without_noreplace(at, from, to)
         }
         other => Ok(other?),
+    }
+}
+
+fn rename_without_noreplace(at: BorrowedFd, from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, linkat, renameat, statat, unlinkat};
+    use rustix::io::Errno;
+    match linkat(at, from, at, to, AtFlags::empty()) {
+        Ok(()) => Ok(unlinkat(at, from, AtFlags::empty()).inspect_err(|_| {
+            let _ = unlinkat(at, to, AtFlags::empty());
+        })?),
+        Err(Errno::EXIST) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(_) => match statat(at, to, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(Errno::NOENT) => Ok(renameat(at, from, at, to)?),
+            Err(e) => Err(e.into()),
+        },
     }
 }
 
@@ -268,5 +280,26 @@ mod tests {
         let b = create_private_dir(dir.path(), "x").unwrap();
         assert_ne!(a, b);
         assert_eq!(fs::metadata(&a).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn renaming_without_noreplace_keeps_what_has_the_name_already() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = rustix::fs::CWD;
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("file"), "mine").unwrap();
+        std::os::unix::fs::symlink("nowhere", path("link")).unwrap();
+        fs::create_dir(path("folder")).unwrap();
+        fs::write(path("taken"), "theirs").unwrap();
+        for name in ["file", "link", "folder"] {
+            let refused = rename_without_noreplace(at, &path(name), &path("taken")).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+            let moved = path(&format!("new {name}"));
+            rename_without_noreplace(at, &path(name), &moved).unwrap();
+            assert!(path(name).symlink_metadata().is_err());
+            assert!(moved.symlink_metadata().is_ok());
+        }
+        assert_eq!(fs::read_to_string(path("taken")).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(path("new file")).unwrap(), "mine");
     }
 }

@@ -449,8 +449,8 @@ impl Task {
                     emptied: Vec::new(),
                 })
             }
-            Self::BatchRename { pairs } => report.ok().then(|| HistoryAction::Rename {
-                pairs: pairs.clone(),
+            Self::BatchRename { .. } => report.ok().then(|| HistoryAction::Rename {
+                pairs: report.moved.clone(),
             }),
             Self::Extract { .. } => (!report.receipts.is_empty()).then(|| HistoryAction::Restore {
                 items: report.receipts.iter().map(trash::made_item).collect(),

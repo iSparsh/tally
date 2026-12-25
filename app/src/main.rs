@@ -13,6 +13,7 @@
 
 mod actions;
 mod apart;
+mod arrivals;
 mod auth;
 mod browser;
 mod clipboard;

@@ -419,23 +419,37 @@ pub fn open_extracted(ui: &mut Ui, result: Result<PathBuf, String>) {
 }
 
 fn open_file(ui: &mut Ui, path: &Path) {
-    let remember = ui.services.config().general.remember_recent;
+    let config = ui.services.config();
+    let remember = config.general.remember_recent;
+    let browse = config.general.browse_archives;
     let services = ui.services.clone();
     let path = path.to_path_buf();
     let target = path.clone();
+    let pane = ui.pane().id;
+    let location = ui.pane().location.clone();
     ui.services.offload(
         ui.id,
         move || {
+            if browse && archive::recognise(&target).is_some() {
+                return Ok(true);
+            }
             tally_core::xdg::open_default(&target).map_err(|e| ("Could not open", "Open", e))?;
             services.track_open(&target);
             if remember && archive::opened_from(&target).is_none() {
                 tally_core::recent::add(&target)
                     .map_err(|e| ("Could not update recent files", "Recent", e))?;
             }
-            Ok(())
+            Ok(false)
         },
-        move |ui, _, opened: Result<(), (&str, &str, anyhow::Error)>| {
-            if let Err((title, operation, e)) = opened {
+        move |ui, _, opened: Result<bool, (&str, &str, anyhow::Error)>| match opened {
+            Ok(true) if ui.pane().id == pane && ui.pane().location == location => {
+                ui.navigate(Location::Archive(ArchiveLocation {
+                    source: path,
+                    inner: Vec::new(),
+                }));
+            }
+            Ok(_) => {}
+            Err((title, operation, e)) => {
                 error_for_path(ui, title, &path, e.to_string(), Some(operation));
             }
         },
@@ -466,6 +480,7 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
         }
     } else {
         pane.clear_selection();
+        read_templates(ui);
     }
     ui.context_menu = Some(ContextMenuState {
         point,
@@ -554,7 +569,18 @@ pub fn commit_inline_edit(ui: &mut Ui) {
             )
         }
     };
+    let folder = match &operation {
+        Operation::Rename { path, .. } => path.parent(),
+        Operation::CreateDir { parent, .. } | Operation::CreateFile { parent, .. } => {
+            Some(parent.as_path())
+        }
+        _ => None,
+    }
+    .map(Path::to_path_buf);
     let id = ui.services.submit_operation(ui.id, operation);
+    if let Some(folder) = folder {
+        crate::arrivals::expect(ui, id, &[&folder]);
+    }
     track_job(ui, id, label);
 }
 
@@ -666,6 +692,55 @@ pub fn new_file(ui: &mut Ui) {
     start_new_item(ui, InlineKind::NewFile, "New files need a local folder");
 }
 
+pub fn read_templates(ui: &mut Ui) {
+    ui.services.offload(
+        ui.id,
+        || tally_core::xdg::UserDirs::load().templates(),
+        |ui, _, found| ui.templates = found,
+    );
+}
+
+pub fn new_from_template(ui: &mut Ui, template: PathBuf) {
+    let Some(parent) = ui.pane().location.native_path().map(Path::to_path_buf) else {
+        return;
+    };
+    if !command_allowed(ui, "new-file") {
+        return;
+    }
+    let source = template.clone();
+    ui.services.offload(
+        ui.id,
+        move || {
+            let contents = std::fs::read(&source)?;
+            let name = source.file_name().unwrap_or_default();
+            let wanted = tally_core::operations::unique_path(&parent.join(name));
+            Ok((parent, wanted, contents))
+        },
+        move |ui, _, read: std::io::Result<(PathBuf, PathBuf, Vec<u8>)>| match read {
+            Ok((parent, wanted, contents)) => {
+                let name = wanted.file_name().unwrap_or_default();
+                let id = ui.services.submit_operation(
+                    ui.id,
+                    Operation::CreateFile {
+                        name: name.to_string_lossy().into_owned(),
+                        parent: parent.clone(),
+                        contents: contents.into(),
+                    },
+                );
+                crate::arrivals::expect_to_name(ui, id, &parent);
+                track_job(ui, id, "New File");
+            }
+            Err(e) => error_for_path(
+                ui,
+                "Could not read the template",
+                &template,
+                e.to_string(),
+                Some("New File"),
+            ),
+        },
+    );
+}
+
 pub fn trash_selection(ui: &mut Ui) {
     let paths = selected_paths(ui);
     if paths.is_empty() || refused_in_archive(ui) {
@@ -698,11 +773,26 @@ fn ask_to_delete(ui: &mut Ui) {
     if !targets.is_empty() {
         let in_trash = pane.location.is_trash();
         if ui.services.config().general.confirm_permanent_deletion {
-            ui.dialog = Some(Dialog::ConfirmDelete { targets, in_trash });
+            ui.dialog = Some(Dialog::ConfirmDelete {
+                targets,
+                in_trash,
+                no_trash: false,
+            });
         } else {
             delete_for_good(ui, targets, in_trash);
         }
     }
+}
+
+pub fn offer_delete(ui: &mut Ui, report: &tally_core::operations::OpReport) -> bool {
+    if report.cancelled || report.no_trash.is_empty() {
+        return false;
+    }
+    ui.untrashable.push_back(report.no_trash.clone());
+    report
+        .failed
+        .iter()
+        .all(|(path, _)| report.no_trash.iter().any(|item| item.path == *path))
 }
 
 pub fn copy_selection_tx(ui: &mut Ui, cut: bool, tx: &mut Tx) {
@@ -716,7 +806,11 @@ pub fn paste_paths(ui: &mut Ui, paths: Vec<PathBuf>, dest: PathBuf, cut: bool) -
         Operation::Copy { paths, dest }
     };
     let label = if cut { "Move" } else { "Copy" };
+    let into = op.destination().map(Path::to_path_buf);
     let id = ui.services.submit_operation(ui.id, op);
+    if let Some(into) = into {
+        crate::arrivals::expect(ui, id, &[&into]);
+    }
     track_job(ui, id, label);
     id
 }
@@ -746,8 +840,12 @@ pub fn refresh_after_job(ui: &mut Ui, moved: &[(PathBuf, PathBuf)]) {
     ui.services.refresh_places();
 }
 
-pub fn refresh_around(ui: &mut Ui, report: &tally_core::operations::OpReport) {
-    let changed: std::collections::HashSet<&Path> = report
+pub fn refresh_around(
+    ui: &mut Ui,
+    report: &tally_core::operations::OpReport,
+    started_in: Option<&Location>,
+) {
+    let touched: Vec<&Path> = report
         .created
         .iter()
         .map(PathBuf::as_path)
@@ -763,8 +861,21 @@ pub fn refresh_around(ui: &mut Ui, report: &tally_core::operations::OpReport) {
                 .iter()
                 .map(|item| item.original_path.as_path()),
         )
+        .chain(report.failed.iter().map(|(path, _)| path.as_path()))
+        .collect();
+    let above: std::collections::HashSet<&Path> = touched
+        .iter()
         .filter_map(|path| path.parent()?.parent())
         .collect();
+    let holding: std::collections::HashSet<&Path> =
+        touched.iter().filter_map(|path| path.parent()).collect();
+    let networked = |location: &Location| {
+        location.is_remote()
+            && (started_in.is_some_and(|folder| folder.same_folder(location))
+                || location
+                    .transfer_destination()
+                    .is_some_and(|path| holding.contains(path.as_path())))
+    };
     let shown = ui.pane().id;
     let panes: Vec<u64> = ui
         .tabs
@@ -772,9 +883,11 @@ pub fn refresh_around(ui: &mut Ui, report: &tally_core::operations::OpReport) {
         .flat_map(|tab| &tab.panes)
         .filter(|pane| pane.id != shown && pane.search.is_none() && !pane.loading)
         .filter(|pane| {
-            pane.location
-                .native_path()
-                .is_some_and(|path| changed.contains(path))
+            networked(&pane.location)
+                || pane
+                    .location
+                    .native_path()
+                    .is_some_and(|path| above.contains(path))
         })
         .map(|pane| pane.id)
         .collect();
@@ -1057,6 +1170,8 @@ fn extract_beside(ui: &mut Ui, mut wanted: Vec<Unpacking>) {
                         password,
                     },
                 );
+                let beside = dest.parent().unwrap_or(&dest);
+                crate::arrivals::expect(ui, id, &[&dest, beside]);
                 ui.services.release_folder(&dest);
                 track_job(ui, id, "Extract");
             }
@@ -1137,6 +1252,7 @@ pub fn unpack_archived(
                         password,
                     },
                 );
+                crate::arrivals::expect(ui, id, &[&dest]);
                 track_job(ui, id, "Extract");
             }
             if !plain.is_empty() {
@@ -1169,11 +1285,13 @@ pub fn compress_dialog(ui: &mut Ui) {
         }
         _ => None,
     };
-    let name = archive::suggested_name(single, |name| listed_here(pane, name));
+    let last = ui.services.state.lock().compression;
+    let (format, compression) = last.unwrap_or((ArchiveFormat::Zip, Compression::Balanced));
+    let name = archive::suggested_name(single, format, |name| listed_here(pane, name));
     ui.dialog = Some(Dialog::Compress {
         name: TextEdit::new(name),
-        format: ArchiveFormat::Zip,
-        compression: Compression::Balanced,
+        format,
+        compression,
         password: TextEdit::new(""),
         sources: paths,
         error: None,
@@ -1984,7 +2102,10 @@ pub fn confirm_delete(ui: &mut Ui) {
     if !matches!(ui.dialog, Some(Dialog::ConfirmDelete { .. })) {
         return;
     }
-    if let Some(Dialog::ConfirmDelete { targets, in_trash }) = ui.dialog.take() {
+    if let Some(Dialog::ConfirmDelete {
+        targets, in_trash, ..
+    }) = ui.dialog.take()
+    {
         delete_for_good(ui, targets, in_trash);
     }
 }
@@ -2447,6 +2568,8 @@ pub fn confirm_compress(ui: &mut Ui) {
     }
     let dest = parent.join(name);
     ui.dialog = None;
+    ui.services.state.lock().compression = Some((format, compression));
+    ui.services.save_state();
     let id = ui.services.submit_operation(
         ui.id,
         Operation::Compress {
@@ -2457,6 +2580,7 @@ pub fn confirm_compress(ui: &mut Ui) {
             password,
         },
     );
+    crate::arrivals::expect(ui, id, &[&parent]);
     track_job(ui, id, "Compress");
 }
 
@@ -2509,8 +2633,10 @@ pub fn confirm_archive_password(ui: &mut Ui) {
                 dest: dest.clone(),
                 password: Some(password),
             };
+            let into = dest.clone();
             ui.dialog = None;
             let id = ui.services.submit_operation(ui.id, pending);
+            crate::arrivals::expect(ui, id, &[&into]);
             track_job(ui, id, "Extract");
         }
         PendingArchive::Continue { record: name, .. } => {
@@ -2724,13 +2850,18 @@ fn transfer_plain(ui: &mut Ui, kind: rune::DragOperation, dest: PathBuf, files: 
                         hard: false,
                     },
                 );
+                crate::arrivals::expect(ui, id, &[&dest]);
                 track_job(ui, id, "Link");
             }
             return;
         }
         _ => (Operation::Copy { paths: files, dest }, "Copy"),
     };
+    let into = operation.destination().map(Path::to_path_buf);
     let id = ui.services.submit_operation(ui.id, operation);
+    if let Some(into) = into {
+        crate::arrivals::expect(ui, id, &[&into]);
+    }
     track_job(ui, id, label);
 }
 
@@ -3979,6 +4110,34 @@ mod tests {
             assert_eq!(toolbar_new_folder_enabled(folder), writable, "{folder:?}");
         }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn every_pane_on_a_network_folder_is_listed_again_after_work_there() {
+        let folder =
+            |name: &str| Location::from_input(&format!("sftp://host.invalid/{name}"), None);
+        for (created, started_in) in [(Some("d/new"), None), (None, Some("d"))] {
+            let mut ui = Ui::new(Some(folder("elsewhere")), None);
+            ui.add_tab(folder("d"));
+            ui.add_tab(folder("other"));
+            for pane in ui.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+                pane.loading = false;
+            }
+            let report = OpReport {
+                created: created
+                    .map(|name| PathBuf::from(format!("sftp://host.invalid/{name}")))
+                    .into_iter()
+                    .collect(),
+                ..OpReport::default()
+            };
+            refresh_around(&mut ui, &report, started_in.map(folder).as_ref());
+            let listing: Vec<bool> = ui
+                .tabs
+                .iter()
+                .map(|tab| tab.active_pane().loading)
+                .collect();
+            assert_eq!(listing, [false, true, false]);
+        }
     }
 
     #[test]

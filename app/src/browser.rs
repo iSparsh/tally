@@ -1335,6 +1335,8 @@ fn special_folder_icons(path: &Path) -> &'static [&'static str] {
         &["folder-publicshare"]
     } else if matches(&dirs.templates) {
         &["folder-templates"]
+    } else if matches(&dirs.projects) {
+        &["folder-projects"]
     } else {
         &[]
     }

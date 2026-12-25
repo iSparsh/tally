@@ -39,6 +39,8 @@ const TRUST_MARGIN: u64 = 2;
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
 const SHOWN_FROM: u64 = 256 << 20;
 const OWNER_ONLY: u32 = 0o700;
+const REFUSED_IN_NAMES: &[u8] = br#"\:*?"<>|"#;
+const NAME_STAND_IN: u8 = b'_';
 const PERMISSIONS: u32 = 0o777;
 const FOLDER_PERMISSIONS: u32 = 0o1777;
 const OWNER_WRITES: u32 = 0o200;
@@ -116,6 +118,7 @@ pub struct OpContext {
     pub conflict: Option<ConflictFn>,
     pub journal: Option<Journal>,
     pub drafts: Drafts,
+    pub windows_names_only: fn(&Path) -> bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -143,6 +146,7 @@ impl Default for OpContext {
             conflict: None,
             journal: None,
             drafts: Drafts::default(),
+            windows_names_only: crate::mounts::takes_windows_names_only,
         }
     }
 }
@@ -166,6 +170,17 @@ impl OpContext {
 
     pub fn suspended(&self) -> bool {
         self.suspended.load(Ordering::Relaxed)
+    }
+
+    fn refuses_names(&self, folder: &Path) -> bool {
+        !is_remote(folder) && (self.windows_names_only)(folder)
+    }
+
+    fn fitted(&self, folder: &Path, name: String) -> String {
+        if !self.refuses_names(folder) {
+            return name;
+        }
+        fitted_name(name.as_ref()).to_string_lossy().into_owned()
     }
 
     pub fn halted(&self) -> bool {
@@ -704,6 +719,8 @@ pub struct OpReport {
     pub begun: Vec<(PathBuf, PathBuf)>,
     #[serde(with = "written", skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<(PathBuf, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub no_trash: Vec<DeleteTarget>,
     #[serde(with = "written", skip_serializing_if = "Vec::is_empty")]
     pub created: Vec<PathBuf>,
     #[serde(with = "written", skip_serializing_if = "Vec::is_empty")]
@@ -746,6 +763,7 @@ impl OpReport {
         self.items += part.items;
         self.bytes += part.bytes;
         self.failed.extend(part.failed);
+        self.no_trash.extend(part.no_trash);
         self.created.extend(part.created);
         self.completed.extend(part.completed);
         self.moved.extend(part.moved);
@@ -852,6 +870,30 @@ struct Transfer<'a> {
     published: HashSet<PathBuf>,
     passed: Vec<PathBuf>,
     finished_items: u64,
+    fit_names: bool,
+}
+
+fn fitted_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    let mut bytes: Vec<u8> = name
+        .as_bytes()
+        .iter()
+        .map(|&byte| {
+            if byte < b' ' || REFUSED_IN_NAMES.contains(&byte) {
+                NAME_STAND_IN
+            } else {
+                byte
+            }
+        })
+        .collect();
+    let kept = bytes.iter().rposition(|&byte| byte != b' ');
+    bytes.truncate(kept.map_or(0, |last| last + 1));
+    match bytes.last_mut() {
+        Some(last) if *last == b'.' => *last = NAME_STAND_IN,
+        Some(_) => {}
+        None => bytes.push(NAME_STAND_IN),
+    }
+    std::ffi::OsString::from_vec(bytes)
 }
 
 fn arriving_name(source: &Path) -> Option<std::ffi::OsString> {
@@ -864,6 +906,7 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
     }
     let start = Instant::now();
     let mut job = Transfer::new(ctx, moving);
+    job.fit_names = ctx.refuses_names(destination);
     let landed = |(_, to): &&(PathBuf, PathBuf)| to.parent() == Some(destination);
     let landed: Vec<_> = job.report.moved.iter().filter(landed).cloned().collect();
     job.report.completed.extend(landed);
@@ -903,7 +946,7 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
                 .push((source.clone(), "has no file name".into()));
             continue;
         };
-        let mut wanted = destination.join(&name);
+        let mut wanted = destination.join(job.fit(&name));
         if source.file_name() != Some(&name) {
             wanted = unused_path(&wanted, |path| taken.contains(path));
         }
@@ -969,6 +1012,15 @@ impl<'a> Transfer<'a> {
             published,
             passed,
             finished_items: 0,
+            fit_names: false,
+        }
+    }
+
+    fn fit(&self, name: &std::ffi::OsStr) -> std::ffi::OsString {
+        if self.fit_names {
+            fitted_name(name)
+        } else {
+            name.to_owned()
         }
     }
 
@@ -1094,7 +1146,7 @@ impl<'a> Transfer<'a> {
                             let child = child?;
                             self.item(
                                 &child.path(),
-                                &wanted.join(child.file_name()),
+                                &wanted.join(self.fit(&child.file_name())),
                                 false,
                                 false,
                             )?;
@@ -1352,11 +1404,10 @@ impl<'a> Transfer<'a> {
         for entry in walkdir::WalkDir::new(source).contents_first(true) {
             self.check()?;
             let path = entry?.into_path();
-            let copy = if path == source {
-                target.clone()
-            } else {
-                target.join(path.strip_prefix(source)?)
-            };
+            let mut copy = target.clone();
+            for name in path.strip_prefix(source)? {
+                copy.push(self.fit(name));
+            }
             let found = path.symlink_metadata()?;
             anyhow::ensure!(
                 same_contents(&path, &copy)?,
@@ -1609,9 +1660,23 @@ impl<'a> Transfer<'a> {
         let mut names = HashSet::new();
         for child in fs::read_dir(source)? {
             let child = child?;
-            let name = child.file_name();
-            names.insert(name.clone());
-            self.copy_new(&child.path(), &target.join(&name), tree, None)?;
+            let name = self.fit(&child.file_name());
+            let (source, mut to) = (child.path(), target.join(&name));
+            let mut place = None;
+            if !names.insert(name)
+                && let Ok(found) = to.symlink_metadata()
+            {
+                let unclean = tree.unclean;
+                place = self.clash(&source, &mut to, found, tree)?;
+                if place.is_none() {
+                    continue;
+                }
+                tree.unclean = unclean;
+            }
+            if let Some(taken) = to.file_name() {
+                names.insert(taken.to_owned());
+            }
+            self.copy_new(&source, &to, tree, place)?;
         }
         if let Ok(entries) = fs::read_dir(target)
             && entries
@@ -2290,7 +2355,7 @@ fn make_once(
 }
 
 pub fn create_dir_in(parent: &Path, name: &str, ctx: &OpContext) -> Result<OpReport> {
-    let name = valid_name(name)?;
+    let name = ctx.fitted(parent, valid_name(name)?);
     if is_remote(parent) {
         let child = gio_file(parent).child_for_display_name(&name)?;
         let path = PathBuf::from(child.uri().as_str());
@@ -2339,7 +2404,7 @@ pub fn create_file_in(
     if is_remote(parent) {
         bail!("creating files requires a local folder");
     }
-    let path = parent.join(valid_name(name)?);
+    let path = parent.join(ctx.fitted(parent, valid_name(name)?));
     make_once(NEW_FILE, &path, ctx, || {
         place_file(&path, contents, None, ctx).map_err(|e| write_denied(e, parent))
     })
@@ -2398,7 +2463,7 @@ pub fn rename_in(path: &Path, new_name: &str, ctx: &OpContext) -> Result<OpRepor
         ..OpReport::default()
     };
     let parent = path.parent().context("item has no parent folder")?;
-    let new_name = valid_name(new_name)?;
+    let new_name = ctx.fitted(parent, valid_name(new_name)?);
     let dest = parent.join(&new_name);
     if dest == path || ctx.finished(path) {
         return Ok(renamed(dest));
@@ -2460,6 +2525,19 @@ impl std::error::Error for Refused {}
 
 pub fn batch_rename(pairs: &[(PathBuf, PathBuf)], ctx: &OpContext) -> Result<OpReport> {
     use crate::safe_fs::{random_token, rename_new};
+    let fit = pairs
+        .first()
+        .and_then(|(_, to)| to.parent())
+        .is_some_and(|folder| ctx.refuses_names(folder));
+    let pairs: Vec<(PathBuf, PathBuf)> = pairs
+        .iter()
+        .map(|(from, to)| {
+            let fitted = to.file_name().filter(|_| fit).map(fitted_name);
+            let to = fitted.map_or_else(|| to.clone(), |name| to.with_file_name(name));
+            (from.clone(), to)
+        })
+        .collect();
+    let pairs = pairs.as_slice();
     let complete = || OpReport {
         operation: "Rename".into(),
         moved: pairs.to_vec(),
@@ -2834,6 +2912,9 @@ fn replay<'a>(
 ) -> Result<OpReport> {
     let start = Instant::now();
     let mut job = Transfer::new(ctx, moving);
+    let mut pairs = pairs.peekable();
+    let into = pairs.peek().and_then(|(_, to)| to.parent());
+    job.fit_names = into.is_some_and(|folder| ctx.refuses_names(folder));
     let mut last = PathBuf::new();
     for (from, to) in pairs {
         last.clone_from(to);
@@ -3549,6 +3630,7 @@ pub(crate) fn gio_file(path: &Path) -> gio::File {
 fn gio_transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext) -> OpReport {
     let start = Instant::now();
     let mut job = Transfer::new(ctx, moving);
+    job.fit_names = ctx.refuses_names(destination);
     let folder = gio_file(destination);
     let mut earlier = ctx.earlier();
     let blank = OpReport {
@@ -3570,7 +3652,7 @@ fn gio_transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpCon
             .basename()
             .map(|name| trash::name_before(source).map_or(name, PathBuf::from))
             .context("missing file name")
-            .and_then(|name| named::child(&folder, name))
+            .and_then(|name| named::child(&folder, job.fit(name.as_os_str())))
             .and_then(|target| job.gio_item(&file, &target, 0, false, true));
         match result {
             Ok(()) => {
@@ -4069,7 +4151,7 @@ impl Transfer<'_> {
             let child = children.child(&info);
             self.gio_item(
                 &child,
-                &named::child(target, name)?,
+                &named::child(target, self.fit(name.as_ref()))?,
                 depth + 1,
                 exact,
                 record,
@@ -4192,6 +4274,27 @@ mod gio_tests {
             }
         }
         job.report
+    }
+
+    #[test]
+    fn a_move_stopped_before_clearing_its_source_finds_the_changed_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, target) = (dir.path().join("a:b"), dir.path().join("a_b"));
+        for (folder, name) in [(&source, "c?"), (&target, "c_")] {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join(name), "same").unwrap();
+        }
+        let landing = Landing {
+            target: target.clone(),
+            inode: target.symlink_metadata().unwrap().ino(),
+            replaces: false,
+        };
+        let ctx = OpContext::default();
+        let mut job = Transfer::new(&ctx, true);
+        job.fit_names = true;
+        let meta = source.symlink_metadata().unwrap();
+        assert!(job.finish_landing(&source, &meta, &landing).unwrap());
+        assert!(!source.exists() && target.join("c_").exists());
     }
 
     fn merge_skipping_files() -> OpContext {

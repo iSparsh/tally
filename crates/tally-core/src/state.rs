@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::archive::{ArchiveFormat, Compression};
 use crate::config;
 use crate::entry::{GroupKey, SortKey};
 use crate::location::Location;
@@ -21,6 +22,7 @@ pub struct State {
     pub last_chooser_folder: Option<String>,
     pub folder_views: BTreeMap<String, FolderView>,
     pub column_widths: BTreeMap<String, f32>,
+    pub compression: Option<(ArchiveFormat, Compression)>,
 }
 
 impl Default for State {
@@ -36,6 +38,7 @@ impl Default for State {
             last_chooser_folder: None,
             folder_views: BTreeMap::new(),
             column_widths: BTreeMap::new(),
+            compression: None,
         }
     }
 }

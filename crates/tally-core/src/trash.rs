@@ -341,7 +341,12 @@ pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
             use gio::prelude::*;
             match crate::operations::gio_file(path).trash(gio::Cancellable::NONE) {
                 Ok(()) => ctx.part(path, OpReport::one(), &mut report),
-                Err(e) => report.failed.push((path.clone(), e.to_string())),
+                Err(e) => {
+                    if e.matches(gio::IOErrorEnum::NotSupported) {
+                        offer_delete(path, &mut report);
+                    }
+                    report.failed.push((path.clone(), e.to_string()));
+                }
             }
             continue;
         }
@@ -353,10 +358,43 @@ pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
             |item: &TrashItem| ctx.expect(path, (Some(path), &item.trashed_path), part(item));
         match trash_noted(path, &about) {
             Ok(item) => report.absorb(part(&item)),
-            Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
+            Err(e) => {
+                if e.is::<NoTrash>() {
+                    offer_delete(path, &mut report);
+                }
+                report.failed.push((path.clone(), format!("{e:#}")));
+            }
         }
     }
     report
+}
+
+fn offer_delete(path: &Path, report: &mut OpReport) {
+    if let Ok(target) = DeleteTarget::found(path.to_owned()) {
+        report.no_trash.push(target);
+    }
+}
+
+#[derive(Debug)]
+struct NoTrash(String);
+
+impl std::fmt::Display for NoTrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoTrash {}
+
+fn no_trash(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::Unsupported
+                | io::ErrorKind::CrossesDevices
+        )
+    })
 }
 
 pub(crate) fn drop_orphan_info(trashed: &Path) {
@@ -445,7 +483,12 @@ fn trash_into_slot(
     if meta.is_dir() {
         crate::mounts::check_unmounted(&path)?;
     }
-    prepare(root)?;
+    if let Err(error) = prepare(root) {
+        if volume_root(root).is_some() && no_trash(&error) {
+            return Err(NoTrash(format!("There is no Trash on this drive: {error}")).into());
+        }
+        return Err(error);
+    }
     let files = root.join(FILES_DIR);
     let info = root.join(INFO_DIR);
     let base = path.file_name().context("path has no file name")?;
@@ -501,6 +544,9 @@ fn trash_into_slot(
             let _ = fs::remove_file(&info_path);
             if e.kind() == io::ErrorKind::AlreadyExists {
                 continue;
+            }
+            if e.kind() == io::ErrorKind::CrossesDevices {
+                return Err(NoTrash("There is no Trash for this folder".into()).into());
             }
             return Err(e.into());
         }
@@ -1526,7 +1572,7 @@ fn forget_directory_size(root: &Path, name: &OsStr) {
 
 pub fn ensure_trash_root(topdir: &Path) -> Result<PathBuf> {
     if crate::mounts::trash_disabled(topdir) {
-        bail!("Trash is turned off for this location");
+        return Err(NoTrash("Trash is turned off for this location".into()).into());
     }
     let home = home_trash();
     let existing = home
@@ -1643,6 +1689,27 @@ fn directory_size(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drive_that_takes_no_trash_folder_is_told_apart_from_other_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let drive = dir.path().join("drive");
+        fs::create_dir(&drive).unwrap();
+        let file = dir.path().join("kept.txt");
+        fs::write(&file, "x").unwrap();
+        fs::set_permissions(&drive, fs::Permissions::from_mode(0o555)).unwrap();
+        if dir.path().metadata().unwrap().uid() == 0 {
+            return;
+        }
+        let root = drive.join(format!(".Trash-{}", rustix::process::getuid().as_raw()));
+        let refused = trash_one_at(&file, &root).unwrap_err();
+        let missing = trash_one_at(&dir.path().join("gone"), &root).unwrap_err();
+        fs::set_permissions(&drive, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(refused.is::<NoTrash>(), "{refused:#}");
+        assert!(!missing.is::<NoTrash>(), "{missing:#}");
+        assert!(file.exists());
+    }
 
     #[test]
     fn trash_round_trip_with_isolated_home() {

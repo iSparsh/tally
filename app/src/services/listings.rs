@@ -43,7 +43,7 @@ pub fn resolve(location: Location, browse_archives: bool) -> (Location, Option<P
     if !path.is_file() {
         return (location, None);
     }
-    if browse_archives && archive::format_for(path).is_some() {
+    if browse_archives && archive::recognise(path).is_some() {
         let archive = ArchiveLocation {
             source: path.clone(),
             inner: Vec::new(),

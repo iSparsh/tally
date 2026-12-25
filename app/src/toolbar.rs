@@ -243,13 +243,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             .max_height(260.0)
             .items(items)
             .active(s.location_highlight)
-            .on_choose(|s: &mut Ui, id, _| {
+            .on_choose(|s: &mut Ui, id, tx| {
                 if let Some(edit) = &mut s.location_edit {
-                    edit.text = id.trim_end_matches('/').to_string();
-                    edit.text.push('/');
-                    edit.anchor = edit.text.len();
-                    edit.focus = edit.text.len();
+                    edit.text = id.to_string();
                 }
+                commit_location(s, tx)
             })
             .build(k, layer);
     }
