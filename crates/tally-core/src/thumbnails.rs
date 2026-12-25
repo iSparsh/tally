@@ -860,6 +860,9 @@ pub fn media_info(path: &Path) -> MediaInfo {
         mime: mime.clone(),
         ..MediaInfo::default()
     };
+    if !fs::metadata(path).is_ok_and(|found| found.is_file()) {
+        return info;
+    }
     if mime.starts_with("image/") {
         if let Ok((w, h)) = worker::image_size(path) {
             info.width = Some(w);
