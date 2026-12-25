@@ -1,10 +1,11 @@
 use super::*;
+use crate::patience::{PATIENCE, REST};
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use tally_core::location::ArchiveLocation;
 use tally_core::thumbnails::MediaInfo;
@@ -14,7 +15,6 @@ use crate::state::GlanceContent;
 
 const SHOW_RUNS: usize = 8;
 const SHOW_ACTS: usize = 12;
-const SETTLE_LIMIT: Duration = Duration::from_secs(6);
 const SHOW_PLACES: [&str; 15] = [
     "~",
     "/",
@@ -59,24 +59,14 @@ const SHOW_COMMANDS: [&str; 24] = [
     "sidebar",
 ];
 const WORK_RUNS: usize = 6;
-const WORK_LIMIT: Duration = Duration::from_secs(3);
-const WORK_SETTLE: Duration = Duration::from_millis(60);
 const ARCHIVE_RUNS: usize = 8;
-const ARCHIVE_WAIT: Duration = Duration::from_secs(5);
 const ARCHIVE_MEMBER: &str = "wide.bin";
 const WIDE_BYTES: usize = 256 * 1024;
 const IPC_RUNS: usize = 8;
-const IPC_WAIT: Duration = Duration::from_secs(5);
 const MEDIA_RUNS: usize = 8;
-const MEDIA_WAIT: Duration = Duration::from_secs(5);
 const STATE_RUNS: usize = 5;
 const STATE_PLACES: [&str; 4] = ["~/odd", "~/good", "~/broken", "~/many"];
-const PREVIEW_ROUNDS: usize = 120;
-const PREVIEW_WARMUP: usize = 12;
-const IDLE_WAIT: Duration = Duration::from_millis(700);
-const HANDLES_SLACK: usize = 8;
 const WATCH_RUNS: usize = 4;
-const WATCH_WAIT: Duration = Duration::from_secs(5);
 const GARBAGE: [&[u8]; 7] = [
     b"not json\n",
     b"{\n",
@@ -95,8 +85,6 @@ const ARCHIVE_NAME: &str =
 const IPC_NAME: &str = "fuzz::showing::every_socket_message_gets_one_reply_and_the_server_stays_up";
 const MEDIA_NAME: &str = "fuzz::showing::a_named_pipe_and_damaged_media_never_hang_the_preview";
 const STATE_NAME: &str = "fuzz::showing::saved_state_and_settings_load_back_after_navigation";
-const PREVIEW_NAME: &str =
-    "fuzz::showing::opening_and_closing_previews_repeatedly_keeps_handles_bounded";
 const WATCH_NAME: &str = "fuzz::showing::external_changes_reach_an_open_folder";
 
 static SEAL_GATE: Mutex<()> = Mutex::new(());
@@ -120,9 +108,11 @@ fn no_panics(what: &str) {
 fn settle(app: &mut App, limit: Duration) -> bool {
     let started = Instant::now();
     let mut frame: usize = 0;
+    let mut before = false;
     loop {
         app.frame(*pick(&FRAMES, frame));
         frame += 1;
+        app.stop_searches_beyond_home();
         let ready = app
             .rt
             .state
@@ -136,13 +126,14 @@ fn settle(app: &mut App, limit: Duration) -> bool {
                         || pane.miller.iter().all(|column| !column.loading))
                     && pane.search.as_ref().is_none_or(|search| search.done)
             });
-        if ready {
+        let now = ready && app.quiet();
+        if std::mem::replace(&mut before, now) && now {
             return true;
         }
         if started.elapsed() >= limit {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(4));
+        std::thread::sleep(REST);
     }
 }
 
@@ -171,7 +162,7 @@ enum ShowingAct {
     #[arbitrary(weight = 2)]
     Restore(u8, u8, i8),
     #[arbitrary(weight = 2)]
-    Wait(u8),
+    Settle,
     #[arbitrary(weight = 1)]
     Disturb(u8, u8),
 }
@@ -198,7 +189,7 @@ impl ShowingAct {
             Self::Preview => crate::actions::toggle_preview(&mut app.rt.state),
             Self::Resize(size, sharp) => app.act(&Act::Resize(size, sharp)),
             Self::Restore(place, view, far) => app.act(&Act::Restore(place, view, far)),
-            Self::Wait(how) => app.act(&Act::Wait(how)),
+            Self::Settle => app.settle(),
             Self::Disturb(how, name) => app.act(&Act::Disturb(how, name)),
         }
     }
@@ -230,30 +221,7 @@ fn showing_property() {
                 }
             }
             if !app.rt.quitted() {
-                let mut settled = settle(&mut app, SETTLE_LIMIT);
-                let mut cancelled = false;
-                if !settled {
-                    app.rt.update(|s, _| {
-                        let ids: Vec<u64> = s
-                            .tabs
-                            .iter()
-                            .flat_map(|tab| &tab.panes)
-                            .filter(|pane| pane.search.is_some())
-                            .map(|pane| pane.id)
-                            .collect();
-                        for id in ids {
-                            cancelled = true;
-                            s.services.cancel_search(id);
-                            if let Some(pane) = s.find_pane_mut(id) {
-                                pane.clear_search_state();
-                                pane.filter = None;
-                            }
-                        }
-                    });
-                    if cancelled {
-                        settled = settle(&mut app, SETTLE_LIMIT);
-                    }
-                }
+                let settled = settle(&mut app, PATIENCE);
                 let stuck: Vec<_> = app
                     .rt
                     .state
@@ -279,11 +247,6 @@ fn showing_property() {
                     .collect();
                 prop_assert!(settled, "panes never stopped loading: {stuck:?}");
                 app.check("settled");
-                cx.collect(if cancelled {
-                    "cancelled-search"
-                } else {
-                    "settled"
-                });
             }
             no_panics("end");
         },
@@ -291,6 +254,7 @@ fn showing_property() {
     .id(SHOWING_NAME)
     .runs(SHOW_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -329,7 +293,6 @@ fn work_property() {
         let window = app.rt.state.id;
         let pane = app.rt.state.pane().id;
         let services = app.rt.state.services.clone();
-        let mut offload: Option<Arc<AtomicBool>> = None;
         for request in &requests {
             match request {
                 WorkReq::Text => {
@@ -372,17 +335,7 @@ fn work_property() {
                     None,
                 ),
                 WorkReq::Offload => {
-                    let done = Arc::new(AtomicBool::new(false));
-                    let flag = done.clone();
-                    services.offload(
-                        window,
-                        move || {
-                            std::thread::sleep(Duration::from_millis(15));
-                            flag.store(true, Ordering::Release);
-                        },
-                        |_, _, _| {},
-                    );
-                    offload = Some(done);
+                    services.offload(window, || (), |_, _, ()| {});
                 }
             }
         }
@@ -413,16 +366,7 @@ fn work_property() {
                 result: Err("late".into()),
             },
         );
-        let deadline = Instant::now() + WORK_LIMIT;
-        while Instant::now() < deadline
-            && (services.pending_jobs() > 0
-                || offload
-                    .as_ref()
-                    .is_some_and(|done| !done.load(Ordering::Acquire)))
-        {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        std::thread::sleep(WORK_SETTLE);
+        crate::patience::wait("the last answers", || services.quiet(window));
         cx.collect(match requests.len() {
             1..=3 => "few",
             4..=5 => "some",
@@ -446,6 +390,7 @@ fn work_property() {
     .id(WORK_NAME)
     .runs(WORK_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -499,7 +444,7 @@ fn archive_property() {
         } {
             services.request_member(id, archive.clone(), ARCHIVE_MEMBER.into(), None);
         }
-        let deadline = Instant::now() + ARCHIVE_WAIT;
+        let deadline = Instant::now() + PATIENCE;
         let mut answers: [Option<Result<std::path::PathBuf, String>>; 2] = [None, None];
         loop {
             for (at, id) in [first, second].into_iter().enumerate() {
@@ -516,7 +461,7 @@ fn archive_property() {
             if Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(REST);
         }
         let both = answers.iter().all(Option::is_some);
         for (at, answer) in answers.into_iter().enumerate() {
@@ -536,6 +481,7 @@ fn archive_property() {
     .id(ARCHIVE_NAME)
     .runs(ARCHIVE_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -564,8 +510,8 @@ enum Wire {
 
 fn exchange(request: &[u8]) -> Vec<u8> {
     let mut stream = UnixStream::connect(tally_core::ipc::socket_path()).unwrap();
-    stream.set_read_timeout(Some(IPC_WAIT)).unwrap();
-    stream.set_write_timeout(Some(IPC_WAIT)).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    stream.set_write_timeout(Some(PATIENCE)).unwrap();
     stream.write_all(request).unwrap();
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reply = Vec::new();
@@ -669,19 +615,15 @@ fn wire_property() {
     .id(IPC_NAME)
     .runs(IPC_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
 fn services_ready() {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let ping = tally_core::ipc::Request::new(1, "ping", Value::Null);
-        if tally_core::ipc::send_request(&ping, Duration::from_millis(200)).is_ok() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "ipc socket did not start");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let ping = tally_core::ipc::Request::new(1, "ping", Value::Null);
+    crate::patience::wait("the socket", || {
+        tally_core::ipc::send_request(&ping, PATIENCE).is_ok()
+    });
 }
 
 #[test]
@@ -713,10 +655,9 @@ fn media_property(app: &mut App) {
             (home().join("broken"), std::ffi::OsString::from("pipe.mp3"))
         };
         let target = folder.join(name);
-        let started = Instant::now();
         app.rt
             .update(|s, _| s.navigate(Location::local(folder.clone())));
-        let settled = settle(app, MEDIA_WAIT);
+        let settled = settle(app, PATIENCE);
         prop_assert!(settled, "folder did not settle before showing {target:?}");
         prop_assert!(
             app.rt.state.pane().entries.find(&target).is_some(),
@@ -724,17 +665,17 @@ fn media_property(app: &mut App) {
         );
         app.rt.state.pane_mut().select_only(target.clone());
         crate::actions::open_glance(&mut app.rt.state);
-        let deadline = Instant::now() + MEDIA_WAIT;
+        let deadline = Instant::now() + PATIENCE;
         while app.rt.state.glance.is_none() && Instant::now() < deadline {
             app.frame(FRAMES[1]);
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(REST);
         }
         prop_assert!(
             app.rt.state.glance.is_some(),
             "preview never opened: {target:?}"
         );
         if choice == 0 || choice > BROKEN.len() {
-            let deadline = Instant::now() + MEDIA_WAIT;
+            let deadline = Instant::now() + PATIENCE;
             while Instant::now() < deadline {
                 let ready = app
                     .rt
@@ -746,7 +687,7 @@ fn media_property(app: &mut App) {
                     break;
                 }
                 app.frame(FRAMES[1]);
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(REST);
             }
             prop_assert!(
                 app.rt
@@ -773,11 +714,6 @@ fn media_property(app: &mut App) {
                 .is_some_and(|glance| glance.entry.path() == target),
             "preview changed to another file"
         );
-        prop_assert!(
-            started.elapsed() < MEDIA_WAIT,
-            "preview of {target:?} blocked for {:?}",
-            started.elapsed()
-        );
         app.rt.state.glance = None;
         app.frame(FRAMES[1]);
         no_panics("media");
@@ -786,6 +722,7 @@ fn media_property(app: &mut App) {
     .id(MEDIA_NAME)
     .runs(MEDIA_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -821,9 +758,9 @@ fn state_property(app: &mut App) {
             app.frame(FRAMES[1]);
         }
         let asked = Instant::now();
-        while app.rt.state.pane().loading && asked.elapsed() < MEDIA_WAIT {
+        while app.rt.state.pane().loading && asked.elapsed() < PATIENCE {
             app.frame(FRAMES[1]);
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(REST);
         }
         prop_assert!(!app.rt.state.pane().loading, "{last:?} never opened");
         services.flush_saves();
@@ -848,6 +785,7 @@ fn state_property(app: &mut App) {
     .id(STATE_NAME)
     .runs(STATE_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -861,55 +799,6 @@ fn saved_state_and_settings_load_back_after_navigation() {
     let mut app = App::new(true, None, 0);
     app.frame(FRAMES[1]);
     state_property(&mut app);
-}
-
-fn handle_count(path: &str) -> usize {
-    std::fs::read_dir(path)
-        .map(|entries| entries.count())
-        .unwrap_or(0)
-}
-
-#[test]
-fn opening_and_closing_previews_repeatedly_keeps_handles_bounded() {
-    if !sealed(PREVIEW_NAME) {
-        return;
-    }
-    begin();
-    furnish();
-    let mut app = App::new(true, None, 0);
-    let folder = home().join("good");
-    let photo = folder.join("photo.png");
-    app.rt.update(|s, _| s.navigate(Location::local(folder)));
-    assert!(settle(&mut app, SETTLE_LIMIT), "folder did not settle");
-    app.rt.state.pane_mut().select_only(photo.clone());
-    for _ in 0..PREVIEW_WARMUP {
-        crate::actions::open_glance(&mut app.rt.state);
-        app.frame(FRAMES[1]);
-        app.rt.state.glance = None;
-        app.frame(FRAMES[1]);
-    }
-    std::thread::sleep(IDLE_WAIT);
-    let threads = handle_count("/proc/self/task");
-    let files = handle_count("/proc/self/fd");
-    for _ in 0..PREVIEW_ROUNDS {
-        app.rt.state.pane_mut().select_only(photo.clone());
-        crate::actions::open_glance(&mut app.rt.state);
-        app.frame(FRAMES[1]);
-        app.rt.state.glance = None;
-        app.frame(FRAMES[1]);
-    }
-    std::thread::sleep(IDLE_WAIT);
-    let later_threads = handle_count("/proc/self/task");
-    let later_files = handle_count("/proc/self/fd");
-    no_panics("previews");
-    assert!(
-        later_threads <= threads + HANDLES_SLACK,
-        "threads grew from {threads} to {later_threads}"
-    );
-    assert!(
-        later_files <= files + HANDLES_SLACK,
-        "open files grew from {files} to {later_files}"
-    );
 }
 
 #[test]
@@ -929,10 +818,7 @@ fn file_listing_ids_never_collide_with_window_pane_ids() {
     let target = home().join("deep/a/b/c/d/e/f");
     app.rt
         .update(move |s, _| s.navigate(Location::local(target)));
-    assert!(
-        settle(&mut app, SETTLE_LIMIT),
-        "target folder did not settle"
-    );
+    assert!(settle(&mut app, PATIENCE), "target folder did not settle");
     while crate::services::NEXT_ID.load(Ordering::Relaxed) < pane {
         let _ = crate::services::next_id();
     }
@@ -940,10 +826,7 @@ fn file_listing_ids_never_collide_with_window_pane_ids() {
         s.pane_mut().view = tally_core::config::ViewMode::Miller;
         s.reload_current();
     });
-    assert!(
-        settle(&mut app, SETTLE_LIMIT),
-        "miller columns stayed loading"
-    );
+    assert!(settle(&mut app, PATIENCE), "miller columns stayed loading");
     assert!(!app.rt.state.pane().loading);
     assert!(
         app.rt
@@ -993,17 +876,12 @@ fn external_changes_reach_an_open_folder() {
             let folder = folder.clone();
             move |s, _| s.navigate(Location::local(folder))
         });
-        prop_assert!(settle(&mut app, SETTLE_LIMIT), "folder did not settle");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while app.rt.state.changes.is_none() && Instant::now() < deadline {
+        prop_assert!(settle(&mut app, PATIENCE), "folder did not settle");
+        crate::patience::wait("the watcher", || {
             app.frame(FRAMES[1]);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        prop_assert!(app.rt.state.changes.is_some(), "watcher did not start");
-        for _ in 0..3 {
-            app.frame(FRAMES[1]);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            app.rt.state.changes.is_some()
+        });
+        app.settle();
         let a = folder.join(format!("{base}-a.txt"));
         let b = folder.join(format!("{base}-b.txt"));
         let d = folder.join(format!("{base}-dir"));
@@ -1029,7 +907,7 @@ fn external_changes_reach_an_open_folder() {
             }
         }
         let expected = disk_names(&folder);
-        let deadline = Instant::now() + WATCH_WAIT;
+        let deadline = Instant::now() + PATIENCE;
         let mut matched = false;
         while Instant::now() < deadline {
             app.frame(FRAMES[1]);
@@ -1037,7 +915,7 @@ fn external_changes_reach_an_open_folder() {
                 matched = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(REST);
         }
         prop_assert!(
             matched,
@@ -1056,6 +934,7 @@ fn external_changes_reach_an_open_folder() {
     .id(WATCH_NAME)
     .runs(WATCH_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 

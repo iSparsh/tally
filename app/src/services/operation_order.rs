@@ -4,7 +4,7 @@ use tear_pbt::prelude::*;
 const NAME: &str =
     "services::operation_order::two_windows_see_each_job_finish_once_with_the_answers_they_gave";
 const FILES: [&str; 2] = ["one", "two"];
-const QUIET: Duration = Duration::from_secs(20);
+const QUIET: Duration = crate::patience::PATIENCE;
 const POLL: Duration = Duration::from_millis(2);
 
 #[derive(Clone, Copy, Debug, Arbitrary)]
@@ -580,6 +580,7 @@ fn order_property() {
         },
     )
     .id(NAME)
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 

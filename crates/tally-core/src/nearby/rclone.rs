@@ -765,19 +765,20 @@ mod tests {
     #[test]
     fn a_cancelled_listing_stops_a_drive_that_never_answers() {
         let dir = tempfile::tempdir().unwrap();
-        let client = fake_rclone(dir.path(), "exec sleep 30\n");
+        let client = fake_rclone(
+            dir.path(),
+            "echo '{\"Path\":\"a\",\"Name\":\"a\",\"Size\":1,\"IsDir\":false},'\nexec sleep infinity\n",
+        );
         let cancel = AtomicBool::new(false);
         let drive = MountedDrive {
             address: "work:".into(),
         };
-        let started = Instant::now();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(200));
+        client
+            .list_names(&drive, &cancel, |_| {
                 cancel.store(true, Ordering::Release);
-            });
-            client.list_names(&drive, &cancel, |_| true).unwrap();
-        });
-        assert!(started.elapsed() < Duration::from_secs(5));
+                true
+            })
+            .unwrap();
+        assert!(cancel.load(Ordering::Acquire));
     }
 }

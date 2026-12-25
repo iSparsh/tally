@@ -1,7 +1,6 @@
 use std::path::Path;
-use std::time::{Duration, Instant};
 
-use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime, Tx};
+use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
 use tally_core::Location;
 use tally_core::config::TypingMode;
 use tally_core::search::{SearchControl, SearchEvent};
@@ -69,16 +68,6 @@ fn isolated(test: impl FnOnce(&Path)) {
     );
 }
 
-fn poll(s: &mut Ui, _: f64, tx: &mut Tx) -> bool {
-    let mut sizes = std::collections::HashMap::new();
-    let events = s.services.drain(s.id);
-    let changed = !events.is_empty();
-    for event in events {
-        super::handle_event(s, event, tx, &mut sizes);
-    }
-    crate::keys::settle_focus(s, tx) || changed
-}
-
 struct Browser {
     rt: Runtime<Ui>,
 }
@@ -90,7 +79,7 @@ impl Browser {
         ui.last_frame_size = ui.window_size;
         let mut rt = Runtime::new(ui, crate::view::view, SIZE, Env::new(dark, 1.0));
         rt.on_key = Some(crate::keys::on_key);
-        rt.poll = Some(poll);
+        rt.poll = Some(super::poll);
         let mut browser = Self { rt };
         browser.wait(|s| !s.pane().loading);
         browser
@@ -101,15 +90,12 @@ impl Browser {
     }
 
     fn wait(&mut self, mut ready: impl FnMut(&Ui) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        let mut seen = false;
+        crate::patience::wait_shown("the search", || {
             self.frame();
-            if ready(&self.rt.state) {
-                return;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for search UI");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            seen |= ready(&self.rt.state);
+            seen && self.rt.state.services.quiet(self.rt.state.id)
+        });
     }
 
     fn key(&mut self, key: Key) {
@@ -411,7 +397,7 @@ fn late_palette_batch_done_and_failed_are_ignored_across_reopen() {
                 .filter(|k| k.starts_with("palette-file-") || k == "palette-searching")
                 .collect();
         assert_eq!(keys, ["palette-searching"]);
-        b.rt.poll = Some(poll);
+        b.rt.poll = Some(super::poll);
         b.wait(|s| s.palette.as_ref().unwrap().files_done);
         assert!(
             b.rt.state

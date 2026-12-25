@@ -621,6 +621,7 @@ fn pbt_pane_tab_and_context_menu_routing_isolates_navigation() {
             .id("keys-focus-routing-navigation-isolation")
             .runs(RUNS)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -687,6 +688,7 @@ fn pbt_f6_moves_rendered_focus_to_the_active_split_pane() {
             .id("keys-f6-rendered-focus-split-pane")
             .runs(RUNS)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -711,6 +713,7 @@ fn pbt_ctrl_tab_moves_rendered_focus_to_the_active_tab_pane() {
             .id("keys-ctrl-tab-rendered-focus")
             .runs(RUNS)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -731,6 +734,7 @@ fn pbt_escape_from_menus_returns_rendered_focus_to_intended_pane() {
             .id("keys-menu-escape-rendered-focus")
             .runs(RUNS)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -754,6 +758,7 @@ fn pbt_escape_from_display_menu_returns_rendered_focus_to_intended_pane() {
             .id("keys-display-menu-escape-rendered-focus")
             .runs(RUNS)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );

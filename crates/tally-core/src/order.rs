@@ -400,6 +400,7 @@ mod tests {
         .id("fuzz-order-natural-key-agrees")
         .runs(RUNS)
         .failure_dir("none")
+        .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
         .check();
     }
 

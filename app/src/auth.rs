@@ -471,6 +471,7 @@ fn authority_key(uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patience::PATIENCE;
 
     fn password_request(user: &str, flags: prompt::Flags) -> Request {
         Request::Password(prompt::Password {
@@ -601,13 +602,13 @@ mod tests {
             ask_in(
                 request,
                 &worker_cancel,
-                Duration::from_secs(2),
+                PATIENCE,
                 7701,
                 move |window, id| send.send((window, id)).unwrap(),
                 |_, _| {},
             )
         });
-        let (window, id) = receive.recv_timeout(Duration::from_secs(1)).unwrap();
+        let (window, id) = receive.recv().unwrap();
         assert_eq!(window, 7701);
         let mut form = take(id).unwrap();
         form.domain.replace_text("WORKGROUP");
@@ -626,13 +627,13 @@ mod tests {
             ask_in(
                 request,
                 &Cancel::default(),
-                Duration::from_secs(5),
+                PATIENCE,
                 7702,
                 move |window, id| send.send((window, id)).unwrap(),
                 |_, _| {},
             )
         });
-        let (_, id) = receive.recv_timeout(Duration::from_secs(1)).unwrap();
+        let (_, id) = receive.recv().unwrap();
         assert!(take(id).is_some());
         release_window(7702);
         assert!(matches!(worker.join().unwrap(), Reply::Cancel));
@@ -641,7 +642,7 @@ mod tests {
         let reply = ask_in(
             request,
             &Cancel::default(),
-            Duration::from_millis(40),
+            Duration::ZERO,
             7703,
             |_, _| {},
             |_, _| {},
@@ -657,13 +658,13 @@ mod tests {
             ask_in(
                 request,
                 &Cancel::default(),
-                Duration::from_secs(5),
+                PATIENCE,
                 7901,
                 move |window, id| send.send((window, id)).unwrap(),
                 |_, _| {},
             )
         });
-        let (_, id) = receive.recv_timeout(Duration::from_secs(1)).unwrap();
+        let (_, id) = receive.recv().unwrap();
         assert!(take(id).is_some());
         reconcile(7901, Some(id));
         reconcile(7901, None);
@@ -684,13 +685,13 @@ mod tests {
             ask_in(
                 request,
                 &Cancel::default(),
-                Duration::from_secs(10),
+                PATIENCE,
                 window,
                 move |_, id| send.send(id).unwrap(),
                 |_, _| {},
             )
         });
-        let id = receive.recv_timeout(Duration::from_secs(1)).unwrap();
+        let id = receive.recv().unwrap();
         let form = take(id).unwrap();
         f.set(|s| s.dialog = Some(Dialog::RemoteAuth { id, form }));
         let open = |s: &Ui| matches!(s.dialog, Some(Dialog::RemoteAuth { .. }));

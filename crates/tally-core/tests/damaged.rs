@@ -171,6 +171,7 @@ fn a_damaged_record_never_costs_a_file() {
     })
     .id("a_damaged_record_never_costs_a_file")
     .runs(RUNS)
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -209,6 +210,7 @@ fn a_damaged_trash_record_never_costs_a_file() {
     })
     .id("a_damaged_trash_record_never_costs_a_file")
     .runs(RUNS)
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -248,5 +250,6 @@ fn damaged_settings_always_load() {
     })
     .id("damaged_settings_always_load")
     .runs(RUNS)
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }

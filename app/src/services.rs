@@ -1,4 +1,5 @@
 pub mod awake;
+mod busy;
 mod jobs;
 pub mod listings;
 pub mod nearby;
@@ -16,6 +17,7 @@ pub use listings::{ListRequest, Reply, resolve};
 pub use remembered::{DEVICE, FREE_SPACE, IS_FOLDER, WRITABLE};
 pub use removal::Removal;
 
+use busy::Busy;
 use removal::{Reach, Removals, Work};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -401,7 +403,7 @@ pub struct Services {
     dirty: Mutex<HashSet<u64>>,
     images: OnceLock<rune::ImageCache>,
     frecency: OnceLock<SharedFrecency>,
-    jobs: Sender<Job>,
+    jobs: Sender<(Busy, Job)>,
     operations: Sender<Work>,
     joined: Mutex<HashSet<String>>,
     finding: Mutex<()>,
@@ -409,7 +411,7 @@ pub struct Services {
     readers: readers::Readers,
     thumb_pending: Mutex<HashSet<(u64, PathBuf, bool)>>,
 
-    sizes: Sender<SizeJob>,
+    sizes: Sender<(Busy, SizeJob)>,
     size_pending: Mutex<HashSet<(u64, PathBuf)>>,
     visits: Mutex<HashMap<u64, Visit>>,
     newest: newest::Newest,
@@ -754,8 +756,8 @@ impl Services {
         let state = State::load();
         let (saver, saves) = saver::Saver::new();
         let (refresh, requests) = crossbeam_channel::bounded(1);
-        let (jobs, receive) = unbounded::<Job>();
-        let (sizes, size_jobs) = unbounded::<SizeJob>();
+        let (jobs, receive) = unbounded::<(Busy, Job)>();
+        let (sizes, size_jobs) = unbounded::<(Busy, SizeJob)>();
         let (operations, submitted) = unbounded::<Work>();
         let (recorded, operation_rx) = unbounded::<Work>();
         let count = if config.advanced.listing_workers > 0 {
@@ -821,7 +823,8 @@ impl Services {
             std::thread::Builder::new()
                 .name("tally-files".into())
                 .spawn(move || {
-                    while let Ok(job) = rx.recv() {
+                    while let Ok((busy, job)) = rx.recv() {
+                        let _busy = busy.begin();
                         let _ = guarded(|| services.run_job(job));
                     }
                 })
@@ -833,7 +836,8 @@ impl Services {
             std::thread::Builder::new()
                 .name("tally-sizes".into())
                 .spawn(move || {
-                    while let Ok(job) = rx.recv() {
+                    while let Ok((busy, job)) = rx.recv() {
+                        let _busy = busy.begin();
                         let _ = guarded(|| services.measure_folder(job));
                     }
                 })
@@ -1112,10 +1116,13 @@ impl Services {
     }
 
     #[cfg(test)]
-    pub(crate) fn pending_jobs(&self) -> usize {
-        self.thumb_pending.lock().len()
-            + self.size_pending.lock().len()
-            + self.member_pending.lock().len()
+    pub(crate) fn quiet(&self, window: u64) -> bool {
+        !Busy::is(window)
+            && self
+                .inboxes
+                .lock()
+                .get(&window)
+                .is_none_or(VecDeque::is_empty)
     }
 
     pub fn images(&self) -> &rune::ImageCache {
@@ -1209,7 +1216,9 @@ impl Services {
         then: impl FnOnce(&mut crate::state::Ui, &mut rune::Tx, T) + Send + 'static,
     ) {
         let services = self.shared();
+        let busy = Busy::on(window);
         blocking::unblock(move || {
+            let _busy = busy.begin();
             let follow: Box<Follow> = match guarded(work) {
                 Ok(done) => Box::new(move |ui, tx| then(ui, tx, done)),
                 Err(error) => Box::new(move |ui, _| {
@@ -1266,13 +1275,16 @@ impl Services {
         {
             return;
         }
-        let _ = self.jobs.send(Job::Thumb(ThumbJob {
-            window,
-            path,
-            large,
-            settings: settings.clone(),
-            stamp,
-        }));
+        let _ = self.jobs.send((
+            Busy::on(window),
+            Job::Thumb(ThumbJob {
+                window,
+                path,
+                large,
+                settings: settings.clone(),
+                stamp,
+            }),
+        ));
     }
 
     pub fn read_text(&self, path: &Path, max_bytes: usize) -> Result<TextPreview, String> {
@@ -1294,7 +1306,9 @@ impl Services {
     }
 
     pub fn request_media_info(&self, window: u64, path: PathBuf) {
-        let _ = self.jobs.send(Job::Media { window, path });
+        let _ = self
+            .jobs
+            .send((Busy::on(window), Job::Media { window, path }));
     }
 
     pub fn request_member(
@@ -1313,12 +1327,15 @@ impl Services {
         if !self.member_pending.lock().insert(key) {
             return;
         }
-        let _ = self.jobs.send(Job::Member(MemberJob {
-            window,
-            location,
-            name,
-            password,
-        }));
+        let _ = self.jobs.send((
+            Busy::on(window),
+            Job::Member(MemberJob {
+                window,
+                location,
+                name,
+                password,
+            }),
+        ));
     }
 
     pub fn request_folder_size(&self, window: u64, pane: u64, path: PathBuf, limit: u64) {
@@ -1330,13 +1347,16 @@ impl Services {
             return;
         }
         let left = self.visit(window, pane);
-        let _ = self.sizes.send(SizeJob {
-            window,
-            pane,
-            left,
-            path,
-            limit,
-        });
+        let _ = self.sizes.send((
+            Busy::on(window),
+            SizeJob {
+                window,
+                pane,
+                left,
+                path,
+                limit,
+            },
+        ));
         drop(closed);
     }
 
@@ -1393,11 +1413,14 @@ impl Services {
     }
 
     pub fn probe_folders(&self, window: u64, paths: Vec<PathBuf>, remote: HashSet<PathBuf>) {
-        let _ = self.jobs.send(Job::Folders {
-            window,
-            paths,
-            remote,
-        });
+        let _ = self.jobs.send((
+            Busy::on(window),
+            Job::Folders {
+                window,
+                paths,
+                remote,
+            },
+        ));
     }
 
     pub fn start_search(
@@ -1418,9 +1441,11 @@ impl Services {
         self.searches.lock().insert(pane, (window, control.clone()));
         let services = self.shared();
         let cancel = control.cancel.clone();
+        let busy = Busy::on(window);
         std::thread::Builder::new()
             .name("tally-search".into())
             .spawn(move || {
+                let _busy = busy.begin();
                 let stop = cancel.clone();
                 let run = services.clone();
                 let failed = catch_unwind(AssertUnwindSafe(move || {
@@ -1729,9 +1754,11 @@ impl Services {
         }
         let services = self.shared();
         let cancel = control.cancel.clone();
+        let busy = Busy::on(window);
         std::thread::Builder::new()
             .name("tally-palette-search".into())
             .spawn(move || {
+                let _busy = busy.begin();
                 let stop = cancel.clone();
                 let run = services.clone();
                 let failed = catch_unwind(AssertUnwindSafe(move || {
@@ -2830,21 +2857,18 @@ mod tests {
             },
         );
         let wait = |window: u64, done: bool| {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                let found = services.drain(window).into_iter().find(|e| match e {
+            let mut found = None;
+            crate::patience::wait("the job", || {
+                found = services.drain(window).into_iter().find(|e| match e {
                     Event::Op { id: job, event } if *job == id => {
                         matches!(event, OpEvent::Done { .. }) == done
                             && (done || matches!(event, OpEvent::Conflict { .. }))
                     }
                     _ => false,
                 });
-                if let Some(event) = found {
-                    return event;
-                }
-                assert!(Instant::now() < deadline, "timed out");
-                std::thread::sleep(Duration::from_millis(10));
-            }
+                found.is_some()
+            });
+            found.unwrap()
         };
         let conflict = wait(closed, false);
 
@@ -2937,58 +2961,61 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_job_is_cancelled_while_the_one_ahead_is_paused() {
+    fn a_queued_job_is_cancelled_while_the_one_ahead_waits() {
         crate::isolated_test::run(
-            "services::tests::a_queued_job_is_cancelled_while_the_one_ahead_is_paused",
+            "services::tests::a_queued_job_is_cancelled_while_the_one_ahead_waits",
             || {
                 let dir = tempfile::tempdir().unwrap();
                 let (from, to) = (dir.path().join("from"), dir.path().join("to"));
                 std::fs::create_dir_all(&from).unwrap();
                 std::fs::create_dir_all(&to).unwrap();
-                std::fs::write(from.join("a"), "a").unwrap();
-                std::fs::write(from.join("b"), "b").unwrap();
+                for name in ["a", "b"] {
+                    std::fs::write(from.join(name), name).unwrap();
+                }
+                std::fs::write(to.join("a"), "kept").unwrap();
                 let ui = crate::state::Ui::new(None, None);
                 let services = ui.services.clone();
                 let copy = |name: &str| Operation::Copy {
                     paths: vec![from.join(name)],
                     dest: to.clone(),
                 };
+                let mut seen = Vec::new();
+                let mut until = |done: &dyn Fn(u64, &OpEvent) -> bool| {
+                    crate::patience::wait("the job", || {
+                        seen.extend(services.drain(ui.id).into_iter().filter_map(
+                            |event| match event {
+                                Event::Op { id, event } => Some((id, event)),
+                                _ => None,
+                            },
+                        ));
+                        seen.iter().any(|(id, event)| done(*id, event))
+                    });
+                };
                 let ahead = services.submit_operation(ui.id, copy("a"));
-                services.pause_operation(ahead, true);
+                until(&|id, event| id == ahead && matches!(event, OpEvent::Conflict { .. }));
                 let queued = services.submit_operation(ui.id, copy("b"));
                 services.cancel_operation(queued);
-                let ended = |id: u64| {
-                    let limit = Instant::now() + Duration::from_secs(10);
-                    let mut reports = Vec::new();
-                    while Instant::now() < limit && reports.is_empty() {
-                        for event in services.drain(ui.id) {
-                            if let Event::Op {
-                                id: job,
-                                event: OpEvent::Done { report },
-                            } = event
-                                && job == id
-                            {
-                                reports.push(report);
-                            }
-                        }
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    reports
-                };
-                let reports = ended(queued);
-                assert!(reports[0].cancelled);
-                services.pause_operation(ahead, false);
-                let limit = Instant::now() + Duration::from_secs(10);
-                while services.working() && Instant::now() < limit {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                assert!(!services.working());
-                assert!(to.join("a").exists());
-                assert!(!to.join("b").exists());
-                let again = services.drain(ui.id).into_iter().any(|event| {
-                    matches!(event, Event::Op { id, event: OpEvent::Done { .. } } if id == queued)
+                until(&|id, event| {
+                    id == queued && matches!(event, OpEvent::Done { report } if report.cancelled)
                 });
-                assert!(!again, "the cancelled job reported twice");
+                services.cancel_operation(ahead);
+                until(&|id, event| id == ahead && matches!(event, OpEvent::Done { .. }));
+                crate::patience::wait("the queue", || !services.working());
+                assert!(!to.join("b").exists());
+                assert_eq!(std::fs::read(to.join("a")).unwrap(), b"kept");
+                seen.extend(
+                    services
+                        .drain(ui.id)
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            Event::Op { id, event } => Some((id, event)),
+                            _ => None,
+                        }),
+                );
+                let ends = seen
+                    .iter()
+                    .filter(|(id, event)| *id == queued && matches!(event, OpEvent::Done { .. }));
+                assert_eq!(ends.count(), 1);
             },
         );
     }

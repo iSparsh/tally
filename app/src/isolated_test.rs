@@ -1,5 +1,6 @@
 const ISOLATED: &str = "TALLY_ISOLATED_TEST";
-const FORWARDED: [&str; 8] = [
+const FORWARDED: [&str; 9] = [
+    "TALLY_TEST_LAG",
     "PBT_REPLAY",
     "PBT_SEED",
     "PBT_MAX_RUNS",

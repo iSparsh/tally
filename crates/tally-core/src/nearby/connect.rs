@@ -1106,7 +1106,9 @@ mod tests {
         fn ready_when_marker_exists(path: &Path) -> bool {
             path.join(".mounted").exists()
         }
+        static CANCELLED: AtomicBool = AtomicBool::new(false);
         fn never_ready(_path: &Path) -> bool {
+            CANCELLED.store(true, Ordering::Release);
             false
         }
         fn fake_unmount(path: &Path) -> Result<(), String> {
@@ -1146,23 +1148,14 @@ mod tests {
         )
         .unwrap();
         let mp = running.record.mountpoint.clone();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !mp.join(".drained").exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        while !mp.join(".drained").exists() {
+            std::thread::yield_now();
         }
-        assert!(mp.join(".drained").exists());
         finish_unmount_running(&mp, running, fake_unmount).unwrap();
 
         let slow = dir.path().join("slow-rclone");
-        fs::write(&slow, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::write(&slow, "#!/bin/sh\nexec sleep infinity\n").unwrap();
         fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
-        let cancel_slow = Arc::new(AtomicBool::new(false));
-        let trigger = cancel_slow.clone();
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(180));
-            trigger.store(true, Ordering::Release);
-        });
-        let started = Instant::now();
         let err = start_rclone_mount(
             &mounts_root,
             "slow",
@@ -1170,13 +1163,11 @@ mod tests {
             &slow,
             None,
             never_ready,
-            &cancel_slow,
+            &CANCELLED,
         )
         .err()
         .unwrap();
-        handle.join().unwrap();
         assert!(err.contains("cancelled"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

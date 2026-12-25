@@ -41,6 +41,8 @@ mod operations_ui;
 #[path = "../../crates/tally-core/tests/own_home/mod.rs"]
 mod own_home;
 mod palette;
+#[cfg(test)]
+mod patience;
 mod plugins;
 mod portal;
 mod preview;

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use regex::Regex;
 use rune::{Key, KeyEvent, Mods, Runtime};
@@ -18,7 +18,6 @@ use super::{Act, App, FRAMES, TEXTS, home, seal};
 
 const WORK: &str = "work";
 const SIZE: (f32, f32) = (1280.0, 800.0);
-const SETTLE_MS: u64 = 1200;
 const ESC_LIMIT: usize = 6;
 const MAX_NOISE: usize = 4;
 const FINDS: [&str; 12] = [
@@ -183,16 +182,13 @@ fn build_app(dark: bool, ui: Ui) -> App {
     app
 }
 
-fn wait_for(app: &mut App, what: &str, ms: u64, mut done: impl FnMut(&App) -> bool) {
-    let deadline = Instant::now() + Duration::from_millis(ms);
-    loop {
+fn wait_for(app: &mut App, what: &str, mut done: impl FnMut(&App) -> bool) {
+    let mut seen = false;
+    crate::patience::wait_shown(what, || {
         app.tick(FRAMES[1]);
-        if done(app) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+        seen |= done(app);
+        seen && app.quiet()
+    });
     app.tick(FRAMES[1]);
 }
 
@@ -209,7 +205,7 @@ fn focus_pane(app: &mut App) {
 fn window_app(dark: bool) -> App {
     let ui = Ui::new(Some(Location::local(work())), None);
     let mut app = build_app(dark, ui);
-    wait_for(&mut app, "the work folder", SETTLE_MS, |app| {
+    wait_for(&mut app, "the work folder", |app| {
         let pane = app.rt.state.pane();
         !app.rt.state.places.is_empty()
             && !pane.loading
@@ -663,7 +659,7 @@ fn open_kind_sequence(cx: &mut PropCx<'_>, dark: bool, kind: OpenKind, noise: Ve
     let before_config = config_text();
     let pane = pane_focus_key(app.rt.state.pane().id);
     open_kind(&mut app, kind);
-    wait_for(&mut app, "dialog", SETTLE_MS, |app| opened_kind(app, kind));
+    wait_for(&mut app, "dialog", |app| opened_kind(app, kind));
     prop_assert!(opened_kind(&app, kind), "{kind:?} did not open");
     assert_focus_visible(&app, &format!("{kind:?}"));
     let inline = matches!(
@@ -712,6 +708,7 @@ fn escape_cancels_dialogs_and_inputs_without_touching_files() {
             .id("asking-escape-cancels")
             .runs(6)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -806,9 +803,7 @@ fn surface_sequence(cx: &mut PropCx<'_>, dark: bool, surface: Surface, noise: Ve
     let before_config = config_text();
     let pane = pane_focus_key(app.rt.state.pane().id);
     open_surface(&mut app, surface);
-    wait_for(&mut app, "surface", SETTLE_MS, |app| {
-        surface_opened(app, surface)
-    });
+    wait_for(&mut app, "surface", |app| surface_opened(app, surface));
     prop_assert!(surface_opened(&app, surface), "{surface:?} did not open");
     assert_focus_visible(&app, surface.name());
     cx.collect(surface.name());
@@ -826,7 +821,7 @@ fn surface_sequence(cx: &mut PropCx<'_>, dark: bool, surface: Surface, noise: Ve
         "still open after {presses} escapes on {surface:?}"
     );
     if matches!(surface, Surface::Search) {
-        wait_for(&mut app, "search restore", SETTLE_MS, |app| {
+        wait_for(&mut app, "search restore", |app| {
             !app.rt.state.pane().loading
         });
     } else {
@@ -887,6 +882,7 @@ fn typed_text_and_escape_leave_files_and_settings_alone() {
             .id("asking-typed-text-isolated")
             .runs(7)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -1013,7 +1009,7 @@ fn batch_rename_sequence(
     let before_disk = snapshot(&work());
     select(&mut app, &RENAME_FILES);
     press(&mut app, Key::Function(2), Mods::default());
-    wait_for(&mut app, "batch rename", SETTLE_MS, |app| {
+    wait_for(&mut app, "batch rename", |app| {
         matches!(app.rt.state.dialog, Some(Dialog::BatchRename { .. }))
     });
     let find = FINDS[usize::from(find_at) % FINDS.len()].to_owned();
@@ -1058,7 +1054,7 @@ fn batch_rename_sequence(
     };
     prop_assert!(confirmed, "could not confirm rename");
     if expected.is_err() {
-        wait_for(&mut app, "the rename problem", SETTLE_MS, |app| {
+        wait_for(&mut app, "the rename problem", |app| {
             matches!(
                 app.rt.state.dialog,
                 Some(Dialog::BatchRename {
@@ -1084,7 +1080,7 @@ fn batch_rename_sequence(
         prop_assert!(app.rt.state.dialog.is_none());
         return;
     }
-    wait_for(&mut app, "rename dialog to close", SETTLE_MS, |app| {
+    wait_for(&mut app, "rename dialog to close", |app| {
         app.rt.state.dialog.is_none()
     });
     if expected.as_ref().is_ok_and(Vec::is_empty) {
@@ -1106,7 +1102,7 @@ fn batch_rename_sequence(
         prop_assert_eq!(snapshot(&work()), before_disk, "no-op rename changed files");
         return;
     }
-    let deadline = Instant::now() + Duration::from_millis(SETTLE_MS);
+    let deadline = Instant::now() + crate::patience::PATIENCE;
     let mut done_job = None;
     let mut error_title = None;
     loop {
@@ -1131,17 +1127,11 @@ fn batch_rename_sequence(
             error_title = Some(title);
             break;
         }
-        if Instant::now() >= deadline {
-            if let Some(job) = job {
-                prop_assert!(
-                    !job.running,
-                    "rename job never finished after {find:?} -> {replace:?}"
-                );
-                done_job = Some(job.id);
-            }
+        if job.is_none() && app.quiet() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        assert!(Instant::now() < deadline, "the job never finished");
+        std::thread::sleep(crate::patience::REST);
     }
     let after_disk = snapshot(&work());
     if let Some(id) = done_job {
@@ -1232,6 +1222,7 @@ fn batch_rename_finishes_what_it_reports() {
             .id("asking-batch-rename-disk")
             .runs(8)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -1254,7 +1245,7 @@ enum ChooserAct {
     #[arbitrary(weight = 2)]
     Wheel(u16, i8, i8),
     #[arbitrary(weight = 1)]
-    Wait(u8),
+    Settle,
 }
 
 fn apply_chooser(app: &mut App, act: &ChooserAct, at: usize) {
@@ -1266,7 +1257,7 @@ fn apply_chooser(app: &mut App, act: &ChooserAct, at: usize) {
         ChooserAct::Paste(text) => app.act(&Act::Paste(text)),
         ChooserAct::Compose(text) => app.act(&Act::Compose(text)),
         ChooserAct::Wheel(spot, dx, dy) => app.act(&Act::Wheel(spot, dx, dy)),
-        ChooserAct::Wait(how) => app.act(&Act::Wait(how)),
+        ChooserAct::Settle => app.settle(),
     }
     app.tick(*super::pick(&FRAMES, at));
     app.tick(FRAMES[1]);
@@ -1515,7 +1506,7 @@ fn chooser_sequence(
     let (reply, rx) = crossbeam_channel::unbounded();
     let ui = Ui::new_chooser(request, reply);
     let mut app = build_app(dark, ui);
-    wait_for(&mut app, "chooser listing", SETTLE_MS, |app| {
+    wait_for(&mut app, "chooser listing", |app| {
         !app.rt.state.pane().loading
     });
     cx.collect(if original.save {
@@ -1606,6 +1597,7 @@ fn chooser_answers_its_caller_exactly_once() {
             .id("asking-chooser-answers-once")
             .runs(6)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -1652,9 +1644,7 @@ fn config_roundtrips() -> bool {
 
 fn open_shortcuts(app: &mut App) {
     press(app, Key::Function(1), Mods::default());
-    wait_for(app, "settings", SETTLE_MS, |app| {
-        app.rt.state.settings.is_some()
-    });
+    wait_for(app, "settings", |app| app.rt.state.settings.is_some());
 }
 
 fn physical_key(key: &Key) -> rune::PhysicalKeyCode {
@@ -1903,6 +1893,7 @@ fn settings_keybinds_stay_unique_and_roundtrip() {
             .id("asking-settings-keybinds")
             .runs(5)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -1943,12 +1934,12 @@ fn settings_restore_defaults_shows_defaults_and_escape_cancels_recording() {
                 "shortcut recorder did not start again"
             );
             physical_press(&mut app, Key::Function(11), Mods::default());
-            wait_for(&mut app, "custom shortcut", SETTLE_MS, |_app| {
+            wait_for(&mut app, "custom shortcut", |_app| {
                 Services::global().config().keybinds.contains_key("back")
             });
             assert!(click_matching(&mut app, "button", "Restore defaults"));
             assert!(click_matching(&mut app, "button", "Restore all settings"));
-            wait_for(&mut app, "defaults", SETTLE_MS, |_app| {
+            wait_for(&mut app, "defaults", |_app| {
                 !Services::global().config().keybinds.contains_key("back")
             });
             let default_command = crate::actions::COMMANDS
@@ -1983,9 +1974,7 @@ fn main_menu_items_close_the_menu_and_search_focuses_search() {
             reset_config();
             let mut app = window_app(true);
             assert!(click_matching(&mut app, "button", "Main menu"));
-            wait_for(&mut app, "main menu", SETTLE_MS, |app| {
-                app.rt.state.menus.main_open
-            });
+            wait_for(&mut app, "main menu", |app| app.rt.state.menus.main_open);
             assert!(
                 click_matching(&mut app, "menuitem", "Search Files"),
                 "could not pick Search Files"
@@ -1999,7 +1988,7 @@ fn main_menu_items_close_the_menu_and_search_focuses_search() {
             press(&mut app, Key::Escape, Mods::default());
             assert!(!app.rt.state.search_open, "Escape did not clear search");
             assert!(click_matching(&mut app, "button", "Main menu"));
-            wait_for(&mut app, "main menu again", SETTLE_MS, |app| {
+            wait_for(&mut app, "main menu again", |app| {
                 app.rt.state.menus.main_open
             });
             assert!(
@@ -2118,7 +2107,7 @@ fn confirm_queued_conflicts(dir_first: bool, apply: bool, pick: u8) {
         1,
         "second conflict should stay queued"
     );
-    wait_for(&mut app, "second conflict dialog", SETTLE_MS, |app| {
+    wait_for(&mut app, "second conflict dialog", |app| {
         matches!(app.rt.state.dialog, Some(Dialog::Conflict { .. }))
     });
     assert!(
@@ -2219,6 +2208,7 @@ fn an_answer_reaches_only_the_question_on_screen() {
             .id("asking-questions")
             .runs(100)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -2263,9 +2253,7 @@ fn very_long_text_is_handled_in_every_field() {
                 let before_config = config_text();
                 let pane = pane_focus_key(app.rt.state.pane().id);
                 open_surface(&mut app, surface);
-                wait_for(&mut app, "surface", SETTLE_MS, |app| {
-                    surface_opened(app, surface)
-                });
+                wait_for(&mut app, "surface", |app| surface_opened(app, surface));
                 app.rt.paste(&long);
                 app.tick(FRAMES[1]);
                 app.rt.key(KeyEvent {
@@ -2284,7 +2272,7 @@ fn very_long_text_is_handled_in_every_field() {
                     "still open after {presses} escapes for {surface:?}"
                 );
                 if matches!(surface, Surface::Search) {
-                    wait_for(&mut app, "search restore", SETTLE_MS, |app| {
+                    wait_for(&mut app, "search restore", |app| {
                         !app.rt.state.pane().loading
                     });
                 } else {
@@ -2356,7 +2344,7 @@ fn inline_confirm_sequence(cx: &mut PropCx<'_>, dark: bool, kind: InlineKind, na
     let before_config = config_text();
     let surface = inline_kind_surface(kind);
     open_surface(&mut app, surface);
-    wait_for(&mut app, "inline editor", SETTLE_MS, |app| {
+    wait_for(&mut app, "inline editor", |app| {
         surface_opened(app, surface)
     });
     let name = inline_name(name_at);
@@ -2394,7 +2382,7 @@ fn inline_confirm_sequence(cx: &mut PropCx<'_>, dark: bool, kind: InlineKind, na
         assert_eq!(kept.map(|inline| &*inline.edit.text), Some(&*name));
         press(&mut app, Key::Escape, Mods::default());
     }
-    wait_for(&mut app, "inline editor to close", SETTLE_MS, |app| {
+    wait_for(&mut app, "inline editor to close", |app| {
         app.rt.state.inline_edit.is_none()
     });
     app.tick(FRAMES[1]);
@@ -2437,10 +2425,7 @@ fn inline_confirm_sequence(cx: &mut PropCx<'_>, dark: bool, kind: InlineKind, na
         );
         return;
     }
-    let needs_job = valid
-        && (!target_exists
-            || (matches!(kind, InlineKind::Rename) && target_exists && trimmed != original));
-    let deadline = Instant::now() + Duration::from_millis(if needs_job { SETTLE_MS } else { 120 });
+    let deadline = Instant::now() + crate::patience::PATIENCE;
     let mut done_job = None;
     let mut error_title = None;
     loop {
@@ -2465,14 +2450,11 @@ fn inline_confirm_sequence(cx: &mut PropCx<'_>, dark: bool, kind: InlineKind, na
             error_title = Some(title);
             break;
         }
-        if Instant::now() >= deadline {
-            if let Some(job) = job {
-                assert!(!job.running, "inline job never finished for {name:?}");
-                done_job = Some(job.id);
-            }
+        if job.is_none() && app.quiet() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        assert!(Instant::now() < deadline, "the job never finished");
+        std::thread::sleep(crate::patience::REST);
     }
     let after_disk = snapshot(&work());
     if let Some(id) = done_job {
@@ -2546,6 +2528,7 @@ fn inline_rename_and_create_finish_or_explain() {
             .id("asking-inline-confirm")
             .runs(6)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -2583,9 +2566,7 @@ fn new_save_chooser(name: &str) -> (App, crossbeam_channel::Receiver<PortalRespo
     let (reply, rx) = crossbeam_channel::unbounded();
     let ui = Ui::new_chooser(request, reply);
     let mut app = build_app(false, ui);
-    wait_for(&mut app, "save chooser", SETTLE_MS, |app| {
-        !app.rt.state.pane().loading
-    });
+    wait_for(&mut app, "save chooser", |app| !app.rt.state.pane().loading);
     app.rt.update(move |s, tx| {
         if let Some(chooser) = s.chooser.as_mut() {
             chooser.name.replace_text(name);
@@ -2602,7 +2583,7 @@ fn wait_save_state(
     app: &mut App,
     rx: &crossbeam_channel::Receiver<PortalResponse>,
 ) -> Option<PortalResponse> {
-    let deadline = Instant::now() + Duration::from_millis(SETTLE_MS);
+    let deadline = Instant::now() + crate::patience::PATIENCE;
     loop {
         app.tick(FRAMES[1]);
         if let Ok(response) = rx.try_recv() {
@@ -2625,7 +2606,7 @@ fn wait_save_state(
             return None;
         }
         assert!(Instant::now() < deadline, "save chooser did not react");
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(crate::patience::REST);
     }
 }
 
@@ -2750,14 +2731,14 @@ fn save_chooser_validates_names_and_replace_consent() {
             assert!(wait_save_state(&mut app, &rx).is_none());
             assert!(matches!(app.rt.state.dialog, Some(Dialog::ReplaceSave(_))));
             assert!(click_matching(&mut app, "button", "Replace"));
-            let deadline = Instant::now() + Duration::from_millis(SETTLE_MS);
+            let deadline = Instant::now() + crate::patience::PATIENCE;
             let response = loop {
                 app.tick(FRAMES[1]);
                 if let Ok(response) = rx.try_recv() {
                     break response;
                 }
                 assert!(Instant::now() < deadline, "Replace did not answer");
-                std::thread::sleep(Duration::from_millis(1));
+                std::thread::sleep(crate::patience::REST);
             };
             assert!(!response.cancelled);
             assert_eq!(
@@ -2789,7 +2770,7 @@ fn settings_restore_defaults_applies_to_live_ui() {
             });
             app.tick(FRAMES[1]);
             assert!(click_matching(&mut app, "switch", "Show sidebar"));
-            wait_for(&mut app, "sidebar off", SETTLE_MS, |_app| {
+            wait_for(&mut app, "sidebar off", |_app| {
                 !Services::global().config().appearance.show_sidebar
             });
             assert!(!app.rt.state.sidebar_open, "sidebar toggle did not apply");
@@ -2800,7 +2781,7 @@ fn settings_restore_defaults_applies_to_live_ui() {
             });
             app.tick(FRAMES[1]);
             assert!(click_matching(&mut app, "switch", "Show preview"));
-            wait_for(&mut app, "preview off", SETTLE_MS, |_app| {
+            wait_for(&mut app, "preview off", |_app| {
                 !Services::global().config().appearance.show_preview
             });
             assert!(!app.rt.state.preview_open, "preview toggle did not apply");
@@ -2813,15 +2794,15 @@ fn settings_restore_defaults_applies_to_live_ui() {
             });
             app.tick(FRAMES[1]);
             assert!(click_matching(&mut app, "switch", "Show hidden files"));
-            wait_for(&mut app, "hidden on", SETTLE_MS, |_app| {
+            wait_for(&mut app, "hidden on", |_app| {
                 Services::global().config().views.show_hidden
             });
-            wait_for(&mut app, "hidden listing", SETTLE_MS, |app| {
+            wait_for(&mut app, "hidden listing", |app| {
                 !app.rt.state.pane().loading && app.rt.state.pane().show_hidden
             });
             assert!(click_matching(&mut app, "button", "Restore defaults"));
             assert!(click_matching(&mut app, "button", "Restore all settings"));
-            wait_for(&mut app, "default settings", SETTLE_MS, |_app| {
+            wait_for(&mut app, "default settings", |_app| {
                 let config = Services::global().config();
                 config.appearance.show_sidebar
                     && config.appearance.show_preview
@@ -2858,7 +2839,7 @@ fn open_extract_dialog(app: &mut App) {
     select(app, &["good.tar.gz"]);
     app.rt.update(|s, _| crate::actions::extract_to_dialog(s));
     app.tick(FRAMES[1]);
-    wait_for(app, "extract dialog", SETTLE_MS, |app| {
+    wait_for(app, "extract dialog", |app| {
         matches!(app.rt.state.dialog, Some(Dialog::ExtractTo { .. }))
     });
 }
@@ -2880,7 +2861,7 @@ fn extract_to_destination(input: &str, expected: PathBuf) {
     let baseline_jobs: BTreeSet<u64> = app.rt.state.jobs.iter().map(|job| job.id).collect();
     set_extract_path(&mut app, input);
     press(&mut app, Key::Enter, Mods::default());
-    let deadline = Instant::now() + Duration::from_millis(SETTLE_MS);
+    let deadline = Instant::now() + crate::patience::PATIENCE;
     let id = loop {
         app.tick(FRAMES[1]);
         if app.rt.state.dialog.is_some() {
@@ -2888,7 +2869,7 @@ fn extract_to_destination(input: &str, expected: PathBuf) {
                 Instant::now() < deadline,
                 "extract dialog did not submit {input:?}"
             );
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(crate::patience::REST);
             continue;
         }
         let job = app
@@ -2908,7 +2889,7 @@ fn extract_to_destination(input: &str, expected: PathBuf) {
             Instant::now() < deadline,
             "extract job did not finish for {input:?}"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(crate::patience::REST);
     };
     let job = app.rt.state.jobs.iter().find(|job| job.id == id).unwrap();
     let report = job.report.as_ref().unwrap();
@@ -3021,7 +3002,7 @@ fn search_restore_sequence(cx: &mut PropCx<'_>, dark: bool, query_at: u8) {
     cx.collect(if query.is_empty() { "empty" } else { "query" });
     app.rt.paste(query);
     app.tick(FRAMES[1]);
-    let deadline = Instant::now() + Duration::from_millis(SETTLE_MS);
+    let deadline = Instant::now() + crate::patience::PATIENCE;
     loop {
         app.tick(FRAMES[1]);
         let done = app
@@ -3038,14 +3019,14 @@ fn search_restore_sequence(cx: &mut PropCx<'_>, dark: bool, query_at: u8) {
             Instant::now() < deadline,
             "search never finished for {query:?}"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(crate::patience::REST);
     }
     let presses = close_with_escape(&mut app);
     prop_assert!(
         all_closed(&app),
         "search stayed open after {presses} escapes"
     );
-    wait_for(&mut app, "listing restore", SETTLE_MS, |app| {
+    wait_for(&mut app, "listing restore", |app| {
         !app.rt.state.pane().loading
     });
     let after_paths: Vec<PathBuf> = app
@@ -3090,6 +3071,7 @@ fn search_clear_restores_the_exact_listing() {
             .id("asking-search-restore")
             .runs(5)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -3132,12 +3114,12 @@ fn location_suggestions_are_sorted_directories_and_apply_cleanly() {
             let before_config = config_text();
             let pane = pane_focus_key(app.rt.state.pane().id);
             press(&mut app, Key::Command('l'), ctrl());
-            wait_for(&mut app, "location edit", SETTLE_MS, |app| {
+            wait_for(&mut app, "location edit", |app| {
                 app.rt.state.location_edit.is_some()
             });
             for input in LOCATION_INPUTS {
                 set_location_text(&mut app, input);
-                wait_for(&mut app, "suggestions", SETTLE_MS, |app| {
+                wait_for(&mut app, "suggestions", |app| {
                     let s = &app.rt.state;
                     s.location_suggest_query.as_deref() == Some(input)
                         && s.location_suggestion.as_ref() == s.location_suggestions.first()
@@ -3178,7 +3160,7 @@ fn location_suggestions_are_sorted_directories_and_apply_cleanly() {
                 }
             }
             set_location_text(&mut app, "~/w");
-            wait_for(&mut app, "work suggestion", SETTLE_MS, |app| {
+            wait_for(&mut app, "work suggestion", |app| {
                 app.rt.state.location_suggestion.is_some()
             });
             let suggestion = app.rt.state.location_suggestion.clone().unwrap();
@@ -3191,7 +3173,7 @@ fn location_suggestions_are_sorted_directories_and_apply_cleanly() {
                 .map(|edit| edit.text.clone());
             assert_eq!(accepted.as_deref(), Some(suggestion.as_str()));
             press(&mut app, Key::Enter, Mods::default());
-            wait_for(&mut app, "location navigate", SETTLE_MS, |app| {
+            wait_for(&mut app, "location navigate", |app| {
                 app.rt.state.location_edit.is_none()
             });
             assert_eq!(
@@ -3259,7 +3241,7 @@ fn error_report_notice_sequence(cx: &mut PropCx<'_>, dark: bool, title: u8, deta
         click_matching(&mut app, "button", "More Info"),
         "More Info missing on error toast"
     );
-    wait_for(&mut app, "error details", SETTLE_MS, |app| {
+    wait_for(&mut app, "error details", |app| {
         matches!(app.rt.state.dialog, Some(Dialog::ErrorDetails { .. }))
     });
     assert!(
@@ -3321,6 +3303,7 @@ fn error_notifications_open_clean_details_and_stay_bounded() {
             .id("asking-error-notifications")
             .runs(5)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -3348,7 +3331,7 @@ fn compress_confirm_sequence(cx: &mut PropCx<'_>, dark: bool, name_at: u8) {
     select(&mut app, &["a.txt"]);
     app.rt.update(|s, _| crate::actions::compress_dialog(s));
     app.tick(FRAMES[1]);
-    wait_for(&mut app, "compress dialog", SETTLE_MS, |app| {
+    wait_for(&mut app, "compress dialog", |app| {
         matches!(app.rt.state.dialog, Some(Dialog::Compress { .. }))
     });
     let name = COMPRESS_NAMES[usize::from(name_at) % COMPRESS_NAMES.len()].to_owned();
@@ -3408,7 +3391,7 @@ fn compress_confirm_sequence(cx: &mut PropCx<'_>, dark: bool, name_at: u8) {
         format!("{trimmed}{suffix}")
     };
     let dest = work().join(file_name);
-    let deadline = Instant::now() + Duration::from_millis(SETTLE_MS);
+    let deadline = Instant::now() + crate::patience::PATIENCE;
     let id = loop {
         app.tick(FRAMES[1]);
         if app.rt.state.dialog.is_some() {
@@ -3416,7 +3399,7 @@ fn compress_confirm_sequence(cx: &mut PropCx<'_>, dark: bool, name_at: u8) {
                 Instant::now() < deadline,
                 "compress dialog did not submit {name:?}"
             );
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(crate::patience::REST);
             continue;
         }
         let job = app
@@ -3436,7 +3419,7 @@ fn compress_confirm_sequence(cx: &mut PropCx<'_>, dark: bool, name_at: u8) {
             Instant::now() < deadline,
             "compress job did not finish for {name:?}"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(crate::patience::REST);
     };
     let job = app.rt.state.jobs.iter().find(|job| job.id == id).unwrap();
     let report = job.report.as_ref().unwrap();
@@ -3472,6 +3455,7 @@ fn compress_dialog_validates_names_and_creates_the_named_archive() {
             .id("asking-compress-confirm")
             .runs(6)
             .failure_dir("none")
+            .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
             .check();
         },
     );
@@ -3506,9 +3490,7 @@ fn open_chooser_expect(
     let (reply, rx) = crossbeam_channel::unbounded();
     let ui = Ui::new_chooser(request, reply);
     let mut app = build_app(true, ui);
-    wait_for(&mut app, "chooser", SETTLE_MS, |app| {
-        !app.rt.state.pane().loading
-    });
+    wait_for(&mut app, "chooser", |app| !app.rt.state.pane().loading);
     if !selected.is_empty() {
         let paths: Vec<String> = selected
             .iter()
@@ -3528,7 +3510,7 @@ fn open_chooser_expect(
         click_matching(&mut app, "button", label),
         "could not press {label}"
     );
-    let deadline = Instant::now() + Duration::from_millis(SETTLE_MS);
+    let deadline = Instant::now() + crate::patience::PATIENCE;
     loop {
         app.tick(FRAMES[1]);
         if let Ok(response) = rx.try_recv() {
@@ -3536,7 +3518,7 @@ fn open_chooser_expect(
             return response;
         }
         assert!(Instant::now() < deadline, "chooser did not answer {label}");
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(crate::patience::REST);
     }
 }
 
@@ -3628,12 +3610,12 @@ fn settings_text_fields_commit_and_reload() {
             press(&mut app, Key::Command('a'), ctrl());
             app.rt.paste("my-terminal --flag");
             press(&mut app, Key::Enter, Mods::default());
-            wait_for(&mut app, "terminal commit", SETTLE_MS, |_app| {
+            wait_for(&mut app, "terminal commit", |_app| {
                 Services::global().config().general.terminal_command == "my-terminal --flag"
             });
             assert!(config_roundtrips());
             press(&mut app, Key::Escape, Mods::default());
-            wait_for(&mut app, "settings close", SETTLE_MS, |app| {
+            wait_for(&mut app, "settings close", |app| {
                 app.rt.state.settings.is_none()
             });
             app.rt.update(|s, _| {
@@ -3651,7 +3633,7 @@ fn settings_text_fields_commit_and_reload() {
             });
             app.tick(FRAMES[1]);
             assert!(click_matching(&mut app, "radio", "Debug"));
-            wait_for(&mut app, "log level commit", SETTLE_MS, |_app| {
+            wait_for(&mut app, "log level commit", |_app| {
                 Services::global().config().advanced.log_level == "debug"
             });
             assert!(config_roundtrips());
@@ -3752,7 +3734,7 @@ fn show_open_with(app: &mut App) {
         });
     });
     app.tick(FRAMES[1]);
-    wait_for(app, "open with dialog", SETTLE_MS, |app| {
+    wait_for(app, "open with dialog", |app| {
         matches!(app.rt.state.dialog, Some(Dialog::OpenWith { .. }))
     });
 }
@@ -3777,7 +3759,7 @@ fn open_with_filters_launches_and_resets_cleanly() {
                 "Return launched with zero matches"
             );
             press(&mut app, Key::Escape, Mods::default());
-            wait_for(&mut app, "open with close", SETTLE_MS, |app| {
+            wait_for(&mut app, "open with close", |app| {
                 app.rt.state.dialog.is_none()
             });
             assert!(app.rt.state.open_with_filter.text.is_empty());
@@ -3795,7 +3777,7 @@ fn open_with_filters_launches_and_resets_cleanly() {
             press(&mut app, Key::PageDown, Mods::default());
             assert_eq!(app.rt.state.open_with_selected, 0);
             press(&mut app, Key::Escape, Mods::default());
-            wait_for(&mut app, "open with close", SETTLE_MS, |app| {
+            wait_for(&mut app, "open with close", |app| {
                 app.rt.state.dialog.is_none()
             });
 
@@ -3818,11 +3800,11 @@ fn open_with_filters_launches_and_resets_cleanly() {
             app.rt.paste("beta");
             app.tick(FRAMES[1]);
             press(&mut app, Key::Enter, Mods::default());
-            wait_for(&mut app, "open with close", SETTLE_MS, |app| {
+            wait_for(&mut app, "open with close", |app| {
                 app.rt.state.dialog.is_none()
             });
             assert!(app.rt.state.open_with_filter.text.is_empty());
-            let deadline = Instant::now() + Duration::from_millis(SETTLE_MS);
+            let deadline = Instant::now() + crate::patience::PATIENCE;
             loop {
                 app.tick(FRAMES[1]);
                 if new_notice(&app, &baseline).is_some() {
@@ -3832,7 +3814,7 @@ fn open_with_filters_launches_and_resets_cleanly() {
                     Instant::now() < deadline,
                     "launching a missing app gave no message"
                 );
-                std::thread::sleep(Duration::from_millis(1));
+                std::thread::sleep(crate::patience::REST);
             }
             assert_eq!(snapshot(&work()), before, "open with changed files");
             assert_eq!(config_text(), config_before, "open with changed settings");
@@ -3855,13 +3837,11 @@ fn password_dialog_applies_only_on_confirm() {
             let open = |app: &mut App| {
                 let archive = archive.clone();
                 app.rt.update(move |s, _| {
-                    if let Some(pane) = s.find_pane_mut(pane_id) {
-                        pane.location = Location::Archive(tally_core::location::ArchiveLocation {
-                            source: archive.clone(),
-                            inner: Vec::new(),
-                        });
-                        pane.archive_password = None;
-                    }
+                    s.navigate(Location::Archive(tally_core::location::ArchiveLocation {
+                        source: archive.clone(),
+                        inner: Vec::new(),
+                    }));
+                    s.pane_mut().archive_password = None;
                     s.dialog = Some(Dialog::Password {
                         action: PendingArchive::Browse {
                             pane: pane_id,
@@ -3889,15 +3869,7 @@ fn password_dialog_applies_only_on_confirm() {
                 None,
                 "cancel stored the password"
             );
-            let deadline = Instant::now() + Duration::from_millis(SETTLE_MS);
-            loop {
-                app.tick(FRAMES[1]);
-                if !app.rt.state.pane().loading {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "archive listing did not settle");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            wait_for(&mut app, "the archive", |app| !app.rt.state.pane().loading);
             open(&mut app);
             app.rt.update(|s, _| {
                 if let Some(Dialog::Password { edit, .. }) = &mut s.dialog {
@@ -3938,7 +3910,7 @@ fn location_bar_empty_relative_and_uri_entries_are_safe() {
             press(&mut app, Key::Command('l'), ctrl());
             set_location_text(&mut app, "   ");
             press(&mut app, Key::Enter, Mods::default());
-            wait_for(&mut app, "empty location close", SETTLE_MS, |app| {
+            wait_for(&mut app, "empty location close", |app| {
                 app.rt.state.location_edit.is_none()
             });
             for _ in 0..3 {
@@ -3953,7 +3925,7 @@ fn location_bar_empty_relative_and_uri_entries_are_safe() {
             press(&mut app, Key::Command('l'), ctrl());
             set_location_text(&mut app, "sub");
             press(&mut app, Key::Enter, Mods::default());
-            wait_for(&mut app, "relative location", SETTLE_MS, |app| {
+            wait_for(&mut app, "relative location", |app| {
                 app.rt.state.location_edit.is_none()
                     && app.rt.state.pane().location.native_path()
                         == Some(work().join("sub").as_path())
@@ -3966,7 +3938,7 @@ fn location_bar_empty_relative_and_uri_entries_are_safe() {
             press(&mut app, Key::Command('l'), ctrl());
             set_location_text(&mut app, &uri);
             press(&mut app, Key::Enter, Mods::default());
-            wait_for(&mut app, "uri location", SETTLE_MS, |app| {
+            wait_for(&mut app, "uri location", |app| {
                 app.rt.state.location_edit.is_none()
                     && app.rt.state.pane().location.native_path() == Some(folder.as_path())
                     && !app.rt.state.pane().loading
@@ -3979,7 +3951,7 @@ fn location_bar_empty_relative_and_uri_entries_are_safe() {
                 "Tab closed the location editor"
             );
             press(&mut app, Key::Escape, Mods::default());
-            wait_for(&mut app, "unfocused location close", SETTLE_MS, |app| {
+            wait_for(&mut app, "unfocused location close", |app| {
                 app.rt.state.location_edit.is_none()
             });
             for _ in 0..3 {
@@ -4021,21 +3993,21 @@ fn context_menu_new_folder_cancels_cleanly_and_preserves_focus() {
                 );
             });
             app.tick(FRAMES[1]);
-            wait_for(&mut app, "context menu", SETTLE_MS, |app| {
+            wait_for(&mut app, "context menu", |app| {
                 app.rt.state.context_menu.is_some()
             });
             assert!(
                 click_matching(&mut app, "menuitem", "New Folder"),
                 "New Folder missing from background menu"
             );
-            wait_for(&mut app, "inline draft", SETTLE_MS, |app| {
+            wait_for(&mut app, "inline draft", |app| {
                 app.rt.state.inline_edit.is_some()
             });
             assert!(app.rt.state.context_menu.is_none());
             app.rt.paste("draft");
             app.tick(FRAMES[1]);
             press(&mut app, Key::Escape, Mods::default());
-            wait_for(&mut app, "inline close", SETTLE_MS, |app| {
+            wait_for(&mut app, "inline close", |app| {
                 app.rt.state.inline_edit.is_none()
             });
             for _ in 0..3 {
@@ -4096,7 +4068,7 @@ fn settings_shortcut_clear_backspace_and_reset_work() {
             );
             assert!(config_roundtrips());
             physical_press(&mut app, Key::Escape, Mods::default());
-            wait_for(&mut app, "settings close", SETTLE_MS, |app| {
+            wait_for(&mut app, "settings close", |app| {
                 app.rt.state.settings.is_none()
             });
             open_shortcuts(&mut app);
@@ -4139,9 +4111,7 @@ fn chooser_external_close_answers_cancelled_once() {
             let (reply, rx) = crossbeam_channel::unbounded();
             let ui = Ui::new_chooser(request, reply);
             let mut app = build_app(true, ui);
-            wait_for(&mut app, "chooser", SETTLE_MS, |app| {
-                !app.rt.state.pane().loading
-            });
+            wait_for(&mut app, "chooser", |app| !app.rt.state.pane().loading);
             let window = app.rt.state.id;
             app.rt.update(move |s, tx| {
                 if let Some(chooser) = s.chooser.as_mut() {

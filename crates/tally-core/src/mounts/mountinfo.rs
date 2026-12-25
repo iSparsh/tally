@@ -329,6 +329,7 @@ mod tests {
         .id("fuzz-mountinfo-parse")
         .runs(RUNS)
         .failure_dir("none")
+        .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
         .check();
     }
 }

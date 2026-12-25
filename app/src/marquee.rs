@@ -649,7 +649,6 @@ mod runtime_tests {
     use crate::state::Ui;
 
     const SIZE: (f32, f32) = (1280.0, 800.0);
-    const LISTING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     const FRAME: f64 = 1.0 / 60.0;
 
     fn runtime(dir: &tempfile::TempDir, view: ViewMode) -> Runtime<Ui> {
@@ -745,15 +744,10 @@ mod runtime_tests {
     }
 
     fn settle(rt: &mut Runtime<Ui>) {
-        let deadline = std::time::Instant::now() + LISTING_WAIT;
-        while rt.state.pane().loading {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "listing never arrived"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        crate::patience::wait_shown("the listing", || {
             rt.frame(FRAME);
-        }
+            !rt.state.pane().loading && rt.state.services.quiet(rt.state.id)
+        });
     }
 
     #[test]

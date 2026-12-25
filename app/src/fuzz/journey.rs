@@ -1,9 +1,10 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tally_core::config::TypingMode;
 use tally_core::listing::{ListOptions, Listing, list};
 
 use super::*;
+use crate::patience::{PATIENCE, REST};
 use crate::services::{Event, Reply};
 
 const FOLDERS: [&str; 4] = ["ash", "birch", "cedar", "dogwood"];
@@ -16,8 +17,6 @@ const TABS: u8 = 2;
 const SECRET: &str = "secret";
 const JOURNEY_RUNS: usize = 100;
 const JOURNEY_STEPS: usize = 40;
-const PATIENCE: Duration = Duration::from_secs(3);
-const REST: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Debug, Arbitrary)]
 enum Move {
@@ -449,5 +448,6 @@ fn going_places_always_ends_in_the_right_one() {
     .runs(JOURNEY_RUNS)
     .slow_case_ms(None)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }

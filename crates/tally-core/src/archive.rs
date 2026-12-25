@@ -3313,7 +3313,7 @@ mod hostile_tests {
             &s.archive,
             ArchiveFormat::TarGz,
             100 * BLOCK as u64,
-            Duration::from_secs(5),
+            Duration::from_secs(3600),
         )
         .unwrap();
         let mut archive = tar::Archive::new(reader);

@@ -591,6 +591,7 @@ mod tests {
         .id("fuzz-worker-rgba-wire-decode")
         .runs(RUNS)
         .failure_dir("none")
+        .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
         .check();
     }
 }

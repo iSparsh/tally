@@ -487,12 +487,10 @@ mod tests {
     use tally_core::config::TypingMode;
     use tally_core::location::Location;
 
-    use crate::keys::tests::Fixture;
+    use crate::keys::tests::{Fixture, until};
     use crate::state::Ui;
 
     const NAMES: [&str; 12] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
-    const TRIES: usize = 500;
-    const WAIT: std::time::Duration = std::time::Duration::from_millis(5);
 
     fn isolated(name: &str, test: impl FnOnce()) {
         crate::isolated_test::run(&format!("keys::vim::tests::{name}"), test);
@@ -502,20 +500,6 @@ mod tests {
         let mut f = Fixture::new(files);
         f.set(|s| s.services.update_config(|c| c.general.vim_keys = true));
         f
-    }
-
-    fn until(f: &mut Fixture, done: impl Fn(&Ui) -> bool) {
-        for _ in 0..TRIES {
-            f.rt.update(|s, tx| {
-                crate::runtime::poll(s, 0.0, tx);
-            });
-            f.frame();
-            if done(&f.rt.state) {
-                return;
-            }
-            std::thread::sleep(WAIT);
-        }
-        panic!("the app never settled");
     }
 
     fn at(f: &Fixture) -> String {

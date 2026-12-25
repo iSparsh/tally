@@ -848,8 +848,6 @@ pub(crate) mod tests {
     const SIZE: (f32, f32) = (1280.0, 800.0);
     const STEP: f64 = 0.05;
     const TAB_LIMIT: usize = 12;
-    const SETTLE_TRIES: usize = 500;
-    const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(5);
 
     pub(crate) struct Fixture {
         pub rt: Runtime<Ui>,
@@ -2022,18 +2020,16 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn until(f: &mut Fixture, done: impl Fn(&Ui) -> bool) {
-        for _ in 0..SETTLE_TRIES {
+    pub(crate) fn until(f: &mut Fixture, done: impl Fn(&Ui) -> bool) {
+        let mut seen = false;
+        crate::patience::wait_shown("the window", || {
             f.rt.update(|s, tx| {
                 crate::runtime::poll(s, 0.0, tx);
             });
             f.frame();
-            if done(&f.rt.state) {
-                return;
-            }
-            std::thread::sleep(SETTLE_WAIT);
-        }
-        panic!("it never settled");
+            seen |= done(&f.rt.state);
+            seen && f.rt.state.services.quiet(f.rt.state.id)
+        });
     }
 
     fn listed(s: &Ui, title: &str) -> bool {
@@ -2558,6 +2554,72 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_parent_column_that_arrives_late_shows_its_folder_without_moving_the_view() {
+        const FOLDERS: usize = 120;
+        let mut f = Fixture::new(&[]);
+        let names: Vec<_> = (0..FOLDERS).map(|at| format!("folder {at:03}")).collect();
+        for name in &names {
+            std::fs::create_dir(f.path(name)).unwrap();
+        }
+        let chosen = f.path(&names[FOLDERS - 20]);
+        let deep = chosen.join("inner");
+        std::fs::create_dir(&deep).unwrap();
+        let to = deep.clone();
+        f.set(|s| {
+            s.preview_open = false;
+            s.navigate(Location::local(to));
+        });
+        until(&mut f, |s| !s.pane().loading);
+        f.rt.update(|s, _| crate::actions::set_view(s, tally_core::config::ViewMode::Miller));
+        let rest = |f: &mut Fixture| {
+            until(f, |s| s.pane().miller.iter().all(|column| !column.loading));
+            for _ in 0..20 {
+                f.frame();
+            }
+        };
+        rest(&mut f);
+        f.set(|s| {
+            let columns = s.pane_mut().miller.iter_mut();
+            columns.for_each(|column| column.width = 600.0);
+            s.pane_mut().miller_reveal = true;
+        });
+        rest(&mut f);
+        let rect = |f: &Fixture, key: &str| {
+            let found = f.rt.elements().into_iter();
+            let mut found = found.filter(|e| e.key.as_deref() == Some(key));
+            found.next().map(|e| e.rect)
+        };
+        let id = f.rt.state.pane().id;
+        let active = format!("miller-{id}-{}", f.rt.state.pane().miller_active);
+        let place = rect(&f, &active);
+        let at = f.rt.state.pane().miller_active - 2;
+        let column = f.rt.state.pane().miller[at].clone();
+        assert_eq!(column.selection.as_deref(), Some(chosen.as_path()));
+        f.rt.update(|s, _| {
+            let emptied = &mut s.pane_mut().miller[at];
+            emptied.entries = Default::default();
+            emptied.shown = Default::default();
+        });
+        rest(&mut f);
+        assert_eq!(rect(&f, &active), place);
+        f.rt.update(|s, _| {
+            s.pane_mut().miller[at] = crate::state::MillerColumn {
+                arrived: true,
+                ..column
+            };
+        });
+        rest(&mut f);
+        assert_eq!(rect(&f, &active), place);
+        let [_, top, _, height] = rect(&f, &format!("miller-{id}-{at}-scroll")).unwrap();
+        let shown = f.rt.elements().into_iter().find(|e| {
+            let named = e.label.as_deref() == Some(names[FOLDERS - 20].as_str());
+            named && e.role == "option"
+        });
+        let [_, y, _, h] = shown.expect("the chosen folder is on screen").rect;
+        assert!(y >= top && y + h <= top + height, "{y} in {top} {height}");
+    }
+
+    #[test]
     fn a_file_dropped_on_a_column_lands_in_that_columns_folder() {
         crate::isolated_test::run(
             "keys::tests::a_file_dropped_on_a_column_lands_in_that_columns_folder",
@@ -2745,7 +2807,7 @@ pub(crate) mod tests {
         });
         f.press(Key::Left);
         assert_eq!(f.rt.state.pane().location, Location::local(gone));
-        assert!(f.rt.state.pane().error.is_some());
+        until(&mut f, |s| s.pane().error.is_some());
     }
 
     #[test]
@@ -3022,11 +3084,7 @@ pub(crate) mod tests {
         };
         for text in ["a.txt", "not a path", "/no/such/place"] {
             paste(&mut f, text);
-            std::thread::sleep(SETTLE_WAIT);
-            f.rt.update(|s, tx| {
-                crate::runtime::poll(s, 0.0, tx);
-            });
-            f.frame();
+            until(&mut f, |_| true);
             assert_eq!(f.rt.state.pane().location, outer, "{text}");
         }
         paste(&mut f, &tally_core::location::file_uri(&file));
@@ -3833,10 +3891,6 @@ pub(crate) mod tests {
         let target = deep.clone();
         f.rt.update(move |s, _| s.navigate(Location::local(target)));
         until(&mut f, |s| s.pane().entries.len() == 1);
-        for _ in 0..10 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            f.frame();
-        }
         let away = f.path("away");
         std::fs::rename(f.path("one"), &away).unwrap();
         until(&mut f, |s| s.pane().entries.is_empty());
@@ -4152,13 +4206,7 @@ pub(crate) mod tests {
         };
         assert_eq!(counted(&f.rt.state), Some(2));
         f.set(|s| crate::actions::sort_by(s, tally_core::entry::SortKey::Size));
-        for _ in 0..20 {
-            f.rt.update(|s, tx| {
-                crate::runtime::poll(s, 0.0, tx);
-            });
-            f.frame();
-            std::thread::sleep(SETTLE_WAIT);
-        }
+        until(&mut f, |_| true);
         assert_eq!(counted(&f.rt.state), Some(2));
 
         let Location::Archive(mut inside) = archive else {
@@ -4277,6 +4325,9 @@ pub(crate) mod tests {
         std::fs::write(f.path("a.txt"), "x".repeat(10)).unwrap();
         f.set(Ui::reload_current);
         until(&mut f, |s| s.pane().entries.len() == 2);
+        for entry in f.rt.state.pane().entries.iter() {
+            entry.set_folder(tally_core::entry::Measured::default());
+        }
         f.set(|s| s.pane_mut().select_all());
         assert_eq!(f.rt.state.pane().selected_totals().size_label(), "10 B+");
         for entry in f.rt.state.pane().entries.iter() {
@@ -4363,13 +4414,7 @@ pub(crate) mod tests {
                 f.set(Ui::reload_current);
                 until(&mut f, |s| s.pane().entry(&link).is_some());
                 f.set(|s| s.pane_mut().select_only(link.clone()));
-                for _ in 0..SETTLE_TRIES {
-                    if says(&f, "This link is broken") {
-                        break;
-                    }
-                    std::thread::sleep(SETTLE_WAIT);
-                    f.set(|s| s.pane_mut().select_only(link.clone()));
-                }
+                until(&mut f, |_| true);
                 assert!(says(&f, "This link is broken"));
             },
         );

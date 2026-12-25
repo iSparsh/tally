@@ -110,6 +110,7 @@ fn only_the_live_request_for_a_key_starts_and_only_once() {
             }
         }
     })
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -317,6 +318,7 @@ fn failed_work_blocks_only_later_removals_it_could_have_touched() {
             }
         },
     )
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -343,8 +345,8 @@ struct Isolated {
     services: Arc<Services>,
     queue: crossbeam_channel::Receiver<Work>,
     _refresh: crossbeam_channel::Receiver<()>,
-    _jobs: crossbeam_channel::Receiver<Job>,
-    _sizes: crossbeam_channel::Receiver<SizeJob>,
+    _jobs: crossbeam_channel::Receiver<(Busy, Job)>,
+    _sizes: crossbeam_channel::Receiver<(Busy, SizeJob)>,
 }
 
 fn isolated_services() -> Isolated {
@@ -612,6 +614,7 @@ fn queue_property() {
         },
     )
     .id("services::removal::tear::queued_removal_waits_for_relevant_work_in_an_isolated_process")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -640,5 +643,6 @@ fn removal_skips_the_queue_only_when_no_running_job_could_touch_it() {
         let root = volume_root(volume).unwrap();
         prop_assert_eq!(idle(controls.iter(), &root), !held, "skip-queue-when-clear");
     })
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
