@@ -1023,7 +1023,10 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .or_else(|| args.as_str().map(|s| vec![s.to_owned()]))
                 .unwrap_or_default();
             let pane = s.pane_mut();
-            if pane.loading && pane.search.is_none() {
+            let here = paths
+                .iter()
+                .all(|path| pane.is_shown(std::path::Path::new(path)));
+            if pane.loading && pane.search.is_none() && !here {
                 pane.pending_selection = paths.iter().map(PathBuf::from).collect();
                 return Ok(serde_json::json!({ "selected": paths.len() }));
             }
