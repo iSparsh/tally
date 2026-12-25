@@ -123,11 +123,7 @@ mod tests {
             .unwrap();
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| readers.release(root));
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !cancel.load(Ordering::Acquire) {
-                assert!(Instant::now() < deadline);
-                std::thread::yield_now();
-            }
+            crate::patience::wait("the scan to be told", || cancel.load(Ordering::Acquire));
             assert!(!worker.is_finished());
             assert!(readers.enter(root, None).is_err());
             drop(scan);

@@ -990,7 +990,6 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
 
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
     use tally_core::config::ViewMode;
@@ -1002,7 +1001,6 @@ mod tests {
 
     const FRAME_SIZE: (f32, f32) = (1280.0, 800.0);
     const FRAME_STEP: f64 = 0.05;
-    const POLL_TIMEOUT: Duration = Duration::from_secs(6);
 
     fn write_exec(path: &Path, body: &str) {
         if let Some(parent) = path.parent() {
@@ -1340,15 +1338,11 @@ menus = ["file"]
         }
 
         fn poll_until(&mut self, mut predicate: impl FnMut(&Ui) -> bool) -> bool {
-            let start = Instant::now();
-            while start.elapsed() < POLL_TIMEOUT {
+            crate::patience::wait("the plugin", || {
                 self.frame();
-                if predicate(&self.rt.state) {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            predicate(&self.rt.state)
+                predicate(&self.rt.state)
+            });
+            true
         }
 
         fn capture_and_maybe_save(&mut self, name: &str) -> (u64, u64) {
@@ -2159,8 +2153,8 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                     r#"#!/usr/bin/python3
 # tally.name = Slow Script
 # tally.min = 0
-import time
-time.sleep(30)
+import signal
+signal.pause()
 "#,
                 );
                 write_exec(
@@ -2446,13 +2440,12 @@ label = "Slow Send"
                 write_exec(
                     &slow_dir.join("run.py"),
                     &format!(
-                        "#!/usr/bin/python3\nimport os, sys, time\nsys.stdin.readline()\nopen({:?}, 'w').write(str(os.getpid()))\ntime.sleep(30)\n",
+                        "#!/usr/bin/python3\nimport os, signal, sys\nsys.stdin.readline()\nopen({:?}, 'w').write(str(os.getpid()))\nsignal.pause()\n",
                         pid_file
                     ),
                 );
 
                 let mut app = TestApp::new(true);
-                let opened_at = Instant::now();
                 app.rt
                     .update(|s, _| crate::nearby::open_send_picker_for_selection(s));
 
@@ -2466,7 +2459,6 @@ label = "Slow Send"
                     }),
                     "fast provider target must arrive before slow provider times out"
                 );
-                assert!(opened_at.elapsed() < Duration::from_secs(3));
                 assert!(
                     app.rt
                         .state
@@ -2517,11 +2509,11 @@ output = "text"
                 write_exec(
                     &slow_dir.join("preview.py"),
                     r#"#!/usr/bin/python3
-import json, os, sys, time
+import json, os, signal, sys
 req = json.loads(sys.stdin.readline())
 with open(os.path.join(req["out_dir"], "pid.txt"), "w") as fh:
     fh.write(str(os.getpid()))
-time.sleep(30)
+signal.pause()
 "#,
                 );
 

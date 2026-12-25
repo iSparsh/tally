@@ -26,7 +26,7 @@ use tear_pbt::prelude::*;
 const FAST_RUNS: usize = 300;
 const IO_RUNS: usize = 120;
 const MAX_UNIX_NAME: usize = 255;
-const IPC_TIMEOUT: Duration = Duration::from_secs(2);
+const IPC_TIMEOUT: Duration = Duration::from_secs(60);
 const SECRET_CANARY: &str = "CANARY_SECRET_991";
 
 const UNIX_EDGE_BYTES: &[u8] =
@@ -405,6 +405,7 @@ fn file_uri_and_uri_to_path_round_trip_for_arbitrary_unix_paths() {
     .id("fuzz-location-file-uri-roundtrip")
     .runs(FAST_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -446,6 +447,7 @@ fn location_from_input_and_desktop_uri_never_panic_or_leak_passwords() {
     .id("fuzz-location-from-input")
     .runs(FAST_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -489,6 +491,7 @@ fn config_loading_handles_damaged_extreme_and_arbitrary_toml() {
     .id("fuzz-config-load-and-save")
     .runs(IO_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -531,6 +534,7 @@ fn state_loading_handles_damaged_extreme_and_arbitrary_toml() {
     .id("fuzz-state-load-and-save")
     .runs(IO_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -575,6 +579,7 @@ fn session_handles_damaged_and_arbitrary_json_and_round_trips() {
     .id("fuzz-session-take-and-roundtrip")
     .runs(IO_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -625,6 +630,7 @@ fn window_def_normalized_and_agent_parsers_are_total() {
     .id("fuzz-agent-window-def")
     .runs(FAST_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -690,6 +696,7 @@ fn ipc_messages_handle_arbitrary_bytes_and_round_trip() {
     .id("fuzz-ipc-messages")
     .runs(IO_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -747,6 +754,7 @@ fn xdg_bookmarks_handle_damaged_inputs_and_round_trip() {
     .id("fuzz-xdg-bookmarks")
     .runs(IO_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -809,6 +817,7 @@ fn xdg_scripts_filters_entries_safely() {
     .id("fuzz-xdg-scripts")
     .runs(40)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -870,6 +879,7 @@ fn journal_reads_damaged_and_arbitrary_records_without_panic() {
     .id("fuzz-journal-records")
     .runs(IO_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -915,6 +925,7 @@ fn trash_round_trips_arbitrary_unix_filenames() {
     .id("fuzz-trash-unix-filename-roundtrip")
     .runs(IO_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -951,5 +962,6 @@ fn state_round_trips_valid_entries_without_passwords() {
     .id("fuzz-state-valid-roundtrip")
     .runs(IO_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }

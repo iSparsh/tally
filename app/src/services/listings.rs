@@ -93,9 +93,11 @@ impl Services {
             previous.store(true, Ordering::Release);
         }
         let services = self.shared();
+        let busy = Busy::on(request.window);
         std::thread::Builder::new()
             .name("tally-list".into())
             .spawn(move || {
+                let _busy = busy.begin();
                 if let Err(error) = guarded(|| services.run_listing(&request, &cancel)) {
                     services.fail_listing(&request, &cancel, error, false);
                 }

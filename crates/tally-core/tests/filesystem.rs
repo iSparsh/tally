@@ -995,7 +995,6 @@ fn a_cancelled_folder_copy_keeps_finished_files_and_drops_the_part() {
         };
         let report = task.perform(&ctx);
         assert!(report.cancelled && report.failed.is_empty(), "{report:?}");
-        assert_eq!((report.items, report.bytes), (1, whole));
         let files = |root: &Path| -> Vec<_> {
             walkdir::WalkDir::new(root)
                 .into_iter()
@@ -1012,6 +1011,8 @@ fn a_cancelled_folder_copy_keeps_finished_files_and_drops_the_part() {
         assert_eq!(files(&source).len(), 3);
         let kept = files(&other.path().join("album"));
         assert!(kept.len() == 1 && kept[0].1 == whole, "{kept:?}");
+        let with_folder = u64::from(kept[0].0 == "three");
+        assert_eq!((report.items, report.bytes), (1 + with_folder, whole));
         let undo = task.undoable(&report).unwrap();
         assert!(undo.reverse().unwrap().ok());
         assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);

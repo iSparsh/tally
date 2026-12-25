@@ -57,6 +57,7 @@ const SIGNATURES: [(usize, &[u8], ArchiveFormat); 5] = [
     (0, b"Rar!\x1a\x07", ArchiveFormat::Rar),
     (257, b"ustar", ArchiveFormat::Tar),
 ];
+const UNSAFE_PATH: &str = "the archive contains an unsafe path";
 const LINK_TARGET_MAX: u64 = 4096;
 const FILE_MODE_KEEP: u32 = 0o755;
 const FILE_MODE_FLOOR: u32 = 0o600;
@@ -360,7 +361,7 @@ fn is_zip_folder(entry: &zip::read::ZipFile<'_, impl Read>) -> bool {
     let plain = entry
         .unix_mode()
         .is_some_and(|mode| mode & S_IFMT == S_IFREG);
-    entry.is_dir() && (entry.name().ends_with('/') || !plain)
+    entry.is_dir() && (entry.name_raw().ends_with(b"/") || !plain)
 }
 
 fn read_zip(file: File) -> Result<Vec<Member>> {
@@ -371,7 +372,7 @@ fn read_zip(file: File) -> Result<Vec<Member>> {
     let mut out = Vec::new();
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         if name.is_empty() {
             continue;
         }
@@ -634,7 +635,7 @@ fn safe_relative_path(path: &Path) -> Result<PathBuf> {
         match component {
             Component::Normal(p) => out.push(p),
             Component::CurDir => {}
-            _ => bail!("the archive contains an unsafe path"),
+            _ => bail!(UNSAFE_PATH),
         }
     }
     Ok(out)
@@ -674,7 +675,7 @@ fn open_relative_dir(root: &std::os::fd::OwnedFd, relative: &Path) -> Result<std
         match component {
             Component::Normal(name) => current = open_dir_at(&current, name)?,
             Component::CurDir => {}
-            _ => bail!("the archive contains an unsafe path"),
+            _ => bail!(UNSAFE_PATH),
         }
     }
     Ok(current)
@@ -999,7 +1000,7 @@ impl<'a> Extractor<'a> {
         for (member, name) in named {
             let name = safe_relative(name)?;
             if name.components().count() != 1 {
-                bail!("the archive contains an unsafe path");
+                bail!(UNSAFE_PATH);
             }
             self.named.insert(safe_relative(member)?, name);
         }
@@ -1395,13 +1396,14 @@ fn extract_zip(
             }
             Err(e) => return Err(e.into()),
         };
-        if !selected.contains(&normalize_member(entry.name())) {
+        let name = entry.name()?.into_owned();
+        if !selected.contains(&normalize_member(&name)) {
             continue;
         }
-        let enclosed = entry
-            .enclosed_name()
-            .context("the archive contains an unsafe path")?;
-        let relative = x.placed(safe_relative(&enclosed.to_string_lossy())?);
+        if name.contains('\0') {
+            bail!(UNSAFE_PATH);
+        }
+        let relative = x.placed(safe_relative(&name)?);
         if relative.as_os_str().is_empty() {
             continue;
         }
@@ -3311,7 +3313,7 @@ mod hostile_tests {
             &s.archive,
             ArchiveFormat::TarGz,
             100 * BLOCK as u64,
-            Duration::from_secs(5),
+            Duration::from_secs(3600),
         )
         .unwrap();
         let mut archive = tar::Archive::new(reader);

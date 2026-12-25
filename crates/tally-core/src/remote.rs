@@ -655,13 +655,9 @@ mod tests {
     }
 
     async fn wait_for(mut done: impl FnMut() -> bool) {
-        for _ in 0..600 {
-            if done() {
-                return;
-            }
+        while !done() {
             glib::timeout_future(Duration::from_millis(5)).await;
         }
-        panic!("the mount operation did not reply");
     }
 
     fn password_reply(user: Option<&str>, save: prompt::Save) -> prompt::Reply {
@@ -690,7 +686,7 @@ mod tests {
                 "smb://host/share",
                 false,
                 Some(handler(move |request| {
-                    pending.recv_timeout(Duration::from_secs(2)).unwrap();
+                    pending.recv().unwrap();
                     record.lock().unwrap().push(request.clone());
                     assert!(matches!(request, prompt::Request::Password(_)));
                     password_reply(Some("alice"), prompt::Save::ForSession)
@@ -706,7 +702,6 @@ mod tests {
                         | gio::AskPasswordFlags::SAVING_SUPPORTED),
                 ],
             );
-            glib::timeout_future(Duration::from_millis(25)).await;
             assert!(replies.borrow().is_empty());
             answer.send(()).unwrap();
             wait_for(|| op.password().is_some()).await;

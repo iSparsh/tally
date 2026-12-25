@@ -474,3 +474,104 @@ fn work(desk: &dyn Desk) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::Journal;
+
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Alone,
+        Joined,
+    }
+
+    struct Room(Sender<Seen>);
+
+    impl Desk for Room {
+        fn alone(&self, _: &Task) {
+            self.0.send(Seen::Alone).unwrap();
+        }
+
+        fn asked(&self, _: &Conflict) {}
+
+        fn finished(&self, _: &OpReport) {}
+
+        fn handed_over(&self) {
+            self.0.send(Seen::Joined).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_window_joins_an_archive_that_lost_its_first() {
+        let records = tempfile::tempdir().unwrap();
+        let task = Task::Compress {
+            sources: vec!["/a".into()],
+            dest: "/a.zip".into(),
+            format: crate::archive::ArchiveFormat::Zip,
+            compression: crate::archive::Compression::Fast,
+            password: None,
+        };
+        let journal = Journal::begin_in(records.path(), &task).unwrap();
+        let running = Running {
+            task: task.clone(),
+            line: journal.line(),
+        };
+        let (window, theirs) = UnixStream::pair().unwrap();
+        let (answer, answers) = unbounded();
+        let (secret, _secrets) = unbounded();
+        let (room, seen) = unbounded();
+        let line = Line {
+            stream: Mutex::new(theirs.try_clone().unwrap()),
+            alone: AtomicBool::new(false),
+            last: Mutex::default(),
+            waiting: Mutex::default(),
+            answers,
+            question: Mutex::default(),
+        };
+        let ctx = OpContext {
+            journal: Some(journal),
+            ..Default::default()
+        };
+        let listener = Listener {
+            line: &line,
+            ctx: &ctx,
+            task: &task,
+            answer: &answer,
+            secret: &secret,
+            desk: &Room(room),
+            over: &AtomicBool::new(false),
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| listener.listen(theirs));
+            drop(window);
+            assert_eq!(seen.recv().unwrap(), Seen::Alone);
+            assert!(line.alone());
+            let joined = scope.spawn(|| {
+                let bytes = Arc::new(Mutex::new(0));
+                let heard = bytes.clone();
+                let ctx = OpContext {
+                    progress: Some(Arc::new(move |progress: Progress| {
+                        *locked(&heard) = progress.done_bytes;
+                    })),
+                    ..Default::default()
+                };
+                let report = attach(&running, &ctx, || ()).unwrap();
+                (report.operation, *locked(&bytes))
+            });
+            assert_eq!(seen.recv().unwrap(), Seen::Joined);
+            assert!(!line.alone());
+            line.progress(Progress {
+                done_bytes: 7,
+                ..Default::default()
+            });
+            listener.over.store(true, Ordering::Release);
+            let report = OpReport {
+                operation: "packed".into(),
+                ..Default::default()
+            };
+            line.tell(&Tell::Done(Box::new(report))).unwrap();
+            assert_eq!(joined.join().unwrap(), ("packed".into(), 7));
+        });
+    }
+}

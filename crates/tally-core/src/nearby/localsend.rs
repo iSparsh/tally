@@ -1242,14 +1242,14 @@ impl Drop for LocalSendReceiver {
     }
 }
 
-fn expire_stale_session(shared: &ReceiverShared) {
+fn expire_stale_session(shared: &ReceiverShared, now: Instant) {
     let expired = {
         let Ok(mut guard) = shared.session.lock() else {
             return;
         };
         if let Some(session) = guard.as_ref()
             && !session.pending_approval
-            && session.last_activity.elapsed() >= shared.session_idle_timeout
+            && now.saturating_duration_since(session.last_activity) >= shared.session_idle_timeout
         {
             guard.take()
         } else {
@@ -1272,8 +1272,8 @@ fn run_accept_loop(
     expires_at: Instant,
 ) -> StopReason {
     while !shared.stop.load(Ordering::Acquire) {
-        expire_stale_session(&shared);
         let now = Instant::now();
+        expire_stale_session(&shared, now);
         if now >= expires_at {
             let idle = shared
                 .session
@@ -1554,7 +1554,7 @@ fn handle_prepare_upload(
     let session_id = random_token(&sender_alias);
     let total_items = expected_map.len() as u64;
 
-    expire_stale_session(shared);
+    expire_stale_session(shared, Instant::now());
     {
         let Ok(mut guard) = shared.session.lock() else {
             let _ = http::write_empty_response(reader.get_mut(), 500);
@@ -1871,7 +1871,7 @@ mod tests {
             port: 0,
             protocol,
             multicast: false,
-            duration: Duration::from_secs(30),
+            duration: DEFAULT_RECEIVE_DURATION,
             session_idle_timeout: DEFAULT_SESSION_IDLE_TIMEOUT,
         })
         .unwrap()
@@ -2134,14 +2134,7 @@ mod tests {
         cut.flush().unwrap();
         drop(cut);
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if let Ok(ReceiverEvent::Failed { .. }) =
-                rx.events().recv_timeout(Duration::from_millis(50))
-            {
-                break;
-            }
-        }
+        while !matches!(rx.events().recv().unwrap(), ReceiverEvent::Failed { .. }) {}
         assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0);
 
         let events2 = rx.events().clone();
@@ -2359,10 +2352,9 @@ mod tests {
         });
 
         let send_cancel = AtomicBool::new(false);
-        let held_until = Instant::now() + Duration::from_secs(5);
-        let send_res = send_files(&peer, "Sender", &[src], None, &send_cancel, |_| {
-            while !rx_cancel.load(Ordering::Acquire) && Instant::now() < held_until {
-                std::thread::sleep(Duration::from_millis(1));
+        let send_res = send_files(&peer, "Sender", &[src], None, &send_cancel, |progress| {
+            while progress.done_bytes > 0 && !rx_cancel.load(Ordering::Acquire) {
+                std::thread::yield_now();
             }
         });
         let saw_cancelled = approver.join().unwrap();
@@ -2373,54 +2365,55 @@ mod tests {
     }
 
     #[test]
-    fn stale_accepted_session_expires_and_duplicate_concurrent_upload_is_rejected() {
+    fn only_an_accepted_sender_gone_quiet_too_long_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rx = loopback_receiver(dir.path(), None, Protocol::Http);
+        let begun = Instant::now();
+        let cancel = Arc::new(AtomicBool::new(false));
+        *rx.shared.session.lock().unwrap() = Some(ActiveSession {
+            session_id: "quiet".into(),
+            sender_alias: "Ghost".into(),
+            dest_dir: dir.path().into(),
+            cancel: cancel.clone(),
+            pending_approval: true,
+            last_activity: begun,
+            total_bytes: 10,
+            done_bytes: 0,
+            total_items: 1,
+            done_items: 0,
+            files: HashMap::new(),
+            saved_files: Vec::new(),
+        });
+        let waiting = || rx.shared.session.lock().unwrap().is_some();
+        let limit = begun + DEFAULT_SESSION_IDLE_TIMEOUT;
+        expire_stale_session(&rx.shared, limit);
+        assert!(waiting());
+        rx.shared
+            .session
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .pending_approval = false;
+        expire_stale_session(&rx.shared, limit - Duration::from_millis(1));
+        assert!(waiting() && !cancel.load(Ordering::Acquire));
+        expire_stale_session(&rx.shared, limit);
+        assert!(!waiting() && cancel.load(Ordering::Acquire));
+        assert!(matches!(
+            rx.events().recv().unwrap(),
+            ReceiverEvent::Failed {
+                cancelled: false,
+                ..
+            }
+        ));
+        rx.stop();
+    }
+
+    #[test]
+    fn a_file_being_received_cannot_be_sent_twice() {
         let dir = tempfile::tempdir().unwrap();
         let dst = dir.path().join("dst");
         std::fs::create_dir_all(&dst).unwrap();
-
-        let mut rx = LocalSendReceiver::start(ReceiverConfig {
-            alias: "Timeout Receiver".into(),
-            dest_dir: dst.clone(),
-            pin: None,
-            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 0,
-            protocol: Protocol::Http,
-            multicast: false,
-            duration: Duration::from_millis(350),
-            session_idle_timeout: Duration::from_millis(120),
-        })
-        .unwrap();
-        let host = format!("127.0.0.1:{}", rx.port);
-        let events = rx.events().clone();
-        let approve_dest = dst.clone();
-        let watcher = std::thread::spawn(move || {
-            let mut saw_failed = false;
-            let mut saw_expired = false;
-            for ev in events {
-                match ev {
-                    ReceiverEvent::Offer(offer) => {
-                        offer
-                            .decision
-                            .send(OfferDecision::Accept {
-                                dest_dir: approve_dest.clone(),
-                                cancel: Arc::new(AtomicBool::new(false)),
-                            })
-                            .unwrap();
-                    }
-                    ReceiverEvent::Failed { cancelled, .. } => {
-                        if !cancelled {
-                            saw_failed = true;
-                        }
-                    }
-                    ReceiverEvent::Stopped { reason } => {
-                        saw_expired = reason == StopReason::Expired;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            (saw_failed, saw_expired)
-        });
 
         let prepare = serde_json::json!({
             "info": {
@@ -2439,24 +2432,6 @@ mod tests {
                 }
             }
         });
-        let mut s = TcpStream::connect(&host).unwrap();
-        http::write_request_bytes(
-            &mut s,
-            "POST",
-            "/api/localsend/v2/prepare-upload",
-            &host,
-            Some("application/json"),
-            &serde_json::to_vec(&prepare).unwrap(),
-        )
-        .unwrap();
-        let head = http::read_response_head(&mut BufReader::new(s)).unwrap();
-        assert_eq!(head.status, 200);
-
-        let (saw_failed, saw_expired) = watcher.join().unwrap();
-        assert!(saw_failed);
-        assert!(saw_expired);
-        rx.stop();
-
         let mut rx2 = loopback_receiver(&dst, None, Protocol::Http);
         let host2 = format!("127.0.0.1:{}", rx2.port);
         let events2 = rx2.events().clone();
@@ -2504,7 +2479,13 @@ mod tests {
         )
         .unwrap();
         first.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(40));
+        let begun = || {
+            let session = rx2.shared.session.lock().unwrap();
+            session.as_ref().unwrap().files["f1"].in_progress
+        };
+        while !begun() {
+            std::thread::yield_now();
+        }
 
         let mut dup = TcpStream::connect(&host2).unwrap();
         write!(

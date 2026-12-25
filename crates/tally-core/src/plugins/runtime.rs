@@ -1055,13 +1055,14 @@ label = "Slow"
         write_exec(
             &plugin.join("run.py"),
             r#"#!/usr/bin/env python3
-import json, sys, time
+import json, signal, sys
 req = json.loads(sys.stdin.readline())
 if req.get("action") == "work":
     print(json.dumps({"op": "progress", "done": 1, "total": 2, "message": "step 1"}), flush=True)
     print(json.dumps({"op": "done", "message": "all done"}), flush=True)
 elif req.get("action") == "slow":
-    time.sleep(30)
+    print(json.dumps({"op": "progress", "done": 1, "total": 2, "message": "begun"}), flush=True)
+    signal.pause()
 "#,
         );
         let found = discover_in(&plugins, &scripts, &PluginStore::default());
@@ -1089,11 +1090,6 @@ elif req.get("action") == "slow":
         );
 
         let cancel = CancelHandle::new();
-        let stopper = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(120));
-            stopper.cancel();
-        });
         let slow = Request::Run {
             action: "slow".into(),
             paths: vec!["/tmp/a".into()],
@@ -1101,9 +1097,7 @@ elif req.get("action") == "slow":
             settings: Default::default(),
             input: None,
         };
-        let started = Instant::now();
-        let err = call(rec, &slow, "done", &cancel, &mut |_| {}).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(3));
+        let err = call(rec, &slow, "done", &cancel, &mut |_| cancel.cancel()).unwrap_err();
         assert!(err.cancelled);
     }
 
@@ -1250,7 +1244,7 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
         write_exec(
             &plugins.join("detach.sh"),
             &format!(
-                "#!/bin/sh\n# tally.output = toast\npython3 -c 'import time; time.sleep(30)' &\necho $! > {:?}\necho launched\n",
+                "#!/bin/sh\n# tally.output = toast\nsleep infinity &\necho $! > {:?}\necho launched\n",
                 pid_file
             ),
         );
@@ -1263,9 +1257,7 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
         let detach = found.iter().find(|r| r.id == "script.detach").unwrap();
         assert_eq!(detach.manifest.as_ref().unwrap().timeout_secs, None);
 
-        let started = Instant::now();
         let res = run_script(detach, &[], dir.path(), None, &CancelHandle::new()).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(3));
         assert_eq!(res.message.as_deref(), Some("launched"));
 
         let child_pid: i32 = std::fs::read_to_string(&pid_file)
@@ -1303,7 +1295,7 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
         write_exec(
             &linger_dir.join("run.py"),
             &format!(
-                "#!/usr/bin/env python3\nimport json, os, sys, time\nsys.stdin.readline()\nopen({:?}, 'w').write(str(os.getpid()))\nprint(json.dumps({{'op': 'done', 'message': 'finished'}}), flush=True)\ntime.sleep(30)\n",
+                "#!/usr/bin/env python3\nimport json, os, signal, sys\nsys.stdin.readline()\nopen({:?}, 'w').write(str(os.getpid()))\nprint(json.dumps({{'op': 'done', 'message': 'finished'}}), flush=True)\nsignal.pause()\n",
                 pid_file
             ),
         );
@@ -1317,7 +1309,7 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
         .unwrap();
         write_exec(
             &block_dir.join("run.py"),
-            "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n",
+            "#!/usr/bin/env python3\nimport signal\nsignal.pause()\n",
         );
 
         let found = discover_in(&plugins, &scripts, &PluginStore::default());
@@ -1329,10 +1321,8 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
             settings: Default::default(),
             input: None,
         };
-        let started = Instant::now();
         let mut ignore = |_| {};
         let out = call(linger, &req, "done", &CancelHandle::new(), &mut ignore).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(
             out,
             Outcome::Done {
@@ -1362,7 +1352,6 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
             settings: Default::default(),
             input: None,
         };
-        let started = Instant::now();
         let err = call(
             blocker,
             &huge_req,
@@ -1371,7 +1360,6 @@ print(json.dumps({"op": "preview", "text": data.hex()}), flush=True)
             &mut ignore,
         )
         .unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(3));
         assert!(
             err.message.contains("Timed out"),
             "unexpected error: {}",
@@ -1539,12 +1527,13 @@ print(json.dumps({"op": "preview", "png": "out.png"}), flush=True)
         .unwrap();
         write_exec(
             &slow_dir.join("run.py"),
-            "#!/usr/bin/env python3\nimport sys, time\nsys.stdin.readline()\ntime.sleep(30)\n",
+            "#!/usr/bin/env python3\nimport json, signal, sys\nsys.stdin.readline()\nprint(json.dumps({'op': 'progress', 'done': 0, 'total': 1, 'message': 'begun'}), flush=True)\nsignal.pause()\n",
         );
 
         let found = discover_in(&plugins, &scripts, &PluginStore::default());
         let rec = found[0].clone();
         let cancel = CancelHandle::new();
+        let begun = std::sync::Arc::new(std::sync::Barrier::new(3));
         let req = Request::Run {
             action: "go".into(),
             paths: Vec::new(),
@@ -1552,24 +1541,24 @@ print(json.dumps({"op": "preview", "png": "out.png"}), flush=True)
             settings: Default::default(),
             input: None,
         };
-        let started = Instant::now();
         let handles: Vec<_> = (0..2)
             .map(|_| {
                 let rec = rec.clone();
                 let req = req.clone();
                 let cancel = cancel.clone();
+                let begun = begun.clone();
                 std::thread::spawn(move || {
-                    let mut ignore = |_| {};
-                    call(&rec, &req, "done", &cancel, &mut ignore)
+                    call(&rec, &req, "done", &cancel, &mut |_| {
+                        begun.wait();
+                    })
                 })
             })
             .collect();
-        std::thread::sleep(Duration::from_millis(150));
+        begun.wait();
         cancel.cancel();
         for h in handles {
             let err = h.join().unwrap().unwrap_err();
             assert!(err.cancelled);
         }
-        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

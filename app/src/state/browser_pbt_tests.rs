@@ -387,6 +387,7 @@ fn pbt_single_pane_navigation_selection_and_history() {
     .id("browser-single-pane-nav-selection-history")
     .runs(NAV_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -596,6 +597,7 @@ fn pbt_miller_column_chain_and_stale_column_rejection() {
     .id("browser-miller-columns-and-stale-ids")
     .runs(MILLER_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -685,6 +687,7 @@ fn unmount_property(id: &'static str) {
     .id(id)
     .runs(UNMOUNT_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -902,5 +905,6 @@ fn pbt_pane_sort_group_filter_and_listing_stamps() {
     .id("browser-pane-sort-group-filter-stamps")
     .runs(VIEW_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }

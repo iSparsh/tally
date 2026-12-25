@@ -762,6 +762,7 @@ mod rich {
         })
         .id("any_rich_history_undoes_and_redoes_exactly")
         .runs(200)
+        .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
         .check();
     }
 }

@@ -2474,6 +2474,7 @@ mod tests {
         .id("fuzz-trash-info-and-directorysizes")
         .runs(RUNS)
         .failure_dir("none")
+        .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
         .check();
     }
 }

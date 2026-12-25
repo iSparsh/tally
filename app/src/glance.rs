@@ -2039,14 +2039,14 @@ mod tests {
         let player = Player::audio(path.clone());
         player.set_muted(true);
         player.play();
-        let started = Instant::now();
-        let error = loop {
+        let mut failure = None;
+        crate::patience::wait("the player", || {
             if let PlayerState::Failed(error) = player.state() {
-                break error;
+                failure = Some(error);
             }
-            assert!(started.elapsed() < Duration::from_secs(20), "never failed");
-            std::thread::sleep(Duration::from_millis(20));
-        };
+            failure.is_some()
+        });
+        let error = failure.unwrap();
         let note = playback_note(&error, Kind::Audio);
         assert!(note == DAMAGED_AUDIO || note == PLUGIN_ERROR, "{error}");
     }

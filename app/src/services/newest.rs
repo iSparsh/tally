@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use parking_lot::Mutex;
 
-use super::{Services, guarded};
+use super::{Services, busy::Busy, guarded};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lane {
@@ -48,6 +48,11 @@ impl Newest {
 impl Services {
     pub fn newest(&self, window: u64, lane: Lane, work: impl FnOnce() + Send + 'static) {
         let key = (window, lane);
+        let busy = Busy::on(window);
+        let work = move || {
+            let _busy = busy.begin();
+            work();
+        };
         let Some(first) = self.newest.claim(key, Box::new(work)) else {
             return;
         };

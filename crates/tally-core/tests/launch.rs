@@ -11,7 +11,6 @@ fn launched_programs_use_the_requested_working_directory() {
 }
 
 use std::os::unix::fs::PermissionsExt;
-use std::time::{Duration, Instant};
 
 fn terminal(dir: &Path, name: &str, record: &Path) -> PathBuf {
     let path = dir.join(name);
@@ -20,21 +19,16 @@ fn terminal(dir: &Path, name: &str, record: &Path) -> PathBuf {
         format!("#!/bin/sh\npwd -P > \"{}\"\n", record.display()),
     )
     .unwrap();
+    let pipe = std::process::Command::new("mkfifo").arg(record).status();
+    assert!(pipe.unwrap().success());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
 
 fn recorded(record: &Path) -> PathBuf {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Ok(text) = std::fs::read_to_string(record)
-            && text.ends_with('\n')
-        {
-            return PathBuf::from(text.trim());
-        }
-        assert!(Instant::now() < deadline, "the launcher did not run");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let text = std::fs::read_to_string(record).unwrap();
+    std::fs::remove_file(record).unwrap();
+    PathBuf::from(text.trim())
 }
 
 fn terminals_that_take_a_folder_ignore_the_launcher_directory() {

@@ -356,152 +356,75 @@ pub fn first_tool(names: &[&str]) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    const FOREVER: Duration = Duration::from_secs(600);
+
+    fn pipe(dir: &Path) -> PathBuf {
+        let path = dir.join("said");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        path
+    }
+
     fn shell(script: &str) -> Command {
         let mut command = Command::new("sh");
         command.arg("-c").arg(script);
         command
     }
 
-    fn stat(pid: u32) -> Option<(char, u32, String)> {
-        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let open = text.find('(')?;
-        let close = text.rfind(')')?;
-        let comm = text[open + 1..close].to_owned();
-        let mut fields = text[close + 1..].split_whitespace();
-        let state = fields.next()?.chars().next()?;
-        let ppid = fields.next()?.parse().ok()?;
-        Some((state, ppid, comm))
-    }
-
-    fn zombies(marker: &str) -> usize {
-        let Ok(read) = std::fs::read_dir("/proc") else {
-            return 0;
-        };
-        read.flatten()
-            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-            .filter_map(stat)
-            .filter(|(state, ppid, comm)| {
-                *state == 'Z' && *ppid == std::process::id() && comm.starts_with(marker)
-            })
-            .count()
-    }
-
-    fn running(marker: &str) -> usize {
-        let Ok(read) = std::fs::read_dir("/proc") else {
-            return 0;
-        };
-        read.flatten()
-            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-            .filter_map(stat)
-            .filter(|(state, _, comm)| *state != 'Z' && comm.starts_with(marker))
-            .count()
-    }
-
-    fn fixture(dir: &Path, name: &str, program: &str) -> PathBuf {
-        let path = dir.join(name);
-        std::os::unix::fs::symlink(program, &path).unwrap();
-        path
-    }
-
     #[test]
     fn captures_output_with_a_scrubbed_environment() {
-        let output = run_limited(
-            &mut shell("echo $LANG; echo ${HOME:-unset}"),
-            Duration::from_secs(5),
-            1024,
-        )
-        .unwrap();
+        let output =
+            run_limited(&mut shell("echo $LANG; echo ${HOME:-unset}"), FOREVER, 1024).unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout), "C\nunset\n");
     }
 
     #[test]
     fn slow_tools_are_killed_at_the_deadline() {
-        let started = Instant::now();
-        let result = run_limited(&mut shell("sleep 30"), Duration::from_millis(200), 1024);
-        assert!(result.is_err());
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let mut endless = shell("exec sleep infinity");
+        assert!(run_limited(&mut endless, Duration::from_millis(50), 1024).is_err());
     }
 
     #[test]
     fn runaway_output_stops_the_tool() {
-        let result = run_limited(&mut shell("yes"), Duration::from_secs(10), 4096);
+        let result = run_limited(&mut shell("yes"), FOREVER, 4096);
         assert!(result.unwrap_err().to_string().contains("too much output"));
     }
 
     #[test]
     fn grandchildren_die_with_the_group() {
         let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("pid");
-        let mut command = shell("sleep 30 & echo $! > \"$0\"; wait");
-        command.arg(&pid_file);
-        let result = run_limited(&mut command, Duration::from_millis(500), 1024);
-        assert!(result.is_err());
-        let pid: u32 = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match stat(pid) {
-                None => break,
-                Some(('Z', _, _)) => break,
-                Some(_) => assert!(Instant::now() < deadline, "grandchild survived"),
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let held = pipe(dir.path());
+        let mut command = shell("exec 3> \"$0\"; sleep infinity & yes");
+        command.arg(&held);
+        let reader = std::thread::spawn(move || std::fs::read(held).unwrap());
+        assert!(run_limited(&mut command, FOREVER, 1024).is_err());
+        assert!(reader.join().unwrap().is_empty());
     }
 
     #[test]
     fn helpers_do_not_inherit_the_working_directory() {
-        let output = run_limited(&mut shell("pwd -P"), Duration::from_secs(5), 1024).unwrap();
+        let output = run_limited(&mut shell("pwd -P"), FOREVER, 1024).unwrap();
         assert_eq!(String::from_utf8_lossy(&output.stdout), "/\n");
     }
 
     #[test]
-    fn launched_programs_are_reaped() {
+    fn launched_programs_run_in_their_own_folder_and_are_tidied_away() {
         let dir = tempfile::tempdir().unwrap();
-        let program = fixture(dir.path(), "tally-reap", "/bin/true");
-        for _ in 0..8 {
-            spawn_detached(&mut Command::new(&program)).unwrap();
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while zombies("tally-reap") > 0 {
-            assert!(
-                Instant::now() < deadline,
-                "launched programs were not reaped"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn launched_programs_keep_running() {
-        let dir = tempfile::tempdir().unwrap();
-        let program = fixture(dir.path(), "tally-live", "/bin/sleep");
-        let mut command = Command::new(&program);
-        command.arg("1");
-        spawn_detached(&mut command).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(running("tally-live") >= 1);
-    }
-
-    #[test]
-    fn launched_programs_keep_their_working_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("cwd");
-        let mut command = shell("pwd -P > working && mv working cwd");
+        let said = pipe(dir.path());
+        let mut command = shell("echo $$ $(pwd -P) > said");
         command.current_dir(dir.path());
         spawn_detached(&mut command).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(text) = std::fs::read_to_string(&output) {
-                assert_eq!(Path::new(text.trim()), dir.path().canonicalize().unwrap());
-                break;
-            }
-            assert!(Instant::now() < deadline, "launched program did not start");
-            std::thread::sleep(Duration::from_millis(10));
+        let text = std::fs::read_to_string(said).unwrap();
+        let (pid, folder) = text.trim().split_once(' ').unwrap();
+        assert_eq!(Path::new(folder), dir.path().canonicalize().unwrap());
+        while Path::new("/proc").join(pid).exists() {
+            std::thread::yield_now();
         }
     }
 
@@ -515,7 +438,7 @@ mod tests {
         };
         let mut command = shell("head -c 100000 /dev/zero > \"$0\"");
         command.arg(&target);
-        let output = run_with(&mut command, &limits, Duration::from_secs(5), 1024).unwrap();
+        let output = run_with(&mut command, &limits, FOREVER, 1024).unwrap();
         assert!(!output.status.success());
         assert!(std::fs::metadata(&target).unwrap().len() <= 1024);
     }

@@ -446,6 +446,7 @@ fn damaged_and_arbitrary_archives_never_panic_or_escape_destination() {
     .id("fuzz-archive-damaged-and-arbitrary")
     .runs(ARCHIVE_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -493,6 +494,7 @@ fn adversarial_archives_never_write_outside_destination() {
     .id("fuzz-archive-adversarial-containment")
     .runs(ARCHIVE_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -727,6 +729,7 @@ fn entry_comparators_and_order_form_a_total_order() {
     .id("fuzz-entry-order-total-order")
     .runs(SORT_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -800,6 +803,7 @@ fn arrange_grouping_and_formatting_handle_extreme_entries() {
     .id("fuzz-arrange-and-format-extreme")
     .runs(SORT_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -886,6 +890,7 @@ fn damaged_and_arbitrary_images_never_panic_or_exceed_bounds() {
     .id("fuzz-worker-and-thumbnails-images")
     .runs(MEDIA_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
 
@@ -927,5 +932,6 @@ fn rgba_constructor_and_thumbnail_helpers_reject_invalid_inputs() {
     .id("fuzz-rgba-and-thumbnail-helpers")
     .runs(SORT_RUNS)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }

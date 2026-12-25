@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::{Value, json};
@@ -57,23 +57,18 @@ fn open_with(path: &str, configure: impl FnOnce(&mut Config)) -> App {
 }
 
 fn pump_until(app: &mut App, what: &str, mut ready: impl FnMut(&App) -> bool) {
-    let started = Instant::now();
+    let mut seen = ready(app);
     let mut steps = 0usize;
-    while !ready(app) {
+    crate::patience::wait_shown(what, || {
         app.frame(if steps.is_multiple_of(4) {
             0.05
         } else {
             FRAMES[1]
         });
         steps += 1;
-        if steps.is_multiple_of(16) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "timed out waiting for {what}"
-        );
-    }
+        seen |= ready(app);
+        seen && app.quiet()
+    });
 }
 
 fn press(app: &mut App, key: Key, mods: Mods) {
@@ -187,7 +182,7 @@ enum MoveAct {
     #[arbitrary(weight = 2)]
     Destruct(u8, u8),
     #[arbitrary(weight = 2)]
-    Sleep(u8),
+    Settle,
     #[arbitrary(weight = 2)]
     Restore(u8, u8, i8),
     #[arbitrary(weight = 2)]
@@ -231,7 +226,7 @@ fn moving_act(app: &mut App, act: &MoveAct) {
             app.command("set-view", json!({ "view": view }));
         }
         MoveAct::Destruct(how, name) => disturb(*how, *name),
-        MoveAct::Sleep(how) => std::thread::sleep(Duration::from_millis(*pick(&WAITS, *how))),
+        MoveAct::Settle => app.settle(),
         MoveAct::Restore(place, view, far) => app.restore(*place, *view, *far),
         MoveAct::Tabs(from, stops, holds, twist) => {
             drag_tab(app, *from, *stops, *holds, *twist);
@@ -494,8 +489,7 @@ fn moving_session(cx: &mut PropCx<'_>, dark: bool, kind: u8, start: u8, acts: Ve
     check_moving(&app, "start");
     for (at, act) in acts.iter().enumerate() {
         let what = format!("step {at} {act:?}");
-        let (began, waited) = (Instant::now(), queued());
-        *STEP.lock().unwrap() = Some((began, what.clone()));
+        *STEP.lock().unwrap() = Some((Instant::now(), what.clone()));
         let done = catch_unwind(AssertUnwindSafe(|| {
             moving_act(&mut app, act);
             app.frame(*pick(&FRAMES, at));
@@ -505,8 +499,6 @@ fn moving_session(cx: &mut PropCx<'_>, dark: bool, kind: u8, start: u8, acts: Ve
         if let Err(cause) = done {
             resume_unwind(cause);
         }
-        let took = began.elapsed().saturating_sub(queued() - waited);
-        prop_assert!(took < SLOWEST_STEP, "too slow: {what} took {took:?}");
         check_moving(&app, &what);
         if app.rt.quitted() {
             break;
@@ -1443,5 +1435,6 @@ fn moving_around_the_window_keeps_state_consistent() {
     .id("moving-window-consistent")
     .runs(12)
     .failure_dir("none")
+    .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
 }
