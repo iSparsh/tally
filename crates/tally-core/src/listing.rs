@@ -281,6 +281,9 @@ pub fn names(location: &Location, opts: ListOptions) -> anyhow::Result<Names> {
         Location::Network => Vec::new().into(),
         Location::Archive(archive) => crate::archive::list_folder(archive, opts)?.into(),
         Location::Remote { uri, .. } => {
+            if let Some(need) = crate::needs::for_address(uri) {
+                anyhow::bail!("{} is not installed", need.label());
+            }
             let mut entries = crate::remote::list(uri)?;
             entries.retain(|entry| {
                 (opts.show_hidden || !entry.hidden) && (opts.show_backups || !entry.backup)

@@ -695,22 +695,18 @@ pub fn start_rclone_mount(
     let slug = slug_for_key("cloud", remote, remote);
     let mountpoint = prepare_mountpoint(base_dir, &slug)?;
 
-    let mut cmd = Command::new(rclone_bin);
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(|k| k.starts_with("RCLONE_") && k != "RCLONE_CONFIG")
-        {
-            cmd.env_remove(key);
-        }
-    }
+    let mut cmd = crate::nearby::rclone::clean_command(rclone_bin);
     cmd.arg("mount")
         .arg("--vfs-cache-mode")
-        .arg("full")
+        .arg("writes")
         .arg("--dir-cache-time")
-        .arg("30s")
+        .arg("5m")
+        .arg("--vfs-cache-max-age")
+        .arg("5m")
         .arg("--poll-interval")
-        .arg("15s");
+        .arg("15s")
+        .arg("--devname")
+        .arg(format!("{remote}:"));
     if let Some(cfg) = config_path {
         cmd.arg("--config").arg(cfg);
     }

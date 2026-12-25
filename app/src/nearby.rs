@@ -7,20 +7,23 @@ use rune::{
     text,
 };
 use rune_kit::{
-    Badge, Button, ButtonVariant, Callout, Checkbox, ControlSize, Divider, IconButton,
-    IconButtonVariant, Kit, Progress, ScrollBar, Spinner, Switch, TextInput, headless,
+    Button, ButtonVariant, Callout, ControlSize, Divider, IconButton, IconButtonVariant, Kit,
+    Progress, ScrollBar, Spinner, Switch, TextInput, headless,
 };
+use tally_core::config::Integration;
 use tally_core::entry::format_size;
 use tally_core::location::{Location, display_local};
 use tally_core::nearby::connect::{ConnectSpec, ServerProtocol};
 use tally_core::nearby::localsend::{IncomingOffer, LocalSendPeer, OfferDecision};
 use tally_core::nearby::rclone::CloudRemote;
-use tally_core::nearby::tailscale::{TailscalePeer, TailscaleState, WaitingFile};
+use tally_core::nearby::tailscale::{
+    TailscaleError, TailscalePeer, TailscaleState, WaitingFile, valid_login,
+};
 use tally_core::nearby::{TransferProgress, default_receive_dir};
 
 use crate::actions;
 use crate::lucide;
-use crate::services::NearbyEvent;
+use crate::services::{NearbyEvent, RECEIVE_ENDED, TailscaleAsk};
 use crate::state::{Dialog, Ui, stray};
 
 const PICKER_WIDTH: f32 = 520.0;
@@ -38,16 +41,27 @@ const PAGE_SECTION_GAP: f32 = 20.0;
 const PAGE_ROW_MIN_H: f32 = 48.0;
 const PAGE_ROW_PX: f32 = 12.0;
 const PAGE_ROW_PY: f32 = 8.0;
+const SIGN_IN_REFRESH: Duration = Duration::from_secs(3);
+const SIGN_IN_WAIT: Duration = Duration::from_secs(5 * 60);
+const TAILNET_REFRESH: Duration = Duration::from_secs(60);
+const LAST_MINUTE: Duration = Duration::from_secs(60);
+const RECEIVE_ART: f32 = 128.0;
+const RECEIVE_CORE: f32 = 56.0;
+const RECEIVE_RINGS: [f32; 2] = [92.0, 128.0];
+const RECEIVE_ENTER: f32 = 0.92;
+const RECEIVE_STAGGER: f32 = 0.05;
+const PIN_HEIGHT: f32 = 32.0;
+const RECEIVE_BAR: f32 = 320.0;
 const QUEUED_OFFER_TTL: Duration = Duration::from_secs(58);
 
 #[derive(Clone, Debug)]
 pub struct ActiveReceive {
     pub alias: String,
-    pub port: u16,
     pub pin: Option<String>,
-    pub expires_at: Instant,
+    pub expires_at: Option<Instant>,
     pub dest_dir: PathBuf,
     pub progress: Option<TransferProgress>,
+    pub received: Option<(String, Vec<PathBuf>)>,
 }
 
 pub struct NearbyState {
@@ -60,8 +74,11 @@ pub struct NearbyState {
     pub localsend_error: Option<String>,
     pub localsend_scanning: bool,
     pub receiver: Option<ActiveReceive>,
-    pub receive_require_pin: bool,
-    pub receive_dir: PathBuf,
+    pub tailscale_command: Option<String>,
+    pub tailscale_asking: Option<TailscaleAsk>,
+    pub tailscale_seen: Option<Instant>,
+    pub signing_in: Option<Integration>,
+    pub signing_in_until: Option<Instant>,
     pub mount_busy: HashSet<String>,
     pub pending_pins: VecDeque<(LocalSendPeer, Vec<PathBuf>, bool)>,
     pub pending_offers: VecDeque<(IncomingOffer, Instant)>,
@@ -79,11 +96,123 @@ impl Default for NearbyState {
             localsend_error: None,
             localsend_scanning: false,
             receiver: None,
-            receive_require_pin: false,
-            receive_dir: default_receive_dir(),
+            tailscale_command: None,
+            tailscale_asking: None,
+            tailscale_seen: None,
+            signing_in: None,
+            signing_in_until: None,
             mount_busy: HashSet::new(),
             pending_pins: VecDeque::new(),
             pending_offers: VecDeque::new(),
+        }
+    }
+}
+
+impl NearbyState {
+    pub fn tailnet_device(&self, id: &str) -> Option<&TailscalePeer> {
+        match &self.tailscale {
+            TailscaleState::Ready { peers, .. } => peers.iter().find(|peer| peer.id == id),
+            _ => None,
+        }
+    }
+}
+
+pub fn receive_folder(s: &Ui) -> PathBuf {
+    s.services
+        .config()
+        .integrations
+        .receive_folder
+        .clone()
+        .unwrap_or_else(default_receive_dir)
+}
+
+pub fn device_place(s: &Ui, peer: &TailscalePeer) -> Option<Location> {
+    let config = s.services.config();
+    let wanted = &config.integrations;
+    peer.browse_uri(wanted.tailnet_protocol, &wanted.tailnet_user)
+        .map(|uri| Location::Remote {
+            uri,
+            label: peer.label.clone(),
+        })
+}
+
+pub fn open_device(s: &mut Ui, peer: &TailscalePeer) {
+    if !peer.online {
+        actions::toast(s, &format!("{} is offline", peer.label), None);
+    } else if let Some(place) = device_place(s, peer) {
+        s.navigate(place);
+    } else {
+        open_send_files_dialog(s, DeviceSendTarget::Tailscale(peer.clone()));
+    }
+}
+
+pub fn device_terminal(s: &mut Ui, peer: TailscalePeer, _: &mut Tx) {
+    let config = s.services.config();
+    let user = &config.integrations.tailnet_user;
+    let target = if valid_login(user) {
+        format!("{user}@{}", peer.host)
+    } else {
+        peer.host.clone()
+    };
+    let configured = config.general.terminal_command.clone();
+    s.services.offload(
+        s.id,
+        move || {
+            let ssh = tally_core::xdg::which("ssh").ok_or("OpenSSH is not installed")?;
+            tally_core::xdg::run_in_terminal(&ssh, &["--".into(), target], &configured)
+                .map_err(|error| error.to_string())
+        },
+        |s, _, opened| {
+            if let Err(error) = opened {
+                actions::error_with_location(
+                    s,
+                    "Could not open a terminal",
+                    error,
+                    Some("Open Terminal"),
+                );
+            }
+        },
+    );
+}
+
+fn tailnet_shown(s: &Ui) -> bool {
+    let config = s.services.config();
+    config.integrations.tailscale
+        && config.integrations.tailnet_in_sidebar
+        && s.sidebar_open
+        && !s.away
+        && s.offers(&Location::Network)
+}
+
+pub fn ask_after_tailscale(s: &mut Ui) {
+    s.nearby.tailscale_seen = Some(Instant::now());
+    s.services.refresh_tailscale(s.id);
+}
+
+pub fn tailnet_poll(s: &mut Ui, tx: &mut Tx) {
+    if !tailnet_shown(s) {
+        return;
+    }
+    let focused = s.window_focused.get();
+    let every = match s.nearby.signing_in_until {
+        Some(until) if Instant::now() < until && !s.nearby.tailscale.is_ready() => SIGN_IN_REFRESH,
+        _ => TAILNET_REFRESH,
+    };
+    let absent = s.nearby.tailscale_loaded && s.nearby.tailscale == TailscaleState::NotInstalled;
+    match s.nearby.tailscale_seen.map(|at| at.elapsed()) {
+        Some(_) if absent => {}
+        Some(age) if age < every => {
+            if focused {
+                tx.wake_after(every - age);
+            }
+        }
+        Some(_) if !focused => {}
+        _ => {
+            s.nearby.tailscale_seen = Some(Instant::now());
+            ask_after_tailscale(s);
+            if focused {
+                tx.wake_after(every);
+            }
         }
     }
 }
@@ -413,8 +542,10 @@ struct PickerItem {
 }
 
 pub fn refresh(s: &mut Ui, force_localsend: bool) {
-    s.nearby.tailscale_loading = true;
-    s.nearby.localsend_scanning = true;
+    let config = s.services.config();
+    s.nearby.tailscale_loading = config.integrations.tailscale;
+    s.nearby.localsend_scanning = config.integrations.localsend;
+    crate::integrations::look(s);
     s.services.refresh_nearby(s.id, force_localsend);
 }
 
@@ -499,6 +630,10 @@ pub fn close_send_picker(s: &mut Ui, tx: &mut Tx) {
 }
 
 pub fn open_connect_dialog(s: &mut Ui) {
+    if !s.services.config().integrations.servers {
+        crate::settings::open_integration(s, Integration::Servers);
+        return;
+    }
     s.context_menu = None;
     s.send_picker = None;
     s.palette = None;
@@ -518,10 +653,16 @@ pub fn toggle_receive(s: &mut Ui) {
     if s.nearby.receiver.is_some() {
         s.services.stop_localsend_receive(s.id);
     } else {
-        let dest = s.nearby.receive_dir.clone();
-        let pin = s.nearby.receive_require_pin;
-        s.services.start_localsend_receive(s.id, dest, pin);
+        start_receive(s);
     }
+}
+
+fn start_receive(s: &mut Ui) {
+    let dest = receive_folder(s);
+    let pin = s.services.config().integrations.receive_pin;
+    s.services
+        .update_config(|c| c.integrations.localsend = true);
+    s.services.start_localsend_receive(s.id, dest, pin);
 }
 
 pub fn accept_incoming_transfer(s: &mut Ui) {
@@ -530,11 +671,10 @@ pub fn accept_incoming_transfer(s: &mut Ui) {
     };
     let dest_dir = PathBuf::from(dest.text.trim());
     let dest_dir = if dest_dir.as_os_str().is_empty() {
-        s.nearby.receive_dir.clone()
+        receive_folder(s)
     } else {
         dest_dir
     };
-    s.nearby.receive_dir = dest_dir.clone();
     s.services.accept_localsend_offer(s.id, *offer, dest_dir);
 }
 
@@ -631,12 +771,58 @@ pub fn disconnect_network_mount(s: &mut Ui, path: PathBuf, label: String) {
 
 pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
     match event {
+        NearbyEvent::TailscaleAnswered { ask, page, result } => {
+            s.nearby.tailscale_asking = None;
+            match result {
+                Ok(()) => {
+                    s.nearby.tailscale_command = None;
+                    if let Some(page) = page {
+                        s.nearby.signing_in_until = Some(Instant::now() + SIGN_IN_WAIT);
+                        actions::toast(s, "Finish signing in in your browser", None);
+                        s.services.background(move || {
+                            if let Err(error) = tally_core::xdg::open_uri(&page) {
+                                tracing::warn!("sign-in page: {error}");
+                            }
+                        });
+                    }
+                }
+                Err(TailscaleError::NeedsPermission { command }) => {
+                    s.nearby.tailscale_command = Some(command);
+                    crate::settings::open_integration(s, Integration::Tailscale);
+                }
+                Err(error) => actions::error_with_location(
+                    s,
+                    "Tailscale did not answer",
+                    error.to_string(),
+                    Some(crate::integrations::ask_label(ask)),
+                ),
+            }
+        }
+        NearbyEvent::DriveSignedIn { which, result } => {
+            s.nearby.signing_in = None;
+            match result {
+                Ok(name) => {
+                    actions::toast(s, &format!("Signed in to {name}"), None);
+                }
+                Err(error) if error.is_empty() => {}
+                Err(error) => actions::error_with_location(
+                    s,
+                    &format!("Could not sign in to {}", crate::integrations::title(which)),
+                    error,
+                    Some("Sign In"),
+                ),
+            }
+        }
         NearbyEvent::TailscaleLoaded {
             state,
             waiting,
             waiting_error,
         } => {
+            if state.is_ready() {
+                s.nearby.tailscale_command = None;
+            }
             s.nearby.tailscale = state;
+            s.nearby.tailscale_seen = Some(Instant::now());
             s.nearby.tailscale_loaded = true;
             s.nearby.tailscale_loading = false;
             s.nearby.waiting_files = waiting;
@@ -666,18 +852,17 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
         }
         NearbyEvent::ReceiveStarted {
             alias,
-            port,
             pin,
             expires_at,
             dest_dir,
         } => {
             s.nearby.receiver = Some(ActiveReceive {
                 alias,
-                port,
                 pin,
                 expires_at,
                 dest_dir,
                 progress: None,
+                received: None,
             });
         }
         NearbyEvent::ReceiveStopped { reason } => {
@@ -685,7 +870,9 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
             while let Some((offer, _)) = s.nearby.pending_offers.pop_front() {
                 let _ = offer.decision.send(OfferDecision::Decline);
             }
-            if let Some(msg) = reason {
+            if reason.as_deref() == Some(RECEIVE_ENDED) {
+                actions::toast(s, "Stopped receiving files", reason);
+            } else if let Some(msg) = reason {
                 let title = if started {
                     "Stopped receiving files"
                 } else {
@@ -693,6 +880,12 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
                 };
                 actions::error_with_location(s, title, msg, Some("Receive"));
             }
+        }
+        NearbyEvent::ReceiveOffer(offer)
+            if s.services.config().integrations.receive_without_asking =>
+        {
+            let dest = receive_folder(s);
+            s.services.accept_localsend_offer(s.id, offer, dest);
         }
         NearbyEvent::ReceiveOffer(offer) => {
             if s.dialog.is_some() {
@@ -705,7 +898,7 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
                 );
                 return;
             }
-            let dest = TextEdit::new(s.nearby.receive_dir.display().to_string());
+            let dest = TextEdit::new(receive_folder(s).display().to_string());
             s.dialog = Some(Dialog::IncomingTransfer {
                 offer: Box::new(offer),
                 dest,
@@ -714,6 +907,7 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
         NearbyEvent::ReceiveProgress(progress) => {
             if let Some(rx) = s.nearby.receiver.as_mut() {
                 rx.progress = Some(progress);
+                rx.received = None;
             }
         }
         NearbyEvent::ReceiveCompleted {
@@ -722,6 +916,10 @@ pub fn handle_event(s: &mut Ui, event: NearbyEvent, _tx: &mut Tx) {
         } => {
             if let Some(rx) = s.nearby.receiver.as_mut() {
                 rx.progress = None;
+                rx.received = Some((sender_alias.clone(), saved_files.clone()));
+                if s.pane().location.is_network() {
+                    return;
+                }
             }
             let count = saved_files.len();
             let detail = match saved_files.as_slice() {
@@ -831,7 +1029,7 @@ pub fn surface_queued_dialogs(s: &mut Ui) -> (bool, Option<Duration>) {
             });
             changed = true;
         } else if let Some((offer, _)) = s.nearby.pending_offers.pop_front() {
-            let dest = TextEdit::new(s.nearby.receive_dir.display().to_string());
+            let dest = TextEdit::new(receive_folder(s).display().to_string());
             s.dialog = Some(Dialog::IncomingTransfer {
                 offer: Box::new(offer),
                 dest,
@@ -849,6 +1047,23 @@ pub fn surface_queued_dialogs(s: &mut Ui) -> (bool, Option<Duration>) {
     (changed, next_wake)
 }
 
+pub fn tailnet_peers(s: &Ui) -> Option<&[TailscalePeer]> {
+    match &s.nearby.tailscale {
+        TailscaleState::Ready { peers, .. } if s.services.config().integrations.tailscale => {
+            Some(peers)
+        }
+        _ => None,
+    }
+}
+
+fn localsend_peers(s: &Ui) -> &[LocalSendPeer] {
+    if s.services.config().integrations.localsend {
+        &s.nearby.localsend_peers
+    } else {
+        &[]
+    }
+}
+
 fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
     let needle = query.trim().to_ascii_lowercase();
     let matches_query = |label: &str, detail: &str| {
@@ -858,7 +1073,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
     };
     let mut out = Vec::new();
 
-    if let TailscaleState::Ready { peers, .. } = &s.nearby.tailscale {
+    if let Some(peers) = tailnet_peers(s) {
         let mut sorted: Vec<&TailscalePeer> = peers.iter().collect();
         sorted.sort_by(|a, b| {
             b.online
@@ -873,9 +1088,9 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
                     format!("Tailscale · {}", os_label(&peer.os))
                 }
             } else if peer.os.is_empty() {
-                "Tailscale · Asleep".to_string()
+                "Tailscale · Offline".to_string()
             } else {
-                format!("Tailscale · {} · Asleep", os_label(&peer.os))
+                format!("Tailscale · {} · Offline", os_label(&peer.os))
             };
             if matches_query(&peer.label, &detail) {
                 out.push(PickerItem {
@@ -891,7 +1106,7 @@ fn picker_items(s: &Ui, query: &str) -> Vec<PickerItem> {
         }
     }
 
-    for peer in &s.nearby.localsend_peers {
+    for peer in localsend_peers(s) {
         let detail = if peer.device_model.is_empty() {
             "LocalSend".to_string()
         } else {
@@ -1040,11 +1255,8 @@ fn dispatch_send(s: &mut Ui, tx: &mut Tx, sources: Vec<PathBuf>, target: SendTar
             if !peer.online {
                 actions::error_with_location(
                     s,
-                    "Device is asleep",
-                    format!(
-                        "{} is offline on Tailscale. Wake it up and try again.",
-                        peer.label
-                    ),
+                    "Device is offline",
+                    format!("{} is not connected to Tailscale right now.", peer.label),
                     Some("Taildrop"),
                 );
                 return;
@@ -1303,7 +1515,7 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
         );
     }
 
-    if let Some(hint) = tailscale_picker_hint(k, &s.nearby.tailscale, s.nearby.tailscale_loaded) {
+    if let Some(hint) = tailscale_callout(s, k) {
         list = list.child(el().h(4.0)).child(hint);
     }
 
@@ -1385,69 +1597,6 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
         .build(layer);
 }
 
-fn tailscale_picker_hint(k: &Kit, state: &TailscaleState, loaded: bool) -> Option<El> {
-    if !loaded {
-        return None;
-    }
-    match state {
-        TailscaleState::NeedsPermission { command } => {
-            let cmd = command.clone();
-            Some(
-                Callout::warning()
-                    .title("Tailscale needs permission")
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .items_center()
-                            .child(
-                                text(command.clone())
-                                    .font(k.ty.text_xsmall)
-                                    .color(k.c.text_muted)
-                                    .grow(1.0)
-                                    .truncate(),
-                            )
-                            .child(
-                                Button::new("Copy Command")
-                                    .variant(ButtonVariant::Neutral)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(move |s: &mut Ui, tx: &mut Tx| {
-                                        let to_copy = cmd.clone();
-                                        tx.copy_then(to_copy, |s: &mut Ui, res, _| {
-                                            if res.is_ok() {
-                                                actions::toast(s, "Command copied", None);
-                                            }
-                                        });
-                                        let _ = s;
-                                    })
-                                    .build(k),
-                            ),
-                    )
-                    .build(k),
-            )
-        }
-        TailscaleState::SignedOut => Some(
-            Callout::warning()
-                .title("Tailscale is signed out")
-                .description("Run `tailscale up` in a terminal to see your devices.")
-                .build(k),
-        ),
-        TailscaleState::Disconnected => Some(
-            Callout::warning()
-                .title("Tailscale is disconnected")
-                .description("Run `tailscale up` to reconnect.")
-                .build(k),
-        ),
-        TailscaleState::DaemonStopped => Some(
-            Callout::warning()
-                .title("Tailscale service is stopped")
-                .description("Start tailscaled to send files over Taildrop.")
-                .build(k),
-        ),
-        _ => None,
-    }
-}
-
 fn picker_hint(k: &Kit, keys: &[&str], label: &str) -> El {
     row()
         .gap(4.0)
@@ -1509,12 +1658,13 @@ pub fn os_label(os: &str) -> &str {
 }
 
 pub fn format_remaining(expires_at: Instant) -> String {
-    let secs = expires_at
-        .saturating_duration_since(Instant::now())
-        .as_secs();
-    let mins = secs / 60;
-    let rem = secs % 60;
-    format!("{mins}:{rem:02}")
+    let left = expires_at.saturating_duration_since(Instant::now());
+    let seconds = left.as_secs_f32().ceil() as u64;
+    if left > LAST_MINUTE {
+        format!("{} min", seconds.div_ceil(60))
+    } else {
+        format!("{seconds} s")
+    }
 }
 
 pub fn offer_summary(offer: &IncomingOffer) -> String {
@@ -1535,8 +1685,10 @@ pub fn offer_summary(offer: &IncomingOffer) -> String {
 
 pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
     let k = crate::view::kit_for(s, cx);
-    let scanning = s.nearby.tailscale_loading || s.nearby.localsend_scanning;
     let receiving = s.nearby.receiver.is_some();
+    let wanted = s.services.config().integrations.clone();
+    let scanning = (wanted.tailscale && s.nearby.tailscale_loading)
+        || (wanted.localsend && s.nearby.localsend_scanning);
 
     let refresh_control = if scanning {
         el().size(28.0, 28.0)
@@ -1602,9 +1754,20 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
                         .color(k.c.text_muted)
                 })),
         )
-        .child(receive_toggle)
+        .children(wanted.localsend.then_some(receive_toggle))
         .child(refresh_control)
-        .child(connect_btn);
+        .child(
+            IconButton::new(&lucide::SETTINGS)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Network Settings")
+                .on_press(|s: &mut Ui| {
+                    actions::show_settings(s, Some(crate::settings::NETWORK_TAB))
+                })
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
+        )
+        .children(wanted.servers.then_some(connect_btn));
 
     let mut content = col()
         .w_full()
@@ -1613,7 +1776,7 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
         .child(header);
 
     if let Some(rx) = &s.nearby.receiver {
-        content = content.child(active_receive_strip(s, k, rx));
+        content = content.child(receive_panel(k, rx));
     }
 
     if !s.nearby.waiting_files.is_empty() {
@@ -1627,13 +1790,17 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
         );
     }
 
-    content = content.child(devices_section(s, k));
+    if wanted.tailscale || wanted.localsend {
+        content = content.child(devices_section(s, k));
+    }
 
     if !s.cloud_remotes.is_empty() || !s.dropbox_folders.is_empty() {
         content = content.child(online_drives_section(s, k));
     }
 
-    content = content.child(servers_section(s, k));
+    if wanted.servers {
+        content = content.child(servers_section(s, k));
+    }
 
     col()
         .key(format!("network-page-host-{pane_id}"))
@@ -1664,109 +1831,177 @@ pub fn network_page(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64) -> El {
         )
 }
 
-fn active_receive_strip(s: &Ui, k: &Kit, rx: &ActiveReceive) -> El {
-    let dest = rx.dest_dir.clone();
-    let remaining = format_remaining(rx.expires_at);
-    let subtitle = format!(
-        "Port {} · Saves to {} · Stops in {}",
-        rx.port,
-        display_local(&rx.dest_dir),
-        remaining
-    );
-    let mut top = row()
-        .w_full()
-        .gap(12.0)
-        .items_center()
-        .child(icon(&lucide::WIFI, 18.0).color(k.c.icon_base))
-        .child(
-            col()
-                .gap(2.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .child(
-                            text(format!("Receiving as {}", rx.alias))
-                                .font(k.ty.body_medium)
-                                .color(k.c.text_base)
-                                .truncate(),
-                        )
-                        .children(
-                            rx.pin
-                                .as_ref()
-                                .map(|pin| Badge::new(format!("PIN {pin}")).build(k)),
-                        ),
+fn receive_art(k: &Kit, glyph: &'static rune::Icon, name: &'static str) -> El {
+    let mut art = el().size(RECEIVE_ART, RECEIVE_ART).center();
+    for (index, size) in RECEIVE_RINGS.into_iter().enumerate() {
+        let edge = (RECEIVE_ART - size) / 2.0;
+        art = art.child(
+            el().key(format!("receive-ring-{index}"))
+                .absolute(edge, edge)
+                .size(size, size)
+                .radius(size / 2.0)
+                .border(
+                    1.0,
+                    if index == 0 {
+                        k.c.border_base
+                    } else {
+                        k.c.border_muted
+                    },
                 )
-                .child(
-                    text(subtitle)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .truncate(),
-                ),
-        )
-        .child(
-            Checkbox::new(s.nearby.receive_require_pin)
-                .label("Require PIN")
-                .on_toggle(|s: &mut Ui| {
-                    s.nearby.receive_require_pin = !s.nearby.receive_require_pin;
-                    let dest = s.nearby.receive_dir.clone();
-                    let pin = s.nearby.receive_require_pin;
-                    s.services.start_localsend_receive(s.id, dest, pin);
-                })
-                .build(k),
-        )
-        .child(
-            Button::new("Open Folder")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut Ui| s.navigate(Location::local(dest.clone())))
-                .build(k),
-        )
-        .child(
-            Button::new("Stop")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut Ui| s.services.stop_localsend_receive(s.id))
-                .build(k),
+                .transition(
+                    rune::Transition::scale(RECEIVE_ENTER).combined(rune::Transition::opacity()),
+                )
+                .enter_delay(RECEIVE_STAGGER * (index + 1) as f32),
         );
+    }
+    let edge = (RECEIVE_ART - RECEIVE_CORE) / 2.0;
+    art.child(
+        el().key(format!("receive-{name}"))
+            .absolute(edge, edge)
+            .size(RECEIVE_CORE, RECEIVE_CORE)
+            .radius(RECEIVE_CORE / 2.0)
+            .fill(k.c.layer_02)
+            .center()
+            .transition(
+                rune::Transition::scale(RECEIVE_ENTER).combined(rune::Transition::opacity()),
+            )
+            .child(icon(glyph, 24.0).color(k.c.icon_base)),
+    )
+}
 
-    let mut strip = col()
-        .key("network-receive-strip")
+fn receive_panel(k: &Kit, rx: &ActiveReceive) -> El {
+    let dest = rx.dest_dir.clone();
+    let (art, headline, detail) = if let Some(progress) = &rx.progress {
+        (
+            receive_art(k, &lucide::DOWNLOAD, "arriving"),
+            format!("Receiving {}", progress.current),
+            format!(
+                "{} of {}",
+                format_size(progress.done_bytes),
+                format_size(progress.total_bytes)
+            ),
+        )
+    } else if let Some((sender, files)) = &rx.received {
+        (
+            receive_art(k, &lucide::CHECK, "done"),
+            match files.as_slice() {
+                [only] => only.file_name().map_or_else(
+                    || "1 file".into(),
+                    |name| name.to_string_lossy().into_owned(),
+                ),
+                many => format!("{} files", many.len()),
+            },
+            format!("Received from {sender}"),
+        )
+    } else {
+        (
+            receive_art(k, &lucide::WIFI, "waiting"),
+            rx.alias.clone(),
+            "Pick this name in LocalSend on your other device.".into(),
+        )
+    };
+    let mut panel = col()
+        .key("network-receive")
         .w_full()
         .px(16.0)
-        .py(12.0)
-        .gap(8.0)
+        .pt(20.0)
+        .pb(16.0)
+        .gap(16.0)
+        .items_center()
         .radius(k.radius.lg)
         .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted);
-    top = top.min_w(0.0);
-    strip = strip.child(top);
-
+        .border(1.0, k.c.border_muted)
+        .child(art)
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .items_center()
+                .child(
+                    text(headline)
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_base)
+                        .truncate(),
+                )
+                .child(
+                    text(detail)
+                        .font(k.ty.text_small.features("'tnum' 1"))
+                        .color(k.c.text_muted)
+                        .center(),
+                ),
+        );
     if let Some(progress) = &rx.progress {
-        let ratio = if progress.total_bytes > 0 {
+        let share = if progress.total_bytes > 0 {
             (progress.done_bytes as f32 / progress.total_bytes as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let detail = format!(
-            "{} · {} of {}",
-            progress.current,
-            format_size(progress.done_bytes),
-            format_size(progress.total_bytes),
+        panel = panel.child(
+            el().w_full()
+                .max_w(RECEIVE_BAR)
+                .child(Progress::new(Some(share)).height(4.0).build(k)),
         );
-        strip = strip
+    } else if let Some(pin) = rx.pin.as_ref().filter(|_| rx.received.is_none()) {
+        panel = panel.child(
+            row()
+                .h(PIN_HEIGHT)
+                .px(12.0)
+                .gap(8.0)
+                .items_center()
+                .radius(k.radius.md)
+                .fill(k.c.bg_deep)
+                .child(text("PIN").font(k.ty.text_small).color(k.c.text_muted))
+                .child(
+                    text(pin.clone())
+                        .font(k.ty.body_medium.features("'tnum' 1"))
+                        .color(k.c.text_base)
+                        .selectable(true),
+                ),
+        );
+    }
+    let note = match rx.expires_at {
+        Some(at) => format!("Stops in {}", format_remaining(at)),
+        None => display_local(&rx.dest_dir),
+    };
+    panel.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
             .child(
-                text(detail)
+                text(note)
                     .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted)
+                    .color(k.c.text_faint)
+                    .help(format!("Saves to {}", display_local(&rx.dest_dir)))
+                    .grow(1.0)
+                    .min_w(0.0)
                     .truncate(),
             )
-            .child(Progress::new(Some(ratio)).build(k));
-    }
+            .child(
+                Button::new("Open Folder")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut Ui| s.navigate(Location::local(dest.clone())))
+                    .build(k)
+                    .press_scale(crate::view::PRESS_SCALE),
+            ),
+    )
+}
 
-    strip
+pub fn receive_poll(s: &Ui, tx: &mut Tx) -> bool {
+    let Some(at) = s.nearby.receiver.as_ref().and_then(|rx| rx.expires_at) else {
+        return false;
+    };
+    let shown = s.tab().panes.iter().any(|pane| pane.location.is_network());
+    if shown && !s.away {
+        let left = at.saturating_duration_since(Instant::now());
+        tx.wake_after(if left > LAST_MINUTE {
+            LAST_MINUTE
+        } else {
+            Duration::from_secs(1)
+        });
+    }
+    shown
 }
 
 fn waiting_files_section(s: &Ui, k: &Kit) -> El {
@@ -1774,7 +2009,7 @@ fn waiting_files_section(s: &Ui, k: &Kit) -> El {
     for file in &s.nearby.waiting_files {
         let save_file = file.clone();
         let discard_name = file.name.clone();
-        let dest_dir = s.nearby.receive_dir.clone();
+        let dest_dir = receive_folder(s);
         rows.push(network_row(
             k,
             format!("waiting-{}", file.name),
@@ -1820,9 +2055,7 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
             .px(4.0),
     );
 
-    if let Some(status_banner) =
-        tailscale_page_banner(k, &s.nearby.tailscale, s.nearby.tailscale_loaded)
-    {
+    if let Some(status_banner) = tailscale_callout(s, k) {
         section = section.child(status_banner);
     }
     if let Some(err) = &s.nearby.localsend_error {
@@ -1835,7 +2068,7 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
     }
 
     let mut rows = Vec::new();
-    if let TailscaleState::Ready { peers, .. } = &s.nearby.tailscale {
+    if let Some(peers) = tailnet_peers(s) {
         let mut sorted: Vec<&TailscalePeer> = peers.iter().collect();
         sorted.sort_by(|a, b| {
             b.online
@@ -1846,23 +2079,19 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
             let subtitle = if peer.online {
                 format!("Tailscale · {}", os_label(&peer.os))
             } else {
-                format!("Tailscale · {} · Asleep", os_label(&peer.os))
+                format!("Tailscale · {} · Offline", os_label(&peer.os))
             };
             let trailing = if !peer.online {
                 el()
             } else {
                 let mut actions_row = row().gap(8.0).items_center();
-                if let Some(uri) = peer.default_browse_uri() {
-                    let label = peer.label.clone();
+                if let Some(place) = device_place(s, peer) {
                     actions_row = actions_row.child(
                         Button::new("Browse Files")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut Ui| {
-                                s.navigate(Location::Remote {
-                                    uri: uri.clone(),
-                                    label: label.clone(),
-                                });
+                                s.navigate(place.clone());
                             })
                             .build(k),
                     );
@@ -1917,7 +2146,7 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
         }
     }
 
-    for peer in &s.nearby.localsend_peers {
+    for peer in localsend_peers(s) {
         let subtitle = if peer.device_model.is_empty() {
             format!("LocalSend · {}", peer.address)
         } else {
@@ -1967,13 +2196,10 @@ fn devices_section(s: &Ui, k: &Kit) -> El {
     }
 
     if rows.is_empty() {
-        let empty_text = match &s.nearby.tailscale {
-            TailscaleState::NotInstalled => {
-                "Install Tailscale for Taildrop, or open LocalSend on another device on this network."
-            }
-            _ => {
-                "No devices nearby right now. Open LocalSend on another device or wake a Tailscale device."
-            }
+        let empty_text = if s.services.config().integrations.localsend {
+            "No devices right now. Open LocalSend on another device on this network."
+        } else {
+            "No devices right now."
         };
         section = section.child(
             text(empty_text)
@@ -2319,29 +2545,28 @@ fn network_row(
     )
 }
 
-fn tailscale_page_banner(k: &Kit, state: &TailscaleState, loaded: bool) -> Option<El> {
-    if !loaded {
+fn tailscale_callout(s: &Ui, k: &Kit) -> Option<El> {
+    if !s.services.config().integrations.tailscale || !s.nearby.tailscale_loaded {
         return None;
     }
-    match state {
+    match &s.nearby.tailscale {
+        TailscaleState::NotInstalled => None,
         TailscaleState::Ready {
             taildrop_enabled: false,
             ..
         } => Some(
             Callout::warning()
-                .title("Taildrop is disabled for your tailnet")
-                .description(
-                    "Turn on Taildrop in your Tailscale admin console to send and receive files.",
-                )
+                .title("Taildrop is off for your tailnet")
+                .description("Turn it on in the Tailscale admin console to send files.")
                 .build(k),
         ),
-        TailscaleState::Error(msg) => Some(
+        TailscaleState::Error(error) => Some(
             Callout::danger()
                 .title("Could not reach Tailscale")
-                .description(msg.clone())
+                .description(error.clone())
                 .build(k),
         ),
-        other => tailscale_picker_hint(k, other, true),
+        _ => crate::integrations::callout(s, k, Integration::Tailscale),
     }
 }
 
@@ -2467,9 +2692,8 @@ mod tests {
         }];
         ui.nearby.receiver = Some(ActiveReceive {
             alias: "thinkpad".into(),
-            port: 53317,
             pin: Some("4829".into()),
-            expires_at: Instant::now() + Duration::from_secs(540),
+            expires_at: Some(Instant::now() + Duration::from_secs(540)),
             dest_dir: PathBuf::from("/tmp/Downloads"),
             progress: Some(TransferProgress {
                 done_bytes: 3_500_000,
@@ -2479,8 +2703,8 @@ mod tests {
                 current: "vacation-clip.mp4".into(),
                 phase: "Receiving".into(),
             }),
+            received: None,
         });
-        ui.nearby.receive_require_pin = true;
 
         ui.cloud_remotes = vec![
             CloudRemote {

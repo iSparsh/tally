@@ -23,6 +23,7 @@ use crate::row_key::RowKey;
 use crate::selection::Selection;
 use crate::state::{DropSite, InlineEdit, InlineKind, Pane, Row, SpringTarget, Ui, stray};
 
+const NEED_WIDTH: f32 = 420.0;
 const ROW_HEIGHT_COMPACT: f32 = 28.0;
 const ROW_HEIGHT_COMFORTABLE: f32 = 36.0;
 const ROW_ICON_PADDING: f32 = 8.0;
@@ -1609,6 +1610,28 @@ fn empty_state(s: &Ui, pane: &Pane, k: &Kit) -> El {
             );
     }
     if let Some(error) = &pane.error {
+        if let tally_core::location::Location::Remote { uri, .. } = &pane.location
+            && let Some(need) = s.missing.for_address(uri)
+        {
+            return col()
+                .w_full()
+                .h_full()
+                .center()
+                .px(16.0)
+                .gap(12.0)
+                .child(rune::icon(&crate::lucide::SERVER, 32.0).color(k.c.icon_muted))
+                .child(
+                    text(format!("Install {} to open this address", need.label()))
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted)
+                        .center(),
+                )
+                .children(s.missing.command(need).map(|command| {
+                    el().w_full()
+                        .max_w(NEED_WIDTH)
+                        .child(crate::integrations::command_line(k, command))
+                }));
+        }
         let location = pane.location.clone();
         let err = error.clone();
         let display_error = crate::diagnostics::sanitize_text(&crate::diagnostics::folder_problem(

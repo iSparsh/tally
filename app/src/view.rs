@@ -382,6 +382,7 @@ fn workspace(s: &Ui, cx: &mut Cx<Ui>, k: &Kit) -> El {
 }
 
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
+    s.window_focused.set(cx.window_focused());
     let k = kit_for(s, cx);
     let _config = s.services.config();
     let mut layer: Vec<El> = Vec::new();

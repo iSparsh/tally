@@ -6,14 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use tally_core::config::Integration;
 use tally_core::nearby::connect::{
-    ConnectSpec, ManagedMount, ManagedMounts, finish_unmount_running, fusermount_available,
-    sshfs_available, start_rclone_mount, start_sshfs_mount,
+    ConnectSpec, ManagedKind, ManagedMount, ManagedMounts, finish_unmount_running,
+    fusermount_available, sshfs_available, start_rclone_mount, start_sshfs_mount,
 };
 use tally_core::nearby::localsend::{
-    DEFAULT_PORT, DEFAULT_RECEIVE_DURATION, DEFAULT_SESSION_IDLE_TIMEOUT, IncomingOffer,
-    LocalSendError, LocalSendPeer, LocalSendReceiver, OfferDecision, Protocol, ReceiverConfig,
-    ReceiverEvent, discover_on_lan, generate_pin, send_files,
+    DEFAULT_PORT, DEFAULT_SESSION_IDLE_TIMEOUT, IncomingOffer, LocalSendError, LocalSendPeer,
+    LocalSendReceiver, OfferDecision, Protocol, ReceiverConfig, ReceiverEvent, discover_on_lan,
+    generate_pin, send_files,
 };
 use tally_core::nearby::rclone::{CloudRemote, RcloneClient};
 use tally_core::nearby::tailscale::{
@@ -25,10 +26,45 @@ use tally_core::operations::{OpReport, Progress};
 use super::{Event, JobView, OpControl, OpEvent, Services, next_id};
 
 const LOCALSEND_CACHE_TTL: Duration = Duration::from_secs(15);
+const TAILSCALE_SETTLE: Duration = Duration::from_secs(8);
+const TAILSCALE_POLL: Duration = Duration::from_millis(300);
+pub const RECEIVE_ENDED: &str = "The time limit ran out.";
+const UNTIL_STOPPED: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailscaleAsk {
+    Start,
+    Connect,
+    Disconnect,
+    SignIn,
+}
+
+impl TailscaleAsk {
+    fn settles(self) -> Option<bool> {
+        match self {
+            Self::Connect => Some(true),
+            Self::Disconnect => Some(false),
+            Self::Start | Self::SignIn => None,
+        }
+    }
+}
+
+pub fn sign_in_key(which: Integration) -> String {
+    format!("sign-in:{which:?}")
+}
 
 #[derive(Debug)]
 pub enum NearbyEvent {
+    TailscaleAnswered {
+        ask: TailscaleAsk,
+        page: Option<String>,
+        result: Result<(), TailscaleError>,
+    },
+    DriveSignedIn {
+        which: Integration,
+        result: Result<String, String>,
+    },
     TailscaleLoaded {
         state: TailscaleState,
         waiting: Vec<WaitingFile>,
@@ -42,9 +78,8 @@ pub enum NearbyEvent {
     },
     ReceiveStarted {
         alias: String,
-        port: u16,
         pin: Option<String>,
-        expires_at: Instant,
+        expires_at: Option<Instant>,
         dest_dir: PathBuf,
     },
     ReceiveStopped {
@@ -130,6 +165,144 @@ impl Services {
         self.nearby.managed_mounts.lock().list()
     }
 
+    pub fn wanted_drives(&self) -> Vec<CloudRemote> {
+        let wanted = self.config().integrations.clone();
+        if !wanted.any_drives() {
+            return Vec::new();
+        }
+        tally_core::nearby::rclone::discover_remotes()
+            .into_iter()
+            .filter(|remote| wanted.on(Integration::for_backend(&remote.backend)))
+            .collect()
+    }
+
+    pub fn switch_integration(self: &Arc<Self>, window: u64, which: Integration, on: bool) {
+        self.update_config(move |c| c.integrations.set(which, on));
+        if which == Integration::LocalSend && !on {
+            self.stop_localsend_receive(window);
+        }
+        if !which.is_drive() {
+            return;
+        }
+        if on {
+            self.refresh_places();
+            return;
+        }
+        let svc = self.clone();
+        self.background(move || {
+            let gone: Vec<String> = tally_core::nearby::rclone::discover_remotes()
+                .into_iter()
+                .filter(|remote| Integration::for_backend(&remote.backend) == which)
+                .map(|remote| remote.name)
+                .collect();
+            for mount in svc.managed_mounts_snapshot() {
+                if let ManagedKind::Rclone { remote } = &mount.kind
+                    && gone.contains(remote)
+                {
+                    svc.unmount_network_mount(window, mount.mountpoint, mount.label);
+                }
+            }
+            svc.refresh_places();
+        });
+    }
+
+    pub fn sign_in_drive(self: &Arc<Self>, window: u64, which: Integration) {
+        let backend = match which {
+            Integration::GoogleDrive => "drive",
+            Integration::OneDrive => "onedrive",
+            _ => return,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let key = sign_in_key(which);
+        if let Some(earlier) = self
+            .nearby
+            .mount_cancels
+            .lock()
+            .insert(key.clone(), cancel.clone())
+        {
+            earlier.store(true, Ordering::Release);
+        }
+        let svc = self.clone();
+        self.background(move || {
+            let result = RcloneClient::default().sign_in(backend, &cancel);
+            svc.nearby.mount_cancels.lock().remove(&key);
+            svc.refresh_places();
+            svc.push(
+                window,
+                Event::Nearby(NearbyEvent::DriveSignedIn {
+                    which,
+                    result: result.map_err(|error| {
+                        if cancel.load(Ordering::Acquire) {
+                            String::new()
+                        } else {
+                            error
+                        }
+                    }),
+                }),
+            );
+        });
+    }
+
+    pub fn ask_tailscale(self: &Arc<Self>, window: u64, ask: TailscaleAsk) {
+        let svc = self.clone();
+        self.background(move || {
+            let client = TailscaleClient::default();
+            let mut page = None;
+            let result = match ask {
+                TailscaleAsk::Start => client.start_service(),
+                TailscaleAsk::Connect => client.set_connected(true),
+                TailscaleAsk::Disconnect => client.set_connected(false),
+                TailscaleAsk::SignIn => client.sign_in().map(|found| page = found),
+            };
+            svc.push(
+                window,
+                Event::Nearby(NearbyEvent::TailscaleAnswered { ask, page, result }),
+            );
+            if let Some(wanted) = ask.settles() {
+                let deadline = Instant::now() + TAILSCALE_SETTLE;
+                while client.status().is_ready() != wanted && Instant::now() < deadline {
+                    std::thread::sleep(TAILSCALE_POLL);
+                }
+            }
+            svc.load_tailscale(window);
+        });
+    }
+
+    pub fn refresh_tailscale(self: &Arc<Self>, window: u64) {
+        let svc = self.clone();
+        self.background(move || svc.load_tailscale(window));
+    }
+
+    fn load_tailscale(&self, window: u64) {
+        if cfg!(test) && std::env::var_os("TALLY_TAILSCALE_SOCK").is_none() {
+            return;
+        }
+        let client = TailscaleClient::default();
+        let state = client.status();
+        let (waiting, waiting_error) = if matches!(
+            state,
+            TailscaleState::Ready {
+                taildrop_enabled: true,
+                ..
+            }
+        ) {
+            match client.waiting_files() {
+                Ok(files) => (files, None),
+                Err(err) => (Vec::new(), Some(err.to_string())),
+            }
+        } else {
+            (Vec::new(), None)
+        };
+        self.push(
+            window,
+            Event::Nearby(NearbyEvent::TailscaleLoaded {
+                state,
+                waiting,
+                waiting_error,
+            }),
+        );
+    }
+
     pub fn cancel_mount(&self, key: &str) {
         if let Some(cancel) = self.nearby.mount_cancels.lock().get(key) {
             cancel.store(true, Ordering::Release);
@@ -207,33 +380,13 @@ impl Services {
     }
 
     pub fn refresh_nearby(self: &Arc<Self>, window: u64, force_localsend: bool) {
-        let svc = self.clone();
-        self.background(move || {
-            let client = TailscaleClient::default();
-            let state = client.status();
-            let (waiting, waiting_error) = if matches!(
-                state,
-                TailscaleState::Ready {
-                    taildrop_enabled: true,
-                    ..
-                }
-            ) {
-                match client.waiting_files() {
-                    Ok(files) => (files, None),
-                    Err(err) => (Vec::new(), Some(err.to_string())),
-                }
-            } else {
-                (Vec::new(), None)
-            };
-            svc.push(
-                window,
-                Event::Nearby(NearbyEvent::TailscaleLoaded {
-                    state,
-                    waiting,
-                    waiting_error,
-                }),
-            );
-        });
+        let wanted = self.config().integrations.clone();
+        if wanted.tailscale {
+            self.refresh_tailscale(window);
+        }
+        if !wanted.localsend || cfg!(test) {
+            return;
+        }
 
         if !force_localsend
             && let Some((at, peers)) = self.nearby.localsend_cache.lock().clone()
@@ -583,6 +736,7 @@ impl Services {
         dest_dir: PathBuf,
         require_pin: bool,
     ) {
+        let limit = self.config().integrations.receive_for();
         let svc = self.clone();
         self.background(move || {
             if let Some(mut existing) = svc.nearby.receiver.lock().take() {
@@ -613,22 +767,20 @@ impl Services {
                 port: DEFAULT_PORT,
                 protocol: Protocol::Https,
                 multicast: true,
-                duration: DEFAULT_RECEIVE_DURATION,
+                duration: limit.unwrap_or(UNTIL_STOPPED),
                 session_idle_timeout: DEFAULT_SESSION_IDLE_TIMEOUT,
             };
             let started = LocalSendReceiver::start(config.clone())
                 .or_else(|_| LocalSendReceiver::start(ReceiverConfig { port: 0, ..config }));
             match started {
                 Ok(rx) => {
-                    let port = rx.port;
-                    let expires_at = rx.expires_at;
+                    let expires_at = limit.map(|_| rx.expires_at);
                     let events = rx.events().clone();
                     *svc.nearby.receiver.lock() = Some(rx);
                     svc.push(
                         window,
                         Event::Nearby(NearbyEvent::ReceiveStarted {
                             alias,
-                            port,
                             pin,
                             expires_at,
                             dest_dir,
@@ -753,9 +905,7 @@ impl Services {
                                                 None
                                             }
                                             tally_core::nearby::localsend::StopReason::Expired => {
-                                                Some(
-                                                    "Receive window ended after 10 minutes.".into(),
-                                                )
+                                                Some(RECEIVE_ENDED.into())
                                             }
                                             tally_core::nearby::localsend::StopReason::Error(e) => {
                                                 Some(e)
@@ -810,12 +960,8 @@ impl Services {
         self.background(move || {
             let client = RcloneClient::default();
             let result = match client.binary {
-                None => {
-                    Err("rclone is not installed. Install rclone to open online drives.".into())
-                }
-                Some(_) if !fusermount_available() => Err(
-                    "fusermount3 is not installed. Install fuse3 to mount online drives.".into(),
-                ),
+                None => Err("rclone is not installed.".into()),
+                Some(_) if !fusermount_available() => Err("FUSE is not installed.".into()),
                 Some(bin) => {
                     let (existing, base_dir, mount_check) = {
                         let guard = svc.nearby.managed_mounts.lock();

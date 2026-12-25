@@ -19,6 +19,7 @@ use rune_kit::{
 use tally_core::Entry;
 use tally_core::entry::Measured;
 use tally_core::location::{ArchiveLocation, Location};
+use tally_core::needs::Need;
 use tally_core::thumbnails::{MediaInfo, is_audio};
 
 use crate::actions;
@@ -47,12 +48,12 @@ const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_STDOUT_BYTES: usize = 64 * 1024;
 const FRAME_KEY: &str = "image-preview";
-const NO_PREVIEW: &str = "No preview is available for this file";
+const UNSUPPORTED: &str = "This file type isn’t supported";
 const PDF_ERROR: &str = "Could not render this page";
 const PICTURE_ERROR: &str = "This picture can’t be shown";
 const EMPTY_ERROR: &str = "This file is empty";
 const BINARY_ERROR: &str = "This file looks binary and can't be shown as text";
-const PLUGIN_ERROR: &str = "Tally needs a GStreamer plugin to play this.";
+const PLUGIN_ERROR: &str = "This format isn’t supported.";
 const DEVICE_ERROR: &str = "Tally can’t reach your sound output.";
 const UNREADABLE_ERROR: &str = "Tally can’t read this file.";
 const DAMAGED_AUDIO: &str = "This file is damaged or isn’t a real audio file.";
@@ -457,7 +458,7 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
             Err(error) => Body::Failed(error),
         }),
         Kind::Video if playable => Some(Body::Video),
-        Kind::Video | Kind::Audio if !playable => Some(Body::Failed(NO_PREVIEW.into())),
+        Kind::Video | Kind::Audio if !playable => Some(Body::Failed(UNREADABLE_ERROR.into())),
         Kind::Other => {
             if playable
                 && let Some(preview) = crate::plugins::preview_for_glance(
@@ -490,7 +491,7 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
                     Err(error) => Body::Failed(error),
                 })
             } else {
-                Some(Body::Failed(NO_PREVIEW.into()))
+                Some(Body::Failed(UNSUPPORTED.into()))
             }
         }
         Kind::Folder | Kind::Pdf | Kind::Video | Kind::Audio => None,
@@ -634,7 +635,7 @@ pub fn on_thumbnail(
         }
         Ok(None) | Err(_) => {
             if matches!(kind, Kind::Other) && matches!(glance.content, GlanceContent::Loading) {
-                glance.content = GlanceContent::Error(NO_PREVIEW.into());
+                glance.content = GlanceContent::Error(UNSUPPORTED.into());
             }
         }
     }
@@ -665,8 +666,36 @@ pub fn picture_problem(path: &Path, error: &str) -> String {
         crate::diagnostics::plain_cause(error)
     } else if std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0) {
         EMPTY_ERROR.into()
-    } else {
+    } else if known_picture(path) {
         PICTURE_ERROR.into()
+    } else {
+        UNSUPPORTED.into()
+    }
+}
+
+fn known_picture(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| IMAGE_EXT.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+fn picture_need(entry: &Entry) -> Option<Need> {
+    let name = entry.name.to_ascii_lowercase();
+    match name.rsplit_once('.')?.1 {
+        "avif" => Some(Need::Avif),
+        "heic" | "heif" => Some(Need::Heif),
+        _ => None,
+    }
+}
+
+fn failure_card(s: &Ui, k: &Kit, message: &str, need: Option<Need>) -> El {
+    let Some(need) = need.filter(|need| s.missing.lacks(*need)) else {
+        return error_card(k, message.to_owned());
+    };
+    let card = error_card(k, format!("Install {} to open this file", need.label()));
+    match s.missing.command(need) {
+        Some(command) => card.child(crate::integrations::command_line(k, command)),
+        None => card,
     }
 }
 
@@ -921,7 +950,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
             let thumb = (facts.pdf_page.max(1) == 1)
                 .then(|| pane_thumb(s, entry))
                 .flatten();
-            framed(pdf_card(k, glance, &facts, window, thumb), pdf_key)
+            framed(pdf_card(s, k, glance, &facts, window, thumb), pdf_key)
         }
         Kind::Video => framed(video_card(s, k, glance, &facts, window), player_key),
         Kind::Audio => framed(audio_card(s, k, glance, &facts), player_key),
@@ -954,7 +983,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
                             .clip_rounded(k.radius.md)
                             .pixels_fit(image.pixels(), SurfaceFit::Fit)
                     } else {
-                        error_card(k, "No preview is available for this file".into())
+                        error_card(k, UNSUPPORTED.into())
                     }
                 }
             };
@@ -991,7 +1020,9 @@ fn image_view(
     let framed = |body: El| frame(chrome, body, s, glance, false, false, gallery_key);
     let image = match &glance.content {
         GlanceContent::Image { image, .. } => image,
-        GlanceContent::Error(message) => return framed(error_card(k, message.clone())),
+        GlanceContent::Error(message) => {
+            return framed(failure_card(s, k, message, picture_need(&glance.entry)));
+        }
         _ => {
             return framed(spinner_card(
                 k,
@@ -1368,6 +1399,7 @@ fn folder_card(s: &Ui, k: &Kit, entry: &Entry) -> El {
 }
 
 fn pdf_card(
+    s: &Ui,
     k: &Kit,
     glance: &Glance,
     facts: &Facts,
@@ -1375,12 +1407,12 @@ fn pdf_card(
     thumb: Option<&rune::Image>,
 ) -> El {
     if let Some(error) = &facts.page_error {
-        return error_card(k, error.clone());
+        return failure_card(s, k, error, Some(Need::Poppler));
     }
     let [width, height] = pdf_box(window);
     let shown = match facts.page_handle.as_ref() {
         Some(image) if image.error().is_some() => {
-            return error_card(k, PDF_ERROR.into());
+            return failure_card(s, k, PDF_ERROR, Some(Need::Poppler));
         }
         Some(image) if image.is_ready() => Some(image),
         _ => thumb,
@@ -1569,6 +1601,9 @@ fn video_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts, window: [f32; 2])
         PlayerState::Failed(error) => Some(playback_note(&error, Kind::Video)),
         _ => None,
     });
+    if failure == Some(PLUGIN_ERROR) && s.missing.lacks(Need::Playback) {
+        return failure_card(s, k, PLUGIN_ERROR, Some(Need::Playback));
+    }
     let (frame, bar) = match (failure, player) {
         (Some(note), _) => (
             still,
@@ -1706,6 +1741,12 @@ fn audio_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts) -> El {
                 .max_lines(1),
         );
     body = match &state {
+        Some(PlayerState::Failed(error))
+            if playback_note(error, Kind::Audio) == PLUGIN_ERROR
+                && s.missing.lacks(Need::Playback) =>
+        {
+            return failure_card(s, k, PLUGIN_ERROR, Some(Need::Playback));
+        }
         Some(PlayerState::Failed(error)) => body.child(
             text(playback_note(error, Kind::Audio))
                 .font(k.ty.text_small)

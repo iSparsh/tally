@@ -225,6 +225,23 @@ impl Entry {
         }
     }
 
+    pub(crate) fn described(
+        path: PathBuf,
+        folder: bool,
+        size: u64,
+        modified: Option<SystemTime>,
+    ) -> Entry {
+        let mut entry = Self::unlisted(path);
+        entry.kind = if folder {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        };
+        entry.size = size;
+        entry.modified = modified;
+        entry
+    }
+
     pub(crate) fn unlisted(path: PathBuf) -> Entry {
         let (folder, leaf) = split_path(&path);
         let mut entry = Self::named(folder.into(), leaf);

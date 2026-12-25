@@ -1673,7 +1673,9 @@ menus = ["file"]
                 app.rt.update(move |s, _| {
                     let mut st = crate::settings::SettingsState::new();
                     st.tab = crate::settings::PLUGINS_TAB;
-                    st.plugin_detail = Some(plugins_root.join("image-tools"));
+                    st.page = Some(crate::settings::SubPage::Plugin(
+                        plugins_root.join("image-tools"),
+                    ));
                     st.plugin_fields.clear();
                     s.settings = Some(st);
                 });
@@ -1746,7 +1748,7 @@ menus = ["file"]
                     let image_tools_path = plugins_root.join("image-tools");
                     app.rt.update(move |s, _| {
                         if let Some(st) = s.settings.as_mut() {
-                            st.plugin_detail = Some(image_tools_path);
+                            st.page = Some(crate::settings::SubPage::Plugin(image_tools_path));
                         }
                     });
                     let sig =
@@ -1756,7 +1758,7 @@ menus = ["file"]
                     let broken_path = plugins_root.join("broken-plugin");
                     app.rt.update(move |s, _| {
                         if let Some(st) = s.settings.as_mut() {
-                            st.plugin_detail = Some(broken_path);
+                            st.page = Some(crate::settings::SubPage::Plugin(broken_path));
                         }
                     });
                     let sig =
@@ -2076,7 +2078,7 @@ print(json.dumps({'op': 'done', 'message': f"json_count={len(req['paths'])}"}), 
                 let image_tools_path = plugins_root.join("image-tools");
                 app.rt.update(move |s, _| {
                     if let Some(st) = s.settings.as_mut() {
-                        st.plugin_detail = Some(image_tools_path);
+                        st.page = Some(crate::settings::SubPage::Plugin(image_tools_path));
                     }
                 });
                 app.frame();

@@ -362,7 +362,7 @@ fn open_resolved(ui: &mut Ui, entry: tally_core::Entry) {
         return;
     }
     if location.is_trash() {
-        restore_entries(ui, vec![entry]);
+        ui.dialog = Some(Dialog::RestoreItem(Box::new(entry)));
         return;
     }
     if let Location::Archive(a) = &location {
@@ -488,6 +488,7 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
         drive: None,
         place: None,
         tab: None,
+        tailnet: None,
     });
 }
 
@@ -960,6 +961,7 @@ fn show_glance(ui: &mut Ui) {
         return;
     };
     let index = ui.pane().visible_place(&entry.path()).unwrap_or(0);
+    crate::integrations::look(ui);
     ui.glance = Some(Glance::new(entry, index, Default::default()));
     crate::glance::request_preview(ui);
 }
@@ -1752,14 +1754,12 @@ pub fn clear_search(ui: &mut Ui) {
 }
 
 pub fn show_settings(ui: &mut Ui, tab: Option<usize>) {
-    let mut state = ui
-        .settings
-        .take()
-        .unwrap_or_else(crate::settings::SettingsState::new);
-    if let Some(tab) = tab {
-        state.tab = tab;
+    if ui.settings.is_none() {
+        ui.settings = Some(crate::settings::SettingsState::new());
     }
-    ui.settings = Some(state);
+    if let Some(tab) = tab {
+        crate::settings::go(ui, tab, None);
+    }
 }
 
 pub(crate) fn tree_id(path: &Path) -> Option<String> {
@@ -2000,6 +2000,7 @@ pub fn drive_context(ui: &mut Ui, drive: tally_core::mounts::Drive, point: Point
         drive: Some(drive),
         place: None,
         tab: None,
+        tailnet: None,
     });
 }
 
@@ -2010,6 +2011,18 @@ pub fn place_context(ui: &mut Ui, place: Location, point: PointerPress) {
         drive: None,
         place: Some(place),
         tab: None,
+        tailnet: None,
+    });
+}
+
+pub fn tailnet_context(ui: &mut Ui, target: crate::menus::TailnetTarget, point: PointerPress) {
+    ui.context_menu = Some(ContextMenuState {
+        point,
+        target: None,
+        drive: None,
+        place: None,
+        tab: None,
+        tailnet: Some(target),
     });
 }
 
@@ -2453,6 +2466,14 @@ pub fn restore_selection(ui: &mut Ui) {
         let entries = ui.pane().selected_entries().into_iter().cloned().collect();
         restore_entries(ui, entries);
     });
+}
+
+pub fn confirm_restore(ui: &mut Ui) {
+    if matches!(ui.dialog, Some(Dialog::RestoreItem(_)))
+        && let Some(Dialog::RestoreItem(entry)) = ui.dialog.take()
+    {
+        restore_entries(ui, vec![*entry]);
+    }
 }
 
 fn restore_entries(ui: &mut Ui, entries: Vec<tally_core::Entry>) {
@@ -2929,7 +2950,7 @@ pub fn run_program(ui: &mut Ui, path: PathBuf, terminal: bool) {
     };
     attempt(ui, title, &path, "Run Program", move || {
         if terminal {
-            tally_core::xdg::run_in_terminal(&target, &config.general.terminal_command)
+            tally_core::xdg::run_in_terminal(&target, &[], &config.general.terminal_command)
         } else {
             tally_core::xdg::run_program(&target)
         }
@@ -3318,19 +3339,19 @@ pub const COMMANDS: &[Command] = &[
         id: "grid",
         label: "Grid View",
         category: "View",
-        shortcut: "Ctrl+1",
+        shortcut: "Alt+1",
     },
     Command {
         id: "list",
         label: "List View",
         category: "View",
-        shortcut: "Ctrl+2",
+        shortcut: "Alt+2",
     },
     Command {
         id: "miller",
         label: "Columns View",
         category: "View",
-        shortcut: "Ctrl+3",
+        shortcut: "Alt+3",
     },
     Command {
         id: "zoom-in",
@@ -3592,7 +3613,12 @@ pub fn run_command(ui: &mut Ui, id: &str) {
         "send-to" => crate::nearby::open_send_picker_for_selection(ui),
         "network" => ui.navigate(Location::Network),
         "connect-server" => crate::nearby::open_connect_dialog(ui),
-        "receive-files" => crate::nearby::toggle_receive(ui),
+        "receive-files" => {
+            if ui.nearby.receiver.is_none() && !ui.pane().location.is_network() {
+                ui.navigate(Location::Network);
+            }
+            crate::nearby::toggle_receive(ui);
+        }
         "operations" => ui.operations_open = true,
         "settings" => show_settings(ui, None),
         "shortcuts" => show_settings(ui, Some(crate::settings::SHORTCUTS_TAB)),
@@ -4018,6 +4044,7 @@ mod tests {
         ui.window_size = [1280.0, 800.0];
         ui.last_frame_size = [1280.0, 800.0];
         ui.context_menu = Some(ContextMenuState {
+            tailnet: None,
             point: rune::PointerPress { x: 600.0, y: 300.0 },
             target: None,
             drive: None,

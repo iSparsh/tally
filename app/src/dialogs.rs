@@ -301,6 +301,20 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 ))
                 .build(k, layer);
         }
+        DialogState::RestoreItem(entry) => {
+            let folder = entry
+                .real_path()
+                .and_then(Path::parent)
+                .map(tally_core::location::display_local);
+            base("restore-item", "Restore from Trash?", WIDTH_NARROW)
+                .child(
+                    body().child(body_text(k, entry.name.to_string())).children(
+                        folder.map(|folder| muted_text(k, format!("Goes back to {folder}"))),
+                    ),
+                )
+                .footer(question_footer(k, "Restore", actions::confirm_restore))
+                .build(k, layer);
+        }
         DialogState::ClearRecent => base("clear-recent", "Clear Recent", WIDTH_NARROW)
             .child(body().child(body_text(
                 k,

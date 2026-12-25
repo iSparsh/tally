@@ -6,9 +6,11 @@ use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuEntry, MenuItem,
 };
 
+use tally_core::config::Integration;
 use tally_core::entry::{GroupKey, SortKey};
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
+use tally_core::nearby::tailscale::TailscalePeer;
 
 use crate::actions;
 use crate::icons;
@@ -117,6 +119,13 @@ pub struct ContextMenuState {
     pub drive: Option<Drive>,
     pub place: Option<Location>,
     pub tab: Option<usize>,
+    pub tailnet: Option<TailnetTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TailnetTarget {
+    Section,
+    Device(String),
 }
 
 pub fn display_trigger(s: &Ui, k: &Kit, layer: &mut Vec<El>, beside_switch: bool) -> El {
@@ -632,6 +641,112 @@ fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: 
     open_at_point(menu, k, layer);
 }
 
+fn tailnet_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, target: TailnetTarget) {
+    let icons_on = s.services.config().appearance.context_menu_icons;
+    let mut menu = Menu::new("tailnet-menu")
+        .label("Device actions")
+        .open(true)
+        .at(point.x + 2.0, point.y + 2.0)
+        .padding(menu_padding(s))
+        .min_width(CONTEXT_MENU_MIN_WIDTH)
+        .inner_border(0.0)
+        .on_close_tx(|s: &mut Ui, tx: &mut Tx| {
+            s.context_menu = None;
+            s.focus = FocusArea::View;
+            tx.blur();
+        });
+    let item = |label: &str, run: fn(&mut Ui, TailscalePeer, &mut Tx), peer: &TailscalePeer| {
+        let peer = peer.clone();
+        menu_item(k, icons_on, label).on_select_tx(move |s: &mut Ui, tx: &mut Tx| {
+            s.context_menu = None;
+            run(s, peer.clone(), tx);
+        })
+    };
+    if let TailnetTarget::Device(id) = &target {
+        let Some(peer) = s.nearby.tailnet_device(id).cloned() else {
+            return;
+        };
+        if peer.online && !peer.is_mobile {
+            menu = menu.item(item(
+                "Open",
+                |s, peer, _| crate::nearby::open_device(s, &peer),
+                &peer,
+            ));
+            if let Some(place) = crate::nearby::device_place(s, &peer) {
+                menu = open_items(s, menu, k, icons_on, &place);
+                let pinned = actions::is_pinned(s, &place);
+                menu = menu.item(item("Open Terminal", crate::nearby::device_terminal, &peer));
+                menu = menu.separator().item(
+                    menu_item(
+                        k,
+                        icons_on,
+                        if pinned {
+                            "Unpin from Sidebar"
+                        } else {
+                            "Pin to Sidebar"
+                        },
+                    )
+                    .on_select(move |s: &mut Ui| {
+                        s.context_menu = None;
+                        actions::toggle_pin(s, place.clone());
+                    }),
+                );
+            }
+        }
+        if peer.can_taildrop {
+            menu = menu.item(item(
+                "Send Files…",
+                |s, peer, _| {
+                    crate::nearby::open_send_files_dialog(
+                        s,
+                        crate::nearby::DeviceSendTarget::Tailscale(peer),
+                    );
+                },
+                &peer,
+            ));
+        }
+        menu = menu
+            .separator()
+            .item(item(
+                "Copy Address",
+                |_, peer, tx| tx.copy(peer.address().to_owned()),
+                &peer,
+            ))
+            .item(item("Copy Name", |_, peer, tx| tx.copy(peer.host), &peer))
+            .separator();
+    }
+    menu = menu.item(menu_item(k, icons_on, "Refresh").on_select(|s: &mut Ui| {
+        s.context_menu = None;
+        s.services.refresh_tailscale(s.id);
+    }));
+    if target == TailnetTarget::Section {
+        menu = menu.item(
+            menu_item(k, icons_on, "Hide Section").on_select(|s: &mut Ui| {
+                s.context_menu = None;
+                s.services
+                    .update_config(|c| c.integrations.tailnet_in_sidebar = false);
+            }),
+        );
+    }
+    menu = menu.item(
+        menu_item(k, icons_on, "Tailscale Settings").on_select(|s: &mut Ui| {
+            s.context_menu = None;
+            crate::settings::open_integration(s, Integration::Tailscale);
+        }),
+    );
+    if target == TailnetTarget::Section && s.nearby.tailscale.is_ready() {
+        menu = menu
+            .separator()
+            .item(
+                menu_item(k, icons_on, "Disconnect Tailscale").on_select(|s: &mut Ui| {
+                    s.context_menu = None;
+                    crate::integrations::ask(s, crate::services::TailscaleAsk::Disconnect);
+                }),
+            );
+    }
+    open_at_point(menu, k, layer);
+}
+
 fn tab_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, tab: usize) {
     let Some(model) = s.tabs.get(tab) else {
         return;
@@ -873,6 +988,10 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     }
     if let Some(drive) = context.drive.clone() {
         drive_menu(s, k, layer, point, drive);
+        return;
+    }
+    if let Some(target) = context.tailnet.clone() {
+        tailnet_menu(s, k, layer, point, target);
         return;
     }
     if let Some(place) = context.place.clone() {
@@ -1610,6 +1729,7 @@ mod tests {
         rt.update(move |s, _| {
             s.menus.display_open = false;
             s.context_menu = Some(ContextMenuState {
+                tailnet: None,
                 point: PointerPress { x: 320.0, y: 200.0 },
                 target: Some(target_file.clone()),
                 drive: None,
@@ -1630,6 +1750,7 @@ mod tests {
 
         rt.update(|s, _| {
             s.context_menu = Some(ContextMenuState {
+                tailnet: None,
                 point: PointerPress { x: 320.0, y: 200.0 },
                 target: None,
                 drive: None,
@@ -1699,6 +1820,7 @@ mod tests {
             ui.window_size = [1280.0, height];
             ui.last_frame_size = ui.window_size;
             ui.context_menu = Some(ContextMenuState {
+                tailnet: None,
                 point: PointerPress {
                     x: 700.0,
                     y: height / 2.0,

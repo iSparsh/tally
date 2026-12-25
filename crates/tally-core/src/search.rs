@@ -7,6 +7,7 @@ use crossbeam_channel::Sender;
 
 use crate::entry::Entry;
 use crate::listing::ListOptions;
+use crate::nearby::rclone::{MountedDrive, RcloneClient};
 
 #[derive(Clone, Debug)]
 pub struct SearchOptions {
@@ -74,6 +75,11 @@ struct Scan<'a> {
 
 impl Scan<'_> {
     fn consider(&mut self, path: &Path, name: &str) -> bool {
+        let follow = self.opts.list.follow_links;
+        self.consider_as(name, || Entry::from_path(path, follow))
+    }
+
+    fn consider_as(&mut self, name: &str, describe: impl FnOnce() -> Entry) -> bool {
         self.scanned += 1;
         if self.scanned.is_multiple_of(512) {
             let _ = self.events.send(SearchEvent::Progress {
@@ -101,7 +107,7 @@ impl Scan<'_> {
             self.capped = true;
             return false;
         }
-        let mut entry = Entry::from_path(path, self.opts.list.follow_links);
+        let mut entry = describe();
         entry.hidden = name.starts_with('.');
         entry.set_score(score);
         self.batch.push(entry);
@@ -126,6 +132,22 @@ impl Scan<'_> {
             elapsed: started.elapsed(),
             capped: self.capped,
         });
+    }
+
+    fn ask_drive(&mut self, root: &Path, drive: &MountedDrive) -> Result<(), String> {
+        let hidden = self.opts.list.show_hidden;
+        let control = self.control;
+        RcloneClient::default().list_names(drive, &control.cancel, |found| {
+            if !hidden && found.path.split('/').any(|part| part.starts_with('.')) {
+                return true;
+            }
+            let path = root.join(&found.path);
+            let modified = found.modified();
+            let size = found.size.max(0) as u64;
+            !self.consider_as(&found.name, || {
+                Entry::described(path, found.is_dir, size, modified)
+            })
+        })
     }
 
     fn walk_jwalk(&mut self, root: &Path) -> bool {
@@ -237,6 +259,12 @@ pub fn run(
         });
         return;
     }
+    let mut opts = opts;
+    let drive = crate::nearby::rclone::drive_holding(&root);
+    if drive.is_none() {
+        opts.skip
+            .extend(crate::mounts::network_folders_below(&root));
+    }
     let mut scan = Scan {
         query: &query,
         opts: &opts,
@@ -248,6 +276,17 @@ pub fn run(
         loose: 0,
         capped: false,
     };
+    if let Some(drive) = drive
+        && RcloneClient::default().is_installed()
+    {
+        match scan.ask_drive(&root, &drive) {
+            Ok(()) => scan.finish(started),
+            Err(error) => {
+                let _ = events.send(SearchEvent::Failed(error));
+            }
+        }
+        return;
+    }
     if opts.respect_ignore {
         let mut skip = opts.skip.clone();
         let near = opts.priority.iter().find(|near| {

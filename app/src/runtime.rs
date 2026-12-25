@@ -230,6 +230,8 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::glance::poll(s, tx);
     changed |= actions::spring_poll(s, tx);
     changed |= actions::miller_poll(s, tx);
+    crate::nearby::tailnet_poll(s, tx);
+    changed |= crate::nearby::receive_poll(s, tx);
     changed |= crate::settings::poll(s, tx);
     if s.operations_open && s.modal_open() {
         s.operations_open = false;
@@ -309,6 +311,11 @@ fn handle_event(
                         tx.instant();
                     }
                     p.apply_listing(listing, reply, &config);
+                }
+                if s.find_pane(pane)
+                    .is_some_and(|p| p.error.is_some() && p.location.is_remote())
+                {
+                    crate::integrations::look(s);
                 }
                 s.remember_arrival(pane);
                 actions::recheck_properties(s, pane);

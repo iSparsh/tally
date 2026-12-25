@@ -16,6 +16,7 @@ use crate::state::Ui;
 const TAB_STRIP: &str = "tabs";
 pub const TAB_BAR_HEIGHT: f32 = 36.0;
 const TAB_ROW_HEIGHT: f32 = 28.0;
+const TAB_NUMBER: f32 = 16.0;
 const TAB_GAP: f32 = 6.0;
 const TRAILING_WIDTH: f32 = 28.0;
 const CHIP_INSET: f32 = 3.0;
@@ -115,10 +116,15 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             .closable(closable)
             .allow_drop_onto(joins && !split);
             let chips = split.then(|| pane_chips(s, k, index, closable));
-            let item = if split {
-                item
-            } else {
-                item.icon(&lucide::FOLDER)
+            let numbered = numbered(s, index);
+            let item = match numbered {
+                Some(n) => item.help_detail(format!("Ctrl+{n}")),
+                None => item,
+            };
+            let item = match numbered {
+                _ if split => item,
+                Some(n) => item.avatar(tab_number(k, n, index == s.active_tab)),
+                None => item.icon(&lucide::FOLDER),
             };
             item.decorate(move |slot, _| {
                 slot.on_secondary_press(move |s: &mut Ui, point, _| tab_context(s, index, point))
@@ -330,6 +336,23 @@ pub fn open_folders(s: &mut Ui, folders: Vec<Location>, skipped: usize) {
     }
 }
 
+fn numbered(s: &Ui, index: usize) -> Option<usize> {
+    (s.tabs.len() > 1 && index < crate::keys::TABS_NUMBERED).then_some(index + 1)
+}
+
+fn tab_number(k: &Kit, n: usize, lit: bool) -> El {
+    el().size(TAB_NUMBER, TAB_NUMBER)
+        .center()
+        .radius(k.radius.sm)
+        .border(1.0, k.c.border_muted)
+        .a11y_hidden()
+        .child(
+            text(n.to_string())
+                .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
+                .color(if lit { k.c.text_muted } else { k.c.text_faint }),
+        )
+}
+
 fn pane_chips(s: &Ui, k: &Kit, tab: usize, closable: bool) -> El {
     let raised = crate::settings::segment_kit(k).c.bg_base;
     let model = &s.tabs[tab];
@@ -352,7 +375,10 @@ fn pane_chips(s: &Ui, k: &Kit, tab: usize, closable: bool) -> El {
             .gap(CHIP_ICON_GAP)
             .items_center()
             .radius(k.radius.sm)
-            .child(rune::icon(&lucide::FOLDER, k.text_size(CHIP_ICON)).color(ink))
+            .child(match numbered(s, tab).filter(|_| index == 0) {
+                Some(n) => tab_number(k, n, focused),
+                None => rune::icon(&lucide::FOLDER, k.text_size(CHIP_ICON)).color(ink),
+            })
             .child(
                 text(pane.location.title())
                     .font(k.ty.text_xsmall_medium)
@@ -404,6 +430,7 @@ fn tab_context(s: &mut Ui, tab: usize, point: PointerPress) {
         drive: None,
         place: None,
         tab: Some(tab),
+        tailnet: None,
     });
 }
 

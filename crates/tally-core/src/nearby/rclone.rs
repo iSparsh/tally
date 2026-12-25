@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -13,6 +13,24 @@ use crate::nearby::{TransferProgress, clean_display_text, find_program};
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_DROPBOX_JSON_BYTES: u64 = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
+
+const REMOVE_RCLONE: &str = "RCLONE_";
+const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
+const FUSE_RCLONE: &str = "fuse.rclone";
+const SHARED_SETTINGS: [&str; 2] = ["RCLONE_CONFIG", "RCLONE_CACHE_DIR"];
+
+pub(crate) fn clean_command(binary: &Path) -> Command {
+    let mut command = Command::new(binary);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|k| k.starts_with(REMOVE_RCLONE) && !SHARED_SETTINGS.contains(&k))
+        {
+            command.env_remove(key);
+        }
+    }
+    command
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudRemote {
@@ -185,6 +203,60 @@ pub fn discover_dropbox_folders_at(info_path: &Path) -> Vec<DropboxFolder> {
     out
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RemoteName {
+    pub path: String,
+    pub name: String,
+    pub size: i64,
+    #[serde(default)]
+    pub mod_time: String,
+    pub is_dir: bool,
+}
+
+impl RemoteName {
+    pub fn modified(&self) -> Option<std::time::SystemTime> {
+        chrono::DateTime::parse_from_rfc3339(&self.mod_time)
+            .ok()
+            .map(Into::into)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountedDrive {
+    pub address: String,
+}
+
+pub fn drive_holding(folder: &Path) -> Option<MountedDrive> {
+    let mounts = crate::mounts::MountSnapshot::read().ok()?.network_mounts();
+    let known: Vec<String> = discover_remotes().into_iter().map(|r| r.name).collect();
+    mounted_drive_in(&mounts, &known, folder)
+}
+
+fn mounted_drive_in(
+    mounts: &[crate::mounts::NetworkMount],
+    known: &[String],
+    folder: &Path,
+) -> Option<MountedDrive> {
+    let mount = mounts
+        .iter()
+        .filter(|mount| folder.starts_with(&mount.mountpoint))
+        .max_by_key(|mount| mount.mountpoint.as_os_str().len())
+        .filter(|mount| mount.fstype == FUSE_RCLONE)?;
+    let (name, inner) = mount.source.split_once(':')?;
+    if !known.iter().any(|remote| remote == name) {
+        return None;
+    }
+    let below = folder.strip_prefix(&mount.mountpoint).ok()?.to_str()?;
+    let inner = inner.trim_end_matches('/');
+    let address = match (inner, below) {
+        ("", _) => format!("{name}:{below}"),
+        (_, "") => format!("{name}:{inner}"),
+        _ => format!("{name}:{inner}/{below}"),
+    };
+    Some(MountedDrive { address })
+}
+
 #[derive(Clone, Debug)]
 pub struct RcloneClient {
     pub binary: Option<PathBuf>,
@@ -203,6 +275,149 @@ impl Default for RcloneClient {
 impl RcloneClient {
     pub fn is_installed(&self) -> bool {
         self.binary.as_ref().is_some_and(|p| p.is_file())
+    }
+
+    fn command(&self) -> Result<Command, String> {
+        let binary = self
+            .binary
+            .as_ref()
+            .ok_or_else(|| "rclone is not installed.".to_string())?;
+        let mut command = clean_command(binary);
+        if let Some(config) = &self.config_path {
+            command.arg("--config").arg(config);
+        }
+        command.stdin(Stdio::null());
+        Ok(command)
+    }
+
+    pub fn sign_in(&self, backend: &str, cancel: &AtomicBool) -> Result<String, String> {
+        let taken = self
+            .config_path
+            .as_deref()
+            .map(discover_remotes_at)
+            .unwrap_or_default();
+        let base = backend_label(backend);
+        let name = (1..)
+            .map(|n| {
+                if n == 1 {
+                    base.to_string()
+                } else {
+                    format!("{base} {n}")
+                }
+            })
+            .find(|name| !taken.iter().any(|remote| &remote.name == name))
+            .unwrap_or_else(|| base.to_string());
+        let mut child = self
+            .command()?
+            .args(["config", "create", &name, backend])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Could not start rclone: {e}"))?;
+        let errors = child.stderr.take().map(drain_rclone_stderr);
+        let deadline = Instant::now() + SIGN_IN_WAIT;
+        let failure = loop {
+            if cancel.load(Ordering::Acquire) {
+                break "Sign-in cancelled.".to_string();
+            }
+            if Instant::now() >= deadline {
+                break "Sign-in took too long.".to_string();
+            }
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(name),
+                Ok(Some(_)) => {
+                    break errors
+                        .and_then(|(handle, last)| {
+                            let _ = handle.join();
+                            last.lock().ok().map(|line| line.clone())
+                        })
+                        .filter(|line| !line.is_empty())
+                        .unwrap_or_else(|| format!("Could not sign in to {base}."));
+                }
+                Ok(None) => std::thread::sleep(POLL_INTERVAL),
+                Err(e) => break format!("rclone failed: {e}"),
+            }
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Ok(mut forget) = self.command() {
+            let _ = forget
+                .args(["config", "delete", &name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        Err(failure)
+    }
+
+    pub fn list_names(
+        &self,
+        drive: &MountedDrive,
+        cancel: &AtomicBool,
+        mut each: impl FnMut(RemoteName) -> bool,
+    ) -> Result<(), String> {
+        let mut child = self
+            .command()?
+            .env("RCLONE_ONEDRIVE_DELTA", "true")
+            .args([
+                "lsjson",
+                "--recursive",
+                "--fast-list",
+                "--no-mimetype",
+                "--",
+            ])
+            .arg(&drive.address)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Could not start rclone: {e}"))?;
+        let errors = child.stderr.take().map(drain_rclone_stderr);
+        let Some(out) = child.stdout.take() else {
+            return Err("Could not read from rclone.".into());
+        };
+        let done = AtomicBool::new(false);
+        let child = Mutex::new(child);
+        let kill = || {
+            if let Ok(mut child) = child.lock() {
+                let _ = child.kill();
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    if cancel.load(Ordering::Acquire) {
+                        kill();
+                        return;
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+            });
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let line = line.trim_end_matches(',');
+                if let Ok(found) = serde_json::from_str::<RemoteName>(line)
+                    && !each(found)
+                {
+                    kill();
+                    break;
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+        let ended = child
+            .into_inner()
+            .map_err(|_| "rclone stopped.".to_string())
+            .and_then(|mut child| child.wait().map_err(|e| format!("rclone failed: {e}")))?;
+        let was_stopped = std::os::unix::process::ExitStatusExt::signal(&ended).is_some();
+        if ended.success() || was_stopped || cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        Err(errors
+            .and_then(|(handle, last)| {
+                let _ = handle.join();
+                last.lock().ok().map(|line| line.clone())
+            })
+            .filter(|line| !line.is_empty())
+            .unwrap_or_else(|| "Could not search this drive.".into()))
     }
 
     pub fn send_files(
@@ -261,15 +476,7 @@ impl RcloneClient {
                 phase: "Uploading".into(),
             });
 
-            let mut cmd = Command::new(bin);
-            for (key, _) in std::env::vars_os() {
-                if key
-                    .to_str()
-                    .is_some_and(|k| k.starts_with("RCLONE_") && k != "RCLONE_CONFIG")
-                {
-                    cmd.env_remove(key);
-                }
-            }
+            let mut cmd = clean_command(bin);
             if is_dir {
                 cmd.arg("copy");
             } else {
@@ -493,5 +700,84 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("remote quota exceeded"), "{err}");
         assert_eq!(last_done, 1);
+    }
+
+    fn fake_rclone(dir: &Path, script: &str) -> RcloneClient {
+        let binary = dir.join("rclone");
+        fs::write(&binary, format!("#!/bin/sh\n{script}")).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        RcloneClient {
+            binary: Some(binary),
+            config_path: Some(dir.join("rclone.conf")),
+        }
+    }
+
+    #[test]
+    fn a_folder_inside_a_mounted_drive_is_asked_for_by_its_remote_address() {
+        let mount = |mountpoint: &str, fstype: &str, source: &str| crate::mounts::NetworkMount {
+            label: String::new(),
+            mountpoint: mountpoint.into(),
+            fstype: fstype.into(),
+            source: source.into(),
+            is_fuse: true,
+        };
+        let mounts = [
+            mount("/m/work", FUSE_RCLONE, "work:"),
+            mount("/m/part", FUSE_RCLONE, "work:Team/Shared"),
+            mount("/m/box", "fuse.sshfs", "me@box:/"),
+            mount("/m/gone", FUSE_RCLONE, "gone:"),
+        ];
+        let known = ["work".to_string()];
+        let at = |folder: &str| {
+            mounted_drive_in(&mounts, &known, Path::new(folder)).map(|drive| drive.address)
+        };
+        assert_eq!(at("/m/work").as_deref(), Some("work:"));
+        assert_eq!(at("/m/work/a/b").as_deref(), Some("work:a/b"));
+        assert_eq!(at("/m/part").as_deref(), Some("work:Team/Shared"));
+        assert_eq!(at("/m/part/x").as_deref(), Some("work:Team/Shared/x"));
+        assert_eq!(at("/m/box/x"), None);
+        assert_eq!(at("/m/gone/x"), None);
+        assert_eq!(at("/home/me"), None);
+    }
+
+    #[test]
+    fn a_failed_sign_in_leaves_no_half_made_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = fake_rclone(
+            dir.path(),
+            "echo \"$@\" >> \"${0%/*}/calls\"\n\
+             [ \"$4\" = create ] && { echo 'access denied' >&2; exit 1; }\nexit 0\n",
+        );
+        fs::write(
+            dir.path().join("rclone.conf"),
+            "[Google Drive]\ntype = drive\n",
+        )
+        .unwrap();
+        let error = client
+            .sign_in("drive", &AtomicBool::new(false))
+            .unwrap_err();
+        assert_eq!(error, "access denied");
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.contains("config create Google Drive 2 drive"));
+        assert!(calls.contains("config delete Google Drive 2"));
+    }
+
+    #[test]
+    fn a_cancelled_listing_stops_a_drive_that_never_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = fake_rclone(dir.path(), "exec sleep 30\n");
+        let cancel = AtomicBool::new(false);
+        let drive = MountedDrive {
+            address: "work:".into(),
+        };
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.store(true, Ordering::Release);
+            });
+            client.list_names(&drive, &cancel, |_| true).unwrap();
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

@@ -182,6 +182,18 @@ impl MountSnapshot {
     }
 }
 
+pub fn network_folders_below(root: &Path) -> Vec<PathBuf> {
+    let Ok(snapshot) = MountSnapshot::read() else {
+        return Vec::new();
+    };
+    snapshot
+        .network_mounts()
+        .into_iter()
+        .map(|mount| mount.mountpoint)
+        .filter(|point| point != root && point.starts_with(root))
+        .collect()
+}
+
 fn extract_network_mounts(records: &[mountinfo::MountRecord]) -> Vec<NetworkMount> {
     let mut by_point: HashMap<&Path, &mountinfo::MountRecord> = HashMap::new();
     for rec in records {

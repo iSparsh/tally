@@ -28,9 +28,9 @@ use crate::state::{DropSite, FocusArea, Ui, stray};
 fn view_switch(s: &Ui, k: &Kit) -> El {
     use tally_core::config::ViewMode;
     const VIEWS: [(ViewMode, &str, &str); 3] = [
-        (ViewMode::Grid, "Grid", "Ctrl+1"),
-        (ViewMode::List, "List", "Ctrl+2"),
-        (ViewMode::Miller, "Columns", "Ctrl+3"),
+        (ViewMode::Grid, "Grid", "Alt+1"),
+        (ViewMode::List, "List", "Alt+2"),
+        (ViewMode::Miller, "Columns", "Alt+3"),
     ];
     let items: Vec<(&str, &'static rune::Icon)> = VIEWS
         .iter()

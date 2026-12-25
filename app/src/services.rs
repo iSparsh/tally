@@ -4,7 +4,7 @@ pub mod listings;
 pub mod nearby;
 pub mod newest;
 pub mod notify;
-pub use nearby::NearbyEvent;
+pub use nearby::{NearbyEvent, RECEIVE_ENDED, TailscaleAsk, sign_in_key};
 mod readers;
 mod remembered;
 mod removal;
@@ -929,7 +929,7 @@ impl Services {
                         .collect();
                     let network_mounts = previous.network_mounts();
                     let managed_mounts = worker.managed_mounts_snapshot();
-                    let cloud_remotes = tally_core::nearby::rclone::discover_remotes();
+                    let cloud_remotes = worker.wanted_drives();
                     let dropbox_folders = tally_core::nearby::rclone::discover_dropbox_folders();
                     let bookmarks = tally_core::xdg::read_bookmarks();
                     let places = Arc::new(tally_core::xdg::UserDirs::load().places());
@@ -1364,7 +1364,12 @@ impl Services {
         let measured = (!job.left.load(Ordering::Relaxed)).then(|| {
             self.readers
                 .enter(&job.path, Some(job.left.clone()))
-                .and_then(|_lease| guarded(|| folder_size(&job.path, job.limit, &job.left)))
+                .and_then(|_lease| {
+                    if !tally_core::mounts::is_local(&job.path) {
+                        return Ok(Measured::default());
+                    }
+                    guarded(|| folder_size(&job.path, job.limit, &job.left))
+                })
                 .unwrap_or_default()
         });
         self.size_pending
@@ -1565,6 +1570,11 @@ impl Services {
     }
 
     fn palette_index(&self, root: &Path) -> Option<SharedFilePicker> {
+        if !tally_core::mounts::is_local(root)
+            || !tally_core::mounts::network_folders_below(root).is_empty()
+        {
+            return None;
+        }
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let mut indexes = self.palette_indexes.lock();
         if let Some((_, picker)) = indexes.iter().find(|(path, _)| path == &root) {
@@ -2185,9 +2195,10 @@ impl Services {
                     let closed_path = path.clone();
                     services.push_followup(window, move |ui, _| {
                         if let Some(state) = ui.settings.as_mut()
-                            && state.plugin_detail.as_deref() == Some(closed_path.as_path())
+                            && state.page
+                                == Some(crate::settings::SubPage::Plugin(closed_path.clone()))
                         {
-                            state.plugin_detail = None;
+                            state.page = None;
                         }
                         crate::actions::toast(ui, &format!("Moved “{name}” to Trash"), None);
                         if let Some(error) = save_error {

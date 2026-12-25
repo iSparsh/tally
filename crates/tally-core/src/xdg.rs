@@ -456,7 +456,7 @@ pub fn open_terminal(path: &Path, configured: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn run_in_terminal(path: &Path, configured: &str) -> Result<()> {
+pub fn run_in_terminal(path: &Path, args: &[String], configured: &str) -> Result<()> {
     let mut parts = if configured.trim().is_empty() {
         terminal().context("no terminal found")?
     } else {
@@ -484,6 +484,7 @@ pub fn run_in_terminal(path: &Path, configured: &str) -> Result<()> {
             cmd.arg("-e").arg(path);
         }
     }
+    cmd.args(args);
     crate::process::spawn_detached(&mut cmd)?;
     Ok(())
 }

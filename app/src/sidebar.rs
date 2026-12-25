@@ -5,10 +5,13 @@ use rune_kit::shell::{Sidebar, SidebarHeader, SidebarRow};
 use rune_kit::{FileNode, Tree, TreeItem};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
 
+use tally_core::config::Integration;
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
+use tally_core::nearby::tailscale::{TailscalePeer, TailscaleState};
 
 use crate::actions;
+use crate::menus::TailnetTarget;
 use crate::services::{IS_FOLDER, WRITABLE};
 use crate::state::{Dialog, DropSite, SpringTarget, Ui};
 
@@ -44,6 +47,10 @@ const REMOTE: Glyph = Glyph(
     &crate::lucide::SERVER,
 );
 const CLOUD: Glyph = Glyph(&[], &crate::lucide::CLOUD);
+const COMPUTER: Glyph = Glyph(&["computer-symbolic"], &crate::lucide::MONITOR);
+const PHONE: Glyph = Glyph(&["phone-symbolic"], &crate::lucide::SMARTPHONE);
+const CONNECT: Glyph = Glyph(&[], &crate::lucide::PLUG);
+const QUIET_ROW: f32 = 0.55;
 const EJECT_NAMES: &[&str] = &["media-eject-symbolic"];
 
 fn with_glyph(row: SidebarRow, s: &Ui, k: &Kit, glyph: Glyph) -> SidebarRow {
@@ -87,6 +94,7 @@ fn tree_height(s: &Ui, k: &Kit) -> f32 {
 struct Section {
     title: &'static str,
     key: &'static str,
+    menu: Option<fn(&mut Ui, rune::PointerPress)>,
     rows: Vec<El>,
 }
 
@@ -95,8 +103,14 @@ impl Section {
         Self {
             title,
             key,
+            menu: None,
             rows: Vec::new(),
         }
+    }
+
+    fn menu(mut self, open: fn(&mut Ui, rune::PointerPress)) -> Self {
+        self.menu = Some(open);
+        self
     }
 
     fn row(mut self, row: El) -> Self {
@@ -123,6 +137,10 @@ impl Section {
                 });
             })
             .build(k);
+        let header = match self.menu {
+            Some(open) => header.on_secondary_press(move |s: &mut Ui, point, _| open(s, point)),
+            None => header,
+        };
         let section = col()
             .key(key)
             .role("group")
@@ -269,6 +287,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             drives = drives.row(drive_row(k, s, drive, current));
         }
         sidebar = sidebar.child(drives.build(s, k));
+    }
+
+    if let Some(tailnet) = tailnet_section(s, k, current) {
+        sidebar = sidebar.child(tailnet.build(s, k));
     }
 
     if config.appearance.show_network && s.offers(&Location::Network) {
@@ -455,6 +477,125 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         .h_full()
         .fill(k.c.bg_deep)
         .child(sidebar.build(k))
+}
+
+fn tailnet_section(s: &Ui, k: &Kit, current: &Location) -> Option<Section> {
+    let config = s.services.config();
+    let wanted = &config.integrations;
+    if !wanted.tailscale
+        || !wanted.tailnet_in_sidebar
+        || !s.nearby.tailscale_loaded
+        || !s.offers(&Location::Network)
+        || s.nearby.tailscale == TailscaleState::NotInstalled
+    {
+        return None;
+    }
+    let mut section = Section::new("Tailnet", "tailnet")
+        .menu(|s, point| actions::tailnet_context(s, TailnetTarget::Section, point));
+    let Some(peers) = crate::nearby::tailnet_peers(s) else {
+        return Some(section.row(tailnet_off_row(s, k)));
+    };
+    let shown: Vec<&TailscalePeer> = peers
+        .iter()
+        .filter(|peer| peer.online || wanted.tailnet_offline)
+        .collect();
+    if shown.is_empty() {
+        section = section.row(
+            SidebarRow::new("No devices online")
+                .height(ROW_HEIGHT)
+                .build(k)
+                .opacity(QUIET_ROW),
+        );
+    }
+    for peer in shown {
+        section = section.row(tailnet_row(s, k, peer, current));
+    }
+    Some(section)
+}
+
+fn tailnet_off_row(s: &Ui, k: &Kit) -> El {
+    let standing = crate::integrations::standing(s, Integration::Tailscale);
+    let asking = s.nearby.tailscale_asking.is_some();
+    let ask = match standing.fix {
+        Some(crate::integrations::Fix::Ask(ask)) => Some(ask),
+        _ => None,
+    };
+    let label = ask.map_or("Tailscale Settings", crate::integrations::ask_label);
+    let mut row = with_centered_glyph(SidebarRow::new(label), s, k, CONNECT, false)
+        .height(DRIVE_ROW_HEIGHT)
+        .subtitle(standing.note)
+        .subtitle_color(k.c.text_muted)
+        .on_select(move |s: &mut Ui, tx| {
+            match ask {
+                Some(ask) => crate::integrations::ask(s, ask),
+                None => crate::settings::open_integration(s, Integration::Tailscale),
+            }
+            tx.blur();
+        });
+    if asking {
+        row = row.trailing(removal_loader(
+            k,
+            "Asking Tailscale",
+            "Asking Tailscale…",
+            false,
+        ));
+    }
+    arrow_stop(k, row.build(k))
+        .key("tailnet-off")
+        .on_secondary_press(|s: &mut Ui, point, _| {
+            actions::tailnet_context(s, TailnetTarget::Section, point)
+        })
+}
+
+fn tailnet_row(s: &Ui, k: &Kit, peer: &TailscalePeer, current: &Location) -> El {
+    let place = crate::nearby::device_place(s, peer);
+    let selected = place.as_ref().is_some_and(|at| match (at, current) {
+        (Location::Remote { uri: root, .. }, Location::Remote { uri, .. }) => {
+            tally_core::mounts::root_covers(root, uri)
+        }
+        _ => false,
+    });
+    let glyph = if peer.is_mobile { PHONE } else { COMPUTER };
+    let open = peer.clone();
+    let id = peer.id.clone();
+    let mut row = with_glyph(SidebarRow::new(&peer.label), s, k, glyph)
+        .height(ROW_HEIGHT)
+        .selected(selected)
+        .on_select(move |s: &mut Ui, tx| {
+            crate::nearby::open_device(s, &open);
+            tx.blur();
+        })
+        .build(k)
+        .help(if peer.online {
+            format!("{}\n{}", peer.host, peer.address())
+        } else {
+            format!("{}\nOffline", peer.host)
+        })
+        .on_secondary_press(move |s: &mut Ui, point, _| {
+            actions::tailnet_context(s, TailnetTarget::Device(id.clone()), point)
+        });
+    if !peer.online {
+        row = row.opacity(QUIET_ROW);
+    }
+    if peer.can_taildrop {
+        let target = peer.clone();
+        row = row
+            .drop_feedback(|_: &Ui, info| {
+                if info.paths().is_empty() {
+                    DropFeedback::none()
+                } else {
+                    DropFeedback::from(rune::DragOperation::Copy)
+                        .accepts(rune::DragOperations::COPY)
+                }
+            })
+            .on_drop_files(move |s: &mut Ui, paths, _| {
+                if !paths.is_empty() {
+                    s.services
+                        .send_taildrop(s.id, target.clone(), paths.to_vec());
+                }
+            });
+    }
+    arrow_stop(k, crate::browser::no_autoscroll(row)).key(format!("tailnet-{}", peer.id))
 }
 
 fn place_icon(label: &str) -> Glyph {

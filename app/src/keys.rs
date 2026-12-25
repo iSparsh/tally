@@ -6,6 +6,8 @@ use crate::state::{CursorMove, FocusArea, Ui, pane_focus_key};
 
 pub mod vim;
 
+pub const TABS_NUMBERED: usize = 9;
+const VIEWS: [ViewMode; 3] = [ViewMode::Grid, ViewMode::List, ViewMode::Miller];
 const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(16);
 
 const CHORD_COMMANDS: [&str; 2] = ["send-to", "connect-server"];
@@ -314,16 +316,15 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if ev.is_command('1') {
-        actions::set_view(s, ViewMode::Grid);
-        return true;
-    }
-    if ev.is_command('2') {
-        actions::set_view(s, ViewMode::List);
-        return true;
-    }
-    if ev.is_command('3') {
-        actions::set_view(s, ViewMode::Miller);
+    if mods.ctrl
+        && !mods.alt
+        && !mods.shift
+        && let Some(n) = digit(ev).filter(|n| (1..=TABS_NUMBERED).contains(n))
+    {
+        if n <= s.tabs.len() {
+            s.active_tab = n - 1;
+            s.update_window_info();
+        }
         return true;
     }
     if mods.alt && (ev.is_command('=') || ev.is_command('+')) {
@@ -376,11 +377,11 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 actions::go_home(s);
                 return true;
             }
-            Key::Text(t) if let Some(n) = t.chars().next().and_then(|c| c.to_digit(10)) => {
-                let n = n as usize;
-                if n >= 1 && n <= s.tabs.len() {
-                    s.active_tab = n - 1;
-                    s.update_window_info();
+            _ if !mods.ctrl
+                && let Some(n) = digit(ev) =>
+            {
+                if let Some(view) = n.checked_sub(1).and_then(|at| VIEWS.get(at)) {
+                    actions::set_view(s, *view);
                 }
                 return true;
             }
@@ -592,6 +593,14 @@ fn edit_location(s: &mut Ui) {
     edit.focused = true;
     s.location_edit = Some(edit);
     s.focus = FocusArea::Location;
+}
+
+fn digit(ev: &KeyEvent) -> Option<usize> {
+    match &ev.key {
+        Key::Text(t) => t.parse().ok().filter(|_| t.len() == 1),
+        Key::Command(c) => c.to_digit(10).map(|n| n as usize),
+        _ => None,
+    }
 }
 
 fn open_cursor(s: &mut Ui, mods: rune::Mods) {
@@ -4630,6 +4639,192 @@ pub(crate) mod tests {
                 let _rx = picker(&mut f, serde_json::json!({}));
                 assert!(f.rt.state.preview_open);
                 assert_eq!(f.rt.state.services.config().appearance.show_preview, main);
+            },
+        );
+    }
+
+    #[test]
+    fn return_in_trash_asks_before_it_puts_a_file_back() {
+        crate::isolated_test::run(
+            "keys::tests::return_in_trash_asks_before_it_puts_a_file_back",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let file = f.path("a.txt");
+                let gone = file.clone();
+                f.set(|s| s.pane_mut().select_only(gone));
+                f.set(crate::actions::trash_selection);
+                until(&mut f, |s| !s.services.working());
+                f.set(|s| s.navigate(Location::Trash));
+                until(&mut f, |s| s.pane().entries.len() == 1 && !s.pane().loading);
+                f.set(|s| s.pane_mut().select_all());
+                let asked = |s: &Ui| matches!(s.dialog, Some(Dialog::RestoreItem(_)));
+                f.press(Key::Enter);
+                until(&mut f, asked);
+                f.press(Key::Escape);
+                assert!(f.rt.state.dialog.is_none() && !file.exists());
+                f.press(Key::Enter);
+                until(&mut f, asked);
+                f.focus_button("Restore");
+                f.press(Key::Enter);
+                until(&mut f, |s| s.dialog.is_none() && !s.services.working());
+                assert!(file.exists());
+                for part in ["files", "info"] {
+                    std::fs::remove_dir(tally_core::trash::home_trash().join(part)).unwrap();
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn numbers_pick_tabs_with_ctrl_and_views_with_alt() {
+        use tally_core::config::ViewMode;
+        crate::isolated_test::run(
+            "keys::tests::numbers_pick_tabs_with_ctrl_and_views_with_alt",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                for _ in 0..2 {
+                    f.set(|s| {
+                        let here = s.pane().location.clone();
+                        s.add_tab(here);
+                    });
+                }
+                let ctrl = Mods {
+                    ctrl: true,
+                    cmd: true,
+                    ..Mods::default()
+                };
+                let alt = Mods {
+                    alt: true,
+                    ..Mods::default()
+                };
+                f.press_with(Key::Command('1'), ctrl);
+                assert_eq!(f.rt.state.active_tab, 0);
+                f.press_with(Key::Command('3'), ctrl);
+                assert_eq!(f.rt.state.active_tab, 2);
+                f.press_with(Key::Command('9'), ctrl);
+                assert_eq!(f.rt.state.active_tab, 2);
+                for (n, view) in [
+                    ("1", ViewMode::Grid),
+                    ("2", ViewMode::List),
+                    ("3", ViewMode::Miller),
+                ] {
+                    f.press_with(Key::Text(n.into()), alt);
+                    assert_eq!(f.rt.state.pane().view, view);
+                    assert_eq!(f.rt.state.active_tab, 2);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn settings_pages_open_from_their_row_and_the_path_leads_back() {
+        use crate::settings::{NETWORK_TAB, SubPage};
+        use tally_core::config::Integration;
+        crate::isolated_test::run(
+            "keys::tests::settings_pages_open_from_their_row_and_the_path_leads_back",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                f.set(|s| crate::actions::show_settings(s, Some(NETWORK_TAB)));
+                let place = |f: &Fixture| {
+                    let state = f.rt.state.settings.as_ref().unwrap();
+                    (state.tab, state.page.clone())
+                };
+                let click = |f: &mut Fixture, role: &str, label: &str| {
+                    f.frame();
+                    let at =
+                        f.rt.elements()
+                            .into_iter()
+                            .find(|e| e.role == role && e.label.as_deref() == Some(label))
+                            .unwrap_or_else(|| panic!("no {role} {label}"));
+                    let [x, y, w, h] = at.rect;
+                    f.rt.pointer_down(x + w / 2.0, y + h / 2.0);
+                    f.rt.pointer_up(x + w / 2.0, y + h / 2.0);
+                    f.frame();
+                };
+                click(&mut f, "switch", "OneDrive");
+                assert!(f.rt.state.services.config().integrations.onedrive);
+                assert_eq!(place(&f), (NETWORK_TAB, None));
+                let page = Some(SubPage::Integration(Integration::LocalSend));
+                click(&mut f, "button", "Open LocalSend");
+                assert_eq!(place(&f), (NETWORK_TAB, page.clone()));
+                f.press_with(
+                    Key::Left,
+                    Mods {
+                        alt: true,
+                        ..Mods::default()
+                    },
+                );
+                assert_eq!(place(&f), (NETWORK_TAB, None));
+                click(&mut f, "button", "Open LocalSend");
+                click(&mut f, "link", "Network");
+                assert_eq!(place(&f), (NETWORK_TAB, None));
+                click(&mut f, "link", "Settings");
+                assert_eq!(place(&f), (0, None));
+            },
+        );
+    }
+
+    #[test]
+    fn a_device_in_the_sidebar_opens_its_files_and_goes_when_turned_off() {
+        use tally_core::config::{Integration, TailnetProtocol};
+        use tally_core::nearby::tailscale::{TailscalePeer, TailscaleState};
+        crate::isolated_test::run(
+            "keys::tests::a_device_in_the_sidebar_opens_its_files_and_goes_when_turned_off",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                let peer = |id: &str, online| TailscalePeer {
+                    id: id.into(),
+                    label: id.into(),
+                    host: format!("{id}.tail.ts.net"),
+                    ipv4: "100.64.0.9".into(),
+                    ipv6: String::new(),
+                    os: "linux".into(),
+                    online,
+                    is_mobile: false,
+                    is_own_device: true,
+                    can_taildrop: true,
+                    no_file_sharing_reason: String::new(),
+                };
+                let peers = vec![peer("desk", true), peer("attic", false)];
+                f.set(|s| {
+                    s.sidebar_open = true;
+                    s.nearby.tailscale_loaded = true;
+                    s.nearby.tailscale = TailscaleState::Ready {
+                        taildrop_enabled: true,
+                        peers,
+                    };
+                    s.services.update_config(|c| {
+                        c.integrations.tailnet_protocol = TailnetProtocol::Sftp;
+                        c.integrations.tailnet_user = "sam".into();
+                    });
+                });
+                let rows = |f: &Fixture| {
+                    f.rt.elements()
+                        .into_iter()
+                        .filter_map(|e| e.key)
+                        .filter(|key| key.starts_with("tailnet-"))
+                        .collect::<std::collections::HashSet<_>>()
+                };
+                assert!(rows(&f).contains("tailnet-desk"));
+                assert!(!rows(&f).contains("tailnet-attic"));
+                f.set(|s| {
+                    s.services
+                        .update_config(|c| c.integrations.tailnet_offline = true);
+                });
+                assert!(rows(&f).contains("tailnet-attic"));
+                f.set(|s| {
+                    let peer = s.nearby.tailnet_device("desk").cloned().unwrap();
+                    crate::nearby::open_device(s, &peer);
+                });
+                assert!(matches!(
+                    &f.rt.state.pane().location,
+                    Location::Remote { uri, .. } if uri.starts_with("sftp://sam@")
+                ));
+                f.set(|s| {
+                    s.services
+                        .switch_integration(s.id, Integration::Tailscale, false);
+                });
+                assert!(rows(&f).is_empty());
             },
         );
     }

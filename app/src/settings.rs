@@ -1,3 +1,5 @@
+mod network;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -14,7 +16,8 @@ use rune_kit::{
 
 use tally_core::config::{
     ActivationMode, ColorScheme, Config, DateFormat, Density, DropAction, FilenameTruncation,
-    IconTheme, PaletteSearch, ThumbnailPolicy, TimeFormat, ToolbarItem, TypingMode, ViewMode,
+    IconTheme, Integration, PaletteSearch, ThumbnailPolicy, TimeFormat, ToolbarItem, TypingMode,
+    ViewMode,
 };
 use tally_core::entry::{GroupKey, SortKey};
 
@@ -52,6 +55,8 @@ const ACCENT_SWATCHES: [&str; 8] = [
 pub const ACCENTS: [&str; 8] = [
     "ember", "blue", "mint", "coral", "lilac", "yuzu", "solaris", "apple",
 ];
+const CRUMB_H: f32 = 24.0;
+const CRUMB_PX: f32 = 4.0;
 const SETTINGS_HEADER_H: f32 = 48.0;
 const SECTION_GAP: f32 = 24.0;
 const SECTION_GAP_FIRST: f32 = 8.0;
@@ -70,16 +75,25 @@ fn description_style(k: &Kit) -> TextStyle {
     k.ty.ui.lh(18.0)
 }
 
+const THUMBNAILS_TAB: usize = 5;
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
 pub const SHORTCUTS_TAB: usize = 7;
-pub const PLUGINS_TAB: usize = 8;
+pub const NETWORK_TAB: usize = 8;
+pub const PLUGINS_TAB: usize = 9;
 #[cfg(test)]
-pub const ADVANCED_TAB: usize = 9;
+pub const ADVANCED_TAB: usize = 10;
 const PERMISSIONS_NOTE: &str = "Plugins run with your permissions.";
 const SANDBOX_NOTE: &str = "Previewers run in a restricted sandbox.";
 
 pub struct AccentPick {
     hsv: Hsv,
     hex: TextEdit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SubPage {
+    Plugin(PathBuf),
+    Integration(Integration),
 }
 
 pub struct SettingsState {
@@ -93,7 +107,10 @@ pub struct SettingsState {
     pub saved_at: HashMap<String, std::time::Instant>,
     pub highlight: Option<(String, std::time::Instant)>,
     pub restore_armed: Option<std::time::Instant>,
-    pub plugin_detail: Option<PathBuf>,
+    pub page: Option<SubPage>,
+    pub looked_at: Option<std::time::Instant>,
+    pub tailnet_user: TextEdit,
+    pub receive_folder: TextEdit,
     pub plugin_fields: HashMap<(String, String), TextEdit>,
     pub plugin_settings_undo: Option<(
         String,
@@ -140,6 +157,7 @@ impl SettingsState {
                 }
             }
         }
+        let (tailnet_user, receive_folder) = network::fields(&config.integrations);
         SettingsState {
             accent: None,
             tab: 0,
@@ -151,7 +169,10 @@ impl SettingsState {
             saved_at: HashMap::new(),
             highlight: None,
             restore_armed: None,
-            plugin_detail: None,
+            page: None,
+            looked_at: None,
+            tailnet_user,
+            receive_folder,
             plugin_fields,
             plugin_settings_undo: None,
         }
@@ -169,6 +190,7 @@ pub const TABS: &[(&str, &str)] = &[
     ("Thumbnails", "Previews and cache"),
     ("File Picker", "Open and save windows"),
     ("Keyboard Shortcuts", "Keys for every command"),
+    ("Network", "Devices, servers, drives"),
     ("Plugins", "Scripts and extensions"),
     ("Advanced", "Scripting and logs"),
 ];
@@ -182,6 +204,7 @@ pub const TAB_ICONS: &[&rune::Icon] = &[
     &lucide::IMAGE,
     &lucide::FOLDER_OPEN,
     &lucide::KEYBOARD,
+    &lucide::GLOBE,
     &lucide::PLUG,
     &lucide::SLIDERS_HORIZONTAL,
 ];
@@ -192,6 +215,7 @@ pub struct SettingItem {
     pub title: String,
     pub description: String,
     pub key: String,
+    pub page: Option<Integration>,
 }
 
 impl SettingItem {
@@ -205,6 +229,7 @@ type CachedIndex = (std::sync::Arc<Config>, std::rc::Rc<Vec<SettingItem>>);
 thread_local! {
     static CAPTURE: std::cell::RefCell<Option<Vec<SettingItem>>> = const { std::cell::RefCell::new(None) };
     static CAPTURE_TAB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CAPTURE_PAGE: std::cell::Cell<Option<Integration>> = const { std::cell::Cell::new(None) };
     static FLASH: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static INDEX: std::cell::RefCell<Option<CachedIndex>> = const { std::cell::RefCell::new(None) };
 }
@@ -244,13 +269,45 @@ pub fn setting_index(s: &Ui) -> std::rc::Rc<Vec<SettingItem>> {
     items
 }
 
+pub fn go(s: &mut Ui, tab: usize, page: Option<SubPage>) {
+    let Some(state) = s.settings.as_mut() else {
+        return;
+    };
+    state.tab = tab;
+    state.page = page;
+    state.plugin_settings_undo = None;
+    state.looked_at = None;
+    if !state.search.text.is_empty() {
+        state.search.replace_text("");
+        state.search.focused = false;
+    }
+    if tab == PLUGINS_TAB && state.page.is_none() {
+        s.services.refresh_plugins();
+    }
+}
+
+pub fn open_integration(s: &mut Ui, which: Integration) {
+    actions::show_settings(s, None);
+    go(s, NETWORK_TAB, Some(SubPage::Integration(which)));
+}
+
+fn go_up(s: &mut Ui) -> bool {
+    let Some(tab) = s
+        .settings
+        .as_ref()
+        .filter(|state| state.page.is_some())
+        .map(|state| state.tab)
+    else {
+        return false;
+    };
+    go(s, tab, None);
+    true
+}
+
 pub fn reveal(s: &mut Ui, item: &SettingItem, tx: &mut Tx) {
-    actions::show_settings(s, Some(item.tab));
+    actions::show_settings(s, None);
+    go(s, item.tab, item.page.map(SubPage::Integration));
     if let Some(state) = s.settings.as_mut() {
-        if !state.search.text.is_empty() {
-            state.search.replace_text("");
-            state.search.focused = false;
-        }
         state.highlight = Some((item.key.clone(), std::time::Instant::now()));
     }
     tx.scroll_center(item.key.clone());
@@ -260,7 +317,24 @@ pub fn poll(s: &mut Ui, tx: &mut Tx) -> bool {
     let Some(state) = s.settings.as_mut() else {
         return false;
     };
-    if state.tab == 5 && state.cache_size.is_none() {
+    if matches!(state.tab, NETWORK_TAB | THUMBNAILS_TAB) {
+        match state.looked_at.map(|at| at.elapsed()) {
+            Some(age) if age < LOOK_AGAIN => tx.wake_after(LOOK_AGAIN - age),
+            _ => {
+                state.looked_at = Some(std::time::Instant::now());
+                let network = state.tab == NETWORK_TAB;
+                crate::integrations::look(s);
+                if network && s.services.config().integrations.tailscale {
+                    crate::nearby::ask_after_tailscale(s);
+                }
+                tx.wake_after(LOOK_AGAIN);
+            }
+        }
+    }
+    let Some(state) = s.settings.as_mut() else {
+        return false;
+    };
+    if state.tab == THUMBNAILS_TAB && state.cache_size.is_none() {
         state.cache_size = Some(u64::MAX);
         cache_task(s, false);
         return true;
@@ -310,6 +384,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                 .label("Search settings")
                 .placeholder("Search settings")
                 .leading_icon(&lucide::SEARCH)
+                .on_key(|s: &mut Ui, ev, _| wants_up(ev) && go_up(s))
                 .on_edit(|s: &mut Ui| match s.settings.as_mut() {
                     Some(owner) => &mut owner.search,
                     None => stray(&mut s.stray),
@@ -355,20 +430,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                 rune::Color::TRANSPARENT
             })
             .hover(if active { k.c.pressed } else { k.c.hover })
-            .on_press(move |s: &mut Ui| {
-                if let Some(state) = &mut s.settings {
-                    state.tab = index;
-                    state.plugin_detail = None;
-                    state.plugin_settings_undo = None;
-                    if !state.search.text.is_empty() {
-                        state.search.replace_text("");
-                        state.search.focused = false;
-                    }
-                }
-                if index == PLUGINS_TAB {
-                    s.services.refresh_plugins();
-                }
-            })
+            .on_press(move |s: &mut Ui| go(s, index, None))
             .child(rune::icon(TAB_ICONS[index], 16.0).color(if active {
                 k.c.icon_base
             } else {
@@ -397,8 +459,6 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
     );
 
     let content = if query.is_empty() {
-        let (label, _) = TABS[settings.tab.min(TABS.len() - 1)];
-        let _ = label;
         let mut block = col().w_full().gap(8.0);
         if let Some(body) = tab_body(settings.tab, s, k, "", settings) {
             block = block.child(body);
@@ -414,7 +474,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                     col()
                         .w_full()
                         .gap(8.0)
-                        .child(text(*label).font(k.ty.ui_compact).color(k.c.text_muted))
+                        .child(row().px(ROW_PX - CRUMB_PX).child(crumb(k, label, move |s| {
+                            go(s, index, None);
+                        })))
                         .child(body),
                 );
             }
@@ -450,18 +512,18 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                 .child(col().w_full().max_w(720.0).gap(8.0).child(content)),
         )
         .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k).always_visible());
-    let page = if query.is_empty() {
-        TABS[settings.tab.min(TABS.len() - 1)].0
-    } else {
-        "Search"
-    };
+    let tab_name = TABS[settings.tab.min(TABS.len() - 1)].0;
+    let page = settings.page.as_ref().filter(|_| query.is_empty());
     let on_plugins_tab = query.is_empty() && settings.tab == PLUGINS_TAB;
     let armed = !on_plugins_tab
         && settings
             .restore_armed
             .is_some_and(|at| at.elapsed() < RESTORE_CONFIRM);
     let restore: Option<El> = if on_plugins_tab {
-        settings.plugin_detail.as_deref().and_then(|detail_path| {
+        page.and_then(|page| {
+            let SubPage::Plugin(detail_path) = page else {
+                return None;
+            };
             let catalog = s.services.plugins();
             let record = catalog.record_by_path(detail_path)?;
             let has_settings = !catalog.store.broken
@@ -510,6 +572,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
             };
             Some(btn)
         })
+    } else if page.is_some() {
+        None
     } else {
         let btn = Button::new(if armed {
             "Restore all settings"
@@ -544,23 +608,23 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
         .key("settings-header")
         .w_full()
         .h(SETTINGS_HEADER_H)
-        .pl(if compact { 8.0 } else { 20.0 })
+        .pl(if compact { 8.0 } else { 20.0 - CRUMB_PX })
         .pr(if compact { 8.0 } else { 10.0 })
         .gap(8.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .children(
-            (!narrow)
-                .then(|| {
-                    [
-                        text("Settings").font(k.ty.ui).color(k.c.text_muted),
-                        text("/").font(k.ty.ui).color(k.c.text_faint),
-                    ]
+        .children((compact && page.is_some()).then(|| {
+            IconButton::new(&lucide::CHEVRON_LEFT)
+                .variant(IconButtonVariant::GhostMuted)
+                .help(tab_name)
+                .shortcut("Alt+Left")
+                .on_press(|s: &mut Ui| {
+                    go_up(s);
                 })
-                .into_iter()
-                .flatten(),
-        )
-        .children((!compact).then(|| text(page).font(k.ty.ui_medium).color(k.c.text_base)))
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
+        }))
+        .children((!compact).then(|| breadcrumb(s, k, tab_name, page, !query.is_empty())))
         .child(
             page_search
                 .filter(|_| !armed)
@@ -594,6 +658,67 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                 .child(body),
         )
         .key_layer(settings_key)
+}
+
+fn crumb(k: &Kit, label: &str, press: impl Fn(&mut Ui) + 'static) -> El {
+    row()
+        .key(format!("crumb-{label}"))
+        .h(CRUMB_H)
+        .px(CRUMB_PX)
+        .items_center()
+        .radius(k.radius.sm)
+        .hover(k.c.hover)
+        .cursor(rune::Cursor::Pointer)
+        .role("link")
+        .label(label.to_owned())
+        .on_press(press)
+        .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted))
+}
+
+fn breadcrumb(s: &Ui, k: &Kit, tab_name: &str, page: Option<&SubPage>, searching: bool) -> El {
+    let slash = || text("/").font(k.ty.ui).color(k.c.text_faint);
+    let here = |label: String| {
+        el().min_w(0.0).px(CRUMB_PX).child(
+            text(label)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .truncate(),
+        )
+    };
+    let mut path = row()
+        .key("settings-breadcrumb")
+        .role("navigation")
+        .min_w(0.0)
+        .gap(2.0)
+        .items_center()
+        .child(crumb(k, "Settings", |s| go(s, 0, None)))
+        .child(slash());
+    if searching {
+        return path.child(here("Search".into()));
+    }
+    let Some(page) = page else {
+        return path.child(here(tab_name.to_owned()));
+    };
+    path = path
+        .child(
+            crumb(k, tab_name, |s| {
+                go_up(s);
+            })
+            .shortcut_hint("Alt+Left"),
+        )
+        .child(slash());
+    path.child(here(match page {
+        SubPage::Integration(which) => crate::integrations::title(*which).to_owned(),
+        SubPage::Plugin(path) => s.services.plugins().record_by_path(path).map_or_else(
+            || {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            },
+            |record| record.name.clone(),
+        ),
+    }))
 }
 
 fn restore_defaults(s: &mut Ui, armed: bool) {
@@ -665,6 +790,10 @@ fn clear_plugin_undo(s: &mut Ui, plugin_id: &str) {
     }
 }
 
+fn wants_up(ev: &KeyEvent) -> bool {
+    ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift && ev.key == Key::Left
+}
+
 fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.cmd
         && !ev.mods.alt
@@ -674,6 +803,9 @@ fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     {
         tx.focus("settings-search", true);
         return true;
+    }
+    if wants_up(ev) {
+        return go_up(s);
     }
     if ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd || tx.text_focused() {
         return false;
@@ -702,9 +834,10 @@ fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState
         2 => toolbar(s, k, query),
         3 => views(s, k, query),
         4 => columns(s, k, query),
-        5 => thumbnails(s, k, query),
+        THUMBNAILS_TAB => thumbnails(s, k, query),
         6 => chooser(s, k, query),
         SHORTCUTS_TAB => keybinds(s, k, query, settings),
+        NETWORK_TAB => network::tab(s, k, query, settings),
         PLUGINS_TAB => plugins_tab(s, k, query, settings),
         _ => advanced(s, k, query),
     }
@@ -1706,7 +1839,19 @@ fn thumbnails(s: &Ui, k: &Kit, query: &str) -> Option<El> {
             .help("Clear thumbnail cache")
             .on_press(|s: &mut Ui| cache_task(s, true)),
     );
-    p.finish()
+    let panel = p.finish()?;
+    let notice = query
+        .is_empty()
+        .then(|| network::thumbnails_callout(s, k))
+        .flatten();
+    Some(match notice {
+        Some(notice) => col()
+            .w_full()
+            .gap(12.0)
+            .child(el().w_full().pt(8.0).child(notice))
+            .child(panel),
+        None => panel,
+    })
 }
 
 fn chooser(s: &Ui, k: &Kit, query: &str) -> Option<El> {
@@ -2073,7 +2218,7 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
 
 fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
     if query.is_empty()
-        && let Some(path) = settings.plugin_detail.as_deref()
+        && let Some(SubPage::Plugin(path)) = &settings.page
     {
         return plugin_detail_page(s, k, settings, path);
     }
@@ -2169,71 +2314,20 @@ fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option
         let enabled = record.enabled && record.problem.is_none();
         let disabled_switch = record.problem.is_some() || store_broken;
         let has_error = error.is_some();
-        let label_col = col()
-            .gap(2.0)
-            .grow(1.0)
-            .min_w(ROW_LABEL_MIN)
-            .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut Ui| {
-                if let Some(state) = s.settings.as_mut() {
-                    state.plugin_detail = Some(open_path.clone());
-                    state.plugin_settings_undo = None;
-                }
-            })
-            .child(
-                text(record.name.clone())
-                    .font(title_style(k))
-                    .color(k.c.text_base)
-                    .wrap(),
-            )
-            .children((!subtitle.is_empty()).then(|| {
-                text(subtitle.clone())
-                    .font(description_style(k))
-                    .color(if has_error {
-                        k.c.danger.fg
-                    } else {
-                        k.c.text_muted
-                    })
-                    .max_lines(2)
-            }));
-        let switch = Switch::new(enabled)
-            .label(record.name.clone())
-            .hide_label()
-            .disabled(disabled_switch)
-            .on_toggle(move |s: &mut Ui| {
-                s.services.set_plugin_enabled(&toggle_id, !enabled);
-            })
-            .build(k);
-        let chevron_path = record.source.path().to_path_buf();
-        let row_el = row()
-            .key(format!("plugin-row-{}", record.source.path().display()))
-            .w_full()
-            .min_h(ROW_MIN_H)
-            .px(ROW_PX)
-            .py(ROW_PY)
-            .gap(12.0)
-            .items_center()
-            .child(rune::icon(icon, ROW_ICON).color(if has_error {
-                k.c.danger.icon
-            } else {
-                k.c.icon_muted
-            }))
-            .child(label_col)
-            .child(switch)
-            .child(
-                IconButton::new(&lucide::CHEVRON_RIGHT)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .help(format!("Open {}", record.name))
-                    .on_press(move |s: &mut Ui| {
-                        if let Some(state) = s.settings.as_mut() {
-                            state.plugin_detail = Some(chevron_path.clone());
-                            state.plugin_settings_undo = None;
-                        }
-                    })
-                    .build(k)
-                    .press_scale(crate::view::PRESS_SCALE),
-            );
+        let row_el = entry_row(
+            k,
+            EntryRow {
+                key: format!("plugin-row-{}", record.source.path().display()),
+                icon,
+                title: record.name.clone(),
+                note: subtitle.clone(),
+                failed: has_error,
+                on: enabled,
+                locked: disabled_switch,
+            },
+            move |s| s.services.set_plugin_enabled(&toggle_id, !enabled),
+            move |s| go(s, PLUGINS_TAB, Some(SubPage::Plugin(open_path.clone()))),
+        );
         p.custom(&record.name, &subtitle, row_el);
     }
     let panel = p.finish();
@@ -2254,17 +2348,9 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, detail_path: &P
     let catalog = s.services.plugins();
     let Some(record) = catalog.record_by_path(detail_path) else {
         return Some(
-            col().w_full().gap(12.0).child(
-                Button::new("Back to Plugins")
-                    .variant(ButtonVariant::GhostMuted)
-                    .icon(&lucide::CHEVRON_LEFT)
-                    .on_press(|s: &mut Ui| {
-                        if let Some(state) = s.settings.as_mut() {
-                            state.plugin_detail = None;
-                        }
-                    })
-                    .build(k),
-            ),
+            Callout::neutral()
+                .description("This plugin is no longer in the plugins folder.")
+                .build(k),
         );
     };
     let error = catalog
@@ -2275,33 +2361,16 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, detail_path: &P
     let toggle_id = record.id.clone();
 
     let mut out = col().w_full().gap(12.0);
-    let mut header = row().w_full().items_center().gap(8.0).child(
-        Button::new("Plugins")
-            .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .icon(&lucide::CHEVRON_LEFT)
-            .on_press(|s: &mut Ui| {
-                if let Some(state) = s.settings.as_mut() {
-                    state.plugin_detail = None;
-                    state.plugin_settings_undo = None;
-                }
-            })
-            .build(k)
-            .press_scale(crate::view::PRESS_SCALE),
-    );
-    header = header.child(el().grow(1.0)).child(
-        Switch::new(enabled)
-            .label(record.name.clone())
-            .hide_label()
-            .disabled(toggle_disabled)
-            .on_toggle(move |s: &mut Ui| {
-                s.services.set_plugin_enabled(&toggle_id, !enabled);
-            })
-            .build(k),
-    );
-    out = out.child(header);
+    let switch = Switch::new(enabled)
+        .label(record.name.clone())
+        .hide_label()
+        .disabled(toggle_disabled)
+        .on_toggle(move |s: &mut Ui| {
+            s.services.set_plugin_enabled(&toggle_id, !enabled);
+        })
+        .build(k);
 
-    let mut summary = col().w_full().px(ROW_PX).gap(4.0).child(
+    let mut summary = col().grow(1.0).min_w(0.0).gap(4.0).child(
         text(record.name.clone())
             .font(k.ty.body_medium)
             .color(k.c.text_base),
@@ -2327,7 +2396,16 @@ fn plugin_detail_page(s: &Ui, k: &Kit, settings: &SettingsState, detail_path: &P
             );
         }
     }
-    out = out.child(summary);
+    out = out.child(
+        row()
+            .w_full()
+            .px(ROW_PX)
+            .pt(SECTION_GAP_FIRST)
+            .gap(ROW_GAP)
+            .items_center()
+            .child(summary)
+            .child(switch),
+    );
 
     if let Some(message) = error {
         out = out.child(Callout::danger().description(message).build(k));
@@ -2710,6 +2788,74 @@ fn advanced(s: &Ui, k: &Kit, query: &str) -> Option<El> {
         Button::new("Open Folder").on_press(crate::actions::open_config_folder),
     );
     p.finish()
+}
+
+struct EntryRow {
+    key: String,
+    icon: &'static rune::Icon,
+    title: String,
+    note: String,
+    failed: bool,
+    on: bool,
+    locked: bool,
+}
+
+fn entry_row(
+    k: &Kit,
+    entry: EntryRow,
+    toggle: impl Fn(&mut Ui) + Clone + 'static,
+    open: impl Fn(&mut Ui) + 'static,
+) -> El {
+    let note_color = if entry.failed {
+        k.c.danger.fg
+    } else {
+        k.c.text_muted
+    };
+    row()
+        .key(entry.key)
+        .w_full()
+        .min_h(ROW_MIN_H)
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(12.0)
+        .items_center()
+        .radius(k.radius.md)
+        .hover(k.c.hover)
+        .role("button")
+        .label(format!("Open {}", entry.title))
+        .on_press(open)
+        .child(rune::icon(entry.icon, ROW_ICON).color(if entry.failed {
+            k.c.danger.icon
+        } else {
+            k.c.icon_muted
+        }))
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(entry.title.clone())
+                        .font(title_style(k))
+                        .color(k.c.text_base)
+                        .wrap(),
+                )
+                .children((!entry.note.is_empty()).then(|| {
+                    text(entry.note)
+                        .font(description_style(k))
+                        .color(note_color)
+                        .max_lines(2)
+                })),
+        )
+        .child(
+            Switch::new(entry.on)
+                .label(entry.title)
+                .hide_label()
+                .disabled(entry.locked)
+                .on_toggle(toggle)
+                .build(k),
+        )
+        .child(rune::icon(&lucide::CHEVRON_RIGHT, ROW_ICON).color(k.c.icon_muted))
 }
 
 fn section_heading(k: &Kit, title: &str, first: bool) -> El {
@@ -3186,6 +3332,7 @@ impl<'a> Panel<'a> {
                             title: title.to_owned(),
                             description: description.to_owned(),
                             key: key.clone(),
+                            page: CAPTURE_PAGE.with(|at| at.get()),
                         });
                     }
                     true
@@ -3238,7 +3385,11 @@ impl<'a> Panel<'a> {
             card = card.child(entry);
         }
         let first = self.rows.is_empty();
-        self.rows.push(section_heading(self.k, title, first));
+        self.rows.push(if title.is_empty() {
+            el().h(SECTION_GAP_FIRST)
+        } else {
+            section_heading(self.k, title, first)
+        });
         self.rows.push(crate::depth::raised(self.k, card));
     }
 

@@ -4,10 +4,11 @@ use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::config::TailnetProtocol;
 use crate::nearby::{
     TransferProgress, clean_display_text, current_username, find_program, http, sanitize_flat_name,
     unique_wire_name, write_stream_atomically,
@@ -25,6 +26,12 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PEERS: usize = 512;
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+const SIGN_IN_WAIT: Duration = Duration::from_secs(15);
+const SIGN_IN_POLL: Duration = Duration::from_millis(300);
+const DAEMON_WAIT: Duration = Duration::from_secs(5);
+const SERVICE: &str = "tailscaled";
+const START_COMMAND: &str = "sudo systemctl enable --now tailscaled";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TailscalePeer {
@@ -42,24 +49,39 @@ pub struct TailscalePeer {
 }
 
 impl TailscalePeer {
-    pub fn default_browse_uri(&self) -> Option<String> {
+    pub fn browse_uri(&self, protocol: TailnetProtocol, user: &str) -> Option<String> {
         if self.is_mobile || self.host.is_empty() {
             return None;
         }
-        if self.os.eq_ignore_ascii_case("windows") {
-            Some(format!("smb://{}/", self.host))
+        let smb = match protocol {
+            TailnetProtocol::Auto => self.os.eq_ignore_ascii_case("windows"),
+            TailnetProtocol::Sftp => false,
+            TailnetProtocol::Smb => true,
+        };
+        Some(if smb {
+            format!("smb://{}/", self.host)
+        } else if valid_login(user) {
+            format!("sftp://{user}@{}/", self.host)
         } else {
-            Some(format!("sftp://{}/", self.host))
+            format!("sftp://{}/", self.host)
+        })
+    }
+
+    pub fn address(&self) -> &str {
+        if self.ipv4.is_empty() {
+            &self.ipv6
+        } else {
+            &self.ipv4
         }
     }
+}
 
-    pub fn sftp_uri(&self) -> Option<String> {
-        (!self.host.is_empty()).then(|| format!("sftp://{}/", self.host))
-    }
-
-    pub fn smb_uri(&self) -> Option<String> {
-        (!self.host.is_empty()).then(|| format!("smb://{}/", self.host))
-    }
+pub fn valid_login(user: &str) -> bool {
+    !user.is_empty()
+        && !user.starts_with('-')
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+=".contains(&b))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +104,12 @@ pub enum TailscaleState {
         peers: Vec<TailscalePeer>,
     },
     Error(String),
+}
+
+impl TailscaleState {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,6 +204,114 @@ impl TailscaleClient {
         Ok(stream)
     }
 
+    fn call(&self, method: &str, target: &str, body: &[u8]) -> Result<(), TailscaleError> {
+        let failed =
+            |e: io::Error| TailscaleError::Message(format!("Could not reach Tailscale: {e}"));
+        let mut stream = self.connect(STATUS_TIMEOUT)?;
+        let kind = (!body.is_empty()).then_some("application/json");
+        http::write_request_bytes(&mut stream, method, target, LOCALAPI_HOST, kind, body)
+            .map_err(failed)?;
+        let mut reader = BufReader::new(stream);
+        let head = http::read_response_head(&mut reader).map_err(failed)?;
+        let reply = http::read_body_bytes(
+            &mut reader,
+            head.content_length,
+            head.chunked,
+            MAX_REPLY_BYTES,
+        )
+        .unwrap_or_default();
+        if (200..300).contains(&head.status) {
+            return Ok(());
+        }
+        let detail = extract_error(&reply);
+        if matches!(head.status, 401 | 403) || is_permission_text(&detail) {
+            return Err(TailscaleError::NeedsPermission {
+                command: Self::operator_command(),
+            });
+        }
+        Err(TailscaleError::Message(if detail.is_empty() {
+            format!("Tailscale returned status {}.", head.status)
+        } else {
+            detail
+        }))
+    }
+
+    pub fn set_connected(&self, on: bool) -> Result<(), TailscaleError> {
+        let body = serde_json::json!({ "WantRunning": on, "WantRunningSet": true }).to_string();
+        self.call("PATCH", "/localapi/v0/prefs", body.as_bytes())
+    }
+
+    pub fn sign_in(&self) -> Result<Option<String>, TailscaleError> {
+        self.call("POST", "/localapi/v0/login-interactive", &[])?;
+        let deadline = Instant::now() + SIGN_IN_WAIT;
+        while Instant::now() < deadline {
+            let raw = self.raw_status()?;
+            if let Some(url) = raw
+                .auth_url
+                .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+            {
+                return Ok(Some(url));
+            }
+            if raw.backend_state.as_deref() == Some("Running") {
+                return Ok(None);
+            }
+            std::thread::sleep(SIGN_IN_POLL);
+        }
+        Err(TailscaleError::Message(
+            "Tailscale did not give a sign-in page.".into(),
+        ))
+    }
+
+    pub fn start_service(&self) -> Result<(), TailscaleError> {
+        let refused = || TailscaleError::NeedsPermission {
+            command: START_COMMAND.into(),
+        };
+        let started = std::process::Command::new("systemctl")
+            .args(["start", SERVICE])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|_| refused())?;
+        if !started.success() {
+            return Err(refused());
+        }
+        let deadline = Instant::now() + DAEMON_WAIT;
+        while Self::default().status() == TailscaleState::DaemonStopped {
+            if Instant::now() >= deadline {
+                return Err(TailscaleError::DaemonStopped);
+            }
+            std::thread::sleep(SIGN_IN_POLL);
+        }
+        Ok(())
+    }
+
+    fn raw_status(&self) -> Result<RawStatus, TailscaleError> {
+        let failed =
+            |e: io::Error| TailscaleError::Message(format!("Could not reach Tailscale: {e}"));
+        let mut stream = self.connect(STATUS_TIMEOUT)?;
+        http::write_request_bytes(
+            &mut stream,
+            "GET",
+            "/localapi/v0/status",
+            LOCALAPI_HOST,
+            None,
+            &[],
+        )
+        .map_err(failed)?;
+        let mut reader = BufReader::new(stream);
+        let head = http::read_response_head(&mut reader).map_err(failed)?;
+        let body = http::read_body_bytes(
+            &mut reader,
+            head.content_length,
+            head.chunked,
+            MAX_JSON_BYTES,
+        )
+        .map_err(failed)?;
+        serde_json::from_slice(&body)
+            .map_err(|_| TailscaleError::Message("Could not read Tailscale status.".into()))
+    }
+
     pub fn status(&self) -> TailscaleState {
         let mut stream = match self.connect(STATUS_TIMEOUT) {
             Ok(s) => s,
@@ -266,10 +402,10 @@ impl TailscaleClient {
                 detail
             }));
         }
-        let raw: Vec<RawWaitingFile> = serde_json::from_slice(&body)
+        let raw: Option<Vec<RawWaitingFile>> = serde_json::from_slice(&body)
             .map_err(|e| TailscaleError::Message(format!("Invalid Taildrop inbox reply: {e}")))?;
         let mut out = Vec::new();
-        for item in raw {
+        for item in raw.unwrap_or_default() {
             let name = item.name.or(item.filename).unwrap_or_default();
             if !name.is_empty() && !item.partial.unwrap_or(false) {
                 out.push(WaitingFile {
@@ -521,6 +657,8 @@ impl TailscaleClient {
 
 #[derive(Deserialize)]
 struct RawStatus {
+    #[serde(rename = "AuthURL")]
+    auth_url: Option<String>,
     #[serde(rename = "BackendState")]
     backend_state: Option<String>,
     #[serde(rename = "Self")]
@@ -850,6 +988,7 @@ mod tests {
                                             })
                                         })
                                         .collect();
+                                    let list = (!list.is_empty()).then_some(list);
                                     let json = serde_json::to_vec(&list).unwrap();
                                     let _ = http::write_json_response(&mut writer, 200, &json);
                                 }
@@ -1027,5 +1166,60 @@ mod tests {
         assert_ne!(uploaded[0].0, uploaded[1].0);
         assert_eq!(uploaded[0].1, b"first-bytes");
         assert_eq!(uploaded[1].1, b"second-bytes");
+    }
+
+    #[test]
+    fn connecting_and_signing_in_go_through_the_local_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("tailscaled.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        let server = std::thread::spawn(move || {
+            for (status, reply) in [
+                (200, "{}"),
+                (403, r#"{"error":"access denied"}"#),
+                (204, ""),
+                (200, r#"{"BackendState":"NeedsLogin","AuthURL":""}"#),
+                (
+                    200,
+                    r#"{"BackendState":"NeedsLogin","AuthURL":"https://login.example/a/1"}"#,
+                ),
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                let head = http::read_request_head(&mut reader).unwrap().unwrap();
+                let body =
+                    http::read_body_bytes(&mut reader, head.content_length, false, 4096).unwrap();
+                heard.lock().unwrap().push((
+                    head.method,
+                    head.path,
+                    String::from_utf8(body).unwrap(),
+                ));
+                http::write_json_response(&mut writer, status, reply.as_bytes()).unwrap();
+            }
+        });
+        let client = TailscaleClient::with_socket(&socket);
+        client.set_connected(false).unwrap();
+        assert!(matches!(
+            client.set_connected(true),
+            Err(TailscaleError::NeedsPermission { .. })
+        ));
+        assert_eq!(
+            client.sign_in().unwrap().as_deref(),
+            Some("https://login.example/a/1")
+        );
+        server.join().unwrap();
+        let asked = asked.lock().unwrap();
+        assert_eq!(
+            (asked[0].0.as_str(), asked[0].1.as_str()),
+            ("PATCH", "/localapi/v0/prefs")
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&asked[0].2).unwrap(),
+            serde_json::json!({ "WantRunning": false, "WantRunningSet": true })
+        );
+        assert_eq!(asked[2].1, "/localapi/v0/login-interactive");
     }
 }

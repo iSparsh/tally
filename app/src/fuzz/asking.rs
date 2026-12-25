@@ -371,6 +371,7 @@ enum OpenKind {
     OpenWith,
     EmptyTrash,
     ClearRecent,
+    RestoreItem,
     ErrorDetails,
     Scripts,
     Drop,
@@ -444,6 +445,12 @@ fn open_kind(app: &mut App, kind: OpenKind) {
         }
         OpenKind::ClearRecent => {
             app.rt.update(|s, _| s.dialog = Some(Dialog::ClearRecent));
+            app.tick(FRAMES[1]);
+        }
+        OpenKind::RestoreItem => {
+            let entry = tally_core::Entry::from_path(work().join("a.txt"), false);
+            app.rt
+                .update(move |s, _| s.dialog = Some(Dialog::RestoreItem(Box::new(entry))));
             app.tick(FRAMES[1]);
         }
         OpenKind::ErrorDetails => {
@@ -547,6 +554,7 @@ fn opened_kind(app: &App, kind: OpenKind) -> bool {
         OpenKind::OpenWith => matches!(s.dialog, Some(Dialog::OpenWith { .. })),
         OpenKind::EmptyTrash => matches!(s.dialog, Some(Dialog::EmptyTrash { .. })),
         OpenKind::ClearRecent => matches!(s.dialog, Some(Dialog::ClearRecent)),
+        OpenKind::RestoreItem => matches!(s.dialog, Some(Dialog::RestoreItem(_))),
         OpenKind::ErrorDetails => matches!(s.dialog, Some(Dialog::ErrorDetails { .. })),
         OpenKind::Scripts => matches!(s.dialog, Some(Dialog::PluginInput { .. })),
         OpenKind::Drop => matches!(s.dialog, Some(Dialog::Drop { .. })),

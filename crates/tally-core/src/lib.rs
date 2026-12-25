@@ -24,6 +24,7 @@ pub mod location;
 pub mod mounts;
 mod named;
 pub mod nearby;
+pub mod needs;
 pub mod operations;
 pub mod order;
 pub mod plugins;
