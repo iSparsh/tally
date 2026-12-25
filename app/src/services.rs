@@ -43,7 +43,7 @@ use tally_core::operations::{
 };
 use tally_core::search::{self, SearchControl, SearchEvent, SearchOptions};
 use tally_core::state::State;
-use tally_core::thumbnails::{self, MediaInfo};
+use tally_core::thumbnails::{self, MediaInfo, TextPreview};
 use tally_core::trash;
 
 const ID_BASE: u64 = 1 << 50;
@@ -1254,7 +1254,7 @@ impl Services {
         }));
     }
 
-    pub fn read_text(&self, path: &Path, max_bytes: usize) -> Result<String, String> {
+    pub fn read_text(&self, path: &Path, max_bytes: usize) -> Result<TextPreview, String> {
         let _lease = self.readers.enter(path, None)?;
         thumbnails::read_text_preview(path, max_bytes).map_err(|e| e.to_string())
     }

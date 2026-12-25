@@ -51,6 +51,7 @@ mod settings;
 mod shade;
 mod sidebar;
 mod state;
+mod table;
 mod tabs;
 mod thumbs;
 mod toolbar;

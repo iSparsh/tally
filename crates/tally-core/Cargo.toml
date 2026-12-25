@@ -44,6 +44,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 sha2 = "0.10"
 socket2 = "0.6"
+encoding_rs = "0.8.44"
 
 [dev-dependencies]
 walkdir.workspace = true

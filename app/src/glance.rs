@@ -19,7 +19,7 @@ use rune_kit::{
 use tally_core::Entry;
 use tally_core::entry::Measured;
 use tally_core::location::{ArchiveLocation, Location};
-use tally_core::thumbnails::MediaInfo;
+use tally_core::thumbnails::{MediaInfo, is_audio};
 
 use crate::actions;
 use crate::services::newest::Lane;
@@ -42,7 +42,6 @@ const TITLE_PAD_Y: f32 = 6.0;
 const TITLE_TOP: f32 = 16.0;
 const BAR_LIFT: f32 = 24.0;
 const SCRIM_ALPHA: f32 = 0.82;
-const ARTWORK_PX: u32 = 512;
 const TEXT_MAX_BYTES: usize = 512 * 1024;
 const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -53,6 +52,14 @@ const PDF_ERROR: &str = "Could not render this page";
 const PICTURE_ERROR: &str = "This picture can’t be shown";
 const EMPTY_ERROR: &str = "This file is empty";
 const BINARY_ERROR: &str = "This file looks binary and can't be shown as text";
+const PLUGIN_ERROR: &str = "Tally needs a GStreamer plugin to play this.";
+const DEVICE_ERROR: &str = "Tally can’t reach your sound output.";
+const UNREADABLE_ERROR: &str = "Tally can’t read this file.";
+const DAMAGED_AUDIO: &str = "This file is damaged or isn’t a real audio file.";
+const DAMAGED_VIDEO: &str = "This file is damaged or isn’t a real video file.";
+const SKIP_SECONDS: f64 = 5.0;
+const SKIP_HELP: &str = "Shift+← and Shift+→ skip 5 seconds";
+const CUT_NOTE: &str = "Only the start of this file is shown.";
 const PDF_PAGES_KEPT: usize = 8;
 const NEXT_PREPARED: isize = 3;
 const PREPARED_AT_ONCE: usize = 4;
@@ -72,13 +79,11 @@ const PANEL_MAX_W: f32 = 440.0;
 const CARD_MARGIN: f32 = 16.0;
 
 const IMAGE_EXT: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "jxl", "svg", "svgz",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "jxl", "heic",
+    "heif", "exr", "qoi", "tga", "hdr", "svg", "svgz",
 ];
 const VIDEO_EXT: &[&str] = &[
     "mp4", "mov", "m4v", "mkv", "webm", "avi", "mpg", "mpeg", "wmv", "flv", "3gp",
-];
-const AUDIO_EXT: &[&str] = &[
-    "mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "ogg", "opus", "oga", "wma",
 ];
 const TEXT_EXT: &[&str] = &[
     "txt", "md", "markdown", "json", "toml", "yaml", "yml", "xml", "html", "htm", "css", "js",
@@ -115,7 +120,6 @@ struct Facts {
     page_error: Option<String>,
     page_pending: bool,
     poster: Option<PathBuf>,
-    artwork: Option<PathBuf>,
 }
 
 impl Facts {
@@ -130,7 +134,6 @@ impl Facts {
             page_error: None,
             page_pending: false,
             poster: None,
-            artwork: None,
         }
     }
 }
@@ -272,7 +275,8 @@ struct Loaded {
 #[derive(Clone)]
 enum Body {
     Picture(rune::Image),
-    Text(Arc<str>),
+    Text { text: Arc<str>, cut: bool },
+    Table(crate::table::Table),
     Video,
     Failed(String),
 }
@@ -281,8 +285,10 @@ impl From<Body> for GlanceContent {
     fn from(body: Body) -> Self {
         match body {
             Body::Picture(image) => Self::Image { image },
-            Body::Text(text) => Self::Text {
+            Body::Table(table) => Self::Table(table),
+            Body::Text { text, cut } => Self::Text {
                 content: (&*text).into(),
+                cut,
             },
             Body::Video => Self::Video,
             Body::Failed(error) => Self::Error(error),
@@ -421,8 +427,14 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
             Err(error) => Body::Failed(error),
         }),
         Kind::Text => Some(match services.read_text(&path, TEXT_MAX_BYTES) {
-            Ok(text) if text_is_binary(&text) => Body::Failed(BINARY_ERROR.into()),
-            Ok(text) => Body::Text(text.into()),
+            Ok(found) if text_is_binary(&found.text) => Body::Failed(BINARY_ERROR.into()),
+            Ok(found) => match crate::table::read(&entry.name, &found.text, found.cut) {
+                Some(table) => Body::Table(table),
+                None => Body::Text {
+                    text: found.text.into(),
+                    cut: found.cut,
+                },
+            },
             Err(error) => Body::Failed(error),
         }),
         Kind::Video if playable => Some(Body::Video),
@@ -433,7 +445,10 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
                     crate::plugins::preview_for_glance(services, &path, Some(&detected_mime), px)
             {
                 Some(match preview {
-                    Ok(tally_core::plugins::PreviewContent::Text(text)) => Body::Text(text.into()),
+                    Ok(tally_core::plugins::PreviewContent::Text(text)) => Body::Text {
+                        text: text.into(),
+                        cut: false,
+                    },
                     Ok(tally_core::plugins::PreviewContent::Png(png_path)) => {
                         let out = match services.read_picture(&png_path, px) {
                             Ok(image) => Body::Picture(image),
@@ -477,7 +492,7 @@ fn prepare_facts(
     {
         draw_page(services, path, stamp, page, pdf_px);
     }
-    if kind == Kind::Video && facts.poster.is_none() {
+    if matches!(kind, Kind::Video | Kind::Audio) && facts.poster.is_none() {
         let poster = services.read_still(path, &services.config().thumbnails);
         update_facts(path, stamp, |facts| facts.poster = poster);
     }
@@ -536,22 +551,27 @@ fn show_preview(ui: &mut Ui, entry: Entry, kind: Kind, playable: bool) {
         Kind::Video if playable => {
             ensure_player(ui, &entry, false);
             ensure_media(ui, &entry);
-            if facts_snapshot(&entry).poster.is_none() {
-                ui.services.request_thumbnail(
-                    ui.id,
-                    path,
-                    true,
-                    &config.thumbnails,
-                    (entry.size, entry.modified),
-                );
-            }
+            ensure_still(ui, &entry);
         }
         Kind::Audio if playable => {
             ensure_player(ui, &entry, true);
             ensure_media(ui, &entry);
+            ensure_still(ui, &entry);
         }
         Kind::Image => ensure_media(ui, &entry),
         Kind::Video | Kind::Audio | Kind::Text | Kind::Other => {}
+    }
+}
+
+fn ensure_still(ui: &Ui, entry: &Entry) {
+    if facts_snapshot(entry).poster.is_none() {
+        ui.services.request_thumbnail(
+            ui.id,
+            entry.path(),
+            true,
+            &ui.services.config().thumbnails,
+            (entry.size, entry.modified),
+        );
     }
 }
 
@@ -720,16 +740,11 @@ fn ensure_media(ui: &mut Ui, entry: &Entry) {
         let _settled = settled;
         let probed = crate::services::guarded(|| {
             let info = tally_core::thumbnails::media_info(&path);
-            let audio = is_audio(&info, &path);
             update_facts(&path, stamp, |facts| {
                 facts.info = Some(info);
                 facts.info_pending = false;
             });
             services.wake();
-            if audio && let Some(artwork) = extract_artwork(&path, stamp) {
-                update_facts(&path, stamp, |facts| facts.artwork = Some(artwork));
-                services.wake();
-            }
         });
         if probed.is_err() {
             update_facts(&path, stamp, |facts| {
@@ -884,8 +899,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
         Kind::Audio => framed(audio_card(s, k, glance, &facts), player_key),
         Kind::Image => image_view(s, k, chrome, glance, &facts, window),
         Kind::Text => match &glance.content {
-            GlanceContent::Text { content } => framed(text_card(k, content, window), gallery_key),
+            GlanceContent::Text { content, cut } => {
+                framed(text_card(k, content, *cut, window), gallery_key)
+            }
             GlanceContent::Error(message) => framed(error_card(k, message.clone()), gallery_key),
+            GlanceContent::Table(table) => framed(table_card(k, table, window), gallery_key),
             _ => framed(
                 spinner_card(k, glance.opened, "Loading file", 360.0, 200.0),
                 gallery_key,
@@ -893,7 +911,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
         },
         Kind::Other => {
             let body = match &glance.content {
-                GlanceContent::Text { content } => text_card(k, content, window),
+                GlanceContent::Text { content, cut } => text_card(k, content, *cut, window),
                 GlanceContent::Error(message) => error_card(k, message.clone()),
                 GlanceContent::Loading => {
                     spinner_card(k, glance.opened, "Loading preview", 360.0, 220.0)
@@ -1203,7 +1221,24 @@ fn pdf_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+pub fn skip(ui: &mut Ui, key: &Key) -> bool {
+    let direction = match key {
+        Key::Left => -1.0,
+        Key::Right => 1.0,
+        _ => return false,
+    };
+    let Some(player) = ui.glance.as_ref().and_then(|glance| glance.player.as_ref()) else {
+        return false;
+    };
+    let end = player.duration().unwrap_or(f64::MAX);
+    player.seek((player.time() + direction * SKIP_SECONDS).clamp(0.0, end));
+    true
+}
+
 fn player_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods.shift && skip(s, &ev.key) {
+        return true;
+    }
     match &ev.key {
         Key::Enter if !on_a_button(tx) => {
             toggle_player(s);
@@ -1405,6 +1440,7 @@ fn player_controls(k: &Kit, player: Option<&Player>, info: Option<&MediaInfo>) -
                 .on_change(|s: &mut Ui, seconds, _| seek(s, seconds))
                 .fill()
                 .build(&player_kit(k))
+                .help(SKIP_HELP)
                 .grow(1.0)
                 .min_w(0.0),
         )
@@ -1502,7 +1538,7 @@ fn video_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts, window: [f32; 2])
     );
     let body = col().w(bar).gap(GAP_NOTES).items_center();
     let failure = player.and_then(|player| match player.state() {
-        PlayerState::Failed(error) => Some(playback_note(&error)),
+        PlayerState::Failed(error) => Some(playback_note(&error, Kind::Video)),
         _ => None,
     });
     let (frame, bar) = match (failure, player) {
@@ -1560,21 +1596,30 @@ fn image_codec(codec: &str) -> bool {
     )
 }
 
-fn audio_note(error: &str) -> String {
+fn playback_note(error: &str, kind: Kind) -> &'static str {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("isn't supported") || lower.contains("not supported") {
-        "This build can't play audio here.".into()
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if has(&[
+        "missing a plug-in",
+        "missing gstreamer",
+        "missing element",
+        "is not installed",
+        "gstreamer runtime library",
+    ]) {
+        PLUGIN_ERROR
+    } else if has(&["audio device", "audio sink", "connection refused"]) {
+        DEVICE_ERROR
+    } else if has(&[
+        "permission denied",
+        "not authorized",
+        "no such file",
+        "not found",
+    ]) {
+        UNREADABLE_ERROR
+    } else if kind == Kind::Audio {
+        DAMAGED_AUDIO
     } else {
-        format!("Can't play this file: {error}")
-    }
-}
-
-fn playback_note(error: &str) -> String {
-    let lower = error.to_ascii_lowercase();
-    if lower.contains("isn't supported") || lower.contains("not supported") {
-        "This build can't play the file here. Showing a still frame.".into()
-    } else {
-        format!("Can't play this file: {error}")
+        DAMAGED_VIDEO
     }
 }
 
@@ -1591,7 +1636,7 @@ fn audio_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts) -> El {
         .and_then(|info| info.artist.clone())
         .unwrap_or_else(|| entry.known_type_label().unwrap_or_default());
     let art = facts
-        .artwork
+        .poster
         .as_deref()
         .map(|art| keep_image(s.services.as_ref(), art, AUDIO_ART_PX));
     let art_el = match art {
@@ -1634,7 +1679,7 @@ fn audio_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts) -> El {
         );
     body = match &state {
         Some(PlayerState::Failed(error)) => body.child(
-            text(audio_note(error))
+            text(playback_note(error, Kind::Audio))
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
                 .max_lines(2)
@@ -1663,9 +1708,8 @@ fn audio_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts) -> El {
     body
 }
 
-fn text_card(k: &Kit, content: &rune::TextStr, window: [f32; 2]) -> El {
-    let width = (window[0] * 0.72).clamp(360.0, 900.0);
-    let max_height = (window[1] * 0.74).clamp(240.0, 700.0);
+fn text_card(k: &Kit, content: &rune::TextStr, cut: bool, window: [f32; 2]) -> El {
+    let [width, max_height] = text_room(window);
     col()
         .key("glance-text-body")
         .w(width)
@@ -1686,6 +1730,46 @@ fn text_card(k: &Kit, content: &rune::TextStr, window: [f32; 2]) -> El {
                 .wrap_anywhere()
                 .w_full(),
         )
+        .children(cut.then(|| cut_note(k)))
+}
+
+fn text_room(window: [f32; 2]) -> [f32; 2] {
+    [
+        (window[0] * 0.72).clamp(360.0, 900.0),
+        (window[1] * 0.74).clamp(240.0, 700.0),
+    ]
+}
+
+fn cut_note(k: &Kit) -> El {
+    text(CUT_NOTE).font(k.ty.text_xsmall).color(k.c.text_muted)
+}
+
+fn table_card(k: &Kit, table: &crate::table::Table, window: [f32; 2]) -> El {
+    let [width, max_height] = text_room(window);
+    let line = |content: &Arc<str>, color| {
+        text(content.to_string())
+            .font(k.ty.mono)
+            .color(color)
+            .selectable(true)
+            .single_line()
+    };
+    let rows = col()
+        .key("glance-table-body")
+        .w_full()
+        .max_h(max_height)
+        .scroll_xy()
+        .child(line(&table.header, k.c.text_muted))
+        .child(el().h(1.0).w_full().fill(k.c.border_muted))
+        .children(table.rows.iter().map(|row| line(row, k.c.text_base)));
+    col()
+        .w(width)
+        .padding(16.0)
+        .gap(GAP_NOTES)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(rows)
+        .children(table.cut.then(|| cut_note(k)))
 }
 
 fn window_size() -> [f32; 2] {
@@ -1772,11 +1856,11 @@ fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
     if mime == "application/pdf" {
         return Kind::Pdf;
     }
+    if is_audio(Path::new(&*entry.name), mime) {
+        return Kind::Audio;
+    }
     if mime.starts_with("video/") {
         return Kind::Video;
-    }
-    if mime.starts_with("audio/") {
-        return Kind::Audio;
     }
     if mime.starts_with("image/") {
         return Kind::Image;
@@ -1790,8 +1874,6 @@ fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
         Kind::Pdf
     } else if VIDEO_EXT.contains(&ext.as_str()) {
         Kind::Video
-    } else if AUDIO_EXT.contains(&ext.as_str()) {
-        Kind::Audio
     } else if IMAGE_EXT.contains(&ext.as_str()) {
         Kind::Image
     } else if mime.starts_with("text/")
@@ -1802,18 +1884,6 @@ fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
     } else {
         Kind::Other
     }
-}
-
-fn is_audio(info: &MediaInfo, path: &Path) -> bool {
-    if info.mime.starts_with("audio/") {
-        return true;
-    }
-    let ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    AUDIO_EXT.contains(&ext.as_str())
 }
 
 fn cache_root() -> PathBuf {
@@ -1886,60 +1956,44 @@ fn render_pdf_page(path: &Path, stamp: Stamp, page: u32, px: u32) -> Result<Path
     }
 }
 
-fn artwork_cache_path(path: &Path, stamp: Stamp) -> PathBuf {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.to_string_lossy().hash(&mut hasher);
-    stamp_hash(stamp).hash(&mut hasher);
-    cache_root()
-        .join("artwork")
-        .join(format!("{:x}.png", hasher.finish()))
-}
-
-fn extract_artwork(path: &Path, stamp: Stamp) -> Option<PathBuf> {
-    let out = artwork_cache_path(path, stamp);
-    if tally_core::safe_fs::is_plain_file(&out) {
-        return Some(out);
-    }
-    let tool = tally_core::xdg::which("ffmpeg")?;
-    tally_core::safe_fs::ensure_real_dir(out.parent()?).ok()?;
-    let temp = tally_core::safe_fs::temp_sibling(&out);
-    let mut command = Command::new(tool);
-    command
-        .args([
-            "-nostdin",
-            "-v",
-            "quiet",
-            "-xerror",
-            "-n",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-i",
-        ])
-        .arg(tally_core::process::file_arg(path))
-        .args([
-            "-an",
-            "-frames:v",
-            "1",
-            "-vf",
-            &format!("scale={ARTWORK_PX}:-2"),
-        ])
-        .arg(&temp);
-    let ran = tally_core::process::run_limited(
-        &mut command,
-        tally_core::process::TOOL_TIMEOUT,
-        TOOL_STDOUT_BYTES,
-    );
-    let produced = ran.is_ok_and(|output| output.status.success())
-        && tally_core::thumbnails::settle(&temp, &out, ARTWORK_PX);
-    if !produced {
-        let _ = std::fs::remove_file(&temp);
-    }
-    produced.then_some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_is_not_media_is_called_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("junk.mp3");
+        std::fs::write(&path, "not a song ".repeat(400)).unwrap();
+        let player = Player::audio(path.clone());
+        player.set_muted(true);
+        player.play();
+        let started = Instant::now();
+        let error = loop {
+            if let PlayerState::Failed(error) = player.state() {
+                break error;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "never failed");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let note = playback_note(&error, Kind::Audio);
+        assert!(note == DAMAGED_AUDIO || note == PLUGIN_ERROR, "{error}");
+    }
+
+    #[test]
+    fn sound_files_named_like_video_still_open_as_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, mime) in [
+            ("talk.weba", "video/webm"),
+            ("part.mp2", "video/mpeg"),
+            ("book.M4B", "application/octet-stream"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let entry = Entry::from_path(&path, true);
+            assert!(kind_of(&entry, Some(mime)) == Kind::Audio, "{name}");
+        }
+    }
 
     #[test]
     fn remembered_file_facts_stay_bounded() {

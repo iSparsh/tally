@@ -131,3 +131,64 @@ fn zip_times_from_the_helper_match_the_packed_file() {
         .unwrap_or_else(|e| e.duration());
     assert!(apart.as_secs() <= 2, "{apart:?}");
 }
+
+#[test]
+fn more_picture_formats_are_decoded_by_the_helper() {
+    helper();
+    let dir = tempfile::tempdir().unwrap();
+    let red = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        64,
+        48,
+        image::Rgb([255, 0, 0]),
+    ));
+    let mut pictures = Vec::new();
+    for name in ["red.tif", "red.qoi", "red.tga"] {
+        let path = dir.path().join(name);
+        red.save(&path).unwrap();
+        pictures.push(path);
+    }
+    let bright = dir.path().join("red.hdr");
+    image::DynamicImage::ImageRgb32F(red.to_rgb32f())
+        .save(&bright)
+        .unwrap();
+    pictures.push(bright);
+    let source = dir.path().join("source.png");
+    red.save(&source).unwrap();
+    for (tool, name) in [
+        ("avifenc", "red.avif"),
+        ("cjxl", "red.jxl"),
+        ("heif-enc", "red.heic"),
+        ("ffmpeg", "red.exr"),
+    ] {
+        if tally_core::xdg::which(tool).is_none() {
+            continue;
+        }
+        let path = dir.path().join(name);
+        let mut command = std::process::Command::new(tool);
+        match tool {
+            "ffmpeg" => command
+                .args(["-v", "error", "-i"])
+                .arg(&source)
+                .args(["-vf", "setsar=1"])
+                .arg(&path),
+            "heif-enc" => command.arg(&source).arg("-o").arg(&path),
+            _ => command.arg(&source).arg(&path),
+        };
+        assert!(command.output().unwrap().status.success(), "{name}");
+        pictures.push(path);
+    }
+    for path in pictures {
+        let decoded = worker::decode_image(&path, 32).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        assert_eq!((decoded.width, decoded.height), (32, 24), "{path:?}");
+        let [r, g, b] = [0, 1, 2].map(|at| decoded.pixels[at]);
+        assert!(r > 230 && g < 30 && b < 30, "{path:?}: {r} {g} {b}");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() / 3);
+        let cut = path.with_file_name(format!(
+            "cut-{}",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&cut, bytes).unwrap();
+        let _ = worker::decode_image(&cut, 32);
+    }
+}

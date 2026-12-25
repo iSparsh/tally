@@ -22,16 +22,20 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1
     "animated",
     "animated-icons",
     "autohint",
+    "avif",
     "bmp",
     "cpu-boot",
     "dbus",
     "desktop-shell",
+    "exr",
     "gif",
+    "heif",
     "icc",
     "ico",
     "icons",
     "jpeg",
     "json",
+    "jxl",
     "layer-effects",
     "media",
     "partial-damage",
@@ -39,6 +43,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1
     "retained-paint",
     "svg",
     "svg-raster",
+    "svg-text",
     "text-edit",
     "text-full",
     "text-selection",
@@ -69,7 +74,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 parking_lot = "0.12"
 crossbeam-channel = "0.5"
 percent-encoding = "2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "qoi", "tga", "hdr"] }
 md5 = "0.7"
 zip = { version = "2", default-features = false, features = ["deflate", "bzip2", "zstd", "time"] }
 tar = "0.4"

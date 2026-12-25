@@ -909,7 +909,7 @@ fn rgba_constructor_and_thumbnail_helpers_reject_invalid_inputs() {
         ),
         |_, (w, h, max_px, delays, bytes, exec)| {
             let _ = Rgba::animated(w, h, bytes.clone(), delays, max_px);
-            let _ = thumbnails::decode_text_prefix(bytes);
+            let _ = thumbnails::decode_text_prefix(bytes, true);
             if let Some(argv) = thumbnails::thumbnailer_argv(
                 &exec,
                 "/tmp/in.png",

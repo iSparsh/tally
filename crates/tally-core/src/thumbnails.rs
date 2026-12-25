@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageFormat, Limits};
 
@@ -34,6 +35,8 @@ const THUMBNAILER_CONFIG_BYTES: usize = 64 * 1024;
 const VIDEO_SEEK: &str = "00:00:01";
 const PROBE_BYTES: &str = "10000000";
 const JPEG_QUALITY: u8 = 90;
+const NO_COVER_DIR: &str = "fail/tally";
+const UTF16_SAMPLE: usize = 4096;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const SANDBOX_DIR_PREFIX: &str = ".sandbox";
 const SANDBOX_INPUT: &str = "/tmp/input";
@@ -60,6 +63,11 @@ const SANDBOX_READ_ONLY: &[&str] = &[
 const SANDBOX_PROGRAMS: &[&str] = &["bwrap", "/usr/bin/bwrap", "/bin/bwrap"];
 const INPUT_EXT_MAX: usize = 8;
 const STALE_AFTER: Duration = Duration::from_secs(3600);
+const AUDIO_EXT: &[&str] = &[
+    "aac", "ac3", "aif", "aifc", "aiff", "amr", "ape", "au", "awb", "dsf", "dts", "eac3", "flac",
+    "m4a", "m4b", "mka", "mp2", "mp3", "mp4a", "mpc", "mpga", "mpp", "oga", "ogg", "opus", "rf64",
+    "snd", "spx", "tta", "voc", "wav", "weba", "wma", "wv",
+];
 
 #[derive(Clone, Debug, Default)]
 pub struct MediaInfo {
@@ -83,6 +91,13 @@ pub fn cache_path(uri: &str, large: bool) -> PathBuf {
     let digest = md5::compute(uri.as_bytes());
     thumbnails_root()
         .join(if large { "x-large" } else { "large" })
+        .join(format!("{digest:x}.png"))
+}
+
+fn no_cover_path(uri: &str) -> PathBuf {
+    let digest = md5::compute(uri.as_bytes());
+    thumbnails_root()
+        .join(NO_COVER_DIR)
         .join(format!("{digest:x}.png"))
 }
 
@@ -176,6 +191,18 @@ fn thumbnail_info(path: &Path) -> Result<png::Info<'static>> {
     Ok(decoder.read_info()?.info().clone())
 }
 
+pub fn is_audio(path: &Path, mime: &str) -> bool {
+    mime.starts_with("audio/")
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                AUDIO_EXT
+                    .iter()
+                    .any(|known| ext.eq_ignore_ascii_case(known))
+            })
+}
+
 fn has_film_strip(cache: &Path) -> bool {
     thumbnail_info(cache).is_ok_and(|info| {
         let field = |key: &str| {
@@ -199,6 +226,7 @@ fn eligible_mime(path: &Path, settings: &Thumbnails, local: bool) -> Option<Stri
     }
     let mime = crate::xdg::detect_mime(path);
     let eligible = (mime.starts_with("image/") && meta.len() <= IMAGE_MAX_BYTES)
+        || (is_audio(path, &mime) && meta.len() <= VIDEO_MAX_BYTES)
         || (settings.show_video && mime.starts_with("video/") && meta.len() <= VIDEO_MAX_BYTES)
         || (settings.show_pdf && mime == "application/pdf");
     eligible.then_some(mime)
@@ -250,9 +278,13 @@ pub fn thumbnail_with_settings(
     };
     let source = Source::read(path)?;
     let hit = cache_path(&source.uri, large);
-    let video = mime.starts_with("video/");
+    let audio = is_audio(path, &mime);
+    let video = !audio && mime.starts_with("video/");
     if source.valid(&hit) && !(video && has_film_strip(&hit)) {
         return Ok(Some(hit));
+    }
+    if audio && source.valid(&no_cover_path(&source.uri)) {
+        return Ok(None);
     }
     let size = if large { LARGE } else { NORMAL };
     let out = prepare_output(path, large)?;
@@ -263,7 +295,9 @@ pub fn thumbnail_with_settings(
     if let Some(hit) = installed_thumbnailer(sandbox.as_ref(), path, size, &out, &source)? {
         return Ok(Some(hit));
     }
-    let made = if mime.starts_with("image/") {
+    let made = if audio {
+        generate_cover(sandbox.as_ref(), path, size, &out, &source)?
+    } else if mime.starts_with("image/") {
         generate_image(path, size, &out, &source)?
     } else if mime == "application/pdf" {
         generate_pdf(sandbox.as_ref(), path, size, &out, &source)?
@@ -354,32 +388,66 @@ fn generate_video(
     }
     if let Some(tool) = crate::xdg::which("ffmpeg") {
         for seek in [VIDEO_SEEK, "0"] {
-            attempts.push(ffmpeg_frame_argv(&tool, &input, size, seek));
+            attempts.push(ffmpeg_frame_argv(&tool, &input, size, Some(seek)));
         }
     }
     run_generator(sandbox, out, path, attempts, size, source)
 }
 
-fn ffmpeg_frame_argv(tool: &Path, input: &str, size: u32, seek: &str) -> Vec<String> {
-    vec![
-        tool.to_string_lossy().into_owned(),
-        "-nostdin".into(),
-        "-v".into(),
-        "quiet".into(),
-        "-xerror".into(),
-        "-n".into(),
-        "-protocol_whitelist".into(),
-        "file,pipe".into(),
-        "-ss".into(),
-        seek.into(),
-        "-i".into(),
-        format!("file:{input}"),
+fn ffmpeg_frame_argv(tool: &Path, input: &str, size: u32, seek: Option<&str>) -> Vec<String> {
+    let mut argv = vec![tool.to_string_lossy().into_owned()];
+    argv.extend(
+        [
+            "-nostdin",
+            "-v",
+            "quiet",
+            "-xerror",
+            "-n",
+            "-protocol_whitelist",
+            "file,pipe",
+        ]
+        .map(String::from),
+    );
+    if let Some(seek) = seek {
+        argv.extend(["-ss".into(), seek.into()]);
+    }
+    argv.extend(["-i".into(), format!("file:{input}")]);
+    if seek.is_none() {
+        argv.extend(["-map".into(), "0:v:0".into()]);
+    }
+    argv.extend([
         "-frames:v".into(),
         "1".into(),
         "-vf".into(),
         format!("scale={size}:{size}:force_original_aspect_ratio=decrease"),
         SANDBOX_OUTPUT.into(),
-    ]
+    ]);
+    argv
+}
+
+fn generate_cover(
+    sandbox: Option<&Sandbox>,
+    path: &Path,
+    size: u32,
+    out: &Path,
+    source: &Source,
+) -> Result<bool> {
+    let (Some(sandbox), Some(tool)) = (sandbox, crate::xdg::which("ffmpeg")) else {
+        return Ok(false);
+    };
+    let argv = ffmpeg_frame_argv(&tool, &sandbox_input(path), size, None);
+    let work = sandbox_work(out)?;
+    let ran = sandbox.run(&argv, path, &work);
+    let published = matches!(&ran, Ok(Some(file)) if source.settle(file, out, size, path));
+    let _ = fs::remove_dir_all(&work);
+    if !published && ran.is_ok() {
+        let marker = no_cover_path(&source.uri);
+        if let Some(parent) = marker.parent() {
+            safe_fs::ensure_real_dir(parent)?;
+        }
+        source.write(Rgba::new(1, 1, vec![0; 4], 1)?, &marker, path)?;
+    }
+    Ok(published)
 }
 
 fn generate_pdf(
@@ -715,23 +783,74 @@ fn read_thumbnailers(dirs: &Stamps) -> Vec<String> {
     texts
 }
 
-pub fn decode_text_prefix(bytes: Vec<u8>) -> String {
-    match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) => {
-            let cut = error.utf8_error().valid_up_to();
-            let truncated = error.utf8_error().error_len().is_none();
-            let mut bytes = error.into_bytes();
-            if truncated {
-                bytes.truncate(cut);
-            }
-            String::from_utf8_lossy(&bytes).into_owned()
-        }
+pub struct TextPreview {
+    pub text: String,
+    pub cut: bool,
+}
+
+fn unmarked_utf16(bytes: &[u8]) -> Option<&'static Encoding> {
+    let sample = &bytes[..bytes.len().min(UTF16_SAMPLE) & !1];
+    let pairs = sample.len() / 2;
+    let zeros = |at: usize| {
+        sample
+            .iter()
+            .skip(at)
+            .step_by(2)
+            .filter(|b| **b == 0)
+            .count()
+    };
+    let (first, second) = (zeros(0), zeros(1));
+    let mostly = |count: usize| pairs > 0 && count * 3 > pairs;
+    let rare = |count: usize| count * 50 < pairs;
+    if mostly(second) && rare(first) {
+        Some(UTF_16LE)
+    } else if mostly(first) && rare(second) {
+        Some(UTF_16BE)
+    } else {
+        None
     }
 }
 
-pub fn read_text_preview(path: &Path, max_bytes: usize) -> Result<String> {
-    Ok(decode_text_prefix(safe_fs::read_prefix(path, max_bytes)?))
+pub fn decode_text_prefix(mut bytes: Vec<u8>, cut: bool) -> String {
+    let marked = Encoding::for_bom(&bytes);
+    let encoding = marked
+        .map(|(encoding, _)| encoding)
+        .or_else(|| unmarked_utf16(&bytes));
+    let start = marked.map_or(0, |(_, length)| length);
+    if let Some(encoding) = encoding.filter(|encoding| *encoding != UTF_8) {
+        let mut body = &bytes[start..];
+        if cut {
+            body = &body[..body.len() & !1];
+        }
+        return encoding.decode_without_bom_handling(body).0.into_owned();
+    }
+    bytes.drain(..start);
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if cut && error.utf8_error().error_len().is_none() => {
+            let whole = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(whole);
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        Err(error) if marked.is_some() || error.as_bytes().contains(&0) => {
+            String::from_utf8_lossy(error.as_bytes()).into_owned()
+        }
+        Err(error) => WINDOWS_1252
+            .decode_without_bom_handling(error.as_bytes())
+            .0
+            .into_owned(),
+    }
+}
+
+pub fn read_text_preview(path: &Path, max_bytes: usize) -> Result<TextPreview> {
+    let mut bytes = safe_fs::read_prefix(path, max_bytes.saturating_add(1))?;
+    let cut = bytes.len() > max_bytes;
+    bytes.truncate(max_bytes);
+    Ok(TextPreview {
+        text: decode_text_prefix(bytes, cut),
+        cut,
+    })
 }
 
 pub fn media_info(path: &Path) -> MediaInfo {
@@ -751,7 +870,7 @@ pub fn media_info(path: &Path) -> MediaInfo {
     } else if mime == "application/pdf" {
         info.pages = pdf_pages(Sandbox::detect().as_ref(), path);
         info.format = Some("PDF".into());
-    } else if mime.starts_with("video/") || mime.starts_with("audio/") {
+    } else if mime.starts_with("video/") || is_audio(path, &mime) {
         ffprobe(Sandbox::detect().as_ref(), path, &mut info);
     }
     info
@@ -904,7 +1023,12 @@ fn prune_leftovers(dir: &Path) -> usize {
 pub fn clear_cache() -> Result<usize> {
     let root = thumbnails_root();
     let mut removed = 0;
-    for dir in [root.clone(), root.join("large"), root.join("x-large")] {
+    for dir in [
+        root.clone(),
+        root.join("large"),
+        root.join("x-large"),
+        root.join(NO_COVER_DIR),
+    ] {
         if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             continue;
         }
@@ -1040,11 +1164,34 @@ mod tests {
     fn text_cut_mid_character_stays_text() {
         let text = "héllo wörld";
         for cut in 0..text.len() {
-            let decoded = decode_text_prefix(text.as_bytes()[..cut].to_vec());
+            let decoded = decode_text_prefix(text.as_bytes()[..cut].to_vec(), true);
             assert!(text.starts_with(&decoded), "{decoded:?}");
             assert!(!decoded.contains('\u{fffd}'));
         }
-        assert!(decode_text_prefix(vec![0xff, b'a']).contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn text_in_older_encodings_reads_correctly() {
+        let words = "café – “déjà”";
+        let wide = |mark: &[u8], bytes: fn(u16) -> [u8; 2]| {
+            let mut out = mark.to_vec();
+            out.extend(words.encode_utf16().flat_map(bytes));
+            out
+        };
+        let western = b"caf\xe9 \x96 \x93d\xe9j\xe0\x94".to_vec();
+        for (name, file) in [
+            ("utf-8", [&b"\xef\xbb\xbf"[..], words.as_bytes()].concat()),
+            ("utf-16 le", wide(b"\xff\xfe", u16::to_le_bytes)),
+            ("utf-16 be", wide(b"\xfe\xff", u16::to_be_bytes)),
+            ("western", western),
+        ] {
+            assert_eq!(decode_text_prefix(file, false), words, "{name}");
+        }
+        let unmarked: Vec<u8> = "plain words"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_text_prefix(unmarked, false), "plain words");
     }
 
     #[test]
@@ -1053,7 +1200,9 @@ mod tests {
         let file = dir.path().join("big.txt");
         fs::write(&file, "é".repeat(100_000)).unwrap();
         let preview = read_text_preview(&file, 1001).unwrap();
-        assert_eq!(preview.chars().count(), 500);
+        assert_eq!(preview.text.chars().count(), 500);
+        assert!(preview.cut);
+        assert!(!read_text_preview(&file, 200_000).unwrap().cut);
     }
 
     #[test]

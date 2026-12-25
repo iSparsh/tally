@@ -81,6 +81,9 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return leaving;
     }
     if s.glance.is_some() {
+        if mods.shift && crate::glance::skip(s, &ev.key) {
+            return true;
+        }
         return match &ev.key {
             Key::Escape => {
                 actions::close_glance(s, tx);
@@ -2313,6 +2316,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn shift_arrows_skip_within_sound_and_plain_arrows_change_file() {
+        let mut f = Fixture::new(&["a.wav", "b.wav"]);
+        let rate = 8000u32;
+        let data = rate * 2 * 30;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(b"\x02\0\x10\0data");
+        wav.extend_from_slice(&data.to_le_bytes());
+        wav.resize(wav.len() + data as usize, 0);
+        for name in ["a.wav", "b.wav"] {
+            std::fs::write(f.path(name), &wav).unwrap();
+        }
+        f.set(|s| s.reload_current());
+        until(&mut f, |s| !s.pane().loading);
+        let first = f.path("a.wav");
+        f.set(|s| s.pane_mut().select_only(first.clone()));
+        f.set(crate::actions::open_glance);
+        let player = |s: &Ui| s.glance.as_ref().and_then(|glance| glance.player.clone());
+        until(&mut f, |s| {
+            player(s).is_some_and(|player| player.duration().is_some())
+        });
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        f.press_with(Key::Right, shift);
+        f.press_with(Key::Right, shift);
+        until(&mut f, |s| {
+            player(s).is_some_and(|player| (player.time() - 10.0).abs() < 0.5)
+        });
+        f.press_with(Key::Left, shift);
+        until(&mut f, |s| {
+            player(s).is_some_and(|player| (player.time() - 5.0).abs() < 0.5)
+        });
+        assert_eq!(f.rt.state.glance.as_ref().unwrap().entry.path(), first);
+        f.press(Key::Right);
+        assert_eq!(
+            f.rt.state.glance.as_ref().unwrap().entry.path(),
+            f.path("b.wav")
+        );
+    }
+
+    #[test]
+    fn quick_look_lays_out_a_table_from_a_comma_file() {
+        let mut f = Fixture::new(&["people.csv"]);
+        std::fs::write(f.path("people.csv"), "name,age\nBo,7\n").unwrap();
+        f.set(|s| s.reload_current());
+        until(&mut f, |s| !s.pane().loading);
+        let path = f.path("people.csv");
+        f.set(|s| s.pane_mut().select_only(path.clone()));
+        f.set(crate::actions::open_glance);
+        until(&mut f, |s| {
+            matches!(
+                &s.glance.as_ref().unwrap().content,
+                crate::state::GlanceContent::Table(table) if &*table.header == "name  age"
+            )
+        });
+        f.frame();
+        let shown: Vec<String> =
+            f.rt.elements()
+                .into_iter()
+                .filter_map(|element| element.text)
+                .collect();
+        assert!(shown.iter().any(|text| text == "Bo    7"), "{shown:?}");
+    }
+
+    #[test]
     fn stepping_in_quick_look_shows_a_neighbour_that_was_read_ahead() {
         let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
         for name in ["a.txt", "b.txt", "c.txt"] {
@@ -2328,7 +2402,7 @@ pub(crate) mod tests {
         let shows = |s: &Ui, name: &str| {
             matches!(
                 &s.glance.as_ref().unwrap().content,
-                crate::state::GlanceContent::Text { content } if &**content == name
+                crate::state::GlanceContent::Text { content, .. } if &**content == name
             )
         };
         until(&mut f, |s| {
