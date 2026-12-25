@@ -2378,7 +2378,7 @@ pub(crate) mod tests {
         let shows = |s: &Ui, name: &str| {
             matches!(
                 &s.glance.as_ref().unwrap().content,
-                crate::state::GlanceContent::Text { content } if &**content == name
+                crate::state::GlanceContent::Text { content, .. } if &**content == name
             )
         };
         until(&mut f, |s| {

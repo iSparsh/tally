@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageFormat, Limits};
 
@@ -35,6 +36,7 @@ const VIDEO_SEEK: &str = "00:00:01";
 const PROBE_BYTES: &str = "10000000";
 const JPEG_QUALITY: u8 = 90;
 const NO_COVER_DIR: &str = "fail/tally";
+const UTF16_SAMPLE: usize = 4096;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const SANDBOX_DIR_PREFIX: &str = ".sandbox";
 const SANDBOX_INPUT: &str = "/tmp/input";
@@ -781,23 +783,74 @@ fn read_thumbnailers(dirs: &Stamps) -> Vec<String> {
     texts
 }
 
-pub fn decode_text_prefix(bytes: Vec<u8>) -> String {
-    match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) => {
-            let cut = error.utf8_error().valid_up_to();
-            let truncated = error.utf8_error().error_len().is_none();
-            let mut bytes = error.into_bytes();
-            if truncated {
-                bytes.truncate(cut);
-            }
-            String::from_utf8_lossy(&bytes).into_owned()
-        }
+pub struct TextPreview {
+    pub text: String,
+    pub cut: bool,
+}
+
+fn unmarked_utf16(bytes: &[u8]) -> Option<&'static Encoding> {
+    let sample = &bytes[..bytes.len().min(UTF16_SAMPLE) & !1];
+    let pairs = sample.len() / 2;
+    let zeros = |at: usize| {
+        sample
+            .iter()
+            .skip(at)
+            .step_by(2)
+            .filter(|b| **b == 0)
+            .count()
+    };
+    let (first, second) = (zeros(0), zeros(1));
+    let mostly = |count: usize| pairs > 0 && count * 3 > pairs;
+    let rare = |count: usize| count * 50 < pairs;
+    if mostly(second) && rare(first) {
+        Some(UTF_16LE)
+    } else if mostly(first) && rare(second) {
+        Some(UTF_16BE)
+    } else {
+        None
     }
 }
 
-pub fn read_text_preview(path: &Path, max_bytes: usize) -> Result<String> {
-    Ok(decode_text_prefix(safe_fs::read_prefix(path, max_bytes)?))
+pub fn decode_text_prefix(mut bytes: Vec<u8>, cut: bool) -> String {
+    let marked = Encoding::for_bom(&bytes);
+    let encoding = marked
+        .map(|(encoding, _)| encoding)
+        .or_else(|| unmarked_utf16(&bytes));
+    let start = marked.map_or(0, |(_, length)| length);
+    if let Some(encoding) = encoding.filter(|encoding| *encoding != UTF_8) {
+        let mut body = &bytes[start..];
+        if cut {
+            body = &body[..body.len() & !1];
+        }
+        return encoding.decode_without_bom_handling(body).0.into_owned();
+    }
+    bytes.drain(..start);
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if cut && error.utf8_error().error_len().is_none() => {
+            let whole = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(whole);
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        Err(error) if marked.is_some() || error.as_bytes().contains(&0) => {
+            String::from_utf8_lossy(error.as_bytes()).into_owned()
+        }
+        Err(error) => WINDOWS_1252
+            .decode_without_bom_handling(error.as_bytes())
+            .0
+            .into_owned(),
+    }
+}
+
+pub fn read_text_preview(path: &Path, max_bytes: usize) -> Result<TextPreview> {
+    let mut bytes = safe_fs::read_prefix(path, max_bytes.saturating_add(1))?;
+    let cut = bytes.len() > max_bytes;
+    bytes.truncate(max_bytes);
+    Ok(TextPreview {
+        text: decode_text_prefix(bytes, cut),
+        cut,
+    })
 }
 
 pub fn media_info(path: &Path) -> MediaInfo {
@@ -1111,11 +1164,34 @@ mod tests {
     fn text_cut_mid_character_stays_text() {
         let text = "héllo wörld";
         for cut in 0..text.len() {
-            let decoded = decode_text_prefix(text.as_bytes()[..cut].to_vec());
+            let decoded = decode_text_prefix(text.as_bytes()[..cut].to_vec(), true);
             assert!(text.starts_with(&decoded), "{decoded:?}");
             assert!(!decoded.contains('\u{fffd}'));
         }
-        assert!(decode_text_prefix(vec![0xff, b'a']).contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn text_in_older_encodings_reads_correctly() {
+        let words = "café – “déjà”";
+        let wide = |mark: &[u8], bytes: fn(u16) -> [u8; 2]| {
+            let mut out = mark.to_vec();
+            out.extend(words.encode_utf16().flat_map(bytes));
+            out
+        };
+        let western = b"caf\xe9 \x96 \x93d\xe9j\xe0\x94".to_vec();
+        for (name, file) in [
+            ("utf-8", [&b"\xef\xbb\xbf"[..], words.as_bytes()].concat()),
+            ("utf-16 le", wide(b"\xff\xfe", u16::to_le_bytes)),
+            ("utf-16 be", wide(b"\xfe\xff", u16::to_be_bytes)),
+            ("western", western),
+        ] {
+            assert_eq!(decode_text_prefix(file, false), words, "{name}");
+        }
+        let unmarked: Vec<u8> = "plain words"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_text_prefix(unmarked, false), "plain words");
     }
 
     #[test]
@@ -1124,7 +1200,9 @@ mod tests {
         let file = dir.path().join("big.txt");
         fs::write(&file, "é".repeat(100_000)).unwrap();
         let preview = read_text_preview(&file, 1001).unwrap();
-        assert_eq!(preview.chars().count(), 500);
+        assert_eq!(preview.text.chars().count(), 500);
+        assert!(preview.cut);
+        assert!(!read_text_preview(&file, 200_000).unwrap().cut);
     }
 
     #[test]

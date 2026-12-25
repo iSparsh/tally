@@ -59,6 +59,7 @@ const DAMAGED_AUDIO: &str = "This file is damaged or isn’t a real audio file."
 const DAMAGED_VIDEO: &str = "This file is damaged or isn’t a real video file.";
 const SKIP_SECONDS: f64 = 5.0;
 const SKIP_HELP: &str = "Shift+← and Shift+→ skip 5 seconds";
+const CUT_NOTE: &str = "Only the start of this file is shown.";
 const PDF_PAGES_KEPT: usize = 8;
 const NEXT_PREPARED: isize = 3;
 const PREPARED_AT_ONCE: usize = 4;
@@ -274,7 +275,7 @@ struct Loaded {
 #[derive(Clone)]
 enum Body {
     Picture(rune::Image),
-    Text(Arc<str>),
+    Text { text: Arc<str>, cut: bool },
     Video,
     Failed(String),
 }
@@ -283,8 +284,9 @@ impl From<Body> for GlanceContent {
     fn from(body: Body) -> Self {
         match body {
             Body::Picture(image) => Self::Image { image },
-            Body::Text(text) => Self::Text {
+            Body::Text { text, cut } => Self::Text {
                 content: (&*text).into(),
+                cut,
             },
             Body::Video => Self::Video,
             Body::Failed(error) => Self::Error(error),
@@ -423,8 +425,11 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
             Err(error) => Body::Failed(error),
         }),
         Kind::Text => Some(match services.read_text(&path, TEXT_MAX_BYTES) {
-            Ok(text) if text_is_binary(&text) => Body::Failed(BINARY_ERROR.into()),
-            Ok(text) => Body::Text(text.into()),
+            Ok(found) if text_is_binary(&found.text) => Body::Failed(BINARY_ERROR.into()),
+            Ok(found) => Body::Text {
+                text: found.text.into(),
+                cut: found.cut,
+            },
             Err(error) => Body::Failed(error),
         }),
         Kind::Video if playable => Some(Body::Video),
@@ -435,7 +440,10 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
                     crate::plugins::preview_for_glance(services, &path, Some(&detected_mime), px)
             {
                 Some(match preview {
-                    Ok(tally_core::plugins::PreviewContent::Text(text)) => Body::Text(text.into()),
+                    Ok(tally_core::plugins::PreviewContent::Text(text)) => Body::Text {
+                        text: text.into(),
+                        cut: false,
+                    },
                     Ok(tally_core::plugins::PreviewContent::Png(png_path)) => {
                         let out = match services.read_picture(&png_path, px) {
                             Ok(image) => Body::Picture(image),
@@ -886,7 +894,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
         Kind::Audio => framed(audio_card(s, k, glance, &facts), player_key),
         Kind::Image => image_view(s, k, chrome, glance, &facts, window),
         Kind::Text => match &glance.content {
-            GlanceContent::Text { content } => framed(text_card(k, content, window), gallery_key),
+            GlanceContent::Text { content, cut } => {
+                framed(text_card(k, content, *cut, window), gallery_key)
+            }
             GlanceContent::Error(message) => framed(error_card(k, message.clone()), gallery_key),
             _ => framed(
                 spinner_card(k, glance.opened, "Loading file", 360.0, 200.0),
@@ -895,7 +905,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
         },
         Kind::Other => {
             let body = match &glance.content {
-                GlanceContent::Text { content } => text_card(k, content, window),
+                GlanceContent::Text { content, cut } => text_card(k, content, *cut, window),
                 GlanceContent::Error(message) => error_card(k, message.clone()),
                 GlanceContent::Loading => {
                     spinner_card(k, glance.opened, "Loading preview", 360.0, 220.0)
@@ -1692,7 +1702,7 @@ fn audio_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts) -> El {
     body
 }
 
-fn text_card(k: &Kit, content: &rune::TextStr, window: [f32; 2]) -> El {
+fn text_card(k: &Kit, content: &rune::TextStr, cut: bool, window: [f32; 2]) -> El {
     let width = (window[0] * 0.72).clamp(360.0, 900.0);
     let max_height = (window[1] * 0.74).clamp(240.0, 700.0);
     col()
@@ -1715,6 +1725,7 @@ fn text_card(k: &Kit, content: &rune::TextStr, window: [f32; 2]) -> El {
                 .wrap_anywhere()
                 .w_full(),
         )
+        .children(cut.then(|| text(CUT_NOTE).font(k.ty.text_xsmall).color(k.c.text_muted)))
 }
 
 fn window_size() -> [f32; 2] {

@@ -1717,7 +1717,7 @@ impl Glance {
 pub enum GlanceContent {
     Loading,
     Image { image: Image },
-    Text { content: rune::TextStr },
+    Text { content: rune::TextStr, cut: bool },
     Video,
     Error(String),
 }
