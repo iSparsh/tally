@@ -1,7 +1,10 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::decode_mount;
+use super::{NETWORK_FSTYPES, decode_mount};
+
+const NO_TRASH: &[u8] = b"x-gvfs-notrash";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MountRecord {
@@ -13,11 +16,20 @@ pub(crate) struct MountRecord {
     pub mountpoint: PathBuf,
     pub fstype: String,
     pub source: PathBuf,
+    pub trash_off: bool,
 }
 
 impl MountRecord {
     pub fn number(&self) -> u64 {
         libc::makedev(self.major, self.minor)
+    }
+
+    pub fn is_local(&self) -> bool {
+        let fstype = self.fstype.as_str();
+        fstype != "autofs"
+            && !NETWORK_FSTYPES.contains(&fstype)
+            && fstype != "fuse"
+            && !fstype.starts_with("fuse.")
     }
 
     fn same_mount(&self, other: &Self) -> bool {
@@ -57,6 +69,27 @@ impl MountTable {
 
     pub fn records(&self) -> &[MountRecord] {
         &self.records
+    }
+
+    pub fn mountpoints(&self) -> Vec<PathBuf> {
+        self.records
+            .iter()
+            .map(|record| record.mountpoint.clone())
+            .collect()
+    }
+
+    pub fn holding(&self, path: &Path) -> Option<&MountRecord> {
+        self.records
+            .iter()
+            .filter(|record| path.starts_with(&record.mountpoint))
+            .reduce(|best, record| {
+                let deeper = record.mountpoint.as_os_str().len();
+                match deeper.cmp(&best.mountpoint.as_os_str().len()) {
+                    Ordering::Greater => record,
+                    Ordering::Equal if best.parent != record.id => record,
+                    _ => best,
+                }
+            })
     }
 
     pub fn unique_at(&self, path: &Path) -> Option<&MountRecord> {
@@ -125,7 +158,7 @@ fn parse_record(line: &[u8]) -> Option<MountRecord> {
     let (major, minor) = device(fields.next()?)?;
     let root = decode_mount(fields.next()?);
     let mountpoint = decode_mount(fields.next()?);
-    fields.next()?;
+    let options = fields.next()?;
     for field in fields.by_ref() {
         if field == b"-" {
             break;
@@ -133,6 +166,14 @@ fn parse_record(line: &[u8]) -> Option<MountRecord> {
     }
     let fstype = std::str::from_utf8(fields.next()?).ok()?.to_owned();
     let source = decode_mount(fields.next()?);
+    let trash_off = [Some(options), fields.next()]
+        .into_iter()
+        .flatten()
+        .any(|options| {
+            options
+                .split(|&byte| byte == b',')
+                .any(|one| one == NO_TRASH)
+        });
     Some(MountRecord {
         id,
         parent,
@@ -142,6 +183,7 @@ fn parse_record(line: &[u8]) -> Option<MountRecord> {
         mountpoint,
         fstype,
         source,
+        trash_off,
     })
 }
 

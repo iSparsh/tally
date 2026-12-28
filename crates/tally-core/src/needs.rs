@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::nearby::find_program;
+use crate::xdg::which;
 
 const OS_RELEASE: [&str; 2] = ["/etc/os-release", "/usr/lib/os-release"];
 const GVFS_MOUNTS: &str = "gvfs/mounts";
@@ -160,7 +160,7 @@ impl Need {
     ];
 
     fn present(self) -> bool {
-        let program = |name: &str| find_program(name).is_some();
+        let program = |name: &str| which(name).is_some();
         match self {
             Self::Tailscale => program("tailscale"),
             Self::Rclone => program("rclone"),

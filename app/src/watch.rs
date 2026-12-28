@@ -1,10 +1,10 @@
-use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
+use rune_fs_watch::{Event, EventKind, RecursiveMode, Watcher};
 use tally_core::location::Location;
 
 use crate::state::Ui;
@@ -19,13 +19,13 @@ struct Known {
     all: HashSet<PathBuf>,
 }
 
-type Events = crossbeam_channel::Receiver<notify::Result<notify::Event>>;
+type Events = crossbeam_channel::Receiver<rune_fs_watch::Result<Event>>;
 
 pub struct Watched {
-    watcher: notify::RecommendedWatcher,
+    watcher: Watcher,
     paths: HashSet<PathBuf>,
     known: Arc<Mutex<Known>>,
-    tell: crossbeam_channel::Sender<notify::Result<notify::Event>>,
+    tell: crossbeam_channel::Sender<rune_fs_watch::Result<Event>>,
     wake: rune::Waker,
 }
 
@@ -96,12 +96,12 @@ impl Changes {
 }
 
 impl Watched {
-    pub fn new(wake: rune::Waker) -> notify::Result<(Self, Events)> {
+    pub fn new(wake: rune::Waker) -> rune_fs_watch::Result<(Self, Events)> {
         let (tx, events) = crossbeam_channel::bounded(LIMIT);
         let known = Arc::<Mutex<Known>>::default();
         let shared = known.clone();
         let (tell, woken) = (tx.clone(), wake.clone());
-        let watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+        let watcher = Watcher::new(move |e: rune_fs_watch::Result<Event>| {
             if !matches!(&e, Ok(event) if ignored(event, &shared.lock())) {
                 let _ = tx.try_send(e);
                 woken();
@@ -150,7 +150,7 @@ impl Watched {
             if kept.contains(&path) || changed().is_ok_and(|at| at < since) {
                 continue;
             }
-            let event = notify::Event::new(EventKind::Any).add_path(path);
+            let event = Event::new(EventKind::Modify, vec![path]);
             let _ = self.tell.try_send(Ok(event));
             (self.wake)();
         }
@@ -160,16 +160,11 @@ impl Watched {
 fn rearranges(kind: &EventKind) -> bool {
     matches!(
         kind,
-        EventKind::Create(_)
-            | EventKind::Remove(_)
-            | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        EventKind::Create | EventKind::Remove | EventKind::Rename
     )
 }
 
-fn ignored(event: &notify::Event, known: &Known) -> bool {
-    if matches!(event.kind, EventKind::Access(_)) {
-        return true;
-    }
+fn ignored(event: &Event, known: &Known) -> bool {
     if event.need_rescan() || event.paths.is_empty() {
         return false;
     }

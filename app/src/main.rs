@@ -336,12 +336,16 @@ fn open_url(s: &mut Ui, url: &str, _tx: &mut Tx) {
 }
 
 fn init_logging() {
-    use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::filter::Targets;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     let configured = tally_core::config::Config::load().config.advanced.log_level;
     let fallback = format!("tally={configured},rune=warn");
-    let filter = std::env::var("RUST_LOG").unwrap_or(fallback);
+    let filter: Targets = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|wanted| wanted.parse().ok())
+        .or_else(|| fallback.parse().ok())
+        .unwrap_or_default();
     let terminal = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_ansi(false)
@@ -349,15 +353,11 @@ fn init_logging() {
     if std::env::var_os("JOURNAL_STREAM").is_some()
         && let Ok(journal) = tracing_journald::layer()
     {
-        let subscriber = tracing_subscriber::registry()
-            .with(EnvFilter::new(filter))
-            .with(journal);
+        let subscriber = tracing_subscriber::registry().with(filter).with(journal);
         let _ = subscriber.try_init();
         return;
     }
-    let subscriber = tracing_subscriber::registry()
-        .with(EnvFilter::new(filter))
-        .with(terminal);
+    let subscriber = tracing_subscriber::registry().with(filter).with(terminal);
     let _ = subscriber.try_init();
 }
 

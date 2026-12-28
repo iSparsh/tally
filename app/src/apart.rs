@@ -45,13 +45,10 @@ fn offer(shown: &AtomicU32, title: &str, detail: &str, offers_open: bool) {
         replaces: shown.load(Ordering::Acquire),
         offers_open,
     };
-    let mut token = None;
-    let opened = deliver(&post, &mut token, |sent| {
-        shown.store(sent, Ordering::Release)
-    });
-    if matches!(opened, Ok(true)) {
+    let opened = deliver(&post, |sent| shown.store(sent, Ordering::Release));
+    if let Ok(Some(opened)) = opened {
         let mut command = Command::new(installed());
-        command.envs(token.map(|token| (ACTIVATION, token)));
+        command.envs(opened.token.map(|token| (ACTIVATION, token)));
         let _ = tally_core::process::spawn_detached(&mut command);
     }
 }

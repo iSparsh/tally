@@ -15,6 +15,7 @@ pub mod agent;
 pub mod archive;
 pub mod arrange;
 pub mod background;
+pub mod bus;
 pub mod config;
 pub mod entry;
 pub mod ipc;

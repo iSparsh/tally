@@ -23,7 +23,6 @@ pub const OPEN_FILES: u64 = 64;
 pub const NICE: i32 = 10;
 pub const STDERR_BYTES: usize = 64 * 1024;
 pub const PROBE_STDOUT_BYTES: usize = 4 << 20;
-pub const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 const READER_GRACE: Duration = Duration::from_secs(2);
 const READ_CHUNK: usize = 16 * 1024;
 const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -213,12 +212,6 @@ pub fn spawn_detached(command: &mut Command) -> Result<()> {
 pub fn path_arg(path: &Path) -> OsString {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     path.into_os_string()
-}
-
-pub fn file_arg(path: &Path) -> OsString {
-    let mut arg = OsString::from("file:");
-    arg.push(path_arg(path));
-    arg
 }
 
 pub fn run_limited(command: &mut Command, timeout: Duration, max_stdout: usize) -> Result<Output> {

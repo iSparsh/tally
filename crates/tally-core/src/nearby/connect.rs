@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, percent_encode};
-use sha2::{Digest, Sha256};
+use ring::digest::{SHA256, digest};
 
-use crate::nearby::{clean_display_text, find_program};
+use crate::nearby::clean_display_text;
+use crate::xdg::which;
 
 const MOUNT_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -475,11 +476,11 @@ fn is_valid_remote_name(remote: &str) -> bool {
 }
 
 pub fn sshfs_available() -> bool {
-    find_program("sshfs").is_some()
+    which("sshfs").is_some()
 }
 
 pub fn fusermount_available() -> bool {
-    find_program("fusermount3").is_some() || find_program("fusermount").is_some()
+    which("fusermount3").is_some() || which("fusermount").is_some()
 }
 
 pub fn default_mounts_root() -> PathBuf {
@@ -631,22 +632,6 @@ impl ManagedMounts {
         Ok(self.insert(running))
     }
 
-    pub fn mount_sshfs(
-        &mut self,
-        spec: &ConnectSpec,
-        sshfs_bin: &Path,
-        cancel: &AtomicBool,
-    ) -> Result<PathBuf, String> {
-        let target = spec.sshfs_target()?;
-        if let Some(existing) = self.mountpoint_for_sshfs(&target)
-            && (self.mount_check)(&existing)
-        {
-            return Ok(existing);
-        }
-        let running = start_sshfs_mount(&self.base_dir, spec, sshfs_bin, self.mount_check, cancel)?;
-        Ok(self.insert(running))
-    }
-
     pub fn unmount(&mut self, mountpoint: &Path) -> Result<(), String> {
         let Some(running) = self.take_running(mountpoint) else {
             return Err("Mount is not managed by Tally.".into());
@@ -785,34 +770,6 @@ pub fn start_sshfs_mount(
     )
 }
 
-pub fn finish_unmount(
-    mountpoint: &Path,
-    child: Option<Child>,
-    unmount_fn: UnmountFn,
-) -> Result<(), String> {
-    let unmount_result = unmount_fn(mountpoint);
-    if let Some(mut child) = child {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
-        }
-    }
-    if unmount_result.is_ok() {
-        let _ = fs::remove_dir(mountpoint);
-    }
-    unmount_result
-}
-
 pub fn finish_unmount_running(
     mountpoint: &Path,
     running: RunningMount,
@@ -939,7 +896,8 @@ fn is_mountpoint_in_proc(mountpoint: &Path) -> bool {
 
 pub fn slug_for_key(prefix: &str, raw: &str, unique_key: &str) -> String {
     let base = slug_for(prefix, raw);
-    let digest = Sha256::digest(unique_key.as_bytes());
+    let digest = digest(&SHA256, unique_key.as_bytes());
+    let digest = digest.as_ref();
     format!(
         "{base}-{:02x}{:02x}{:02x}{:02x}",
         digest[0], digest[1], digest[2], digest[3]

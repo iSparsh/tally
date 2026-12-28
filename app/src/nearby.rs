@@ -437,7 +437,7 @@ fn default_send_browse_folder(s: &Ui) -> PathBuf {
             }
         }
     }
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+    tally_core::xdg::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
 pub fn open_send_files_dialog(s: &mut Ui, target: DeviceSendTarget) {

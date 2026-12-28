@@ -1322,7 +1322,7 @@ fn cancelled_chooser() -> PortalResponse {
 
 pub fn path_suggestions(input: &str) -> (Vec<String>, Option<String>) {
     let expanded = if let Some(rest) = input.strip_prefix("~/") {
-        dirs::home_dir()
+        tally_core::xdg::home_dir()
             .map(|h| h.join(rest).to_string_lossy().into_owned())
             .unwrap_or_else(|| input.to_string())
     } else {

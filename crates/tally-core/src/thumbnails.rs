@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
+use gio::glib::{self, ChecksumType};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageFormat, Limits};
 
@@ -17,6 +17,7 @@ use crate::location::file_uri;
 use crate::process::{self, PROBE_STDOUT_BYTES};
 use crate::safe_fs;
 use crate::worker::{self, Rgba};
+use crate::xdg;
 
 pub const NORMAL: u32 = 256;
 pub const LARGE: u32 = 512;
@@ -37,6 +38,14 @@ const PROBE_BYTES: &str = "10000000";
 const JPEG_QUALITY: u8 = 90;
 const NO_COVER_DIR: &str = "fail/tally";
 const UTF16_SAMPLE: usize = 4096;
+const UTF8_MARK: &[u8] = b"\xEF\xBB\xBF";
+const LITTLE_UTF16_MARK: &[u8] = b"\xFF\xFE";
+const BIG_UTF16_MARK: &[u8] = b"\xFE\xFF";
+const WINDOWS_LETTERS_FROM: u8 = 0x80;
+const WINDOWS_LETTERS: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ',
+];
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const SANDBOX_DIR_PREFIX: &str = ".sandbox";
 const SANDBOX_INPUT: &str = "/tmp/input";
@@ -84,21 +93,23 @@ pub struct MediaInfo {
 }
 
 pub fn thumbnails_root() -> PathBuf {
-    crate::xdg::user_folder(dirs::cache_dir()).join("thumbnails")
+    xdg::cache_home().join("thumbnails")
 }
 
 pub fn cache_path(uri: &str, large: bool) -> PathBuf {
-    let digest = md5::compute(uri.as_bytes());
     thumbnails_root()
         .join(if large { "x-large" } else { "large" })
-        .join(format!("{digest:x}.png"))
+        .join(cache_name(uri))
 }
 
 fn no_cover_path(uri: &str) -> PathBuf {
-    let digest = md5::compute(uri.as_bytes());
-    thumbnails_root()
-        .join(NO_COVER_DIR)
-        .join(format!("{digest:x}.png"))
+    thumbnails_root().join(NO_COVER_DIR).join(cache_name(uri))
+}
+
+fn cache_name(uri: &str) -> String {
+    let digest =
+        glib::compute_checksum_for_data(ChecksumType::Md5, uri.as_bytes()).unwrap_or_default();
+    format!("{digest}.png")
 }
 
 #[derive(PartialEq)]
@@ -511,7 +522,7 @@ pub fn thumbnailer_argv(
     uri: &str,
     size: u32,
 ) -> Option<Vec<String>> {
-    let tokens = shlex::split(exec)?;
+    let tokens = xdg::command_words(exec)?;
     let argv: Vec<String> = tokens
         .iter()
         .map(|token| expand_token(token, input, output, uri, size))
@@ -789,7 +800,34 @@ pub struct TextPreview {
     pub cut: bool,
 }
 
-fn unmarked_utf16(bytes: &[u8]) -> Option<&'static Encoding> {
+#[derive(Clone, Copy, PartialEq)]
+enum Unicode {
+    Eight,
+    LittleSixteen,
+    BigSixteen,
+}
+
+impl Unicode {
+    fn marked(bytes: &[u8]) -> Option<(Self, usize)> {
+        [
+            (Self::Eight, UTF8_MARK),
+            (Self::LittleSixteen, LITTLE_UTF16_MARK),
+            (Self::BigSixteen, BIG_UTF16_MARK),
+        ]
+        .into_iter()
+        .find(|(_, mark)| bytes.starts_with(mark))
+        .map(|(unicode, mark)| (unicode, mark.len()))
+    }
+}
+
+fn windows_letter(byte: u8) -> char {
+    byte.checked_sub(WINDOWS_LETTERS_FROM)
+        .and_then(|at| WINDOWS_LETTERS.get(usize::from(at)))
+        .copied()
+        .unwrap_or(char::from(byte))
+}
+
+fn unmarked_utf16(bytes: &[u8]) -> Option<Unicode> {
     let sample = &bytes[..bytes.len().min(UTF16_SAMPLE) & !1];
     let pairs = sample.len() / 2;
     let zeros = |at: usize| {
@@ -804,26 +842,29 @@ fn unmarked_utf16(bytes: &[u8]) -> Option<&'static Encoding> {
     let mostly = |count: usize| pairs > 0 && count * 3 > pairs;
     let rare = |count: usize| count * 50 < pairs;
     if mostly(second) && rare(first) {
-        Some(UTF_16LE)
+        Some(Unicode::LittleSixteen)
     } else if mostly(first) && rare(second) {
-        Some(UTF_16BE)
+        Some(Unicode::BigSixteen)
     } else {
         None
     }
 }
 
 pub fn decode_text_prefix(mut bytes: Vec<u8>, cut: bool) -> String {
-    let marked = Encoding::for_bom(&bytes);
+    let marked = Unicode::marked(&bytes);
     let encoding = marked
         .map(|(encoding, _)| encoding)
         .or_else(|| unmarked_utf16(&bytes));
     let start = marked.map_or(0, |(_, length)| length);
-    if let Some(encoding) = encoding.filter(|encoding| *encoding != UTF_8) {
+    if let Some(encoding) = encoding.filter(|encoding| *encoding != Unicode::Eight) {
         let mut body = &bytes[start..];
         if cut {
             body = &body[..body.len() & !1];
         }
-        return encoding.decode_without_bom_handling(body).0.into_owned();
+        return match encoding {
+            Unicode::BigSixteen => String::from_utf16be_lossy(body),
+            _ => String::from_utf16le_lossy(body),
+        };
     }
     bytes.drain(..start);
     match String::from_utf8(bytes) {
@@ -837,10 +878,12 @@ pub fn decode_text_prefix(mut bytes: Vec<u8>, cut: bool) -> String {
         Err(error) if marked.is_some() || error.as_bytes().contains(&0) => {
             String::from_utf8_lossy(error.as_bytes()).into_owned()
         }
-        Err(error) => WINDOWS_1252
-            .decode_without_bom_handling(error.as_bytes())
-            .0
-            .into_owned(),
+        Err(error) => error
+            .as_bytes()
+            .iter()
+            .copied()
+            .map(windows_letter)
+            .collect(),
     }
 }
 

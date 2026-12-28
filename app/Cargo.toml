@@ -23,24 +23,22 @@ rune-kit.workspace = true
 rune-theme-opencode.workspace = true
 tally-core.workspace = true
 fff-search.workspace = true
-notify.workspace = true
+rune-fs-watch.workspace = true
 anyhow.workspace = true
+gio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-dirs.workspace = true
 chrono.workspace = true
 parking_lot.workspace = true
 crossbeam-channel.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-journald.workspace = true
-zbus.workspace = true
 regex.workspace = true
 walkdir.workspace = true
 png = "0.18"
 globset = "0.4"
-blocking = "~1.6.2"
-rustix = { version = "1", features = ["fs"] }
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 rune = { workspace = true, features = ["headless"] }

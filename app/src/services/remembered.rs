@@ -77,14 +77,13 @@ impl<T: Copy + PartialEq + Send + 'static> Remembered<T> {
         };
         drop(known);
         let path = path.to_path_buf();
-        blocking::unblock(move || {
+        detached(move || {
             if previous != Some(self.learn(&path))
                 && let Some(services) = SERVICES.get()
             {
                 services.wake();
             }
-        })
-        .detach();
+        });
         previous
     }
 
