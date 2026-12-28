@@ -1,5 +1,5 @@
 use crate::lucide;
-use rune::{Cx, El, TextEdit, el, row, text};
+use rune::{Cx, El, Icon, TextEdit, el, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, PopupItem, PopupList, TextInput};
 
 use tally_core::config::{ToolbarItem, TypingMode};
@@ -47,6 +47,16 @@ fn view_switch(s: &Ui, k: &Kit) -> El {
     control.build(k)
 }
 
+pub fn command_button(s: &Ui, id: &str, icon: &'static Icon, help: &str) -> IconButton {
+    let button = IconButton::new(icon)
+        .variant(IconButtonVariant::GhostMuted)
+        .help(help);
+    match crate::menus::command_shortcut(s, id) {
+        Some(shortcut) => button.shortcut(shortcut),
+        None => button,
+    }
+}
+
 pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
     let k = crate::view::kit_for(s, cx);
     let config = s.services.config();
@@ -71,10 +81,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             ToolbarItem::Sidebar => {
                 if config.appearance.show_sidebar_button {
                     bar.child(
-                        IconButton::new(&lucide::PANEL_LEFT)
-                            .variant(IconButtonVariant::GhostMuted)
-                            .help("Show Sidebar")
-                            .shortcut("F9")
+                        command_button(s, "sidebar", &lucide::PANEL_LEFT, "Show Sidebar")
                             .pressed(s.sidebar_open)
                             .on_press(|s: &mut Ui| actions::toggle_sidebar(s))
                             .build(k)
@@ -85,20 +92,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                 }
             }
             ToolbarItem::Back => bar.child(
-                IconButton::new(&lucide::ARROW_LEFT)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .help("Back")
-                    .shortcut("Alt+Left")
+                command_button(s, "back", &lucide::ARROW_LEFT, "Back")
                     .disabled(pane.history_index == 0)
                     .on_press(|s: &mut Ui| s.go_back())
                     .build(k)
                     .press_scale(crate::view::PRESS_SCALE),
             ),
             ToolbarItem::Forward => bar.child(
-                IconButton::new(&lucide::ARROW_RIGHT)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .help("Forward")
-                    .shortcut("Alt+Right")
+                command_button(s, "forward", &lucide::ARROW_RIGHT, "Forward")
                     .disabled(pane.history_index + 1 >= pane.history.len())
                     .on_press(|s: &mut Ui| s.go_forward())
                     .build(k)
@@ -107,10 +108,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
             ToolbarItem::Parent => {
                 if config.appearance.show_parent_button && !compact {
                     bar.child(
-                        IconButton::new(&lucide::ARROW_UP)
-                            .variant(IconButtonVariant::GhostMuted)
-                            .help("Parent Folder")
-                            .shortcut("Alt+Up")
+                        command_button(s, "up", &lucide::ARROW_UP, "Parent Folder")
                             .on_press(|s: &mut Ui| s.go_up())
                             .build(k)
                             .press_scale(crate::view::PRESS_SCALE),
@@ -143,10 +141,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     bar
                 } else {
                     bar.child(
-                        IconButton::new(&lucide::SEARCH)
-                            .variant(IconButtonVariant::GhostMuted)
-                            .help("Search Files")
-                            .shortcut("Ctrl+F")
+                        command_button(s, "search", &lucide::SEARCH, "Search Files")
                             .disabled(pane.location.is_network())
                             .on_press(|s: &mut Ui| {
                                 s.search_open = true;
@@ -164,10 +159,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     && !pane.location.is_network()
                 {
                     bar.child(
-                        IconButton::new(&lucide::FOLDER_PLUS)
-                            .variant(IconButtonVariant::GhostMuted)
-                            .help("New Folder")
-                            .shortcut("Ctrl+Shift+N")
+                        command_button(s, "new-folder", &lucide::FOLDER_PLUS, "New Folder")
                             .disabled(!actions::command_allowed(s, "new-folder"))
                             .on_press(|s: &mut Ui| actions::new_folder(s))
                             .build(k)
@@ -216,10 +208,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) -> El {
                     && (s.chooser.is_none() || crate::view::preview_fits(s))
                 {
                     bar.child(
-                        IconButton::new(&lucide::PANEL_RIGHT)
-                            .variant(IconButtonVariant::GhostMuted)
-                            .help("Show Preview")
-                            .shortcut("F8")
+                        command_button(s, "preview", &lucide::PANEL_RIGHT, "Show Preview")
                             .pressed(s.preview_open)
                             .on_press(|s: &mut Ui| actions::toggle_preview(s))
                             .build(k)

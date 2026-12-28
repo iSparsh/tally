@@ -10,6 +10,7 @@ use rune_theme_opencode::file_icons;
 
 use tally_core::archive::{ArchiveFormat, Compression};
 use tally_core::entry::{format_size, format_time};
+use tally_core::mounts::Drive;
 use tally_core::operations::ConflictChoice;
 use tally_core::xdg::AppEntry;
 
@@ -380,33 +381,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::ExtractTo { .. } => extract_to(s, cx, layer),
         DialogState::Unlock { .. } => unlock(s, cx, layer),
         DialogState::Eject { drive } => {
-            let busy = crate::sidebar::drive_has_active_job(s, drive);
+            let content = body().child(body_text(k, drive.name.clone()));
             let waiting = s.services.removal_waiting(&drive.device);
-            let drive = drive.clone();
-            let mut content = body().child(body_text(k, drive.name.clone()));
-            if waiting || busy {
-                content = content.child(
-                    Callout::warning()
-                        .title("Operations in progress")
-                        .description(
-                            "Ejecting will wait until active file operations on this drive finish.",
-                        )
-                        .build(k),
-                );
+            let content = if waiting || crate::sidebar::drive_has_active_job(s, drive) {
+                content.child(eject_waits(k))
             } else {
-                content = content.child(muted_text(k, "Close any open files first."));
-            }
-            base("eject-drive", "Eject Drive", WIDTH_NARROW)
-                .child(content)
-                .footer(question_footer(
-                    k,
-                    if busy { "Queue Eject" } else { "Eject" },
-                    move |s: &mut Ui| {
-                        actions::eject_drive(s, drive.clone());
-                        s.dialog = None;
-                    },
-                ))
-                .build(k, layer);
+                content.child(muted_text(k, "Close any open files first."))
+            };
+            eject(s, k, layer, "eject-drive", drive, content);
         }
         DialogState::Quit => {
             let working = s.services.working();
@@ -456,41 +438,16 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             .build(k, layer);
         }
         DialogState::EjectTrash { drive, count, size } => {
-            let busy = crate::sidebar::drive_has_active_job(s, drive);
-            let drive = drive.clone();
-            let items = if *count == 1 {
-                "1 item".to_string()
-            } else {
-                format!("{count} items")
-            };
-            let mut content = body()
+            let items = crate::browser::items_label(*count as u64, false);
+            let content = body()
                 .child(body_text(k, drive.name.clone()))
                 .child(body_text(
                     k,
                     format!("{items} in this drive's Trash, {}.", format_size(*size)),
                 ))
-                .child(muted_text(k, "They stay in Trash after ejecting."));
-            if busy {
-                content = content.child(
-                    Callout::warning()
-                        .title("Operations in progress")
-                        .description(
-                            "Ejecting will wait until active file operations on this drive finish.",
-                        )
-                        .build(k),
-                );
-            }
-            base("eject-drive-trash", "Eject Drive", WIDTH_NARROW)
-                .child(content)
-                .footer(question_footer(
-                    k,
-                    if busy { "Queue Eject" } else { "Eject" },
-                    move |s: &mut Ui| {
-                        actions::eject_drive(s, drive.clone());
-                        s.dialog = None;
-                    },
-                ))
-                .build(k, layer);
+                .child(muted_text(k, "They stay in Trash after ejecting."))
+                .children(crate::sidebar::drive_has_active_job(s, drive).then(|| eject_waits(k)));
+            eject(s, k, layer, "eject-drive-trash", drive, content);
         }
         DialogState::EjectWarning { drive, error } => {
             let drive_for_eject = drive.clone();
@@ -767,6 +724,29 @@ fn error_details(
                 .press_scale(crate::view::PRESS_SCALE),
             copy_button,
         ]))
+        .build(k, layer);
+}
+
+fn eject_waits(k: &Kit) -> El {
+    Callout::warning()
+        .title("Operations in progress")
+        .description("Ejecting will wait until active file operations on this drive finish.")
+        .build(k)
+}
+
+fn eject(s: &Ui, k: &Kit, layer: &mut Vec<El>, key: &'static str, drive: &Drive, content: El) {
+    let queued = crate::sidebar::drive_has_active_job(s, drive);
+    let drive = drive.clone();
+    base(key, "Eject Drive", WIDTH_NARROW)
+        .child(content)
+        .footer(question_footer(
+            k,
+            if queued { "Queue Eject" } else { "Eject" },
+            move |s: &mut Ui| {
+                actions::eject_drive(s, drive.clone());
+                s.dialog = None;
+            },
+        ))
         .build(k, layer);
 }
 

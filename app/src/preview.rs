@@ -590,14 +590,14 @@ fn fact_row(k: &Kit, label: &str, value: String) -> El {
         )
 }
 
-fn image_codec(codec: &str) -> bool {
+pub fn image_codec(codec: &str) -> bool {
     matches!(
         codec.to_ascii_lowercase().as_str(),
         "png" | "mjpeg" | "jpeg" | "jpg" | "bmp" | "gif" | "webp"
     )
 }
 
-fn format_duration(seconds: f64) -> String {
+pub fn format_duration(seconds: f64) -> String {
     let total = seconds.max(0.0).round() as u64;
     let hours = total / 3600;
     let minutes = (total % 3600) / 60;
