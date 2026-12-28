@@ -212,9 +212,6 @@ pub fn click_entry(ui: &mut Ui, pane_id: u64, path: PathBuf, mods: Mods) {
     ui.focus_pane_id(pane_id);
     let config = ui.services.config();
     ui.focus = FocusArea::View;
-    if let Some(name) = path.file_name() {
-        crate::drag_card::prepare(&name.to_string_lossy());
-    }
     let Some(pane) = ui.find_pane_mut(pane_id) else {
         return;
     };
