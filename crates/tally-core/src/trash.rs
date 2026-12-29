@@ -800,6 +800,7 @@ pub fn restore_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
         trashed: trashed.as_path(),
         volume: item.volume_device,
         verify: None,
+        held_at: None,
         wanted: Some(item),
     });
     restore_each("Undo Move to Trash", items, ctx)
@@ -809,6 +810,7 @@ struct Job<'a> {
     trashed: &'a Path,
     volume: Option<u64>,
     verify: Option<&'a DeleteTarget>,
+    held_at: Option<&'a Path>,
     wanted: Option<&'a TrashItem>,
 }
 
@@ -866,6 +868,7 @@ pub fn restore_all(items: &[Restoring], ctx: &OpContext) -> OpReport {
             trashed: target.path.as_path(),
             volume: item.volume_device,
             verify: Some(target),
+            held_at: item.held_at.as_deref(),
             wanted: None,
         }
     });
@@ -897,20 +900,26 @@ fn restore_each<'a>(
             .map_or(Ok(()), DeleteTarget::verify)
             .and_then(|()| plan_restore(trashed, job.volume))
             .and_then(|mut plan| {
+                if let Some(expected) = job.held_at {
+                    anyhow::ensure!(plan.target == expected, crate::operations::CHANGED);
+                }
                 if let Some(wanted) = job.wanted {
                     let known = wanted
                         .receipt
                         .as_ref()
                         .is_some_and(|receipt| receipt.same_object(trashed));
+                    let pinned = wanted.receipt.as_ref().is_some_and(|receipt| {
+                        receipt.destination == wanted.trashed_path && receipt.has_witness()
+                    });
                     anyhow::ensure!(
-                        known || plan.target == wanted.original_path,
+                        known || (!pinned && plan.target == wanted.original_path),
                         "another item has taken its place in the Trash"
                     );
                     plan.target.clone_from(&wanted.original_path);
                 }
                 Ok(plan)
             })
-            .and_then(|plan| restore_one(&plan, ctx));
+            .and_then(|plan| restore_one(&plan, job.verify, ctx));
         match restored {
             Ok(part) => report.absorb(part),
             Err(e) => report.failed.push((trashed.to_owned(), format!("{e:#}"))),
@@ -919,7 +928,11 @@ fn restore_each<'a>(
     report
 }
 
-fn restore_one(plan: &RestorePlan, ctx: &OpContext) -> Result<OpReport> {
+fn restore_one(
+    plan: &RestorePlan,
+    verify: Option<&DeleteTarget>,
+    ctx: &OpContext,
+) -> Result<OpReport> {
     let part = |receipt: &CopyRecord| OpReport {
         moved: vec![(plan.trashed.clone(), receipt.destination.clone())],
         created: vec![receipt.destination.clone()],
@@ -942,6 +955,7 @@ fn restore_one(plan: &RestorePlan, ctx: &OpContext) -> Result<OpReport> {
             &plan.trashed,
             &plan.target,
             Some(plan.device),
+            verify,
             &|target| {
                 let mut record = before.at(target);
                 record.made_dirs.clone_from(&created);
@@ -1030,6 +1044,7 @@ fn commit_restore(plan: &RestorePlan) -> Result<(PathBuf, Vec<PathBuf>)> {
         &plan.trashed,
         &plan.target,
         Some(plan.device),
+        None,
         &|_| Ok(()),
         &mut created,
     ) {
@@ -1047,6 +1062,7 @@ fn move_restored(
     trashed: &Path,
     original: &Path,
     device: Option<u64>,
+    verify: Option<&DeleteTarget>,
     about: &dyn Fn(&Path) -> io::Result<()>,
     created: &mut Vec<PathBuf>,
 ) -> Result<PathBuf> {
@@ -1075,6 +1091,9 @@ fn move_restored(
         let target = crate::operations::unique_path(original);
         let name = target.file_name().context("invalid restore name")?;
         about(&target)?;
+        if let Some(expected) = verify {
+            expected.verify_at(&source_fd, source_name)?;
+        }
         match renameat_with(
             &source_fd,
             source_name,
@@ -1161,35 +1180,39 @@ pub fn find_info_for(trashed: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 fn delete_items_in(roots: &[PathBuf], paths: &[PathBuf], ctx: &OpContext) -> OpReport {
-    delete_checked(roots, paths, ctx, |path| path, |_| Ok(()))
+    delete_checked(roots, paths.iter().map(|p| (p, None)), ctx, true)
 }
 
 pub fn delete_confirmed(targets: &[DeleteTarget], ctx: &OpContext) -> OpReport {
+    let resumed = ctx.journal.as_ref().is_some_and(Journal::resumed);
     delete_checked(
         &all_trash_roots(),
-        targets,
+        targets.iter().map(|t| (&t.path, Some(t))),
         ctx,
-        |target| &target.path,
-        DeleteTarget::verify,
+        resumed,
     )
 }
 
-fn delete_checked<T>(
+fn delete_checked<'a>(
     roots: &[PathBuf],
-    targets: &[T],
+    targets: impl Iterator<Item = (&'a PathBuf, Option<&'a DeleteTarget>)> + Clone,
     ctx: &OpContext,
-    path_of: impl Fn(&T) -> &PathBuf,
-    verify: impl Fn(&T) -> Result<()>,
+    allow_missing: bool,
 ) -> OpReport {
     let mut report = ctx.report_so_far("Delete");
     let mounts = removal_mounts();
-    let mut sweep =
-        Sweep::new(ctx, "Delete", targets.iter().map(|t| path_of(t).as_path())).forced();
-    let resumed = ctx.journal.as_ref().is_some_and(Journal::resumed);
+    let mut sweep = Sweep::new(
+        ctx,
+        "Delete",
+        targets.clone().map(|(path, _)| path.as_path()),
+    )
+    .forced();
     let mut forgotten = HashMap::new();
     let mut completed = Vec::new();
-    for target in targets {
-        let path = path_of(target);
+    for (path, target) in targets {
+        if ctx.finished(path) {
+            continue;
+        }
         if !ctx.wait_here() {
             ctx.halt(&mut report);
             break;
@@ -1198,13 +1221,22 @@ fn delete_checked<T>(
         if ctx.halt(&mut report) {
             break;
         }
-        let checked = if resumed && gone(path) {
+        let checked = if allow_missing && gone(path) {
             Ok(())
         } else {
-            verify(target)
+            target.map_or(Ok(()), DeleteTarget::verify)
         };
-        match checked.and_then(|_| remove_trashed(roots, path, &mounts, &mut sweep, &mut forgotten))
-        {
+        match checked.and_then(|_| {
+            remove_trashed(
+                roots,
+                path,
+                &mounts,
+                &mut sweep,
+                &mut forgotten,
+                target,
+                allow_missing,
+            )
+        }) {
             Ok(()) => completed.push(path.clone()),
             Err(_) if ctx.halt(&mut report) => break,
             Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
@@ -1226,19 +1258,30 @@ fn empty_in(roots: &[PathBuf], ctx: &OpContext) -> OpReport {
         operation: "Empty Trash".into(),
         ..OpReport::default()
     };
-    let mut work: Vec<PathBuf> = Vec::new();
+    let mut work: Vec<DeleteTarget> = Vec::new();
     for root in roots {
         let Ok(read) = fs::read_dir(root.join(FILES_DIR)) else {
             continue;
         };
-        work.extend(read.flatten().map(|e| e.path()));
+        for entry in read.flatten() {
+            let path = entry.path();
+            match DeleteTarget::local(path.clone()) {
+                Ok(target) => work.push(target),
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+                Err(error) => report.failed.push((path, format!("{error:#}"))),
+            }
+        }
     }
     let mounts = removal_mounts();
-    let mut sweep = Sweep::new(ctx, "Empty Trash", work.iter().map(PathBuf::as_path)).forced();
+    let mut sweep = Sweep::new(ctx, "Empty Trash", work.iter().map(|t| t.path.as_path())).forced();
     let mut forgotten = HashMap::new();
-    for path in &work {
+    for target in &work {
+        let path = &target.path;
         if !ctx.wait_here() {
-            report.cancelled = true;
+            ctx.halt(&mut report);
             forget_directory_sizes(&mut forgotten);
             return report;
         }
@@ -1247,13 +1290,22 @@ fn empty_in(roots: &[PathBuf], ctx: &OpContext) -> OpReport {
             forget_directory_sizes(&mut forgotten);
             return report;
         }
-        match remove_trashed(roots, path, &mounts, &mut sweep, &mut forgotten) {
+        match target.verify().and_then(|()| {
+            remove_trashed(
+                roots,
+                path,
+                &mounts,
+                &mut sweep,
+                &mut forgotten,
+                Some(target),
+                false,
+            )
+        }) {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
             }
-            Err(_) if ctx.cancelled() => {
-                report.cancelled = true;
+            Err(_) if ctx.halt(&mut report) => {
                 forget_directory_sizes(&mut forgotten);
                 return report;
             }
@@ -1302,6 +1354,9 @@ impl<'a> Sweep<'a> {
     ) -> Self {
         let mut total = 0;
         for path in paths {
+            if ctx.halted() {
+                break;
+            }
             for _ in walkdir::WalkDir::new(path).follow_links(false) {
                 if ctx.halted() {
                     break;
@@ -1362,16 +1417,19 @@ impl<'a> Sweep<'a> {
     }
 }
 
-pub(crate) fn sweep_tree(path: &Path, sweep: &mut Sweep) -> io::Result<()> {
+pub(crate) fn sweep_tree(
+    path: &Path,
+    verify: Option<&DeleteTarget>,
+    sweep: &mut Sweep,
+) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags, openat};
 
     let meta = path.symlink_metadata()?;
-    if !meta.is_dir() {
-        fs::remove_file(path)?;
-        sweep.removed(path);
-        return Ok(());
-    }
-    let mounts = sweep.mount_points(path)?;
+    let mounts = if meta.is_dir() {
+        sweep.mount_points(path)?
+    } else {
+        Vec::new()
+    };
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::other("this folder cannot be deleted"));
     };
@@ -1383,7 +1441,7 @@ pub(crate) fn sweep_tree(path: &Path, sweep: &mut Sweep) -> io::Result<()> {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    remove_in(&parent, name, &path, &mounts, sweep)
+    remove_in(&parent, name, &path, &mounts, sweep, verify, false)
 }
 
 struct TrashedPath {
@@ -1435,6 +1493,8 @@ fn remove_trashed(
     mounts: &[PathBuf],
     sweep: &mut Sweep,
     forgotten: &mut HashMap<PathBuf, HashSet<OsString>>,
+    verify: Option<&DeleteTarget>,
+    allow_missing: bool,
 ) -> Result<()> {
     let located = locate_trashed(roots, path)?;
     if let Err(error) = remove_in(
@@ -1443,6 +1503,8 @@ fn remove_trashed(
         &located.target,
         mounts,
         sweep,
+        verify,
+        allow_missing,
     ) {
         let message = format!("could not remove {}", located.name.to_string_lossy());
         forgotten
@@ -1498,7 +1560,7 @@ fn remove_ignoring_missing(path: &Path, mounts: &[PathBuf]) -> io::Result<()> {
     )?;
     let ctx = OpContext::default();
     let mut sweep = Sweep::new(&ctx, "Delete", std::iter::once(path)).forced();
-    remove_in(&parent_fd, name, path, mounts, &mut sweep)
+    remove_in(&parent_fd, name, path, mounts, &mut sweep, None, true)
 }
 
 fn remove_in(
@@ -1507,16 +1569,28 @@ fn remove_in(
     path: &Path,
     mounts: &[PathBuf],
     sweep: &mut Sweep,
+    verify: Option<&DeleteTarget>,
+    allow_missing: bool,
 ) -> io::Result<()> {
-    use rustix::fs::{AtFlags, FileType, statat};
+    use rustix::fs::{AtFlags, FileType, StatxFlags, statx};
     use rustix::io::Errno;
 
-    let meta = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+    let meta = match statx(
+        dir,
+        name,
+        AtFlags::SYMLINK_NOFOLLOW,
+        StatxFlags::BASIC_STATS | StatxFlags::BTIME,
+    ) {
         Ok(meta) => meta,
-        Err(Errno::NOENT) => return Ok(()),
+        Err(Errno::NOENT) if allow_missing => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    if FileType::from_raw_mode(meta.st_mode) != FileType::Directory {
+    if let Some(target) = verify {
+        target
+            .verify_statx(&meta)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+    }
+    if FileType::from_raw_mode(meta.stx_mode.into()) != FileType::Directory {
         unlink_at(dir, name, AtFlags::empty(), sweep.forced)?;
         sweep.removed(path);
         return Ok(());
@@ -1528,7 +1602,12 @@ fn remove_in(
             mount.display()
         )));
     }
-    let fd = open_dir_at(dir, name, sweep.forced)?;
+    let fd = open_dir_at(dir, name, sweep.forced, verify)?;
+    if let Some(target) = verify {
+        target
+            .verify_fd(&fd)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+    }
     let device = rustix::fs::fstat(&fd)?.st_dev;
     let mount = mount_id(&fd);
     let within: Vec<PathBuf> = mounts
@@ -1537,6 +1616,10 @@ fn remove_in(
         .cloned()
         .collect();
     remove_children(&fd, device, mount, path, &within, sweep)?;
+    sweep.check()?;
+    if let Some(target) = verify {
+        target.verify_at(dir, name).map_err(io::Error::other)?;
+    }
     unlink_at(dir, name, AtFlags::REMOVEDIR, sweep.forced)?;
     sweep.removed(path);
     Ok(())
@@ -1564,6 +1647,7 @@ fn open_dir_at(
     parent: &rustix::fd::OwnedFd,
     name: &OsStr,
     forced: bool,
+    verify: Option<&DeleteTarget>,
 ) -> io::Result<rustix::fd::OwnedFd> {
     use rustix::fs::{AtFlags, Mode, OFlags, chmodat, openat};
     use rustix::io::Errno;
@@ -1571,7 +1655,22 @@ fn open_dir_at(
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match openat(parent, name, flags, Mode::empty()) {
         Err(e) if forced && (e == Errno::ACCESS || e == Errno::PERM) => {
-            chmodat(parent, name, Mode::RWXU, AtFlags::empty())?;
+            if let Some(target) = verify {
+                let held = openat(
+                    parent,
+                    name,
+                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                target
+                    .verify_fd(&held)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                let door = format!("/proc/self/fd/{}", rustix::fd::AsRawFd::as_raw_fd(&held));
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(door, fs::Permissions::from_mode(Mode::RWXU.bits()))?;
+            } else {
+                chmodat(parent, name, Mode::RWXU, AtFlags::empty())?;
+            }
             Ok(openat(parent, name, flags, Mode::empty())?)
         }
         other => Ok(other?),
@@ -1624,7 +1723,7 @@ fn remove_children(
             Err(e) => return Err(e.into()),
         };
         if FileType::from_raw_mode(meta.st_mode) == FileType::Directory {
-            let fd = match open_dir_at(dir, name, sweep.forced) {
+            let fd = match open_dir_at(dir, name, sweep.forced, None) {
                 Ok(fd) => fd,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -2391,10 +2490,9 @@ mod tests {
         fs::write(root.join("files/later"), "new").unwrap();
         let report = delete_checked(
             &roots,
-            &[target],
+            [target].iter().map(|t| (&t.path, Some(t))),
             &OpContext::default(),
-            |target| &target.path,
-            DeleteTarget::verify,
+            false,
         );
         assert_eq!(report.failed.len(), 1);
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
@@ -2737,7 +2835,16 @@ mod tests {
         let target = root.join("files/item");
         let ctx = OpContext::default();
         let mut sweep = Sweep::new(&ctx, "Delete", std::iter::once(target.as_path())).forced();
-        remove_in(&files, OsStr::new("item"), &target, &[], &mut sweep).unwrap();
+        remove_in(
+            &files,
+            OsStr::new("item"),
+            &target,
+            &[],
+            &mut sweep,
+            None,
+            true,
+        )
+        .unwrap();
         assert!(!root.join("files-real/item").exists());
         assert_eq!(fs::read_to_string(victim.join("keep")).unwrap(), "keep");
         assert!(!victim.join("item").exists());
@@ -2982,5 +3089,279 @@ mod tests {
         let missing = dir.path().join("missing.txt");
         let err = trash_noted_cached(&missing, &mut batch, &|_| Ok(())).unwrap_err();
         assert!(!err.is::<NoTrash>(), "{err:#}");
+    }
+
+    #[test]
+    fn empty_in_spares_replaced_targets_and_new_arrivals_while_queued() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (dir, root, roots) = fixture();
+        let first = root.join("files/a");
+        let second = root.join("files/b");
+        let arrived = root.join("files/c");
+        let unrelated = dir.path().join("unrelated");
+        fs::write(&first, "one").unwrap();
+        fs::write(&second, "two").unwrap();
+        fs::write(&unrelated, "keep").unwrap();
+        add_info(&root, "a");
+        add_info(&root, "b");
+        fs::write(root.join("directorysizes"), "3 1 b\n").unwrap();
+
+        let mutated = Arc::new(AtomicBool::new(false));
+        let displaced = dir.path().join("displaced");
+        let second_path = second.clone();
+        let arrived_path = arrived.clone();
+        let root_copy = root.clone();
+        let ctx = OpContext {
+            progress: Some(Arc::new({
+                let mutated = mutated.clone();
+                move |progress| {
+                    if progress.operation == "Empty Trash" && !mutated.swap(true, Ordering::Relaxed)
+                    {
+                        fs::rename(&second_path, &displaced).unwrap();
+                        fs::write(&second_path, "replacement").unwrap();
+                        fs::write(&arrived_path, "new arrival").unwrap();
+                        add_info(&root_copy, "c");
+                    }
+                }
+            })),
+            ..Default::default()
+        };
+
+        let report = empty_in(&roots, &ctx);
+        assert!(mutated.load(Ordering::Relaxed));
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.items, 1);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, second);
+        assert!(report.failed[0].1.contains(crate::operations::CHANGED));
+        assert!(!first.exists());
+        assert!(!root.join("info/a.trashinfo").exists());
+        assert_eq!(fs::read(&second).unwrap(), b"replacement");
+        assert!(root.join("info/b.trashinfo").exists());
+        assert_eq!(fs::read(&arrived).unwrap(), b"new arrival");
+        assert!(root.join("info/c.trashinfo").exists());
+        assert!(root.join("directorysizes").exists());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn cancelling_inside_a_trashed_folder_preserves_the_rest_for_retry() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let (_dir, root, roots) = fixture();
+        let folder = root.join("files/tree");
+        fs::create_dir(&folder).unwrap();
+        add_info(&root, "tree");
+        for n in 0..REMOVALS_PER_REPORT * 4 {
+            fs::write(folder.join(n.to_string()), "content").unwrap();
+        }
+        let mut ctx = OpContext::default();
+        let cancel = ctx.cancel.clone();
+        ctx.progress = Some(Arc::new(move |progress| {
+            if progress.done_items >= REMOVALS_PER_REPORT {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }));
+        let report = empty_in(&roots, &ctx);
+        assert!(report.cancelled && report.failed.is_empty());
+        assert_eq!(
+            fs::read_dir(&folder).unwrap().count() as u64,
+            REMOVALS_PER_REPORT * 3
+        );
+        assert!(root.join("info/tree.trashinfo").exists());
+        let retry = empty_in(&roots, &OpContext::default());
+        assert!(retry.ok());
+        assert!(!folder.exists());
+        assert!(!root.join("info/tree.trashinfo").exists());
+    }
+
+    #[test]
+    fn empty_in_reports_suspended_instead_of_cancelled() {
+        let (_dir, root, roots) = fixture();
+        let item = root.join("files/a");
+        fs::write(&item, "one").unwrap();
+        add_info(&root, "a");
+        let ctx = OpContext::default();
+        ctx.suspended
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let report = empty_in(&roots, &ctx);
+        assert!(report.suspended);
+        assert!(!report.cancelled);
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.items, 0);
+        assert!(report.failed.is_empty());
+        assert!(item.exists());
+        assert!(root.join("info/a.trashinfo").exists());
+    }
+
+    #[test]
+    fn remove_in_rejects_missing_or_replaced_confirmed_targets_without_chmod() {
+        use rustix::fs::{Mode, OFlags, openat};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, root, _roots) = fixture();
+        let files_fd = openat(
+            rustix::fs::CWD,
+            root.join("files"),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let ctx = OpContext::default();
+
+        let missing = root.join("files/vanished");
+        fs::write(&missing, "x").unwrap();
+        let missing_target = DeleteTarget::local(missing.clone()).unwrap();
+        fs::remove_file(&missing).unwrap();
+        let mut sweep = Sweep::new(&ctx, "Delete", std::iter::once(missing.as_path())).forced();
+        let err = remove_in(
+            &files_fd,
+            OsStr::new("vanished"),
+            &missing,
+            &[],
+            &mut sweep,
+            Some(&missing_target),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        let locked = root.join("files/locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let locked_target = DeleteTarget::local(locked.clone()).unwrap();
+        let orig_locked = root.join("files/orig-locked");
+        fs::rename(&locked, &orig_locked).unwrap();
+        let replacement = root.join("files/locked");
+        let victim = dir.path().join("victim");
+        fs::create_dir(&victim).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o555)).unwrap();
+        std::os::unix::fs::symlink(&victim, &replacement).unwrap();
+        let mut sweep = Sweep::new(&ctx, "Delete", std::iter::once(locked.as_path())).forced();
+        let err = remove_in(
+            &files_fd,
+            OsStr::new("locked"),
+            &locked,
+            &[],
+            &mut sweep,
+            Some(&locked_target),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(crate::operations::CHANGED),
+            "{err}"
+        );
+        assert!(replacement.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(
+            victim.symlink_metadata().unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        fs::remove_file(&replacement).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o555)).unwrap();
+        let err = remove_in(
+            &files_fd,
+            OsStr::new("locked"),
+            &locked,
+            &[],
+            &mut sweep,
+            Some(&locked_target),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(crate::operations::CHANGED),
+            "{err}"
+        );
+        assert_eq!(
+            replacement.symlink_metadata().unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&orig_locked, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn move_restored_rejects_a_target_replaced_before_rename() {
+        let (dir, root, _roots) = fixture();
+        let orig = dir.path().join("note.txt");
+        fs::write(&orig, "original").unwrap();
+        let item = trash_one_at(&orig, &root).unwrap();
+        let stale = DeleteTarget::local(item.trashed_path.clone()).unwrap();
+        fs::rename(&item.trashed_path, dir.path().join("saved")).unwrap();
+        fs::write(&item.trashed_path, "impostor").unwrap();
+        let err = move_restored(
+            &item.trashed_path,
+            &orig,
+            None,
+            Some(&stale),
+            &|_| Ok(()),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(crate::operations::CHANGED),
+            "{err}"
+        );
+        assert!(!orig.exists());
+        assert_eq!(fs::read(&item.trashed_path).unwrap(), b"impostor");
+    }
+
+    #[test]
+    fn restore_items_rejects_a_replaced_file_even_with_the_same_original_path() {
+        let (dir, root, _roots) = fixture();
+        let orig = dir.path().join("note.txt");
+        fs::write(&orig, "original").unwrap();
+        let item = trash_one_at(&orig, &root).unwrap();
+        fs::rename(&item.trashed_path, dir.path().join("saved")).unwrap();
+        fs::write(&item.trashed_path, "impostor").unwrap();
+        let report = restore_items(std::slice::from_ref(&item), &OpContext::default());
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.items, 0);
+        assert!(report.restored.is_empty());
+        assert!(report.moved.is_empty());
+        assert!(report.created.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, item.trashed_path);
+        assert!(report.failed[0].1.contains("another item"));
+        assert!(!orig.exists());
+        assert_eq!(fs::read(&item.trashed_path).unwrap(), b"impostor");
+    }
+
+    #[test]
+    fn resumed_delete_checked_rejects_replacement_and_cleans_only_missing() {
+        let (dir, root, roots) = fixture();
+        let missing = root.join("files/missing");
+        let replaced = root.join("files/replaced");
+        fs::write(&missing, "one").unwrap();
+        fs::write(&replaced, "two").unwrap();
+        add_info(&root, "missing");
+        add_info(&root, "replaced");
+        let targets = vec![
+            DeleteTarget::local(missing.clone()).unwrap(),
+            DeleteTarget::local(replaced.clone()).unwrap(),
+        ];
+        fs::remove_file(&missing).unwrap();
+        fs::rename(&replaced, dir.path().join("displaced")).unwrap();
+        fs::write(&replaced, "new arrival").unwrap();
+        let report = delete_checked(
+            &roots,
+            targets.iter().map(|t| (&t.path, Some(t))),
+            &OpContext::default(),
+            true,
+        );
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.items, 1);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, replaced);
+        assert!(report.failed[0].1.contains(crate::operations::CHANGED));
+        assert!(!root.join("info/missing.trashinfo").exists());
+        assert_eq!(fs::read(&replaced).unwrap(), b"new arrival");
+        assert!(root.join("info/replaced.trashinfo").exists());
     }
 }

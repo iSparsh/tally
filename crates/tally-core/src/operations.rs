@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+pub(crate) use target::CHANGED;
 pub use target::DeleteTarget;
 
 use anyhow::{Context, Result, bail};
@@ -637,6 +638,10 @@ impl CopyRecord {
                 && meta.ino() == witness.inode
                 && node_kind(&meta) == witness.kind
         })
+    }
+
+    pub(crate) fn has_witness(&self) -> bool {
+        self.witness.is_some()
     }
 
     fn same_file(&self, other: &Self) -> bool {
@@ -2938,9 +2943,9 @@ fn delete_each<'a>(
         }
         let file = gio_file(path);
         let removed = if !needs_gio(path) {
-            trash::sweep_tree(path, &mut sweep).map_err(Into::into)
+            trash::sweep_tree(path, target, &mut sweep).map_err(Into::into)
         } else if file.is_native() {
-            trash::sweep_tree(&gio_path(&file), &mut sweep).map_err(Into::into)
+            trash::sweep_tree(&gio_path(&file), None, &mut sweep).map_err(Into::into)
         } else {
             ctx.cancellable(|cancel| sweep_remote(&file, 0, cancel, &mut sweep))
         };
