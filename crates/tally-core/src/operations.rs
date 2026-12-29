@@ -3,7 +3,7 @@ pub(crate) mod draft;
 mod flush;
 mod target;
 pub use access::{Access, AccessChange, SET_OWNER, SET_PERMISSIONS, set_owner, set_permissions};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read, Seek};
 use std::os::unix::ffi::OsStrExt;
@@ -3155,13 +3155,22 @@ fn trash_restored_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
     report
 }
 
-fn refreshed_copy(record: CopyRecord, report: &OpReport) -> CopyRecord {
-    report
-        .receipts
-        .iter()
-        .find(|fresh| fresh.source == record.source && fresh.destination == record.destination)
-        .cloned()
-        .unwrap_or_else(|| CopyRecord::unverified(record.source, record.destination))
+fn refreshed_copies(copies: Vec<CopyRecord>, report: &OpReport) -> Vec<CopyRecord> {
+    let mut fresh = HashMap::new();
+    for record in &report.receipts {
+        fresh
+            .entry((&record.source, &record.destination))
+            .or_insert(record);
+    }
+    copies
+        .into_iter()
+        .map(|record| {
+            fresh
+                .get(&(&record.source, &record.destination))
+                .map(|&found| found.clone())
+                .unwrap_or_else(|| CopyRecord::unverified(record.source, record.destination))
+        })
+        .collect()
 }
 
 fn make_each<'a>(
@@ -3230,33 +3239,54 @@ impl HistoryAction {
             (Self::Trash { items: old }, Self::Trash { items: new }) if !undo => (old, new),
             _ => return,
         };
-        for new in new {
-            let Some(old) = old
-                .iter()
-                .find(|old| old.original_path == new.original_path)
-            else {
+        let mut originals = HashMap::new();
+        for old in old {
+            originals.entry(&old.original_path).or_insert(old);
+        }
+        let changes: Vec<_> = new
+            .iter()
+            .filter_map(|new| Some((*originals.get(&new.original_path)?, new)))
+            .collect();
+        let mut slots: Vec<_> = waiting
+            .iter_mut()
+            .rev()
+            .filter_map(|action| match action {
+                Self::Trash { items } if undo => Some(items),
+                Self::Restore { items } if !undo => Some(items),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let mut held: HashMap<&Path, BTreeSet<usize>> = changes
+            .iter()
+            .map(|(old, _)| (old.trashed_path.as_path(), BTreeSet::new()))
+            .collect();
+        for (slot, item) in slots.iter().enumerate() {
+            if let Some(at) = held.get_mut(item.trashed_path.as_path()) {
+                at.insert(slot);
+            }
+        }
+        for (old, new) in changes {
+            let Some(at) = held.get_mut(old.trashed_path.as_path()) else {
                 continue;
             };
-            let next = waiting
-                .iter_mut()
-                .rev()
-                .filter_map(|action| match action {
-                    Self::Trash { items } if undo => Some(items),
-                    Self::Restore { items } if !undo => Some(items),
-                    _ => None,
-                })
-                .flatten()
-                .find(|item| {
-                    let same = match (&item.receipt, &old.receipt) {
+            let found =
+                at.iter()
+                    .copied()
+                    .find(|&slot| match (&slots[slot].receipt, &old.receipt) {
                         (Some(a), Some(b)) => a.same_file(b),
                         _ => true,
-                    };
-                    same && item.trashed_path == old.trashed_path
-                });
-            if let Some(next) = next {
-                next.trashed_path.clone_from(&new.trashed_path);
-                next.info_path.clone_from(&new.info_path);
-                next.receipt.clone_from(&new.receipt);
+                    });
+            let Some(slot) = found else {
+                continue;
+            };
+            at.remove(&slot);
+            let next = &mut slots[slot];
+            next.trashed_path.clone_from(&new.trashed_path);
+            next.info_path.clone_from(&new.info_path);
+            next.receipt.clone_from(&new.receipt);
+            if let Some(at) = held.get_mut(new.trashed_path.as_path()) {
+                at.insert(slot);
             }
         }
     }
@@ -3288,6 +3318,10 @@ impl HistoryAction {
                 .iter()
                 .map(|restored| (&restored.original, &restored.target))
                 .collect();
+            let mut receipts = HashMap::new();
+            for record in &report.receipts {
+                receipts.entry(&record.destination).or_insert(record);
+            }
             let mut done = Vec::new();
             let mut pending = Vec::new();
             for mut item in items.drain(..) {
@@ -3297,11 +3331,7 @@ impl HistoryAction {
                     .or_else(|| restored_by_original.get(&item.original_path).copied());
                 match target {
                     Some(target) => {
-                        item.receipt = report
-                            .receipts
-                            .iter()
-                            .find(|record| &record.destination == target)
-                            .cloned();
+                        item.receipt = receipts.get(target).map(|&record| record.clone());
                         item.original_path.clone_from(target);
                         done.push(item);
                     }
@@ -3316,10 +3346,7 @@ impl HistoryAction {
                     let copies = if undo {
                         copies
                     } else {
-                        copies
-                            .into_iter()
-                            .map(|record| refreshed_copy(record, report))
-                            .collect()
+                        refreshed_copies(copies, report)
                     };
                     return (Some(Self::Copy { copies }), None);
                 }
@@ -3331,16 +3358,11 @@ impl HistoryAction {
                 let (done, pending): (Vec<_>, Vec<_>) = copies
                     .into_iter()
                     .partition(|record| completed.contains(&(&record.source, &record.destination)));
-                let done = done
-                    .into_iter()
-                    .map(|record| {
-                        if undo {
-                            record
-                        } else {
-                            refreshed_copy(record, report)
-                        }
-                    })
-                    .collect::<Vec<_>>();
+                let done = if undo {
+                    done
+                } else {
+                    refreshed_copies(done, report)
+                };
                 let wrap =
                     |copies: Vec<CopyRecord>| (!copies.is_empty()).then_some(Self::Copy { copies });
                 return (wrap(done), wrap(pending));

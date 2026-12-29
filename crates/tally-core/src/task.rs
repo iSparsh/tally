@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -450,13 +450,15 @@ impl Task {
                 items: report.trashed.clone(),
             }),
             Self::Restore { items } => {
+                let mut held = HashMap::new();
+                for item in items {
+                    held.entry(&item.target.path).or_insert(item);
+                }
                 let restored: Vec<TrashItem> = report
                     .receipts
                     .iter()
                     .filter_map(|receipt| {
-                        items
-                            .iter()
-                            .find(|item| item.target.path == receipt.source)
+                        held.get(&receipt.source)
                             .and_then(|item| trash::restored_item(item, receipt))
                     })
                     .collect();
