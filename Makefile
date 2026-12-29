@@ -18,20 +18,23 @@ EXEC_SED_Q := $(subst ','\'',$(EXEC_SED))
 DESKTOP_EXEC_SED_Q := $(subst ','\'',$(DESKTOP_EXEC_SED))
 TRYEXEC_SED_Q := $(subst ','\'',$(TRYEXEC_SED))
 
-.PHONY: all build check test fmt install uninstall clean
+.PHONY: all build dev check test fmt install uninstall clean
 
 all: build
 
 build:
-	cargo build --release --locked
+	cargo build --release --locked -p tally
+
+dev:
+	cargo build --locked --profile test --workspace --bin tally
 
 check:
-	cargo fmt --all -- --check
-	cargo check --workspace
-	cargo test --workspace
+	cargo fmt --all --check
+	cargo clippy --workspace --locked --all-targets -- -D warnings
+	$(MAKE) test
 
 test:
-	cargo test --workspace
+	cargo test --workspace --locked --no-fail-fast
 
 fmt:
 	cargo fmt --all
