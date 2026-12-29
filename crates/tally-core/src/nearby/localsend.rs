@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use ring::digest::{self, SHA256};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
+use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, bind, socket_with, sockopt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -34,6 +37,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const IDLE_POLL_SLICE: Duration = Duration::from_secs(1);
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OFFER_FILES: usize = 1000;
 const MAX_PEERS: usize = 128;
@@ -299,6 +304,17 @@ enum Transport {
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
+impl Transport {
+    fn set_timeouts(&self, timeout: Duration) {
+        let sock = match self {
+            Self::Plain(s) => s,
+            Self::Tls(tls) => &tls.sock,
+        };
+        let _ = sock.set_read_timeout(Some(timeout));
+        let _ = sock.set_write_timeout(Some(timeout));
+    }
+}
+
 impl Read for Transport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -378,6 +394,7 @@ fn connect_peer_with_cert(
         .map_err(|e| LocalSendError::Message(format!("Could not reach {}: {e}", peer.alias)))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_nodelay(true);
     match peer.protocol {
         Protocol::Http => Ok((Transport::Plain(stream), None)),
         Protocol::Https => {
@@ -802,13 +819,14 @@ pub fn send_files(
     }
     let host = SocketAddr::new(peer.address, peer.port).to_string();
     let mut transport = connect_peer(peer, APPROVAL_TIMEOUT)?;
-    http::write_request_bytes(
+    http::write_request_bytes_with_connection(
         &mut transport,
         "POST",
         &target,
         &host,
         Some("application/json"),
         &req_bytes,
+        true,
     )
     .map_err(|e| LocalSendError::Message(format!("Could not contact {}: {e}", peer.alias)))?;
 
@@ -847,15 +865,20 @@ pub fn send_files(
         LocalSendError::Message(format!("Invalid response from {}: {e}", peer.alias))
     })?;
 
+    let mut conn =
+        (head.keep_alive && (head.content_length.is_some() || head.chunked)).then_some(reader);
+
     let mut done_bytes = 0u64;
     let mut done_items = 0u64;
+    let last_index = items.len().saturating_sub(1);
 
-    for item in items {
+    for (index, item) in items.into_iter().enumerate() {
         let Some(token) = prepared.files.get(&item.id) else {
             done_items = done_items.saturating_add(1);
             continue;
         };
         if cancel.load(Ordering::Acquire) {
+            drop(conn);
             send_cancel(peer, &prepared.session_id);
             return Err(LocalSendError::Cancelled);
         }
@@ -867,65 +890,107 @@ pub fn send_files(
             current: item.relative_name.clone(),
             phase: "Sending".into(),
         });
-        let mut file = File::open(&item.source).map_err(|e| {
-            LocalSendError::Message(format!("Could not open {}: {e}", item.relative_name))
-        })?;
         let upload_target = format!(
             "/api/localsend/v2/upload?sessionId={}&fileId={}&token={}",
             http::encode_query_value(&prepared.session_id),
             http::encode_query_value(&item.id),
             http::encode_query_value(token),
         );
-        let mut upload_stream = connect_peer(peer, TRANSFER_TIMEOUT)?;
+        let want_keep_alive = index < last_index;
         let base_bytes = done_bytes;
-        let write_res = http::write_request_stream(
-            &mut upload_stream,
-            &http::StreamRequest {
-                method: "POST",
-                target: &upload_target,
-                host: &host,
-                content_type: "application/octet-stream",
-                content_length: item.size,
-            },
-            &mut file,
-            cancel,
-            |sent| {
-                on_progress(&TransferProgress {
-                    done_bytes: base_bytes.saturating_add(sent),
-                    total_bytes,
-                    done_items,
-                    total_items,
-                    current: item.relative_name.clone(),
-                    phase: "Sending".into(),
-                });
-            },
-        );
-        if let Err(err) = write_res {
-            send_cancel(peer, &prepared.session_id);
-            if cancel.load(Ordering::Acquire) || err.kind() == io::ErrorKind::Interrupted {
-                return Err(LocalSendError::Cancelled);
-            }
-            return Err(LocalSendError::Message(format!(
-                "Could not upload {}: {err}",
-                item.relative_name
-            )));
-        }
-        let mut upload_reader = BufReader::new(upload_stream);
-        let upload_head = http::read_response_head(&mut upload_reader).map_err(|e| {
-            if cancel.load(Ordering::Acquire) {
-                LocalSendError::Cancelled
-            } else {
-                LocalSendError::Message(format!(
-                    "Upload of {} did not finish: {e}",
+        let mut attempt = 0u8;
+        let (mut upload_reader, upload_head) = loop {
+            let reused = conn.is_some();
+            let mut reader = match conn.take() {
+                Some(existing) => {
+                    existing.get_ref().set_timeouts(TRANSFER_TIMEOUT);
+                    existing
+                }
+                None => BufReader::new(connect_peer(peer, TRANSFER_TIMEOUT)?),
+            };
+            let mut file = File::open(&item.source).map_err(|e| {
+                LocalSendError::Message(format!("Could not open {}: {e}", item.relative_name))
+            })?;
+            let write_res = http::write_request_stream_with_connection(
+                reader.get_mut(),
+                &http::StreamRequest {
+                    method: "POST",
+                    target: &upload_target,
+                    host: &host,
+                    content_type: "application/octet-stream",
+                    content_length: item.size,
+                },
+                &mut file,
+                cancel,
+                want_keep_alive,
+                |sent| {
+                    on_progress(&TransferProgress {
+                        done_bytes: base_bytes.saturating_add(sent),
+                        total_bytes,
+                        done_items,
+                        total_items,
+                        current: item.relative_name.clone(),
+                        phase: "Sending".into(),
+                    });
+                },
+            );
+            if let Err(err) = write_res {
+                if reused
+                    && attempt == 0
+                    && !cancel.load(Ordering::Acquire)
+                    && is_dropped_connection(&err)
+                {
+                    attempt = 1;
+                    continue;
+                }
+                send_cancel(peer, &prepared.session_id);
+                if cancel.load(Ordering::Acquire) || err.kind() == io::ErrorKind::Interrupted {
+                    return Err(LocalSendError::Cancelled);
+                }
+                return Err(LocalSendError::Message(format!(
+                    "Could not upload {}: {err}",
                     item.relative_name
-                ))
+                )));
             }
-        })?;
+            match http::read_response_head(&mut reader) {
+                Ok(head) => break (reader, head),
+                Err(err) => {
+                    if reused
+                        && attempt == 0
+                        && !cancel.load(Ordering::Acquire)
+                        && is_dropped_connection(&err)
+                    {
+                        attempt = 1;
+                        continue;
+                    }
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(LocalSendError::Cancelled);
+                    }
+                    return Err(LocalSendError::Message(format!(
+                        "Upload of {} did not finish: {err}",
+                        item.relative_name
+                    )));
+                }
+            }
+        };
         if !(200..300).contains(&upload_head.status) {
             return Err(LocalSendError::Message(format!(
                 "{} rejected {} (status {}).",
                 peer.alias, item.relative_name, upload_head.status
             )));
+        }
+        let framed = upload_head.content_length.is_some() || upload_head.chunked;
+        let drained = !framed
+            || upload_head.content_length == Some(0)
+            || http::read_body_bytes(
+                &mut upload_reader,
+                upload_head.content_length,
+                upload_head.chunked,
+                MAX_JSON_BYTES,
+            )
+            .is_ok();
+        if want_keep_alive && upload_head.keep_alive && framed && drained {
+            conn = Some(upload_reader);
         }
         done_bytes = done_bytes.saturating_add(item.size);
         done_items = done_items.saturating_add(1);
@@ -940,6 +1005,16 @@ pub fn send_files(
     }
 
     Ok(done_bytes)
+}
+
+fn is_dropped_connection(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+    )
 }
 
 fn send_cancel(peer: &LocalSendPeer, session_id: &str) {
@@ -1057,11 +1132,26 @@ struct ReceiverShared {
     port: u16,
     identity: Identity,
     stop: AtomicBool,
+    stop_fd: OwnedFd,
     active_connections: AtomicUsize,
     session_idle_timeout: Duration,
     session: Mutex<Option<ActiveSession>>,
     pin_failures: Mutex<HashMap<IpAddr, u32>>,
     events: Sender<ReceiverEvent>,
+}
+
+impl ReceiverShared {
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = rustix::io::write(&self.stop_fd, &1u64.to_ne_bytes());
+    }
+}
+
+fn to_timespec(duration: Duration) -> Timespec {
+    Timespec {
+        tv_sec: duration.as_secs() as i64,
+        tv_nsec: duration.subsec_nanos() as i64,
+    }
 }
 
 struct ConnectionGuard {
@@ -1150,6 +1240,9 @@ impl LocalSendReceiver {
             .set_nonblocking(true)
             .map_err(|e| LocalSendError::Message(format!("Receiver setup error: {e}")))?;
 
+        let stop_fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+            .map_err(|e| LocalSendError::Message(format!("Receiver setup error: {e}")))?;
+
         let (tx, rx) = unbounded();
         let fingerprint = identity.fingerprint.clone();
         let expires_at = Instant::now() + config.duration;
@@ -1161,6 +1254,7 @@ impl LocalSendReceiver {
             port,
             identity,
             stop: AtomicBool::new(false),
+            stop_fd,
             active_connections: AtomicUsize::new(0),
             session_idle_timeout: config.session_idle_timeout,
             session: Mutex::new(None),
@@ -1172,7 +1266,7 @@ impl LocalSendReceiver {
         let accept_shared = shared.clone();
         threads.push(std::thread::spawn(move || {
             let reason = run_accept_loop(listener, accept_shared.clone(), expires_at);
-            accept_shared.stop.store(true, Ordering::Release);
+            accept_shared.signal_stop();
             let _ = accept_shared.events.send(ReceiverEvent::Stopped { reason });
         }));
 
@@ -1203,7 +1297,7 @@ impl LocalSendReceiver {
     }
 
     pub fn stop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        self.shared.signal_stop();
         if let Ok(guard) = self.shared.session.lock()
             && let Some(session) = guard.as_ref()
         {
@@ -1253,41 +1347,68 @@ fn run_accept_loop(
     while !shared.stop.load(Ordering::Acquire) {
         let now = Instant::now();
         expire_stale_session(&shared, now);
-        if now >= expires_at {
-            let idle = shared
-                .session
-                .lock()
-                .map(|guard| guard.is_none())
-                .unwrap_or(true);
-            if idle {
-                return StopReason::Expired;
-            }
+        let has_session = shared
+            .session
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        if now >= expires_at && !has_session {
+            return StopReason::Expired;
         }
-        match listener.accept() {
-            Ok((stream, from)) => {
-                let slot_acquired = shared
-                    .active_connections
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                        (n < MAX_ACTIVE_CONNECTIONS).then_some(n + 1)
-                    })
-                    .is_ok();
-                if !slot_acquired {
-                    drop(stream);
-                    continue;
+        let timeout = if has_session {
+            IDLE_POLL_SLICE
+        } else {
+            expires_at.saturating_duration_since(now)
+        };
+        let ts = to_timespec(timeout);
+        let mut fds = [
+            PollFd::new(&listener, PollFlags::IN),
+            PollFd::new(&shared.stop_fd, PollFlags::IN),
+        ];
+        match poll(&mut fds, Some(&ts)) {
+            Ok(0) => continue,
+            Ok(_) => {
+                if !fds[1].revents().is_empty() || shared.stop.load(Ordering::Acquire) {
+                    return StopReason::Manual;
                 }
-                let worker = shared.clone();
-                std::thread::spawn(move || {
-                    let _guard = ConnectionGuard {
-                        shared: worker.clone(),
-                    };
-                    handle_receiver_connection(stream, from.ip(), worker);
-                });
+                if fds[0]
+                    .revents()
+                    .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                {
+                    return StopReason::Error("Receiver socket closed.".into());
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
+            Err(Errno::INTR) => continue,
             Err(e) => {
                 return StopReason::Error(format!("Receiver stopped: {e}"));
+            }
+        }
+        loop {
+            match listener.accept() {
+                Ok((stream, from)) => {
+                    let slot_acquired = shared
+                        .active_connections
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            (n < MAX_ACTIVE_CONNECTIONS).then_some(n + 1)
+                        })
+                        .is_ok();
+                    if !slot_acquired {
+                        drop(stream);
+                        continue;
+                    }
+                    let worker = shared.clone();
+                    std::thread::spawn(move || {
+                        let _guard = ConnectionGuard {
+                            shared: worker.clone(),
+                        };
+                        handle_receiver_connection(stream, from.ip(), worker);
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return StopReason::Error(format!("Receiver stopped: {e}"));
+                }
             }
         }
     }
@@ -1319,10 +1440,14 @@ fn run_multicast_loop(shared: Arc<ReceiverShared>, addr: Ipv4Addr, port: u16, ex
         .unwrap_or_else(Instant::now);
     let mut buf = [0u8; 4096];
 
-    while !shared.stop.load(Ordering::Acquire) && Instant::now() < expires_at {
-        if last_announce.elapsed() >= ANNOUNCE_INTERVAL {
+    while !shared.stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= expires_at {
+            break;
+        }
+        if now.saturating_duration_since(last_announce) >= ANNOUNCE_INTERVAL {
             let _ = udp.send_to(&payload, dest);
-            last_announce = Instant::now();
+            last_announce = now;
         }
         while let Ok((n, from)) = udp.recv_from(&mut buf) {
             if let Ok(msg) = serde_json::from_slice::<DeviceAnnouncement>(&buf[..n])
@@ -1353,7 +1478,28 @@ fn run_multicast_loop(shared: Arc<ReceiverShared>, addr: Ipv4Addr, port: u16, ex
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let now = Instant::now();
+        if now >= expires_at {
+            break;
+        }
+        let next_announce =
+            ANNOUNCE_INTERVAL.saturating_sub(now.saturating_duration_since(last_announce));
+        let remaining = expires_at.saturating_duration_since(now);
+        let ts = to_timespec(next_announce.min(remaining));
+        let mut fds = [
+            PollFd::new(&udp, PollFlags::IN),
+            PollFd::new(&shared.stop_fd, PollFlags::IN),
+        ];
+        match poll(&mut fds, Some(&ts)) {
+            Ok(0) => continue,
+            Ok(_) => {
+                if !fds[1].revents().is_empty() || shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+        }
     }
 }
 
@@ -1380,6 +1526,7 @@ fn handle_receiver_connection(stream: TcpStream, ip: IpAddr, shared: Arc<Receive
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(HEADER_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HEADER_TIMEOUT));
+    let _ = stream.set_nodelay(true);
     let transport = match shared.protocol {
         Protocol::Http => ServerTransport::Plain(stream),
         Protocol::Https => {
@@ -1390,53 +1537,77 @@ fn handle_receiver_connection(stream: TcpStream, ip: IpAddr, shared: Arc<Receive
         }
     };
     let mut reader = BufReader::new(transport);
-    let Ok(Some(req)) = http::read_request_head(&mut reader) else {
-        return;
-    };
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/localsend/v2/info") | ("POST", "/api/localsend/v2/register") => {
-            let _ = http::read_body_bytes(&mut reader, req.content_length, req.chunked, 64 * 1024);
-            let info = DeviceAnnouncement {
-                alias: shared.alias.clone(),
-                version: PROTOCOL_VERSION.into(),
-                device_model: Some("Linux".into()),
-                device_type: Some("desktop".into()),
-                fingerprint: shared.identity.fingerprint.clone(),
-                port: shared.port,
-                protocol: shared.protocol,
-                download: false,
-                announce: None,
-                announcement: None,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&info) {
-                let _ = http::write_json_response(reader.get_mut(), 200, &bytes);
-            }
+    loop {
+        if shared.stop.load(Ordering::Acquire) {
+            break;
         }
-        ("POST", "/api/localsend/v2/prepare-upload") => {
-            handle_prepare_upload(&mut reader, &req, ip, &shared);
-        }
-        ("POST", "/api/localsend/v2/upload") => {
-            handle_upload(&mut reader, &req, &shared);
-        }
-        ("POST", "/api/localsend/v2/cancel") => {
-            let _ = http::read_body_bytes(&mut reader, req.content_length, req.chunked, 4096);
-            if let Some(session_id) = req.query.get("sessionId")
-                && let Ok(mut guard) = shared.session.lock()
-                && guard.as_ref().is_some_and(|s| s.session_id == *session_id)
-            {
-                if let Some(session) = guard.take() {
-                    session.cancel.store(true, Ordering::Release);
-                }
-                let _ = shared.events.send(ReceiverEvent::Failed {
-                    session_id: session_id.clone(),
-                    reason: "The sender cancelled the transfer.".into(),
-                    cancelled: true,
+        reader.get_ref().set_timeouts(HEADER_TIMEOUT);
+        let Ok(Some(req)) = http::read_request_head(&mut reader) else {
+            break;
+        };
+        let keep_alive = match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/localsend/v2/info") | ("POST", "/api/localsend/v2/register") => {
+                let drained =
+                    http::read_body_bytes(&mut reader, req.content_length, req.chunked, 64 * 1024)
+                        .is_ok();
+                let info = DeviceAnnouncement {
+                    alias: shared.alias.clone(),
+                    version: PROTOCOL_VERSION.into(),
+                    device_model: Some("Linux".into()),
+                    device_type: Some("desktop".into()),
+                    fingerprint: shared.identity.fingerprint.clone(),
+                    port: shared.port,
+                    protocol: shared.protocol,
+                    download: false,
+                    announce: None,
+                    announcement: None,
+                };
+                let can_keep = drained && req.keep_alive;
+                let wrote = serde_json::to_vec(&info).ok().is_some_and(|bytes| {
+                    http::write_json_response_with_connection(
+                        reader.get_mut(),
+                        200,
+                        &bytes,
+                        can_keep,
+                    )
+                    .is_ok()
                 });
+                can_keep && wrote
             }
-            let _ = http::write_empty_response(reader.get_mut(), 200);
-        }
-        _ => {
-            let _ = http::write_empty_response(reader.get_mut(), 404);
+            ("POST", "/api/localsend/v2/prepare-upload") => {
+                handle_prepare_upload(&mut reader, &req, ip, &shared)
+            }
+            ("POST", "/api/localsend/v2/upload") => handle_upload(&mut reader, &req, &shared),
+            ("POST", "/api/localsend/v2/cancel") => {
+                let drained =
+                    http::read_body_bytes(&mut reader, req.content_length, req.chunked, 4096)
+                        .is_ok();
+                if let Some(session_id) = req.query.get("sessionId")
+                    && let Ok(mut guard) = shared.session.lock()
+                    && guard.as_ref().is_some_and(|s| s.session_id == *session_id)
+                {
+                    if let Some(session) = guard.take() {
+                        session.cancel.store(true, Ordering::Release);
+                    }
+                    let _ = shared.events.send(ReceiverEvent::Failed {
+                        session_id: session_id.clone(),
+                        reason: "The sender cancelled the transfer.".into(),
+                        cancelled: true,
+                    });
+                }
+                let can_keep = drained && req.keep_alive;
+                let wrote =
+                    http::write_empty_response_with_connection(reader.get_mut(), 200, can_keep)
+                        .is_ok();
+                can_keep && wrote
+            }
+            _ => {
+                let _ = http::write_empty_response(reader.get_mut(), 404);
+                false
+            }
+        };
+        if !keep_alive {
+            break;
         }
     }
 }
@@ -1446,11 +1617,11 @@ fn handle_prepare_upload(
     req: &http::RequestHead,
     ip: IpAddr,
     shared: &Arc<ReceiverShared>,
-) {
+) -> bool {
     let Ok(body) = http::read_body_bytes(reader, req.content_length, req.chunked, MAX_JSON_BYTES)
     else {
         let _ = http::write_empty_response(reader.get_mut(), 400);
-        return;
+        return false;
     };
     if let Some(expected_pin) = &shared.pin {
         let blocked = shared
@@ -1460,7 +1631,7 @@ fn handle_prepare_upload(
             .unwrap_or(false);
         if blocked {
             let _ = http::write_empty_response(reader.get_mut(), 429);
-            return;
+            return false;
         }
         let got_pin = req.query.get("pin").map(String::as_str).unwrap_or("");
         if !constant_time_eq(got_pin.as_bytes(), expected_pin.as_bytes()) {
@@ -1472,7 +1643,7 @@ fn handle_prepare_upload(
                 *count = count.saturating_add(1);
             }
             let _ = http::write_empty_response(reader.get_mut(), 401);
-            return;
+            return false;
         }
         if let Ok(mut guard) = shared.pin_failures.lock() {
             guard.remove(&ip);
@@ -1480,11 +1651,11 @@ fn handle_prepare_upload(
     }
     let Ok(prepare) = serde_json::from_slice::<PrepareUploadRequest>(&body) else {
         let _ = http::write_empty_response(reader.get_mut(), 400);
-        return;
+        return false;
     };
     if prepare.files.is_empty() || prepare.files.len() > MAX_OFFER_FILES {
         let _ = http::write_empty_response(reader.get_mut(), 400);
-        return;
+        return false;
     }
 
     let mut offer_files = Vec::with_capacity(prepare.files.len());
@@ -1495,7 +1666,7 @@ fn handle_prepare_upload(
     for (key, meta) in prepare.files {
         let Some(relative_path) = sanitize_relative_path(&meta.file_name) else {
             let _ = http::write_empty_response(reader.get_mut(), 400);
-            return;
+            return false;
         };
         let display_name = relative_path.to_string_lossy().into_owned();
         let file_id = if meta.id.is_empty() { key } else { meta.id };
@@ -1537,11 +1708,11 @@ fn handle_prepare_upload(
     {
         let Ok(mut guard) = shared.session.lock() else {
             let _ = http::write_empty_response(reader.get_mut(), 500);
-            return;
+            return false;
         };
         if guard.is_some() {
             let _ = http::write_empty_response(reader.get_mut(), 409);
-            return;
+            return false;
         }
         *guard = Some(ActiveSession {
             session_id: session_id.clone(),
@@ -1573,7 +1744,7 @@ fn handle_prepare_upload(
     if shared.events.send(ReceiverEvent::Offer(offer)).is_err() {
         clear_session(shared, &session_id);
         let _ = http::write_empty_response(reader.get_mut(), 403);
-        return;
+        return false;
     }
 
     let deadline = Instant::now() + APPROVAL_TIMEOUT;
@@ -1592,12 +1763,13 @@ fn handle_prepare_upload(
         OfferDecision::Decline => {
             clear_session(shared, &session_id);
             let _ = http::write_empty_response(reader.get_mut(), 403);
+            false
         }
         OfferDecision::Accept { dest_dir, cancel } => {
             let still_active = {
                 let Ok(mut guard) = shared.session.lock() else {
                     let _ = http::write_empty_response(reader.get_mut(), 500);
-                    return;
+                    return false;
                 };
                 if let Some(session) = guard.as_mut().filter(|s| s.session_id == session_id) {
                     session.dest_dir = dest_dir;
@@ -1611,15 +1783,22 @@ fn handle_prepare_upload(
             };
             if !still_active {
                 let _ = http::write_empty_response(reader.get_mut(), 403);
-                return;
+                return false;
             }
             let response = PrepareUploadResponse {
                 session_id,
                 files: response_tokens,
             };
-            if let Ok(bytes) = serde_json::to_vec(&response) {
-                let _ = http::write_json_response(reader.get_mut(), 200, &bytes);
-            }
+            let wrote = serde_json::to_vec(&response).ok().is_some_and(|bytes| {
+                http::write_json_response_with_connection(
+                    reader.get_mut(),
+                    200,
+                    &bytes,
+                    req.keep_alive,
+                )
+                .is_ok()
+            });
+            req.keep_alive && wrote
         }
     }
 }
@@ -1628,14 +1807,14 @@ fn handle_upload(
     reader: &mut BufReader<ServerTransport>,
     req: &http::RequestHead,
     shared: &Arc<ReceiverShared>,
-) {
+) -> bool {
     let (Some(session_id), Some(file_id), Some(token)) = (
         req.query.get("sessionId"),
         req.query.get("fileId"),
         req.query.get("token"),
     ) else {
         let _ = http::write_empty_response(reader.get_mut(), 400);
-        return;
+        return false;
     };
 
     let (
@@ -1651,14 +1830,14 @@ fn handle_upload(
     ) = {
         let Ok(mut guard) = shared.session.lock() else {
             let _ = http::write_empty_response(reader.get_mut(), 500);
-            return;
+            return false;
         };
         let Some(session) = guard
             .as_mut()
             .filter(|s| s.session_id == *session_id && !s.pending_approval)
         else {
             let _ = http::write_empty_response(reader.get_mut(), 403);
-            return;
+            return false;
         };
         if session.cancel.load(Ordering::Acquire) {
             drop(guard);
@@ -1669,15 +1848,15 @@ fn handle_upload(
                 cancelled: true,
             });
             let _ = http::write_empty_response(reader.get_mut(), 403);
-            return;
+            return false;
         }
         let Some(file) = session.files.get_mut(file_id) else {
             let _ = http::write_empty_response(reader.get_mut(), 403);
-            return;
+            return false;
         };
         if file.received || file.in_progress || file.token != *token {
             let _ = http::write_empty_response(reader.get_mut(), 403);
-            return;
+            return false;
         }
         file.in_progress = true;
         session.last_activity = Instant::now();
@@ -1706,10 +1885,11 @@ fn handle_upload(
             cancelled: false,
         });
         let _ = http::write_empty_response(reader.get_mut(), 422);
-        return;
+        return false;
     }
 
     let mut body_reader = http::BodyReader::new(reader, req.content_length, req.chunked);
+    let mut last_progress: Option<Instant> = None;
     let saved = write_stream_atomically(
         &dest_dir,
         &relative_path,
@@ -1717,17 +1897,24 @@ fn handle_upload(
         Some(expected_size),
         &session_cancel,
         |written| {
-            let _ = shared.events.send(ReceiverEvent::Progress {
-                session_id: session_id.clone(),
-                progress: TransferProgress {
-                    done_bytes: base_bytes.saturating_add(written),
-                    total_bytes,
-                    done_items,
-                    total_items,
-                    current: display_name.clone(),
-                    phase: "Receiving".into(),
-                },
-            });
+            let now = Instant::now();
+            let final_byte = written >= expected_size;
+            let due = last_progress
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= PROGRESS_INTERVAL);
+            if final_byte || due {
+                last_progress = Some(now);
+                let _ = shared.events.send(ReceiverEvent::Progress {
+                    session_id: session_id.clone(),
+                    progress: TransferProgress {
+                        done_bytes: base_bytes.saturating_add(written),
+                        total_bytes,
+                        done_items,
+                        total_items,
+                        current: display_name.clone(),
+                        phase: "Receiving".into(),
+                    },
+                });
+            }
         },
     );
 
@@ -1754,7 +1941,7 @@ fn handle_upload(
                 500
             };
             let _ = http::write_empty_response(reader.get_mut(), status);
-            return;
+            return false;
         }
     };
 
@@ -1767,13 +1954,13 @@ fn handle_upload(
             cancelled: false,
         });
         let _ = http::write_empty_response(reader.get_mut(), 422);
-        return;
+        return false;
     }
 
     let finished = {
         let Ok(mut guard) = shared.session.lock() else {
             let _ = http::write_empty_response(reader.get_mut(), 500);
-            return;
+            return false;
         };
         if let Some(session) = guard.as_mut().filter(|s| s.session_id == *session_id) {
             if let Some(file) = session.files.get_mut(file_id) {
@@ -1796,7 +1983,9 @@ fn handle_upload(
         }
     };
 
-    let _ = http::write_empty_response(reader.get_mut(), 200);
+    let framed = req.content_length.is_some() || req.chunked;
+    let can_keep = req.keep_alive && framed && finished.is_none();
+    let wrote = http::write_empty_response_with_connection(reader.get_mut(), 200, can_keep).is_ok();
     if let Some((sender_alias, saved_files)) = finished {
         let _ = shared.events.send(ReceiverEvent::Completed {
             session_id: session_id.clone(),
@@ -1804,6 +1993,7 @@ fn handle_upload(
             saved_files,
         });
     }
+    can_keep && wrote
 }
 
 fn clear_session(shared: &ReceiverShared, session_id: &str) {
@@ -2495,5 +2685,363 @@ mod tests {
         let with_wifi_v4 = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
                             wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n";
         assert!(route_table_has_lan(with_wifi_v4, lo_only_v6));
+    }
+
+    type ReceivedFiles = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    struct CustomHttpPeer {
+        port: u16,
+        connections: Arc<AtomicUsize>,
+        received: ReceivedFiles,
+        handle: std::thread::JoinHandle<()>,
+    }
+
+    fn run_custom_http_peer(force_close_header: bool) -> CustomHttpPeer {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let conn_count = connections.clone();
+        let received_out = received.clone();
+        let handle = std::thread::spawn(move || {
+            let mut uploaded_count = 0usize;
+            let mut file_names = HashMap::<String, String>::new();
+            while let Ok((stream, _)) = listener.accept() {
+                conn_count.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut reader = BufReader::new(stream);
+                while let Ok(Some(req)) = http::read_request_head(&mut reader) {
+                    if req.path == "/api/localsend/v2/prepare-upload" {
+                        let body = http::read_body_bytes(
+                            &mut reader,
+                            req.content_length,
+                            req.chunked,
+                            MAX_JSON_BYTES,
+                        )
+                        .unwrap();
+                        let prepare: PrepareUploadRequest = serde_json::from_slice(&body).unwrap();
+                        let mut tokens = BTreeMap::new();
+                        for (id, meta) in prepare.files {
+                            file_names.insert(id.clone(), meta.file_name);
+                            tokens.insert(id.clone(), format!("tok-{id}"));
+                        }
+                        let resp = serde_json::to_vec(&PrepareUploadResponse {
+                            session_id: "sess-1".into(),
+                            files: tokens,
+                        })
+                        .unwrap();
+                        let keep = !force_close_header && req.keep_alive;
+                        http::write_json_response_with_connection(
+                            reader.get_mut(),
+                            200,
+                            &resp,
+                            keep,
+                        )
+                        .unwrap();
+                        if !keep {
+                            break;
+                        }
+                    } else if req.path == "/api/localsend/v2/upload" {
+                        let body = http::read_body_bytes(
+                            &mut reader,
+                            req.content_length,
+                            req.chunked,
+                            MAX_JSON_BYTES,
+                        )
+                        .unwrap();
+                        let file_id = req.query.get("fileId").cloned().unwrap_or_default();
+                        let name = file_names.get(&file_id).cloned().unwrap_or(file_id);
+                        received_out.lock().unwrap().push((name, body));
+                        uploaded_count += 1;
+                        let keep = !force_close_header && req.keep_alive;
+                        let _ =
+                            http::write_empty_response_with_connection(reader.get_mut(), 200, keep);
+                        if !keep {
+                            break;
+                        }
+                    } else if req.path == "/api/localsend/v2/cancel" {
+                        let _ = http::read_body_bytes(
+                            &mut reader,
+                            req.content_length,
+                            req.chunked,
+                            4096,
+                        );
+                        let _ = http::write_empty_response(reader.get_mut(), 200);
+                        break;
+                    } else {
+                        let _ = http::write_empty_response(reader.get_mut(), 404);
+                        break;
+                    }
+                    if uploaded_count >= file_names.len() && !file_names.is_empty() {
+                        break;
+                    }
+                }
+                if uploaded_count >= file_names.len() && !file_names.is_empty() {
+                    break;
+                }
+            }
+        });
+        CustomHttpPeer {
+            port,
+            connections,
+            received,
+            handle,
+        }
+    }
+
+    #[test]
+    fn send_files_reconnects_when_peer_replies_connection_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for i in 0..4 {
+            let p = dir.path().join(format!("item_{i}.txt"));
+            std::fs::write(&p, format!("payload-{i}")).unwrap();
+            paths.push(p);
+        }
+        let server = run_custom_http_peer(true);
+        let peer = LocalSendPeer {
+            alias: "Legacy Peer".into(),
+            device_model: "Phone".into(),
+            device_type: "mobile".into(),
+            fingerprint: String::new(),
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: server.port,
+            protocol: Protocol::Http,
+        };
+        let cancel = AtomicBool::new(false);
+        let sent = send_files(&peer, "Sender", &paths, None, &cancel, |_| {}).unwrap();
+        server.handle.join().unwrap();
+        assert_eq!(sent, 4 * 9);
+        assert_eq!(server.connections.load(Ordering::Relaxed), 5);
+        assert_eq!(server.received.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn send_files_recovers_when_peer_drops_idle_keep_alive_connection_mid_batch() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_out = received.clone();
+        let server = std::thread::spawn(move || {
+            let mut file_names = HashMap::<String, String>::new();
+            let mut conn_idx = 0usize;
+            while let Ok((stream, _)) = listener.accept() {
+                conn_idx += 1;
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut reader = BufReader::new(stream);
+                while let Ok(Some(req)) = http::read_request_head(&mut reader) {
+                    if req.path == "/api/localsend/v2/prepare-upload" {
+                        let body = http::read_body_bytes(
+                            &mut reader,
+                            req.content_length,
+                            req.chunked,
+                            MAX_JSON_BYTES,
+                        )
+                        .unwrap();
+                        let prepare: PrepareUploadRequest = serde_json::from_slice(&body).unwrap();
+                        let mut tokens = BTreeMap::new();
+                        for (id, meta) in prepare.files {
+                            file_names.insert(id.clone(), meta.file_name);
+                            tokens.insert(id.clone(), format!("tok-{id}"));
+                        }
+                        let resp = serde_json::to_vec(&PrepareUploadResponse {
+                            session_id: "sess-drop".into(),
+                            files: tokens,
+                        })
+                        .unwrap();
+                        http::write_json_response_with_connection(
+                            reader.get_mut(),
+                            200,
+                            &resp,
+                            true,
+                        )
+                        .unwrap();
+                    } else if req.path == "/api/localsend/v2/upload" {
+                        if conn_idx == 1 && received_out.lock().unwrap().len() == 1 {
+                            drop(reader);
+                            break;
+                        }
+                        let _ = http::read_body_bytes(
+                            &mut reader,
+                            req.content_length,
+                            req.chunked,
+                            MAX_JSON_BYTES,
+                        )
+                        .unwrap();
+                        let file_id = req.query.get("fileId").cloned().unwrap_or_default();
+                        let name = file_names.get(&file_id).cloned().unwrap_or(file_id);
+                        received_out.lock().unwrap().push(name);
+                        let keep = req.keep_alive && received_out.lock().unwrap().len() < 3;
+                        let _ =
+                            http::write_empty_response_with_connection(reader.get_mut(), 200, keep);
+                        if !keep {
+                            break;
+                        }
+                    } else {
+                        let _ = http::write_empty_response(reader.get_mut(), 404);
+                        break;
+                    }
+                }
+                if received_out.lock().unwrap().len() >= 3 {
+                    break;
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for i in 0..3 {
+            let p = dir.path().join(format!("mid_{i}.txt"));
+            std::fs::write(&p, b"hello").unwrap();
+            paths.push(p);
+        }
+        let peer = LocalSendPeer {
+            alias: "Flaky Peer".into(),
+            device_model: "Phone".into(),
+            device_type: "mobile".into(),
+            fingerprint: String::new(),
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            protocol: Protocol::Http,
+        };
+        let cancel = AtomicBool::new(false);
+        let sent = send_files(&peer, "Sender", &paths, None, &cancel, |_| {}).unwrap();
+        server.join().unwrap();
+        assert_eq!(sent, 15);
+        assert_eq!(received.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn send_files_reuses_single_connection_when_peer_supports_keep_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for i in 0..5 {
+            let p = dir.path().join(format!("ka_{i}.txt"));
+            std::fs::write(&p, format!("chunk-{i}")).unwrap();
+            paths.push(p);
+        }
+        let server = run_custom_http_peer(false);
+        let peer = LocalSendPeer {
+            alias: "KeepAlive Peer".into(),
+            device_model: "Linux".into(),
+            device_type: "desktop".into(),
+            fingerprint: String::new(),
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: server.port,
+            protocol: Protocol::Http,
+        };
+        let cancel = AtomicBool::new(false);
+        let sent = send_files(&peer, "Sender", &paths, None, &cancel, |_| {}).unwrap();
+        server.handle.join().unwrap();
+        assert_eq!(sent, 5 * 7);
+        assert_eq!(server.connections.load(Ordering::Relaxed), 1);
+        assert_eq!(server.received.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn receiver_stop_wakes_immediately_and_progress_events_are_throttled() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("large.bin");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let size = 4 * 1024 * 1024usize;
+        std::fs::write(&src, vec![0x5Au8; size]).unwrap();
+
+        let mut rx = loopback_receiver(&dst, None, Protocol::Https);
+        let peer = peer_for(&rx);
+        let events = rx.events().clone();
+        let approve_dest = dst.clone();
+        let watcher = std::thread::spawn(move || {
+            let mut count = 0usize;
+            let mut saw_final = false;
+            for ev in events {
+                match ev {
+                    ReceiverEvent::Offer(offer) => {
+                        offer
+                            .decision
+                            .send(OfferDecision::Accept {
+                                dest_dir: approve_dest.clone(),
+                                cancel: Arc::new(AtomicBool::new(false)),
+                            })
+                            .unwrap();
+                    }
+                    ReceiverEvent::Progress { progress, .. } => {
+                        count += 1;
+                        if progress.done_bytes == size as u64 {
+                            saw_final = true;
+                        }
+                    }
+                    ReceiverEvent::Completed { .. } => break,
+                    _ => {}
+                }
+            }
+            (count, saw_final)
+        });
+
+        let cancel = AtomicBool::new(false);
+        send_files(&peer, "Sender", &[src], None, &cancel, |_| {}).unwrap();
+        let (count, saw_final) = watcher.join().unwrap();
+        assert!(saw_final);
+        assert!(
+            count <= 20,
+            "expected throttled progress events, got {count}"
+        );
+
+        let stop_started = Instant::now();
+        rx.stop();
+        assert!(
+            stop_started.elapsed() < Duration::from_millis(50),
+            "stop took {:?}",
+            stop_started.elapsed()
+        );
+    }
+
+    #[test]
+    fn connect_peer_times_out_when_peer_stalls_response() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stall_done = Arc::new(AtomicBool::new(false));
+        let flag = stall_done.clone();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                while !flag.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                drop(stream);
+            }
+        });
+        let peer = LocalSendPeer {
+            alias: "Slow Peer".into(),
+            device_model: "Linux".into(),
+            device_type: "desktop".into(),
+            fingerprint: String::new(),
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            protocol: Protocol::Http,
+        };
+        let mut transport = connect_peer(&peer, Duration::from_millis(40)).unwrap();
+        http::write_request_bytes(
+            &mut transport,
+            "GET",
+            "/api/localsend/v2/info",
+            &format!("127.0.0.1:{port}"),
+            None,
+            &[],
+        )
+        .unwrap();
+        let started = Instant::now();
+        let err = http::read_response_head(&mut BufReader::new(transport)).unwrap_err();
+        let elapsed = started.elapsed();
+        stall_done.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(matches!(
+            err.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        assert!(elapsed < Duration::from_millis(500));
     }
 }

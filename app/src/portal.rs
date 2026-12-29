@@ -18,6 +18,9 @@ use crate::services::PortalRequest;
 static ANSWERING: Mutex<Option<MainLoop>> = Mutex::new(None);
 static ANSWERER: Mutex<()> = Mutex::new(());
 const CLOSE_POLL: Duration = Duration::from_millis(500);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_RETRY_INITIAL: Duration = Duration::from_millis(2);
+const CONNECT_RETRY_MAX: Duration = Duration::from_millis(50);
 
 const FILE_MANAGER: &str = "org.freedesktop.FileManager1";
 const FILE_MANAGER_PATH: &str = "/org/freedesktop/FileManager1";
@@ -408,14 +411,24 @@ fn connect_or_launch() -> Result<UnixStream> {
     let exe = std::env::current_exe().context("locating Tally")?;
     let mut command = std::process::Command::new(exe);
     tally_core::process::spawn_detached(&mut command).context("starting Tally")?;
+    connect_with_retry(CONNECT_TIMEOUT, tally_core::ipc::connect)
+}
+
+fn connect_with_retry<T>(timeout: Duration, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(15) {
-        if let Ok(stream) = tally_core::ipc::connect() {
+    let mut delay = CONNECT_RETRY_INITIAL;
+    loop {
+        if let Ok(stream) = attempt() {
             return Ok(stream);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            bail!("Tally did not start");
+        }
+        let remaining = timeout.saturating_sub(elapsed);
+        std::thread::sleep(delay.min(remaining));
+        delay = (delay * 2).min(CONNECT_RETRY_MAX);
     }
-    bail!("Tally did not start")
 }
 
 fn export(
@@ -774,5 +787,30 @@ mod tests {
         .expect("newer chooser request");
         assert_eq!(wire.parent_window.as_deref(), Some("wayland:handle"));
         assert!(wire.modal);
+    }
+
+    #[test]
+    fn connect_with_retry_detects_readiness_quickly_and_respects_timeout() {
+        let mut attempts = 0u32;
+        let started = Instant::now();
+        let value = connect_with_retry(Duration::from_secs(1), || {
+            attempts += 1;
+            if attempts >= 3 {
+                Ok(42)
+            } else {
+                bail!("not ready")
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+        assert!(started.elapsed() < Duration::from_millis(40));
+
+        let timeout_started = Instant::now();
+        let err =
+            connect_with_retry::<()>(Duration::from_millis(30), || bail!("down")).unwrap_err();
+        assert!(err.to_string().contains("Tally did not start"));
+        assert!(timeout_started.elapsed() >= Duration::from_millis(30));
+        assert!(timeout_started.elapsed() < Duration::from_millis(120));
     }
 }

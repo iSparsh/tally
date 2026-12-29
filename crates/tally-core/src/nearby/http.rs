@@ -15,6 +15,7 @@ pub struct RequestHead {
     pub headers: HashMap<String, String>,
     pub content_length: Option<u64>,
     pub chunked: bool,
+    pub keep_alive: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -23,6 +24,7 @@ pub struct ResponseHead {
     pub headers: HashMap<String, String>,
     pub content_length: Option<u64>,
     pub chunked: bool,
+    pub keep_alive: bool,
 }
 
 pub fn read_request_head<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<RequestHead>> {
@@ -40,9 +42,11 @@ pub fn read_request_head<R: Read>(reader: &mut BufReader<R>) -> io::Result<Optio
     let target = parts
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP target"))?;
+    let version = parts.next().unwrap_or("");
     let (path, query) = split_target(target);
     let headers = read_headers(reader)?;
     let (content_length, chunked) = parse_framing_headers(&headers)?;
+    let keep_alive = connection_keep_alive(version, &headers);
     Ok(Some(RequestHead {
         method,
         path,
@@ -50,6 +54,7 @@ pub fn read_request_head<R: Read>(reader: &mut BufReader<R>) -> io::Result<Optio
         headers,
         content_length,
         chunked,
+        keep_alive,
     }))
 }
 
@@ -64,19 +69,44 @@ pub fn read_response_head<R: Read>(reader: &mut BufReader<R>) -> io::Result<Resp
     }
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed.split_whitespace();
-    let _version = parts.next();
+    let version = parts.next().unwrap_or("");
     let status = parts
         .next()
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status"))?;
     let headers = read_headers(reader)?;
     let (content_length, chunked) = parse_framing_headers(&headers)?;
+    let keep_alive = connection_keep_alive(version, &headers);
     Ok(ResponseHead {
         status,
         headers,
         content_length,
         chunked,
+        keep_alive,
     })
+}
+
+fn connection_keep_alive(version: &str, headers: &HashMap<String, String>) -> bool {
+    if let Some(value) = headers.get("connection") {
+        let mut saw_keep_alive = false;
+        for token in value.split(',') {
+            let token = token.trim();
+            if token.eq_ignore_ascii_case("close") {
+                return false;
+            }
+            if token.eq_ignore_ascii_case("keep-alive") {
+                saw_keep_alive = true;
+            }
+        }
+        if saw_keep_alive {
+            return true;
+        }
+    }
+    version.eq_ignore_ascii_case("HTTP/1.1")
+}
+
+fn connection_header(keep_alive: bool) -> &'static str {
+    if keep_alive { "keep-alive" } else { "close" }
 }
 
 fn parse_framing_headers(headers: &HashMap<String, String>) -> io::Result<(Option<u64>, bool)> {
@@ -265,9 +295,22 @@ pub fn write_request_bytes<W: Write>(
     content_type: Option<&str>,
     body: &[u8],
 ) -> io::Result<()> {
+    write_request_bytes_with_connection(writer, method, target, host, content_type, body, false)
+}
+
+pub fn write_request_bytes_with_connection<W: Write>(
+    writer: &mut W,
+    method: &str,
+    target: &str,
+    host: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+    keep_alive: bool,
+) -> io::Result<()> {
     write!(
         writer,
-        "{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: {}\r\nContent-Length: {}\r\n",
+        connection_header(keep_alive),
         body.len()
     )?;
     if let Some(ct) = content_type {
@@ -293,12 +336,28 @@ pub fn write_request_stream<W: Write, R: Read>(
     req: &StreamRequest<'_>,
     reader: &mut R,
     cancel: &AtomicBool,
+    on_bytes: impl FnMut(u64),
+) -> io::Result<()> {
+    write_request_stream_with_connection(writer, req, reader, cancel, false, on_bytes)
+}
+
+pub fn write_request_stream_with_connection<W: Write, R: Read>(
+    writer: &mut W,
+    req: &StreamRequest<'_>,
+    reader: &mut R,
+    cancel: &AtomicBool,
+    keep_alive: bool,
     mut on_bytes: impl FnMut(u64),
 ) -> io::Result<()> {
     write!(
         writer,
-        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
-        req.method, req.target, req.host, req.content_type, req.content_length,
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+        req.method,
+        req.target,
+        req.host,
+        connection_header(keep_alive),
+        req.content_type,
+        req.content_length,
     )?;
     let mut buf = vec![0u8; STREAM_BUF];
     let mut sent = 0u64;
@@ -326,10 +385,20 @@ pub fn write_request_stream<W: Write, R: Read>(
 }
 
 pub fn write_json_response<W: Write>(writer: &mut W, status: u16, body: &[u8]) -> io::Result<()> {
+    write_json_response_with_connection(writer, status, body, false)
+}
+
+pub fn write_json_response_with_connection<W: Write>(
+    writer: &mut W,
+    status: u16,
+    body: &[u8],
+    keep_alive: bool,
+) -> io::Result<()> {
     let reason = status_reason(status);
     let mut reply = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
+        body.len(),
+        connection_header(keep_alive)
     )
     .into_bytes();
     reply.extend_from_slice(body);
@@ -338,10 +407,19 @@ pub fn write_json_response<W: Write>(writer: &mut W, status: u16, body: &[u8]) -
 }
 
 pub fn write_empty_response<W: Write>(writer: &mut W, status: u16) -> io::Result<()> {
+    write_empty_response_with_connection(writer, status, false)
+}
+
+pub fn write_empty_response_with_connection<W: Write>(
+    writer: &mut W,
+    status: u16,
+    keep_alive: bool,
+) -> io::Result<()> {
     let reason = status_reason(status);
     write!(
         writer,
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: {}\r\n\r\n",
+        connection_header(keep_alive)
     )?;
     writer.flush()
 }
@@ -498,5 +576,27 @@ mod tests {
         flood.extend_from_slice(b"\r\n");
         let mut r4 = BufReader::new(&flood[..]);
         assert!(read_body_bytes(&mut r4, None, true, 1024).is_err());
+    }
+
+    #[test]
+    fn parses_keep_alive_semantics_for_http_1_0_and_1_1() {
+        let h11_default = b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n";
+        let req = read_request_head(&mut BufReader::new(&h11_default[..]))
+            .unwrap()
+            .unwrap();
+        assert!(req.keep_alive);
+
+        let h11_close =
+            b"HTTP/1.1 200 OK\r\nConnection: keep-alive, close\r\nContent-Length: 0\r\n\r\n";
+        let resp = read_response_head(&mut BufReader::new(&h11_close[..])).unwrap();
+        assert!(!resp.keep_alive);
+
+        let h10_default = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let resp10 = read_response_head(&mut BufReader::new(&h10_default[..])).unwrap();
+        assert!(!resp10.keep_alive);
+
+        let h10_ka = b"HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\nContent-Length: 0\r\n\r\n";
+        let resp10_ka = read_response_head(&mut BufReader::new(&h10_ka[..])).unwrap();
+        assert!(resp10_ka.keep_alive);
     }
 }

@@ -1,11 +1,15 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use serde::Deserialize;
 
 use crate::nearby::{TransferProgress, clean_display_text};
@@ -13,12 +17,41 @@ use crate::xdg::which;
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_DROPBOX_JSON_BYTES: u64 = 64 * 1024;
-const POLL_INTERVAL: Duration = Duration::from_millis(80);
+const POLL_MIN: Duration = Duration::from_millis(1);
+const POLL_MAX: Duration = Duration::from_millis(10);
 
 const REMOVE_RCLONE: &str = "RCLONE_";
 const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
 const FUSE_RCLONE: &str = "fuse.rclone";
 const SHARED_SETTINGS: [&str; 2] = ["RCLONE_CONFIG", "RCLONE_CACHE_DIR"];
+
+fn next_poll(current: Duration) -> Duration {
+    (current * 2).min(POLL_MAX)
+}
+
+fn to_timespec(duration: Duration) -> Timespec {
+    Timespec {
+        tv_sec: duration.as_secs() as i64,
+        tv_nsec: duration.subsec_nanos() as i64,
+    }
+}
+
+fn open_pidfd(child: &Child) -> Option<OwnedFd> {
+    pidfd_open(Pid::from_child(child), PidfdFlags::empty()).ok()
+}
+
+fn wait_child_step(pidfd: Option<&OwnedFd>, delay: &mut Duration) {
+    if let Some(fd) = pidfd {
+        let ts = to_timespec(POLL_MAX);
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        if !matches!(poll(&mut fds, Some(&ts)), Err(Errno::INTR)) {
+            return;
+        }
+        return;
+    }
+    std::thread::sleep(*delay);
+    *delay = next_poll(*delay);
+}
 
 pub(crate) fn clean_command(binary: &Path) -> Command {
     let mut command = Command::new(binary);
@@ -316,6 +349,8 @@ impl RcloneClient {
             .spawn()
             .map_err(|e| format!("Could not start rclone: {e}"))?;
         let errors = child.stderr.take().map(drain_rclone_stderr);
+        let pidfd = open_pidfd(&child);
+        let mut delay = POLL_MIN;
         let deadline = Instant::now() + SIGN_IN_WAIT;
         let failure = loop {
             if cancel.load(Ordering::Acquire) {
@@ -335,7 +370,7 @@ impl RcloneClient {
                         .filter(|line| !line.is_empty())
                         .unwrap_or_else(|| format!("Could not sign in to {base}."));
                 }
-                Ok(None) => std::thread::sleep(POLL_INTERVAL),
+                Ok(None) => wait_child_step(pidfd.as_ref(), &mut delay),
                 Err(e) => break format!("rclone failed: {e}"),
             }
         };
@@ -376,7 +411,7 @@ impl RcloneClient {
         let Some(out) = child.stdout.take() else {
             return Err("Could not read from rclone.".into());
         };
-        let done = AtomicBool::new(false);
+        let done = (Mutex::new(false), Condvar::new());
         let child = Mutex::new(child);
         let kill = || {
             if let Ok(mut child) = child.lock() {
@@ -385,12 +420,23 @@ impl RcloneClient {
         };
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                while !done.load(Ordering::Acquire) {
+                let (lock, wake) = &done;
+                let mut delay = POLL_MIN;
+                let mut guard = match lock.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                while !*guard {
                     if cancel.load(Ordering::Acquire) {
                         kill();
                         return;
                     }
-                    std::thread::sleep(POLL_INTERVAL);
+                    let (next_guard, _) = match wake.wait_timeout(guard, delay) {
+                        Ok(res) => res,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard = next_guard;
+                    delay = next_poll(delay);
                 }
             });
             for line in BufReader::new(out).lines().map_while(Result::ok) {
@@ -402,7 +448,13 @@ impl RcloneClient {
                     break;
                 }
             }
-            done.store(true, Ordering::Release);
+            let (lock, wake) = &done;
+            let mut guard = match lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = true;
+            wake.notify_all();
         });
         let ended = child
             .into_inner()
@@ -497,6 +549,8 @@ impl RcloneClient {
                 .spawn()
                 .map_err(|e| format!("Could not start rclone: {e}"))?;
             let stderr_slot = child.stderr.take().map(drain_rclone_stderr);
+            let pidfd = open_pidfd(&child);
+            let mut delay = POLL_MIN;
             loop {
                 if cancel.load(Ordering::Acquire) {
                     let _ = child.kill();
@@ -523,7 +577,7 @@ impl RcloneClient {
                         }
                         break;
                     }
-                    Ok(None) => std::thread::sleep(POLL_INTERVAL),
+                    Ok(None) => wait_child_step(pidfd.as_ref(), &mut delay),
                     Err(e) => return Err(format!("rclone failed: {e}")),
                 }
             }
@@ -776,5 +830,51 @@ mod tests {
             })
             .unwrap();
         assert!(cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fast_exit_and_fast_cancel_avoid_long_poll_stalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for i in 0..10 {
+            let p = dir.path().join(format!("fast_{i}.txt"));
+            fs::write(&p, b"ok").unwrap();
+            paths.push(p);
+        }
+        let fast_client = fake_rclone(dir.path(), "exit 0\n");
+        let cancel = AtomicBool::new(false);
+        let send_started = Instant::now();
+        let count = fast_client
+            .send_files("gdrive", &paths, &cancel, |_| {})
+            .unwrap();
+        let send_elapsed = send_started.elapsed();
+        assert_eq!(count, 10);
+        assert!(
+            send_elapsed < Duration::from_millis(400),
+            "10 fast uploads took {send_elapsed:?}"
+        );
+
+        let hang_dir = tempfile::tempdir().unwrap();
+        let hang_client = fake_rclone(
+            hang_dir.path(),
+            "echo '{\"Path\":\"a\",\"Name\":\"a\",\"Size\":1,\"IsDir\":false},'\nexec sleep 60\n",
+        );
+        let drive = MountedDrive {
+            address: "work:".into(),
+        };
+        let list_cancel = AtomicBool::new(false);
+        let mut triggered_at = None;
+        hang_client
+            .list_names(&drive, &list_cancel, |_| {
+                triggered_at = Some(Instant::now());
+                list_cancel.store(true, Ordering::Release);
+                true
+            })
+            .unwrap();
+        let cancel_elapsed = triggered_at.unwrap().elapsed();
+        assert!(
+            cancel_elapsed < Duration::from_millis(20),
+            "list_names cancel took {cancel_elapsed:?}"
+        );
     }
 }
