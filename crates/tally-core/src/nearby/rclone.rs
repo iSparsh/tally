@@ -578,7 +578,7 @@ fn drain_rclone_stderr(stderr: ChildStderr) -> (std::thread::JoinHandle<()>, Arc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::scripts::write_exec;
 
     #[test]
     fn parses_rclone_conf_without_spawning_and_reads_dropbox_info() {
@@ -641,12 +641,10 @@ mod tests {
 
         let log = dir.path().join("rclone.log");
         let fake_bin = dir.path().join("fake-rclone");
-        fs::write(
+        write_exec(
             &fake_bin,
-            format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", log.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", log.display()),
+        );
 
         let client = RcloneClient {
             binary: Some(fake_bin),
@@ -669,7 +667,7 @@ mod tests {
         fs::write(&f1, b"one").unwrap();
         fs::write(&f2, b"two").unwrap();
         let fake_bin = dir.path().join("fake-rclone-partial");
-        fs::write(
+        write_exec(
             &fake_bin,
             "#!/bin/sh\n\
              case \"$*\" in\n\
@@ -686,9 +684,7 @@ mod tests {
                  exit 0\n\
                  ;;\n\
              esac\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let client = RcloneClient {
             binary: Some(fake_bin),
@@ -705,8 +701,7 @@ mod tests {
 
     fn fake_rclone(dir: &Path, script: &str) -> RcloneClient {
         let binary = dir.join("rclone");
-        fs::write(&binary, format!("#!/bin/sh\n{script}")).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&binary, &format!("#!/bin/sh\n{script}"));
         RcloneClient {
             binary: Some(binary),
             config_path: Some(dir.join("rclone.conf")),

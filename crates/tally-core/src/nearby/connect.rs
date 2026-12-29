@@ -930,7 +930,7 @@ pub fn slug_for(prefix: &str, raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::scripts::write_exec;
 
     #[test]
     fn browser_and_windows_addresses_are_understood() {
@@ -1021,16 +1021,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mounts_root = dir.path().join("mounts");
         let fake_rclone = dir.path().join("fake-rclone");
-        fs::write(
+        write_exec(
             &fake_rclone,
             "#!/bin/sh\nfor mp; do :; done\nmkdir -p \"$mp\"\ntouch \"$mp/.mounted\"\nwhile [ -f \"$mp/.mounted\" ]; do sleep 0.05; done\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_rclone, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let fake_fail = dir.path().join("fake-fail");
-        fs::write(&fake_fail, "#!/bin/sh\necho 'auth expired' >&2\nexit 1\n").unwrap();
-        fs::set_permissions(&fake_fail, fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&fake_fail, "#!/bin/sh\necho 'auth expired' >&2\nexit 1\n");
 
         let mut mgr =
             ManagedMounts::with_hooks(mounts_root.clone(), ready_when_marker_exists, fake_unmount);
@@ -1077,7 +1074,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mounts_root = dir.path().join("mounts");
         let noisy = dir.path().join("noisy-rclone");
-        fs::write(
+        write_exec(
             &noisy,
             "#!/bin/sh\n\
              for mp; do :; done\n\
@@ -1090,9 +1087,7 @@ mod tests {
              done\n\
              touch \"$mp/.drained\"\n\
              while [ -f \"$mp/.mounted\" ]; do sleep 0.05; done\n",
-        )
-        .unwrap();
-        fs::set_permissions(&noisy, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let cancel = AtomicBool::new(false);
         let running = start_rclone_mount(
@@ -1112,8 +1107,7 @@ mod tests {
         finish_unmount_running(&mp, running, fake_unmount).unwrap();
 
         let slow = dir.path().join("slow-rclone");
-        fs::write(&slow, "#!/bin/sh\nexec sleep infinity\n").unwrap();
-        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&slow, "#!/bin/sh\nexec sleep infinity\n");
         let err = start_rclone_mount(
             &mounts_root,
             "slow",
@@ -1164,12 +1158,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mounts_root = dir.path().join("mounts");
         let fake_rclone = dir.path().join("fake-rclone");
-        fs::write(
+        write_exec(
             &fake_rclone,
             "#!/bin/sh\nfor mp; do :; done\nmkdir -p \"$mp\"\ntouch \"$mp/.mounted\"\nwhile [ -f \"$mp/.mounted\" ]; do sleep 0.05; done\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_rclone, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut mgr =
             ManagedMounts::with_hooks(mounts_root, ready_when_marker_exists, busy_unmount);

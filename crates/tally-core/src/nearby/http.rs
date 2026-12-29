@@ -327,14 +327,13 @@ pub fn write_request_stream<W: Write, R: Read>(
 
 pub fn write_json_response<W: Write>(writer: &mut W, status: u16, body: &[u8]) -> io::Result<()> {
     let reason = status_reason(status);
-    write!(
-        writer,
+    let mut reply = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    )?;
-    if !body.is_empty() {
-        writer.write_all(body)?;
-    }
+    )
+    .into_bytes();
+    reply.extend_from_slice(body);
+    writer.write_all(&reply)?;
     writer.flush()
 }
 

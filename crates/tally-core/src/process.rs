@@ -451,9 +451,7 @@ mod tests {
             ),
             ("words\n", "It isn’t a program this computer can run"),
         ] {
-            std::fs::write(&script, text).unwrap();
-            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-            std::fs::set_permissions(&script, mode).unwrap();
+            crate::scripts::write_exec(&script, text);
             assert_eq!(cause(&script), reason);
         }
         let missing = Path::new("no-such-program");

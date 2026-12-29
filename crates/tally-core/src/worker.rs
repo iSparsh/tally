@@ -469,7 +469,7 @@ pub fn serve(args: &[String], decode: Decoder) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::scripts::write_exec;
     use std::os::unix::process::CommandExt;
 
     fn png(dir: &Path, width: u32, height: u32) -> PathBuf {
@@ -531,8 +531,7 @@ mod tests {
     fn a_helper_that_crashes_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("helper");
-        std::fs::write(&helper, "#!/bin/sh\nkill -SEGV $$\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&helper, "#!/bin/sh\nkill -SEGV $$\n");
         let input = File::open(png(dir.path(), 4, 4)).unwrap();
         let error = run_program(&helper, Job::Image(64), input).unwrap_err();
         assert_eq!(error.to_string(), STOPPED);
@@ -542,8 +541,7 @@ mod tests {
     fn a_helper_that_reports_a_failure_passes_it_on() {
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("helper");
-        std::fs::write(&helper, "#!/bin/sh\nprintf 'bad\\033[2Jfile' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&helper, "#!/bin/sh\nprintf 'bad\\033[2Jfile' >&2\nexit 1\n");
         let input = File::open(png(dir.path(), 4, 4)).unwrap();
         let error = run_program(&helper, Job::Size, input).unwrap_err();
         assert_eq!(error.to_string(), "bad[2Jfile");
@@ -553,8 +551,7 @@ mod tests {
     fn helpers_do_not_inherit_the_working_directory() {
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("helper");
-        std::fs::write(&helper, "#!/bin/sh\npwd -P >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&helper, "#!/bin/sh\npwd -P >&2\nexit 1\n");
         let input = File::open(png(dir.path(), 4, 4)).unwrap();
         let error = run_program(&helper, Job::Size, input).unwrap_err();
         assert_eq!(error.to_string(), "/");

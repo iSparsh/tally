@@ -48,6 +48,9 @@ mod portal;
 mod preview;
 mod row_key;
 mod runtime;
+#[cfg(test)]
+#[path = "../../crates/tally-core/tests/scripts/mod.rs"]
+mod scripts;
 mod selection;
 mod services;
 mod settings;
