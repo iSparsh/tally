@@ -293,6 +293,10 @@ fn main() {
             }
         }
     }
+    if args.iter().any(|arg| arg == "--list") {
+        println!("handover: test");
+        return;
+    }
     for kind in [Kind::Copy, Kind::Move] {
         finishes_without_its_window(kind);
         keeps_a_question_for_the_next_window(kind);
