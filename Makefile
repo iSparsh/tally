@@ -28,6 +28,10 @@ build:
 dev:
 	cargo build --locked --profile test --workspace --bin tally
 
+.PHONY: seed
+seed:
+	tools/seed-target
+
 check:
 	cargo fmt --all --check
 	cargo clippy --workspace --locked --all-targets -- -D warnings
