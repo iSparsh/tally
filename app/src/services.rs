@@ -63,6 +63,9 @@ const SIZE_WORKERS: usize = 2;
 const PALETTE_INDEX_LIMIT: usize = 200;
 
 type MemberKey = (u64, PathBuf, Vec<String>, String);
+type ReaperWork = Box<dyn FnOnce() + Send + 'static>;
+
+static REAPER: OnceLock<Option<Sender<ReaperWork>>> = OnceLock::new();
 
 #[derive(Debug)]
 pub enum Event {
@@ -337,8 +340,35 @@ pub fn detached(work: impl FnOnce() + Send + 'static) {
     }
 }
 
+fn reaper() -> Option<&'static Sender<ReaperWork>> {
+    REAPER
+        .get_or_init(|| {
+            let (sender, receiver) = unbounded::<ReaperWork>();
+            match std::thread::Builder::new()
+                .name(BACKGROUND_THREAD.into())
+                .spawn(move || {
+                    while let Ok(work) = receiver.recv() {
+                        let _ = catch_unwind(AssertUnwindSafe(work));
+                    }
+                }) {
+                Ok(_) => Some(sender),
+                Err(error) => {
+                    tracing::error!("starting background work: {error}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 pub fn discard<T: Send + 'static>(value: T) {
-    detached(move || drop(value));
+    let work: ReaperWork = Box::new(move || drop(value));
+    let Some(sender) = reaper() else {
+        return;
+    };
+    if let Err(error) = sender.send(work) {
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(error.0)));
+    }
 }
 
 pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
@@ -506,7 +536,7 @@ pub struct HistoryStep {
     pub renames: Vec<(PathBuf, PathBuf)>,
 }
 
-type Picked = Vec<Vec<crate::selection::Selection>>;
+type Picked = Vec<Vec<(u64, crate::selection::Selection)>>;
 
 pub struct Registry {
     windows: Mutex<BTreeMap<u64, (WindowInfo, Picked)>>,
@@ -518,7 +548,11 @@ fn described((info, picked): &(WindowInfo, Picked)) -> WindowInfo {
     let mut info = info.clone();
     for (tab, picked) in info.definition.tabs.iter_mut().zip(picked) {
         for (pane, picked) in tab.panes.iter_mut().zip(picked) {
-            pane.selection = picked.iter().map(|p| p.display().to_string()).collect();
+            pane.selection = picked
+                .1
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
         }
     }
     info
@@ -549,13 +583,39 @@ impl Registry {
 
     #[cfg(test)]
     pub fn upsert(&self, info: WindowInfo) {
-        let _ = self.show(info, Vec::new());
+        let _ = self.show(info, &[]);
     }
 
-    pub fn show(&self, info: WindowInfo, picked: Picked) -> bool {
+    pub fn show(
+        &self,
+        info: WindowInfo,
+        picked: &[Vec<(u64, &crate::selection::Selection)>],
+    ) -> bool {
         let definition = info.definition.clone();
-        let previous = self.windows.lock().insert(info.id, (info, picked));
-        previous.is_none_or(|(info, _)| info.definition != definition)
+        let mut windows = self.windows.lock();
+        let previous = windows.remove(&info.id);
+        let changed = previous
+            .as_ref()
+            .is_none_or(|(previous, _)| previous.definition != definition);
+        let mut old_tabs = previous
+            .map(|(_, picked)| picked)
+            .unwrap_or_default()
+            .into_iter();
+        let mut stored = Vec::with_capacity(picked.len());
+        for tab in picked {
+            let mut old_panes = old_tabs.next().unwrap_or_default().into_iter();
+            let mut stored_tab = Vec::with_capacity(tab.len());
+            for &(revision, selection) in tab {
+                let kept = old_panes.next().and_then(|(old_revision, old_selection)| {
+                    (old_revision == revision).then_some(old_selection)
+                });
+                let selection = kept.unwrap_or_else(|| selection.clone());
+                stored_tab.push((revision, selection));
+            }
+            stored.push(stored_tab);
+        }
+        windows.insert(info.id, (info, stored));
+        changed
     }
 
     pub fn remove(&self, id: u64) {
@@ -3184,6 +3244,63 @@ mod tests {
         assert!(!links.is_open());
         assert!(links.claim(5, 50));
         assert!(links.is_open());
+    }
+
+    #[test]
+    fn rapid_discard_bursts_drop_every_value() {
+        struct Counted(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..2_000 {
+            discard(Counted(count.clone()));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count.load(Ordering::SeqCst) < 2_000 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2_000);
+    }
+
+    #[test]
+    fn registry_reuses_unchanged_selections_and_refreshes_changed_ones() {
+        let registry = Registry::new();
+        let selection = crate::selection::Selection::from_iter([PathBuf::from("/one")]);
+        let tab = tally_core::agent::TabDef {
+            panes: vec![tally_core::agent::PaneDef {
+                location: "/".into(),
+                ..Default::default()
+            }],
+            active_pane: 0,
+            split: None,
+        };
+        let info = WindowInfo {
+            id: 9,
+            title: String::new(),
+            definition: WindowDef {
+                tabs: vec![tab],
+                ..Default::default()
+            },
+            active_location: String::new(),
+            active_pane: String::new(),
+            focused: false,
+        };
+        let revision = selection.revision();
+        assert!(registry.show(info.clone(), &[vec![(revision, &selection)]]));
+        assert!(!registry.show(info.clone(), &[vec![(revision, &selection)]]));
+        assert_eq!(
+            registry.get(9).unwrap().definition.tabs[0].panes[0].selection,
+            vec!["/one"]
+        );
+        let changed = crate::selection::Selection::from_iter([PathBuf::from("/two")]);
+        assert!(!registry.show(info, &[vec![(changed.revision(), &changed)]]));
+        assert_eq!(
+            registry.get(9).unwrap().definition.tabs[0].panes[0].selection,
+            vec!["/two"]
+        );
     }
 
     #[test]

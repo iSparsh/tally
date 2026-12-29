@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
@@ -647,6 +648,14 @@ fn name_match(name: &str, query: &str) -> u8 {
     }
 }
 
+struct SortKeys {
+    score: u32,
+    grade: u8,
+    proximity: u8,
+    depth: usize,
+    path: PathBuf,
+}
+
 pub fn sort_files(files: &mut [FileEntry], query: &str, near: Option<&Path>) {
     let query = query.trim().trim_end_matches('/').to_lowercase();
     let structured = query.contains('/')
@@ -657,28 +666,60 @@ pub fn sort_files(files: &mut [FileEntry], query: &str, near: Option<&Path>) {
     let wanted = query.rsplit('/').next().unwrap_or_default();
     let home = Location::home();
     let home = home.native_path();
-    files.sort_by(|a, b| {
+    let keys: Vec<SortKeys> = files
+        .iter()
+        .map(|entry| {
+            let path = entry.path();
+            SortKeys {
+                score: entry.score(),
+                grade: if structured {
+                    0
+                } else {
+                    name_match(&entry.name, wanted)
+                },
+                proximity: if structured {
+                    0
+                } else {
+                    proximity(&path, near, home)
+                },
+                depth: if structured {
+                    0
+                } else {
+                    path.components().count()
+                },
+                path,
+            }
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (ka, kb) = (&keys[a], &keys[b]);
         if structured {
-            return b
-                .score()
-                .cmp(&a.score())
-                .then_with(|| tally_core::entry::natural_cmp(&a.name, &b.name))
-                .then_with(|| a.path().cmp(&b.path()));
+            return kb
+                .score
+                .cmp(&ka.score)
+                .then_with(|| tally_core::entry::natural_cmp(&files[a].name, &files[b].name))
+                .then_with(|| ka.path.cmp(&kb.path));
         }
-        let grade = name_match(&a.name, wanted);
-        grade
-            .cmp(&name_match(&b.name, wanted))
-            .then_with(|| b.score().cmp(&a.score()))
-            .then_with(|| proximity(&a.path(), near, home).cmp(&proximity(&b.path(), near, home)))
-            .then_with(|| {
-                a.path()
-                    .components()
-                    .count()
-                    .cmp(&b.path().components().count())
-            })
-            .then_with(|| tally_core::entry::natural_cmp(&a.name, &b.name))
-            .then_with(|| a.path().cmp(&b.path()))
+        ka.grade
+            .cmp(&kb.grade)
+            .then_with(|| kb.score.cmp(&ka.score))
+            .then_with(|| ka.proximity.cmp(&kb.proximity))
+            .then_with(|| ka.depth.cmp(&kb.depth))
+            .then_with(|| tally_core::entry::natural_cmp(&files[a].name, &files[b].name))
+            .then_with(|| ka.path.cmp(&kb.path))
     });
+    let mut position = vec![0usize; files.len()];
+    for (new_index, &old_index) in order.iter().enumerate() {
+        position[old_index] = new_index;
+    }
+    for index in 0..files.len() {
+        while position[index] != index {
+            let target = position[index];
+            files.swap(index, target);
+            position.swap(index, target);
+        }
+    }
 }
 
 pub fn merge_files(s: &mut Ui, entries: Vec<FileEntry>, near: Option<&Path>) {
@@ -697,18 +738,23 @@ pub fn merge_files(s: &mut Ui, entries: Vec<FileEntry>, near: Option<&Path>) {
                 .map(FileEntry::path)
         })
         .flatten();
+    let mut positions = HashMap::with_capacity(palette.files.len());
+    for (index, entry) in palette.files.iter().enumerate() {
+        positions.entry(entry.path()).or_insert(index);
+    }
     for entry in entries {
         let path = entry.path();
-        if let Some(existing) = palette.files.iter_mut().find(|item| item.path() == path) {
-            existing.set_score(entry.score());
+        if let Some(&index) = positions.get(&path) {
+            palette.files[index].set_score(entry.score());
         } else {
+            positions.insert(path, palette.files.len());
             palette.files.push(entry);
         }
     }
     sort_files(&mut palette.files, &palette.searched, near);
     palette.files.truncate(STREAM_LIMIT);
     if let Some(path) = pinned_path
-        && let Some(pos) = palette.files.iter().position(|item| item.path() == path)
+        && let Some(pos) = palette.files.iter().position(|item| item.is_at(&path))
     {
         palette.selected = commands_len + pos;
     }
@@ -1379,4 +1425,291 @@ fn shortcut_chips(k: &Kit, shortcut: &[String]) -> El {
             .iter()
             .map(|part| crate::keycaps::cap(k, part, crate::keycaps::KeySize::Small, false)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::tests::Fixture;
+
+    fn entry(path: PathBuf, score: u32) -> FileEntry {
+        let entry = FileEntry::from_path(path, false);
+        entry.set_score(score);
+        entry
+    }
+
+    fn reference_sort_files(files: &mut [FileEntry], query: &str, near: Option<&Path>) {
+        let query = query.trim().trim_end_matches('/').to_lowercase();
+        let structured = query.contains('/')
+            || query.contains(' ')
+            || query.contains(':')
+            || query.contains('*')
+            || query.contains('!');
+        let wanted = query.rsplit('/').next().unwrap_or_default();
+        let home = Location::home();
+        let home = home.native_path();
+        files.sort_by(|a, b| {
+            if structured {
+                return b
+                    .score()
+                    .cmp(&a.score())
+                    .then_with(|| tally_core::entry::natural_cmp(&a.name, &b.name))
+                    .then_with(|| a.path().cmp(&b.path()));
+            }
+            let grade = name_match(&a.name, wanted);
+            grade
+                .cmp(&name_match(&b.name, wanted))
+                .then_with(|| b.score().cmp(&a.score()))
+                .then_with(|| {
+                    proximity(&a.path(), near, home).cmp(&proximity(&b.path(), near, home))
+                })
+                .then_with(|| {
+                    a.path()
+                        .components()
+                        .count()
+                        .cmp(&b.path().components().count())
+                })
+                .then_with(|| tally_core::entry::natural_cmp(&a.name, &b.name))
+                .then_with(|| a.path().cmp(&b.path()))
+        });
+    }
+
+    fn reference_merge_files(
+        files: &mut Vec<FileEntry>,
+        entries: Vec<FileEntry>,
+        query: &str,
+        near: Option<&Path>,
+    ) {
+        for entry in entries {
+            let path = entry.path();
+            if let Some(existing) = files.iter_mut().find(|item| item.path() == path) {
+                existing.set_score(entry.score());
+            } else {
+                files.push(entry);
+            }
+        }
+        reference_sort_files(files, query, near);
+        files.truncate(STREAM_LIMIT);
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            self.0 = value;
+            value
+        }
+
+        fn below(&mut self, limit: usize) -> usize {
+            (self.next() % limit as u64) as usize
+        }
+    }
+
+    #[test]
+    fn randomized_merges_and_sorts_match_reference() {
+        crate::isolated_test::run(
+            "palette::tests::randomized_merges_and_sorts_match_reference",
+            || {
+                let mut names: Vec<String> = [
+                    "Alpha.txt",
+                    "alpha.txt",
+                    "ALPHA.TXT",
+                    "Report 10.txt",
+                    "Report 2.txt",
+                    "report-10.txt",
+                    "report-2.txt",
+                    "report-a.txt",
+                    "report:final.txt",
+                    "report!2.txt",
+                    "Café.txt",
+                    "café.txt",
+                    "CAFÉ.txt",
+                    "Résumé.md",
+                    "résumé.md",
+                    "日本語.txt",
+                    "日本語 2.txt",
+                    "Ωmega.txt",
+                    "omega.txt",
+                    "zeta.txt",
+                    "Zeta.TXT",
+                    "beta.txt",
+                    "Beta.txt",
+                    "a.b.c",
+                    "A.B.C",
+                    "folder-report.txt",
+                    "report.txt",
+                    "report.md",
+                    "annual-report.pdf",
+                    "Report.Old.txt",
+                ]
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+                for index in 0..40 {
+                    names.push(format!("item-{index:02}.txt"));
+                }
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                let mut f = Fixture::new(&refs);
+                let entries: Vec<FileEntry> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| {
+                        let file = FileEntry::from_path(f.path(name), false);
+                        file.set_score(((index * 53) % 1_000) as u32);
+                        file
+                    })
+                    .collect();
+                let queries = [
+                    "report",
+                    "REPORT",
+                    "rep",
+                    "report *.txt",
+                    "folder/report",
+                    "report:final",
+                    "report!2",
+                    "café",
+                    "CAFÉ",
+                    "日本",
+                    "item-1",
+                    "item-10",
+                    "zeta",
+                    "a",
+                    "nomatch",
+                    "é",
+                ];
+                let root = f.dir.path().to_path_buf();
+                let mut rng = Rng(0x1234_5678_9abc_def0);
+                for trial in 0..120 {
+                    let count = 1 + rng.below(60);
+                    let mut actual: Vec<FileEntry> = (0..count)
+                        .map(|_| {
+                            let file = entries[rng.below(entries.len())].clone();
+                            file.set_score(rng.below(500) as u32);
+                            file
+                        })
+                        .collect();
+                    let query = queries[rng.below(queries.len())];
+                    let near = (trial % 2 == 0).then_some(root.as_path());
+                    let mut expected = actual.clone();
+                    reference_sort_files(&mut expected, query, near);
+                    sort_files(&mut actual, query, near);
+                    assert_eq!(actual.len(), expected.len());
+                    for (got, want) in actual.iter().zip(&expected) {
+                        assert_eq!(got.path(), want.path(), "trial {trial} query {query:?}");
+                        assert_eq!(got.score(), want.score());
+                        assert_eq!(got.name, want.name);
+                    }
+                }
+                for (trial, query) in queries.iter().enumerate() {
+                    let near = (trial % 2 == 0).then_some(root.as_path());
+                    f.rt.update(|s, _| {
+                        let mut palette =
+                            PaletteState::new(PaletteSearch::Folder, PaletteMode::Search);
+                        palette.edit.replace_text(*query);
+                        palette.searched = (*query).into();
+                        s.palette = Some(palette);
+                    });
+                    let mut model = Vec::new();
+                    for batch_index in 0..6 {
+                        let len = rng.below(80);
+                        let batch: Vec<FileEntry> = (0..len)
+                            .map(|_| {
+                                let file = entries[rng.below(entries.len())].clone();
+                                file.set_score(rng.below(300) as u32);
+                                file
+                            })
+                            .collect();
+                        let model_batch = batch.clone();
+                        f.rt.update(|s, _| merge_files(s, batch, near));
+                        reference_merge_files(&mut model, model_batch, query, near);
+                        let actual = &f.rt.state.palette.as_ref().unwrap().files;
+                        assert_eq!(actual.len(), model.len());
+                        assert!(actual.len() <= STREAM_LIMIT);
+                        for (got, want) in actual.iter().zip(&model) {
+                            assert_eq!(
+                                got.path(),
+                                want.path(),
+                                "query {query:?} batch {batch_index}"
+                            );
+                            assert_eq!(got.score(), want.score());
+                            assert_eq!(got.name, want.name);
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn streaming_merges_dedupe_duplicates_and_refresh_scores() {
+        crate::isolated_test::run(
+            "palette::tests::streaming_merges_dedupe_duplicates_and_refresh_scores",
+            || {
+                let mut f = Fixture::new(&["alpha.txt", "beta.txt", "gamma.txt", "delta.txt"]);
+                let alpha = f.path("alpha.txt");
+                let beta = f.path("beta.txt");
+                let gamma = f.path("gamma.txt");
+                let delta = f.path("delta.txt");
+                let first = vec![
+                    entry(alpha.clone(), 10),
+                    entry(alpha.clone(), 15),
+                    entry(beta.clone(), 5),
+                ];
+                let second = vec![
+                    entry(beta.clone(), 20),
+                    entry(gamma.clone(), 7),
+                    entry(delta.clone(), 3),
+                    entry(alpha.clone(), 12),
+                ];
+                f.rt.update(|s, _| {
+                    let mut palette = PaletteState::new(PaletteSearch::Folder, PaletteMode::Search);
+                    palette.edit.replace_text("a");
+                    palette.searched = "a".into();
+                    s.palette = Some(palette);
+                    merge_files(s, first, None);
+                    merge_files(s, second, None);
+                });
+                let files = &f.rt.state.palette.as_ref().unwrap().files;
+                assert_eq!(files.len(), 4);
+                let score = |path: &Path| {
+                    files
+                        .iter()
+                        .find(|item| item.is_at(path))
+                        .map(FileEntry::score)
+                };
+                assert_eq!(score(&alpha), Some(12));
+                assert_eq!(score(&beta), Some(20));
+                assert_eq!(score(&gamma), Some(7));
+                assert_eq!(score(&delta), Some(3));
+                let unique: std::collections::HashSet<PathBuf> =
+                    files.iter().map(FileEntry::path).collect();
+                assert_eq!(unique.len(), 4);
+            },
+        );
+    }
+
+    #[test]
+    fn structured_queries_rank_by_score_before_natural_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [
+            ("report-a.txt", 10),
+            ("report-2.txt", 10),
+            ("report-10.txt", 25),
+        ];
+        let mut files: Vec<FileEntry> = paths
+            .iter()
+            .map(|(name, score)| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                entry(path, *score)
+            })
+            .collect();
+        sort_files(&mut files, "report *.txt", Some(dir.path()));
+        let names: Vec<&str> = files.iter().map(|item| item.name.as_ref()).collect();
+        assert_eq!(names, ["report-10.txt", "report-2.txt", "report-a.txt"]);
+    }
 }
