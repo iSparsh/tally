@@ -841,6 +841,8 @@ fn list(
 
 fn group_header(label: &str, k: &Kit) -> El {
     col()
+        .role("heading")
+        .label(label.to_owned())
         .w_full()
         .h(GROUP_HEADER_HEIGHT)
         .justify_end()
@@ -849,7 +851,8 @@ fn group_header(label: &str, k: &Kit) -> El {
         .child(
             text(label.to_owned())
                 .font(k.ty.small_medium)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .a11y_hidden(),
         )
         .child(el().h(1.0).w_full().fill(k.c.border_muted))
 }

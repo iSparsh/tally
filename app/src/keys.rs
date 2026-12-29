@@ -169,7 +169,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.focus = FocusArea::View;
         return true;
     }
-    if s.menus.display_open || s.menus.main_open {
+    if s.context_menu.is_some() || s.menus.display_open || s.menus.main_open {
         return false;
     }
     if s.access_edit.is_some() {
@@ -182,8 +182,11 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if let Some(settings) = &s.settings {
         let recording = settings.recorders.values().any(|r| r.is_recording());
-        if matches!(&ev.key, Key::Escape) || (!recording && command_shortcut(s, ev, tx, "settings"))
-        {
+        if matches!(&ev.key, Key::Escape) {
+            crate::settings::escape(s, tx);
+            return true;
+        }
+        if !recording && command_shortcut(s, ev, tx, "settings") {
             crate::settings::close(s);
             return true;
         }
@@ -4737,7 +4740,7 @@ pub(crate) mod tests {
         assert!(f.rt.state.open_with_filter.text.is_empty());
     }
 
-    fn picker(
+    pub(super) fn picker(
         f: &mut Fixture,
         extra: serde_json::Value,
     ) -> crossbeam_channel::Receiver<crate::services::PortalResponse> {
@@ -5142,3 +5145,6 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod focus_pbt;
+
+#[cfg(test)]
+mod modal_tests;

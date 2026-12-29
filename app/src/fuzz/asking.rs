@@ -3615,6 +3615,7 @@ fn settings_text_fields_commit_and_reload() {
             });
             assert!(config_roundtrips());
             press(&mut app, Key::Escape, Mods::default());
+            press(&mut app, Key::Escape, Mods::default());
             wait_for(&mut app, "settings close", |app| {
                 app.rt.state.settings.is_none()
             });

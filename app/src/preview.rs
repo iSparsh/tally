@@ -51,6 +51,8 @@ const ACCESS_ROW_H: f32 = 24.0;
 const WHO: [(&str, u32); 3] = [("Owner", 6), ("Group", 3), ("Others", 0)];
 const MAY: [(&str, u32); 3] = [("Read", 4), ("Write", 2), ("Execute", 1)];
 const PERMISSION_BITS: u32 = 0o777;
+const FIRST_BIT: u32 = MAY[0].1 << WHO[0].1;
+const LAST_BIT: u32 = MAY[MAY.len() - 1].1 << WHO[WHO.len() - 1].1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
@@ -254,6 +256,18 @@ pub fn access_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         .as_ref()
         .is_some_and(|edit| edit.field == AccessField::Permissions);
     match &ev.key {
+        Key::Tab if toggling => {
+            let (from, to) = if ev.mods.shift {
+                (FIRST_BIT, LAST_BIT)
+            } else {
+                (LAST_BIT, FIRST_BIT)
+            };
+            let wraps = tx.focused() == Some(permission_key(from).as_str());
+            if wraps {
+                tx.focus(permission_key(to), true);
+            }
+            return wraps;
+        }
         Key::Enter if toggling => actions::commit_permissions(s),
         Key::Escape => actions::close_access(s),
         _ => return false,
@@ -301,6 +315,10 @@ fn people_overlay(
         .build_overlay(k, layer);
 }
 
+fn permission_key(bit: u32) -> String {
+    format!("{PERMISSIONS_KEY}-{bit:o}")
+}
+
 fn permissions_overlay(k: &Kit, mode: u32, layer: &mut Vec<El>) {
     let cell = || row().w(ACCESS_CELL_W).justify_center().items_center();
     let line = || row().h(ACCESS_ROW_H).items_center();
@@ -327,21 +345,18 @@ fn permissions_overlay(k: &Kit, mode: u32, layer: &mut Vec<El>) {
         );
         for (may, bit) in MAY {
             let bit = bit << shift;
-            line = line.child(
-                cell().child(
-                    Checkbox::new(mode & bit != 0)
-                        .label(format!("{who}: {}", may.to_lowercase()))
-                        .hide_label()
-                        .on_toggle(move |s: &mut Ui| {
-                            if let Some(edit) = &mut s.access_edit {
-                                edit.mode ^= bit;
-                            }
-                        })
-                        .build(k)
-                        .press_scale(crate::view::PRESS_SCALE)
-                        .key(format!("{PERMISSIONS_KEY}-{bit:o}")),
-                ),
-            );
+            let check = Checkbox::new(mode & bit != 0)
+                .label(format!("{who}: {}", may.to_lowercase()))
+                .hide_label()
+                .on_toggle(move |s: &mut Ui| {
+                    if let Some(edit) = &mut s.access_edit {
+                        edit.mode ^= bit;
+                    }
+                })
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
+                .key(permission_key(bit));
+            line = line.child(cell().child(check));
         }
         grid = grid.child(line);
     }
@@ -951,7 +966,15 @@ fn edit_row(
         .control_size(EDIT_SIZE)
         .label_with(move |_, _| text(value).font(font).color(ink).truncate_middle())
         .trailing(icon(&lucide::CHEVRON_DOWN, CHEVRON).color(k.c.icon_muted))
-        .on_press(move |s: &mut Ui| toggle_access(s, field))
+        .on_press(move |s: &mut Ui, tx: &mut Tx| {
+            toggle_access(s, field);
+            if s.access_edit
+                .as_ref()
+                .is_some_and(|edit| edit.field == AccessField::Permissions)
+            {
+                tx.focus(permission_key(FIRST_BIT), tx.by_keys());
+            }
+        })
         .build(k)
         .press_scale(crate::view::PRESS_SCALE);
     let open = s

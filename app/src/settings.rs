@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::lucide;
 use rune::{
-    Cx, El, Key, KeyEvent, ScrollSpec, Shortcut, ShortcutError, TextEdit, TextStyle, Tx, col, el,
-    row, text,
+    Cx, El, FocusGroupAxis, Key, KeyEvent, ScrollSpec, Shortcut, ShortcutError, TextEdit,
+    TextStyle, Tx, col, el, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, Callout, ColorPicker, ControlSize, Hsv, IconButton, IconButtonVariant,
@@ -50,6 +50,8 @@ const ACCENT_GAP: f32 = 12.0;
 const ACCENT_PAD: f32 = 12.0;
 const ACCENT_PICKER: [f32; 2] = [224.0, 144.0];
 const ACCENT_POPOVER: &str = "accent-picker";
+const ACCENT_CONTENT: &str = "accent-picker-panel";
+const ACCENT_PLANE: &str = "square";
 const ACCENT_SWATCHES: [&str; 8] = [
     "#e5484d", "#f76b15", "#e2a336", "#30a46c", "#12a594", "#0090ff", "#8e4ec6", "#e93d82",
 ];
@@ -388,13 +390,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                     None => stray(&mut s.stray),
                 });
             if !settings.search.text.is_empty() {
-                input = input.clear_button().on_action(|s: &mut Ui, tx| {
-                    if let Some(state) = &mut s.settings {
-                        state.search.replace_text("");
-                        state.search.focused = true;
-                    }
-                    tx.focus("settings-search", true);
-                });
+                input = input.clear_button().on_action(clear_search);
             }
             input.build(k)
         });
@@ -411,7 +407,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
     let custom = s.services.config().appearance.accent.is_some();
     accent_popover(k, custom, settings, layer);
 
-    let mut nav_list = col().w_full().gap(2.0);
+    let mut nav_list = col()
+        .w_full()
+        .gap(2.0)
+        .role("tablist")
+        .label("Settings sections")
+        .focus_group()
+        .focus_group_axis(FocusGroupAxis::Vertical)
+        .focus_group_active(format!("settings-tab-{}", settings.tab));
     for (index, (label, _description)) in TABS.iter().enumerate() {
         let active = query.is_empty() && settings.tab == index;
         let tab = row()
@@ -428,6 +431,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                 rune::Color::TRANSPARENT
             })
             .hover(if active { k.c.pressed } else { k.c.hover })
+            .role("tab")
+            .label(*label)
+            .a11y_selected(active)
+            .focusable(true)
             .on_press(move |s: &mut Ui| go(s, index, None))
             .child(rune::icon(TAB_ICONS[index], 16.0).color(if active {
                 k.c.icon_base
@@ -666,6 +673,7 @@ fn crumb(k: &Kit, label: &str, press: impl Fn(&mut Ui) + 'static) -> El {
         .cursor(rune::Cursor::Pointer)
         .role("link")
         .label(label.to_owned())
+        .focusable(true)
         .on_press(press)
         .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted))
 }
@@ -803,6 +811,10 @@ fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if wants_up(ev) {
         return go_up(s);
     }
+    if ev.key == Key::Escape {
+        escape(s, tx);
+        return true;
+    }
     if ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd || tx.text_focused() {
         return false;
     }
@@ -810,7 +822,7 @@ fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if t.is_empty() {
         return false;
     }
-    let Some(state) = s.settings.as_mut() else {
+    let Some(state) = s.settings.as_mut().filter(|state| state.accent.is_none()) else {
         return false;
     };
     let at = state.search.text.len();
@@ -991,6 +1003,7 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
             .cursor(rune::Cursor::Pointer)
             .role("button")
             .label("Open Excluded folders")
+            .focusable(true)
             .on_press(|s: &mut Ui| go(s, 0, Some(PathBuf::from(EXCLUDED_FOLDERS_PAGE))))
             .child(row_text(k, "Excluded folders", &exclude_summary))
             .child(rune::icon(&lucide::CHEVRON_RIGHT, ROW_ICON).color(k.c.icon_muted)),
@@ -1307,6 +1320,8 @@ fn excluded_folders_page(s: &Ui, k: &Kit, settings: &SettingsState) -> Option<El
         .cursor(rune::Cursor::Pointer)
         .role("button")
         .label(disclosure_label.clone())
+        .focusable(true)
+        .expanded(settings.show_default_excludes)
         .on_press(|s: &mut Ui| {
             if let Some(state) = s.settings.as_mut() {
                 state.show_default_excludes = !state.show_default_excludes;
@@ -3085,6 +3100,7 @@ fn entry_row(
         .hover(k.c.hover)
         .role("button")
         .label(format!("Open {}", entry.title))
+        .focusable(true)
         .on_press(open)
         .child(rune::icon(entry.icon, ROW_ICON).color(if entry.failed {
             k.c.danger.icon
@@ -3724,7 +3740,15 @@ fn accent_control(s: &Ui, k: &Kit, settings: &SettingsState) -> El {
         .icon(&lucide::PALETTE)
         .on_press({
             let dark = k.dark;
-            move |s: &mut Ui| toggle_accent(s, dark)
+            move |s: &mut Ui, tx: &mut Tx| {
+                toggle_accent(s, dark);
+                if s.settings
+                    .as_ref()
+                    .is_some_and(|state| state.accent.is_some())
+                {
+                    tx.focus_in(ACCENT_CONTENT, ACCENT_PLANE, tx.by_keys());
+                }
+            }
         })
         .build(k)
         .press_scale(crate::view::PRESS_SCALE);
@@ -3745,6 +3769,26 @@ fn accent_control(s: &Ui, k: &Kit, settings: &SettingsState) -> El {
                 .open(settings.accent.is_some())
                 .build_trigger(k),
         )
+}
+
+pub fn escape(s: &mut Ui, tx: &mut Tx) {
+    let searching = s
+        .settings
+        .as_ref()
+        .is_some_and(|state| state.accent.is_none() && !state.search.text.is_empty());
+    if searching {
+        clear_search(s, tx);
+    } else {
+        close(s);
+    }
+}
+
+fn clear_search(s: &mut Ui, tx: &mut Tx) {
+    if let Some(state) = &mut s.settings {
+        state.search.replace_text("");
+        state.search.focused = true;
+    }
+    tx.focus("settings-search", true);
 }
 
 pub fn close(s: &mut Ui) {
@@ -3837,6 +3881,7 @@ fn accent_popover(k: &Kit, custom: bool, settings: &SettingsState, layer: &mut V
             }
         })
         .child(picker.build(k))
+        .content_key(ACCENT_CONTENT)
         .build_overlay(k, layer);
 }
 
