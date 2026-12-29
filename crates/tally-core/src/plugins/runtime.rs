@@ -979,12 +979,7 @@ fn add_landlock_path(ruleset_fd: i32, cpath: &std::ffi::CString, mode: LandlockA
 mod tests {
     use super::*;
     use crate::plugins::store::{PluginStore, discover_in};
-    use std::os::unix::fs::PermissionsExt;
-
-    fn write_exec(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    use crate::scripts::write_exec;
 
     #[test]
     fn script_runner_reports_stdout_toast_copy_and_stderr_detail() {

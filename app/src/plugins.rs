@@ -988,9 +988,9 @@ pub fn open_plugins_folder(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    use crate::scripts::write_exec;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
     use tally_core::config::ViewMode;
@@ -1002,16 +1002,6 @@ mod tests {
 
     const FRAME_SIZE: (f32, f32) = (1280.0, 800.0);
     const FRAME_STEP: f64 = 0.05;
-
-    fn write_exec(path: &Path, body: &str) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, body).unwrap();
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
-    }
 
     fn install_fixture_plugins() -> (PathBuf, PathBuf) {
         let plugins_root = tally_core::plugins::plugins_dir();
