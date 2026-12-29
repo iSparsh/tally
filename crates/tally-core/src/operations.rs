@@ -3736,7 +3736,7 @@ fn gio_transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpCon
         operation: std::mem::take(&mut job.report.operation),
         ..OpReport::default()
     };
-    let begun: Vec<_> = paths.iter().map(|path| earlier.under(path)).collect();
+    let begun = earlier.under_each(paths);
     let mut report = blank.clone();
     for (_, part) in earlier.parts {
         report.absorb(part);

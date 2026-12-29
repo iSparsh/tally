@@ -205,6 +205,10 @@ impl Part {
     }
 }
 
+fn within(path: &Path) -> impl Iterator<Item = &Path> {
+    path.ancestors().chain([Path::new("")])
+}
+
 fn there(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
 }
@@ -1000,7 +1004,7 @@ impl Unfinished {
             .enumerate()
             .map(|(at, part)| (part.item.clone(), at))
             .collect();
-        let whole: Vec<PathBuf> = parts
+        let whole: HashSet<PathBuf> = parts
             .iter()
             .filter(|part| part.whole && part.stands())
             .map(|part| part.item.clone())
@@ -1015,9 +1019,8 @@ impl Unfinished {
                     .chain([to])
                     .for_each(|path| crate::trash::drop_orphan_info(path));
             }
-            let covered = whole
-                .iter()
-                .any(|item| part.item != *item && part.item.starts_with(item));
+            let covered = !whole.is_empty()
+                && within(&part.item).any(|folder| whole.contains(folder) && folder != part.item);
             if last[&part.item] == at && !covered && part.stands() {
                 done.insert(part.item.clone());
                 self.earlier.parts.push((part.item, part.report));
@@ -1259,16 +1262,19 @@ impl Earlier {
         (part.parent() == Some(parent)).then_some((part, trust))
     }
 
-    pub fn under(&mut self, item: &Path) -> OpReport {
-        let mut report = OpReport::default();
-        self.parts.retain(|(path, part)| {
-            let within = path.starts_with(item);
-            if within {
-                report.absorb(part.clone());
+    pub fn under_each(&mut self, items: &[PathBuf]) -> Vec<OpReport> {
+        let mut first = HashMap::new();
+        for (index, item) in items.iter().enumerate() {
+            first.entry(item.as_path()).or_insert(index);
+        }
+        let mut reports = vec![OpReport::default(); items.len()];
+        for (path, part) in std::mem::take(&mut self.parts) {
+            match within(&path).filter_map(|folder| first.get(folder)).min() {
+                Some(&index) => reports[index].absorb(part),
+                None => self.parts.push((path, part)),
             }
-            !within
-        });
-        report
+        }
+        reports
     }
 
     pub fn stored(&self, source: &Path) -> u64 {
@@ -1322,4 +1328,154 @@ fn clear_stage(stage: &Path) -> Result<()> {
     }
     crate::safe_fs::remove_whole(stage)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counted(succeeded: usize) -> OpReport {
+        OpReport {
+            succeeded,
+            ..OpReport::default()
+        }
+    }
+
+    fn written(folder: &Path, parts: &[(&str, bool)]) -> PathBuf {
+        let task = Task::Copy {
+            paths: parts.iter().map(|(item, _)| item.into()).collect(),
+            dest: "/nowhere/dest".into(),
+        };
+        let journal = Journal::begin_in(folder, &task).unwrap();
+        for (index, (item, whole)) in parts.iter().enumerate() {
+            let report = counted(index + 1);
+            if *whole {
+                journal.whole(Path::new(item), &report).unwrap();
+            } else {
+                journal.part(Path::new(item), None, &report).unwrap();
+            }
+        }
+        journal.path.clone()
+    }
+
+    fn kept(file: PathBuf) -> Vec<(PathBuf, usize)> {
+        let held = File::options().read(true).write(true).open(&file).unwrap();
+        let (_, record) = Unfinished::read(file, held).unwrap().unwrap();
+        record
+            .earlier
+            .parts
+            .iter()
+            .map(|(item, report)| (item.clone(), report.succeeded))
+            .collect()
+    }
+
+    fn expected(parts: &[(&str, usize)]) -> Vec<(PathBuf, usize)> {
+        parts
+            .iter()
+            .map(|(item, count)| (item.into(), *count))
+            .collect()
+    }
+
+    #[test]
+    fn a_finished_folder_replaces_only_what_was_inside_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = written(
+            folder.path(),
+            &[
+                ("/nowhere/a/b/c/deep", false),
+                ("/nowhere/a/b/c", true),
+                ("/nowhere/a/b", true),
+                ("/nowhere/a/bc", false),
+                ("/nowhere/a/b.txt", false),
+                ("/nowhere/a", false),
+                ("/nowhere/a/b/late", false),
+                ("/nowhere/x/y", false),
+                ("/nowhere/x", false),
+            ],
+        );
+        assert_eq!(
+            kept(file),
+            expected(&[
+                ("/nowhere/a/b", 3),
+                ("/nowhere/a/bc", 4),
+                ("/nowhere/a/b.txt", 5),
+                ("/nowhere/a", 6),
+                ("/nowhere/x/y", 8),
+                ("/nowhere/x", 9),
+            ])
+        );
+    }
+
+    #[test]
+    fn only_the_last_entry_for_a_folder_counts() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = written(
+            folder.path(),
+            &[
+                ("/nowhere/a", false),
+                ("/nowhere/a/b", false),
+                ("/nowhere/a", true),
+            ],
+        );
+        assert_eq!(kept(file), expected(&[("/nowhere/a", 3)]));
+    }
+
+    #[test]
+    fn a_damaged_end_never_lets_a_folder_hide_its_contents() {
+        let folder = tempfile::tempdir().unwrap();
+        let parts = [("/nowhere/a/one", false), ("/nowhere/a", true)];
+        let torn = written(folder.path(), &parts);
+        let length = fs::metadata(&torn).unwrap().len();
+        let file = File::options().write(true).open(&torn).unwrap();
+        file.set_len(length - 5).unwrap();
+        assert_eq!(kept(torn), expected(&[("/nowhere/a/one", 1)]));
+
+        let altered = written(folder.path(), &parts);
+        let text = fs::read_to_string(&altered).unwrap();
+        let at = text.rfind("\"whole\":true").unwrap();
+        let mut bytes = text.into_bytes();
+        bytes[at + 1] = b'W';
+        fs::write(&altered, bytes).unwrap();
+        assert_eq!(kept(altered), expected(&[("/nowhere/a/one", 1)]));
+    }
+
+    #[test]
+    fn each_saved_part_goes_to_the_first_source_that_holds_it() {
+        let saved = [
+            "/a/b/c",
+            "/a/bc",
+            "/a/b",
+            "/a/z",
+            "/q/r",
+            "/q/rs",
+            "sftp://host/d/e",
+            "sftp://host/de",
+        ];
+        let mut earlier = Earlier {
+            parts: saved
+                .iter()
+                .enumerate()
+                .map(|(index, path)| (path.into(), counted(1 << index)))
+                .collect(),
+            ..Earlier::default()
+        };
+        let sources = [
+            "/a/b/",
+            "/a",
+            "/a/b/c",
+            "/a",
+            "/q/r",
+            "sftp://host/d",
+            "/none",
+        ]
+        .map(PathBuf::from);
+        let taken: Vec<_> = earlier
+            .under_each(&sources)
+            .iter()
+            .map(|report| report.succeeded)
+            .collect();
+        assert_eq!(taken, [0b101, 0b1010, 0, 0, 0b1_0000, 0b100_0000, 0]);
+        let left: Vec<_> = earlier.parts.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(left, ["/q/rs", "sftp://host/de"].map(PathBuf::from));
+    }
 }
