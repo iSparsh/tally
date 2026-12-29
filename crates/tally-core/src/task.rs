@@ -265,15 +265,15 @@ impl Task {
     }
 
     pub(crate) fn left_over(&self, report: &OpReport) -> Option<Self> {
-        let failed: HashSet<&PathBuf> = report.failed.iter().map(|(path, _)| path).collect();
-        let stays = |path: &PathBuf| failed.contains(path) || report.untried.contains(path);
+        let failed = report.failed.iter().map(|(path, _)| path);
+        let stays: HashSet<&PathBuf> = failed.chain(&report.untried).collect();
         let mut task = self.clone();
         let (Self::Copy { paths, .. } | Self::Move { paths, .. } | Self::Trash { paths }) =
             &mut task
         else {
             return None;
         };
-        paths.retain(stays);
+        paths.retain(|path| stays.contains(path));
         (!paths.is_empty()).then_some(task)
     }
 
@@ -489,5 +489,39 @@ impl Task {
             Self::Chown { .. } => changed().map(|change| HistoryAction::Chown { change }),
             Self::Delete { .. } | Self::Compress { .. } | Self::History { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_transfer_retries_failed_and_untried_items_in_order() {
+        let paths: Vec<PathBuf> = (0..5000)
+            .map(|index| format!("/a/{index}").into())
+            .collect();
+        let task = Task::Copy {
+            paths: paths.clone(),
+            dest: "/dest".into(),
+        };
+        let mut untried: Vec<PathBuf> = paths[1001..].iter().rev().cloned().collect();
+        untried.push("/a/5".into());
+        untried.push("/a/7/inside".into());
+        let report = OpReport {
+            failed: vec![
+                ("/a/1000".into(), "disk full".into()),
+                ("/a/5".into(), "permission denied".into()),
+            ],
+            untried,
+            ..OpReport::default()
+        };
+        let Some(Task::Copy { paths: left, .. }) = task.left_over(&report) else {
+            panic!("nothing left to retry");
+        };
+        let mut wanted = vec![paths[5].clone()];
+        wanted.extend_from_slice(&paths[1000..]);
+        assert_eq!(left, wanted);
+        assert!(task.left_over(&OpReport::default()).is_none());
     }
 }
