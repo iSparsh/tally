@@ -64,6 +64,7 @@ impl SearchRules {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct CompiledRules {
     pub(crate) respect_gitignore: bool,
     exclude_names: BTreeSet<Vec<u8>>,
@@ -96,30 +97,49 @@ impl CompiledRules {
                 exclude_names.insert(trimmed.as_bytes().to_vec());
             }
         }
+        let settled: Vec<_> = exclude_paths
+            .iter()
+            .map(|path| settled_path(path))
+            .filter(|path| !exclude_paths.contains(path))
+            .collect();
+        exclude_paths.extend(settled);
         Self {
             respect_gitignore: rules.respect_gitignore,
             exclude_names,
             exclude_paths,
         }
+        .opened_at(root)
     }
 
-    pub(crate) fn has_excludes(&self) -> bool {
-        !self.exclude_names.is_empty() || !self.exclude_paths.is_empty()
+    pub(crate) fn opened_at(mut self, folder: &Path) -> Self {
+        self.exclude_paths
+            .retain(|excluded| !folder.starts_with(excluded));
+        self
     }
 
     pub(crate) fn has_path_excludes(&self) -> bool {
         !self.exclude_paths.is_empty()
     }
 
-    pub(crate) fn is_excluded_name(&self, name: &[u8]) -> bool {
-        self.exclude_names.contains(name)
+    pub(crate) fn is_excluded_name(&self, name: &[u8], is_dir: bool) -> bool {
+        is_dir && self.exclude_names.contains(name)
     }
 
     pub(crate) fn is_excluded_path(&self, path: &Path) -> bool {
         self.exclude_paths
             .iter()
-            .any(|excluded| path == excluded || path.starts_with(excluded))
+            .any(|excluded| path.starts_with(excluded))
     }
+}
+
+fn settled_path(path: &Path) -> PathBuf {
+    path.ancestors()
+        .skip(1)
+        .find_map(|above| {
+            let rest = path.strip_prefix(above).ok()?;
+            Some(above.canonicalize().ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 struct IgnoreNode {

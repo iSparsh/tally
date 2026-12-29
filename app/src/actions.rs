@@ -1791,7 +1791,7 @@ pub fn run_search(ui: &mut Ui) {
                 max_depth: 0,
                 skip: Vec::new(),
                 priority: Vec::new(),
-                respect_ignore: config.search.respect_gitignore,
+                rules: tally_core::search::SearchRules::from_config(&config.search),
             },
             filter,
         },

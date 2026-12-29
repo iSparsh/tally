@@ -797,7 +797,7 @@ fn restart_files(s: &mut Ui) {
             _ => Vec::new(),
         },
         priority: near.into_iter().collect(),
-        respect_ignore: s.services.config().search.respect_gitignore,
+        rules: tally_core::search::SearchRules::from_config(&s.services.config().search),
     };
     s.services
         .start_palette_search(window, generation, root, query, opts);

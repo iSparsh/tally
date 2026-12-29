@@ -18,6 +18,7 @@ pub mod typo;
 pub mod walk;
 pub mod watch;
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +35,7 @@ pub use index::Index;
 pub use matcher::Matcher;
 pub use mounts::MountGuard;
 pub use priors::{ChoiceStore, FrecencyStore, Priors};
+use rules::CompiledRules;
 pub use rules::SearchRules;
 pub use score::QueryScratch;
 pub use session::{DEFAULT_WINDOW, QueryAnswer, QueryHit, SearchSession};
@@ -49,7 +51,7 @@ pub struct SearchOptions {
     pub max_depth: usize,
     pub skip: Vec<PathBuf>,
     pub priority: Vec<PathBuf>,
-    pub respect_ignore: bool,
+    pub rules: SearchRules,
 }
 
 impl Default for SearchOptions {
@@ -60,7 +62,7 @@ impl Default for SearchOptions {
             max_depth: 0,
             skip: Vec::new(),
             priority: Vec::new(),
-            respect_ignore: false,
+            rules: SearchRules::default(),
         }
     }
 }
@@ -192,71 +194,18 @@ impl Scan<'_> {
         })
     }
 
-    fn walk_jwalk(&mut self, root: &Path) -> bool {
-        let skip = self.opts.skip.clone();
-        let priority = self.opts.priority.clone();
-        let max_depth = if self.opts.max_depth == 0 {
-            usize::MAX
-        } else {
-            self.opts.max_depth
-        };
-        let walker = jwalk::WalkDir::new(root)
-            .skip_hidden(!self.opts.list.show_hidden)
-            .follow_links(self.opts.list.follow_links)
-            .process_read_dir(move |_, _, _, children| {
-                if !skip.is_empty() {
-                    children.retain(|child| match child {
-                        Ok(entry) => !skip.contains(&entry.path()),
-                        Err(_) => true,
-                    });
-                }
-                if priority.is_empty() {
-                    return;
-                }
-                children.sort_by_cached_key(|child| match child {
-                    Ok(entry) => {
-                        let path = entry.path();
-                        if priority
-                            .iter()
-                            .any(|near| near.starts_with(&path) || path.starts_with(near))
-                        {
-                            0
-                        } else {
-                            1
-                        }
-                    }
-                    Err(_) => 2,
-                });
-            })
-            .max_depth(max_depth)
-            .into_iter()
-            .filter_map(|entry| entry.ok());
-        for item in walker {
-            if self.control.cancelled() {
-                return true;
-            }
-            let path = item.path();
-            if path == root {
-                continue;
-            }
-            let name = item.file_name().to_string_lossy();
-            if self.consider(&path, &name) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn walk_ignore(&mut self, root: &Path, skip: &[PathBuf]) -> bool {
+    fn walk(&mut self, root: &Path, skip: &[PathBuf], rules: &CompiledRules) -> bool {
+        let respect = rules.respect_gitignore;
+        let rules = rules.clone().opened_at(root);
         let in_kernel = shows_the_kernel(root);
         let mut builder = ignore::WalkBuilder::new(root);
         builder
             .hidden(!self.opts.list.show_hidden)
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
-            .ignore(true)
-            .parents(true)
+            .git_ignore(respect)
+            .git_global(respect)
+            .git_exclude(respect)
+            .ignore(respect)
+            .parents(respect)
             .follow_links(self.opts.list.follow_links && !in_kernel)
             .max_depth(Some(if self.opts.max_depth == 0 {
                 usize::MAX
@@ -265,7 +214,10 @@ impl Scan<'_> {
             }));
         let skip = skip.to_vec();
         builder.filter_entry(move |entry| {
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
             !skip.iter().any(|skipped| entry.path() == skipped)
+                && !rules.is_excluded_name(entry.file_name().as_bytes(), is_dir)
+                && !rules.is_excluded_path(entry.path())
                 && (in_kernel || !leads_into_the_kernel(entry))
         });
         for item in builder.build() {
@@ -333,26 +285,20 @@ pub fn run(
         }
         return;
     }
-    if opts.respect_ignore {
-        let mut skip = opts.skip.clone();
-        let near = opts.priority.iter().find(|near| {
-            near.as_path() != root.as_path() && near.starts_with(&root) && near.exists()
-        });
-        if let Some(near) = near {
-            if scan.walk_ignore(near, &opts.skip) {
-                scan.finish(started);
-                return;
-            }
-            skip.push(near.clone());
-        }
-        if scan.walk_ignore(&root, &skip) {
+    let rules = CompiledRules::new(&root, &opts.rules);
+    let mut skip = opts.skip.clone();
+    let near = opts
+        .priority
+        .iter()
+        .find(|near| near.as_path() != root.as_path() && near.starts_with(&root) && near.exists());
+    if let Some(near) = near {
+        if scan.walk(near, &opts.skip, &rules) {
             scan.finish(started);
             return;
         }
-    } else if scan.walk_jwalk(&root) {
-        scan.finish(started);
-        return;
+        skip.push(near.clone());
     }
+    scan.walk(&root, &skip, &rules);
     scan.finish(started);
 }
 
@@ -453,13 +399,13 @@ mod tests {
         assert_eq!(names, vec!["alpha.txt", "alphabet.md"]);
     }
 
-    fn names_in(dir: &Path, respect_ignore: bool) -> Vec<String> {
+    fn names_in(dir: &Path, rules: SearchRules) -> Vec<String> {
         let (tx, rx) = crossbeam_channel::unbounded();
         run(
             dir.to_path_buf(),
             "txt".into(),
             SearchOptions {
-                respect_ignore,
+                rules,
                 ..SearchOptions::default()
             },
             SearchControl::default(),
@@ -549,7 +495,6 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         let opts = SearchOptions {
             max_results: 1,
-            respect_ignore: true,
             ..SearchOptions::default()
         };
         let control = SearchControl::default();
@@ -573,15 +518,57 @@ mod tests {
         std::fs::write(dir.path().join("visible.txt"), "a").unwrap();
         std::fs::write(dir.path().join("node_modules/pkg/ignored.txt"), "b").unwrap();
 
-        assert_eq!(names_in(dir.path(), true), vec!["visible.txt"]);
+        let heeding = || SearchRules {
+            respect_gitignore: true,
+            exclude: Vec::new(),
+        };
+        assert_eq!(names_in(dir.path(), heeding()), vec!["visible.txt"]);
         assert_eq!(
-            names_in(dir.path(), false),
+            names_in(dir.path(), SearchRules::default()),
             vec!["ignored.txt", "visible.txt"]
         );
         assert_eq!(
-            names_in(&dir.path().join("node_modules/pkg"), true),
+            names_in(&dir.path().join("node_modules/pkg"), heeding()),
             vec!["ignored.txt"]
         );
+    }
+
+    #[test]
+    fn excluded_folders_are_skipped_by_every_search_unless_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for folder in ["dist", "Old, unsorted", "work"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join(format!("{folder}.txt")), "a").unwrap();
+        }
+        std::fs::write(root.join("work/build"), "a").unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let old = alias.join("Old, unsorted").to_string_lossy().into_owned();
+        let rules = SearchRules {
+            respect_gitignore: false,
+            exclude: vec!["dist".into(), "build".into(), old],
+        };
+
+        assert_eq!(names_in(&root, rules.clone()), vec!["work.txt"]);
+        let old = root.join("Old, unsorted");
+        assert_eq!(names_in(&old, rules.clone()), vec!["Old, unsorted.txt"]);
+
+        let found = |root: &Path, query: &str| -> Vec<String> {
+            let mut session =
+                SearchSession::open_with_rules(root.into(), false, false, rules.clone(), None)
+                    .unwrap();
+            session.wait_walk();
+            let answer = session.query(query, 10, root, None);
+            answer
+                .hits
+                .iter()
+                .map(|hit| String::from_utf8_lossy(&hit.rel_path).into_owned())
+                .collect()
+        };
+        assert_eq!(found(&root, "txt"), vec!["work/work.txt"]);
+        assert_eq!(found(&root, "build"), vec!["work/build"]);
+        assert_eq!(found(&old, "txt"), vec!["Old, unsorted.txt"]);
     }
 
     #[test]
@@ -630,7 +617,7 @@ mod tests {
 
     #[test]
     fn mount_guard_blocks_network_fuse_virtual_and_unmounted_autofs() {
-        let sample = "\
+        let sample = b"\
 30 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
 31 30 0:4 / /proc rw - proc proc rw\n\
 32 30 0:5 / /sys rw - sysfs sysfs rw\n\
@@ -641,7 +628,7 @@ mod tests {
 45 30 0:55 / /mnt/ntfs rw - fuseblk /dev/sdb1 rw\n\
 46 30 0:56 / /mnt/auto rw - autofs systemd-1 rw\n\
 47 30 0:57 / /mnt/vm rw - virtiofs share rw\n";
-        let guard = MountGuard::from_mountinfo(sample);
+        let guard = MountGuard::from_table(&crate::mounts::MountTable::parse(sample));
         assert!(guard.is_indexable(Path::new("/home/me")));
         assert!(!guard.is_indexable(Path::new("/proc")));
         assert!(!guard.is_indexable(Path::new("/sys")));
@@ -920,5 +907,126 @@ mod tests {
         cfg.exclude.push("archive/old".into());
         let custom_only = SearchRules::from_config(&cfg);
         assert_eq!(custom_only.exclude, vec!["archive/old"]);
+    }
+
+    fn found(session: &mut SearchSession, query: &str) -> Vec<String> {
+        let root = session.scope().to_path_buf();
+        let answer = session.query(query, 20, &root, None);
+        let mut paths: Vec<_> = answer
+            .hits
+            .iter()
+            .map(|hit| String::from_utf8_lossy(&hit.rel_path).into_owned())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn a_search_from_a_saved_index_ends_with_what_is_there_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let root = dir.path().join("real");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        std::fs::write(root.join("note-old.txt"), "a").unwrap();
+        let last = |engine: &SearchEngine| {
+            let mut names = Vec::new();
+            let mut ended = false;
+            let cancel = AtomicBool::new(false);
+            assert!(
+                engine.query_streaming(&alias, &alias, "note", false, 10, &cancel, |answer| {
+                    ended = !answer.walking;
+                    names = answer.hits.into_iter().map(|hit| hit.rel_path).collect();
+                })
+            );
+            assert!(ended);
+            names
+        };
+        let engine = SearchEngine::new(&cache);
+        assert_eq!(last(&engine), vec![b"note-old.txt".to_vec()]);
+        drop(engine);
+
+        std::fs::rename(root.join("note-old.txt"), root.join("note-new.txt")).unwrap();
+        let engine = SearchEngine::new(&cache);
+        assert_eq!(last(&engine), vec![b"note-new.txt".to_vec()]);
+
+        std::fs::rename(root.join("note-new.txt"), root.join("note-moved.txt")).unwrap();
+        engine.patch_paths(&[alias.join("note-new.txt"), alias.join("note-moved.txt")]);
+        assert_eq!(last(&engine), vec![b"note-moved.txt".to_vec()]);
+    }
+
+    #[test]
+    fn changes_inside_excluded_folders_stay_out_of_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("dist")).unwrap();
+        let rules = SearchRules {
+            respect_gitignore: false,
+            exclude: vec!["dist".into()],
+        };
+        let mut session =
+            SearchSession::open_with_rules(root.clone(), true, false, rules, None).unwrap();
+        session.wait_walk();
+        std::fs::write(root.join("dist/fresh.txt"), "a").unwrap();
+        std::fs::write(root.join("fresh.txt"), "a").unwrap();
+        session.patch_paths(&[root.join("dist/fresh.txt"), root.join("fresh.txt")]);
+        assert_eq!(found(&mut session, "fresh"), vec!["fresh.txt"]);
+    }
+
+    #[test]
+    fn a_removed_folder_takes_its_files_out_of_repeated_searches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("trip")).unwrap();
+        std::fs::write(root.join("trip/photo.png"), "a").unwrap();
+        std::fs::write(root.join("photo.png"), "a").unwrap();
+        let mut session = SearchSession::open(root.clone(), false, false).unwrap();
+        session.wait_walk();
+        assert_eq!(found(&mut session, "photo").len(), 2);
+        std::fs::remove_dir_all(root.join("trip")).unwrap();
+        session.patch_paths(&[root.join("trip/photo.png")]);
+        assert_eq!(found(&mut session, "photo"), vec!["photo.png"]);
+        assert_eq!(found(&mut session, "phot"), vec!["photo.png"]);
+    }
+
+    #[test]
+    fn an_unreadable_folder_and_a_pipe_do_not_stop_the_index_from_being_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let saved = dir.path().join("index.bin");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(root.join("kept.txt"), "a").unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            root.join(".hidden"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
+        let mut session =
+            SearchSession::open_cached(root.clone(), false, false, Some(saved.clone())).unwrap();
+        session.wait_walk();
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let mut again = SearchSession::load_snapshot_only(root, false, &saved).unwrap();
+        assert_eq!(found(&mut again, "kept"), vec!["kept.txt"]);
+    }
+
+    #[test]
+    fn an_index_that_cannot_watch_for_changes_is_read_again_after_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let later = Instant::now() + Duration::from_secs(3600);
+        for watched in [true, false] {
+            let mut session = SearchSession::open(dir.path().into(), false, watched).unwrap();
+            session.wait_walk();
+            assert!(!session.outdated(Instant::now()));
+            assert_eq!(session.outdated(later), !watched);
+        }
     }
 }

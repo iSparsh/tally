@@ -1,9 +1,12 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::{NETWORK_FSTYPES, decode_mount};
 
+const MOUNTINFO: &str = "/proc/self/mountinfo";
+const MOUNT_NOTES: &str = "/run/mount/utab";
+const MOUNT_PLANS: &str = "/etc/fstab";
 const NO_TRASH: &[u8] = b"x-gvfs-notrash";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,14 +53,25 @@ pub(crate) struct MountTable {
 
 impl MountTable {
     pub fn read() -> std::io::Result<Self> {
-        Ok(Self::parse(&std::fs::read("/proc/self/mountinfo")?))
+        let mut table = Self::parse(&std::fs::read(MOUNTINFO)?);
+        let noted = std::fs::read(MOUNT_NOTES).unwrap_or_default();
+        let planned = std::fs::read(MOUNT_PLANS).unwrap_or_default();
+        table.keep_trash_off(&noted, &planned);
+        Ok(table)
+    }
+
+    pub fn keep_trash_off(&mut self, noted: &[u8], planned: &[u8]) {
+        let points: HashSet<PathBuf> = lines(noted)
+            .filter_map(noted_no_trash)
+            .chain(lines(planned).filter_map(planned_no_trash))
+            .collect();
+        for record in &mut self.records {
+            record.trash_off |= points.contains(&record.mountpoint);
+        }
     }
 
     pub fn parse(bytes: &[u8]) -> Self {
-        let mut records: Vec<_> = bytes
-            .split(|&byte| byte == b'\n')
-            .filter_map(parse_record)
-            .collect();
+        let mut records: Vec<_> = lines(bytes).filter_map(parse_record).collect();
         records.sort_by_key(|record| record.id);
         let by_id = records
             .iter()
@@ -169,11 +183,7 @@ fn parse_record(line: &[u8]) -> Option<MountRecord> {
     let trash_off = [Some(options), fields.next()]
         .into_iter()
         .flatten()
-        .any(|options| {
-            options
-                .split(|&byte| byte == b',')
-                .any(|one| one == NO_TRASH)
-        });
+        .any(turns_trash_off);
     Some(MountRecord {
         id,
         parent,
@@ -185,6 +195,34 @@ fn parse_record(line: &[u8]) -> Option<MountRecord> {
         source,
         trash_off,
     })
+}
+
+fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes.split(|&byte| byte == b'\n')
+}
+
+fn turns_trash_off(options: &[u8]) -> bool {
+    options
+        .split(|&byte| byte == b',')
+        .any(|option| option == NO_TRASH)
+}
+
+fn noted_no_trash(line: &[u8]) -> Option<PathBuf> {
+    let field = |key: &[u8]| {
+        line.split(|&byte| byte == b' ')
+            .find_map(|field| field.strip_prefix(key))
+    };
+    turns_trash_off(field(b"OPTS=")?).then_some(decode_mount(field(b"TARGET=")?))
+}
+
+fn planned_no_trash(line: &[u8]) -> Option<PathBuf> {
+    let mut fields = line
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
+    let source = fields.next()?;
+    let mountpoint = fields.next()?;
+    let options = fields.nth(1)?;
+    (!source.starts_with(b"#") && turns_trash_off(options)).then(|| decode_mount(mountpoint))
 }
 
 fn number(bytes: &[u8]) -> Option<u64> {

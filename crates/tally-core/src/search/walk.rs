@@ -131,11 +131,14 @@ fn read_dot_hidden_at(dir_fd: impl AsFd) -> Option<HashSet<Vec<u8>>> {
     let fd = openat(
         dir_fd,
         DOT_HIDDEN_NAME,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
     )
     .ok()?;
     let file = std::fs::File::from(fd);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut text = Vec::new();
     file.take(DOT_HIDDEN_MAX_BYTES + 1)
         .read_to_end(&mut text)
@@ -335,12 +338,11 @@ impl PrepBatch {
         } else {
             IgnoreChain::default()
         };
-        let check_excludes = rules.has_excludes();
         let check_path_excludes = rules.has_path_excludes();
         let check_ignore = !child_ignore.is_empty();
         for (os_name, flags) in read.visible_entries(show_hidden) {
             let bytes = os_name.as_bytes();
-            if check_excludes && rules.is_excluded_name(bytes) {
+            if rules.is_excluded_name(bytes, flags.is_dir()) {
                 continue;
             }
             let mut full_path = None;

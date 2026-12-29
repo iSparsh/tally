@@ -300,15 +300,15 @@ impl FrecencyStore {
     }
 
     pub fn track_open(&self, path: &Path) {
-        if let Some(serialized) = self.record_open(path) {
-            self.save_serialized(&serialized);
+        if self.record_open(path) {
+            self.save();
         }
     }
 
-    pub(crate) fn record_open(&self, path: &Path) -> Option<String> {
+    pub(crate) fn record_open(&self, path: &Path) -> bool {
         let bytes = path.as_os_str().as_bytes();
         if !local_path(bytes) {
-            return None;
+            return false;
         }
         let now = now_unix_secs();
         let mut map = self
@@ -333,14 +333,20 @@ impl FrecencyStore {
             let keep: BTreeSet<Vec<u8>> = ranked.into_iter().map(|(k, _)| k).collect();
             map.retain(|k, _| keep.contains(k));
         }
-        Some(serialize_frecency(&map))
+        true
     }
 
-    pub(crate) fn save_serialized(&self, serialized: &str) {
+    pub(crate) fn save(&self) {
         let _guard = self
             .save_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let serialized = serialize_frecency(
+            &self
+                .records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let _ = crate::safe_fs::save(&self.path, serialized.as_bytes());
     }
 
@@ -401,16 +407,18 @@ impl ChoiceStore {
     }
 
     pub fn track_choice(&self, query: &str, path: &Path) {
-        if let Some(serialized) = self.record_choice(query, path) {
-            self.save_serialized(&serialized);
+        if self.record_choice(query, path) {
+            self.save();
         }
     }
 
-    pub(crate) fn record_choice(&self, query: &str, path: &Path) -> Option<String> {
-        let key = normalize_choice_query(query)?;
+    pub(crate) fn record_choice(&self, query: &str, path: &Path) -> bool {
+        let Some(key) = normalize_choice_query(query) else {
+            return false;
+        };
         let bytes = path.as_os_str().as_bytes();
         if !local_path(bytes) {
-            return None;
+            return false;
         }
         let now = now_unix_secs();
         let mut map = self
@@ -462,14 +470,20 @@ impl ChoiceStore {
             let keep: BTreeSet<String> = by_age.into_iter().map(|(k, _)| k).collect();
             map.retain(|k, _| keep.contains(k));
         }
-        Some(serialize_choices(&map))
+        true
     }
 
-    pub(crate) fn save_serialized(&self, serialized: &str) {
+    pub(crate) fn save(&self) {
         let _guard = self
             .save_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let serialized = serialize_choices(
+            &self
+                .records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let _ = crate::safe_fs::save(&self.path, serialized.as_bytes());
     }
 

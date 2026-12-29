@@ -25,7 +25,7 @@ const SWAPSPACE: &str = "org.freedesktop.UDisks2.Swapspace";
 const NO_OBJECT: &str = "/";
 
 const WINDOWS_NAME_FSTYPES: &[&str] = &["vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"];
-const NETWORK_FSTYPES: &[&str] = &[
+pub(crate) const NETWORK_FSTYPES: &[&str] = &[
     "nfs",
     "nfs4",
     "cifs",
@@ -955,16 +955,24 @@ mod tests {
     }
 
     #[test]
-    fn notrash_mount_option_applies_to_its_mount_and_not_others() {
-        let table = MountTable::parse(
-            b"31 1 8:17 / /media/bus rw,x-gvfs-notrash - vfat /dev/sdb1 rw\n\
+    fn notrash_applies_to_its_mount_and_not_others() {
+        let mut table = MountTable::parse(
+            b"31 1 8:17 / /media/bus rw - vfat /dev/sdb1 rw\n\
               32 1 8:33 / /media/home rw - ext4 /dev/sdc1 rw\n\
-              33 1 8:49 / /media/encoded\\040drive rw - exfat /dev/sdd1 rw,x-gvfs-notrash\n",
+              33 1 8:49 / /media/encoded\\040drive rw - exfat /dev/sdd1 rw\n\
+              34 1 8:65 / /media/off rw - ext4 /dev/sde1 rw\n",
+        );
+        table.keep_trash_off(
+            b"SRC=/dev/sdb1 TARGET=/media/bus ROOT=/ OPTS=x-gvfs-show,x-gvfs-notrash\n\
+              SRC=/dev/sdc1 TARGET=/media/home ROOT=/ OPTS=x-gvfs-show\n",
+            b"UUID=1 /media/encoded\\040drive\texfat defaults,x-gvfs-notrash 0 0\n\
+              #UUID=2 /media/off ext4 x-gvfs-notrash 0 0\n",
         );
         let off = |path: &str| table.holding(Path::new(path)).unwrap().trash_off;
         assert!(off("/media/bus/item"));
         assert!(off("/media/encoded drive/item"));
         assert!(!off("/media/home/item"));
+        assert!(!off("/media/off/item"));
     }
 
     #[test]

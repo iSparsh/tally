@@ -142,7 +142,7 @@ pub(crate) fn save_snapshot(
     rules_fingerprint: u64,
     index: &Index,
 ) -> std::io::Result<()> {
-    if index.partial.is_some() || index.is_empty() {
+    if index.unfinished() || index.is_empty() {
         return Ok(());
     }
     if let Some(parent) = path.parent() {

@@ -27,6 +27,7 @@ const PREFIXES: usize = 6;
 const HISTORY_MAX_BYTES: usize = 8 * 1024 * 1024;
 const NARROW_DIVISOR: usize = 2;
 const WALK_SCORE_CHUNK: usize = 8192;
+const UNWATCHED_FOR: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct QueryHit {
@@ -161,7 +162,8 @@ pub struct SearchSession {
     walk_scores: Option<WalkScores>,
     history: History,
     scratch: QueryScratch,
-    landed: bool,
+    landed: Option<Instant>,
+    unwatched: bool,
     last_used: Instant,
 }
 
@@ -324,7 +326,8 @@ impl SearchSession {
             walk_scores: None,
             history: History::default(),
             scratch: QueryScratch::default(),
-            landed: false,
+            landed: None,
+            unwatched: false,
             last_used: Instant::now(),
         })
     }
@@ -375,7 +378,8 @@ impl SearchSession {
             walk_scores: None,
             history: History::default(),
             scratch: QueryScratch::default(),
-            landed: true,
+            landed: Some(Instant::now()),
+            unwatched: false,
             last_used: Instant::now(),
         }
     }
@@ -398,6 +402,14 @@ impl SearchSession {
 
     pub fn is_unmounted(&self) -> bool {
         self.watch.as_ref().is_some_and(|w| w.core.unmounted())
+    }
+
+    pub(crate) fn outdated(&self, now: Instant) -> bool {
+        let unwatched = self.unwatched || self.watch.as_ref().is_some_and(|w| w.core.exhausted());
+        unwatched
+            && self
+                .landed
+                .is_some_and(|at| now.saturating_duration_since(at) > UNWATCHED_FOR)
     }
 
     pub fn last_used(&self) -> Instant {
@@ -466,19 +478,19 @@ impl SearchSession {
     }
 
     fn sync_landed(&mut self) {
-        if self.landed || self.walking() || self.reconciling() {
+        if self.landed.is_some() || self.walking() || self.reconciling() {
             return;
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        self.landed = true;
-        if self.watch.as_ref().is_some_and(|w| w.core.exhausted()) {
-            self.index
+        self.landed = Some(Instant::now());
+        self.unwatched = self.watch.is_none()
+            || self
+                .index
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .watch_degraded = true;
-        }
+                .watch_degraded;
         let pending = std::mem::take(&mut self.pending_patches);
         if !pending.is_empty() {
             self.apply_dirs(&pending, &BTreeSet::new());
@@ -493,10 +505,12 @@ impl SearchSession {
         if delta.is_empty() {
             return;
         }
+        self.unwatched |= delta.failed;
         self.apply_dirs(&delta.dirs, &delta.resets);
     }
 
     fn apply_dirs(&mut self, dirs: &BTreeSet<PathBuf>, resets: &BTreeSet<PathBuf>) {
+        self.mounts = Arc::new(MountGuard::from_system());
         let watch_core = self.watch.as_ref().map(|w| w.core.as_ref());
         let mut changed = false;
         let mut index = self
@@ -560,6 +574,18 @@ impl SearchSession {
 
     pub fn query(
         &mut self,
+        query: &str,
+        limit: usize,
+        folder: &Path,
+        priors: Option<&Priors>,
+    ) -> QueryAnswer {
+        let root = self.scope.clone();
+        self.query_from(&root, query, limit, folder, priors)
+    }
+
+    pub(crate) fn query_from(
+        &mut self,
+        root: &Path,
         query: &str,
         limit: usize,
         folder: &Path,
@@ -672,15 +698,7 @@ impl SearchSession {
         if !text_query.is_empty() {
             let _ = resolve_head(&fuzzy, &index, &mut self.scratch, &mut head, window);
         }
-        Priors::scale(
-            priors,
-            query,
-            &self.scope,
-            folder,
-            &index,
-            &mut head,
-            total_hits,
-        );
+        Priors::scale(priors, query, root, folder, &index, &mut head, total_hits);
         let order = RankOrder::new(&index, &head, text_query.contains('/'));
         let cmp = |a: &(i32, u32), b: &(i32, u32)| order.cmp(&index, a, b);
         let _ = select_head(&mut head, window, |hit| order.key(&index, hit).1, cmp);

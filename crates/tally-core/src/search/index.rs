@@ -206,6 +206,10 @@ impl Index {
         }
     }
 
+    pub(crate) fn unfinished(&self) -> bool {
+        self.storage_refused() || self.partial == Some("cancelled")
+    }
+
     fn storage_refused(&self) -> bool {
         matches!(self.partial, Some("allocation" | "capacity"))
     }
@@ -626,7 +630,7 @@ impl Index {
                 return false;
             }
         };
-        if !show_hidden && !self.has_directory(parent) {
+        if !self.has_directory(parent) {
             return false;
         }
         self.epoch = self.epoch.wrapping_add(1);
@@ -672,7 +676,7 @@ impl Index {
                 return Patch::Skipped;
             }
         };
-        if !show_hidden && !self.has_directory(parent) {
+        if !self.has_directory(parent) {
             return Patch::Skipped;
         }
         let full = root.join(rel);
@@ -706,6 +710,7 @@ impl Index {
         let epoch_before = self.epoch;
         let partial_before = self.partial;
         self.epoch = self.epoch.wrapping_add(1);
+        let rows_before = self.len();
         let Some(listing) = listing else {
             if let Err(reason) = self.drop_block(parent) {
                 self.mark_partial(reason);
@@ -723,7 +728,8 @@ impl Index {
                     return Patch::Changed;
                 }
             }
-            if !self.needs_reclaim() && self.partial == partial_before {
+            if self.len() == rows_before && !self.needs_reclaim() && self.partial == partial_before
+            {
                 self.epoch = epoch_before;
                 return Patch::Unchanged;
             }
@@ -897,8 +903,7 @@ fn allowed_entry(
     rules: &CompiledRules,
     ignore: &IgnoreChain,
 ) -> bool {
-    let bytes = name.as_bytes();
-    if rules.has_excludes() && rules.is_excluded_name(bytes) {
+    if rules.is_excluded_name(name.as_bytes(), is_dir) {
         return false;
     }
     if rules.has_path_excludes() || !ignore.is_empty() {

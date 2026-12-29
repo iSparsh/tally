@@ -3341,7 +3341,7 @@ fn add_search_exclude(s: &mut Ui) {
 
 fn push_search_exclude(s: &mut Ui, raw: &str) {
     let items: Vec<String> = raw
-        .split([',', '\n'])
+        .lines()
         .map(|part| part.trim().trim_end_matches('/').to_owned())
         .filter(|part| !part.is_empty())
         .collect();

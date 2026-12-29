@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::os::fd::AsFd;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
+use crate::mounts::{MountTable, NETWORK_FSTYPES};
 
 const VIRTUAL_FSTYPES: &[&str] = &[
     "proc",
@@ -30,41 +30,9 @@ const VIRTUAL_FSTYPES: &[&str] = &[
     "ramfs",
 ];
 
-const NETWORK_FSTYPES: &[&str] = &[
-    "nfs",
-    "nfs4",
-    "cifs",
-    "smb2",
-    "smb3",
-    "smbfs",
-    "9p",
-    "afs",
-    "ceph",
-    "davfs",
-    "glusterfs",
-    "lustre",
-    "gpfs",
-    "beegfs",
-    "pvfs2",
-    "gfs2",
-    "ocfs2",
-    "fuse.sshfs",
-    "fuse.rclone",
-    "fuse.s3fs",
-    "fuse.gcsfuse",
-    "fuse.curlftpfs",
-    "fuse.juicefs",
-    "fuse.glusterfs",
-    "fuse.ceph-fuse",
-    "fuse.smbnetfs",
-    "fuse.davfs2",
-    "fuse.gvfsd-fuse",
-    "fuse.protondrive",
-];
+const SHARED_DISK_FSTYPES: &[&str] = &["smb2", "gpfs", "beegfs", "pvfs2", "gfs2", "ocfs2"];
 
-const SHARED_INOTIFY_BLIND_FSTYPES: &[&str] = &[
-    "virtiofs", "vboxsf", "prl_fs", "vmhgfs", "gfs2", "ocfs2", "lustre", "gpfs", "beegfs", "pvfs2",
-];
+const INOTIFY_BLIND_FSTYPES: &[&str] = &["virtiofs", "vboxsf", "prl_fs", "vmhgfs"];
 
 pub(crate) fn is_virtual_fstype(kind: &str) -> bool {
     VIRTUAL_FSTYPES
@@ -75,6 +43,7 @@ pub(crate) fn is_virtual_fstype(kind: &str) -> bool {
 pub(crate) fn is_network_or_fuse_fstype(kind: &str) -> bool {
     NETWORK_FSTYPES
         .iter()
+        .chain(SHARED_DISK_FSTYPES)
         .any(|entry| entry.eq_ignore_ascii_case(kind))
         || kind.eq_ignore_ascii_case("fuse")
         || kind.eq_ignore_ascii_case("fuseblk")
@@ -84,52 +53,9 @@ pub(crate) fn is_network_or_fuse_fstype(kind: &str) -> bool {
 pub(crate) fn is_inotify_blind_fstype(kind: &str) -> bool {
     is_network_or_fuse_fstype(kind)
         || is_virtual_fstype(kind)
-        || SHARED_INOTIFY_BLIND_FSTYPES
+        || INOTIFY_BLIND_FSTYPES
             .iter()
             .any(|entry| entry.eq_ignore_ascii_case(kind))
-}
-
-pub(crate) fn read_mountinfo() -> String {
-    std::fs::read_to_string(MOUNTINFO_PATH).unwrap_or_default()
-}
-
-fn decode_mount_path(mut value: &[u8]) -> PathBuf {
-    let mut bytes = Vec::with_capacity(value.len());
-    while let Some((&head, rest)) = value.split_first() {
-        if head == b'\\'
-            && let [a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', tail @ ..] = rest
-        {
-            bytes.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
-            value = tail;
-        } else {
-            bytes.push(head);
-            value = rest;
-        }
-    }
-    std::ffi::OsString::from_vec(bytes).into()
-}
-
-fn parse_mountinfo(body: &str) -> Vec<(PathBuf, String)> {
-    let mut out = Vec::new();
-    for line in body.lines() {
-        let mut fields = line.split(' ');
-        let Some(_) = fields.next() else { continue };
-        let Some(_) = fields.next() else { continue };
-        let Some(_) = fields.next() else { continue };
-        let Some(_) = fields.next() else { continue };
-        let Some(mp) = fields.next() else { continue };
-        let Some(_) = fields.next() else { continue };
-        for field in fields.by_ref() {
-            if field == "-" {
-                break;
-            }
-        }
-        let Some(fstype) = fields.next() else {
-            continue;
-        };
-        out.push((decode_mount_path(mp.as_bytes()), fstype.to_owned()));
-    }
-    out
 }
 
 pub struct MountGuard {
@@ -143,15 +69,15 @@ pub struct MountGuard {
 
 impl MountGuard {
     pub fn from_system() -> Self {
-        Self::from_mountinfo(&read_mountinfo())
+        Self::from_table(&MountTable::read().unwrap_or_default())
     }
 
-    pub fn from_mountinfo(body: &str) -> Self {
-        let mounts = parse_mountinfo(body);
-        let mut kinds = BTreeMap::new();
-        for (point, kind) in mounts {
-            kinds.insert(point, kind);
-        }
+    pub(crate) fn from_table(table: &MountTable) -> Self {
+        let kinds: BTreeMap<PathBuf, String> = table
+            .records()
+            .iter()
+            .map(|record| (record.mountpoint.clone(), record.fstype.clone()))
+            .collect();
         let points: Vec<PathBuf> = kinds.keys().cloned().collect();
         let mut autofs_maps = HashSet::new();
         let mut real_mounts = Vec::new();

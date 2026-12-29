@@ -20,6 +20,7 @@ pub use removal::Removal;
 use busy::Busy;
 use removal::{Reach, Removals, Work};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -743,12 +744,12 @@ pub struct PortalResponse {
 static SERVICES: OnceLock<Arc<Services>> = OnceLock::new();
 
 fn indexed_entry(
-    scope: &Path,
+    root: &Path,
     hit: &tally_core::search::QueryHit,
     opts: &SearchOptions,
     score: u32,
 ) -> Option<tally_core::entry::Entry> {
-    let path = scope.join(std::ffi::OsStr::from_bytes(&hit.rel_path));
+    let path = root.join(std::ffi::OsStr::from_bytes(&hit.rel_path));
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -757,6 +758,12 @@ fn indexed_entry(
         return None;
     }
     let mut entry = tally_core::entry::Entry::from_path(&path, opts.list.follow_links);
+    let gone = |error: std::io::Error| {
+        matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+    };
+    if entry.error.is_some() && path.symlink_metadata().is_err_and(gone) {
+        return None;
+    }
     entry.hidden = hit.rule_hidden || name.starts_with('.');
     entry.set_score(score);
     Some(entry)
@@ -1680,7 +1687,7 @@ impl Services {
             opts.list.show_hidden,
             opts.max_results,
             cancel,
-            |scope, answer| {
+            |answer| {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1690,7 +1697,7 @@ impl Services {
                 let total = answer.hits.len();
                 let mut entries = Vec::with_capacity(total);
                 for (rank, hit) in answer.hits.iter().enumerate() {
-                    let Some(entry) = indexed_entry(scope, hit, opts, (total - rank) as u32) else {
+                    let Some(entry) = indexed_entry(root, hit, opts, (total - rank) as u32) else {
                         continue;
                     };
                     entry.read_details();
@@ -1770,7 +1777,7 @@ impl Services {
             opts.list.show_hidden,
             limit,
             cancel,
-            |scope, answer| {
+            |answer| {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1781,9 +1788,7 @@ impl Services {
                     .hits
                     .iter()
                     .enumerate()
-                    .filter_map(|(rank, hit)| {
-                        indexed_entry(scope, hit, opts, (total - rank) as u32)
-                    })
+                    .filter_map(|(rank, hit)| indexed_entry(root, hit, opts, (total - rank) as u32))
                     .collect();
                 if cancel.load(Ordering::Relaxed) {
                     return;

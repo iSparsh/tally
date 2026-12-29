@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use super::mounts::MountGuard;
@@ -26,6 +26,7 @@ struct SessionKey {
 
 struct CachedSession {
     key: SessionKey,
+    aliases: Vec<PathBuf>,
     session: Arc<Mutex<SearchSession>>,
 }
 
@@ -39,10 +40,33 @@ pub struct SearchEngine {
     cache_dir: PathBuf,
     rules: RwLock<SearchRules>,
     sessions: Mutex<Vec<CachedSession>>,
-    frecency: Arc<FrecencyStore>,
-    choices: Arc<ChoiceStore>,
+    frecency: FrecencyStore,
+    choices: ChoiceStore,
     priors_gen: AtomicU64,
     cached_priors: RwLock<PriorsCache>,
+}
+
+impl CachedSession {
+    fn settled(&self, path: &Path) -> Option<PathBuf> {
+        if path.starts_with(&self.key.root) {
+            return Some(path.to_path_buf());
+        }
+        self.aliases
+            .iter()
+            .find_map(|alias| Some(self.key.root.join(path.strip_prefix(alias).ok()?)))
+    }
+
+    fn know_as(&mut self, root: &Path) {
+        if root != self.key.root && !self.aliases.iter().any(|alias| alias == root) {
+            self.aliases.push(root.to_path_buf());
+        }
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl SearchEngine {
@@ -52,8 +76,8 @@ impl SearchEngine {
 
     pub fn with_rules(cache_dir: &Path, rules: SearchRules) -> Self {
         start_desktop_priors();
-        let frecency = Arc::new(FrecencyStore::open(cache_dir));
-        let choices = Arc::new(ChoiceStore::open(cache_dir));
+        let frecency = FrecencyStore::open(cache_dir);
+        let choices = ChoiceStore::open(cache_dir);
         let desktop_gen = desktop_priors_generation();
         let initial = Arc::new(combined_priors(Some(&frecency), Some(&choices)));
         Self {
@@ -89,45 +113,37 @@ impl SearchEngine {
             }
         };
         if changed {
-            self.clear();
+            let dropped = std::mem::take(&mut *locked(&self.sessions));
+            let _ = std::thread::Builder::new()
+                .name("tally-search-drop".into())
+                .spawn(move || drop(dropped));
         }
     }
 
     pub fn rebuild(&self) {
-        clear_snapshots(&self.cache_dir);
         self.clear();
+        clear_snapshots(&self.cache_dir);
     }
 
     pub fn track_open(&self, path: &Path) {
-        let Some(serialized) = self.frecency.record_open(path) else {
-            return;
-        };
-        self.priors_gen.fetch_add(1, Ordering::Release);
-        let store = Arc::clone(&self.frecency);
-        let _ = std::thread::Builder::new()
-            .name("tally-frecency-save".into())
-            .spawn(move || store.save_serialized(&serialized));
+        if self.frecency.record_open(path) {
+            self.priors_gen.fetch_add(1, Ordering::Release);
+            self.frecency.save();
+        }
     }
 
     pub fn track_choice(&self, query: &str, path: &Path) {
-        let choice_ser = self.choices.record_choice(query, path);
-        let frec_ser = self.frecency.record_open(path);
-        if choice_ser.is_none() && frec_ser.is_none() {
-            return;
+        let chosen = self.choices.record_choice(query, path);
+        let opened = self.frecency.record_open(path);
+        if chosen || opened {
+            self.priors_gen.fetch_add(1, Ordering::Release);
         }
-        self.priors_gen.fetch_add(1, Ordering::Release);
-        let choices = Arc::clone(&self.choices);
-        let frecency = Arc::clone(&self.frecency);
-        let _ = std::thread::Builder::new()
-            .name("tally-choice-save".into())
-            .spawn(move || {
-                if let Some(data) = choice_ser {
-                    choices.save_serialized(&data);
-                }
-                if let Some(data) = frec_ser {
-                    frecency.save_serialized(&data);
-                }
-            });
+        if chosen {
+            self.choices.save();
+        }
+        if opened {
+            self.frecency.save();
+        }
     }
 
     pub fn priors(&self) -> Arc<Priors> {
@@ -166,30 +182,21 @@ impl SearchEngine {
         if paths.is_empty() {
             return;
         }
-        let sessions: Vec<Arc<Mutex<SearchSession>>> = {
-            let guard = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard
-                .iter()
-                .filter(|item| paths.iter().any(|p| p.starts_with(&item.key.root)))
-                .map(|item| Arc::clone(&item.session))
-                .collect()
-        };
-        for session in sessions {
-            if let Ok(mut locked) = session.lock() {
-                locked.patch_paths(paths);
-            }
+        let sessions: Vec<_> = locked(&self.sessions)
+            .iter()
+            .filter_map(|item| {
+                let inside: Vec<_> = paths.iter().filter_map(|path| item.settled(path)).collect();
+                (!inside.is_empty()).then(|| (Arc::clone(&item.session), inside))
+            })
+            .collect();
+        for (session, inside) in sessions {
+            locked(&session).patch_paths(&inside);
         }
     }
 
     pub fn evict_under(&self, mount: &Path) {
         let removed: Vec<CachedSession> = {
-            let mut guard = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = locked(&self.sessions);
             let mut evicted = Vec::new();
             let mut i = 0;
             while i < guard.len() {
@@ -207,10 +214,7 @@ impl SearchEngine {
     pub fn trim_idle(&self) {
         let home = crate::xdg::home_dir().and_then(|p| p.canonicalize().ok().or(Some(p)));
         let removed: Vec<CachedSession> = {
-            let mut guard = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = locked(&self.sessions);
             let mut evicted = Vec::new();
             let mut i = 0;
             while i < guard.len() {
@@ -242,13 +246,30 @@ impl SearchEngine {
 
     pub fn clear(&self) {
         let evicted = {
-            let mut guard = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = locked(&self.sessions);
             std::mem::take(&mut *guard)
         };
         drop(evicted);
+    }
+
+    fn cached(&self, key: &SessionKey, root: &Path) -> Option<Arc<Mutex<SearchSession>>> {
+        let mut sessions = locked(&self.sessions);
+        let at = sessions.iter().position(|item| item.key == *key)?;
+        let mut item = sessions.remove(at);
+        item.know_as(root);
+        let session = Arc::clone(&item.session);
+        sessions.push(item);
+        Some(session)
+    }
+
+    fn forget(&self, session: &Arc<Mutex<SearchSession>>) {
+        let mut sessions = locked(&self.sessions);
+        let at = sessions
+            .iter()
+            .position(|item| Arc::ptr_eq(&item.session, session));
+        let forgotten = at.map(|at| sessions.remove(at));
+        drop(sessions);
+        drop(forgotten);
     }
 
     fn get_or_open(&self, root: &Path, show_hidden: bool) -> Option<Arc<Mutex<SearchSession>>> {
@@ -267,51 +288,32 @@ impl SearchEngine {
             show_hidden,
             rules_fingerprint,
         };
-        let mut evicted = Vec::new();
-        let existing = {
-            let mut guard = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(pos) = guard.iter().position(|item| item.key == key) {
-                let unmounted = guard[pos]
-                    .session
-                    .lock()
-                    .map(|s| s.is_unmounted())
-                    .unwrap_or(true);
-                if unmounted {
-                    evicted.push(guard.remove(pos));
-                    None
-                } else {
-                    let item = guard.remove(pos);
-                    let session = Arc::clone(&item.session);
-                    guard.push(item);
-                    Some(session)
-                }
-            } else {
-                None
+        if let Some(session) = self.cached(&key, root) {
+            let held = locked(&session);
+            let spent = held.is_unmounted() || held.outdated(Instant::now());
+            drop(held);
+            if !spent {
+                return Some(session);
             }
-        };
-        drop(evicted);
-        if let Some(session) = existing {
-            return Some(session);
+            self.forget(&session);
         }
         let snap = snapshot_path(&self.cache_dir, &canonical, show_hidden, rules_fingerprint);
         let opened =
             SearchSession::open_with_rules(canonical, show_hidden, true, rules, Some(snap))?;
         let session = Arc::new(Mutex::new(opened));
         let overflow = {
-            let mut guard = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = guard.iter().find(|item| item.key == key) {
+            let mut guard = locked(&self.sessions);
+            if let Some(existing) = guard.iter_mut().find(|item| item.key == key) {
+                existing.know_as(root);
                 return Some(Arc::clone(&existing.session));
             }
-            guard.push(CachedSession {
+            let mut opened = CachedSession {
                 key,
+                aliases: Vec::new(),
                 session: Arc::clone(&session),
-            });
+            };
+            opened.know_as(root);
+            guard.push(opened);
             let mut extra = Vec::new();
             while guard.len() > MAX_SESSIONS {
                 extra.push(guard.remove(0));
@@ -331,46 +333,39 @@ impl SearchEngine {
         show_hidden: bool,
         limit: usize,
         cancel: &std::sync::atomic::AtomicBool,
-        mut on_answer: impl FnMut(&Path, QueryAnswer),
+        mut on_answer: impl FnMut(QueryAnswer),
     ) -> bool {
         let Some(session_arc) = self.get_or_open(root, show_hidden) else {
             return false;
         };
         let priors = self.priors();
         let mut last_indexed = usize::MAX;
-        let mut last_sent = Instant::now() - STREAM_BATCH_EVERY;
+        let mut last_sent = Instant::now();
         let mut sent_any = false;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return true;
             }
-            let (scope, answer) = {
-                let mut session = session_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let scope = session.scope().to_path_buf();
-                let walking = session.walking();
-                let current_indexed = session.indexed_len();
-                if walking && sent_any && current_indexed == last_indexed {
-                    drop(session);
-                    std::thread::sleep(STREAM_POLL);
-                    continue;
-                }
-                if walking && sent_any && last_sent.elapsed() < STREAM_BATCH_EVERY {
-                    drop(session);
-                    std::thread::sleep(STREAM_POLL);
-                    continue;
-                }
-                let answer = session.query(query, limit, folder, Some(&priors));
-                (scope, answer)
-            };
+            let mut session = locked(&session_arc);
+            let walking = session.walking();
+            let reconciling = session.reconciling();
+            let early = walking
+                && (session.indexed_len() == last_indexed
+                    || last_sent.elapsed() < STREAM_BATCH_EVERY);
+            if sent_any && (early || reconciling) {
+                drop(session);
+                std::thread::sleep(STREAM_POLL);
+                continue;
+            }
+            let mut answer = session.query_from(root, query, limit, folder, Some(&priors));
+            drop(session);
+            answer.walking |= reconciling;
             let done = !answer.walking;
-            let has_hits = !answer.hits.is_empty();
             last_indexed = answer.indexed;
-            if has_hits || done {
+            if done || !answer.hits.is_empty() {
                 sent_any = true;
                 last_sent = Instant::now();
-                on_answer(&scope, answer);
+                on_answer(answer);
             }
             if done {
                 return true;
