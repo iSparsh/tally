@@ -44,6 +44,7 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     s.services.follow_volumes();
     s.services.refresh_places();
     s.services.refresh_plugins();
+    crate::bundled::look(s);
     s.services.background(crate::browser::learn_user_dirs);
     actions::read_templates(s);
     if s.chooser_request.is_none() {
@@ -462,11 +463,20 @@ fn handle_event(
                         }
                     }
                 }
-                Ok(None) | Err(_) => {
+                Ok(None) => {
                     for tab in &mut s.tabs {
                         for pane in &mut tab.panes {
                             if pane.shows_file(&path, stamp) {
                                 pane.thumbnails.insert(path.clone(), None);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    for tab in &mut s.tabs {
+                        for pane in &mut tab.panes {
+                            if pane.shows_file(&path, stamp) {
+                                pane.thumbnails.insert_error(path.clone(), error.clone());
                             }
                         }
                     }

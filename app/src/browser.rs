@@ -292,14 +292,15 @@ fn drag_visual(s: &Ui, pane: &Pane, entry: &Entry) -> drag_card::Visual {
 }
 
 fn folder_drop(e: El, pane_id: u64, target: &Arc<Path>) -> El {
-    let refuse = target.clone();
+    let accept = target.clone();
     let hover = target.clone();
     let feedback = target.clone();
+    let rejected = target.clone();
     let target = target.clone();
     e.on_drop_files(move |s: &mut Ui, files, tx| {
         actions::drop_files(s, pane_id, Some(target.to_path_buf()), files, tx)
     })
-    .accepts_drag(move |_: &Ui, paths| actions::takes_from(&refuse, paths))
+    .accepts_drag(move |_: &Ui, paths| actions::drop_allowed(&accept, paths))
     .on_drop_hover(move |s: &mut Ui, over, tx: &mut Tx| {
         actions::spring_hover(
             s,
@@ -308,21 +309,27 @@ fn folder_drop(e: El, pane_id: u64, target: &Arc<Path>) -> El {
             tx,
         )
     })
+    .on_drop_rejected(move |s: &mut Ui, paths, _| {
+        actions::refuse_drop(s, Some(rejected.as_ref()), paths)
+    })
     .drop_feedback(move |s: &Ui, info| actions::drop_feedback(s, &feedback, info))
 }
 
 fn background_drop(e: El, pane_id: u64, current: Option<PathBuf>) -> El {
+    let accept = current.clone();
     let feedback = current.clone();
-    let target = current.clone();
+    let rejected = current;
+    let target = accept.clone();
     e.on_drop_files(move |s: &mut Ui, files, tx| {
         actions::drop_files(s, pane_id, target.clone(), files, tx)
     })
     .accepts_drag(move |_: &Ui, paths| {
-        let Some(current) = &current else {
-            return true;
-        };
-        !actions::holds_itself(current, paths)
-            && !paths.iter().all(|p| p.parent() == Some(current.as_path()))
+        accept
+            .as_deref()
+            .is_some_and(|dest| actions::drop_allowed(dest, paths))
+    })
+    .on_drop_rejected(move |s: &mut Ui, paths, _| {
+        actions::refuse_drop(s, rejected.as_deref(), paths)
     })
     .drop_feedback(move |s: &Ui, info| match &feedback {
         Some(dest) => actions::drop_feedback(s, dest, info),
@@ -426,6 +433,10 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
             draft_row(s, inline, k, icon_size, height)
         }
     });
+    let dest = pane.location.transfer_destination();
+    let accept = dest.clone();
+    let feedback = dest.clone();
+    let rejected = dest.clone();
     let area = crate::view::landing(col(), pane)
         .key(format!("browser-{pane_id}"))
         .w_full()
@@ -433,7 +444,19 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         .min_h(0.0)
         .fill(k.c.bg_base)
         .on_drop_files(move |s: &mut Ui, files, tx| {
-            actions::drop_files(s, pane_id, None, files, tx)
+            actions::drop_files(s, pane_id, dest.clone(), files, tx)
+        })
+        .accepts_drag(move |_: &Ui, paths| {
+            accept
+                .as_deref()
+                .is_some_and(|dest| actions::drop_allowed(dest, paths))
+        })
+        .on_drop_rejected(move |s: &mut Ui, paths, _| {
+            actions::refuse_drop(s, rejected.as_deref(), paths)
+        })
+        .drop_feedback(move |s: &Ui, info| match &feedback {
+            Some(dest) => actions::drop_feedback(s, dest, info),
+            None => DropFeedback::none(),
         });
     area.child(place_banner(s, pane, k))
         .child(header)

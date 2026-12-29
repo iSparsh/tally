@@ -92,7 +92,7 @@ const TEXT_EXT: &[&str] = &[
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Folder,
     Pdf,
     Video,
@@ -694,7 +694,7 @@ fn known_picture(path: &Path) -> bool {
         .is_some_and(|ext| IMAGE_EXT.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-fn picture_need(entry: &Entry) -> Option<Need> {
+pub(crate) fn picture_need(entry: &Entry) -> Option<Need> {
     let name = entry.name.to_ascii_lowercase();
     match name.rsplit_once('.')?.1 {
         "avif" => Some(Need::Avif),
@@ -1957,7 +1957,7 @@ fn text_is_binary(content: &str) -> bool {
     odd * 100 / sample.len() > 1 || content.contains('\u{FFFD}')
 }
 
-fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
+pub(crate) fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
     if entry.is_dir_like() {
         return Kind::Folder;
     }

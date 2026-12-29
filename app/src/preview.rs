@@ -11,9 +11,11 @@ use rune_kit::{
 };
 
 use tally_core::Entry;
+use tally_core::config::{ThumbnailPolicy, Thumbnails};
 use tally_core::entry::{
     LinkState, Measured, Rights, all_users, format_size, format_time, joinable_groups, mode_string,
 };
+use tally_core::needs::Need;
 use tally_core::operations::DeleteTarget;
 use tally_core::thumbnails::MediaInfo;
 
@@ -479,7 +481,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         push_fact(
             &mut facts,
             k,
-            "Modified",
+            if s.pane().location.is_trash() {
+                "Deleted"
+            } else {
+                "Modified"
+            },
             format_time(
                 entry.modified,
                 config.views.date_format,
@@ -505,11 +511,14 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         return body;
     }
 
+    let kind = crate::glance::kind_of(&entry, None);
     let thumb = pane
         .thumbnails
         .get(&entry.path())
         .and_then(|image| image.as_ref());
-    if local && !pane.thumbnails.contains_key(&entry.path()) {
+    let blocked = local && thumbnail_blocked(&config.thumbnails, &entry, kind);
+    let pending = local && !blocked && !pane.thumbnails.contains_key(&entry.path());
+    if pending {
         s.services.request_thumbnail(
             s.id,
             entry.path(),
@@ -625,7 +634,17 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         ),
     );
     push_location_facts(&mut rows, s, k, &entry, local);
-    body = body.child(scroll_body(entry_hero(s, k, visual, &entry, summary), rows));
+    let mut top = entry_hero(s, k, visual, &entry, summary);
+    if thumb.is_none()
+        && (!local || !pending)
+        && let Some(notice) = preview_notice(s, &entry, kind, local)
+    {
+        top = col()
+            .w_full()
+            .child(top)
+            .child(el().w_full().px(PAD).pb(PAD).child(notice_card(k, notice)));
+    }
+    body = body.child(scroll_body(top, rows));
     body
 }
 
@@ -955,8 +974,14 @@ fn edit_row(
     )
 }
 
-fn error_card(k: &Kit, title: &str, detail: String) -> El {
-    col()
+struct Notice {
+    title: String,
+    detail: Option<String>,
+    command: Option<String>,
+}
+
+fn notice_card(k: &Kit, notice: Notice) -> El {
+    let mut card = col()
         .w_full()
         .padding(12.0)
         .gap(4.0)
@@ -964,16 +989,163 @@ fn error_card(k: &Kit, title: &str, detail: String) -> El {
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
         .child(
-            text(title.to_owned())
+            text(notice.title)
                 .font(k.ty.text_small_medium)
                 .color(k.c.text_base),
-        )
-        .child(
+        );
+    if let Some(detail) = notice.detail.filter(|detail| !detail.is_empty()) {
+        card = card.child(
             text(detail)
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
                 .max_lines(4),
-        )
+        );
+    }
+    if let Some(command) = notice.command {
+        card = card.child(crate::bundled::command_line(k, &command));
+    }
+    card
+}
+
+fn error_card(k: &Kit, title: &str, detail: String) -> El {
+    notice_card(
+        k,
+        Notice {
+            title: title.to_owned(),
+            detail: Some(detail),
+            command: None,
+        },
+    )
+}
+
+fn failure_title(kind: crate::glance::Kind) -> &'static str {
+    use crate::glance::Kind;
+    match kind {
+        Kind::Image => "This picture can’t be shown",
+        Kind::Video => "This video can’t be shown",
+        Kind::Pdf => "This PDF can’t be shown",
+        _ => "No preview is available",
+    }
+}
+
+fn thumbnail_blocked(thumbs: &Thumbnails, entry: &Entry, kind: crate::glance::Kind) -> bool {
+    use crate::glance::Kind;
+    if thumbs.policy == ThumbnailPolicy::Never || !thumbs.allows(entry.size) {
+        return true;
+    }
+    match kind {
+        Kind::Pdf => !thumbs.show_pdf,
+        Kind::Video => !thumbs.show_video,
+        _ => false,
+    }
+}
+
+fn missing_need(s: &Ui, entry: &Entry, kind: crate::glance::Kind) -> Option<Need> {
+    use crate::glance::Kind;
+    match kind {
+        Kind::Image => crate::glance::picture_need(entry).filter(|need| s.missing.lacks(*need)),
+        Kind::Video => [Need::Ffmpeg, Need::Sandbox]
+            .into_iter()
+            .find(|need| s.missing.lacks(*need)),
+        Kind::Pdf => [Need::Poppler, Need::Sandbox]
+            .into_iter()
+            .find(|need| s.missing.lacks(*need)),
+        _ => None,
+    }
+}
+
+fn need_notice(s: &Ui, need: Need) -> Notice {
+    let title = match need {
+        Need::Ffmpeg => "Install FFmpeg to show video frames".into(),
+        Need::Poppler => "Install Poppler to show PDF pages".into(),
+        Need::Sandbox => "Install Bubblewrap to show previews".into(),
+        Need::Heif | Need::Avif => format!("Install {} to open this file", need.label()),
+        other => format!("Install {} to show previews", other.label()),
+    };
+    Notice {
+        title,
+        detail: None,
+        command: s.missing.command(need).map(str::to_owned),
+    }
+}
+
+fn preview_notice(s: &Ui, entry: &Entry, kind: crate::glance::Kind, local: bool) -> Option<Notice> {
+    use crate::glance::Kind;
+    if !matches!(kind, Kind::Image | Kind::Video | Kind::Pdf) {
+        return None;
+    }
+    if !local {
+        if entry.archive_index().is_some() {
+            return Some(Notice {
+                title: "Preview isn’t available inside archives".into(),
+                detail: Some("Press Space to preview it.".into()),
+                command: None,
+            });
+        }
+        return Some(Notice {
+            title: "Preview isn’t available for remote files".into(),
+            detail: Some("Open the file to view it.".into()),
+            command: None,
+        });
+    }
+    let config = s.services.config();
+    let thumbs = &config.thumbnails;
+    if thumbs.policy == ThumbnailPolicy::Never {
+        return Some(Notice {
+            title: "Thumbnails are turned off".into(),
+            detail: Some("Turn on Show thumbnails in Settings.".into()),
+            command: None,
+        });
+    }
+    if !thumbs.allows(entry.size) {
+        return Some(Notice {
+            title: "This file is too large to preview".into(),
+            detail: Some(format!(
+                "The preview limit is {} MiB. Raise it in Settings.",
+                thumbs.max_file_mib
+            )),
+            command: None,
+        });
+    }
+    match kind {
+        Kind::Pdf if !thumbs.show_pdf => {
+            return Some(Notice {
+                title: "PDF previews are turned off".into(),
+                detail: Some("Turn on PDF first page in Settings.".into()),
+                command: None,
+            });
+        }
+        Kind::Video if !thumbs.show_video => {
+            return Some(Notice {
+                title: "Video previews are turned off".into(),
+                detail: Some("Turn on Video frames in Settings.".into()),
+                command: None,
+            });
+        }
+        _ => {}
+    }
+    if let Some(need) = missing_need(s, entry, kind) {
+        return Some(need_notice(s, need));
+    }
+    if let Some(error) = s.pane().thumbnails.error(&entry.path()) {
+        if error.contains("file changed during thumbnail generation") {
+            return Some(Notice {
+                title: "This file changed while its preview was made".into(),
+                detail: Some("Refresh to try again.".into()),
+                command: None,
+            });
+        }
+        return Some(Notice {
+            title: failure_title(kind).into(),
+            detail: Some(crate::diagnostics::plain_cause(error)),
+            command: None,
+        });
+    }
+    Some(Notice {
+        title: failure_title(kind).into(),
+        detail: Some("Open it in another app to view it.".into()),
+        command: None,
+    })
 }
 
 fn push_fact(rows: &mut Vec<El>, k: &Kit, label: &str, value: String) {
@@ -1032,7 +1204,7 @@ pub fn format_duration(seconds: f64) -> String {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use tally_core::location::Location;
+    use tally_core::location::{ArchiveLocation, Location};
 
     use super::*;
     use crate::isolated_test;
@@ -1097,6 +1269,14 @@ mod tests {
     fn relist(f: &mut Fixture) {
         f.set(actions::refresh);
         until(f, |s| !s.pane().loading);
+    }
+
+    fn texts(f: &Fixture) -> Vec<String> {
+        f.rt.elements()
+            .into_iter()
+            .flat_map(|element| [element.text, element.label])
+            .flatten()
+            .collect()
     }
 
     fn settled(f: &mut Fixture) {
@@ -1330,6 +1510,122 @@ mod tests {
             f.set(|s| s.pane_mut().location = location);
             assert_eq!(editable(&f), [false; 3]);
         }
+    }
+
+    #[test]
+    fn a_missing_preview_tool_says_what_to_install_in_the_preview() {
+        let mut f = fixture(&["book.pdf"]);
+        let path = f.path("book.pdf");
+        f.set(|s| {
+            s.missing = tally_core::needs::Missing::of([(
+                Need::Poppler,
+                Some("sudo apt install poppler-utils".into()),
+            )]);
+            s.pane_mut().thumbnails.insert(path.clone(), None);
+        });
+        f.frame();
+        let shown = texts(&f);
+        assert!(
+            shown
+                .iter()
+                .any(|text| text == "Install Poppler to show PDF pages"),
+            "{shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|text| text == "sudo apt install poppler-utils"),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn a_damaged_picture_explains_the_failure_in_the_preview() {
+        let mut f = fixture(&["broken.png"]);
+        let path = f.path("broken.png");
+        f.set(|s| {
+            s.pane_mut()
+                .thumbnails
+                .insert_error(path.clone(), "decoder failed".into());
+        });
+        let shown = texts(&f);
+        assert!(
+            shown
+                .iter()
+                .any(|text| text == "This picture can’t be shown"),
+            "{shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text == "Decoder failed"),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn archive_and_remote_previews_explain_why_they_are_unavailable() {
+        let f = Fixture::new(&[]);
+        let archive = Entry::from_archive(
+            Path::new("/srv/bundle.zip"),
+            &[],
+            "book.pdf".into(),
+            false,
+            1,
+            None,
+            0,
+        );
+        let notice = preview_notice(&f.rt.state, &archive, crate::glance::Kind::Pdf, false)
+            .expect("an archive notice");
+        assert_eq!(notice.title, "Preview isn’t available inside archives");
+        assert_eq!(notice.detail.as_deref(), Some("Press Space to preview it."));
+
+        let remote = Entry::from_path("sftp://host/photo.png", false);
+        let notice = preview_notice(&f.rt.state, &remote, crate::glance::Kind::Image, false)
+            .expect("a remote notice");
+        assert_eq!(notice.title, "Preview isn’t available for remote files");
+        assert_eq!(notice.detail.as_deref(), Some("Open the file to view it."));
+    }
+
+    #[test]
+    fn preview_locations_name_archive_members_remote_folders_and_trash_origins() {
+        let config = tally_core::config::Config::default();
+
+        let remote = Location::Remote {
+            label: "host".into(),
+            uri: "sftp://me:secret@host/projects".into(),
+        };
+        let pane = Pane::new(1, remote, &config);
+        let entry = Entry::from_path("/unused/notes.txt", false);
+        assert_eq!(
+            location_fact(&pane, &entry),
+            ("Location", "sftp://me@host/projects".into())
+        );
+
+        let archive = Location::Archive(ArchiveLocation {
+            source: "/srv/bundle.zip".into(),
+            inner: vec!["docs".into()],
+        });
+        let pane = Pane::new(2, archive, &config);
+        let entry = Entry::from_archive(
+            Path::new("/srv/bundle.zip"),
+            &["docs".into()],
+            "notes.txt".into(),
+            false,
+            12,
+            None,
+            0,
+        );
+        assert_eq!(
+            location_fact(&pane, &entry),
+            ("Location", "/srv/bundle.zip/docs".into())
+        );
+
+        let pane = Pane::new(3, Location::Trash, &config);
+        let mut entry = Entry::from_path("/tmp/trash/files/notes.txt", false);
+        entry.set_real_path(Some("/srv/work/notes.txt".into()));
+        assert_eq!(
+            location_fact(&pane, &entry),
+            ("Deleted from", "/srv/work".into())
+        );
     }
 
     #[test]
