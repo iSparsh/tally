@@ -308,10 +308,13 @@ impl Watched {
             self.disarm(path);
         }
         let kept = self.armed.keys().cloned().collect();
-        for path in paths {
-            if !self.armed.contains_key(&path) {
-                self.arm(path);
-            }
+        let mut wanted: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| !self.armed.contains_key(path))
+            .collect();
+        wanted.sort_unstable();
+        for path in wanted {
+            self.arm(path);
         }
         kept
     }
@@ -499,6 +502,7 @@ mod tests {
     const DIRS: usize = 300;
     const STORM: usize = 10_000;
     const PAST_ONE_READ: usize = 5_000;
+    const UNMOUNTING: &str = "TALLY_UNMOUNTING_TEST";
 
     type Woken = crossbeam_channel::Receiver<()>;
 
@@ -597,6 +601,9 @@ mod tests {
         watched.update(only(&folder), &HashSet::new(), false);
         std::fs::remove_dir(&folder).unwrap();
         until(&events, &woken, |d| d.entries.get(&folder) == Some(&true));
+        crate::patience::wait("the kernel to drop the watch", || {
+            watched.shared.watches.lock().is_empty()
+        });
         watched.update(only(&folder), &only(&folder), false);
         assert!(watched.armed.is_empty());
         std::fs::create_dir(&folder).unwrap();
@@ -706,6 +713,100 @@ mod tests {
     }
 
     #[test]
+    fn a_move_marks_each_watched_folder_it_touches() {
+        let root = tempfile::tempdir().unwrap();
+        let [a, b, unwatched] = ["a", "b", "c"].map(|name| root.path().join(name));
+        for folder in [&a, &b, &unwatched] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        std::fs::write(a.join("x"), "x").unwrap();
+        let (mut watched, events, woken) = watching();
+        watched.update(
+            HashSet::from([a.clone(), b.clone()]),
+            &HashSet::new(),
+            false,
+        );
+        for (from, to, touched) in [
+            (a.join("x"), a.join("y"), vec![&a]),
+            (a.join("y"), b.join("y"), vec![&a, &b]),
+            (b.join("y"), unwatched.join("y"), vec![&b]),
+            (unwatched.join("y"), a.join("y"), vec![&a]),
+        ] {
+            std::fs::rename(from, to).unwrap();
+            let told = until(&events, &woken, |d| {
+                touched
+                    .iter()
+                    .all(|folder| d.folders.get(*folder) == Some(&true))
+            });
+            assert_eq!(told.folders.len(), touched.len());
+            assert!(told.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn folders_are_watched_before_the_folders_inside_them() {
+        let root = tempfile::tempdir().unwrap();
+        let chain: Vec<PathBuf> =
+            std::iter::successors(Some(root.path().join("a")), |folder| Some(folder.join("a")))
+                .take(16)
+                .collect();
+        std::fs::create_dir_all(chain.last().unwrap()).unwrap();
+        let (mut watched, _events, _woken) = watching();
+        watched.update(chain.iter().cloned().collect(), &HashSet::new(), false);
+        let order: Vec<i32> = chain.iter().map(|folder| watched.armed[folder]).collect();
+        assert!(order.is_sorted());
+    }
+
+    #[test]
+    fn an_unmounted_folder_asks_for_a_rescan_and_can_be_watched_again() {
+        let run = |args: &[&std::ffi::OsStr]| {
+            std::process::Command::new(args[0])
+                .args(&args[1..])
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        if std::env::var_os(UNMOUNTING).is_none() {
+            let probe = ["unshare", "-Urm", "mount", "-t", "tmpfs", "tmpfs", "/mnt"];
+            if !run(&probe.map(OsStr::new)) {
+                return;
+            }
+            let child = std::process::Command::new("unshare")
+                .arg("-Urm")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "watch::tests::an_unmounted_folder_asks_for_a_rescan_and_can_be_watched_again",
+                ])
+                .env(UNMOUNTING, "1")
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{report}");
+            assert!(report.contains("1 passed"), "{report}");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mounted = root.path().join("mounted");
+        std::fs::create_dir(&mounted).unwrap();
+        let at = mounted.as_os_str();
+        assert!(run(&[
+            "mount".as_ref(),
+            "-t".as_ref(),
+            "tmpfs".as_ref(),
+            "tmpfs".as_ref(),
+            at,
+        ]));
+        let (mut watched, events, woken) = watching();
+        watched.update(only(&mounted), &HashSet::new(), false);
+        assert!(run(&["umount".as_ref(), at]));
+        until(&events, &woken, |d| d.rescan);
+        watched.update(only(&mounted), &HashSet::new(), true);
+        assert_eq!(kernel_watches(&watched), 1);
+        std::fs::write(mounted.join("under"), "x").unwrap();
+        until(&events, &woken, |d| d.folders.contains_key(&mounted));
+    }
+
+    #[test]
     fn dropping_stops_the_reader() {
         let root = tempfile::tempdir().unwrap();
         let wake: rune::Waker = Arc::new(|| {});
@@ -713,5 +814,315 @@ mod tests {
         watched.update(only(root.path()), &HashSet::new(), false);
         drop(watched);
         assert_eq!(Arc::strong_count(&wake), 1);
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use std::io::Write;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+
+    use super::*;
+    use crate::keys::tests::{Fixture, until};
+
+    fn isolated(name: &str, test: impl FnOnce(PathBuf)) {
+        crate::isolated_test::run(&format!("watch::app_tests::{name}"), || {
+            test(tally_core::xdg::home_dir().unwrap());
+        });
+    }
+
+    fn app() -> Fixture {
+        for folder in [
+            tally_core::config::config_dir(),
+            tally_core::xdg::bookmarks_path().parent().unwrap().into(),
+            tally_core::plugins::scripts_dir(),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mut f = Fixture::new(&[]);
+        f.rt.state.services.attach(f.rt.state.id, Arc::new(|| {}));
+        let watched = Watched::new(Arc::new(|| {})).unwrap();
+        f.rt.state.changes = Some(Changes::follow(watched));
+        f.rt.update(|s, tx| {
+            poll(s, tx, true);
+        });
+        f
+    }
+
+    fn open(f: &mut Fixture, folder: &Path) {
+        let location = Location::local(folder.to_owned());
+        f.rt.update(move |s, _| s.navigate(location));
+        until(f, |s| !s.pane().loading);
+    }
+
+    fn names(s: &Ui, tab: usize) -> Vec<String> {
+        let mut names: Vec<String> = s.tabs[tab].panes[0]
+            .visible_entries()
+            .map(|entry| entry.name.to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn size(s: &Ui, name: &str) -> Option<u64> {
+        s.pane()
+            .visible_entries()
+            .find(|entry| &*entry.name == name)
+            .and_then(|entry| entry.size_or_folder())
+    }
+
+    fn idle_until(f: &mut Fixture, mut change: impl FnMut(), done: impl Fn(&Ui) -> bool) {
+        crate::patience::wait("the watcher", || {
+            change();
+            f.rt.update(|s, tx| {
+                poll(s, tx, false);
+            });
+            done(&f.rt.state)
+        });
+    }
+
+    fn repeating(f: &mut Fixture, mut change: impl FnMut(), done: impl Fn(&Ui) -> bool) {
+        crate::patience::wait("the change", || {
+            change();
+            f.rt.update(|s, tx| {
+                crate::runtime::poll(s, 0.0, tx);
+            });
+            f.frame();
+            done(&f.rt.state)
+        });
+    }
+
+    fn titles_shown(s: &Ui) -> bool {
+        s.services.config.read().general.show_folder_in_title
+    }
+
+    fn replace(file: &Path, text: &str) {
+        let next = file.with_extension("next");
+        std::fs::write(&next, text).unwrap();
+        std::fs::rename(next, file).unwrap();
+    }
+
+    #[test]
+    fn a_listing_follows_files_as_they_are_made_grown_renamed_and_removed() {
+        isolated(
+            "a_listing_follows_files_as_they_are_made_grown_renamed_and_removed",
+            |home| {
+                let mut f = app();
+                open(&mut f, &home);
+                let file = home.join("grows");
+                let mut held = std::fs::File::create(&file).unwrap();
+                held.write_all(b"a").unwrap();
+                until(&mut f, |s| size(s, "grows") == Some(1));
+                held.write_all(b"bcde").unwrap();
+                until(&mut f, |s| size(s, "grows") == Some(5));
+                std::fs::rename(&file, home.join("renamed")).unwrap();
+                until(&mut f, |s| {
+                    size(s, "renamed") == Some(5) && size(s, "grows").is_none()
+                });
+                std::fs::remove_file(home.join("renamed")).unwrap();
+                until(&mut f, |s| size(s, "renamed").is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn both_listings_follow_a_file_moved_between_and_out_of_them() {
+        isolated(
+            "both_listings_follow_a_file_moved_between_and_out_of_them",
+            |home| {
+                let [left, right, away] = ["left", "right", "away"].map(|name| home.join(name));
+                for folder in [&left, &right, &away] {
+                    std::fs::create_dir(folder).unwrap();
+                }
+                std::fs::write(left.join("a"), "a").unwrap();
+                let mut f = app();
+                open(&mut f, &left);
+                let second = Location::local(right.clone());
+                f.rt.update(move |s, _| s.add_tab(second));
+                until(&mut f, |s| !s.pane().loading);
+                std::fs::rename(left.join("a"), right.join("a")).unwrap();
+                until(&mut f, |s| names(s, 0).is_empty() && names(s, 1) == ["a"]);
+                std::fs::rename(right.join("a"), away.join("a")).unwrap();
+                until(&mut f, |s| names(s, 1).is_empty());
+                std::fs::rename(away.join("a"), left.join("b")).unwrap();
+                until(&mut f, |s| names(s, 0) == ["b"]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_folder_opened_before_it_or_its_parents_exist_fills_in() {
+        isolated(
+            "a_folder_opened_before_it_or_its_parents_exist_fills_in",
+            |home| {
+                let mut f = app();
+                let deep = home.join("one/two/three");
+                open(&mut f, &deep);
+                std::fs::create_dir(home.join("one")).unwrap();
+                std::fs::create_dir(home.join("one/two")).unwrap();
+                std::fs::create_dir(&deep).unwrap();
+                std::fs::write(deep.join("first"), "a").unwrap();
+                until(&mut f, |s| names(s, 0) == ["first"]);
+                std::fs::write(deep.join("second"), "a").unwrap();
+                until(&mut f, |s| names(s, 0) == ["first", "second"]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_linked_folder_follows_the_link_when_it_is_swapped() {
+        isolated(
+            "a_linked_folder_follows_the_link_when_it_is_swapped",
+            |home| {
+                let [old, new, link, next] =
+                    ["old", "new", "link", "next"].map(|name| home.join(name));
+                std::fs::create_dir(&old).unwrap();
+                std::fs::create_dir(&new).unwrap();
+                std::fs::write(old.join("was"), "a").unwrap();
+                std::fs::write(new.join("is"), "a").unwrap();
+                symlink(&old, &link).unwrap();
+                let mut f = app();
+                open(&mut f, &link);
+                until(&mut f, |s| names(s, 0) == ["was"]);
+                symlink(&new, &next).unwrap();
+                std::fs::rename(&next, &link).unwrap();
+                until(&mut f, |s| names(s, 0) == ["is"]);
+                std::fs::write(new.join("later"), "a").unwrap();
+                until(&mut f, |s| names(s, 0) == ["is", "later"]);
+            },
+        );
+    }
+
+    #[test]
+    fn an_idle_window_rereads_edited_settings_and_bookmarks() {
+        isolated(
+            "an_idle_window_rereads_edited_settings_and_bookmarks",
+            |home| {
+                let mut f = app();
+                assert!(titles_shown(&f.rt.state));
+                let config = tally_core::config::Config::path();
+                idle_until(
+                    &mut f,
+                    || {
+                        std::fs::write(&config, "[general]\nshow_folder_in_title = false\n")
+                            .unwrap()
+                    },
+                    |s| !titles_shown(s),
+                );
+                idle_until(
+                    &mut f,
+                    || replace(&config, "[general]\nshow_folder_in_title = true\n"),
+                    titles_shown,
+                );
+                let bookmarks = tally_core::xdg::bookmarks_path();
+                let marked = format!("file://{}\n", home.display());
+                replace(&bookmarks, &marked);
+                until(&mut f, |s| s.bookmarks.len() == 1);
+                replace(&bookmarks, "");
+                until(&mut f, |s| s.bookmarks.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn the_recent_listing_follows_newly_used_files() {
+        isolated("the_recent_listing_follows_newly_used_files", |home| {
+            let used = home.join("used.txt");
+            std::fs::write(&used, "a").unwrap();
+            let mut f = app();
+            f.rt.update(|s, _| s.navigate(Location::Recent));
+            until(&mut f, |s| !s.pane().loading);
+            assert!(names(&f.rt.state, 0).is_empty());
+            repeating(
+                &mut f,
+                || tally_core::recent::add(&used).unwrap(),
+                |s| names(s, 0) == ["used.txt"],
+            );
+        });
+    }
+
+    #[test]
+    fn scripts_and_plugins_are_picked_up_edited_and_switched_off() {
+        isolated(
+            "scripts_and_plugins_are_picked_up_edited_and_switched_off",
+            |home| {
+                let mut f = app();
+                let found = |s: &Ui, name: &str| {
+                    s.services
+                        .plugins()
+                        .records
+                        .iter()
+                        .find(|record| record.name == name)
+                        .map(|record| record.enabled)
+                };
+                let script = tally_core::plugins::scripts_dir().join("shrink");
+                repeating(
+                    &mut f,
+                    || {
+                        std::fs::write(&script, "#!/bin/sh\n# tally.name = Shrink\n").unwrap();
+                        let runnable = std::fs::Permissions::from_mode(0o755);
+                        std::fs::set_permissions(&script, runnable).unwrap();
+                    },
+                    |s| found(s, "Shrink") == Some(true),
+                );
+                let manifest = |name: &str| {
+                    format!(
+                        "id = \"sum\"\nname = \"{name}\"\nrun = \"run.sh\"\n[[actions]]\nid = \"a\"\nlabel = \"A\"\n"
+                    )
+                };
+                let staged = home.join("staged");
+                std::fs::create_dir_all(staged.join("sum")).unwrap();
+                std::fs::write(staged.join("sum/run.sh"), "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(
+                    staged.join("sum/run.sh"),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+                std::fs::write(staged.join("sum/plugin.toml"), manifest("First")).unwrap();
+                std::fs::rename(&staged, tally_core::plugins::plugins_dir()).unwrap();
+                until(&mut f, |s| found(s, "First") == Some(true));
+                let plugin = tally_core::plugins::plugins_dir().join("sum");
+                repeating(
+                    &mut f,
+                    || replace(&plugin.join("plugin.toml"), &manifest("Second")),
+                    |s| found(s, "Second") == Some(true),
+                );
+                let state = tally_core::plugins::state_path();
+                replace(&state, "schema = 1\n[enabled]\nsum = false\n");
+                until(&mut f, |s| found(s, "Second") == Some(false));
+                std::fs::remove_dir_all(&plugin).unwrap();
+                until(&mut f, |s| found(s, "Second").is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn the_sidebar_tree_follows_folders_made_renamed_and_removed() {
+        isolated(
+            "the_sidebar_tree_follows_folders_made_renamed_and_removed",
+            |home| {
+                std::fs::create_dir_all(tally_core::config::config_dir()).unwrap();
+                std::fs::write(
+                    tally_core::config::Config::path(),
+                    "[appearance]\nsidebar_tree = true\n",
+                )
+                .unwrap();
+                let mut f = app();
+                open(&mut f, &home);
+                f.rt.update(|s, _| crate::actions::ensure_folder_tree(s));
+                until(&mut f, |s| s.folder_tree_ready);
+                std::fs::write(home.join("armed"), "a").unwrap();
+                until(&mut f, |s| size(s, "armed") == Some(1));
+                std::fs::create_dir(home.join("made")).unwrap();
+                until(&mut f, |s| s.folder_tree.contains("made"));
+                std::fs::rename(home.join("made"), home.join("moved")).unwrap();
+                until(&mut f, |s| {
+                    s.folder_tree.contains("moved") && !s.folder_tree.contains("made")
+                });
+                std::fs::remove_dir(home.join("moved")).unwrap();
+                until(&mut f, |s| !s.folder_tree.contains("moved"));
+            },
+        );
     }
 }
