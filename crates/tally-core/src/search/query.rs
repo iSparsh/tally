@@ -65,12 +65,30 @@ impl QueryFilters {
         if self.excluded_terms.is_empty() {
             return true;
         }
+        if rel_path.is_ascii() {
+            return !self
+                .excluded_terms
+                .iter()
+                .any(|term| contains_ignoring_ascii_case(rel_path, term.as_bytes()));
+        }
         let lower = String::from_utf8_lossy(rel_path).to_lowercase();
         !self
             .excluded_terms
             .iter()
             .any(|term| lower.contains(term.as_str()))
     }
+}
+
+fn contains_ignoring_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((first, rest)) = needle.split_first() else {
+        return true;
+    };
+    haystack.iter().enumerate().any(|(at, byte)| {
+        byte.eq_ignore_ascii_case(first)
+            && haystack[at + 1..]
+                .get(..rest.len())
+                .is_some_and(|found| found.eq_ignore_ascii_case(rest))
+    })
 }
 
 fn extension_of(leaf: &[u8]) -> Option<&[u8]> {

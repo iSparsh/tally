@@ -73,6 +73,13 @@ pub(crate) struct Scratch {
     pub(crate) raw: Vec<u8>,
 }
 
+#[derive(Default)]
+pub(crate) struct Siblings {
+    scratch: Scratch,
+    parent: Option<u32>,
+    prefix: usize,
+}
+
 pub(crate) struct Postings {
     name_rows_off: Vec<u32>,
     name_rows: Vec<u32>,
@@ -231,6 +238,20 @@ impl Index {
     pub(crate) fn raw_into<'a>(&self, row: usize, scratch: &'a mut Scratch) -> &'a [u8] {
         self.reconstruct(row, scratch);
         &scratch.raw
+    }
+
+    pub(crate) fn sibling_raw<'a>(&self, row: usize, siblings: &'a mut Siblings) -> &'a [u8] {
+        let entry = self.rows[row];
+        let name = self.names.get(entry.name);
+        if siblings.parent == Some(entry.parent()) {
+            siblings.scratch.raw.truncate(siblings.prefix);
+            siblings.scratch.raw.extend_from_slice(name);
+        } else {
+            self.reconstruct(row, &mut siblings.scratch);
+            siblings.parent = Some(entry.parent());
+            siblings.prefix = siblings.scratch.raw.len() - name.len();
+        }
+        &siblings.scratch.raw
     }
 
     fn reconstruct(&self, row: usize, scratch: &mut Scratch) {
@@ -532,6 +553,12 @@ impl Index {
         }
     }
 
+    pub(crate) fn restore_postings(&mut self) {
+        if self.postings.is_none() && self.len() >= PARALLEL_SCORE_AT {
+            self.postings = Postings::build(self).ok();
+        }
+    }
+
     pub fn bytes(&self, allocated: bool) -> usize {
         let count = |len, capacity| if allocated { capacity } else { len };
         std::mem::size_of::<Self>()
@@ -653,9 +680,6 @@ impl Index {
                 watch,
             );
         }
-        if self.postings.is_none() && self.len() >= PARALLEL_SCORE_AT {
-            self.postings = Postings::build(self).ok();
-        }
         self.reclaim();
         true
     }
@@ -734,9 +758,6 @@ impl Index {
                 return Patch::Unchanged;
             }
             self.reclaim();
-            if self.postings.is_none() && self.len() >= PARALLEL_SCORE_AT {
-                self.postings = Postings::build(self).ok();
-            }
             return Patch::Changed;
         };
 
@@ -834,9 +855,6 @@ impl Index {
         }
         self.fill_subtrees(root, &added_dirs, show_hidden, mounts, rules, watch);
         self.reclaim();
-        if self.postings.is_none() && self.len() >= PARALLEL_SCORE_AT {
-            self.postings = Postings::build(self).ok();
-        }
         Patch::Changed
     }
 

@@ -1,12 +1,13 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::path::Path;
 use std::time::SystemTime;
 
+use foldhash::quality::RandomState;
 use rayon::prelude::*;
 
-use crate::entry::{
-    Entry, Sort, SortKey, chain_end, compare_names, compare_places, natural_cmp, split_extension,
-};
+use crate::entry::{Entry, Sort, SortKey, chain_end, compare_names, split_extension};
 use crate::listing::PARALLEL_FROM;
 
 const END: u8 = 0;
@@ -111,23 +112,24 @@ fn push_natural_key(out: &mut Vec<u8>, name: &str) {
     push_text(out, extension);
 }
 
-fn names_of(entries: &[Entry], chosen: &[usize], key: SortKey) -> Names {
+fn names_of<'a>(names: impl Iterator<Item = &'a str>) -> Names {
     let mut bytes = Vec::new();
-    let ends = chosen
-        .iter()
-        .map(|&index| {
-            let entry = &entries[index];
-            if key == SortKey::Location {
-                let place = entry.place();
-                let folder = place.parent().map(|folder| folder.to_string_lossy());
-                push_natural_key(&mut bytes, &folder.unwrap_or_default());
-            } else {
-                push_natural_key(&mut bytes, &entry.name);
-            }
+    let ends = names
+        .map(|name| {
+            push_natural_key(&mut bytes, name);
             bytes.len()
         })
         .collect();
     Names { bytes, ends }
+}
+
+fn name_arenas<'a, T: Sync>(items: &'a [T], name: impl Fn(&'a T) -> &'a str + Sync) -> Vec<Names> {
+    let arena = |part: &'a [T]| names_of(part.iter().map(&name));
+    if items.len() >= PARALLEL_FROM {
+        items.par_chunks(NAMES_PER_ARENA).map(arena).collect()
+    } else {
+        items.chunks(NAMES_PER_ARENA).map(arena).collect()
+    }
 }
 
 fn time_rank(time: Option<SystemTime>) -> i128 {
@@ -175,13 +177,93 @@ fn label_ranks(entries: &[Entry], chosen: &[usize], key: SortKey) -> Vec<i128> {
             }
         })
         .collect();
-    let mut labels: Vec<(String, usize)> = places.into_iter().collect();
-    labels.sort_by(|a, b| natural_cmp(&a.0, &b.0));
-    let mut ranks = vec![0; labels.len()];
-    for (rank, (_, place)) in labels.into_iter().enumerate() {
+    ranked(places, seen)
+}
+
+fn ranked<S>(places: HashMap<String, usize, S>, seen: Vec<usize>) -> Vec<i128> {
+    let labels: Vec<(String, usize)> = places.into_iter().collect();
+    let keys = names_of(labels.iter().map(|(label, _)| label.as_str()));
+    let mut sorted: Vec<(&[u8], &str, usize)> = keys
+        .iter()
+        .zip(&labels)
+        .map(|(key, (label, place))| (key, label.as_str(), *place))
+        .collect();
+    sorted.sort_unstable();
+    let mut ranks = vec![0; sorted.len()];
+    for (rank, (_, _, place)) in sorted.into_iter().enumerate() {
         ranks[place] = rank as i128;
     }
     seen.into_iter().map(|place| ranks[place]).collect()
+}
+
+fn folder_ranks(entries: &[Entry], chosen: &[usize]) -> Vec<i128> {
+    let mut places: HashMap<String, usize, RandomState> = HashMap::default();
+    let mut listed: HashMap<&OsStr, usize, RandomState> = HashMap::default();
+    let mut moved: HashMap<Option<&OsStr>, usize, RandomState> = HashMap::default();
+    let mut place_of = |parent: Option<&Path>| {
+        let folder = parent.map(Path::to_string_lossy).unwrap_or_default();
+        match places.get(folder.as_ref()) {
+            Some(&place) => place,
+            None => {
+                let next = places.len();
+                places.insert(folder.into_owned(), next);
+                next
+            }
+        }
+    };
+    let seen: Vec<usize> = chosen
+        .iter()
+        .map(|&i| {
+            let entry = &entries[i];
+            if let Some(path) = entry.real_path() {
+                let parent = path.parent();
+                return *moved
+                    .entry(parent.map(Path::as_os_str))
+                    .or_insert_with(|| place_of(parent));
+            }
+            let (folder, leaf) = entry.parts();
+            if leaf.is_empty() || leaf == "." {
+                return place_of(entry.path().parent());
+            }
+            *listed
+                .entry(folder)
+                .or_insert_with(|| place_of(entry.path().parent()))
+        })
+        .collect();
+    ranked(places, seen)
+}
+
+pub(crate) fn sort_scored(entries: &mut [Entry]) {
+    let arenas = name_arenas(entries, |entry| &entry.name);
+    let keys = arenas.iter().flat_map(Names::iter);
+    let mut ranked: Vec<(u32, &[u8], &str, usize)> = entries
+        .iter()
+        .zip(keys)
+        .enumerate()
+        .map(|(at, (entry, key))| (entry.score(), key, &*entry.name, at))
+        .collect();
+    let by_rank = |a: &(u32, &[u8], &str, usize), b: &(u32, &[u8], &str, usize)| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(b.1))
+            .then_with(|| a.2.cmp(b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    };
+    if ranked.len() >= PARALLEL_FROM {
+        ranked.par_sort_unstable_by(by_rank);
+    } else {
+        ranked.sort_unstable_by(by_rank);
+    }
+    let mut from: Vec<usize> = ranked.into_iter().map(|ranked| ranked.3).collect();
+    for start in 0..from.len() {
+        let mut at = start;
+        while from[at] != start {
+            let next = from[at];
+            entries.swap(at, next);
+            from[at] = at;
+            at = next;
+        }
+        from[at] = at;
+    }
 }
 
 pub fn needs_details(sort: Sort) -> bool {
@@ -202,18 +284,15 @@ pub fn needs_types(sort: Sort) -> bool {
 }
 
 pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
-    let labels = matches!(
-        sort.key,
-        SortKey::Type | SortKey::Owner | SortKey::Group | SortKey::Permissions
-    )
-    .then(|| label_ranks(entries, &chosen, sort.key));
-    let parallel = chosen.len() >= PARALLEL_FROM;
-    let arena = |part: &[usize]| names_of(entries, part, sort.key);
-    let arenas: Vec<Names> = if parallel {
-        chosen.par_chunks(NAMES_PER_ARENA).map(arena).collect()
-    } else {
-        chosen.chunks(NAMES_PER_ARENA).map(arena).collect()
+    let ranks = match sort.key {
+        SortKey::Type | SortKey::Owner | SortKey::Group | SortKey::Permissions => {
+            Some(label_ranks(entries, &chosen, sort.key))
+        }
+        SortKey::Location => Some(folder_ranks(entries, &chosen)),
+        _ => None,
     };
+    let parallel = chosen.len() >= PARALLEL_FROM;
+    let arenas = name_arenas(&chosen, |&index| &entries[index].name);
     let names: Vec<&[u8]> = arenas.iter().flat_map(Names::iter).collect();
     let key = |at: usize, name| {
         let index = chosen[at];
@@ -225,15 +304,17 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
             _ => 1,
         };
         let rank = match sort.key {
-            SortKey::Name | SortKey::Location => 0,
+            SortKey::Name => 0,
             SortKey::Size => entry.size_or_folder().unwrap_or(0).into(),
             SortKey::Items => entry.folder_items().unwrap_or(0).into(),
             SortKey::Modified => time_rank(entry.modified),
             SortKey::Accessed => time_rank(entry.accessed),
             SortKey::Created => time_rank(entry.created),
-            SortKey::Type | SortKey::Owner | SortKey::Group | SortKey::Permissions => {
-                labels.as_ref().map_or(0, |ranks| ranks[at])
-            }
+            SortKey::Type
+            | SortKey::Owner
+            | SortKey::Group
+            | SortKey::Permissions
+            | SortKey::Location => ranks.as_ref().map_or(0, |ranks| ranks[at]),
         };
         Key {
             class,
@@ -249,12 +330,7 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
                 .cmp(&b.rank)
                 .then_with(|| a.name.cmp(b.name))
                 .then_with(|| {
-                    let (a, b) = (&entries[a.index as usize], &entries[b.index as usize]);
-                    let place = match sort.key {
-                        SortKey::Location => compare_places(a, b),
-                        _ => Ordering::Equal,
-                    };
-                    place.then_with(|| compare_names(a, b))
+                    compare_names(&entries[a.index as usize], &entries[b.index as usize])
                 });
             if sort.descending { ord.reverse() } else { ord }
         })
@@ -276,7 +352,7 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entry::{Measured, compare};
+    use crate::entry::{Measured, compare, natural_cmp};
     use std::time::Duration;
 
     const PIECES: [&str; 22] = [
@@ -473,6 +549,62 @@ mod tests {
         ] {
             let by_key = natural_key(a).cmp(&natural_key(b)).then_with(|| a.cmp(b));
             assert_eq!(by_key, natural_cmp(a, b), "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn location_orders_awkward_folders_like_comparing_entries() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw = |bytes: &[u8]| std::path::PathBuf::from(OsStr::from_bytes(bytes));
+        let listed = [
+            "/",
+            "/top",
+            "bare",
+            "rel/a",
+            "/d2/x",
+            "/d10/x",
+            "/D2/y",
+            "/d2/sub/x",
+            "/d2//x2",
+            "/d2/./x3",
+            "/d2/..",
+            "/é/x",
+            "/É/x",
+            "/same/b",
+            "/same/a10",
+            "/same/a9",
+            "/same/A9",
+        ];
+        let mut entries: Vec<Entry> = listed
+            .iter()
+            .map(|path| Entry::from_path(*path, false))
+            .collect();
+        for path in [
+            raw(b"/bad\xff/b"),
+            raw(b"/bad\xfe/a"),
+            raw(b"/same/c"),
+            raw(b"/d2/w"),
+            raw(b"/"),
+            raw(b"lone"),
+        ] {
+            let mut entry = Entry::from_path("/trash/files/t", false);
+            entry.set_real_path(Some(path));
+            entries.push(entry);
+        }
+        for descending in [false, true] {
+            let sort = Sort {
+                key: SortKey::Location,
+                descending,
+                ..Sort::default()
+            };
+            let mut wanted: Vec<usize> = (0..entries.len()).collect();
+            wanted.sort_by(|&a, &b| compare(&entries[a], &entries[b], sort).then(a.cmp(&b)));
+            assert_eq!(
+                order(&entries, (0..entries.len()).collect(), sort),
+                wanted,
+                "descending {descending}"
+            );
         }
     }
 }
