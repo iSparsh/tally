@@ -3,7 +3,7 @@ use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -15,7 +15,8 @@ use tally_core::location::Location;
 
 use crate::services::PortalRequest;
 
-static STARTED: OnceLock<()> = OnceLock::new();
+static ANSWERING: Mutex<Option<MainLoop>> = Mutex::new(None);
+static ANSWERER: Mutex<()> = Mutex::new(());
 const CLOSE_POLL: Duration = Duration::from_millis(500);
 
 const FILE_MANAGER: &str = "org.freedesktop.FileManager1";
@@ -51,15 +52,27 @@ const FAILED: u32 = 2;
 
 type Values = HashMap<String, Variant>;
 
-pub fn start(_services: Arc<crate::services::Services>) {
-    if STARTED.set(()).is_err() {
+pub fn answer_for_files(on: bool) {
+    let mut answering = ANSWERING.lock().unwrap_or_else(PoisonError::into_inner);
+    if on == answering.is_some() {
         return;
     }
+    if let Some(serving) = answering.take() {
+        serving.context().invoke(move || serving.quit());
+        return;
+    }
+    let serving = MainLoop::new(Some(&MainContext::new()), false);
+    *answering = Some(serving.clone());
     std::thread::Builder::new()
         .name("tally-portal".into())
         .spawn(move || {
-            if let Err(e) = serve(true) {
+            let _turn = ANSWERER.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(e) = serve(&serving, true) {
                 tracing::debug!("FileManager1 service: {e}");
+            }
+            let mut answering = ANSWERING.lock().unwrap_or_else(PoisonError::into_inner);
+            if answering.as_ref() == Some(&serving) {
+                *answering = None;
             }
         })
         .ok();
@@ -422,13 +435,12 @@ fn export(
         .build()?)
 }
 
-fn serve(with_file_manager: bool) -> Result<()> {
-    let context = MainContext::new();
-    context.with_thread_default(|| {
+fn serve(serving: &MainLoop, with_file_manager: bool) -> Result<()> {
+    serving.context().with_thread_default(|| {
         let bus = bus::session().context("connecting to the session bus")?;
-        if with_file_manager {
+        let (name, exported) = if with_file_manager {
             let services = crate::services::Services::global();
-            export(
+            let exported = export(
                 &bus,
                 FILE_MANAGER_PATH,
                 FILE_MANAGER_METHODS,
@@ -437,9 +449,9 @@ fn serve(with_file_manager: bool) -> Result<()> {
                     invocation.return_value(None);
                 },
             )?;
-            bus::own_name(&bus, FILE_MANAGER)?;
+            (FILE_MANAGER, exported)
         } else {
-            export(
+            let exported = export(
                 &bus,
                 CHOOSER_PATH,
                 CHOOSER_METHODS,
@@ -448,20 +460,27 @@ fn serve(with_file_manager: bool) -> Result<()> {
                     invocation.return_future_local(async { Ok(Some(answer.await.to_variant())) });
                 },
             )?;
-            bus::own_name(&bus, CHOOSER_NAME)?;
-        }
-        let serving = MainLoop::new(Some(&context), false);
-        bus.connect_closed({
+            (CHOOSER_NAME, exported)
+        };
+        let closed = bus.connect_closed({
             let serving = serving.clone();
             move |_, _, _| serving.quit()
         });
-        serving.run();
-        Ok(())
+        let owned = bus::own_name(&bus, name);
+        if owned.is_ok() {
+            serving.run();
+        }
+        bus.disconnect(closed);
+        let _ = bus.unregister_object(exported);
+        if owned.is_ok() && !bus.is_closed() {
+            bus::release_name(&bus, name)?;
+        }
+        owned
     })?
 }
 
 pub fn run_daemon() -> Result<()> {
-    serve(false)
+    serve(&MainLoop::new(Some(&MainContext::new()), false), false)
 }
 
 #[cfg(test)]

@@ -220,6 +220,9 @@ fn main() {
         return;
     }
 
+    let show_files = args
+        .iter()
+        .any(|a| a == tally_core::defaults::SHOW_FILES_FLAG);
     let new_window = args.iter().any(|a| a == "--new-window" || a == "-n");
     args.retain(|a| !a.starts_with("--new-window") && a != "-n" && a != "--no-portal");
     let cwd = std::env::current_dir().ok();
@@ -274,7 +277,8 @@ fn main() {
             let slot = primary.clone();
             move || {
                 let mut ui = Ui::new(initial.clone(), None);
-                if initial.is_none() && !new_window {
+                ui.waiting_for_files = show_files;
+                if initial.is_none() && !new_window && !show_files {
                     let mut windows = ui.services.last_session().into_iter();
                     if let Some(first) = windows.next() {
                         ui.apply_def(first);

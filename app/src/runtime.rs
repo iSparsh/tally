@@ -37,7 +37,7 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     if s.services.config().advanced.ipc {
         crate::ipc::start(s.services.clone());
     }
-    crate::portal::start(s.services.clone());
+    s.services.background(answer_for_files);
     if s.services.away.load(std::sync::atomic::Ordering::Acquire) {
         s.services.wake();
     }
@@ -49,6 +49,16 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     actions::read_templates(s);
     if s.chooser_request.is_none() {
         actions::ensure_folder_tree(s);
+    }
+}
+
+fn answer_for_files() {
+    let defaults = tally_core::defaults::Defaults::here();
+    if defaults.answers_for_files() {
+        crate::portal::answer_for_files(true);
+        if let Err(e) = defaults.drop_stale_service() {
+            tracing::debug!("FileManager1 service: {e:#}");
+        }
     }
 }
 
@@ -898,6 +908,7 @@ fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
             selection,
             properties,
         } => {
+            let waiting = std::mem::take(&mut s.waiting_for_files);
             if let Some(index) = s.tabs.iter().position(|tab| {
                 let pane = tab.active_pane();
                 pane.location.same_folder(&folder) && pane.search.is_none()
@@ -907,6 +918,9 @@ fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
                 s.start_pane_listing(id, &s.services.config());
             } else {
                 s.add_tab(folder);
+                if waiting {
+                    s.remove_tab(0);
+                }
             }
             let pane = s.pane_mut();
             pane.pending_properties = selection.first().filter(|_| properties).cloned();

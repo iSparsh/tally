@@ -65,11 +65,9 @@ For a user-local install, use `make install PREFIX="$HOME/.local"` and make sure
 `$HOME/.local/bin` is on your session's `PATH`. Uninstall with `make uninstall`
 and the same `PREFIX`.
 
-Make Tally the default file manager:
-
-```sh
-xdg-mime default dev.tally.Tally.desktop inode/directory
-```
+Installing leaves your current file manager and file picker as they are. To use
+Tally instead, choose **Make Default** in Settings > General. Choose
+**Switch Back** there before you uninstall.
 
 ## Run
 

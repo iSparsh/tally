@@ -18,6 +18,7 @@ use tally_core::config::{
     ActivationMode, ColorScheme, Config, DateFormat, Density, DropAction, FilenameTruncation,
     IconTheme, PaletteSearch, ThumbnailPolicy, TimeFormat, ToolbarItem, TypingMode, ViewMode,
 };
+use tally_core::defaults::Defaults;
 use tally_core::entry::{GroupKey, SortKey};
 use tally_core::plugins::{Bundled, PluginRecord};
 
@@ -78,6 +79,7 @@ fn description_style(k: &Kit) -> TextStyle {
     k.ty.ui.lh(18.0)
 }
 
+const GENERAL_TAB: usize = 0;
 const THUMBNAILS_TAB: usize = 5;
 const SAVED_SHOWN: std::time::Duration = std::time::Duration::from_millis(1400);
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
@@ -108,6 +110,8 @@ pub struct SettingsState {
     pub highlight: Option<(String, std::time::Instant)>,
     pub restore_armed: Option<std::time::Instant>,
     pub page: Option<PathBuf>,
+    pub is_default: Option<bool>,
+    pub choosing_default: bool,
     pub looked_at: Option<std::time::Instant>,
     pub plugin_fields: HashMap<(String, String), TextEdit>,
     pub plugin_settings_undo: Option<(
@@ -169,6 +173,8 @@ impl SettingsState {
             highlight: None,
             restore_armed: None,
             page: None,
+            is_default: None,
+            choosing_default: false,
             looked_at: None,
             plugin_fields,
             plugin_settings_undo: None,
@@ -313,17 +319,65 @@ pub fn reveal(s: &mut Ui, item: &SettingItem, tx: &mut Tx) {
     tx.scroll_center(item.key.clone());
 }
 
+fn look_at_defaults(s: &mut Ui) {
+    s.services.offload(
+        s.id,
+        || Defaults::here().is_tally(),
+        |s, _, is_default| {
+            if let Some(state) = s.settings.as_mut()
+                && !state.choosing_default
+            {
+                state.is_default = Some(is_default);
+            }
+        },
+    );
+}
+
+fn choose_default(s: &mut Ui, tally: bool) {
+    let Some(state) = s.settings.as_mut().filter(|state| !state.choosing_default) else {
+        return;
+    };
+    state.choosing_default = true;
+    s.services.offload(
+        s.id,
+        move || {
+            let defaults = Defaults::here();
+            let done = defaults.set(tally);
+            crate::portal::answer_for_files(defaults.answers_for_files());
+            (done, defaults.is_tally())
+        },
+        move |s, _, (done, is_default)| {
+            if let Some(state) = s.settings.as_mut() {
+                state.choosing_default = false;
+                state.is_default = Some(is_default);
+            }
+            if let Err(error) = done {
+                actions::error_with_location(
+                    s,
+                    "Could not finish changing the default file manager",
+                    format!("{error:#}"),
+                    Some("Default File Manager"),
+                );
+            }
+        },
+    );
+}
+
 pub fn poll(s: &mut Ui, tx: &mut Tx) -> bool {
     let Some(state) = s.settings.as_mut() else {
         return false;
     };
-    if !s.away && matches!(state.tab, PLUGINS_TAB | THUMBNAILS_TAB) {
+    if !s.away && matches!(state.tab, GENERAL_TAB | PLUGINS_TAB | THUMBNAILS_TAB) {
         match state.looked_at.map(|at| at.elapsed()) {
             Some(age) if age < LOOK_AGAIN => tx.wake_after(LOOK_AGAIN - age),
             _ => {
                 state.looked_at = Some(std::time::Instant::now());
-                let plugins = state.tab == PLUGINS_TAB;
-                crate::bundled::look(s);
+                let (general, plugins) = (state.tab == GENERAL_TAB, state.tab == PLUGINS_TAB);
+                if general {
+                    look_at_defaults(s);
+                } else {
+                    crate::bundled::look(s);
+                }
                 if plugins && crate::nearby::is_on(s, Bundled::Tailscale) {
                     crate::nearby::ask_after_tailscale(s);
                 }
@@ -837,7 +891,7 @@ fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
     CAPTURE_TAB.with(|t| t.set(index));
     match index {
-        0 => general(s, k, query, settings),
+        GENERAL_TAB => general(s, k, query, settings),
         1 => appearance(s, k, query, settings),
         2 => toolbar(s, k, query),
         3 => views(s, k, query),
@@ -861,6 +915,24 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
     let c = &config.general;
     let sc = &config.search;
     let mut p = Panel::new(k, query);
+
+    let is_default = settings.is_default.unwrap_or(false);
+    p.section("");
+    p.action(
+        "Default file manager",
+        if is_default {
+            "Folders and file dialogs from other apps open in Tally."
+        } else {
+            "Open folders and file dialogs from other apps in Tally."
+        },
+        Button::new(if is_default {
+            "Switch Back"
+        } else {
+            "Make Default"
+        })
+        .disabled(settings.is_default.is_none() || settings.choosing_default)
+        .on_press(move |s: &mut Ui| choose_default(s, !is_default)),
+    );
 
     p.section("Opening");
     p.choice(

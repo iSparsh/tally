@@ -17,6 +17,7 @@ pub mod arrange;
 pub mod background;
 pub mod bus;
 pub mod config;
+pub mod defaults;
 pub mod entry;
 pub mod ipc;
 pub mod journal;
