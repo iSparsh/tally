@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use ring::digest::{self, SHA256};
+use rustix::net::{AddressFamily, SocketFlags, SocketType, bind, socket_with, sockopt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -16,18 +18,15 @@ use rustls::{
     ServerConfig, ServerConnection, SignatureScheme, StreamOwned,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use socket2::{Domain, Protocol as SockProtocol, Socket, Type};
 
 use crate::nearby::{
-    TransferProgress, clean_display_text, http, sanitize_relative_path, unique_wire_name,
-    write_stream_atomically,
+    TransferProgress, certificate, clean_display_text, http, sanitize_relative_path,
+    unique_wire_name, write_stream_atomically,
 };
 
 pub const DEFAULT_PORT: u16 = 53317;
 pub const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
 pub const PROTOCOL_VERSION: &str = "2.0";
-pub const DEFAULT_RECEIVE_DURATION: Duration = Duration::from_secs(600);
 pub const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 pub const DISCOVER_WINDOW: Duration = Duration::from_secs(2);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -205,19 +204,17 @@ pub struct Identity {
 
 impl Identity {
     pub fn generate() -> Result<Self, LocalSendError> {
-        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-            .map_err(|e| LocalSendError::Message(format!("Could not generate certificate: {e}")))?;
-        let cert_der = certified.cert.der().to_vec();
-        let key_der = certified.signing_key.serialize_der();
-        let fingerprint = sha256_upper_hex(&cert_der);
+        let made = certificate::self_signed()
+            .map_err(|_| LocalSendError::Message("Could not generate a certificate".into()))?;
+        let fingerprint = sha256_upper_hex(&made.certificate);
         let provider = Arc::new(crypto_provider());
         let server_config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| LocalSendError::Message(format!("TLS config failed: {e}")))?
             .with_no_client_auth()
             .with_single_cert(
-                vec![CertificateDer::from(cert_der)],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+                vec![CertificateDer::from(made.certificate)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.key)),
             )
             .map_err(|e| LocalSendError::Message(format!("TLS certificate failed: {e}")))?;
         Ok(Self {
@@ -228,13 +225,11 @@ impl Identity {
 }
 
 fn sha256_upper_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02X}");
-    }
-    out
+    digest::digest(&SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect()
 }
 
 #[derive(Debug)]
@@ -638,18 +633,18 @@ fn handle_register_callback(
 }
 
 fn bind_multicast_udp(addr: Ipv4Addr, port: u16) -> Result<UdpSocket, LocalSendError> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(SockProtocol::UDP))
-        .map_err(|e| LocalSendError::Message(format!("Could not create UDP socket: {e}")))?;
-    let _ = socket.set_reuse_address(true);
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    socket
-        .bind(&bind_addr.into())
-        .or_else(|_| {
-            let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-            socket.bind(&fallback.into())
-        })
+    let socket = socket_with(
+        AddressFamily::INET,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| LocalSendError::Message(format!("Could not create UDP socket: {e}")))?;
+    let _ = sockopt::set_socket_reuseaddr(&socket, true);
+    bind(&socket, &SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
+        .or_else(|_| bind(&socket, &SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
         .map_err(|e| LocalSendError::Message(format!("Could not bind UDP port: {e}")))?;
-    let udp: UdpSocket = socket.into();
+    let udp = UdpSocket::from(socket);
     let _ = udp.join_multicast_v4(&addr, &Ipv4Addr::UNSPECIFIED);
     let _ = udp.set_multicast_loop_v4(true);
     let _ = udp.set_nonblocking(true);
@@ -970,22 +965,6 @@ pub struct ReceiverConfig {
     pub multicast: bool,
     pub duration: Duration,
     pub session_idle_timeout: Duration,
-}
-
-impl ReceiverConfig {
-    pub fn lan_default(alias: String, dest_dir: PathBuf, pin: Option<String>) -> Self {
-        Self {
-            alias,
-            dest_dir,
-            pin,
-            bind_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            port: DEFAULT_PORT,
-            protocol: Protocol::Https,
-            multicast: true,
-            duration: DEFAULT_RECEIVE_DURATION,
-            session_idle_timeout: DEFAULT_SESSION_IDLE_TIMEOUT,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1842,13 +1821,13 @@ fn random_token(seed: &str) -> String {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let mut hasher = Sha256::new();
+        let mut hasher = digest::Context::new(&SHA256);
         hasher.update(seed.as_bytes());
-        hasher.update(seq.to_le_bytes());
-        hasher.update(nanos.to_le_bytes());
-        hasher.update(std::process::id().to_le_bytes());
-        let digest = hasher.finalize();
-        bytes.copy_from_slice(&digest[..16]);
+        hasher.update(&seq.to_le_bytes());
+        hasher.update(&nanos.to_le_bytes());
+        hasher.update(&std::process::id().to_le_bytes());
+        let digest = hasher.finish();
+        bytes.copy_from_slice(&digest.as_ref()[..16]);
     }
     let mut out = String::with_capacity(32);
     for byte in &bytes {
@@ -1871,7 +1850,7 @@ mod tests {
             port: 0,
             protocol,
             multicast: false,
-            duration: DEFAULT_RECEIVE_DURATION,
+            duration: Duration::from_secs(600),
             session_idle_timeout: DEFAULT_SESSION_IDLE_TIMEOUT,
         })
         .unwrap()

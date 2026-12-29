@@ -415,9 +415,9 @@ fn expand_absolute_root(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let path = if trimmed == "~" {
-        dirs::home_dir()?
+        crate::xdg::home_dir()?
     } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        dirs::home_dir()?.join(rest)
+        crate::xdg::home_dir()?.join(rest)
     } else {
         let p = PathBuf::from(trimmed);
         if !p.is_absolute() {

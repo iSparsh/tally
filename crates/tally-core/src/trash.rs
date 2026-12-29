@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::entry::Entry;
 use crate::journal::Journal;
+use crate::mounts::MountTable;
 use crate::operations::DeleteTarget;
 use crate::operations::{CopyRecord, OpContext, OpReport, Progress, written};
 use crate::safe_fs::{create_new_private, rename_new};
@@ -79,9 +80,7 @@ pub fn home_trash() -> PathBuf {
     if let Some(dir) = std::env::var_os("TALLY_TRASH_DIR") {
         return PathBuf::from(dir);
     }
-    dirs::data_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
-        .join("Trash")
+    crate::xdg::data_home().join("Trash")
 }
 
 pub fn list_entries() -> Result<Vec<Entry>> {
@@ -121,13 +120,10 @@ pub fn volume_summary(volume: &Path) -> Result<(usize, u64)> {
         };
         for entry in read {
             let entry = entry.with_context(|| format!("reading {}", files.display()))?;
-            let path = entry.path();
-            let is_dir = path.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false);
             count += 1;
-            size = size.saturating_add(if is_dir {
-                directory_size(&path).unwrap_or(0)
-            } else {
-                path.symlink_metadata().map(|m| m.len()).unwrap_or(0)
+            size = size.saturating_add(match entry.metadata() {
+                Ok(meta) if meta.is_dir() => directory_size(&entry.path()).unwrap_or(0),
+                found => found.map_or(0, |meta| meta.len()),
             });
         }
     }
@@ -152,17 +148,12 @@ fn collect_items(roots: &[PathBuf]) -> Result<Vec<TrashItem>> {
             let trashed_path = files.join(&name);
             let info_path = info.join(info_file_name(&name));
             let meta = read_info(&info_path).ok();
-            let is_dir = trashed_path
-                .symlink_metadata()
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
+            let found = item.metadata();
+            let is_dir = found.as_ref().is_ok_and(|meta| meta.is_dir());
             let size = if is_dir {
                 sizes.size_of(&trashed_path, &info_path)
             } else {
-                trashed_path
-                    .symlink_metadata()
-                    .map(|m| m.len())
-                    .unwrap_or(0)
+                found.map_or(0, |meta| meta.len())
             };
             out.push(TrashItem {
                 trashed_path,
@@ -969,10 +960,7 @@ pub fn find_info_for(trashed: &Path) -> Result<PathBuf> {
     }
 }
 
-pub fn delete_items(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
-    delete_items_in(&all_trash_roots(), paths, ctx)
-}
-
+#[cfg(test)]
 fn delete_items_in(roots: &[PathBuf], paths: &[PathBuf], ctx: &OpContext) -> OpReport {
     delete_checked(roots, paths, ctx, |path| path, |_| Ok(()))
 }
@@ -1150,7 +1138,7 @@ pub(crate) fn sweep_tree(path: &Path, sweep: &mut Sweep) -> io::Result<()> {
         sweep.removed(path);
         return Ok(());
     }
-    crate::mounts::check_unmounted(path)?;
+    let mounts = crate::mounts::check_unmounted(path)?;
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::other("this folder cannot be deleted"));
     };
@@ -1162,7 +1150,7 @@ pub(crate) fn sweep_tree(path: &Path, sweep: &mut Sweep) -> io::Result<()> {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    remove_in(&parent, name, &path, &removal_mounts(), sweep)
+    remove_in(&parent, name, &path, &mounts.mountpoints(), sweep)
 }
 
 struct TrashedPath {
@@ -1240,16 +1228,9 @@ fn remove_trashed(
 }
 
 fn removal_mounts() -> Vec<PathBuf> {
-    let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else {
-        return Vec::new();
-    };
-    text.lines()
-        .filter_map(|line| {
-            line.split(' ')
-                .nth(4)
-                .map(|mount| crate::mounts::decode_mount(mount.as_bytes()))
-        })
-        .collect()
+    MountTable::read()
+        .map(|table| table.mountpoints())
+        .unwrap_or_default()
 }
 
 fn mounted_subtree<'a>(path: &Path, mounts: &'a [PathBuf]) -> Option<&'a Path> {
@@ -1608,28 +1589,14 @@ pub fn topdir_for(path: &Path) -> PathBuf {
 }
 
 fn mounted_trash_dirs() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let Ok(text) = fs::read_to_string("/proc/self/mounts") else {
-        return out;
-    };
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let _dev = parts.next();
-        let Some(mount) = parts.next() else { continue };
-        if !parts.next().is_some_and(crate::mounts::local_fstype)
-            || parts
-                .next()
-                .is_some_and(|opts| opts.split(',').any(|opt| opt == "x-gvfs-notrash"))
-        {
-            continue;
-        }
-        let path = crate::mounts::decode_mount(mount.as_bytes());
-        if crate::remote::is_gvfs(&path) {
-            continue;
-        }
-        out.extend(trash_roots_at(&path));
-    }
-    out
+    let table = MountTable::read().unwrap_or_default();
+    table
+        .records()
+        .iter()
+        .filter(|mount| mount.is_local() && !mount.trash_off)
+        .filter(|mount| !crate::remote::is_gvfs(&mount.mountpoint))
+        .flat_map(|mount| trash_roots_at(&mount.mountpoint))
+        .collect()
 }
 
 fn trash_roots_at(volume: &Path) -> Vec<PathBuf> {

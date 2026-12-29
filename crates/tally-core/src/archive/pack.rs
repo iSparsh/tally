@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, Timelike};
+use gio::glib::{Checksum, ChecksumType};
 use serde::{Deserialize, Serialize};
 
 use super::{ArchiveFormat, Compression, Meter, Metered};
@@ -206,7 +207,7 @@ struct Packer<'p, 'a, 'c> {
     options: zip::write::SimpleFileOptions,
     meter: &'p mut Meter<'c>,
     journal: Option<&'a Journal>,
-    names: md5::Context,
+    names: Checksum,
     entries: u64,
     skip: Option<Saved>,
     saved: (Instant, u64),
@@ -304,7 +305,7 @@ fn write(
         saved: (Instant::now(), 0),
         meter,
         journal: ctx.journal.as_ref(),
-        names: md5::Context::new(),
+        names: Checksum::new(ChecksumType::Md5).context("starting a checksum")?,
         entries: 0,
         skip,
         index: None,
@@ -405,13 +406,13 @@ impl Packer<'_, '_, '_> {
     }
 
     fn completed(&mut self, name: &Path) {
-        self.names.consume(name.as_os_str().as_bytes());
-        self.names.consume([0]);
+        self.names.update(name.as_os_str().as_bytes());
+        self.names.update(&[0]);
         self.entries += 1;
     }
 
     fn digest(&self) -> String {
-        format!("{:x}", self.names.clone().compute())
+        self.names.clone().string().unwrap_or_default()
     }
 
     fn add(&mut self, item: &Item, from: Option<Partial>) -> Result<()> {

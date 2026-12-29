@@ -10,6 +10,7 @@ pub enum Lane {
     Media,
     Page,
     Player,
+    Suggestions,
 }
 
 type Work = Box<dyn FnOnce() + Send>;

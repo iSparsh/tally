@@ -1,7 +1,10 @@
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::Value;
+use gio::DBusSignalFlags;
+use gio::glib::MainContext;
+use gio::prelude::*;
+use tally_core::bus::{self, Object, Options};
 
 use super::*;
 
@@ -22,6 +25,16 @@ pub struct Post<'a> {
     pub detail: &'a str,
     pub replaces: u32,
     pub offers_open: bool,
+}
+
+#[derive(Default)]
+struct Answer {
+    token: RefCell<Option<String>>,
+    opened: Cell<Option<bool>>,
+}
+
+pub struct Opened {
+    pub token: Option<String>,
 }
 
 impl Services {
@@ -73,29 +86,28 @@ pub fn close(id: u32) {
     if id == 0 {
         return;
     }
-    let closed = Connection::session().and_then(|bus| {
-        Proxy::new(&bus, NAME, PATH, NAME)?.call::<_, _, ()>("CloseNotification", &id)
+    let closed = bus::session().map_err(Into::into).and_then(|bus| {
+        Object::new(&bus, NAME, PATH, NAME).call::<()>("CloseNotification", &(id,))
     });
     if let Err(error) = closed {
         tracing::debug!("closing a notification: {error}");
     }
 }
 
-fn send(services: &Services, notice: &Notice) -> zbus::Result<()> {
+fn send(services: &Services, notice: &Notice) -> anyhow::Result<()> {
     let post = Post {
         title: &notice.title,
         detail: &notice.detail,
         replaces: 0,
         offers_open: notice.window.is_some(),
     };
-    let mut token = None;
-    let opened = deliver(&post, &mut token, |sent| {
+    let opened = deliver(&post, |sent| {
         if notice.window.is_some() {
             services.notice.store(sent, Ordering::Release);
         }
     })?;
-    if opened {
-        if let Some(token) = token {
+    if let Some(opened) = opened {
+        if let Some(token) = opened.token {
             services.activate(&token);
         }
         services.push_command(AppCommand::Focus {
@@ -105,24 +117,52 @@ fn send(services: &Services, notice: &Notice) -> zbus::Result<()> {
     Ok(())
 }
 
-pub fn deliver(
-    post: &Post,
-    token: &mut Option<String>,
-    delivered: impl FnOnce(u32),
-) -> zbus::Result<bool> {
-    let bus = Connection::session()?;
-    let server = Proxy::new(&bus, NAME, PATH, NAME)?;
-    let answers = match post.offers_open {
-        true => Some(server.receive_all_signals()?),
-        false => None,
-    };
-    let actions: &[&str] = if answers.is_some() {
-        &[OPEN, "Open"]
-    } else {
-        &[]
-    };
-    let hints = HashMap::from([("desktop-entry", Value::from(crate::APP_ID))]);
-    let sent: u32 = server.call(
+pub fn deliver(post: &Post, delivered: impl FnOnce(u32)) -> anyhow::Result<Option<Opened>> {
+    let bus = bus::session()?;
+    if !post.offers_open {
+        delivered(notify(&bus, post, &[])?);
+        return Ok(None);
+    }
+    let context = MainContext::new();
+    context.with_thread_default(|| {
+        let id = Rc::new(Cell::new(0));
+        let answer = Rc::new(Answer::default());
+        let _signals = bus.subscribe_to_signal(
+            Some(NAME),
+            Some(NAME),
+            None,
+            Some(PATH),
+            None,
+            DBusSignalFlags::NONE,
+            {
+                let (id, answer) = (id.clone(), answer.clone());
+                move |signal| answer.hear(id.get(), signal.signal_name, signal.parameters)
+            },
+        );
+        let closed = bus.connect_closed({
+            let context = context.clone();
+            move |_, _, _| context.wakeup()
+        });
+        let sent = notify(&bus, post, &[OPEN, "Open"]);
+        if let Ok(sent) = sent {
+            id.set(sent);
+            delivered(sent);
+            while answer.opened.get().is_none() && !bus.is_closed() {
+                context.iteration(true);
+            }
+        }
+        bus.disconnect(closed);
+        sent.map(|_| {
+            (answer.opened.get() == Some(true)).then(|| Opened {
+                token: answer.token.take(),
+            })
+        })
+    })?
+}
+
+fn notify(bus: &gio::DBusConnection, post: &Post, actions: &[&str]) -> anyhow::Result<u32> {
+    let hints = Options::from([("desktop-entry", crate::APP_ID.to_variant())]);
+    let (sent,) = Object::new(bus, NAME, PATH, NAME).call(
         "Notify",
         &(
             APP_NAME,
@@ -135,34 +175,19 @@ pub fn deliver(
             DEFAULT_EXPIRY,
         ),
     )?;
-    delivered(sent);
-    for signal in answers.into_iter().flatten() {
-        let header = signal.header();
-        let member = header.member().map(|member| member.as_str().to_owned());
-        match member.as_deref() {
-            Some("ActivationToken") => {
-                if let Ok((id, given)) = signal.body().deserialize::<(u32, String)>()
-                    && id == sent
-                {
-                    *token = Some(given);
-                }
-            }
-            Some("ActionInvoked") => {
-                if let Ok((id, _)) = signal.body().deserialize::<(u32, String)>()
-                    && id == sent
-                {
-                    return Ok(true);
-                }
-            }
-            Some("NotificationClosed") => {
-                if let Ok((id, _)) = signal.body().deserialize::<(u32, u32)>()
-                    && id == sent
-                {
-                    return Ok(false);
-                }
-            }
+    Ok(sent)
+}
+
+impl Answer {
+    fn hear(&self, sent: u32, member: &str, body: &gio::glib::Variant) {
+        if body.n_children() == 0 || body.child_value(0).get() != Some(sent) {
+            return;
+        }
+        match member {
+            "ActivationToken" => *self.token.borrow_mut() = body.child_value(1).get(),
+            "ActionInvoked" => self.opened.set(Some(true)),
+            "NotificationClosed" if self.opened.get().is_none() => self.opened.set(Some(false)),
             _ => (),
         }
     }
-    Ok(false)
 }

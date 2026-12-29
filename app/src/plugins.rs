@@ -689,7 +689,8 @@ fn start_action_job(
     input: Option<String>,
 ) {
     let kind = if record.source.is_script() {
-        let cwd = folder.unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
+        let cwd = folder
+            .unwrap_or_else(|| tally_core::xdg::home_dir().unwrap_or_else(|| PathBuf::from("/")));
         PluginJobKind::Script { cwd, input }
     } else {
         let utf8_selected = match utf8_paths(&paths) {

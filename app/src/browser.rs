@@ -890,7 +890,7 @@ fn list_row(
                 .w(width)
                 .items_center()
                 .child(
-                    text(detail_value(entry, key))
+                    text(detail_value(entry, key, config))
                         .font(k.ty.text_small)
                         .color(if selected && selection_lit(s, focused) {
                             k.c.text_base
@@ -1286,7 +1286,7 @@ fn grid_tile(
         );
     }
     if config.views.show_size_caption {
-        captions.push(detail_value(entry, SortKey::Size));
+        captions.push(detail_value(entry, SortKey::Size, config));
     }
     if config.views.show_type_caption {
         captions.extend(entry.known_type_label());
@@ -1547,7 +1547,7 @@ pub fn size_label(size: u64, partial: bool) -> String {
     format!("{}{}", format_size(size), if partial { "+" } else { "" })
 }
 
-pub fn detail_value(entry: &Entry, key: SortKey) -> String {
+fn detail_value(entry: &Entry, key: SortKey, config: &Config) -> String {
     let named = matches!(
         key,
         SortKey::Name | SortKey::Type | SortKey::Location | SortKey::Items
@@ -1555,6 +1555,8 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
     if !named && !entry.has_details() {
         return String::new();
     }
+    let views = &config.views;
+    let time = |at| format_time(at, views.date_format, views.time_format);
     match key {
         SortKey::Name => entry.name.to_string(),
         SortKey::Type => entry.known_type_label().unwrap_or_default(),
@@ -1567,30 +1569,9 @@ pub fn detail_value(entry: &Entry, key: SortKey) -> String {
                 format_size(entry.size)
             }
         }
-        SortKey::Modified => {
-            let config = crate::services::Services::global().config();
-            format_time(
-                entry.modified,
-                config.views.date_format,
-                config.views.time_format,
-            )
-        }
-        SortKey::Accessed => {
-            let config = crate::services::Services::global().config();
-            format_time(
-                entry.accessed,
-                config.views.date_format,
-                config.views.time_format,
-            )
-        }
-        SortKey::Created => {
-            let config = crate::services::Services::global().config();
-            format_time(
-                entry.created,
-                config.views.date_format,
-                config.views.time_format,
-            )
-        }
+        SortKey::Modified => time(entry.modified),
+        SortKey::Accessed => time(entry.accessed),
+        SortKey::Created => time(entry.created),
         SortKey::Owner => entry.owner(),
         SortKey::Group => entry.group(),
         SortKey::Permissions => entry.permissions(),

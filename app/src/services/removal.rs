@@ -1,5 +1,8 @@
 use super::*;
+use tally_core::bus;
 use tally_core::mounts::{self, Drive};
+
+const DEVICE_BUSY: &str = "org.freedesktop.UDisks2.Error.DeviceBusy";
 
 pub enum Removal {
     Check(Drive),
@@ -75,20 +78,21 @@ impl Removal {
 }
 
 fn removal_error(root: Option<&Path>, error: &anyhow::Error) -> String {
+    let remote = error
+        .chain()
+        .filter_map(|cause| bus::error_name(cause.downcast_ref()?))
+        .next();
     let mut message = format!("{error:#}");
-    for cause in error.chain() {
-        if let Some(zbus::Error::MethodError(name, Some(_), _)) = cause.downcast_ref() {
-            message = message.replace(&format!("{name}: "), "");
-        }
+    if let Some(name) = &remote {
+        message = message.replace(&format!("GDBus.Error:{name}: "), "");
     }
     let Some(root) = root else { return message };
-    let busy = error.chain().any(|cause| {
-        matches!(cause.downcast_ref::<zbus::Error>(), Some(zbus::Error::MethodError(name, ..))
-            if name.as_str() == "org.freedesktop.UDisks2.Error.DeviceBusy")
-            || cause
+    let busy = remote.as_deref() == Some(DEVICE_BUSY)
+        || error.chain().any(|cause| {
+            cause
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::ResourceBusy)
-    });
+        });
     if busy {
         let report = mounts::holders(&[root.to_owned()]);
         message.push_str("\nClose files and folders on this volume, then try again.");

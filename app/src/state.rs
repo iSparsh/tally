@@ -404,7 +404,7 @@ impl Pane {
             let outside_home = self
                 .location
                 .native_path()
-                .is_some_and(|p| !p.starts_with(dirs::home_dir().unwrap_or_default()));
+                .is_some_and(|p| !p.starts_with(tally_core::xdg::home_dir().unwrap_or_default()));
             let skip = usize::from(outside_home);
             locations.extend(
                 self.location

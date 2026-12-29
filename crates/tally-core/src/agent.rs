@@ -85,18 +85,6 @@ impl WindowDef {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WindowSummary {
-    pub id: u64,
-    pub title: String,
-    pub tabs: usize,
-    pub panes: usize,
-    pub active_location: String,
-    pub active_pane: String,
-    pub focused: bool,
-    pub definition: Option<WindowDef>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActionSpec {
     pub id: String,
     pub label: String,
@@ -104,8 +92,6 @@ pub struct ActionSpec {
     pub shortcut: Option<String>,
     pub args: Option<String>,
 }
-
-impl ActionSpec {}
 
 pub fn parse_view(value: &str) -> Option<crate::config::ViewMode> {
     Some(match value.to_ascii_lowercase().as_str() {

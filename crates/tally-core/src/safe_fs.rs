@@ -191,17 +191,6 @@ pub fn save(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     })
 }
 
-pub fn publish_temp(temp: &Path, target: &Path, max_bytes: u64) -> bool {
-    let valid = fs::symlink_metadata(temp)
-        .map(|m| m.is_file() && m.len() > 0 && m.len() <= max_bytes)
-        .unwrap_or(false);
-    if valid && fs::rename(temp, target).is_ok() {
-        return true;
-    }
-    let _ = fs::remove_file(temp);
-    false
-}
-
 pub fn is_plain_file(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|m| m.is_file())

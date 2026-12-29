@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::nearby::{TransferProgress, clean_display_text, find_program};
+use crate::nearby::{TransferProgress, clean_display_text};
+use crate::xdg::which;
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_DROPBOX_JSON_BYTES: u64 = 64 * 1024;
@@ -56,7 +57,7 @@ pub fn default_config_path() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(xdg).join("rclone/rclone.conf"));
     }
-    dirs::home_dir().map(|h| h.join(".config/rclone/rclone.conf"))
+    crate::xdg::home_dir().map(|h| h.join(".config/rclone/rclone.conf"))
 }
 
 pub fn discover_remotes() -> Vec<CloudRemote> {
@@ -166,7 +167,7 @@ struct DropboxAccount {
 }
 
 pub fn discover_dropbox_folders() -> Vec<DropboxFolder> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = crate::xdg::home_dir() else {
         return Vec::new();
     };
     discover_dropbox_folders_at(&home.join(".dropbox/info.json"))
@@ -266,7 +267,7 @@ pub struct RcloneClient {
 impl Default for RcloneClient {
     fn default() -> Self {
         Self {
-            binary: find_program("rclone"),
+            binary: which("rclone"),
             config_path: default_config_path(),
         }
     }

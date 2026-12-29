@@ -58,7 +58,7 @@ fn music_shows_its_cover_and_a_missing_cover_is_remembered() {
     ffmpeg(&tone, &bare);
     assert_eq!(cover_of(&bare), None);
 
-    let thumbnailers = dirs::data_dir().unwrap().join("thumbnailers");
+    let thumbnailers = tally_core::xdg::data_home().join("thumbnailers");
     fs::create_dir_all(&thumbnailers).unwrap();
     fs::write(
         thumbnailers.join("late.thumbnailer"),

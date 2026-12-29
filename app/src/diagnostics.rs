@@ -341,7 +341,7 @@ fn elide_long_tokens(input: &str, max_chars: usize) -> String {
 }
 
 pub fn sanitize_text(input: &str) -> String {
-    let home = dirs::home_dir().map(|p| p.display().to_string());
+    let home = tally_core::xdg::home_dir().map(|p| p.display().to_string());
     let user = std::env::var("USER")
         .ok()
         .or_else(|| std::env::var("LOGNAME").ok())

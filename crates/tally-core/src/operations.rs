@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 pub use target::DeleteTarget;
 
 use anyhow::{Context, Result, bail};
+use gio::glib::{Checksum, ChecksumType};
 use gio::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -1067,7 +1068,7 @@ impl<'a> Transfer<'a> {
             if parent.canonicalize()?.starts_with(&folder) {
                 bail!("cannot transfer a folder into itself");
             }
-            if self.moving && top && crate::mounts::MountSnapshot::read()?.contains_mount(&folder) {
+            if self.moving && top && crate::mounts::MountTable::read()?.contains_mount(&folder) {
                 bail!("unmount the volumes inside this folder before moving it");
             }
         }
@@ -2179,12 +2180,15 @@ fn tree_stamp(root: &Path) -> io::Result<TreeStamp> {
             if meta.is_symlink() {
                 data.extend_from_slice(fs::read_link(&path)?.as_os_str().as_bytes());
             }
-            let digest = md5::compute(&data);
-            for (slot, byte) in stamp.digest.iter_mut().zip(digest.0) {
+            let mut digest = Checksum::new(ChecksumType::Md5)
+                .ok_or_else(|| io::Error::other("could not start a checksum"))?;
+            digest.update(&data);
+            let digest = digest.digest();
+            for (slot, byte) in stamp.digest.iter_mut().zip(&digest) {
                 *slot ^= byte;
             }
             let mut sum = [0u8; 8];
-            sum.copy_from_slice(&digest.0[..8]);
+            sum.copy_from_slice(&digest[..8]);
             stamp.sum = stamp.sum.wrapping_add(u64::from_le_bytes(sum));
             stamp.count = stamp.count.wrapping_add(1);
             if meta.is_dir() {
@@ -2647,10 +2651,6 @@ pub fn valid_name(name: &str) -> Result<String> {
 
 pub fn delete_confirmed(targets: &[DeleteTarget], ctx: &OpContext) -> OpReport {
     delete_each(targets.iter().map(|t| (t.path.as_path(), Some(t))), ctx)
-}
-
-pub fn delete_permanently(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
-    delete_each(paths.iter().map(|p| (p.as_path(), None)), ctx)
 }
 
 fn delete_each<'a>(

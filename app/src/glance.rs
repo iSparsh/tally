@@ -1508,7 +1508,7 @@ fn player_kit(k: &Kit) -> Kit {
 }
 
 fn clock(k: &Kit, seconds: f64) -> El {
-    text(format_duration(seconds))
+    text(crate::preview::format_duration(seconds))
         .font(k.ty.text_small.features("'tnum' 1"))
         .color(k.c.text_base)
 }
@@ -1711,13 +1711,6 @@ fn video_still(
         .child(rune::icon(&lucide::VIDEO, 48.0).color(k.c.icon_faint))
 }
 
-fn image_codec(codec: &str) -> bool {
-    matches!(
-        codec.to_ascii_lowercase().as_str(),
-        "png" | "mjpeg" | "jpeg" | "jpg" | "bmp" | "gif" | "webp"
-    )
-}
-
 fn playback_note(error: &str, kind: Kind) -> &'static str {
     let lower = error.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
@@ -1818,7 +1811,7 @@ fn audio_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts) -> El {
     if let Some(info) = info {
         let mut details = Vec::new();
         if let Some(codec) = &info.codec
-            && !image_codec(codec)
+            && !crate::preview::image_codec(codec)
         {
             details.push(codec.to_ascii_uppercase());
         }
@@ -1962,18 +1955,6 @@ fn text_is_binary(content: &str) -> bool {
         .filter(|byte| **byte < 9 || (**byte > 13 && **byte < 32))
         .count();
     odd * 100 / sample.len() > 1 || content.contains('\u{FFFD}')
-}
-
-fn format_duration(seconds: f64) -> String {
-    let total = seconds.max(0.0).round() as u64;
-    let hours = total / 3600;
-    let minutes = (total % 3600) / 60;
-    let secs = total % 60;
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{secs:02}")
-    } else {
-        format!("{minutes}:{secs:02}")
-    }
 }
 
 fn kind_of(entry: &Entry, mime: Option<&str>) -> Kind {
