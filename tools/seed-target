@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+lock_wait=${SEED_WAIT:-60}
+source_target=${1:-}
+
+root=$(git rev-parse --show-toplevel)
+if [[ -z $source_target ]]; then
+    common=$(git rev-parse --path-format=absolute --git-common-dir)
+    source_target=$(dirname "$common")/target
+fi
+source_dir=$source_target/debug
+destination=${CARGO_TARGET_DIR:-$root/target}/debug
+
+if [[ -e $destination || -L $destination ]]; then
+    echo "A debug target already exists at $destination" >&2
+    exit 1
+fi
+if [[ ! -e $source_dir/.cargo-lock || ! -e $source_dir/.cargo-build-lock ]]; then
+    echo "No Cargo build to copy at $source_dir" >&2
+    exit 1
+fi
+
+exec 8<"$source_dir/.cargo-lock" 9<"$source_dir/.cargo-build-lock"
+if ! flock -s -w "$lock_wait" 8 || ! flock -s -w "$lock_wait" 9; then
+    echo "Cargo is still using $source_dir" >&2
+    exit 1
+fi
+
+mkdir -p "$(dirname "$destination")"
+stage=$(mktemp -d "$destination.seed.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+mkdir "$stage/build"
+dependencies=()
+for dep in "$source_dir"/build/*; do
+    case ${dep##*/} in
+        tally|tally-*) continue ;;
+    esac
+    if [[ -d $dep && ! -L $dep ]]; then
+        dependencies+=("$dep")
+    fi
+done
+if (( ${#dependencies[@]} == 0 )); then
+    echo "No compiled dependencies in $source_dir" >&2
+    exit 1
+fi
+cp -a --reflink=always -- "${dependencies[@]}" "$stage/build/"
+mv -nT -- "$stage" "$destination"
+[[ ! -e $stage ]]

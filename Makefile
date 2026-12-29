@@ -18,7 +18,7 @@ EXEC_SED_Q := $(subst ','\'',$(EXEC_SED))
 DESKTOP_EXEC_SED_Q := $(subst ','\'',$(DESKTOP_EXEC_SED))
 TRYEXEC_SED_Q := $(subst ','\'',$(TRYEXEC_SED))
 
-.PHONY: all build dev check test fmt install uninstall clean
+.PHONY: all build dev check test fmt fmt-changed install uninstall clean
 
 all: build
 
@@ -32,6 +32,10 @@ fast:
 dev:
 	cargo build --locked --profile test --workspace --bin tally
 
+.PHONY: seed
+seed:
+	tools/seed-target
+
 check:
 	cargo fmt --all --check
 	cargo clippy --workspace --locked --all-targets -- -D warnings
@@ -42,6 +46,12 @@ test:
 
 fmt:
 	cargo fmt --all
+
+fmt-changed: SHELL := /bin/bash
+fmt-changed: .SHELLFLAGS := -eo pipefail -c
+fmt-changed:
+	{ git diff --name-only -z --diff-filter=ACMRT HEAD -- '*.rs' && git ls-files -z --others --exclude-standard -- '*.rs'; } | \
+		xargs -0 -r rustfmt --edition 2024 --check --config skip_children=true --
 
 install: build
 	install -Dm755 target/release/tally "$(DESTDIR)$(BINDIR)/tally"
