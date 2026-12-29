@@ -630,7 +630,7 @@ pub fn command_allowed(ui: &Ui, id: &str) -> bool {
     if id == "send-to" {
         return ui.chooser.is_none()
             && pane.location.native_path().is_some()
-            && !selected_paths(ui).is_empty();
+            && !pane.selection.is_empty();
     }
     if id == "compress" {
         return pane.location.native_path().is_some();
@@ -4542,5 +4542,108 @@ mod tests {
             detail,
             "/d/b (2).txt\n/d/c (2).txt\n/d/e (2).txt\nand 1 more"
         );
+    }
+
+    fn send_to_expected(ui: &Ui) -> bool {
+        ui.chooser.is_none()
+            && ui.pane().location.native_path().is_some()
+            && !selected_paths(ui).is_empty()
+    }
+
+    fn test_chooser() -> crate::state::ChooserState {
+        let (reply, _rx) = crossbeam_channel::bounded(1);
+        crate::state::ChooserState {
+            filter: std::sync::Arc::new(crate::state::ChooserFilter::default()),
+            open_select: None,
+            request: crate::services::PortalRequest {
+                id: 1,
+                save: false,
+                multiple: false,
+                directory: false,
+                title: "Pick".into(),
+                current_folder: None,
+                current_name: None,
+                filters: Vec::new(),
+                current_filter: None,
+                choices: Vec::new(),
+                accept_label: None,
+                parent_window: None,
+                files: Vec::new(),
+                modal: false,
+            },
+            reply,
+            name: TextEdit::new(""),
+            name_error: None,
+        }
+    }
+
+    #[test]
+    fn send_to_allowed_matches_selected_paths_across_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ui = folder_ui(tmp.path());
+        assert!(!command_allowed(&ui, "send-to"));
+        assert_eq!(command_allowed(&ui, "send-to"), send_to_expected(&ui));
+
+        let entries: Vec<tally_core::Entry> = (0..50_000)
+            .map(|i| tally_core::Entry::from_path(tmp.path().join(format!("f_{i}.txt")), false))
+            .collect();
+        let entries = std::sync::Arc::new(tally_core::listing::Entries::from(entries));
+        let mut one = crate::selection::Selection::on(&entries);
+        one.mark(0);
+        ui.pane_mut().entries = entries.clone();
+        ui.pane_mut().selection = one;
+        assert!(command_allowed(&ui, "send-to"));
+        assert_eq!(command_allowed(&ui, "send-to"), send_to_expected(&ui));
+
+        let mut many = crate::selection::Selection::on(&entries);
+        for i in 0..50_000 {
+            many.mark(i);
+        }
+        ui.pane_mut().selection = many;
+        assert!(command_allowed(&ui, "send-to"));
+        assert_eq!(command_allowed(&ui, "send-to"), send_to_expected(&ui));
+
+        let mut loose = crate::selection::Selection::on(&entries);
+        loose.insert(tmp.path().join("outside.txt"));
+        ui.pane_mut().selection = loose;
+        assert!(command_allowed(&ui, "send-to"));
+        assert_eq!(command_allowed(&ui, "send-to"), send_to_expected(&ui));
+
+        ui.pane_mut().search = Some(crate::state::SearchView {
+            sort: None,
+            capped: false,
+            scanned: 0,
+            done: true,
+            generation: 1,
+            loading: false,
+            interrupted: false,
+            kept: None,
+        });
+        assert!(command_allowed(&ui, "send-to"));
+        assert_eq!(command_allowed(&ui, "send-to"), send_to_expected(&ui));
+        ui.pane_mut().selection.clear();
+        assert!(!command_allowed(&ui, "send-to"));
+        assert_eq!(command_allowed(&ui, "send-to"), send_to_expected(&ui));
+
+        ui.pane_mut().selection.insert(tmp.path().join("f_0.txt"));
+        ui.pane_mut().search = None;
+        ui.chooser = Some(test_chooser());
+        assert!(!command_allowed(&ui, "send-to"));
+        assert_eq!(command_allowed(&ui, "send-to"), send_to_expected(&ui));
+        ui.chooser = None;
+
+        let remote = Location::Remote {
+            uri: "sftp://host/dir".into(),
+            label: "host".into(),
+        };
+        let archive = Location::Archive(ArchiveLocation {
+            source: tmp.path().join("a.zip"),
+            inner: Vec::new(),
+        });
+        for location in [remote, archive, Location::Trash] {
+            ui.pane_mut().location = location;
+            assert!(!command_allowed(&ui, "send-to"));
+            assert_eq!(command_allowed(&ui, "send-to"), send_to_expected(&ui));
+        }
     }
 }

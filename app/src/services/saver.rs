@@ -52,6 +52,9 @@ impl Services {
         self.update_config_silent(f);
         self.save_config();
         let now = self.config.read().clone();
+        if before.appearance.icon_theme != now.appearance.icon_theme {
+            self.themed_icons.lock().clear();
+        }
         self.apply_search_rules(&now);
         if before.thumbnails != now.thumbnails
             || before.views != now.views
@@ -211,10 +214,15 @@ impl Services {
         }
         let mut config = self.config.write();
         if self.saver.unsaved.load(Ordering::Acquire) == 0 {
+            let icon_theme_changed =
+                config.appearance.icon_theme != loaded.config.appearance.icon_theme;
             let now = Arc::new(loaded.config);
             *config = now.clone();
             *self.saver.seen.lock() = current;
             drop(config);
+            if icon_theme_changed {
+                self.themed_icons.lock().clear();
+            }
             self.apply_search_rules(&now);
             self.wake();
         }

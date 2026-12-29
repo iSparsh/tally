@@ -667,6 +667,7 @@ pub struct Services {
     wakers: Mutex<HashMap<u64, rune::Waker>>,
     dirty: Mutex<HashSet<u64>>,
     images: OnceLock<rune::ImageCache>,
+    pub(crate) themed_icons: Mutex<crate::browser::ThemedIconCache>,
     search_engine: OnceLock<Arc<SearchEngine>>,
     jobs: JobQueue,
     operations: Sender<Work>,
@@ -1101,6 +1102,7 @@ impl Services {
             wakers: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
             images: OnceLock::new(),
+            themed_icons: Default::default(),
             search_engine: OnceLock::new(),
             jobs,
             operations,
@@ -1446,6 +1448,23 @@ impl Services {
 
     pub fn images(&self) -> &rune::ImageCache {
         self.images.get_or_init(Self::image_waker)
+    }
+
+    pub(crate) fn themed_icon(
+        &self,
+        names: &[&str],
+        theme: Option<&str>,
+        size: f32,
+        scale: f32,
+    ) -> rune::Image {
+        if let Some(image) = self.themed_icons.lock().get(names, theme, size, scale) {
+            return image;
+        }
+        let image = self.images().themed_icon(names, theme, size, scale);
+        self.themed_icons
+            .lock()
+            .insert(names, theme, size, scale, image.clone());
+        image
     }
 
     pub fn wake(&self) {
