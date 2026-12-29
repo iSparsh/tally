@@ -305,35 +305,35 @@ impl Names {
         self.refs.iter().map(|n| (n.off, n.len, n.bits))
     }
 
-    pub(crate) fn from_snapshot_bytes(
+    pub(crate) fn from_snapshot(
         slabs: Vec<Vec<u8>>,
         count: usize,
-        raw_bytes: &[u8],
+        batches: impl Iterator<Item = Option<Vec<u8>>>,
     ) -> Option<Self> {
-        if raw_bytes.len() != count.checked_mul(16)? {
-            return None;
-        }
         let mut columns = NameBits::new();
         let groups = count.div_ceil(GROUP_NAMES);
         if groups > 0 {
             columns.reserve_groups(groups).ok()?;
         }
         let mut refs = Vec::with_capacity(count);
-        for (id, chunk) in raw_bytes.as_chunks::<16>().0.iter().enumerate() {
-            let off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let bits = u64::from_le_bytes([
-                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
-                chunk[15],
-            ]);
-            let slab_idx = off as usize / SLAB;
-            let start = off as usize % SLAB;
-            let end = start.checked_add(len as usize)?;
-            if slabs.get(slab_idx).is_none_or(|slab| end > slab.len()) {
-                return None;
+        for batch in batches {
+            for chunk in batch?.as_chunks::<16>().0 {
+                let id = refs.len();
+                let off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                let bits = u64::from_le_bytes([
+                    chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                    chunk[15],
+                ]);
+                let slab_idx = off as usize / SLAB;
+                let start = off as usize % SLAB;
+                let end = start.checked_add(len as usize)?;
+                if slabs.get(slab_idx).is_none_or(|slab| end > slab.len()) {
+                    return None;
+                }
+                refs.push(Name { off, len, bits });
+                columns.insert(id, bits);
             }
-            refs.push(Name { off, len, bits });
-            columns.insert(id, bits);
         }
         columns.shrink_to_fit();
         Some(Self {

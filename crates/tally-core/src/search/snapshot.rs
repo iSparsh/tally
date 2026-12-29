@@ -1,4 +1,4 @@
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufReader, Read, Take, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +19,7 @@ const MAX_SNAPSHOT_DIRS: u32 = 10_000_000;
 const MAX_SNAPSHOT_ROWS: u32 = 50_000_000;
 const MAX_SNAPSHOT_SLABS: u32 = 16_384;
 const MAX_SNAPSHOT_FILES: usize = 8;
-const WRITE_CHUNK: usize = 256 * 1024;
+const CHUNK: usize = 256 * 1024;
 
 pub(crate) fn snapshot_path(
     cache_dir: &Path,
@@ -62,7 +62,7 @@ impl<W: Write> ChunkWriter<W> {
     fn new(inner: W) -> Self {
         Self {
             inner,
-            buf: Vec::with_capacity(WRITE_CHUNK),
+            buf: Vec::with_capacity(CHUNK),
             hasher: Hasher::new(),
         }
     }
@@ -77,12 +77,12 @@ impl<W: Write> ChunkWriter<W> {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        if bytes.len() >= WRITE_CHUNK {
+        if bytes.len() >= CHUNK {
             self.flush_buf()?;
             self.hasher.update(bytes);
             return self.inner.write_all(bytes);
         }
-        if self.buf.len() + bytes.len() > WRITE_CHUNK {
+        if self.buf.len() + bytes.len() > CHUNK {
             self.flush_buf()?;
         }
         self.buf.extend_from_slice(bytes);
@@ -105,33 +105,73 @@ impl<W: Write> ChunkWriter<W> {
     }
 }
 
-struct SliceCursor<'a> {
-    data: &'a [u8],
+struct Payload {
+    file: Take<std::fs::File>,
+    hasher: Hasher,
 }
 
-impl<'a> SliceCursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data }
+impl Read for Payload {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+struct SnapshotReader(BufReader<Payload>);
+
+impl SnapshotReader {
+    fn new(file: std::fs::File, len: u64) -> Self {
+        Self(BufReader::with_capacity(
+            CHUNK,
+            Payload {
+                file: file.take(len - 4),
+                hasher: Hasher::new(),
+            },
+        ))
     }
 
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let (head, tail) = self.data.split_at_checked(n)?;
-        self.data = tail;
-        Some(head)
+    fn remaining(&self) -> usize {
+        self.0.buffer().len() + self.0.get_ref().file.limit() as usize
+    }
+
+    fn read<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        self.0.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    fn bytes(&mut self, len: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; len];
+        self.0.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    fn batches(&mut self, count: usize, width: usize) -> impl Iterator<Item = Option<Vec<u8>>> {
+        let batch = CHUNK / width;
+        (0..count)
+            .step_by(batch)
+            .map(move |start| self.bytes((count - start).min(batch) * width))
     }
 
     fn read_u32(&mut self) -> Option<u32> {
-        let bytes: [u8; 4] = self.take(4)?.try_into().ok()?;
-        Some(u32::from_le_bytes(bytes))
+        Some(u32::from_le_bytes(self.read()?))
     }
 
     fn read_u64(&mut self) -> Option<u64> {
-        let bytes: [u8; 8] = self.take(8)?.try_into().ok()?;
-        Some(u64::from_le_bytes(bytes))
+        Some(u64::from_le_bytes(self.read()?))
     }
 
-    fn is_empty(&self) -> bool {
-        self.data.is_empty()
+    fn finish(self) -> Option<()> {
+        if self.remaining() != 0 {
+            return None;
+        }
+        let payload = self.0.into_inner();
+        let mut file = payload.file.into_inner();
+        let mut trailer = [0; 4];
+        file.read_exact(&mut trailer).ok()?;
+        (payload.hasher.finalize() == u32::from_le_bytes(trailer) && file.read(&mut [0]).ok()? == 0)
+            .then_some(())
     }
 }
 
@@ -151,7 +191,7 @@ pub(crate) fn save_snapshot(
     let temp = crate::safe_fs::temp_sibling(path);
     let file = crate::safe_fs::create_new_private(&temp)?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut w = ChunkWriter::new(BufWriter::with_capacity(WRITE_CHUNK, file));
+        let mut w = ChunkWriter::new(file);
         w.write_bytes(MAGIC)?;
         w.write_u32(VERSION)?;
         w.write_u32(u32::from(show_hidden))?;
@@ -253,21 +293,8 @@ pub(crate) fn load_snapshot(
     if !(16..=MAX_SNAPSHOT_BYTES).contains(&meta_len) {
         return None;
     }
-    let mut bytes = Vec::with_capacity(meta_len as usize);
-    file.take(MAX_SNAPSHOT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() < 16 || bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
-        return None;
-    }
-    let (payload, trailer) = bytes.split_at(bytes.len() - 4);
-    let expected_crc = u32::from_le_bytes(trailer.try_into().ok()?);
-    if crc32fast::hash(payload) != expected_crc {
-        return None;
-    }
-
-    let mut r = SliceCursor::new(payload);
-    if r.take(8)? != MAGIC {
+    let mut r = SnapshotReader::new(file, meta_len);
+    if &r.read::<8>()? != MAGIC {
         return None;
     }
     if r.read_u32()? != VERSION {
@@ -283,7 +310,7 @@ pub(crate) fn load_snapshot(
     if root_len > 8192 {
         return None;
     }
-    if r.take(root_len)? != expected_root.as_os_str().as_bytes() {
+    if r.bytes(root_len)? != expected_root.as_os_str().as_bytes() {
         return None;
     }
 
@@ -297,62 +324,54 @@ pub(crate) fn load_snapshot(
         if len > SLAB {
             return None;
         }
-        slabs.push(r.take(len)?.to_vec());
+        slabs.push(r.bytes(len)?);
     }
 
-    let name_count = r.read_u32()?;
-    if name_count > MAX_SNAPSHOT_NAMES {
+    let name_count = r.read_u32()? as usize;
+    if name_count > MAX_SNAPSHOT_NAMES as usize || name_count > r.remaining() / 16 {
         return None;
     }
-    let name_bytes = r.take((name_count as usize).checked_mul(16)?)?;
-    let names = Names::from_snapshot_bytes(slabs, name_count as usize, name_bytes)?;
+    let names = Names::from_snapshot(slabs, name_count, r.batches(name_count, 16))?;
 
     let root_start = r.read_u32()?;
     let root_end = r.read_u32()?;
     let root_child = r.read_u32()?;
-    let dir_count = r.read_u32()?;
-    if dir_count > MAX_SNAPSHOT_DIRS {
+    let dir_count = r.read_u32()? as usize;
+    if dir_count > MAX_SNAPSHOT_DIRS as usize || dir_count > r.remaining() / 36 {
         return None;
     }
-    let dir_bytes = r.take((dir_count as usize).checked_mul(28)?)?;
-    let mut raw_dirs = Vec::with_capacity(dir_count as usize);
-    for chunk in dir_bytes.as_chunks::<28>().0 {
-        raw_dirs.push([
-            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
-            u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
-            u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
-            u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
-            u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]),
-            u32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]),
-            u32::from_le_bytes([chunk[24], chunk[25], chunk[26], chunk[27]]),
-        ]);
+    let mut raw_dirs = Vec::with_capacity(dir_count);
+    for batch in r.batches(dir_count, 28) {
+        for dir in batch?.as_chunks::<28>().0 {
+            raw_dirs.push(std::array::from_fn(|i| {
+                u32::from_le_bytes(dir.as_chunks::<4>().0[i])
+            }));
+        }
     }
-    let bits_bytes = r.take((dir_count as usize).checked_mul(8)?)?;
-    let mut dir_bits = Vec::with_capacity(dir_count as usize);
-    for chunk in bits_bytes.as_chunks::<8>().0 {
-        dir_bits.push(u64::from_le_bytes(*chunk));
+    let mut dir_bits = Vec::with_capacity(dir_count);
+    for batch in r.batches(dir_count, 8) {
+        for bits in batch?.as_chunks::<8>().0 {
+            dir_bits.push(u64::from_le_bytes(*bits));
+        }
     }
     let blocks = Blocks::from_snapshot(raw_dirs, dir_bits, (root_start, root_end), root_child)?;
 
-    let row_count = r.read_u32()?;
-    if row_count > MAX_SNAPSHOT_ROWS {
+    let row_count = r.read_u32()? as usize;
+    if row_count > MAX_SNAPSHOT_ROWS as usize || row_count.checked_mul(8)? != r.remaining() {
         return None;
     }
-    let row_bytes = r.take((row_count as usize).checked_mul(8)?)?;
-    let mut rows = Vec::with_capacity(row_count as usize);
-    let max_name = names.len();
-    for chunk in row_bytes.as_chunks::<8>().0 {
-        let name = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let parent_flags = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        if (name as usize) >= max_name {
-            return None;
+    let mut rows = Vec::with_capacity(row_count);
+    for batch in r.batches(row_count, 8) {
+        for row in batch?.as_chunks::<8>().0 {
+            let name = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+            let parent_flags = u32::from_le_bytes([row[4], row[5], row[6], row[7]]);
+            if name as usize >= names.len() {
+                return None;
+            }
+            rows.push(Row::from_raw_parts(name, parent_flags));
         }
-        rows.push(Row::from_raw_parts(name, parent_flags));
     }
-    if !r.is_empty() {
-        return None;
-    }
-    drop(bytes);
+    r.finish()?;
 
     let mut index = Index::from_parts(names, blocks, rows);
     index.finish();
