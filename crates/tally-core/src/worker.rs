@@ -30,6 +30,8 @@ pub const ANIMATION_TIMEOUT: Duration = Duration::from_secs(60);
 pub const ANIMATION_MAX_BYTES: usize = 128 << 20;
 pub const ANIMATION_MAX_FRAMES: usize = 1000;
 const HEADER_BYTES: usize = 8;
+const SIZE_HEADER_BYTES: usize = 64 * 1024;
+const SIZE_FALLBACK_BYTES: usize = 1 << 20;
 const ERROR_CHARS: usize = 160;
 const STOPPED: &str = "The preview helper stopped while reading this file";
 
@@ -182,7 +184,7 @@ impl Job {
                 .encode()),
             Job::Animation(px) => Ok(decode(&read_capped(input)?, px, true)?.encode()),
             Job::Size => {
-                let (w, h) = header_size(&read_capped(input)?)?;
+                let (w, h) = read_header_size(input)?;
                 Ok([w.to_le_bytes(), h.to_le_bytes()].concat())
             }
             Job::List(format) => Ok(serde_json::to_vec(&archive::read_members(input, format)?)?),
@@ -304,6 +306,46 @@ fn header_size(bytes: &[u8]) -> Result<(u32, u32)> {
     reader(bytes)?
         .into_dimensions()
         .context("reading the image header")
+}
+
+fn read_header_size(mut input: File) -> Result<(u32, u32)> {
+    let mut bytes = Vec::with_capacity(SIZE_HEADER_BYTES);
+    (&mut input)
+        .take(SIZE_HEADER_BYTES as u64)
+        .read_to_end(&mut bytes)?;
+    let reader = reader(&bytes)?;
+    let format = reader.format();
+    let mut err = match reader.into_dimensions() {
+        Ok(size) => return Ok(size),
+        Err(error) => anyhow::Error::from(error),
+    };
+    if bytes.len() < SIZE_HEADER_BYTES
+        || !matches!(format, Some(ImageFormat::Jpeg | ImageFormat::Tiff))
+    {
+        return Err(err).context("reading the image header");
+    }
+    for limit in [SIZE_FALLBACK_BYTES as u64, thumbnails::IMAGE_MAX_BYTES + 1] {
+        let extra = limit.saturating_sub(bytes.len() as u64);
+        if extra == 0 {
+            continue;
+        }
+        let prev = bytes.len();
+        (&mut input).take(extra).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > thumbnails::IMAGE_MAX_BYTES {
+            bail!("the image is too large to preview");
+        }
+        if bytes.len() == prev {
+            break;
+        }
+        match header_size(&bytes) {
+            Ok(size) => return Ok(size),
+            Err(next) => err = next,
+        }
+        if (bytes.len() as u64) < limit {
+            break;
+        }
+    }
+    Err(err).context("reading the image header")
 }
 
 fn srgb(linear: f32) -> f32 {
@@ -525,6 +567,66 @@ mod tests {
         let rgba = decode_image(&png(dir.path(), 300, 150), 100).unwrap();
         assert_eq!((rgba.width, rgba.height), (100, 50));
         assert_eq!(image_size(&png(dir.path(), 30, 20)).unwrap(), (30, 20));
+    }
+
+    #[test]
+    fn header_size_reads_large_padded_png_without_loading_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = png(dir.path(), 64, 48);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(thumbnails::IMAGE_MAX_BYTES + 1024).unwrap();
+        assert_eq!(image_size(&path).unwrap(), (64, 48));
+    }
+
+    #[test]
+    fn header_size_reads_jpeg_past_initial_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exif_heavy.jpg");
+        let mut base = Vec::new();
+        image::RgbImage::new(32, 24)
+            .write_to(&mut Cursor::new(&mut base), ImageFormat::Jpeg)
+            .unwrap();
+        let mut padded = Vec::with_capacity(base.len() + 90_000);
+        padded.extend_from_slice(&base[..2]);
+        for _ in 0..2 {
+            padded.extend_from_slice(&[0xff, 0xfe]);
+            let len: u16 = 45_002;
+            padded.extend_from_slice(&len.to_be_bytes());
+            padded.resize(padded.len() + 45_000, b'x');
+        }
+        padded.extend_from_slice(&base[2..]);
+        std::fs::write(&path, padded).unwrap();
+        assert_eq!(image_size(&path).unwrap(), (32, 24));
+    }
+
+    #[test]
+    fn header_size_rejects_bad_and_unreadable_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(image_size(&empty).is_err());
+
+        let truncated = dir.path().join("truncated.png");
+        std::fs::write(&truncated, b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0").unwrap();
+        assert!(image_size(&truncated).is_err());
+
+        let corrupt_large = dir.path().join("corrupt.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\nbad".to_vec();
+        bytes.resize(SIZE_HEADER_BYTES + 4096, 0);
+        std::fs::write(&corrupt_large, bytes).unwrap();
+        assert!(image_size(&corrupt_large).is_err());
+
+        let giant = png(dir.path(), thumbnails::IMAGE_MAX_SIDE + 1, 1);
+        assert!(image_size(&giant).is_err());
+
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = png(dir.path(), 8, 8);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let result = image_size(&locked);
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600));
+            assert!(result.is_err());
+        }
     }
 
     #[test]

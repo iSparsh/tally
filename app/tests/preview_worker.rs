@@ -9,6 +9,7 @@ use flate2::write::GzEncoder;
 use tally_core::{archive, thumbnails, worker};
 
 const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#08f"/></svg>"##;
+const TEXT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="48"><text x="6" y="34" font-family="sans-serif" font-size="28" fill="#000">Hello</text></svg>"##;
 
 fn helper() {
     worker::enable(env!("CARGO_BIN_EXE_tally"));
@@ -33,10 +34,19 @@ fn pictures_are_decoded_by_the_helper() {
     std::fs::write(&svg, SVG).unwrap();
     let drawn = worker::decode_image(&svg, 80).unwrap();
     assert_eq!((drawn.width, drawn.height), (80, 40));
-    assert_eq!(
-        worker::image_size(&png(dir.path(), 30, 20)).unwrap(),
-        (30, 20)
-    );
+    let text_svg = dir.path().join("text.svg");
+    std::fs::write(&text_svg, TEXT_SVG).unwrap();
+    let text = worker::decode_image(&text_svg, 160).unwrap();
+    let inked = text.pixels.chunks(4).filter(|px| px[3] > 128).count();
+    assert!(inked > 100, "{inked}");
+    let padded = png(dir.path(), 30, 20);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&padded)
+        .unwrap()
+        .set_len(thumbnails::IMAGE_MAX_BYTES + 1024)
+        .unwrap();
+    assert_eq!(worker::image_size(&padded).unwrap(), (30, 20));
 }
 
 #[test]
