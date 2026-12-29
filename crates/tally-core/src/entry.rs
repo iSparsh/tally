@@ -250,6 +250,14 @@ impl Entry {
         entry
     }
 
+    pub(crate) fn from_uri(folder: Arc<OsStr>, leaf: &OsStr, name: &OsStr) -> Entry {
+        let mut entry = Self::named(folder, leaf);
+        if name != leaf {
+            entry.rename(name);
+        }
+        entry
+    }
+
     pub(crate) fn unlisted(path: PathBuf) -> Entry {
         let (folder, leaf) = split_path(&path);
         let mut entry = Self::named(folder.into(), leaf);
@@ -442,7 +450,7 @@ impl Entry {
         entry.modified = modified;
         entry.set_archive_index(Some(index));
         if !is_dir && !entry.name.contains('\0') {
-            entry.set_mime(crate::xdg::filename_mime(Path::new(&*entry.name)));
+            entry.set_mime(crate::xdg::filename_mime(Path::new(&*entry.name)).as_deref());
         }
         entry
     }
@@ -485,8 +493,18 @@ impl Entry {
         self.mime.get()?.map(|mime| mime.name.as_str())
     }
 
-    pub(crate) fn set_mime(&mut self, mime: Option<String>) {
-        self.mime = OnceLock::from(mime.as_deref().map(Mime::of));
+    pub(crate) fn set_mime(&mut self, mime: Option<&str>) {
+        self.mime = OnceLock::from(mime.map(Mime::of));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_rare(&self) -> bool {
+        self.rare.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_folder(&self, other: &Entry) -> bool {
+        Arc::ptr_eq(&self.folder, &other.folder)
     }
 
     pub fn raw_name(&self) -> &OsStr {
