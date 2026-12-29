@@ -60,6 +60,10 @@ impl Unflushed {
         !self.many && self.files.is_empty()
     }
 
+    pub fn together(&self) -> bool {
+        self.together
+    }
+
     pub fn begin(&mut self, folder: &File) -> Result<()> {
         let device = folder.metadata()?.dev();
         if self.volume.as_ref().is_some_and(|(on, _)| *on == device) {
