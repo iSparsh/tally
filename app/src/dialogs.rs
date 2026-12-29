@@ -1801,7 +1801,8 @@ fn incoming_transfer(
                 .variant(ButtonVariant::Neutral)
                 .on_press(crate::nearby::decline_incoming_transfer)
                 .build(k)
-                .press_scale(crate::view::PRESS_SCALE),
+                .press_scale(crate::view::PRESS_SCALE)
+                .press_on_return(),
             action_button(
                 k,
                 "Accept",

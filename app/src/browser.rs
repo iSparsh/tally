@@ -647,6 +647,40 @@ fn cursor_index(pane: &Pane) -> Option<usize> {
     pane.entries.position(pane.cursor.as_ref()?)
 }
 
+pub fn cursor_layout_keys(pane: &Pane) -> Option<(String, String)> {
+    let cursor = pane.cursor.as_ref()?;
+    let row = RowKey::entry(pane.entries.keys()[pane.entries.position(cursor)?]);
+    let scroll = format!("{}-scroll", pane.scroll_key_for());
+    Some(match pane.layout() {
+        ViewMode::List => {
+            let item = format!("{}/{}", list_rows_key(pane), row.as_str());
+            (scroll, item)
+        }
+        ViewMode::Grid => (scroll, tile_key(pane.id, cursor)),
+        ViewMode::Miller => {
+            let column = pane.miller_active.min(pane.miller.len().saturating_sub(1));
+            let item = format!("{}/{}", miller_rows_key(pane.id, column), row.as_str());
+            (miller_scroll_key(pane.id, column), item)
+        }
+    })
+}
+
+fn list_rows_key(pane: &Pane) -> String {
+    format!("{}-rows", pane.scroll_key_for())
+}
+
+fn tile_key(pane_id: u64, path: &Path) -> String {
+    format!("tile-{pane_id}-{}", path.to_string_lossy())
+}
+
+fn miller_rows_key(pane_id: u64, column: usize) -> String {
+    format!("miller-{pane_id}-{column}-rows")
+}
+
+fn miller_scroll_key(pane_id: u64, column: usize) -> String {
+    format!("miller-{pane_id}-{column}-scroll")
+}
+
 fn want(pane: &Pane, index: usize) {
     want_from(pane.wanted.as_ref(), &pane.entries, index)
 }
@@ -696,7 +730,7 @@ fn list(
     let selected_key = cursor_index(pane).map(|i| RowKey::entry(pane.entries.keys()[i]));
     let reveal = s.marquee.as_ref().is_none_or(|m| !m.active_in(pane.id));
     let rows = col()
-        .key(format!("{}-rows", pane.scroll_key_for()))
+        .key(list_rows_key(pane))
         .role("listbox")
         .label(pane.location.title())
         .multiselectable(true)
@@ -1221,7 +1255,7 @@ fn grid_tile(
     let mut tile = no_autoscroll(hoverable(
         k,
         col()
-            .key(format!("tile-{}", path.to_string_lossy()))
+            .key(tile_key(pane_id, &path))
             .role("option")
             .label(entry.name.clone())
             .checked(selected)
@@ -1737,7 +1771,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                 _ => pane.shown.stamp(),
             };
             let rows = col()
-                .key(format!("miller-{}-{index}-rows", pane.id))
+                .key(miller_rows_key(pane.id, index))
                 .role("listbox")
                 .label(location.title())
                 .multiselectable(active)
@@ -1756,7 +1790,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                 .reveal_selected(active && !marqueeing)
                 .virtual_rows_version(stamp)
                 .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
-            let scroll_key = format!("miller-{}-{index}-scroll", pane.id);
+            let scroll_key = miller_scroll_key(pane.id, index);
             let viewport = cx.layout_size(&scroll_key).unwrap_or([width, 0.0]);
             if active {
                 pane.show_lines(viewport[1], height);
