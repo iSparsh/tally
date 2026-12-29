@@ -1267,8 +1267,7 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
                 .and_then(|v| v.as_str())
                 .or_else(|| args.as_str())
                 .ok_or("missing action")?;
-            actions::run_command(s, name);
-            Ok(Value::Null)
+            press(s, name)
         }
         "clipboard-paste" => {
             crate::clipboard::paste(s, tx);
@@ -1288,11 +1287,22 @@ fn run_remote_action(s: &mut Ui, action: &str, args: &Value, tx: &mut Tx) -> Res
             tx.copy(text.clone());
             Ok(serde_json::json!({ "copied": text }))
         }
-        _ => {
-            actions::run_command(s, action);
-            Ok(Value::Null)
-        }
+        _ => press(s, action),
     }
+}
+
+fn press(s: &mut Ui, id: &str) -> Result<Value, String> {
+    let known = actions::COMMANDS.iter().any(|command| command.id == id)
+        || s.services
+            .plugins()
+            .all_enabled_actions()
+            .iter()
+            .any(|action| action.full_id == id);
+    if !known {
+        return Err(format!("unknown action `{id}`"));
+    }
+    actions::run_command(s, id);
+    Ok(Value::Null)
 }
 
 fn begin_chooser(
@@ -1404,6 +1414,8 @@ fn action_paths(args: &Value) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+mod action_tests;
 #[cfg(test)]
 mod listing_tear;
 #[cfg(test)]
