@@ -17,7 +17,6 @@ categories = ["gui"]
 tear-run = { git = "https://github.com/anomalyco/tear", rev = "ddecb8dcef31f320f67fc771985454e550497307" }
 tally-core = { path = "crates/tally-core" }
 foldhash = "0.2.0"
-rune-fs-watch = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f", default-features = false, features = [
     "accessibility",
     "animated",

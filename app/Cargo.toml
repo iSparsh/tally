@@ -22,7 +22,6 @@ rune.workspace = true
 rune-kit.workspace = true
 rune-theme-opencode.workspace = true
 tally-core.workspace = true
-rune-fs-watch.workspace = true
 anyhow.workspace = true
 gio.workspace = true
 serde.workspace = true
@@ -37,7 +36,7 @@ regex.workspace = true
 walkdir.workspace = true
 png = "0.18"
 globset = "0.4"
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["event", "fs", "process"] }
 
 [dev-dependencies]
 rune = { workspace = true, features = ["headless"] }
