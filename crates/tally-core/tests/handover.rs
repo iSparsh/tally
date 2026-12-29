@@ -1,4 +1,5 @@
 mod own_home;
+mod selection;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -292,6 +293,9 @@ fn main() {
                 return window(&args[1..]);
             }
         }
+    }
+    if !selection::Selection::new().run("handover") {
+        return;
     }
     for kind in [Kind::Copy, Kind::Move] {
         finishes_without_its_window(kind);
