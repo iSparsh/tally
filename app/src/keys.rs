@@ -1,3 +1,7 @@
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
 use rune::{Key, KeyEvent, PointerPress, TextEdit, Tx};
 use tally_core::config::ViewMode;
 
@@ -9,6 +13,9 @@ pub mod vim;
 pub const TABS_NUMBERED: usize = 9;
 const VIEWS: [ViewMode; 3] = [ViewMode::Grid, ViewMode::List, ViewMode::Miller];
 const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(16);
+
+const CONTEXT_INSET: f32 = 8.0;
+const CONTEXT_ITEM_LEAD: f32 = 48.0;
 
 const CHORD_COMMANDS: [&str; 3] = ["send-to", "connect-server", "move-to"];
 
@@ -162,8 +169,11 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.focus = FocusArea::View;
         return true;
     }
-    if s.menus.display_open || s.menus.main_open {
+    if s.context_menu.is_some() || s.menus.display_open || s.menus.main_open {
         return false;
+    }
+    if s.access_edit.is_some() {
+        return crate::preview::access_key(s, ev, tx);
     }
     if s.operations_open && matches!(&ev.key, Key::Escape) {
         s.operations_open = false;
@@ -172,8 +182,11 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if let Some(settings) = &s.settings {
         let recording = settings.recorders.values().any(|r| r.is_recording());
-        if matches!(&ev.key, Key::Escape) || (!recording && command_shortcut(s, ev, tx, "settings"))
-        {
+        if matches!(&ev.key, Key::Escape) {
+            crate::settings::escape(s, tx);
+            return true;
+        }
+        if !recording && command_shortcut(s, ev, tx, "settings") {
             crate::settings::close(s);
             return true;
         }
@@ -222,7 +235,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if rebound_default(s, ev, tx) {
         return true;
     }
-    if context_key(s, ev) {
+    if context_key(s, ev, tx) {
         return true;
     }
     if let Some(handled) = vim::key(s, ev, tx, waiting) {
@@ -615,6 +628,12 @@ fn digit(ev: &KeyEvent) -> Option<usize> {
 
 fn open_cursor(s: &mut Ui, mods: rune::Mods) {
     let Some(path) = s.pane().cursor.clone() else {
+        if s.chooser
+            .as_ref()
+            .is_some_and(|c| c.request.save && c.request.directory)
+        {
+            actions::accept_chooser(s);
+        }
         return;
     };
     if mods.alt && !mods.ctrl {
@@ -691,7 +710,7 @@ fn chord_matches(chord: &str, ev: &KeyEvent, tx: &Tx) -> bool {
     rune::Chord::parse(chord).is_ok_and(|chord| chord.matches_tx(ev, tx))
 }
 
-fn context_key(s: &mut Ui, ev: &KeyEvent) -> bool {
+fn context_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.focus != FocusArea::View {
         return false;
     }
@@ -706,20 +725,70 @@ fn context_key(s: &mut Ui, ev: &KeyEvent) -> bool {
     if !opens {
         return false;
     }
-    let [left, top, width, _] = s.tab_drops.panes;
-    let offset = if s.tab().active == 0 {
-        0.0
-    } else {
-        width * s.tab().split_ratio
-    };
+    let area = active_pane_area(s);
     let point = PointerPress {
-        x: left + offset + 8.0,
-        y: top + 8.0,
+        x: area[0] + CONTEXT_INSET,
+        y: area[1] + CONTEXT_INSET,
     };
     let pane_id = s.pane().id;
     let target = s.pane().cursor.clone();
-    actions::context_for(s, pane_id, target, point);
+    let item = crate::browser::cursor_layout_keys(s.pane());
+    let tiles = s.pane().layout() == ViewMode::Grid;
+    actions::context_for(s, pane_id, target.clone(), point);
+    if let Some((viewport, item)) = item {
+        anchor_context_menu(tx, area, viewport, item, target, tiles);
+    }
     true
+}
+
+fn active_pane_area(s: &Ui) -> [f32; 4] {
+    let [left, top, width, height] = s.tab_drops.panes;
+    let tab = s.tab();
+    if tab.panes.len() < 2 {
+        return [left, top, width, height];
+    }
+    let split = width * tab.split_ratio;
+    if tab.active == 0 {
+        [left, top, split, height]
+    } else {
+        [left + split, top, width - split, height]
+    }
+}
+
+fn anchor_context_menu(
+    tx: &mut Tx,
+    area: [f32; 4],
+    viewport: String,
+    item: String,
+    target: Option<PathBuf>,
+    tiles: bool,
+) {
+    let shown = Rc::new(Cell::new(None));
+    let seen = shown.clone();
+    tx.read_layout(viewport, move |_: &mut Ui, rect, _| seen.set(rect));
+    tx.read_layout(item, move |s: &mut Ui, rect, _| {
+        let (Some([x, y, w, h]), Some(viewport)) = (rect, shown.get()) else {
+            return;
+        };
+        let center = [x + w / 2.0, y + h / 2.0];
+        let holds = |[left, top, width, height]: [f32; 4]| {
+            (left..=left + width).contains(&center[0]) && (top..=top + height).contains(&center[1])
+        };
+        if !holds(viewport) || !holds(area) {
+            return;
+        }
+        if let Some(menu) = s.context_menu.as_mut().filter(|m| m.target == target) {
+            let [at_x, at_y] = if tiles {
+                [x + w, y]
+            } else {
+                [x + CONTEXT_ITEM_LEAD.min(w / 2.0), y + h]
+            };
+            menu.point = PointerPress {
+                x: at_x.clamp(area[0], area[0] + area[2]),
+                y: at_y.clamp(area[1], area[1] + area[3]),
+            };
+        }
+    });
 }
 
 fn chooser_reserved(ev: &KeyEvent) -> bool {
@@ -4671,7 +4740,7 @@ pub(crate) mod tests {
         assert!(f.rt.state.open_with_filter.text.is_empty());
     }
 
-    fn picker(
+    pub(super) fn picker(
         f: &mut Fixture,
         extra: serde_json::Value,
     ) -> crossbeam_channel::Receiver<crate::services::PortalResponse> {
@@ -4697,6 +4766,66 @@ pub(crate) mod tests {
         f.rt.poll = Some(|s: &mut Ui, _, tx: &mut rune::Tx| super::settle_focus(s, tx));
         until(f, |s| !s.pane().loading);
         rx
+    }
+
+    #[test]
+    fn return_in_a_folder_saving_picker_saves_here_until_a_folder_is_focused() {
+        crate::isolated_test::run(
+            "keys::tests::return_in_a_folder_saving_picker_saves_here_until_a_folder_is_focused",
+            || {
+                let mut f = Fixture::new(&[]);
+                let inner = f.path("inner");
+                std::fs::create_dir(&inner).unwrap();
+                let rx = picker(
+                    &mut f,
+                    serde_json::json!({"save": true, "directory": true, "files": ["x.txt"]}),
+                );
+                assert_eq!(f.rt.state.pane().cursor, None);
+                f.press(Key::Down);
+                f.press(Key::Enter);
+                until(&mut f, |s| {
+                    s.pane().location.native_path() == Some(inner.as_path()) && !s.pane().loading
+                });
+                assert!(rx.try_recv().is_err());
+                assert_eq!(f.rt.state.pane().cursor, None);
+                f.press(Key::Enter);
+                until(&mut f, |s| s.chooser.is_none());
+                assert_eq!(
+                    rx.try_recv().unwrap().uris,
+                    [tally_core::location::file_uri(&inner.join("x.txt"))]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn return_declines_an_incoming_transfer_only_from_its_decline_button() {
+        use tally_core::nearby::localsend::{IncomingOffer, OfferDecision};
+
+        let mut f = Fixture::new(&[]);
+        let (decision, decided) = crossbeam_channel::bounded(1);
+        let dest = f.dir.path().to_path_buf();
+        f.set(|s| {
+            s.dialog = Some(Dialog::IncomingTransfer {
+                offer: Box::new(IncomingOffer {
+                    session_id: "s1".into(),
+                    sender_alias: "Phone".into(),
+                    sender_model: String::new(),
+                    sender_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                    files: Vec::new(),
+                    total_bytes: 0,
+                    default_dest: dest.clone(),
+                    decision,
+                }),
+                dest: rune::TextEdit::new(dest.display().to_string()),
+            });
+        });
+        f.press(Key::Enter);
+        assert!(decided.try_recv().is_err());
+        f.focus_button("Decline");
+        f.press(Key::Enter);
+        assert!(f.rt.state.dialog.is_none());
+        assert!(matches!(decided.try_recv(), Ok(OfferDecision::Decline)));
     }
 
     #[test]
@@ -5016,3 +5145,6 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod focus_pbt;
+
+#[cfg(test)]
+mod modal_tests;

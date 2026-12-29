@@ -235,6 +235,9 @@ impl Services {
         }
         let folder = names.folder;
         let entries = Arc::new(Entries::from(names.entries));
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         entries.index();
         let listing = Listing {
             location: request.location.clone(),
@@ -292,9 +295,14 @@ impl Services {
         folder: Option<std::os::fd::OwnedFd>,
         wanted: &Receiver<u32>,
     ) {
-        entries.fill(folder.as_ref(), wanted, cancel, || {
-            self.wake_window(request.window)
-        });
+        if !(entries.detailed() && entries.typed()) {
+            let waker = self.wakers.lock().get(&request.window).cloned();
+            entries.fill(folder.as_ref(), wanted, cancel, || {
+                if let Some(waker) = &waker {
+                    waker();
+                }
+            });
+        }
         entries.total();
         if !self.superseded(request, cancel) {
             self.push(

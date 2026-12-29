@@ -232,8 +232,7 @@ fn eligible_mime(path: &Path, settings: &Thumbnails, local: bool) -> Option<Stri
         return None;
     }
     let meta = path.metadata().ok()?;
-    let limit = settings.max_file_mib.saturating_mul(1024 * 1024);
-    if !meta.is_file() || meta.len() > limit {
+    if !meta.is_file() || !settings.allows(meta.len()) {
         return None;
     }
     let mime = crate::xdg::detect_mime(path);

@@ -865,6 +865,7 @@ enum DropTarget {
     None,
     Trash,
     Folder(std::path::PathBuf),
+    ReadOnly,
 }
 
 fn arrow_stop(k: &Kit, row: El) -> El {
@@ -890,19 +891,26 @@ fn drop_target(k: &Kit, s: &Ui, row: El, target: DropTarget) -> El {
             }
         }
         DropTarget::Folder(path) => folder_drop(k, s, row, path.clone(), DropSite::Sidebar),
+        DropTarget::ReadOnly => row
+            .on_drop_rejected(|s: &mut Ui, _, _| actions::toast(s, "The drive is read-only", None))
+            .drop_feedback(|_: &Ui, _| DropFeedback::none()),
     }
 }
 
 pub(crate) fn folder_drop(k: &Kit, s: &Ui, target: El, path: PathBuf, site: DropSite) -> El {
     let spring = SpringTarget::Folder(path.clone(), site);
     let hot = s.spring.as_ref().is_some_and(|(t, _)| *t == spring);
-    let refuse = path.clone();
+    let accept = path.clone();
     let feedback = path.clone();
+    let rejected = path.clone();
     let target = target
-        .accepts_drag(move |_: &Ui, paths| actions::takes_from(&refuse, paths))
+        .accepts_drag(move |_: &Ui, paths| actions::drop_allowed(&accept, paths))
         .on_drop_files(move |s: &mut Ui, files, tx| actions::drop_into(s, path.clone(), files, tx))
         .on_drop_hover(move |s: &mut Ui, over, tx| {
             actions::spring_hover(s, spring.clone(), over, tx)
+        })
+        .on_drop_rejected(move |s: &mut Ui, paths, _| {
+            actions::refuse_drop(s, Some(&rejected), paths)
         })
         .drop_feedback(move |s: &Ui, info| actions::drop_feedback(s, &feedback, info));
     if hot {
@@ -1033,11 +1041,11 @@ fn drive_row(k: &Kit, s: &Ui, drive: &Drive, current: &Location) -> El {
         .on_secondary_press(move |s: &mut Ui, point, _| {
             actions::drive_context(s, menu.clone(), point)
         });
-    let target = drive
-        .mountpoint
-        .as_ref()
-        .filter(|_| !drive.read_only && drive.writable)
-        .map_or(DropTarget::None, |p| DropTarget::Folder(p.clone()));
+    let target = match drive.mountpoint.as_ref() {
+        Some(path) if !drive.read_only && drive.writable => DropTarget::Folder(path.clone()),
+        Some(_) if drive.read_only => DropTarget::ReadOnly,
+        _ => DropTarget::None,
+    };
     drop_target(k, s, built, target)
 }
 

@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use rune::{El, Tx, el};
 use rune_kit::Kit;
@@ -30,7 +32,7 @@ pub struct Marquee {
     base_anchor: Option<PathBuf>,
     mode: Mode,
     active: bool,
-    viewport: Option<[f32; 4]>,
+    view: Option<View>,
     tick: Option<f64>,
 }
 
@@ -58,32 +60,28 @@ pub enum Layout {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct View {
+    left: f32,
     top: f32,
+    width: f32,
     height: f32,
     offset: f32,
     max: f32,
-    width: f32,
 }
 
 impl View {
-    fn measure(
-        viewport: [f32; 4],
-        window: [f32; 2],
-        local: [f32; 2],
-        content: [f32; 2],
-    ) -> Option<View> {
-        let height = viewport[3];
-        if height.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return None;
-        }
-        let max = (content[1] - height).max(0.0);
-        Some(View {
-            top: viewport[1],
+    fn new([left, top, width, height]: [f32; 4], offset: f32, max: f32) -> Option<View> {
+        (height > 0.0).then_some(View {
+            left,
+            top,
+            width,
             height,
-            offset: (viewport[1] - (window[1] - local[1])).clamp(0.0, max),
+            offset,
             max,
-            width: content[0].max(0.0),
         })
+    }
+
+    fn point(&self, window: [f32; 2]) -> [f32; 2] {
+        [window[0] - self.left, window[1] - self.top + self.offset]
     }
 
     fn clamp(&self, point: [f32; 2]) -> [f32; 2] {
@@ -141,10 +139,19 @@ pub fn attach(
     ))
 }
 
-fn measure_viewport(tx: &mut Tx, scroll_key: &str) {
-    tx.read_layout(scroll_key.to_owned(), |s: &mut Ui, rect, _| {
-        if let Some(marquee) = s.marquee.as_mut() {
-            marquee.viewport = rect;
+fn read_view(tx: &mut Tx, scroll_key: &str, f: impl FnOnce(&mut Ui, View, &mut Tx) + 'static) {
+    let rect = Rc::new(Cell::new(None));
+    let seen = rect.clone();
+    tx.read_layout(scroll_key.to_owned(), move |_: &mut Ui, rect, _| {
+        seen.set(rect);
+    });
+    tx.read_scroll_offset(scroll_key.to_owned(), move |s: &mut Ui, pos, tx| {
+        let view = rect
+            .get()
+            .zip(pos)
+            .and_then(|(rect, pos)| View::new(rect, pos.offset[1], pos.max[1]));
+        if let Some(view) = view {
+            f(s, view, tx);
         }
     });
 }
@@ -174,48 +181,42 @@ fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
             s.focus = FocusArea::View;
             s.marquee = Some(Marquee {
                 pane: pane_id,
-                from: [d.start_x, d.start_y],
-                to: [d.x, d.y],
+                from: [0.0; 2],
+                to: [0.0; 2],
                 base,
                 base_cursor,
                 base_anchor,
                 mode,
                 active: false,
-                viewport: None,
+                view: None,
                 tick: None,
             });
-            measure_viewport(tx, &scroll_key);
+            let press = d.window_point();
+            read_view(tx, &scroll_key, move |s, view, _| {
+                if let Some(marquee) = s.marquee.as_mut() {
+                    marquee.from = view.point(press);
+                    marquee.to = marquee.from;
+                    marquee.view = Some(view);
+                }
+            });
         }
         rune::Phase::Move => {
             let Some(marquee) = s.marquee.as_mut() else {
                 return;
             };
             if !marquee.active && d.dx.hypot(d.dy) < THRESHOLD {
-                marquee.to = [d.x, d.y];
                 return;
             }
             marquee.active = true;
             let window = d.window_point();
-            let view = marquee
-                .viewport
-                .and_then(|viewport| View::measure(viewport, window, [d.x, d.y], [d.w, d.h]));
-            marquee.to = view.map_or([d.x, d.y], |view| view.clamp([d.x, d.y]));
-            match view.filter(|view| view.engaged(window[1])) {
-                Some(view) => {
-                    let now = tx.clock();
-                    if let Some(next) = view.step(window[1], elapsed(marquee.tick, now)) {
-                        tx.scroll_to_y(scroll_key.clone(), next);
-                    }
-                    marquee.tick = Some(now);
-                    tx.drag_repeat_after(AutoScrollConfig::default().interval);
-                }
-                None => marquee.tick = None,
+            if marquee.view.is_some_and(|view| view.engaged(window[1])) {
+                tx.drag_repeat_after(AutoScrollConfig::default().interval);
             }
-            measure_viewport(tx, &scroll_key);
-            let marquee = marquee.clone();
-            if let Some(pane) = s.find_pane_mut(pane_id).filter(|pane| !pane.single) {
-                select(pane, &marquee, layout);
-            }
+            let now = tx.clock();
+            let key = scroll_key.clone();
+            read_view(tx, &scroll_key, move |s, view, tx| {
+                follow(s, view, window, now, key, layout, tx);
+            });
         }
         rune::Phase::Up => {
             let Some(marquee) = s.marquee.take() else {
@@ -236,6 +237,34 @@ fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
             }
         }
     })
+}
+
+fn follow(
+    s: &mut Ui,
+    view: View,
+    window: [f32; 2],
+    now: f64,
+    scroll_key: String,
+    layout: Layout,
+    tx: &mut Tx,
+) {
+    let Some(marquee) = s.marquee.as_mut() else {
+        return;
+    };
+    marquee.view = Some(view);
+    marquee.to = view.clamp(view.point(window));
+    if view.engaged(window[1]) {
+        if let Some(next) = view.step(window[1], elapsed(marquee.tick, now)) {
+            tx.scroll_to_y(scroll_key, next);
+        }
+        marquee.tick = Some(now);
+    } else {
+        marquee.tick = None;
+    }
+    let marquee = marquee.clone();
+    if let Some(pane) = s.find_pane_mut(marquee.pane).filter(|pane| !pane.single) {
+        select(pane, &marquee, layout);
+    }
 }
 
 fn overlay(s: &Ui, pane_id: u64, k: &Kit) -> El {
@@ -273,14 +302,16 @@ fn select(pane: &mut Pane, marquee: &Marquee, layout: Layout) {
     };
     let anchor = nearest(marquee.from);
     let cursor = nearest(marquee.to);
-    let mut base = marquee.base.clone();
-    base.rebase(&pane.entries);
     let mut selection = match marquee.mode {
         Mode::Replace => Selection::on(&pane.entries),
-        Mode::Extend | Mode::Toggle => base.clone(),
+        Mode::Extend | Mode::Toggle => {
+            let mut base = marquee.base.clone();
+            base.rebase(&pane.entries);
+            base
+        }
     };
     for (index, _) in &hits {
-        if marquee.mode == Mode::Toggle && base.has(*index) {
+        if marquee.mode == Mode::Toggle && selection.has(*index) {
             selection.unmark(*index);
         } else {
             selection.mark(*index);
@@ -292,7 +323,9 @@ fn select(pane: &mut Pane, marquee: &Marquee, layout: Layout) {
     if cursor.is_some() {
         pane.cursor = cursor;
     }
-    pane.selection = selection;
+    if !pane.selection.based_on(&pane.entries) || pane.selection != selection {
+        pane.selection = selection;
+    }
 }
 
 fn items_within(pane: &Pane, layout: Layout, rect: [f32; 4], mut f: impl FnMut(usize, [f32; 4])) {
@@ -407,7 +440,7 @@ mod tests {
             base_anchor: None,
             mode,
             active: true,
-            viewport: Some(VIEWPORT),
+            view: None,
             tick: None,
         }
     }
@@ -433,28 +466,16 @@ mod tests {
     }
 
     fn view(offset: f32, content_h: f32) -> View {
-        let window_y = 300.0;
-        let local_y = window_y - VIEWPORT[1] + offset;
-        View::measure(
-            VIEWPORT,
-            [10.0, window_y],
-            [10.0, local_y],
-            [WIDTH, content_h],
-        )
-        .expect("view")
+        View::new(VIEWPORT, offset, (content_h - VIEWPORT[3]).max(0.0)).expect("view")
     }
 
     #[test]
-    fn scroll_offset_and_bounds_come_from_pointer_geometry() {
+    fn points_follow_the_scroll_position() {
         let v = view(2000.0, 14_000.0);
-        assert_eq!(v.offset, 2000.0);
-        assert_eq!(v.max, 14_000.0 - VIEWPORT[3]);
+        assert_eq!(v.point([10.0, 300.0]), [10.0, 2200.0]);
         assert_eq!(v.clamp([-5.0, 0.0]), [0.0, 2000.0]);
         assert_eq!(v.clamp([WIDTH + 40.0, 9000.0]), [WIDTH, 2400.0]);
-        assert_eq!(
-            View::measure([0.0, 0.0, 10.0, 0.0], [0.0; 2], [0.0; 2], [1.0; 2]),
-            None
-        );
+        assert_eq!(View::new([0.0, 0.0, 10.0, 0.0], 0.0, 0.0), None);
     }
 
     #[test]
@@ -643,9 +664,11 @@ mod tests {
 #[cfg(test)]
 mod runtime_tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
-    use tally_core::config::ViewMode;
+    use tally_core::config::{Config, Density, ViewMode};
+    use tally_core::entry::GroupKey;
     use tally_core::location::Location;
 
+    use crate::browser::{GRID_PAD, GROUP_HEADER_HEIGHT, LIST_INSET};
     use crate::state::Ui;
 
     const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -670,8 +693,17 @@ mod runtime_tests {
         rt
     }
 
+    fn scroll_key(rt: &Runtime<Ui>) -> String {
+        let pane = rt.state.pane();
+        if pane.layout() == ViewMode::Miller {
+            format!("miller-{}-{}-scroll", pane.id, pane.miller_active)
+        } else {
+            format!("{}-scroll", pane.scroll_key_for())
+        }
+    }
+
     fn viewport(rt: &Runtime<Ui>) -> [f32; 4] {
-        let key = format!("{}-scroll", rt.state.pane().scroll_key_for());
+        let key = scroll_key(rt);
         rt.elements()
             .into_iter()
             .find(|e| e.key.as_deref() == Some(key.as_str()))
@@ -748,6 +780,215 @@ mod runtime_tests {
             rt.frame(FRAME);
             !rt.state.pane().loading && rt.state.services.quiet(rt.state.id)
         });
+    }
+
+    fn content_height(rt: &Runtime<Ui>) -> f64 {
+        let (_, max) = rt.scroll_max_f64(&scroll_key(rt)).expect("scrolls");
+        max + f64::from(viewport(rt)[3])
+    }
+
+    fn assert_marquee_takes_the_items_under_it(rt: &mut Runtime<Ui>, height: f32) {
+        let [x, y, w, h] = viewport(rt);
+        let (top, bottom) = (y + h * 0.25, y + h * 0.75);
+        let gutter = x + w - LIST_INSET / 2.0;
+        rt.pointer_move(gutter, top);
+        rt.pointer_down(gutter, top);
+        rt.frame(FRAME);
+        rt.pointer_move(x + w / 2.0, bottom);
+        rt.frame(FRAME);
+        let mut under: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "option" && e.rect[0] >= x && e.rect[0] < x + w)
+            .filter(|e| e.rect[0] < gutter && e.rect[0] + e.rect[2] > x + w / 2.0)
+            .filter(|e| e.rect[1] < bottom && e.rect[1] + height > top)
+            .filter_map(|e| e.label)
+            .collect();
+        under.sort();
+        let pane = rt.state.pane();
+        let mut selected: Vec<String> = pane
+            .selected_entries()
+            .iter()
+            .map(|e| e.name.to_string())
+            .collect();
+        selected.sort();
+        assert_eq!(selected, under);
+        let drawn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref().is_some_and(|key| key.ends_with("marquee")))
+            .map(|e| e.rect)
+            .expect("marquee drawn");
+        let expected = [x + w / 2.0, top, gutter - (x + w / 2.0), bottom - top];
+        assert!(
+            drawn.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1.0),
+            "{drawn:?} {expected:?}"
+        );
+        rt.pointer_up(x + w / 2.0, bottom);
+        rt.frame(FRAME);
+        rt.update(|s, _| s.pane_mut().clear_selection());
+        rt.frame(FRAME);
+    }
+
+    fn row_heights_follow(view: ViewMode, group: GroupKey, change: fn(&mut Config)) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir, view);
+        rt.poll = Some(crate::runtime::poll);
+        rt.update(|s, _| {
+            s.services.update_config(|c| {
+                c.views = Default::default();
+                c.views.density = Density::Comfortable;
+            });
+            crate::actions::set_view(s, view);
+            crate::actions::set_group(s, group);
+        });
+        settle(&mut rt);
+        let [x, y, w, h] = viewport(&rt);
+        for _ in 0..4 {
+            rt.wheel(x + w / 2.0, y + h / 2.0, -400.0);
+            hold(&mut rt, 0.25);
+        }
+        let (top, _) = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "option" && e.rect[0] >= x && e.rect[1] >= y)
+            .filter_map(|e| Some((e.label?, e.rect[1])))
+            .next()
+            .expect("a row on screen");
+        rt.update(|s, _| s.services.update_config(change));
+        hold(&mut rt, 0.5);
+        let config = rt.state.services.config();
+        let icon = if view == ViewMode::Miller {
+            config.miller_icon_size()
+        } else {
+            config.list_icon_size()
+        };
+        let line = crate::browser::row_height(config.views.density, icon);
+        let pane = rt.state.pane();
+        let insets = if view == ViewMode::Miller {
+            0.0
+        } else {
+            2.0 * LIST_INSET
+        };
+        let expected = insets
+            + pane.shown.order.len() as f32 * line
+            + pane.shown.headers() as f32 * GROUP_HEADER_HEIGHT;
+        assert_eq!(
+            content_height(&rt),
+            f64::from(expected),
+            "{view:?} {group:?}"
+        );
+        let moved = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "option" && e.label.as_ref() == Some(&top))
+            .map(|e| (e.rect[1] - y).abs());
+        assert!(
+            moved.is_some_and(|moved| moved < 2.0 * line),
+            "{view:?} {group:?} lost {top}"
+        );
+        assert_marquee_takes_the_items_under_it(&mut rt, line);
+    }
+
+    #[test]
+    fn off_screen_rows_and_marquee_follow_a_new_row_height() {
+        crate::isolated_test::run(
+            "marquee::runtime_tests::off_screen_rows_and_marquee_follow_a_new_row_height",
+            || {
+                let changes: [fn(&mut Config); 2] = [
+                    |c| c.views.density = Density::Compact,
+                    |c| {
+                        c.views.list_icon_size = 48.0;
+                        c.views.miller_icon_size = 48.0;
+                    },
+                ];
+                for change in changes {
+                    row_heights_follow(ViewMode::List, GroupKey::None, change);
+                    row_heights_follow(ViewMode::List, GroupKey::Type, change);
+                    row_heights_follow(ViewMode::Miller, GroupKey::None, change);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn off_screen_tiles_and_marquee_follow_a_new_icon_size() {
+        crate::isolated_test::run(
+            "marquee::runtime_tests::off_screen_tiles_and_marquee_follow_a_new_icon_size",
+            || {
+                const FROM: f32 = 64.0;
+                const TO: f32 = 48.0;
+                let dir = tempfile::tempdir().unwrap();
+                for n in 0..1500 {
+                    std::fs::write(dir.path().join(format!("more-{n:04}.txt")), b"").unwrap();
+                }
+                let mut rt = runtime(&dir, ViewMode::Grid);
+                rt.poll = Some(crate::runtime::poll);
+                let zoom = |rt: &mut Runtime<Ui>, icon: f32| {
+                    rt.update(|s, _| {
+                        s.services
+                            .update_config(move |c| c.views.grid_icon_size = icon)
+                    });
+                    hold(rt, 0.5);
+                };
+                zoom(&mut rt, FROM);
+                let [x, y, w, h] = viewport(&rt);
+                for _ in 0..4 {
+                    rt.wheel(x + w / 2.0, y + h / 2.0, -400.0);
+                    hold(&mut rt, 0.25);
+                }
+                zoom(&mut rt, TO);
+                let grid = crate::browser::grid_layout(w, TO, 0);
+                let lines = rt.state.pane().shown.order.len().div_ceil(grid.columns);
+                let expected = 2.0 * GRID_PAD + lines as f32 * (grid.tile_h + super::GRID_ROW_GAP);
+                assert_eq!(content_height(&rt), f64::from(expected));
+                assert_marquee_takes_the_items_under_it(&mut rt, grid.tile_h);
+            },
+        );
+    }
+
+    #[test]
+    fn marquee_takes_the_items_under_it_deep_in_a_large_folder() {
+        crate::isolated_test::run(
+            "marquee::runtime_tests::marquee_takes_the_items_under_it_deep_in_a_large_folder",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                for n in 0..2500 {
+                    std::fs::write(dir.path().join(format!("more-{n:04}.txt")), b"").unwrap();
+                }
+                for view in [ViewMode::List, ViewMode::Grid, ViewMode::Miller] {
+                    let mut rt = runtime(&dir, view);
+                    rt.poll = Some(crate::runtime::poll);
+                    rt.update(|s, _| crate::actions::set_view(s, view));
+                    settle(&mut rt);
+                    for offset in [4000.0, 8000.0, 13_000.0] {
+                        let key = scroll_key(&rt);
+                        rt.update(|_, tx| tx.scroll_to_y(key, offset));
+                        hold(&mut rt, 0.5);
+                        let config = rt.state.services.config();
+                        let height = match view {
+                            ViewMode::Grid => {
+                                crate::browser::grid_layout(
+                                    viewport(&rt)[2],
+                                    config.views.grid_icon_size,
+                                    0,
+                                )
+                                .tile_h
+                            }
+                            ViewMode::List => crate::browser::row_height(
+                                config.views.density,
+                                config.list_icon_size(),
+                            ),
+                            ViewMode::Miller => crate::browser::row_height(
+                                config.views.density,
+                                config.miller_icon_size(),
+                            ),
+                        };
+                        assert_marquee_takes_the_items_under_it(&mut rt, height);
+                    }
+                }
+            },
+        );
     }
 
     #[test]

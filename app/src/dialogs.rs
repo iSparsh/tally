@@ -810,6 +810,7 @@ fn remote_auth(form: &crate::auth::Form, id: u64, k: &Kit, layer: &mut Vec<El>) 
             k,
             "Remember password",
             SegmentedControl::new(&options, Some(selected))
+                .label("Remember password")
                 .width(None)
                 .on_pick(move |s: &mut Ui, index, _| {
                     if let Some(DialogState::RemoteAuth { id: current, form }) = &mut s.dialog
@@ -1324,6 +1325,7 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             k,
             "Format",
             SegmentedControl::new(&formats, Some(format_index))
+                .label("Format")
                 .width(None)
                 .on_pick(|s: &mut Ui, index, _| {
                     if let Some(DialogState::Compress {
@@ -1359,6 +1361,7 @@ fn compress(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
             k,
             "Compression",
             SegmentedControl::new(&presets, Some(preset_index))
+                .label("Compression")
                 .width(None)
                 .on_pick(|s: &mut Ui, index, _| {
                     if let Some(DialogState::Compress { compression, .. }) = &mut s.dialog {
@@ -1704,6 +1707,7 @@ fn plugin_input(
 fn localsend_pin(k: &Kit, layer: &mut Vec<El>, alias: &str, edit: &rune::TextEdit, wrong: bool) {
     let field = TextInput::new(edit)
         .width(None)
+        .label("PIN")
         .autofocus()
         .placeholder("Enter PIN")
         .on_edit(|s: &mut Ui| match &mut s.dialog {
@@ -1774,6 +1778,7 @@ fn incoming_transfer(
     }
     let dest_field = TextInput::new(dest)
         .width(None)
+        .label("Save to")
         .placeholder("Downloads folder")
         .on_edit(|s: &mut Ui| match &mut s.dialog {
             Some(DialogState::IncomingTransfer { dest, .. }) => dest,
@@ -1801,7 +1806,8 @@ fn incoming_transfer(
                 .variant(ButtonVariant::Neutral)
                 .on_press(crate::nearby::decline_incoming_transfer)
                 .build(k)
-                .press_scale(crate::view::PRESS_SCALE),
+                .press_scale(crate::view::PRESS_SCALE)
+                .press_on_return(),
             action_button(
                 k,
                 "Accept",
@@ -1823,6 +1829,7 @@ fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectFor
         .position(|&p| p == form.protocol)
         .unwrap_or(0);
     let protocol_picker = SegmentedControl::new(&labels, Some(active_idx))
+        .label("Protocol")
         .width(None)
         .on_pick(|s: &mut Ui, index, _| {
             if let Some(DialogState::ConnectServer(form)) = &mut s.dialog
@@ -1840,6 +1847,7 @@ fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectFor
 
     let host_field = TextInput::new(&form.host)
         .width(None)
+        .label("Address")
         .autofocus()
         .placeholder("server.local or sftp://user@host/path")
         .on_edit(|s: &mut Ui| match &mut s.dialog {
@@ -1863,6 +1871,7 @@ fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectFor
     let port_placeholder = form.protocol.default_port().to_string();
     let port_field = TextInput::new(&form.port)
         .width(None)
+        .label("Port")
         .placeholder(port_placeholder)
         .on_edit(|s: &mut Ui| match &mut s.dialog {
             Some(DialogState::ConnectServer(form)) => &mut form.port,
@@ -1873,6 +1882,7 @@ fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectFor
 
     let path_field = TextInput::new(&form.path)
         .width(None)
+        .label(form.protocol.path_label())
         .placeholder(form.protocol.path_placeholder())
         .on_edit(|s: &mut Ui| match &mut s.dialog {
             Some(DialogState::ConnectServer(form)) => &mut form.path,
@@ -1883,6 +1893,7 @@ fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectFor
 
     let user_field = TextInput::new(&form.username)
         .width(None)
+        .label("Username")
         .placeholder("Optional")
         .on_edit(|s: &mut Ui| match &mut s.dialog {
             Some(DialogState::ConnectServer(form)) => &mut form.username,
@@ -1893,6 +1904,7 @@ fn connect_server(k: &Kit, layer: &mut Vec<El>, form: &crate::nearby::ConnectFor
 
     let name_field = TextInput::new(&form.name)
         .width(None)
+        .label("Name")
         .placeholder("Optional")
         .on_edit(|s: &mut Ui| match &mut s.dialog {
             Some(DialogState::ConnectServer(form)) => &mut form.name,

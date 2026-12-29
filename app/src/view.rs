@@ -500,6 +500,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     }
     crate::tabs::split_drop(s, k, &mut layer);
     crate::tabs::pane_ghost(s, k, &mut layer);
+    crate::preview::overlay(s, k, &mut layer);
     crate::operations_ui::overlay(s, k, &mut layer);
     crate::dialogs::view(s, cx, &mut layer);
     if let Some(palette) = &s.palette {
@@ -648,6 +649,11 @@ fn browser_pane(s: &Ui, cx: &mut Cx<Ui>, k: &Kit, index: usize) -> El {
                 .min_h(0.0)
                 .role("group")
                 .label(model.location.title())
+                .active_descendant(
+                    crate::browser::cursor_layout_keys(model)
+                        .map(|(_, row)| row)
+                        .unwrap_or_default(),
+                )
                 .focusable(true)
                 .no_focus_ring()
                 .on_key(crate::keys::on_key)

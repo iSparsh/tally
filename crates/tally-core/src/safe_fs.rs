@@ -188,7 +188,11 @@ pub fn save(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         }
         file.write_all(contents)?;
         Ok(file.sync_data()?)
-    })
+    })?;
+    if let Some(folder) = target.parent() {
+        let _ = File::open(folder).and_then(|folder| folder.sync_all());
+    }
+    Ok(())
 }
 
 pub fn is_plain_file(path: &Path) -> bool {

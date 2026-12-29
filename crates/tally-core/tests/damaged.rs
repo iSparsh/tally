@@ -27,6 +27,7 @@ const PRECIOUS: &str = "only copy";
 const USER_FILES: [&str; 6] = ["one", "two", "trip/photo", "tally", ".hidden", OTHER_PART];
 const USER_PATHS: [&str; 5] = ["one", "trip", "tally", ".hidden", "."];
 const RUNS: usize = 1_500;
+const ENDLESS: u64 = 1 << 40;
 
 #[derive(Clone, Debug, Arbitrary)]
 enum Damage {
@@ -173,6 +174,34 @@ fn a_damaged_record_never_costs_a_file() {
     .runs(RUNS)
     .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
     .check();
+}
+
+#[test]
+fn an_endless_record_still_gives_back_what_it_noted_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    fs::create_dir(&records).unwrap();
+    let task = Task::Copy {
+        paths: vec![dir.path().join("one"), dir.path().join("two")],
+        dest: dir.path().to_owned(),
+    };
+    let journal = Journal::begin_in(&records, &task).unwrap();
+    let parked = dir.path().join(PARKED);
+    fs::write(&parked, PRECIOUS).unwrap();
+    journal
+        .parked(&dir.path().join("renamed"), &parked)
+        .unwrap();
+    journal.leave();
+    let record = fs::read_dir(&records).unwrap().next().unwrap().unwrap();
+    let file = fs::File::options().write(true).open(record.path()).unwrap();
+    file.set_len(ENDLESS).unwrap();
+    drop(file);
+
+    let found = journal::unfinished_in(&records).remove(0);
+    assert_eq!(found.left, 2);
+    found.clean().unwrap();
+    let kept = fs::read(dir.path().join("renamed")).unwrap();
+    assert_eq!(kept, PRECIOUS.as_bytes());
 }
 
 #[test]

@@ -4,12 +4,16 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use tally_core::operations::{self, ConflictChoice, HistoryAction, OpContext, OpReport};
+use tally_core::entry::joinable_groups;
+use tally_core::operations::{
+    self, ConflictChoice, DeleteTarget, HistoryAction, OpContext, OpReport,
+};
+use tally_core::task::Task;
 use tally_core::trash;
 use tear_pbt::prelude::*;
 
@@ -56,14 +60,16 @@ enum Step {
     Trash(u8, u8),
     Rename(u8, #[arbitrary(with = name())] Vec<u8>),
     Rotate(u8),
+    Mode(u8, u8),
+    Group(u8, u8),
     Folder(u8, #[arbitrary(with = name())] Vec<u8>),
     File(u8, #[arbitrary(with = name())] Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Node {
-    File(Vec<u8>, u32, Option<u64>),
-    Folder(u32),
+    File(Vec<u8>, u32, u32, Option<u64>),
+    Folder(u32, u32),
     Link(PathBuf),
 }
 
@@ -97,9 +103,9 @@ fn tree(root: &Path) -> Tree {
             let node = if meta.is_symlink() {
                 Node::Link(fs::read_link(&path).unwrap())
             } else if meta.is_dir() {
-                Node::Folder(mode)
+                Node::Folder(mode, meta.gid())
             } else {
-                Node::File(fs::read(&path).unwrap(), mode, planted)
+                Node::File(fs::read(&path).unwrap(), mode, meta.gid(), planted)
             };
             (path.strip_prefix(root).unwrap().to_owned(), node)
         })
@@ -110,7 +116,7 @@ fn folders(root: &Path) -> Vec<PathBuf> {
     std::iter::once(root.to_owned())
         .chain(
             tree(root).into_iter().filter_map(|(path, node)| {
-                matches!(node, Node::Folder(_)).then(|| root.join(path))
+                matches!(node, Node::Folder(..)).then(|| root.join(path))
             }),
         )
         .collect()
@@ -220,6 +226,32 @@ fn perform(root: &Path, step: &Step) -> Option<HistoryAction> {
                 .ok()
                 .then_some(HistoryAction::Rename { pairs })
                 .filter(|_| paths.len() > 1)
+        }
+        Step::Mode(first, seed) => {
+            let path = siblings(root, *first, 0).pop()?;
+            let meta = path.symlink_metadata().ok()?;
+            let modes = if meta.is_dir() {
+                FOLDER_MODES
+            } else {
+                FILE_MODES
+            };
+            let task = Task::Chmod {
+                target: DeleteTarget::local(path).ok()?,
+                seen: meta.mode(),
+                mode: modes[usize::from(*seed) % modes.len()],
+            };
+            task.undoable(&task.perform(&OpContext::default()))
+        }
+        Step::Group(first, index) => {
+            let path = siblings(root, *first, 0).pop()?;
+            let euid = path.symlink_metadata().ok()?.uid();
+            let (gid, _) = pick(&joinable_groups(euid), *index)?;
+            let task = Task::Chown {
+                target: DeleteTarget::local(path).ok()?,
+                owner: None,
+                group: Some(gid),
+            };
+            task.undoable(&task.perform(&OpContext::default()))
         }
         Step::Folder(into, name) => {
             let folder = pick(&folders(root), *into)?;

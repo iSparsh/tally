@@ -248,6 +248,7 @@ impl Reach for Operation {
             Self::CreateDir { parent, .. } | Self::CreateFile { parent, .. } => covered(parent),
             Self::CreateLink { target, link, .. } => covered(target) || covered(link),
             Self::Rename { path, .. } => covered(path),
+            Self::Chmod { target, .. } | Self::Chown { target, .. } => covered(&target.path),
             Self::BatchRename { pairs } => pairs.iter().any(|(a, b)| covered(a) || covered(b)),
             Self::Extract { archive, dest, .. } => covered(archive) || covered(dest),
             Self::Restore { items } => items.iter().any(|item| {
@@ -260,6 +261,9 @@ impl Reach for Operation {
     fn small(&self) -> Option<Vec<PathBuf>> {
         match self {
             Self::Rename { path, name } => Some(vec![path.clone(), path.with_file_name(name)]),
+            Self::Chmod { target, .. } | Self::Chown { target, .. } => {
+                Some(vec![target.path.clone()])
+            }
             Self::CreateDir { parent, name } | Self::CreateFile { parent, name, .. } => {
                 Some(vec![parent.join(name)])
             }

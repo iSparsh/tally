@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,11 +30,13 @@ const FILE_MANAGER_METHODS: &str = r#"<node>
 
 const CHOOSER_NAME: &str = "org.freedesktop.impl.portal.desktop.tally";
 const CHOOSER_PATH: &str = "/org/freedesktop/portal/desktop";
+const CHOOSER_VERSION: u32 = 4;
 const CHOOSER_METHODS: &str = r#"<node>
 <interface name="org.freedesktop.impl.portal.FileChooser">
 <method name="OpenFile"><arg name="handle" type="o" direction="in"/><arg name="app_id" type="s" direction="in"/><arg name="parent_window" type="s" direction="in"/><arg name="title" type="s" direction="in"/><arg name="options" type="a{sv}" direction="in"/><arg name="response" type="u" direction="out"/><arg name="results" type="a{sv}" direction="out"/></method>
 <method name="SaveFile"><arg name="handle" type="o" direction="in"/><arg name="app_id" type="s" direction="in"/><arg name="parent_window" type="s" direction="in"/><arg name="title" type="s" direction="in"/><arg name="options" type="a{sv}" direction="in"/><arg name="response" type="u" direction="out"/><arg name="results" type="a{sv}" direction="out"/></method>
 <method name="SaveFiles"><arg name="handle" type="o" direction="in"/><arg name="app_id" type="s" direction="in"/><arg name="parent_window" type="s" direction="in"/><arg name="title" type="s" direction="in"/><arg name="options" type="a{sv}" direction="in"/><arg name="response" type="u" direction="out"/><arg name="results" type="a{sv}" direction="out"/></method>
+<property name="version" type="u" access="read"/>
 </interface>
 </node>"#;
 const REQUEST_METHODS: &str = r#"<node>
@@ -75,11 +77,8 @@ fn manage(
         "ShowItems" => show(services, &uris, false, &startup_id),
         "ShowFolders" => show(services, &uris, true, &startup_id),
         "ShowItemProperties" => {
-            if let Some(path) = uris
-                .iter()
-                .find_map(|uri| tally_core::location::uri_to_path(uri))
-            {
-                services.push_command(crate::services::AppCommand::Properties(path));
+            for command in item_properties(&uris) {
+                services.push_command(command);
             }
             services.activate(&startup_id);
         }
@@ -94,9 +93,33 @@ fn show(
     startup_id: &str,
 ) {
     for (folder, selection) in grouped_locations(uris, folders) {
-        services.push_command(crate::services::AppCommand::Reveal { folder, selection });
+        services.push_command(crate::services::AppCommand::Reveal {
+            folder,
+            selection,
+            properties: false,
+        });
     }
     services.activate(startup_id);
+}
+
+fn item_properties(uris: &[String]) -> Vec<crate::services::AppCommand> {
+    if let [uri] = uris
+        && let Some(path) = tally_core::location::uri_to_path(uri)
+    {
+        return vec![crate::services::AppCommand::Properties(path)];
+    }
+    grouped_locations(uris, false)
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(
+            |(index, (folder, selection))| crate::services::AppCommand::Reveal {
+                folder,
+                selection,
+                properties: index == 0,
+            },
+        )
+        .collect()
 }
 
 fn grouped_locations(uris: &[String], folders: bool) -> Vec<(Location, Vec<PathBuf>)> {
@@ -331,15 +354,15 @@ fn forward(request: PortalRequest, closed: &AtomicBool) -> Result<crate::service
     stream.write_all(text.as_bytes())?;
     stream.flush()?;
     let mut reader = BufReader::new(stream);
-    let mut reply = String::new();
+    let mut reply = Vec::new();
     loop {
         if closed.load(Ordering::Acquire) {
             request_close(id);
             bail!("request cancelled")
         }
-        match reader.read_line(&mut reply) {
-            Ok(0) => bail!("the chooser connection closed"),
-            Ok(_) => break,
+        match tally_core::ipc::read_message(&mut reader, &mut reply) {
+            Ok(()) if reply.is_empty() => bail!("the chooser connection closed"),
+            Ok(()) => break,
             Err(e)
                 if matches!(
                     e.kind(),
@@ -349,7 +372,7 @@ fn forward(request: PortalRequest, closed: &AtomicBool) -> Result<crate::service
         }
     }
     let response: tally_core::ipc::Response =
-        serde_json::from_str(&reply).context("reading the chooser reply")?;
+        serde_json::from_slice(&reply).context("reading the chooser reply")?;
     if !response.ok {
         bail!(
             "{}",
@@ -395,6 +418,7 @@ fn export(
         .method_call(move |bus, _, _, _, method, call, invocation| {
             handle(&bus, method, call, invocation)
         })
+        .property(|_, _, _, _, _| CHOOSER_VERSION.to_variant())
         .build()?)
 }
 
@@ -484,6 +508,29 @@ mod tests {
             ]
         );
         assert_eq!(grouped_locations(&uris, true).len(), 3);
+    }
+
+    #[test]
+    fn item_properties_reaches_remote_and_multiple_items() {
+        use crate::services::AppCommand;
+        let commands = item_properties(&["sftp://host/docs/a".into()]);
+        assert!(matches!(
+            commands.as_slice(),
+            [AppCommand::Reveal { selection, properties: true, .. }]
+                if selection == &[PathBuf::from("sftp://host/docs/a")]
+        ));
+        let commands = item_properties(&[
+            "file:///home/a/b".into(),
+            "file:///home/a/c".into(),
+            "file:///srv/d".into(),
+        ]);
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                AppCommand::Reveal { properties: false, .. },
+                AppCommand::Reveal { selection, properties: true, .. },
+            ] if selection.len() == 2
+        ));
     }
 
     fn options(pairs: Vec<(&str, Variant)>) -> Values {

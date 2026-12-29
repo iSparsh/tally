@@ -40,10 +40,26 @@ struct Job {
     dst: PathBuf,
     answers: HashMap<PathBuf, ConflictChoice>,
     cancelled: bool,
+    orphaned: bool,
     report: Option<OpReport>,
 }
 
 impl Job {
+    fn done(&self) -> bool {
+        self.orphaned || self.report.is_some()
+    }
+
+    fn answered(&self, wanted: ConflictChoice) -> Vec<PathBuf> {
+        let mut sources: Vec<PathBuf> = self
+            .answers
+            .iter()
+            .filter(|&(_, &choice)| choice == wanted)
+            .map(|(from, _)| from.clone())
+            .collect();
+        sources.sort();
+        sources
+    }
+
     fn src_bytes(&self, name: &str) -> Vec<u8> {
         format!("{} new {name}", self.src.display()).into_bytes()
     }
@@ -112,6 +128,7 @@ impl Trial {
                 dst: root.join("dst"),
                 answers: HashMap::new(),
                 cancelled: false,
+                orphaned: false,
                 report: None,
             };
             std::fs::create_dir_all(&job.src).unwrap();
@@ -137,7 +154,7 @@ impl Trial {
             .question
             .as_ref()
             .is_some_and(|q| !self.jobs[q.job].cancelled);
-        asking || self.jobs.iter().all(|job| job.report.is_some())
+        asking || self.jobs.iter().all(Job::done)
     }
 
     fn settle(&mut self) {
@@ -185,8 +202,9 @@ impl Trial {
             prop_assert!(self.open[window], "adopted-by-open-window");
             return;
         }
+        prop_assert!(!self.jobs[index].orphaned, "orphan-stays-silent: {event:?}");
         let finished = self.jobs[index].report.is_some();
-        let earlier = self.jobs[..index].iter().all(|job| job.report.is_some());
+        let earlier = self.jobs[..index].iter().all(Job::done);
         let event = match event {
             OpEvent::Done { report } if !finished => {
                 self.jobs[index].report = Some(*report);
@@ -237,11 +255,7 @@ impl Trial {
         let own = self.jobs[index].window;
         let question = self.question.take_if(|q| q.job == index);
         let other = 1 - own;
-        let expected = if self.open[own] || !self.open[other] {
-            own
-        } else {
-            other
-        };
+        let expected = if self.open[own] { own } else { other };
         prop_assert_eq!(window, expected, "done-reaches-open-window");
         if window != own {
             self.seen.push("done-rerouted");
@@ -270,22 +284,13 @@ impl Trial {
                 "every-conflict-answered-before-done"
             );
         }
-        let answered = |wanted: ConflictChoice| {
-            let mut sources: Vec<PathBuf> = job
-                .answers
-                .iter()
-                .filter(|&(_, &choice)| choice == wanted)
-                .map(|(from, _)| from.clone())
-                .collect();
-            sources.sort();
-            sources
-        };
         prop_assert_eq!(
             report.skipped,
-            answered(ConflictChoice::Skip).len(),
+            job.answered(ConflictChoice::Skip).len(),
             "skips-reported"
         );
-        let mut created: Vec<PathBuf> = answered(ConflictChoice::Replace)
+        let mut created: Vec<PathBuf> = job
+            .answered(ConflictChoice::Replace)
             .iter()
             .map(|from| job.dst.join(from.file_name().unwrap()))
             .chain(report.copied.iter().map(|(_, to)| to.clone()))
@@ -298,7 +303,7 @@ impl Trial {
         copied.sort();
         prop_assert_eq!(
             copied,
-            answered(ConflictChoice::KeepBoth),
+            job.answered(ConflictChoice::KeepBoth),
             "copies-match-answers"
         );
         prop_assert_eq!(report.succeeded, report.created.len(), "successes-counted");
@@ -336,7 +341,7 @@ impl Trial {
             }
             Step::Cancel(index) => {
                 let job = &mut self.jobs[index];
-                if job.report.is_none() {
+                if !job.done() {
                     cx.collect("cancel-live");
                     job.cancelled = true;
                     self.services.cancel_operation(job.id);
@@ -351,7 +356,7 @@ impl Trial {
                     self.services.registry.focus(self.windows[1 - window]);
                 }
                 let other = 1 - window;
-                let live = |job: &&mut Job| job.window == window && job.report.is_none();
+                let live = |job: &&mut Job| job.window == window && !job.done();
                 if self.open[other] {
                     let question = self
                         .question
@@ -359,7 +364,7 @@ impl Trial {
                     let views = self
                         .jobs
                         .iter()
-                        .filter(|job| job.window == window && job.report.is_none())
+                        .filter(|job| job.window == window && !job.done())
                         .map(|job| JobView {
                             id: job.id,
                             running: true,
@@ -392,7 +397,12 @@ impl Trial {
                     }
                 } else {
                     for job in self.jobs.iter_mut().filter(live) {
+                        cx.collect("orphaned");
                         job.cancelled = true;
+                        job.orphaned = true;
+                    }
+                    if let Some(question) = self.question.take() {
+                        self.stale.push(question.reply);
                     }
                 }
                 self.services.registry.remove(self.windows[window]);
@@ -418,10 +428,7 @@ impl Trial {
             );
             self.stale.push(question.reply);
         }
-        prop_assert!(
-            self.jobs.iter().all(|job| job.report.is_some()),
-            "every-job-finishes"
-        );
+        prop_assert!(self.jobs.iter().all(Job::done), "every-job-finishes");
         for window in 0..2 {
             if self.open[window] {
                 self.services.registry.remove(self.windows[window]);
@@ -447,16 +454,15 @@ impl Trial {
                 .inboxes
                 .lock()
                 .iter()
-                .filter(|(window, _)| self.windows.contains(window))
-                .all(|(_, queue)| queue.is_empty()),
-            "no-leftover-events"
+                .all(|(window, _)| !self.windows.contains(window)),
+            "no-inbox-outlives-its-window"
         );
         let history = self.services.history.lock();
         prop_assert!(history.redo.is_empty(), "redo-untouched");
         let mut undo = history.undo.iter();
         for job in &self.jobs {
-            let report = job.report.as_ref().unwrap();
-            if report.copied.is_empty() {
+            let kept_both = job.answered(ConflictChoice::KeepBoth);
+            if kept_both.is_empty() {
                 continue;
             }
             let recorded = match undo.next() {
@@ -469,11 +475,28 @@ impl Trial {
                     return;
                 }
             };
-            prop_assert_eq!(&recorded, &report.copied, "undo-matches-report");
+            match &job.report {
+                Some(report) => {
+                    prop_assert_eq!(&recorded, &report.copied, "undo-matches-report")
+                }
+                None => {
+                    let mut sources: Vec<_> =
+                        recorded.iter().map(|(from, _)| from.clone()).collect();
+                    sources.sort();
+                    prop_assert_eq!(sources, kept_both, "undo-matches-answers");
+                }
+            }
+            for (from, to) in &recorded {
+                let name = from.file_name().unwrap().to_string_lossy();
+                prop_assert_eq!(
+                    std::fs::read(to).unwrap(),
+                    job.src_bytes(&name),
+                    "copy-bytes"
+                );
+            }
         }
         prop_assert!(undo.next().is_none(), "undo-per-copying-job");
         for job in &self.jobs {
-            let report = job.report.as_ref().unwrap();
             for name in FILES {
                 let from = job.src.join(name);
                 prop_assert_eq!(
@@ -488,17 +511,9 @@ impl Trial {
                 };
                 prop_assert_eq!(named, expected, "destination-bytes");
             }
-            for (from, to) in &report.copied {
-                let name = from.file_name().unwrap().to_string_lossy();
-                prop_assert_eq!(
-                    std::fs::read(to).unwrap(),
-                    job.src_bytes(&name),
-                    "copy-bytes"
-                );
-            }
             prop_assert_eq!(
                 std::fs::read_dir(&job.dst).unwrap().count(),
-                FILES.len() + report.copied.len(),
+                FILES.len() + job.answered(ConflictChoice::KeepBoth).len(),
                 "no-stray-files"
             );
         }
@@ -520,7 +535,7 @@ impl Drop for Trial {
         }
         let deadline = Instant::now() + QUIET;
         let mut events: Vec<Event> = self.backlog.drain(..).map(|(_, event)| event).collect();
-        while Instant::now() < deadline && self.jobs.iter().any(|job| job.report.is_none()) {
+        while Instant::now() < deadline && !self.jobs.iter().all(Job::done) {
             for window in self.windows {
                 events.extend(self.services.drain(window));
                 for event in events.drain(..) {

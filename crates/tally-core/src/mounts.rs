@@ -770,7 +770,7 @@ fn block(bus: &DBusConnection, drive: &Drive) -> Result<String> {
 
 fn mount_block(bus: &DBusConnection, path: &str) -> Result<PathBuf> {
     let fs = Object::new(bus, UDISKS, path, FILESYSTEM);
-    let (mounted,): (String,) = fs.call("Mount", &(Options::new(),))?;
+    let (mounted,): (String,) = fs.call_unhurried("Mount", &(Options::new(),))?;
     Ok(PathBuf::from(mounted))
 }
 
@@ -801,7 +801,7 @@ pub fn unlock(drive: &Drive, passphrase: &str) -> Result<PathBuf> {
     if encrypted.property::<String>("CleartextDevice")? != NO_OBJECT {
         bail!("the encrypted volume is already unlocked");
     }
-    let (clear,): (String,) = encrypted.call("Unlock", &(passphrase, Options::new()))?;
+    let (clear,): (String,) = encrypted.call_unhurried("Unlock", &(passphrase, Options::new()))?;
     let snapshot = objects(&bus)?;
     let current = snapshot
         .get(&device)
@@ -840,7 +840,7 @@ fn unmount_block(bus: &DBusConnection, path: &str, expected: &Path, drive: &Driv
     {
         bail!("the mount points have changed or the drive has multiple mounts");
     }
-    fs.call::<()>("Unmount", &(Options::new(),))?;
+    fs.call_unhurried::<()>("Unmount", &(Options::new(),))?;
     if MountTable::read()?
         .records()
         .iter()
@@ -888,10 +888,10 @@ pub fn eject(drive: &Drive) -> Result<()> {
             bail!("the encrypted volume changed during removal");
         }
         let encrypted = Object::new(&bus, UDISKS, &physical, ENCRYPTED);
-        encrypted.call::<()>("Lock", &(Options::new(),))?;
+        encrypted.call_unhurried::<()>("Lock", &(Options::new(),))?;
     }
     safety::guard(drive)?;
-    disk.call::<()>(method, &(Options::new(),))?;
+    disk.call_unhurried::<()>(method, &(Options::new(),))?;
     Ok(())
 }
 
@@ -901,6 +901,10 @@ pub fn is_local(path: &Path) -> bool {
     };
     MountTable::read()
         .is_ok_and(|table| table.holding(&canonical).is_some_and(MountRecord::is_local))
+}
+
+pub fn takes_changes(folder: &Path) -> bool {
+    is_local(folder) && !read_only_mount(folder)
 }
 
 pub(crate) fn takes_windows_names_only(folder: &Path) -> bool {

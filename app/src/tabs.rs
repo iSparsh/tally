@@ -190,15 +190,11 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             [0.0, 0.0, if folder_over { DROP_BORDER } else { 0.0 }, 0.0],
             k.c.border_focus,
         )
-        .accepts_drag(|s: &Ui, paths| {
-            s.dragging.is_empty()
-                || paths
-                    .iter()
-                    .any(|path| s.tab_drops.dragged_folders.contains(path))
-        })
+        .accepts_drag(folder_drop_accepts)
         .on_drop_files(folder_drop)
         .on_drop_hover(|s: &mut Ui, over, _| s.tab_drops.folder_over = over)
-        .drop_feedback(|_: &Ui, info| folder_feedback(info.paths().len()))
+        .on_drop_rejected(folder_drop_rejected)
+        .drop_feedback(|s: &Ui, info| folder_feedback(folder_drop_accepts(s, info.paths())))
         .child(
             el().key("tab-strip")
                 .grow(1.0)
@@ -256,11 +252,35 @@ fn folder_drop(s: &mut Ui, files: &[PathBuf], _: &mut Tx) {
     s.services.probe_folders(s.id, files.to_vec(), remote);
 }
 
-fn folder_feedback(paths: usize) -> DropFeedback {
-    if paths == 0 {
-        DropFeedback::none()
+fn opens_in_tab(s: &Ui, path: &Path) -> bool {
+    if path.is_absolute() {
+        !trash_path(path) && path.is_dir()
     } else {
+        s.tab_drops.dragged_folders.contains(path)
+            && path
+                .to_str()
+                .and_then(Location::from_desktop_uri)
+                .is_some_and(|location| location.is_remote())
+    }
+}
+
+fn folder_drop_accepts(s: &Ui, paths: &[PathBuf]) -> bool {
+    !s.chooser_mode && paths.iter().any(|path| opens_in_tab(s, path))
+}
+
+fn folder_drop_rejected(s: &mut Ui, _: &[PathBuf], _: &mut Tx) {
+    s.tab_drops.folder_over = false;
+    if s.chooser_mode {
+        return;
+    }
+    crate::actions::toast(s, "Only folders open in new tabs", None);
+}
+
+fn folder_feedback(accept: bool) -> DropFeedback {
+    if accept {
         DropFeedback::copy()
+    } else {
+        DropFeedback::none()
     }
 }
 
@@ -611,6 +631,32 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    use rune::{Env, Runtime};
+
+    use crate::isolated_test;
+
+    fn drop_runtime(root: &Path) -> Runtime<Ui> {
+        let location = Location::local(root.to_path_buf());
+        let mut ui = Ui::new(Some(location.clone()), None);
+        ui.window_size = [1280.0, 800.0];
+        ui.last_frame_size = [1280.0, 800.0];
+        ui.add_tab(location);
+        let mut rt = Runtime::new(ui, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.poll = Some(crate::runtime::poll);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn tab_bar_center(rt: &Runtime<Ui>) -> (f32, f32) {
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("tab-bar"))
+            .expect("tab bar")
+            .rect;
+        (x + w / 2.0, y + h / 2.0)
+    }
+
     #[test]
     fn the_active_tab_is_scrolled_into_view() {
         let tmp = tempfile::tempdir().unwrap();
@@ -747,9 +793,94 @@ mod tests {
 
     #[test]
     fn tab_drops_ask_the_source_for_a_copy_never_a_move() {
-        let feedback = folder_feedback(2);
+        let feedback = folder_feedback(true);
         assert_eq!(feedback.operation(), Some(rune::DragOperation::Copy));
         assert_eq!(feedback.accepted_operations(), rune::DragOperations::COPY);
-        assert_eq!(folder_feedback(0).operation(), None);
+        assert_eq!(folder_feedback(false).operation(), None);
+    }
+
+    #[test]
+    fn external_files_are_refused_by_the_tab_strip() {
+        isolated_test::run(
+            "tabs::tests::external_files_are_refused_by_the_tab_strip",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let file = dir.path().join("note.txt");
+                std::fs::write(&file, "x").unwrap();
+                let mut rt = drop_runtime(dir.path());
+                let at = tab_bar_center(&rt);
+                rt.drag_files(vec![file.clone()], Some(at));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert_eq!(rt.drop_feedback().and_then(|f| f.operation()), None);
+                assert!(!rt.state.tab_drops.folder_over);
+                rt.drop_files(vec![file], Some(at));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert_eq!(rt.state.tabs.len(), 2);
+                let toasts = rt.state.toasts.entries();
+                assert!(
+                    toasts
+                        .iter()
+                        .any(|toast| toast.options.title == "Only folders open in new tabs"),
+                    "{:?}",
+                    toasts
+                        .iter()
+                        .map(|toast| &toast.options.title)
+                        .collect::<Vec<_>>()
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn external_folders_open_in_tabs_and_mixed_drops_skip_files() {
+        isolated_test::run(
+            "tabs::tests::external_folders_open_in_tabs_and_mixed_drops_skip_files",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let folder = dir.path().join("folder");
+                std::fs::create_dir(&folder).unwrap();
+                let file = dir.path().join("note.txt");
+                std::fs::write(&file, "x").unwrap();
+                let mut rt = drop_runtime(dir.path());
+                let at = tab_bar_center(&rt);
+                rt.drag_files(vec![folder.clone(), file.clone()], Some(at));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert_eq!(
+                    rt.drop_feedback().and_then(|f| f.operation()),
+                    Some(rune::DragOperation::Copy)
+                );
+                assert!(rt.state.tab_drops.folder_over);
+                rt.drop_files(vec![folder.clone(), file], Some(at));
+                crate::patience::wait_shown("the dropped folder tab", || {
+                    rt.update(|s, tx| {
+                        crate::runtime::poll(s, 0.0, tx);
+                    });
+                    rt.frame(1.0 / 60.0);
+                    rt.state.tabs.len() == 3 && rt.state.services.quiet(rt.state.id)
+                });
+                assert_eq!(
+                    rt.state.tabs.last().unwrap().panes[0].location,
+                    Location::local(folder)
+                );
+                let toasts = rt.state.toasts.entries();
+                assert!(
+                    toasts.iter().any(|toast| {
+                        toast.options.title == "Only folders open in new tabs"
+                            && toast.options.detail.as_deref() == Some("Skipped 1")
+                    }),
+                    "{:?}",
+                    toasts
+                        .iter()
+                        .map(|toast| (&toast.options.title, &toast.options.detail))
+                        .collect::<Vec<_>>()
+                );
+            },
+        );
     }
 }

@@ -50,18 +50,24 @@ impl Selection {
 
     pub fn contains(&self, path: impl AsRef<Path>) -> bool {
         let path = path.as_ref();
-        if self.is_empty() {
-            return false;
-        }
-        match self.base.position(path) {
+        let marked = (self.marked > 0)
+            .then(|| self.base.position(path))
+            .flatten();
+        match marked {
             Some(index) => self.has(index),
             None => self.loose.contains(path),
         }
     }
 
     pub fn mark(&mut self, index: usize) {
+        if self.set(index) {
+            self.touch();
+        }
+    }
+
+    fn set(&mut self, index: usize) -> bool {
         if index >= self.base.len() || self.has(index) {
-            return;
+            return false;
         }
         let (word, bit) = bit(index);
         if self.marks.is_empty() {
@@ -69,7 +75,7 @@ impl Selection {
         }
         self.marks[word] |= bit;
         self.marked += 1;
-        self.touch();
+        true
     }
 
     pub fn unmark(&mut self, index: usize) {
@@ -77,6 +83,9 @@ impl Selection {
             let (word, bit) = bit(index);
             self.marks[word] &= !bit;
             self.marked -= 1;
+            if self.marked == 0 {
+                self.marks.clear();
+            }
             self.touch();
         }
     }
@@ -133,7 +142,14 @@ impl Selection {
         }
         let mut next = Self::on(entries);
         for path in self.iter() {
-            next.insert(path);
+            match next.base.position(&path) {
+                Some(index) => {
+                    next.set(index);
+                }
+                None => {
+                    next.loose.insert(path);
+                }
+            }
         }
         next.touch();
         *self = next;
@@ -149,8 +165,18 @@ impl Selection {
 
 impl PartialEq for Selection {
     fn eq(&self, other: &Self) -> bool {
-        self.revision == other.revision
-            || (self.len() == other.len() && self.iter().all(|path| other.contains(path)))
+        if self.revision == other.revision {
+            return true;
+        }
+        if self.len() != other.len() {
+            return false;
+        }
+        if Arc::ptr_eq(&self.base, &other.base) {
+            return self.marked == other.marked
+                && (self.marked == 0 || self.marks == other.marks)
+                && self.loose == other.loose;
+        }
+        self.iter().all(|path| other.contains(path))
     }
 }
 

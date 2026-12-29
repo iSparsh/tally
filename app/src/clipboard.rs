@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 use rune::{ClipboardOffer, Tx};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tally_core::location::{Location, file_uri, uri_to_path};
 
 use crate::actions;
@@ -25,6 +26,7 @@ struct Selection {
 }
 
 static CLIP: Mutex<Option<Selection>> = Mutex::new(None);
+static CUTTING: AtomicBool = AtomicBool::new(false);
 
 fn offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
     let mut gnome = String::from(if cut { "cut" } else { "copy" });
@@ -89,16 +91,27 @@ pub fn set(paths: Vec<PathBuf>, cut: bool, tx: &mut Tx) {
 
 fn hold(content: ClipboardOffer, paths: HashSet<PathBuf>, cut: bool, tx: &mut Tx) {
     let owner = Arc::new(());
-    *CLIP.lock() = Some(Selection {
-        paths,
-        cut,
-        paste: None,
-        owner: owner.clone(),
-    });
+    {
+        let mut clip = CLIP.lock();
+        *clip = Some(Selection {
+            paths,
+            cut,
+            paste: None,
+            owner: owner.clone(),
+        });
+        CUTTING.store(cut, Ordering::Release);
+    }
     let services = crate::services::Services::global();
     services.wake();
     tx.copy_formats(content.on_lost(move || {
-        let lost = CLIP.lock().take_if(|clip| Arc::ptr_eq(&owner, &clip.owner));
+        let lost = {
+            let mut clip = CLIP.lock();
+            let lost = clip.take_if(|clip| Arc::ptr_eq(&owner, &clip.owner));
+            if lost.is_some() {
+                CUTTING.store(false, Ordering::Release);
+            }
+            lost
+        };
         if lost.is_some() {
             services.wake();
         }
@@ -176,6 +189,13 @@ fn uri_list_files(data: &[u8]) -> Option<Vec<PathBuf>> {
     (!paths.is_empty()).then_some(paths)
 }
 
+fn kde_cut(data: &[u8]) -> bool {
+    let end = data
+        .iter()
+        .rposition(|byte| *byte != 0 && !byte.is_ascii_whitespace());
+    end.is_some_and(|end| data[..=end] == *b"1")
+}
+
 fn takes_files(s: &mut Ui) -> bool {
     if s.pane().location.transfer_destination().is_none() {
         actions::toast(s, "Paste needs a folder", None);
@@ -248,7 +268,10 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                 if !takes_files(s) {
                     return;
                 }
-                let cut_mime = offered.iter().any(|mime| mime == KDE);
+                let cut_mime = offered
+                    .iter()
+                    .find(|mime| mime.eq_ignore_ascii_case(KDE))
+                    .map(|mime| mime.to_string());
                 let fallback = format.is_none().then(|| content.files().to_vec());
                 tx.read_clipboard_format(
                     format.unwrap_or(URI_LIST),
@@ -265,10 +288,10 @@ pub fn paste(s: &mut Ui, tx: &mut Tx) {
                             );
                             return;
                         };
-                        if cut_mime {
-                            tx.read_clipboard_format(KDE, move |s: &mut Ui, data, _| {
+                        if let Some(mime) = cut_mime {
+                            tx.read_clipboard_format(&mime, move |s: &mut Ui, data, _| {
                                 if current(s) {
-                                    paste_files(s, paths, data.as_deref() == Some(b"1"));
+                                    paste_files(s, paths, data.as_deref().is_some_and(kde_cut));
                                 }
                             });
                         } else {
@@ -349,9 +372,11 @@ pub fn summary() -> Option<(usize, bool)> {
 }
 
 pub fn is_cut(path: &Path) -> bool {
-    CLIP.lock()
-        .as_ref()
-        .is_some_and(|c| c.cut && c.paths.contains(path))
+    CUTTING.load(Ordering::Acquire)
+        && CLIP
+            .lock()
+            .as_ref()
+            .is_some_and(|c| c.cut && c.paths.contains(path))
 }
 
 #[cfg(test)]
@@ -404,6 +429,16 @@ mod tests {
             Some((paths, false))
         );
         assert!(gnome_files(b"cut\nfile:///tmp/a\nfile://another-host/tmp/b").is_none());
+    }
+
+    #[test]
+    fn a_terminated_kde_cut_marker_is_still_a_cut() {
+        for data in [&b"1"[..], b"1\0", b"1\n", b"1\r\n\0"] {
+            assert!(kde_cut(data), "{data:?}");
+        }
+        for data in [&b""[..], b"0", b"0\0", b"10", b"\0"] {
+            assert!(!kde_cut(data), "{data:?}");
+        }
     }
 
     #[test]

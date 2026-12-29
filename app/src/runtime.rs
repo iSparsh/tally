@@ -44,6 +44,7 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     s.services.follow_volumes();
     s.services.refresh_places();
     s.services.refresh_plugins();
+    crate::bundled::look(s);
     s.services.background(crate::browser::learn_user_dirs);
     actions::read_templates(s);
     if s.chooser_request.is_none() {
@@ -110,6 +111,7 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         });
         changed = true;
     }
+    changed |= crate::preview::settle(s);
     let (surfaced, offer_wake) = crate::nearby::surface_queued_dialogs(s);
     if surfaced {
         changed = true;
@@ -320,6 +322,7 @@ fn handle_event(
                     crate::bundled::look(s);
                 }
                 s.remember_arrival(pane);
+                show_pending_properties(s, pane);
                 actions::recheck_properties(s, pane);
                 if s.dialog.is_none() {
                     actions::ask_to_unlock(s, pane);
@@ -460,11 +463,20 @@ fn handle_event(
                         }
                     }
                 }
-                Ok(None) | Err(_) => {
+                Ok(None) => {
                     for tab in &mut s.tabs {
                         for pane in &mut tab.panes {
                             if pane.shows_file(&path, stamp) {
                                 pane.thumbnails.insert(path.clone(), None);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    for tab in &mut s.tabs {
+                        for pane in &mut tab.panes {
+                            if pane.shows_file(&path, stamp) {
+                                pane.thumbnails.insert_error(path.clone(), error.clone());
                             }
                         }
                     }
@@ -881,7 +893,11 @@ fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
         crate::windows::come_back(s);
     }
     match command {
-        AppCommand::Reveal { folder, selection } => {
+        AppCommand::Reveal {
+            folder,
+            selection,
+            properties,
+        } => {
             if let Some(index) = s.tabs.iter().position(|tab| {
                 let pane = tab.active_pane();
                 pane.location.same_folder(&folder) && pane.search.is_none()
@@ -893,6 +909,7 @@ fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
                 s.add_tab(folder);
             }
             let pane = s.pane_mut();
+            pane.pending_properties = selection.first().filter(|_| properties).cloned();
             pane.pending_selection = selection;
         }
         AppCommand::Properties(path) => actions::open_properties(s, path),
@@ -954,6 +971,18 @@ fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
         }
         AppCommand::Close { .. } => tx.close_window(),
         AppCommand::Quit => actions::request_quit(s, tx),
+    }
+}
+
+fn show_pending_properties(s: &mut Ui, pane: u64) {
+    let Some(path) = s
+        .find_pane_mut(pane)
+        .and_then(|p| p.pending_properties.take())
+    else {
+        return;
+    };
+    if s.pane().id == pane && s.pane().entry(&path).is_some() {
+        actions::open_properties(s, path);
     }
 }
 

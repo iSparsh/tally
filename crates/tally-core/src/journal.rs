@@ -19,7 +19,7 @@ use crate::archive::Saved;
 use crate::location::{file_uri, uri_to_path};
 use crate::operations::draft::PART_SUFFIX;
 use crate::operations::{CopyRecord, OpReport, is_remote, written};
-use crate::safe_fs::{create_new_private, ensure_real_dir, random_token, rename_new};
+use crate::safe_fs::{create_new_private, ensure_real_dir, random_token, read_prefix, rename_new};
 use crate::task::Task;
 
 pub const STAGE_PREFIX: &str = ".tally";
@@ -38,6 +38,7 @@ const LINE_PREFIX: &str = "tally-task-";
 const MOUNT_ID: u32 = 0x4000;
 const HAND_OVER_LIMIT: Duration = Duration::from_secs(8);
 const KILL_LIMIT: Duration = Duration::from_secs(2);
+const RECORD_LIMIT: usize = 128 << 20;
 const RECORD_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +52,8 @@ pub enum Kind {
     Delete,
     Create,
     Rename,
+    Chmod,
+    Chown,
     History,
     Undo,
     Redo,
@@ -667,7 +670,7 @@ fn held_open(path: &Path) -> Option<(u64, Task)> {
     if flock(&record, FlockOperation::NonBlockingLockExclusive).is_ok() {
         return None;
     }
-    let text = fs::read_to_string(path).ok()?;
+    let (text, _) = read_record(path).ok()?;
     let (header, steps, ..) = parse(&text)?;
     let task = header.task().filter(Task::keeps_running)?;
     (header.version == VERSION && holder(&steps).is_some()).then_some((header.order, task))
@@ -704,7 +707,7 @@ pub fn take_over_in(folder: &Path) {
 
 fn ask_to_pause(path: &Path) -> Option<OwnedFd> {
     let record = crate::safe_fs::open_own(path).ok()?;
-    let text = fs::read_to_string(path).ok()?;
+    let (text, _) = read_record(path).ok()?;
     let (header, steps, ..) = parse(&text)?;
     let stays = header.version == VERSION && header.task().is_some_and(|task| task.keeps_running());
     if header.version > VERSION || stays {
@@ -761,7 +764,7 @@ impl Unfinished {
     fn read(path: PathBuf, held: File) -> Result<Option<(u64, Self)>> {
         let noted = held.metadata()?.modified()?;
         let age = noted.elapsed().unwrap_or_default();
-        let text = fs::read_to_string(&path)?;
+        let (text, cut) = read_record(&path)?;
         let Some((header, steps, kept, check)) = parse(&text) else {
             if age > EMPTY_KEPT {
                 fs::remove_file(&path)?;
@@ -794,7 +797,7 @@ impl Unfinished {
         let mut unsettled = Vec::new();
         let now = boot_id();
         let mut boot = header.boot;
-        let mut lost = false;
+        let mut lost = cut;
         let mut holds = Vec::new();
         let mut partials = Vec::new();
         let mut fillings = Vec::new();
@@ -1154,6 +1157,17 @@ fn proven(before: u32, line: &str) -> Option<(&str, u32)> {
     let (text, written) = line.strip_suffix('\n')?.rsplit_once(CHECK_MARK)?;
     let check = checked(before, text);
     (written == format!("{check:08x}")).then_some((text, check))
+}
+
+fn read_record(path: &Path) -> io::Result<(String, bool)> {
+    let mut bytes = read_prefix(path, RECORD_LIMIT)?;
+    let cut = bytes.len() == RECORD_LIMIT;
+    if cut {
+        let whole = bytes.iter().rposition(|byte| *byte == b'\n');
+        bytes.truncate(whole.map_or(0, |end| end + 1));
+    }
+    let text = String::from_utf8(bytes).map_err(io::Error::other)?;
+    Ok((text, cut))
 }
 
 fn parse(text: &str) -> Option<(Header, Vec<Step>, u64, Option<u32>)> {

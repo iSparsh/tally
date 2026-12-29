@@ -39,11 +39,13 @@ const SEVEN_POLL: Duration = Duration::from_millis(250);
 const REPORT_BYTES: u64 = 4 << 20;
 const SEVEN_SIZE_CHECK: Duration = Duration::from_millis(500);
 const SEVEN_CHECK_REST: u32 = 20;
-const SEVEN_COMPLAINTS: usize = 64 << 10;
 pub const PASSWORD_NEEDED: &str = "This archive needs a password";
 const CATALOGS_KEPT: usize = 16;
 const TEMP_PREFIX: &str = "tally-extract";
 const TEMP_MEMBER_PREFIX: &str = "member";
+const SEVEN_ERROR: &str = "ERROR: ";
+const SEVEN_STOPPED: &str = "System ERROR:";
+const SEVEN_SEPARATOR: &str = " : ";
 const NAMED_DIR: &str = ".tally-named";
 const NOTED_ENTRIES: usize = 64;
 const NOTED_BYTES: u64 = 16 << 20;
@@ -58,10 +60,12 @@ const SIGNATURES: [(usize, &[u8], ArchiveFormat); 5] = [
     (257, b"ustar", ArchiveFormat::Tar),
 ];
 const UNSAFE_PATH: &str = "the archive contains an unsafe path";
+const LINK_OUTSIDE: &str = "the link points outside the folder";
 const LINK_TARGET_MAX: u64 = 4096;
 const FILE_MODE_KEEP: u32 = 0o755;
 const FILE_MODE_FLOOR: u32 = 0o600;
 const FOLDER_IN_WAY: &str = "a folder is in the way";
+const RUNS_AS_OWNER: u32 = 0o6000;
 const DEFAULT_FILE_MODE: u32 = 0o644;
 const DEFAULT_FOLDER_MODE: u32 = 0o755;
 const S_IFMT: u32 = 0o170000;
@@ -1043,6 +1047,13 @@ impl<'a> Extractor<'a> {
             .push((self.dest.join(relative), reason.to_string()));
     }
 
+    fn drop_links(&mut self, links: Vec<PathBuf>) {
+        for link in links {
+            let placed = self.placed(link);
+            self.fail(&placed, LINK_OUTSIDE);
+        }
+    }
+
     fn directory(
         &mut self,
         relative: &Path,
@@ -1262,11 +1273,11 @@ impl<'a> Extractor<'a> {
 
     fn place_link(&mut self, relative: &Path, target: &Path) -> Result<()> {
         if target.is_absolute() || target.as_os_str().is_empty() {
-            bail!("the link points outside the folder");
+            bail!(LINK_OUTSIDE);
         }
         let base = self.dest.join(relative.parent().unwrap_or(Path::new("")));
         if !resolves_inside(&self.dest, &base, target) {
-            bail!("the link points outside the folder");
+            bail!(LINK_OUTSIDE);
         }
         let (parent, name) = self.parent_of(relative)?;
         clear_at(&parent, &name)?;
@@ -1297,7 +1308,7 @@ impl<'a> Extractor<'a> {
                 if let Ok((parent, name)) = self.parent_of(&relative) {
                     remove_at(&parent, &name);
                 }
-                self.fail(&relative, "the link points outside the folder");
+                self.fail(&relative, LINK_OUTSIDE);
             }
         }
         if !self.report.suspended {
@@ -1594,13 +1605,16 @@ fn measure_tree(root: &Path, max_bytes: u64, max_entries: u64) -> Result<(u64, u
     Ok((bytes, count))
 }
 
-fn clean_staging(root: &Path, x: &mut Extractor) -> Result<()> {
+fn clean_staging(root: &Path) -> Result<Vec<PathBuf>> {
+    use std::os::unix::fs::PermissionsExt;
+
     let found: Vec<PathBuf> = walkdir::WalkDir::new(root)
         .min_depth(1)
         .follow_links(false)
         .into_iter()
         .map(|entry| entry.map(walkdir::DirEntry::into_path))
         .collect::<Result<_, _>>()?;
+    let mut dropped = Vec::new();
     for path in found {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -1615,17 +1629,27 @@ fn clean_staging(root: &Path, x: &mut Extractor) -> Result<()> {
             kind.is_file() || kind.is_dir()
         };
         if keep {
-            if kind.is_file() {
-                x.report.items += 1;
-                x.report.bytes = x.report.bytes.saturating_add(meta.len());
+            let mode = meta.permissions().mode();
+            if kind.is_file() && mode & RUNS_AS_OWNER != 0 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode & !RUNS_AS_OWNER))?;
             }
             continue;
         }
-        let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
         let _ = fs::remove_file(&path);
-        x.fail(&relative, "the link points outside the folder");
+        dropped.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
     }
-    Ok(())
+    Ok(dropped)
+}
+
+fn count_files(root: &Path) -> (u64, u64) {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(fs::Metadata::is_file)
+        .fold((0, 0), |(items, bytes), meta| {
+            (items + 1, bytes.saturating_add(meta.len()))
+        })
 }
 
 fn merge_into(
@@ -1633,45 +1657,53 @@ fn merge_into(
     to_dir: &std::os::fd::OwnedFd,
     to_path: &Path,
     top: bool,
-    created: &mut Vec<PathBuf>,
+    report: &mut OpReport,
+) -> Result<()> {
+    for child in fs::read_dir(from_dir)? {
+        let child = child?;
+        let to = to_path.join(child.file_name());
+        match merge_child(&child, to_dir, &to, report) {
+            Ok(()) if top => report.created.push(to),
+            Ok(()) => {}
+            Err(e) => report.failed.push((to, e.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn merge_child(
+    child: &fs::DirEntry,
+    to_dir: &std::os::fd::OwnedFd,
+    to: &Path,
+    report: &mut OpReport,
 ) -> Result<()> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, renameat, statat};
     use rustix::io::Errno;
 
-    for child in fs::read_dir(from_dir)? {
-        let child = child?;
-        let from = child.path();
-        let name = child.file_name();
-        let to = to_path.join(&name);
-        let source_is_dir = fs::symlink_metadata(&from)?.is_dir();
-        let existing = match statat(to_dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(meta) => Some(FileType::from_raw_mode(meta.st_mode)),
-            Err(Errno::NOENT) => None,
-            Err(e) => return Err(e.into()),
-        };
-        match existing {
-            None => {
-                renameat(rustix::fs::CWD, &from, to_dir, &name)?;
-            }
-            Some(FileType::Directory) if source_is_dir => {
-                let child_fd = openat(
-                    to_dir,
-                    &name,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )?;
-                merge_into(&from, &child_fd, &to, false, created)?;
-            }
-            Some(_) => {
-                clear_at(to_dir, &name)?;
-                renameat(rustix::fs::CWD, &from, to_dir, &name)?;
-            }
+    let from = child.path();
+    let name = child.file_name();
+    let folder = child.file_type()?.is_dir();
+    let existing = match statat(to_dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(meta) => Some(FileType::from_raw_mode(meta.st_mode)),
+        Err(Errno::NOENT) => None,
+        Err(e) => return Err(e.into()),
+    };
+    match existing {
+        None => {}
+        Some(FileType::Directory) if folder => {
+            let child_fd = openat(
+                to_dir,
+                &name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            return merge_into(&from, &child_fd, to, false, report);
         }
-        if top {
-            created.push(to);
-        }
+        Some(FileType::Directory) => bail!(FOLDER_IN_WAY),
+        Some(_) if folder => clear_at(to_dir, &name)?,
+        Some(_) => {}
     }
-    Ok(())
+    Ok(renameat(rustix::fs::CWD, &from, to_dir, &name)?)
 }
 
 fn seven_input(password: Option<&str>) -> Result<std::process::Stdio> {
@@ -1725,7 +1757,9 @@ fn extract_seven(
         );
     }
     if let Some(unpacked) = x.ctx.earlier().unpacked {
-        return settle_seven(&Staging::over(unpacked, x.ctx), x);
+        let staging = Staging::over(unpacked, x.ctx);
+        x.drop_links(clean_staging(&staging.path)?);
+        return settle_seven(&staging, x);
     }
     let target = x.dest.join(name_without_suffix(&catalog.source));
     let folder = draft::folder_for(&target, &catalog.source, x.ctx)?;
@@ -1742,10 +1776,10 @@ fn extract_seven(
     if password.is_none() {
         command.arg("-p");
     }
-    command.arg("--").arg(&catalog.source);
-    if let Some(members) = members {
-        command.args(members);
+    for member in members.unwrap_or_default() {
+        command.arg(format!("-i!{member}"));
     }
+    command.arg("--").arg(&catalog.source);
     let process_limits = crate::process::Limits {
         cpu_seconds: None,
         data_bytes: None,
@@ -1767,10 +1801,17 @@ fn extract_seven(
     let status = loop {
         if !hold_while_paused(&seven, x.ctx) {
             x.ctx.halt(&mut x.report);
+            if x.report.cancelled {
+                x.report.skipped += catalog
+                    .members
+                    .iter()
+                    .filter(|m| !m.is_dir && selected.contains(m.path.as_str()))
+                    .count();
+            }
             return Ok(());
         }
         let ended = seven.step(SEVEN_POLL, &mut printed)?;
-        if complaints.len() < SEVEN_COMPLAINTS {
+        if complaints.len() < SEVEN_LIST_BYTES {
             complaints.extend_from_slice(&printed);
         }
         if let Some(status) = ended {
@@ -1788,24 +1829,84 @@ fn extract_seven(
         }
     };
     let (_, extracted) = measure_tree(&staging.path, x.budget.cap, limits.entries)?;
+    let complaints = String::from_utf8_lossy(&complaints);
     if !status.success() {
-        if String::from_utf8_lossy(&complaints).contains("Wrong password") {
+        if complaints.contains("Wrong password") {
             bail!("The password is wrong");
         }
         if extracted == 0 {
             bail!("7-Zip could not extract the archive");
         }
-        x.fail(Path::new(""), "7-Zip skipped some items");
+    }
+    x.drop_links(clean_staging(&staging.path)?);
+    if !status.success() {
+        drop_unfinished(&staging.path, catalog, &selected, &complaints, x);
     }
     x.ctx
         .note(|journal| journal.holds(&staging.path, &catalog.source))?;
     settle_seven(&staging, x)
 }
 
+fn drop_unfinished(
+    root: &Path,
+    catalog: &Catalog,
+    selected: &HashSet<&str>,
+    complaints: &str,
+    x: &mut Extractor,
+) {
+    let blamed: HashMap<String, &str> = complaints
+        .lines()
+        .filter_map(|line| line.strip_prefix(SEVEN_ERROR))
+        .flat_map(|line| {
+            line.match_indices(SEVEN_SEPARATOR).map(|(at, _)| {
+                let name = &line[at + SEVEN_SEPARATOR.len()..];
+                (normalize_member(name), &line[..at])
+            })
+        })
+        .collect();
+    let stopped = complaints
+        .split_once(SEVEN_STOPPED)
+        .and_then(|(_, rest)| rest.split_once(SEVEN_SEPARATOR))
+        .and_then(|(_, reason)| reason.lines().next());
+    let known: HashSet<PathBuf> = x
+        .report
+        .failed
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    for member in &catalog.members {
+        if member.is_dir || !selected.contains(member.path.as_str()) {
+            continue;
+        }
+        let relative = PathBuf::from(&member.path);
+        let out = root.join(&relative);
+        let placed = x.placed(relative);
+        if known.contains(&x.dest.join(&placed)) {
+            continue;
+        }
+        let found = out.symlink_metadata();
+        let reason = match (blamed.get(&member.path), &found) {
+            (Some(reason), _) => reason,
+            (None, Err(_)) => stopped.unwrap_or("7-Zip skipped this item"),
+            (None, Ok(meta)) if meta.is_file() && meta.len() < member.size => {
+                stopped.unwrap_or("7-Zip extracted only part of this item")
+            }
+            _ => continue,
+        };
+        if out.canonicalize().is_ok_and(|real| real == out) {
+            let _ = fs::remove_file(&out);
+        }
+        x.fail(&placed, reason);
+    }
+    if x.report.failed.is_empty() {
+        let reason = stopped.unwrap_or("7-Zip reported a problem with this archive");
+        x.report
+            .failed
+            .push((catalog.source.clone(), reason.to_owned()));
+    }
+}
+
 fn settle_seven(staging: &Staging, x: &mut Extractor) -> Result<()> {
-    let before = (x.report.items, x.report.bytes);
-    clean_staging(&staging.path, x)?;
-    let mut created = Vec::new();
     let mut from = staging.path.clone();
     if !x.named.is_empty() {
         from.push(NAMED_DIR);
@@ -1816,14 +1917,19 @@ fn settle_seven(staging: &Staging, x: &mut Extractor) -> Result<()> {
                 _ => {}
             }
         }
+        for link in clean_staging(&from)? {
+            x.fail(&link, LINK_OUTSIDE);
+        }
     }
-    if !x.named.is_empty() {
-        (x.report.items, x.report.bytes) = before;
-        clean_staging(&from, x)?;
-    }
-    merge_into(&from, &x.dest_fd, &x.dest, true, &mut created)?;
-    x.report.created.extend(created);
-    Ok(())
+    let staged = count_files(&from);
+    let merged = merge_into(&from, &x.dest_fd, &x.dest, true, &mut x.report);
+    let left = count_files(&from);
+    x.report.items += staged.0.saturating_sub(left.0);
+    x.report.bytes = x
+        .report
+        .bytes
+        .saturating_add(staged.1.saturating_sub(left.1));
+    merged
 }
 
 pub fn extract(
@@ -3518,6 +3624,117 @@ mod hostile_tests {
 
     fn seven_available() -> bool {
         seven_tool().is_some()
+    }
+
+    fn pack_seven(s: &Scene, files: &[(&str, &[u8])]) {
+        let src = s.root.join("src");
+        for (name, contents) in files {
+            let path = src.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let status = std::process::Command::new(seven_tool().unwrap())
+            .current_dir(&src)
+            .args(["a", "-bso0", "-mx=0", "-ms=off"])
+            .arg(&s.archive)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn a_damaged_seven_zip_member_is_named_and_the_rest_still_land() {
+        if !seven_available() {
+            return;
+        }
+        let s = scene("damaged.7z");
+        let torn = b"these bytes will be damaged";
+        pack_seven(&s, &[("fine", b"fine"), ("inner/torn : one", torn)]);
+        let mut bytes = fs::read(&s.archive).unwrap();
+        let at = bytes.windows(torn.len()).position(|part| part == torn);
+        bytes[at.unwrap()] ^= 0xff;
+        fs::write(&s.archive, bytes).unwrap();
+        let report = run(&s).unwrap();
+        let failed: Vec<_> = report.failed.iter().map(|(path, _)| path).collect();
+        assert_eq!(failed, [&s.dest.join("inner/torn : one")]);
+        assert_eq!((report.items, report.bytes), (1, 4));
+        assert_eq!(fs::read(s.dest.join("fine")).unwrap(), b"fine");
+        assert!(!exists(&s.dest.join("inner/torn : one")));
+    }
+
+    #[test]
+    fn a_blocked_seven_zip_member_is_reported_without_stopping_the_rest() {
+        if !seven_available() {
+            return;
+        }
+        let s = scene("blocked.7z");
+        pack_seven(
+            &s,
+            &[
+                ("a", b"a"),
+                ("b", b"b"),
+                ("inner/c", b"c"),
+                ("inner/d", b"d"),
+            ],
+        );
+        for taken in ["a", "inner/c"] {
+            fs::create_dir_all(s.dest.join(taken)).unwrap();
+            fs::write(s.dest.join(taken).join("mine"), "mine").unwrap();
+        }
+        let report = run(&s).unwrap();
+        let mut failed: Vec<_> = report.failed.iter().map(|(path, _)| path.clone()).collect();
+        failed.sort();
+        assert_eq!(failed, [s.dest.join("a"), s.dest.join("inner/c")]);
+        assert_eq!(report.items, 2);
+        assert!(!report.created.contains(&s.dest.join("a")));
+        assert_eq!(fs::read(s.dest.join("b")).unwrap(), b"b");
+        assert_eq!(fs::read(s.dest.join("inner/d")).unwrap(), b"d");
+        assert_eq!(fs::read(s.dest.join("a/mine")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn cancelling_a_seven_zip_extraction_reports_every_file_as_skipped() {
+        if !seven_available() {
+            return;
+        }
+        let s = scene("cancelled.7z");
+        pack_seven(&s, &[("a", b"a"), ("inner/b", b"b")]);
+        let ctx = OpContext::default();
+        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let report = extract(&s.archive, None, &s.dest, None, &ctx).unwrap();
+        assert!(report.cancelled);
+        assert_eq!((report.items, report.skipped), (0, 2));
+        assert!(report.created.is_empty());
+        assert_eq!(fs::read_dir(&s.dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn seven_zip_members_named_like_list_files_extract_only_themselves() {
+        if !seven_available() {
+            return;
+        }
+        let s = scene("lists.7z");
+        pack_seven(&s, &[("@list", b"list"), ("@inner/a", b"a"), ("b", b"b")]);
+        let chosen = ["@list".to_owned(), "@inner".to_owned()];
+        let ctx = OpContext::default();
+        let report = extract(&s.archive, Some(&chosen), &s.dest, None, &ctx).unwrap();
+        assert!(report.ok(), "{:?}", report.failed);
+        assert_eq!(fs::read(s.dest.join("@list")).unwrap(), b"list");
+        assert_eq!(fs::read(s.dest.join("@inner/a")).unwrap(), b"a");
+        assert!(!exists(&s.dest.join("b")));
+    }
+
+    #[test]
+    fn staged_files_never_run_as_their_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tool");
+        fs::write(&file, "tool").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o6755)).unwrap();
+        assert!(clean_staging(dir.path()).unwrap().is_empty());
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o755);
     }
 
     #[test]

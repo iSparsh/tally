@@ -1,3 +1,4 @@
+use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -8,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use super::written;
 use crate::Entry;
 
+pub(super) const CHANGED: &str = "The selected item has changed. Refresh the folder and try again.";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteTarget {
     #[serde(with = "written")]
@@ -15,7 +18,7 @@ pub struct DeleteTarget {
     identity: Identity,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum Identity {
     Local(u64, u64, Option<SystemTime>),
     Remote(Box<crate::remote::Version>),
@@ -54,15 +57,17 @@ impl DeleteTarget {
     pub fn verify(&self) -> Result<()> {
         match &self.identity {
             Identity::Remote(version) => version.verify(&self.path)?,
-            Identity::Local(dev, ino, created) => {
+            Identity::Local(..) => {
                 ensure!(self.path.is_absolute(), "Cannot verify the selected item");
-                let meta = self.path.symlink_metadata()?;
-                ensure!(
-                    (*dev, *ino, *created) == (meta.dev(), meta.ino(), meta.created().ok()),
-                    "The selected item has changed. Refresh the folder and try again."
-                );
+                self.verify_found(&self.path.symlink_metadata()?)?;
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn verify_found(&self, meta: &Metadata) -> Result<()> {
+        let found = Identity::Local(meta.dev(), meta.ino(), meta.created().ok());
+        ensure!(self.identity == found, CHANGED);
         Ok(())
     }
 }

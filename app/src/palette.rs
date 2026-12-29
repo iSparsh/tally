@@ -820,6 +820,9 @@ pub fn open_in(s: &mut Ui, mode: PaletteMode) {
         set_mode(s, mode);
         return;
     }
+    if let Some(chooser) = s.chooser.as_mut() {
+        chooser.open_select = None;
+    }
     let scope = s.services.config().general.palette_search;
     s.palette = Some(PaletteState::new(scope, mode));
     if let Some(root) = search_root(s, scope) {

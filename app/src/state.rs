@@ -142,10 +142,32 @@ pub enum InlineKind {
     NewFile,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineSpot {
+    List,
+    Preview { dev: u64, inode: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessField {
+    Permissions,
+    Owner,
+    Group,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccessEdit {
+    pub field: AccessField,
+    pub target: tally_core::operations::DeleteTarget,
+    pub seen: u32,
+    pub mode: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct InlineEdit {
     pub pane: u64,
     pub kind: InlineKind,
+    pub spot: InlineSpot,
     pub edit: TextEdit,
 }
 
@@ -201,6 +223,7 @@ pub struct Pane {
     pub thumbnails: Thumbs,
     pub folder_sizes: HashMap<PathBuf, Measured>,
     pub pending_selection: Vec<PathBuf>,
+    pub pending_properties: Option<PathBuf>,
     pub renamed: Vec<Renamed>,
     pub archive_password: Option<String>,
     pub query: String,
@@ -255,6 +278,7 @@ impl Pane {
             thumbnails: Thumbs::default(),
             folder_sizes: HashMap::new(),
             pending_selection: Vec::new(),
+            pending_properties: None,
             renamed: Vec::new(),
             archive_password: None,
             query: String::new(),
@@ -306,6 +330,7 @@ impl Pane {
             thumbnails: Thumbs::default(),
             folder_sizes: Default::default(),
             pending_selection: Vec::new(),
+            pending_properties: None,
             renamed: Vec::new(),
             archive_password: self.archive_password.clone(),
             query: if self.filter.is_some() {
@@ -680,6 +705,7 @@ impl Pane {
         self.empty_entries();
         self.clear_selection();
         self.pending_selection.clear();
+        self.pending_properties = None;
         self.renamed.clear();
         self.folder_sizes.clear();
         self.filter = None;
@@ -2120,6 +2146,7 @@ pub struct Ui {
     pub title_override: Option<String>,
     pub pending_select: Option<PathBuf>,
     pub inline_edit: Option<InlineEdit>,
+    pub access_edit: Option<AccessEdit>,
     pub stray: TextEdit,
     pub stray_zoom: ImageZoom,
     pub stray_recorder: rune_kit::ShortcutRecorderState,
@@ -2327,6 +2354,7 @@ impl Ui {
             title_override: None,
             pending_select: None,
             inline_edit: None,
+            access_edit: None,
             stray: TextEdit::default(),
             stray_zoom: ImageZoom::new(),
             stray_recorder: rune_kit::ShortcutRecorderState::new(None),
@@ -2925,6 +2953,7 @@ impl Ui {
             || self.settings.is_some()
             || self.context_menu.is_some()
             || self.operations_open
+            || self.access_edit.is_some()
     }
 
     pub fn drop_questions(&mut self, job: u64) {

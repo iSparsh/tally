@@ -7,7 +7,7 @@ use tally_core::archive::{self, ArchiveFormat, Compression};
 use tally_core::config::{ActivationMode, Config, TypingMode, ViewMode, Views};
 use tally_core::entry::{GroupKey, LinkState, SortKey};
 use tally_core::location::{ArchiveLocation, Location};
-use tally_core::operations::ConflictChoice;
+use tally_core::operations::{self, ConflictChoice};
 use tally_core::search::SearchOptions;
 use tally_core::task::Retry;
 
@@ -39,8 +39,8 @@ const TRASH_FIXED: &[&str] = &[
 ];
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename", "move-to"];
 use crate::state::{
-    Dialog, FocusArea, Glance, InlineEdit, InlineKind, PendingArchive, RenameProblem, Renamed,
-    SavePlan, SpringTarget, Ui, plan_save,
+    AccessEdit, AccessField, Dialog, FocusArea, Glance, InlineEdit, InlineKind, InlineSpot,
+    PendingArchive, RenameProblem, Renamed, SavePlan, SpringTarget, Ui, plan_save,
 };
 
 pub fn selected_paths(ui: &Ui) -> Vec<PathBuf> {
@@ -490,7 +490,7 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
     });
 }
 
-fn name_problem(ui: &Ui, inline: &InlineEdit) -> Option<String> {
+pub fn name_problem(ui: &Ui, inline: &InlineEdit) -> Option<String> {
     let name = inline.edit.text.trim();
     if let InlineKind::Rename(target) = &inline.kind
         && target
@@ -506,9 +506,11 @@ fn name_problem(ui: &Ui, inline: &InlineEdit) -> Option<String> {
         return Some(problem.to_string());
     }
     let pane = ui.find_pane(inline.pane)?;
-    let parent = pane.location.native_path()?;
-    let taken = !matches!(inline.kind, InlineKind::Rename(_))
-        && pane.entries.position(&parent.join(name)).is_some();
+    let wanted = match &inline.kind {
+        InlineKind::Rename(path) => path.with_file_name(name),
+        InlineKind::NewFolder | InlineKind::NewFile => pane.location.native_path()?.join(name),
+    };
+    let taken = pane.entries.position(&wanted).is_some();
     taken.then(|| format!("“{name}” already exists here"))
 }
 
@@ -589,7 +591,13 @@ pub fn cancel_inline_edit(ui: &mut Ui) {
 }
 
 pub fn can_write_into(folder: &Path) -> bool {
-    WRITABLE.get(folder).unwrap_or(true)
+    match WRITABLE.get(folder) {
+        Some(writable) => writable,
+        None if folder.is_absolute() && !tally_core::operations::is_remote(folder) => {
+            WRITABLE.learn(folder)
+        }
+        None => true,
+    }
 }
 
 pub fn refused_in_archive(ui: &mut Ui) -> bool {
@@ -660,6 +668,10 @@ pub fn start_rename(ui: &mut Ui) {
         });
         return;
     }
+    rename_at(ui, &entry, InlineSpot::List);
+}
+
+pub fn rename_at(ui: &mut Ui, entry: &tally_core::Entry, spot: InlineSpot) {
     let name = entry.name.clone();
     let mut edit = crate::state::stem_selected(name.into(), entry.is_dir_like());
     edit.focused = true;
@@ -667,8 +679,56 @@ pub fn start_rename(ui: &mut Ui) {
     ui.inline_edit = Some(InlineEdit {
         pane,
         kind: InlineKind::Rename(entry.path()),
+        spot,
         edit,
     });
+}
+
+pub fn close_access(ui: &mut Ui) {
+    ui.access_edit = None;
+}
+
+pub fn commit_permissions(ui: &mut Ui) {
+    let Some(edit) = ui.access_edit.take() else {
+        return;
+    };
+    let AccessEdit {
+        field: AccessField::Permissions,
+        target,
+        seen,
+        mode,
+    } = edit
+    else {
+        return;
+    };
+    if seen != mode {
+        submit_access(ui, Operation::Chmod { target, seen, mode });
+    }
+}
+
+pub fn choose_owner(ui: &mut Ui, id: u32) {
+    let Some(edit) = ui.access_edit.take() else {
+        return;
+    };
+    let (owner, group) = match edit.field {
+        AccessField::Permissions => return,
+        AccessField::Owner => (Some(id), None),
+        AccessField::Group => (None, Some(id)),
+    };
+    submit_access(
+        ui,
+        Operation::Chown {
+            target: edit.target,
+            owner,
+            group,
+        },
+    );
+}
+
+fn submit_access(ui: &mut Ui, operation: Operation) {
+    let label = kind_label(operation.kind());
+    let id = ui.services.submit_operation(ui.id, operation);
+    track_job(ui, id, label);
 }
 
 fn start_new_item(ui: &mut Ui, kind: InlineKind, unsupported: &str) {
@@ -683,7 +743,12 @@ fn start_new_item(ui: &mut Ui, kind: InlineKind, unsupported: &str) {
     let mut edit = TextEdit::new("");
     edit.focused = true;
     let pane = ui.pane().id;
-    ui.inline_edit = Some(InlineEdit { pane, kind, edit });
+    ui.inline_edit = Some(InlineEdit {
+        pane,
+        kind,
+        spot: InlineSpot::List,
+        edit,
+    });
 }
 
 pub fn new_folder(ui: &mut Ui) {
@@ -1442,6 +1507,8 @@ pub fn kind_label(kind: tally_core::journal::Kind) -> &'static str {
         Kind::Delete => "Delete",
         Kind::Rename => "Rename",
         Kind::Restore => "Restore",
+        Kind::Chmod => operations::SET_PERMISSIONS,
+        Kind::Chown => operations::SET_OWNER,
         Kind::Create => "New item",
         Kind::History | Kind::Undo => "Undo",
         Kind::Redo => "Redo",
@@ -1977,6 +2044,9 @@ pub fn toggle_sidebar(ui: &mut Ui) {
 pub fn toggle_preview(ui: &mut Ui) {
     ui.preview_open = !ui.preview_open;
     let (open, choosing) = (ui.preview_open, ui.chooser_mode);
+    if open {
+        crate::bundled::look(ui);
+    }
     ui.services.update_config(|c| {
         if choosing {
             c.chooser.show_preview = open;
@@ -2811,6 +2881,22 @@ pub fn takes_from(dest: &Path, files: &[PathBuf]) -> bool {
     !holds_itself(dest, files) && !files.iter().any(|path| path.parent() == Some(dest))
 }
 
+pub fn drop_allowed(dest: &Path, files: &[PathBuf]) -> bool {
+    can_write_into(dest) && takes_from(dest, files)
+}
+
+pub fn refuse_drop(ui: &mut Ui, dest: Option<&Path>, files: &[PathBuf]) {
+    let Some(dest) = dest else {
+        toast(ui, "Drops need a folder", None);
+        return;
+    };
+    if !can_write_into(dest) {
+        toast(ui, "You can’t add files to this folder", None);
+    } else if holds_itself(dest, files) {
+        toast(ui, "A folder can’t be moved into itself", None);
+    }
+}
+
 fn droppable(dest: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
     files
         .iter()
@@ -2874,7 +2960,7 @@ fn usual_operation(ui: &Ui, dest: &Path, files: &[PathBuf]) -> Option<rune::Drag
 }
 
 pub fn drop_feedback(ui: &Ui, dest: &Path, info: &rune::DropInfo) -> rune::DropFeedback {
-    if !can_write_into(dest) {
+    if !can_write_into(dest) || !takes_from(dest, info.paths()) {
         return rune::DropFeedback::none();
     }
     let operation = held_operation(info.mods())
@@ -2892,7 +2978,11 @@ pub fn drop_into(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], tx: &Tx) {
 fn place_files(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], asked: Option<rune::DragOperation>) {
     use rune::DragOperation;
     let files = droppable(&dest, files);
-    if files.is_empty() || !can_write_into(&dest) {
+    if files.is_empty() {
+        return;
+    }
+    if !can_write_into(&dest) {
+        toast(ui, "You can’t add files to this folder", None);
         return;
     }
     if asked.is_none()
@@ -4238,6 +4328,121 @@ mod tests {
             }
             assert_eq!(toolbar_new_folder_enabled(folder), writable, "{folder:?}");
         }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_folder_background_refuses_drops_and_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::keys::tests::Fixture;
+
+        let mut f = Fixture::new(&["note.txt"]);
+        let locked = f.dir.path().to_path_buf();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let loose = outside.path().join("loose.txt");
+        std::fs::write(&loose, "x").unwrap();
+        if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&loose).unwrap()) == 0 {
+            return;
+        }
+        WRITABLE.learn(&locked);
+        f.set(|s| {
+            s.preview_open = false;
+            s.sidebar_open = false;
+        });
+        f.frame();
+        let key = format!("{}-scroll", f.rt.state.pane().scroll_key_for());
+        let [x, y, w, h] =
+            f.rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key.as_str()))
+                .expect("the folder scroll area")
+                .rect;
+        let at = (x + w / 2.0, y + h - 24.0);
+        f.rt.drag_files(vec![loose.clone()], Some(at));
+        f.frame();
+        assert_eq!(
+            f.rt.drop_feedback()
+                .and_then(|feedback| feedback.operation()),
+            None
+        );
+        assert!(f.rt.state.spring.is_none());
+        f.rt.drop_files(vec![loose], Some(at));
+        f.frame();
+        assert!(!locked.join("loose.txt").exists());
+        assert!(f.rt.state.jobs.is_empty());
+        let toasts = f.rt.state.toasts.entries();
+        assert!(
+            toasts
+                .iter()
+                .any(|toast| toast.options.title == "You can’t add files to this folder"),
+            "{:?}",
+            toasts
+                .iter()
+                .map(|toast| &toast.options.title)
+                .collect::<Vec<_>>()
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_folder_row_refuses_drops_without_a_drop_highlight() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::keys::tests::{Fixture, until};
+
+        let mut f = Fixture::new(&[]);
+        let locked = f.path("Locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("note.txt"), "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let loose = outside.path().join("loose.txt");
+        std::fs::write(&loose, "x").unwrap();
+        if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&loose).unwrap()) == 0 {
+            return;
+        }
+        WRITABLE.learn(&locked);
+        f.set(crate::actions::refresh);
+        until(&mut f, |s| {
+            s.pane().entry(&locked).is_some() && !s.pane().loading
+        });
+        f.frame();
+        let [x, y, w, h] = f
+            .rt
+            .elements()
+            .into_iter()
+            .find(|element| element.role == "option" && element.label.as_deref() == Some("Locked"))
+            .expect("the locked folder row")
+            .rect;
+        let at = (x + w / 2.0, y + h / 2.0);
+        f.rt.drag_files(vec![loose.clone()], Some(at));
+        f.frame();
+        assert_eq!(
+            f.rt.drop_feedback()
+                .and_then(|feedback| feedback.operation()),
+            None
+        );
+        assert!(
+            f.rt.state.spring.is_none(),
+            "the read-only folder was highlighted as a drop target"
+        );
+        f.rt.drop_files(vec![loose], Some(at));
+        f.frame();
+        assert!(!locked.join("loose.txt").exists());
+        assert!(f.rt.state.jobs.is_empty());
+        let toasts = f.rt.state.toasts.entries();
+        assert!(
+            toasts
+                .iter()
+                .any(|toast| toast.options.title == "You can’t add files to this folder"),
+            "{:?}",
+            toasts
+                .iter()
+                .map(|toast| &toast.options.title)
+                .collect::<Vec<_>>()
+        );
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 

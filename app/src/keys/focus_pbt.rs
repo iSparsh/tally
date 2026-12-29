@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tally_core::config::ViewMode;
@@ -10,9 +10,11 @@ use crate::state::{FocusArea, Ui, pane_focus_key};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 const STEP: f64 = 0.05;
-const FILES_PER_PANE: usize = 4;
+const FILES_PER_PANE: usize = 12;
+const TALL_FOLDER: usize = 200;
 const RUNS: usize = 48;
 const MAX_STEPS: usize = 10;
+const VIEWS: [ViewMode; 3] = [ViewMode::List, ViewMode::Grid, ViewMode::Miller];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PaneSnap {
@@ -28,7 +30,11 @@ struct FocusHarness {
 }
 
 impl FocusHarness {
-    fn new(dark: bool) -> Self {
+    fn new(dark: bool, view: ViewMode) -> Self {
+        Self::with_files(dark, view, FILES_PER_PANE)
+    }
+
+    fn with_files(dark: bool, view: ViewMode, files: usize) -> Self {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         assert_eq!(home, std::env::temp_dir().join("home"));
         assert_eq!(tally_core::trash::home_trash(), home.join("trash"));
@@ -39,8 +45,8 @@ impl FocusHarness {
         let second = dir.path().join("second");
         for (folder, prefix) in [(&left, "a"), (&right, "b"), (&second, "c")] {
             std::fs::create_dir_all(folder).unwrap();
-            for i in 0..FILES_PER_PANE {
-                std::fs::write(folder.join(format!("{prefix}{i}.txt")), "x").unwrap();
+            for i in 0..files {
+                std::fs::write(folder.join(format!("{prefix}{i:03}.txt")), "x").unwrap();
             }
         }
 
@@ -57,7 +63,7 @@ impl FocusHarness {
         let config = ui.services.config();
         for tab in &mut ui.tabs {
             for pane in &mut tab.panes {
-                pane.view = ViewMode::List;
+                pane.view = view;
                 pane.generation += 1;
                 let listing = tally_core::listing::list(&pane.location, Default::default());
                 pane.apply_listing(listing, Default::default(), &config);
@@ -159,20 +165,57 @@ impl FocusHarness {
             .collect()
     }
 
+    fn item_key(&self, pane: &crate::state::Pane, path: &Path) -> String {
+        match pane.layout() {
+            ViewMode::Grid => format!("tile-{}-{}", pane.id, path.display()),
+            ViewMode::List | ViewMode::Miller => {
+                crate::row_key::RowKey::entry(tally_core::listing::path_key(path))
+                    .as_str()
+                    .to_owned()
+            }
+        }
+    }
+
     fn expected_rendered_selected_rows(&self) -> BTreeSet<String> {
         self.rt
             .state
             .tab()
             .panes
             .iter()
+            .flat_map(|pane| pane.selection.iter().map(|path| self.item_key(pane, &path)))
+            .collect()
+    }
+
+    fn column_trail_rows(&self) -> BTreeSet<String> {
+        self.rt
+            .state
+            .tab()
+            .panes
+            .iter()
+            .filter(|pane| pane.layout() == ViewMode::Miller)
             .flat_map(|pane| {
-                pane.selection.iter().map(|path| {
-                    crate::row_key::RowKey::entry(tally_core::listing::path_key(&path))
-                        .as_str()
-                        .to_owned()
-                })
+                pane.miller
+                    .iter()
+                    .filter_map(|column| column.selection.as_deref())
+                    .map(|path| self.item_key(pane, path))
             })
             .collect()
+    }
+
+    fn cursor_rect(&self) -> [f32; 4] {
+        let pane = self.rt.state.pane();
+        let key = self.item_key(pane, pane.cursor.as_ref().unwrap());
+        self.rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "option" && e.key.as_deref() == Some(&key))
+            .unwrap()
+            .rect
+    }
+
+    fn menu_point(&self) -> [f32; 2] {
+        let point = self.rt.state.context_menu.as_ref().unwrap().point;
+        [point.x, point.y]
     }
 
     fn mounted_pane_focus_keys(&self) -> BTreeSet<String> {
@@ -198,6 +241,14 @@ impl FocusHarness {
         let pane = self.rt.state.find_pane(pane_id)?;
         let cursor = pane.cursor.as_ref()?;
         pane.visible_entries().position(|e| &e.path() == cursor)
+    }
+
+    fn columns(&self, pane_id: u64) -> usize {
+        let pane = self.rt.state.find_pane(pane_id).unwrap();
+        match pane.layout() {
+            ViewMode::Grid => pane.grid_columns.load(std::sync::atomic::Ordering::Relaxed),
+            ViewMode::List | ViewMode::Miller => 1,
+        }
     }
 
     fn pane_entry_count(&self, pane_id: u64) -> usize {
@@ -282,16 +333,28 @@ enum MenuStep {
     MoveUp,
 }
 
+fn views() -> gens::Gen<ViewMode> {
+    gens::one_of(VIEWS.map(gens::constant))
+}
+
 fn assert_rendered_selection_and_mounts(h: &FocusHarness, step: usize) {
     prop_assert_eq!(
         h.mounted_pane_focus_keys(),
         h.expected_mounted_pane_focus_keys(),
         "step {step}: mounted-pane-focus-keys"
     );
-    prop_assert_eq!(
-        h.rendered_selected_rows(),
-        h.expected_rendered_selected_rows(),
-        "step {step}: rendered-selected-rows"
+    let rendered = h.rendered_selected_rows();
+    let expected = h.expected_rendered_selected_rows();
+    let trail = h.column_trail_rows();
+    prop_assert!(
+        expected.is_subset(&rendered),
+        "step {step}: selected rows are not drawn: {expected:?} {rendered:?}"
+    );
+    prop_assert!(
+        rendered
+            .iter()
+            .all(|row| expected.contains(row) || trail.contains(row)),
+        "step {step}: unselected rows are drawn selected: {rendered:?} {expected:?}"
     );
 }
 
@@ -332,10 +395,11 @@ fn assert_active_pane_focused(h: &FocusHarness, step: usize, label: &str) {
 fn routing_sequence(
     cx: &mut PropCx<'_>,
     dark: bool,
+    view: ViewMode,
     steps: Vec<RoutingStep>,
     require_focus_after_switch: bool,
 ) {
-    let mut h = FocusHarness::new(dark);
+    let mut h = FocusHarness::new(dark, view);
     assert_rendered_selection_and_mounts(&h, 0);
     assert_active_pane_focused(&h, 0, "initial");
 
@@ -445,6 +509,7 @@ fn routing_sequence(
                 cx.collect("move-down");
                 let before_pos = h.cursor_index(before_active);
                 let count = h.pane_entry_count(before_active);
+                let columns = h.columns(before_active);
                 h.press(Key::Down, Mods::default());
                 let after = h.snapshots();
                 assert_other_panes_untouched(
@@ -456,7 +521,7 @@ fn routing_sequence(
                 );
                 let after_pos = h.cursor_index(before_active);
                 if let Some(pos) = before_pos {
-                    let expected_pos = (pos + 1).min(count.saturating_sub(1));
+                    let expected_pos = (pos + columns).min(count.saturating_sub(1));
                     prop_assert_eq!(after_pos, Some(expected_pos), "move-down-advances-active");
                 }
                 let active_pane = h.rt.state.pane();
@@ -470,6 +535,7 @@ fn routing_sequence(
             RoutingStep::MoveUp => {
                 cx.collect("move-up");
                 let before_pos = h.cursor_index(before_active);
+                let columns = h.columns(before_active);
                 h.press(Key::Up, Mods::default());
                 let after = h.snapshots();
                 assert_other_panes_untouched(
@@ -481,7 +547,7 @@ fn routing_sequence(
                 );
                 let after_pos = h.cursor_index(before_active);
                 if let Some(pos) = before_pos {
-                    let expected_pos = pos.saturating_sub(1);
+                    let expected_pos = pos.saturating_sub(columns);
                     prop_assert_eq!(after_pos, Some(expected_pos), "move-up-retreats-active");
                 }
                 let active_pane = h.rt.state.pane();
@@ -497,8 +563,8 @@ fn routing_sequence(
     }
 }
 
-fn menu_escape_sequence(cx: &mut PropCx<'_>, dark: bool, steps: Vec<MenuStep>) {
-    let mut h = FocusHarness::new(dark);
+fn menu_escape_sequence(cx: &mut PropCx<'_>, dark: bool, view: ViewMode, steps: Vec<MenuStep>) {
+    let mut h = FocusHarness::new(dark, view);
     assert_rendered_selection_and_mounts(&h, 0);
     assert_active_pane_focused(&h, 0, "initial");
 
@@ -614,9 +680,10 @@ fn pbt_pane_tab_and_context_menu_routing_isolates_navigation() {
             property(
                 (
                     gens::bool(),
+                    views(),
                     gens::vec(RoutingStep::arbitrary(), 1..=MAX_STEPS),
                 ),
-                |cx, (dark, steps)| routing_sequence(cx, dark, steps, false),
+                |cx, (dark, view, steps)| routing_sequence(cx, dark, view, steps, false),
             )
             .id("keys-focus-routing-navigation-isolation")
             .runs(RUNS)
@@ -634,7 +701,7 @@ fn focus_routing_renders_dark_and_light_frames() {
         || {
             let mut signatures = Vec::new();
             for dark in [true, false] {
-                let mut h = FocusHarness::new(dark);
+                let mut h = FocusHarness::new(dark, ViewMode::List);
                 let init_pixels =
                     h.rt.capture_subtree_pixels("tally-root")
                         .expect("dark/light initial capture");
@@ -682,8 +749,8 @@ fn pbt_f6_moves_rendered_focus_to_the_active_split_pane() {
                 gens::constant(RoutingStep::MoveUp),
             ]);
             property(
-                (gens::bool(), gens::vec(step, 1..=MAX_STEPS)),
-                |cx, (dark, steps)| routing_sequence(cx, dark, steps, true),
+                (gens::bool(), views(), gens::vec(step, 1..=MAX_STEPS)),
+                |cx, (dark, view, steps)| routing_sequence(cx, dark, view, steps, true),
             )
             .id("keys-f6-rendered-focus-split-pane")
             .runs(RUNS)
@@ -707,8 +774,8 @@ fn pbt_ctrl_tab_moves_rendered_focus_to_the_active_tab_pane() {
                 gens::constant(RoutingStep::MoveUp),
             ]);
             property(
-                (gens::bool(), gens::vec(step, 1..=MAX_STEPS)),
-                |cx, (dark, steps)| routing_sequence(cx, dark, steps, true),
+                (gens::bool(), views(), gens::vec(step, 1..=MAX_STEPS)),
+                |cx, (dark, view, steps)| routing_sequence(cx, dark, view, steps, true),
             )
             .id("keys-ctrl-tab-rendered-focus")
             .runs(RUNS)
@@ -727,9 +794,10 @@ fn pbt_escape_from_menus_returns_rendered_focus_to_intended_pane() {
             property(
                 (
                     gens::bool(),
+                    views(),
                     gens::vec(MenuStep::arbitrary(), 2..=MAX_STEPS),
                 ),
-                |cx, (dark, steps)| menu_escape_sequence(cx, dark, steps),
+                |cx, (dark, view, steps)| menu_escape_sequence(cx, dark, view, steps),
             )
             .id("keys-menu-escape-rendered-focus")
             .runs(RUNS)
@@ -752,8 +820,8 @@ fn pbt_escape_from_display_menu_returns_rendered_focus_to_intended_pane() {
                 gens::constant(MenuStep::MoveDown),
             ]);
             property(
-                (gens::bool(), gens::vec(step, 2..=MAX_STEPS)),
-                |cx, (dark, steps)| menu_escape_sequence(cx, dark, steps),
+                (gens::bool(), views(), gens::vec(step, 2..=MAX_STEPS)),
+                |cx, (dark, view, steps)| menu_escape_sequence(cx, dark, view, steps),
             )
             .id("keys-display-menu-escape-rendered-focus")
             .runs(RUNS)
@@ -769,18 +837,72 @@ fn space_after_switching_tabs_opens_quick_look_for_the_new_selection() {
     crate::isolated_test::run(
         "keys::focus_pbt::space_after_switching_tabs_opens_quick_look_for_the_new_selection",
         || {
-            let mut h = FocusHarness::new(true);
-            h.press(Key::Tab, ctrl());
-            assert_eq!(h.rt.state.active_tab, 1);
-            let selected = h.rt.state.pane().selection.clone();
-            assert_eq!(selected.len(), 1);
-            let preview = h.rt.state.preview_open;
-            h.press(Key::Text(" ".into()), Mods::default());
-            assert_eq!(h.rt.state.pane().selection, selected);
-            assert_eq!(
-                (h.rt.state.preview_open, h.rt.state.glance.is_some()),
-                (preview, true)
-            );
+            for view in VIEWS {
+                let mut h = FocusHarness::new(true, view);
+                h.press(Key::Tab, ctrl());
+                assert_eq!(h.rt.state.active_tab, 1);
+                let selected = h.rt.state.pane().selection.clone();
+                assert_eq!(selected.len(), 1);
+                let preview = h.rt.state.preview_open;
+                h.press(Key::Text(" ".into()), Mods::default());
+                assert_eq!(h.rt.state.pane().selection, selected);
+                assert_eq!(
+                    (h.rt.state.preview_open, h.rt.state.glance.is_some()),
+                    (preview, true)
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn the_menu_key_opens_the_menu_at_the_focused_item() {
+    crate::isolated_test::run(
+        "keys::focus_pbt::the_menu_key_opens_the_menu_at_the_focused_item",
+        || {
+            for view in VIEWS {
+                let mut h = FocusHarness::new(true, view);
+                for split in 0..2 {
+                    h.press(Key::Down, Mods::default());
+                    h.press(Key::Down, Mods::default());
+                    let [x, y, w, height] = h.cursor_rect();
+                    h.press(Key::Function(10), shift());
+                    let [at_x, at_y] = h.menu_point();
+                    if view == ViewMode::Grid {
+                        let off = (at_x - x - w).abs().max((at_y - y).abs());
+                        assert!(off < 0.5, "{split}: {off}");
+                    } else {
+                        assert!((x..=x + w).contains(&at_x), "{view:?} {split}");
+                        assert_eq!(at_y, y + height, "{view:?} {split}");
+                    }
+                    h.press(Key::Escape, Mods::default());
+                    h.press(Key::Function(6), Mods::default());
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn the_menu_key_falls_back_to_the_pane_corner_without_a_visible_cursor() {
+    crate::isolated_test::run(
+        "keys::focus_pbt::the_menu_key_falls_back_to_the_pane_corner_without_a_visible_cursor",
+        || {
+            for view in VIEWS {
+                let mut h = FocusHarness::with_files(true, view, TALL_FOLDER);
+                let [left, top, ..] = h.rt.state.tab_drops.panes;
+                let corner = [left + super::CONTEXT_INSET, top + super::CONTEXT_INSET];
+                let (scroll, _) = crate::browser::cursor_layout_keys(h.rt.state.pane()).unwrap();
+                h.rt.update(move |_, tx| tx.scroll_to_instant(scroll, 0.0, f32::MAX));
+                h.frame();
+                h.press(Key::Function(10), shift());
+                assert_eq!(h.menu_point(), corner, "{view:?} scrolled away");
+                h.press(Key::Escape, Mods::default());
+                h.press(Key::Escape, Mods::default());
+                assert_eq!(h.rt.state.pane().cursor, None);
+                h.press(Key::Function(10), shift());
+                assert_eq!(h.menu_point(), corner, "{view:?} no cursor");
+            }
         },
     );
 }
