@@ -42,6 +42,17 @@ pub fn own_name(bus: &DBusConnection, name: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn release_name(bus: &DBusConnection, name: &str) -> Result<()> {
+    let daemon = Object::new(bus, DAEMON, DAEMON_PATH, DAEMON);
+    daemon.call::<(u32,)>("ReleaseName", &(name,))?;
+    Ok(())
+}
+
+pub fn reload(bus: &DBusConnection) -> Result<()> {
+    let daemon = Object::new(bus, DAEMON, DAEMON_PATH, DAEMON);
+    daemon.call::<()>("ReloadConfig", &())
+}
+
 pub struct Object<'a> {
     bus: &'a DBusConnection,
     service: &'a str,

@@ -6,10 +6,12 @@ PREFIX_ROOT := $(patsubst %/,%,$(PREFIX))
 SYSTEMD_USER_DIR ?= $(if $(filter /usr /usr/local,$(PREFIX_ROOT)),$(PREFIX_ROOT)/lib/systemd/user,$(DATADIR)/systemd/user)
 APPID := dev.tally.Tally
 TALLY := $(BINDIR)/tally
+FILE_SERVICE := $(DESTDIR)$(DATADIR)/dbus-1/services/org.freedesktop.FileManager1.service
 empty :=
 space := $(empty) $(empty)
 TALLY_EXEC := "$(subst ",\",$(subst \,\\,$(TALLY)))"
-TALLY_DESKTOP_EXEC := "$(subst ",\",$(subst \,\\\\,$(TALLY)))"
+TALLY_NEEDS_QUOTES := $(shell case '$(subst ','\'',$(TALLY))' in (*[!A-Za-z0-9/._+-]*) echo yes;; esac)
+TALLY_DESKTOP_EXEC := $(if $(TALLY_NEEDS_QUOTES),"$(subst ",\",$(subst \,\\\\,$(TALLY)))",$(TALLY))
 TALLY_TRYEXEC := $(subst $(space),\s,$(subst \,\\,$(TALLY)))
 EXEC_SED := $(subst |,\|,$(subst &,\&,$(subst \,\\,$(TALLY_EXEC))))
 DESKTOP_EXEC_SED := $(subst |,\|,$(subst &,\&,$(subst \,\\,$(TALLY_DESKTOP_EXEC))))
@@ -60,7 +62,6 @@ install: build
 	install -Dm644 assets/tally.portal "$(DESTDIR)$(DATADIR)/xdg-desktop-portal/portals/tally.portal"
 	sed -e 's|@TALLY_DESKTOP_EXEC@|$(DESKTOP_EXEC_SED_Q)|g' -e 's|@TALLY_TRYEXEC@|$(TRYEXEC_SED_Q)|g' assets/$(APPID).desktop.in | install -Dm644 /dev/stdin "$(DESTDIR)$(DATADIR)/applications/$(APPID).desktop"
 	sed -e 's|@TALLY_EXEC@|$(EXEC_SED_Q)|g' assets/org.freedesktop.impl.portal.desktop.tally.service.in | install -Dm644 /dev/stdin "$(DESTDIR)$(DATADIR)/dbus-1/services/org.freedesktop.impl.portal.desktop.tally.service"
-	sed -e 's|@TALLY_EXEC@|$(EXEC_SED_Q)|g' assets/org.freedesktop.FileManager1.service.in | install -Dm644 /dev/stdin "$(DESTDIR)$(DATADIR)/dbus-1/services/org.freedesktop.FileManager1.service"
 	sed -e 's|@TALLY_EXEC@|$(EXEC_SED_Q)|g' assets/tally-portal.service.in | install -Dm644 /dev/stdin "$(DESTDIR)$(SYSTEMD_USER_DIR)/tally-portal.service"
 	install -Dm644 LICENSE "$(DESTDIR)$(DATADIR)/doc/tally/LICENSE"
 	install -Dm644 README.md "$(DESTDIR)$(DATADIR)/doc/tally/README.md"
@@ -72,7 +73,7 @@ uninstall:
 	rm -f "$(DESTDIR)$(DATADIR)/metainfo/$(APPID).metainfo.xml"
 	rm -f "$(DESTDIR)$(DATADIR)/xdg-desktop-portal/portals/tally.portal"
 	rm -f "$(DESTDIR)$(DATADIR)/dbus-1/services/org.freedesktop.impl.portal.desktop.tally.service"
-	rm -f "$(DESTDIR)$(DATADIR)/dbus-1/services/org.freedesktop.FileManager1.service"
+	if grep -qsF "$(TALLY)" "$(FILE_SERVICE)"; then rm -f "$(FILE_SERVICE)"; fi
 	rm -f "$(DESTDIR)$(SYSTEMD_USER_DIR)/tally-portal.service"
 	rm -f "$(DESTDIR)$(DATADIR)/doc/tally/LICENSE"
 	rm -f "$(DESTDIR)$(DATADIR)/doc/tally/README.md"

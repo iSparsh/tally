@@ -18,6 +18,7 @@ use tally_core::config::{
     ActivationMode, ColorScheme, Config, DateFormat, Density, DropAction, FilenameTruncation,
     IconTheme, PaletteSearch, ThumbnailPolicy, TimeFormat, ToolbarItem, TypingMode, ViewMode,
 };
+use tally_core::defaults::{Defaults, Role, Standing};
 use tally_core::entry::{GroupKey, SortKey};
 use tally_core::plugins::{Bundled, PluginRecord};
 
@@ -78,6 +79,7 @@ fn description_style(k: &Kit) -> TextStyle {
     k.ty.ui.lh(18.0)
 }
 
+const GENERAL_TAB: usize = 0;
 const THUMBNAILS_TAB: usize = 5;
 const SAVED_SHOWN: std::time::Duration = std::time::Duration::from_millis(1400);
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
@@ -87,6 +89,7 @@ pub const PLUGINS_TAB: usize = 8;
 pub const ADVANCED_TAB: usize = 9;
 const PERMISSIONS_NOTE: &str = "Plugins run with your permissions.";
 const SANDBOX_NOTE: &str = "Previewers run in a restricted sandbox.";
+const NOT_INSTALLED_NOTE: &str = "Install Tally to use this.";
 const EXCLUDED_FOLDERS_PAGE: &str = "Excluded folders";
 
 pub struct AccentPick {
@@ -108,6 +111,8 @@ pub struct SettingsState {
     pub highlight: Option<(String, std::time::Instant)>,
     pub restore_armed: Option<std::time::Instant>,
     pub page: Option<PathBuf>,
+    pub defaults: Option<Standing>,
+    pub choosing_default: bool,
     pub looked_at: Option<std::time::Instant>,
     pub plugin_fields: HashMap<(String, String), TextEdit>,
     pub plugin_settings_undo: Option<(
@@ -169,6 +174,8 @@ impl SettingsState {
             highlight: None,
             restore_armed: None,
             page: None,
+            defaults: None,
+            choosing_default: false,
             looked_at: None,
             plugin_fields,
             plugin_settings_undo: None,
@@ -313,17 +320,75 @@ pub fn reveal(s: &mut Ui, item: &SettingItem, tx: &mut Tx) {
     tx.scroll_center(item.key.clone());
 }
 
+fn look_at_defaults(s: &mut Ui) {
+    s.services.offload(
+        s.id,
+        || Defaults::here().standing(),
+        |s, _, standing| {
+            if let Some(state) = s.settings.as_mut()
+                && !state.choosing_default
+            {
+                state.defaults = Some(standing);
+            }
+        },
+    );
+}
+
+fn toggle_default(s: &mut Ui, role: Role) {
+    let Some(state) = s.settings.as_mut().filter(|state| !state.choosing_default) else {
+        return;
+    };
+    let Some(standing) = state.defaults.as_mut() else {
+        return;
+    };
+    let chosen = match role {
+        Role::Folders => &mut standing.opens_folders,
+        Role::Picker => &mut standing.picks_files,
+    };
+    *chosen = !*chosen;
+    let on = *chosen;
+    state.choosing_default = true;
+    s.services.offload(
+        s.id,
+        move || {
+            let defaults = Defaults::here();
+            let done = defaults.set(role, on);
+            if role == Role::Folders {
+                crate::portal::answer_for_files(defaults.answers_for_files());
+            }
+            (done, defaults.standing())
+        },
+        move |s, _, (done, standing)| {
+            if let Some(state) = s.settings.as_mut() {
+                state.choosing_default = false;
+                state.defaults = Some(standing);
+            }
+            if let Err(error) = done {
+                let title = match role {
+                    Role::Folders => "Could not finish changing the file manager",
+                    Role::Picker => "Could not finish changing the file picker",
+                };
+                actions::error_with_location(s, title, format!("{error:#}"), Some("Default Apps"));
+            }
+        },
+    );
+}
+
 pub fn poll(s: &mut Ui, tx: &mut Tx) -> bool {
     let Some(state) = s.settings.as_mut() else {
         return false;
     };
-    if !s.away && matches!(state.tab, PLUGINS_TAB | THUMBNAILS_TAB) {
+    if !s.away && matches!(state.tab, GENERAL_TAB | PLUGINS_TAB | THUMBNAILS_TAB) {
         match state.looked_at.map(|at| at.elapsed()) {
             Some(age) if age < LOOK_AGAIN => tx.wake_after(LOOK_AGAIN - age),
             _ => {
                 state.looked_at = Some(std::time::Instant::now());
-                let plugins = state.tab == PLUGINS_TAB;
-                crate::bundled::look(s);
+                let (general, plugins) = (state.tab == GENERAL_TAB, state.tab == PLUGINS_TAB);
+                if general {
+                    look_at_defaults(s);
+                } else {
+                    crate::bundled::look(s);
+                }
                 if plugins && crate::nearby::is_on(s, Bundled::Tailscale) {
                     crate::nearby::ask_after_tailscale(s);
                 }
@@ -837,7 +902,7 @@ fn settings_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
     CAPTURE_TAB.with(|t| t.set(index));
     match index {
-        0 => general(s, k, query, settings),
+        GENERAL_TAB => general(s, k, query, settings),
         1 => appearance(s, k, query, settings),
         2 => toolbar(s, k, query),
         3 => views(s, k, query),
@@ -861,6 +926,38 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
     let c = &config.general;
     let sc = &config.search;
     let mut p = Panel::new(k, query);
+
+    let standing = settings.defaults.unwrap_or_default();
+    let looked = settings.defaults.is_some();
+    p.section("Default apps");
+    for (role, title, description, able, on) in [
+        (
+            Role::Folders,
+            "Default file manager",
+            "Open folders from other apps in Tally.",
+            standing.can_open_folders,
+            standing.opens_folders,
+        ),
+        (
+            Role::Picker,
+            "Default file picker",
+            "Open and save files from other apps in Tally.",
+            standing.can_pick_files,
+            standing.picks_files,
+        ),
+    ] {
+        p.toggle_if(
+            (able || on) && !settings.choosing_default,
+            title,
+            if looked && !able && !on {
+                NOT_INSTALLED_NOTE
+            } else {
+                description
+            },
+            on,
+            move |s: &mut Ui| toggle_default(s, role),
+        );
+    }
 
     p.section("Opening");
     p.choice(
@@ -3225,8 +3322,10 @@ fn toggle_row(
     title: &str,
     description: &str,
     value: bool,
+    enabled: bool,
     toggle: impl Fn(&mut Ui) + Clone + 'static,
 ) -> El {
+    let words = row_text(k, title, description);
     row()
         .w_full()
         .min_h(ROW_MIN_H)
@@ -3234,11 +3333,16 @@ fn toggle_row(
         .py(ROW_PY)
         .gap(ROW_GAP)
         .items_center()
-        .child(row_text(k, title, description).on_press(toggle.clone()))
+        .child(if enabled {
+            words.on_press(toggle.clone())
+        } else {
+            words
+        })
         .child(
             Switch::new(value)
                 .label(title)
                 .hide_label()
+                .disabled(!enabled)
                 .on_toggle(toggle)
                 .build(k),
         )
@@ -3584,8 +3688,19 @@ impl<'a> Panel<'a> {
         value: bool,
         toggle: impl Fn(&mut Ui) + Clone + 'static,
     ) {
+        self.toggle_if(true, title, description, value, toggle);
+    }
+
+    fn toggle_if(
+        &mut self,
+        enabled: bool,
+        title: &str,
+        description: &str,
+        value: bool,
+        toggle: impl Fn(&mut Ui) + Clone + 'static,
+    ) {
         if let Some(key) = self.admit(title, description) {
-            let row = toggle_row(self.k, title, description, value, toggle);
+            let row = toggle_row(self.k, title, description, value, enabled, toggle);
             self.push_row(key, row);
         }
     }
@@ -3952,6 +4067,7 @@ mod tests {
             "Show previews",
             "Shows the preview column.",
             s.preview_open,
+            true,
             |s: &mut Ui| s.preview_open = !s.preview_open,
         )
         .key("row")

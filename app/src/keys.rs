@@ -5011,6 +5011,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_file_manager_switch_changes_the_default_and_back() {
+        crate::isolated_test::run(
+            "keys::tests::the_file_manager_switch_changes_the_default_and_back",
+            || {
+                const APPS: &str = "[Default Applications]\ninode/directory=other.desktop\n";
+                let apps = tally_core::xdg::xdg_config_home().join("mimeapps.list");
+                let entries = tally_core::xdg::data_home().join("applications");
+                std::fs::create_dir_all(&entries).unwrap();
+                std::fs::write(&apps, APPS).unwrap();
+                for id in ["other", "dev.tally.Tally"] {
+                    std::fs::write(
+                        entries.join(format!("{id}.desktop")),
+                        "[Desktop Entry]\nType=Application\nName=App\nExec=/bin/sh %U\nTryExec=/bin/sh\nMimeType=inode/directory;\n",
+                    )
+                    .unwrap();
+                }
+                let mut f = Fixture::new(&["a.txt"]);
+                f.rt.poll = Some(crate::runtime::poll);
+                f.set(|s| crate::actions::show_settings(s, None));
+                let switch = |f: &Fixture| {
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| {
+                            e.role == "switch" && e.label.as_deref() == Some("Default file manager")
+                        })
+                        .unwrap()
+                };
+                for on in [true, false] {
+                    crate::patience::wait_shown("the switch", || {
+                        f.frame();
+                        let settings = f.rt.state.settings.as_ref().unwrap();
+                        !settings.choosing_default
+                            && settings.defaults.is_some_and(|d| d.opens_folders != on)
+                    });
+                    let [x, y, w, h] = switch(&f).rect;
+                    f.rt.pointer_down(x + w / 2.0, y + h / 2.0);
+                    f.rt.pointer_up(x + w / 2.0, y + h / 2.0);
+                    crate::patience::wait_shown("the new default", || {
+                        f.frame();
+                        !f.rt.state.settings.as_ref().unwrap().choosing_default
+                    });
+                    assert_eq!(
+                        tally_core::xdg::default_app("inode/directory").as_deref(),
+                        Some(if on {
+                            "dev.tally.Tally.desktop"
+                        } else {
+                            "other.desktop"
+                        })
+                    );
+                }
+                assert_eq!(std::fs::read_to_string(&apps).unwrap(), APPS);
+            },
+        );
+    }
+
+    #[test]
     fn settings_pages_open_from_their_row_and_the_path_leads_back() {
         use crate::settings::PLUGINS_TAB;
         use tally_core::plugins::Bundled;

@@ -37,7 +37,7 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     if s.services.config().advanced.ipc {
         crate::ipc::start(s.services.clone());
     }
-    crate::portal::start(s.services.clone());
+    s.services.background(answer_for_files);
     if s.services.away.load(std::sync::atomic::Ordering::Acquire) {
         s.services.wake();
     }
@@ -49,6 +49,16 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     actions::read_templates(s);
     if s.chooser_request.is_none() {
         actions::ensure_folder_tree(s);
+    }
+}
+
+fn answer_for_files() {
+    let defaults = tally_core::defaults::Defaults::here();
+    if defaults.answers_for_files() {
+        crate::portal::answer_for_files(true);
+        if let Err(e) = defaults.drop_stale_service() {
+            tracing::debug!("FileManager1 service: {e:#}");
+        }
     }
 }
 
