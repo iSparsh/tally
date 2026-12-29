@@ -12,6 +12,9 @@ const WEBP_MAGIC: &[u8] = b"WEBP";
 const WEBP_ANIMATION: &[u8] = b"ANIM";
 const APNG_CONTROL: &[u8] = b"acTL";
 const PNG_DATA: &[u8] = b"IDAT";
+const PNG_END: &[u8] = b"IEND";
+const PNG_CHUNK_HEADER: usize = 8;
+const PNG_CHUNK_OVERHEAD: usize = 12;
 const WEBP_HEADER_SCAN: usize = 256;
 const PLAIN_CODEC_MAGIC: &[&[u8]] = &[
     b"II*\0",
@@ -70,6 +73,28 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
             .starts_with('<')
 }
 
+fn png_has_animation(bytes: &[u8]) -> bool {
+    let mut at = PNG_MAGIC.len();
+    while let Some(header) = bytes.get(at..at + PNG_CHUNK_HEADER) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let kind = &header[4..8];
+        if kind == APNG_CONTROL {
+            return true;
+        }
+        if kind == PNG_DATA || kind == PNG_END {
+            return false;
+        }
+        let Some(next) = at
+            .checked_add(PNG_CHUNK_OVERHEAD)
+            .and_then(|base| base.checked_add(len))
+        else {
+            return false;
+        };
+        at = next;
+    }
+    false
+}
+
 fn may_move(bytes: &[u8]) -> bool {
     if bytes.starts_with(GIF_MAGIC) {
         return true;
@@ -77,8 +102,7 @@ fn may_move(bytes: &[u8]) -> bool {
     if bytes.starts_with(RIFF_MAGIC) && bytes.get(8..12) == Some(WEBP_MAGIC) {
         return find(&bytes[..bytes.len().min(WEBP_HEADER_SCAN)], WEBP_ANIMATION).is_some();
     }
-    bytes.starts_with(PNG_MAGIC)
-        && find(bytes, APNG_CONTROL).is_some_and(|at| find(bytes, PNG_DATA).is_none_or(|d| at < d))
+    bytes.starts_with(PNG_MAGIC) && png_has_animation(bytes)
 }
 
 fn needs_image_crate(bytes: &[u8]) -> bool {
@@ -258,5 +282,39 @@ mod tests {
             let inked = drawn.pixels.chunks(4).filter(|px| px[3] > 128).count();
             assert!(inked > 100, "{family}: {inked}");
         }
+    }
+
+    #[test]
+    fn png_motion_check_walks_chunks_only_before_image_data() {
+        let chunk = |kind: &[u8; 4], data: &[u8]| {
+            let mut out = Vec::with_capacity(12 + data.len());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out
+        };
+        let mut fake_text = PNG_MAGIC.to_vec();
+        fake_text.extend_from_slice(&chunk(b"IHDR", &[0; 13]));
+        fake_text.extend_from_slice(&chunk(b"tEXt", b"acTL"));
+        fake_text.extend_from_slice(&chunk(b"IDAT", b"data"));
+        assert!(!may_move(&fake_text));
+
+        let mut after_idat = PNG_MAGIC.to_vec();
+        after_idat.extend_from_slice(&chunk(b"IHDR", &[0; 13]));
+        after_idat.extend_from_slice(&chunk(b"IDAT", b"data"));
+        after_idat.extend_from_slice(&chunk(b"acTL", &[0; 8]));
+        assert!(!may_move(&after_idat));
+
+        let mut animated = PNG_MAGIC.to_vec();
+        animated.extend_from_slice(&chunk(b"IHDR", &[0; 13]));
+        animated.extend_from_slice(&chunk(b"acTL", &[0; 8]));
+        animated.extend_from_slice(&chunk(b"IDAT", b"data"));
+        assert!(may_move(&animated));
+
+        let mut overflow = PNG_MAGIC.to_vec();
+        overflow.extend_from_slice(&u32::MAX.to_be_bytes());
+        overflow.extend_from_slice(b"IHDR");
+        assert!(!may_move(&overflow));
     }
 }

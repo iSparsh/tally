@@ -77,6 +77,33 @@ const AUDIO_EXT: &[&str] = &[
     "m4a", "m4b", "mka", "mp2", "mp3", "mp4a", "mpc", "mpga", "mpp", "oga", "ogg", "opus", "rf64",
     "snd", "spx", "tta", "voc", "wav", "weba", "wma", "wv",
 ];
+const BUILTIN_IMAGE_MIMES: &[&str] = &[
+    "image/apng",
+    "image/avif",
+    "image/bmp",
+    "image/gif",
+    "image/heic",
+    "image/heif",
+    "image/jpeg",
+    "image/jxl",
+    "image/png",
+    "image/qoi",
+    "image/svg+xml",
+    "image/svg+xml-compressed",
+    "image/tga",
+    "image/tiff",
+    "image/vnd.microsoft.icon",
+    "image/vnd.radiance",
+    "image/webp",
+    "image/x-bmp",
+    "image/x-exr",
+    "image/x-hdr",
+    "image/x-ico",
+    "image/x-icon",
+    "image/x-ms-bmp",
+    "image/x-targa",
+    "image/x-tga",
+];
 
 #[derive(Clone, Debug, Default)]
 pub struct MediaInfo {
@@ -303,13 +330,14 @@ pub fn thumbnail_with_settings(
     if video && generate_video(sandbox.as_ref(), path, size, &out, &source)? {
         return Ok(Some(out));
     }
+    if mime.starts_with("image/") {
+        return generate_image_or_thumbnailer(sandbox.as_ref(), path, &mime, size, &out, &source);
+    }
     if let Some(hit) = installed_thumbnailer(sandbox.as_ref(), path, size, &out, &source)? {
         return Ok(Some(hit));
     }
     let made = if audio {
         generate_cover(sandbox.as_ref(), path, size, &out, &source)?
-    } else if mime.starts_with("image/") {
-        generate_image(path, size, &out, &source)?
     } else if mime == "application/pdf" {
         generate_pdf(sandbox.as_ref(), path, size, &out, &source)?
     } else {
@@ -366,10 +394,41 @@ fn settle_with(temp: &Path, max_px: u32, write: impl FnOnce(Rgba) -> Result<()>)
     settled
 }
 
+fn is_builtin_image_mime(mime: &str) -> bool {
+    BUILTIN_IMAGE_MIMES.contains(&mime)
+}
+
 fn generate_image(path: &Path, size: u32, out: &Path, source: &Source) -> Result<bool> {
     let rgba = worker::decode_image(path, size)?;
     source.write(rgba, out, path)?;
     Ok(true)
+}
+
+fn generate_image_or_thumbnailer(
+    sandbox: Option<&Sandbox>,
+    path: &Path,
+    mime: &str,
+    size: u32,
+    out: &Path,
+    source: &Source,
+) -> Result<Option<PathBuf>> {
+    if is_builtin_image_mime(mime) {
+        let error = match worker::decode_image(path, size) {
+            Ok(rgba) => {
+                source.write(rgba, out, path)?;
+                return Ok(Some(out.to_path_buf()));
+            }
+            Err(error) => error,
+        };
+        if let Some(hit) = installed_thumbnailer(sandbox, path, size, out, source)? {
+            return Ok(Some(hit));
+        }
+        return Err(error);
+    }
+    if let Some(hit) = installed_thumbnailer(sandbox, path, size, out, source)? {
+        return Ok(Some(hit));
+    }
+    Ok(generate_image(path, size, out, source)?.then_some(out.to_path_buf()))
 }
 
 fn generate_video(
