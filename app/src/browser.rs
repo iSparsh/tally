@@ -664,7 +664,11 @@ fn header_cell(
     }
 }
 
-fn list_row_key(pane: Option<&Pane>, row: usize) -> RowKey {
+fn height_key(height: f32) -> RowKey {
+    RowKey::indexed('h', height as usize)
+}
+
+fn list_row_key(pane: Option<&Pane>, row: usize, height: f32) -> RowKey {
     let place = pane.and_then(|pane| match pane.shown.rows.get(row)? {
         Row::Group(_) => Some(RowKey::indexed('g', row)),
         Row::Entry(index) => pane
@@ -673,7 +677,7 @@ fn list_row_key(pane: Option<&Pane>, row: usize) -> RowKey {
             .get(*index)
             .map(|key| RowKey::entry(*key)),
     });
-    place.unwrap_or_else(|| RowKey::indexed('x', row))
+    place.unwrap_or_else(|| height_key(height))
 }
 
 fn cursor_index(pane: &Pane) -> Option<usize> {
@@ -727,7 +731,13 @@ fn want_from(wanted: Option<&Sender<u32>>, entries: &Entries, index: usize) {
     }
 }
 
-fn miller_row_key(pane: Option<&Pane>, column: usize, active: bool, row: usize) -> RowKey {
+fn miller_row_key(
+    pane: Option<&Pane>,
+    column: usize,
+    active: bool,
+    row: usize,
+    height: f32,
+) -> RowKey {
     let place = pane.and_then(|pane| {
         let index = miller_index(pane, column, active, row)?;
         let entries = if active {
@@ -737,7 +747,7 @@ fn miller_row_key(pane: Option<&Pane>, column: usize, active: bool, row: usize) 
         };
         entries.keys().get(index).map(|key| RowKey::entry(*key))
     });
-    place.unwrap_or_else(|| RowKey::indexed('x', row))
+    place.unwrap_or_else(|| height_key(height))
 }
 
 fn list(
@@ -753,16 +763,17 @@ fn list(
         return reading(k, READING_SPINNER_SIZE).h_full();
     }
     let count = pane.shown.rows.len();
-    let version = pane.shown.stamp();
     let icon_size = config.list_icon_size();
     let height = row_height(config.views.density, icon_size);
+    let version = (pane.shown.stamp(), height.to_bits());
     pane.show_lines(viewport[1], height);
     let key_prefix = pane.id;
     let cfg = config.clone();
     let cols = columns.to_vec();
     let selected_key = cursor_index(pane).map(|i| RowKey::entry(pane.entries.keys()[i]));
     let reveal = s.marquee.as_ref().is_none_or(|m| !m.active_in(pane.id));
-    let mut rows = col()
+    let grouped = pane.shown.headers() > 0;
+    let rows = col()
         .key(list_rows_key(pane))
         .role("listbox")
         .label(pane.location.title())
@@ -772,10 +783,10 @@ fn list(
         .py(LIST_INSET)
         .growth(GrowthSpec::default())
         .virtual_rows_key_with(
-            count,
+            count + 1,
             height,
             move |s: &Ui, i, emit| {
-                emit(list_row_key(s.find_pane(key_prefix), i).as_str());
+                emit(list_row_key(s.find_pane(key_prefix), i, height).as_str());
             },
             move |s: &Ui, i| {
                 let Some(pane) = s.find_pane(key_prefix) else {
@@ -809,18 +820,23 @@ fn list(
             },
         )
         .virtual_rows_version(version)
+        .virtual_row_heights(move |s: &Ui, i| {
+            let header = || {
+                let row = s.find_pane(key_prefix).and_then(|p| p.shown.rows.get(i));
+                matches!(row, Some(Row::Group(_)))
+            };
+            if i == count {
+                0.0
+            } else if grouped && header() {
+                GROUP_HEADER_HEIGHT
+            } else {
+                height
+            }
+        })
+        .virtual_row_heights_version(version)
+        .virtual_row_set_pos(move |i| (i < count).then_some((i + 1, Some(count))))
         .reveal_selected(reveal)
         .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
-    if pane.shown.headers() > 0 {
-        rows = rows
-            .virtual_row_heights(move |s: &Ui, i| {
-                match s.find_pane(key_prefix).and_then(|p| p.shown.rows.get(i)) {
-                    Some(Row::Group(_)) => GROUP_HEADER_HEIGHT,
-                    _ => height,
-                }
-            })
-            .virtual_row_heights_version((version, height.to_bits()));
-    }
     if pane.shown.rows.is_empty() && !pane.loading {
         return pane_scroll(pane).child(empty_state(s, pane, k));
     }
@@ -1188,7 +1204,7 @@ fn grid(
     let grouped = pane.shown.headers() > 0;
     let row_height = layout.tile_h + GRID_ROW_GAP;
     pane.show_lines(viewport_h, row_height);
-    let version = (pane.shown.stamp(), columns);
+    let version = (pane.shown.stamp(), columns, row_height.to_bits());
     let key_prefix = pane.id;
     let cfg = config.clone();
     let source = grid_rows.clone();
@@ -1209,13 +1225,13 @@ fn grid(
         .pb(pad)
         .growth(GrowthSpec::default())
         .virtual_rows_key_with(
-            grid_rows.count,
+            grid_rows.count + 1,
             row_height,
             move |s: &Ui, index, emit| {
                 let key = s
                     .find_pane(key_prefix)
                     .and_then(|pane| grid_row_key(pane, &source_key, index))
-                    .unwrap_or_else(|| RowKey::indexed('x', index));
+                    .unwrap_or_else(|| height_key(row_height));
                 emit(key.as_str());
             },
             move |s: &Ui, index| {
@@ -1248,7 +1264,7 @@ fn grid(
             Some(GridRow::Tiles(_)) => row_height,
             None => 0.0,
         })
-        .virtual_row_heights_version((version, row_height.to_bits()))
+        .virtual_row_heights_version(version)
         .reveal_selected(reveal)
         .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
     if pane.shown.rows.is_empty() && !pane.loading {
@@ -1844,6 +1860,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Arc<Config>) -> El {
                 Some(column) if !active => column.shown.stamp(),
                 _ => pane.shown.stamp(),
             };
+            let version = (stamp, height.to_bits());
             let cfg = config.clone();
             let rows = col()
                 .key(miller_rows_key(pane.id, index))
@@ -1854,16 +1871,19 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Arc<Config>) -> El {
                 .px(LIST_INSET)
                 .growth(GrowthSpec::default())
                 .virtual_rows_key_with(
-                    row_count,
+                    row_count + 1,
                     height,
                     move |s: &Ui, i, emit| {
                         let pane = s.find_pane(pane_id);
-                        emit(miller_row_key(pane, index, active, i).as_str());
+                        emit(miller_row_key(pane, index, active, i, height).as_str());
                     },
                     move |s: &Ui, i| miller_row(s, pane_id, index, i, k, &cfg, icon_size, height),
                 )
                 .reveal_selected(active && !marqueeing)
-                .virtual_rows_version(stamp)
+                .virtual_rows_version(version)
+                .virtual_row_heights(move |_: &Ui, i| if i == row_count { 0.0 } else { height })
+                .virtual_row_heights_version(version)
+                .virtual_row_set_pos(move |i| (i < row_count).then_some((i + 1, Some(row_count))))
                 .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
             let scroll_key = miller_scroll_key(pane.id, index);
             let viewport = cx.layout_size(&scroll_key).unwrap_or([width, 0.0]);
