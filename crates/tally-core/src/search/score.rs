@@ -1641,11 +1641,13 @@ pub(crate) fn rank_cmp(index: &Index, a: &(i32, u32), b: &(i32, u32)) -> CmpOrde
         .then_with(|| path_order(index, a.1 as usize, b.1 as usize))
 }
 
-type Directories = HashMap<(u32, u32), (i32, u32), Seeded>;
+type Directories = HashMap<(u32, u32), u32, Seeded>;
+type ParentGroups = HashMap<u32, (u32, Vec<(i32, u32, usize)>), Seeded>;
 
 #[derive(Default)]
 pub(crate) struct RankOrder {
-    anchors: Option<Directories>,
+    slots: Vec<u32>,
+    entries: Vec<(i32, u32)>,
 }
 
 impl RankOrder {
@@ -1654,56 +1656,163 @@ impl RankOrder {
             return Self::default();
         }
         let mut directories = Directories::default();
+        let mut entries: Vec<(i32, u32)> = Vec::new();
+        let mut orders: Vec<usize> = Vec::new();
         for &(score, row) in hits.iter().filter(|hit| index.is_dir(hit.1 as usize)) {
             let entry = index.rows[row as usize];
-            directories.insert((entry.parent(), entry.name), (score, row));
-        }
-        if directories.is_empty() {
-            return Self::default();
-        }
-        for &(score, row) in hits.iter().filter(|hit| !index.is_dir(hit.1 as usize)) {
-            let mut parent = index.rows[row as usize].parent();
-            while parent != EMPTY {
-                let (name, above) = index.blocks.record(parent);
-                if let Some((directory_score, anchor)) = directories.get_mut(&(above, name))
-                    && *directory_score == score
-                    && rank_cmp(index, &(score, *anchor), &(score, row)).is_lt()
-                {
-                    *anchor = row;
-                }
-                parent = above;
+            let key = (entry.parent(), entry.name);
+            if let Some(&slot) = directories.get(&key) {
+                entries[slot as usize] = (score, row);
+            } else {
+                directories.insert(key, entries.len() as u32);
+                entries.push((score, row));
+                orders.push(usize::MAX);
             }
         }
-        directories.retain(|_, (_, row)| !index.is_dir(*row as usize));
-        Self {
-            anchors: (!directories.is_empty()).then_some(directories),
+        if entries.is_empty() {
+            return Self::default();
         }
+        let mut scores: Vec<i32> = entries.iter().map(|entry| entry.0).collect();
+        scores.sort_unstable();
+        scores.dedup();
+        let mut block_node: HashMap<u32, u32, Seeded> = HashMap::default();
+        let mut nodes: Vec<(u32, u32)> = Vec::new();
+        let mut parents: ParentGroups = HashMap::default();
+        for (order, &(score, row)) in hits
+            .iter()
+            .enumerate()
+            .filter(|(_, hit)| !index.is_dir(hit.1 as usize))
+        {
+            if scores.binary_search(&score).is_err() {
+                continue;
+            }
+            let parent = index.rows[row as usize].parent();
+            if parent == EMPTY {
+                continue;
+            }
+            let head = match block_node.get(&parent) {
+                Some(&node) => node,
+                None => {
+                    let mut chain = Vec::new();
+                    let mut at = parent;
+                    let base = loop {
+                        if at == EMPTY {
+                            break EMPTY;
+                        }
+                        if let Some(&node) = block_node.get(&at) {
+                            break node;
+                        }
+                        let (name, above) = index.blocks.record(at);
+                        let slot = directories.get(&(above, name)).copied().unwrap_or(EMPTY);
+                        chain.push((at, slot));
+                        at = above;
+                    };
+                    let mut head = base;
+                    for (block, slot) in chain.into_iter().rev() {
+                        if slot != EMPTY {
+                            nodes.push((slot, head));
+                            head = nodes.len() as u32 - 1;
+                        }
+                        block_node.insert(block, head);
+                    }
+                    head
+                }
+            };
+            if head == EMPTY {
+                continue;
+            }
+            let groups = &mut parents
+                .entry(parent)
+                .or_insert_with(|| (head, Vec::new()))
+                .1;
+            if let Some(group) = groups.iter_mut().find(|group| group.0 == score) {
+                if rank_cmp(index, &(score, group.1), &(score, row)).is_lt() {
+                    group.1 = row;
+                    group.2 = order;
+                }
+            } else {
+                groups.push((score, row, order));
+            }
+        }
+        for (_, (head, groups)) in parents {
+            for &(score, row, order) in &groups {
+                let mut last = EMPTY;
+                let mut last_order = 0;
+                let mut last_less = false;
+                let mut node = head;
+                while node != EMPTY {
+                    let (slot, above) = nodes[node as usize];
+                    let entry = &mut entries[slot as usize];
+                    if entry.0 == score {
+                        let anchor = entry.1;
+                        if anchor != row {
+                            let anchor_order = orders[slot as usize];
+                            let less = if anchor == last && anchor_order == last_order {
+                                last_less
+                            } else if index.is_dir(anchor as usize) {
+                                last = anchor;
+                                last_order = anchor_order;
+                                last_less = true;
+                                true
+                            } else {
+                                let cmp = rank_cmp(index, &(score, anchor), &(score, row));
+                                let less = cmp.is_lt() || (cmp.is_eq() && anchor_order > order);
+                                last = anchor;
+                                last_order = anchor_order;
+                                last_less = less;
+                                less
+                            };
+                            if less {
+                                entry.1 = row;
+                                orders[slot as usize] = order;
+                            }
+                        }
+                    }
+                    node = above;
+                }
+            }
+        }
+        if !entries.iter().any(|&(_, row)| !index.is_dir(row as usize)) {
+            return Self::default();
+        }
+        let mut slots = vec![EMPTY; index.len()];
+        for &(_, row) in hits.iter().filter(|hit| index.is_dir(hit.1 as usize)) {
+            let entry = index.rows[row as usize];
+            if let Some(&slot) = directories.get(&(entry.parent(), entry.name)) {
+                let &(_, anchor) = &entries[slot as usize];
+                if !index.is_dir(anchor as usize)
+                    && let Some(at) = slots.get_mut(row as usize)
+                {
+                    *at = slot;
+                }
+            }
+        }
+        Self { slots, entries }
     }
 
-    fn anchor(&self, index: &Index, hit: &(i32, u32)) -> u32 {
-        if !index.is_dir(hit.1 as usize) {
+    fn anchor(&self, hit: &(i32, u32)) -> u32 {
+        if self.slots.is_empty() {
             return hit.1;
         }
-        let entry = index.rows[hit.1 as usize];
-        self.anchors
-            .as_ref()
-            .and_then(|directories| directories.get(&(entry.parent(), entry.name)))
-            .filter(|(score, _)| *score == hit.0)
-            .map_or(hit.1, |(_, row)| *row)
+        let Some(&slot) = self.slots.get(hit.1 as usize) else {
+            return hit.1;
+        };
+        if slot == EMPTY {
+            return hit.1;
+        }
+        let (score, row) = self.entries[slot as usize];
+        if score == hit.0 { row } else { hit.1 }
     }
 
     pub(crate) fn key(&self, index: &Index, hit: &(i32, u32)) -> (Reverse<i32>, usize) {
-        (
-            Reverse(hit.0),
-            index.path_len(self.anchor(index, hit) as usize),
-        )
+        (Reverse(hit.0), index.path_len(self.anchor(hit) as usize))
     }
 
     pub(crate) fn cmp(&self, index: &Index, a: &(i32, u32), b: &(i32, u32)) -> CmpOrdering {
-        if self.anchors.is_none() {
+        if self.slots.is_empty() {
             return rank_cmp(index, a, b);
         }
-        let (left, right) = (self.anchor(index, a), self.anchor(index, b));
+        let (left, right) = (self.anchor(a), self.anchor(b));
         rank_cmp(index, &(a.0, left), &(b.0, right))
             .then_with(|| (left != a.1).cmp(&(right != b.1)))
             .then_with(|| rank_cmp(index, a, b))
@@ -1819,4 +1928,227 @@ fn to_front(rows: &mut [(i32, u32)], keep: impl Fn(&(i32, u32)) -> bool) -> usiz
         }
     }
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    type Anchors = HashMap<(u32, u32), (i32, u32), Seeded>;
+
+    struct Legacy {
+        anchors: Option<Anchors>,
+    }
+
+    impl Legacy {
+        fn new(index: &Index, hits: &[(i32, u32)], slash: bool) -> Self {
+            if !slash {
+                return Self { anchors: None };
+            }
+            let mut directories: Anchors = HashMap::default();
+            for &(score, row) in hits.iter().filter(|hit| index.is_dir(hit.1 as usize)) {
+                let entry = index.rows[row as usize];
+                directories.insert((entry.parent(), entry.name), (score, row));
+            }
+            if directories.is_empty() {
+                return Self { anchors: None };
+            }
+            for &(score, row) in hits.iter().filter(|hit| !index.is_dir(hit.1 as usize)) {
+                let mut parent = index.rows[row as usize].parent();
+                while parent != EMPTY {
+                    let (name, above) = index.blocks.record(parent);
+                    if let Some((directory_score, anchor)) = directories.get_mut(&(above, name))
+                        && *directory_score == score
+                        && rank_cmp(index, &(score, *anchor), &(score, row)).is_lt()
+                    {
+                        *anchor = row;
+                    }
+                    parent = above;
+                }
+            }
+            directories.retain(|_, (_, row)| !index.is_dir(*row as usize));
+            Self {
+                anchors: (!directories.is_empty()).then_some(directories),
+            }
+        }
+
+        fn anchor(&self, index: &Index, hit: &(i32, u32)) -> u32 {
+            if !index.is_dir(hit.1 as usize) {
+                return hit.1;
+            }
+            let entry = index.rows[hit.1 as usize];
+            self.anchors
+                .as_ref()
+                .and_then(|directories| directories.get(&(entry.parent(), entry.name)))
+                .filter(|(score, _)| *score == hit.0)
+                .map_or(hit.1, |(_, row)| *row)
+        }
+
+        fn key(&self, index: &Index, hit: &(i32, u32)) -> (Reverse<i32>, usize) {
+            (
+                Reverse(hit.0),
+                index.path_len(self.anchor(index, hit) as usize),
+            )
+        }
+
+        fn cmp(&self, index: &Index, a: &(i32, u32), b: &(i32, u32)) -> CmpOrdering {
+            if self.anchors.is_none() {
+                return rank_cmp(index, a, b);
+            }
+            let (left, right) = (self.anchor(index, a), self.anchor(index, b));
+            rank_cmp(index, &(a.0, left), &(b.0, right))
+                .then_with(|| (left != a.1).cmp(&(right != b.1)))
+                .then_with(|| rank_cmp(index, a, b))
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn pick(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn assert_parity(index: &Index, hits: &[(i32, u32)], slash: bool) {
+        let legacy = Legacy::new(index, hits, slash);
+        let order = RankOrder::new(index, hits, slash);
+        for hit in hits {
+            assert_eq!(order.key(index, hit), legacy.key(index, hit));
+        }
+        for a in hits {
+            for b in hits {
+                assert_eq!(order.cmp(index, a, b), legacy.cmp(index, a, b));
+            }
+        }
+        let mut legacy_sorted = hits.to_vec();
+        legacy_sorted.sort_by(|a, b| legacy.cmp(index, a, b));
+        let mut new_sorted = hits.to_vec();
+        new_sorted.sort_by(|a, b| order.cmp(index, a, b));
+        assert_eq!(new_sorted, legacy_sorted);
+    }
+
+    #[test]
+    fn rank_order_matches_legacy_across_deep_random_trees_with_ties_and_slashes() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let score_pool = [-3, -1, 0, 1, 2, 7];
+        for case in 0..96 {
+            let mut index = Index::new();
+            let depth = if case % 4 == 0 {
+                30 + rng.pick(4)
+            } else {
+                1 + rng.pick(30)
+            };
+            let root = String::from("root");
+            if rng.pick(8) != 0 {
+                assert!(index.push_path(root.as_bytes(), true));
+            }
+            let mut dirs = vec![root.clone()];
+            let mut current = root;
+            for level in 0..depth {
+                let name = match rng.pick(5) {
+                    0 => format!("level_{level}"),
+                    1 => format!("Level_{}", level),
+                    2 => format!("lvl{level}"),
+                    3 => format!("nivé_{level}"),
+                    _ => format!("actor_{}", level % 7),
+                };
+                current.push('/');
+                current.push_str(&name);
+                if rng.pick(7) != 0 {
+                    assert!(index.push_path(current.as_bytes(), true));
+                }
+                if rng.pick(13) == 0 {
+                    assert!(index.push_path(current.as_bytes(), true));
+                }
+                dirs.push(current.clone());
+            }
+            let side = 2 + rng.pick(14);
+            for side_at in 0..side {
+                let base = &dirs[rng.pick(dirs.len())];
+                let path = format!("{base}/side_{side_at}_{}", rng.pick(50));
+                if rng.pick(5) != 0 {
+                    assert!(index.push_path(path.as_bytes(), true));
+                }
+                dirs.push(path);
+            }
+            let file_count = 24 + rng.pick(90);
+            for i in 0..file_count {
+                let base = &dirs[rng.pick(dirs.len())];
+                let name = match rng.pick(9) {
+                    0 => format!("file_{i}.txt"),
+                    1 => format!("File_{}.TXT", i % 17),
+                    2 => format!("item{i}.rs"),
+                    3 => format!("item_{}.rs", i % 11),
+                    4 => format!("café_{i}.md"),
+                    5 => String::from("a"),
+                    6 => String::from("A"),
+                    7 => format!("a{i}b"),
+                    _ => format!("data_{}.bin", i % 5),
+                };
+                let rel = if rng.pick(6) == 0 {
+                    format!("{base}/virtual_{}/{name}", i % 4)
+                } else {
+                    format!("{base}/{name}")
+                };
+                assert!(index.push_path(rel.as_bytes(), rng.pick(24) == 0));
+            }
+            index.finish();
+            let len = index.len();
+            let mut hits = Vec::new();
+            if case % 4 == 0 {
+                for row in 0..len as u32 {
+                    hits.push((0, row));
+                }
+            } else {
+                let count = 1 + rng.pick(len.min(72));
+                for _ in 0..count {
+                    let row = rng.pick(len) as u32;
+                    let score = if case % 5 == 0 {
+                        7
+                    } else {
+                        score_pool[rng.pick(score_pool.len())]
+                    };
+                    hits.push((score, row));
+                }
+                if case % 3 == 1 {
+                    hits.sort_by_key(|hit| hit.1);
+                } else if case % 3 == 2 {
+                    hits.reverse();
+                }
+            }
+            assert_parity(&index, &hits, true);
+            if case % 8 == 0 {
+                assert_parity(&index, &hits, false);
+            }
+        }
+    }
+
+    #[test]
+    fn rank_order_matches_legacy_on_empty_and_dir_only_hits() {
+        let mut index = Index::new();
+        assert!(index.push_path(b"root/alpha/one.txt", false));
+        assert!(index.push_path(b"root/alpha", true));
+        assert!(index.push_path(b"root/beta/two.txt", false));
+        assert!(index.push_path(b"root/beta", true));
+        index.finish();
+        let empty: [(i32, u32); 0] = [];
+        assert_parity(&index, &empty, true);
+        assert_parity(&index, &[(5, 0)], true);
+        assert_parity(&index, &[(5, 1), (5, 3)], true);
+        assert_parity(&index, &[(5, 0), (5, 1), (5, 2), (5, 3)], true);
+        assert_parity(&index, &[(5, 0), (5, 1), (4, 2), (4, 3)], true);
+        assert_parity(&index, &[(5, 0), (5, 1), (5, 2), (5, 3)], false);
+    }
 }
