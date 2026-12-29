@@ -67,6 +67,7 @@ const SANDBOX_READ_ONLY: &[&str] = &[
     "/run/current-system",
     "/etc/ld.so.cache",
     "/etc/fonts",
+    "/var/cache/fontconfig",
     "/etc/alternatives",
 ];
 const SANDBOX_PROGRAMS: &[&str] = &["bwrap", "/usr/bin/bwrap", "/bin/bwrap"];
@@ -1661,6 +1662,23 @@ mod tests {
         assert!(source.valid(&out));
         assert_eq!(pdf_pages(Some(&sandbox), &path), Some(1));
         assert_no_leftovers(dir.path());
+    }
+
+    #[test]
+    fn sandbox_binds_fontconfig_cache_optionally() {
+        let command = sandbox_command(
+            Path::new("/usr/bin/bwrap"),
+            &["/usr/bin/true".into()],
+            Path::new("/tmp/in.pdf"),
+            Path::new("/tmp/out"),
+        );
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        let bound = args.windows(3).any(|w| {
+            w[0] == "--ro-bind-try"
+                && w[1] == "/var/cache/fontconfig"
+                && w[2] == "/var/cache/fontconfig"
+        });
+        assert!(bound, "missing fontconfig cache bind in {args:?}");
     }
 
     #[test]

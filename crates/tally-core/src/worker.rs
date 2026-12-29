@@ -144,7 +144,20 @@ impl Rgba {
         let delays_ms = (0..count)
             .map(|i| word(&bytes, 12 + 4 * i))
             .collect::<Result<Vec<u32>>>()?;
-        bytes.drain(..12 + 4 * count);
+        let header = 12 + 4 * count;
+        let frames = count.max(1) as u64;
+        let expected = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))
+            .and_then(|frame| frame.checked_mul(frames));
+        let payload = bytes
+            .len()
+            .checked_sub(header)
+            .context("the decoded image has the wrong size")?;
+        if expected != Some(payload as u64) {
+            bail!("the decoded image has the wrong size");
+        }
+        bytes.drain(..header);
         Rgba::animated(width, height, bytes, delays_ms, max_px)
     }
 }
