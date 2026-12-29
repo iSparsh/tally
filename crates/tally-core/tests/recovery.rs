@@ -2,7 +2,7 @@ mod own_home;
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, ExitStatus};
+use std::process::Command;
 use std::sync::Arc;
 
 use tally_core::operations::{self, ConflictChoice, OpContext};
@@ -25,28 +25,21 @@ fn fixture(root: &Path) {
     fs::write(root.join("dest/photo"), ORIGINAL).unwrap();
 }
 
-fn run_child(root: &Path, test: &str, limited: bool) -> ExitStatus {
-    let binary = std::env::current_exe().unwrap();
-    let mut command = if limited {
-        let mut shell = Command::new("bash");
-        shell
-            .env_remove("BASH_ENV")
-            .args([
-                "-c",
-                "trap '' XFSZ; ulimit -f 64 || exit 2; exec \"$@\"",
-                "recovery",
-            ])
-            .arg(binary);
-        shell
-    } else {
-        Command::new(binary)
-    };
-    command
+fn run_limited(root: &Path, test: &str) {
+    let output = Command::new("bash")
+        .env_remove("BASH_ENV")
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 64 || exit 2; exec \"$@\"",
+            "recovery",
+        ])
+        .arg(std::env::current_exe().unwrap())
         .current_dir(root)
         .env(CHILD, test)
         .args(["--exact", test])
-        .status()
-        .unwrap()
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
 
 fn source_unchanged(root: &Path) {
@@ -72,7 +65,7 @@ fn write_limit_never_reports_success_or_removes_the_previous_file() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     fixture(root);
-    assert!(run_child(root, test, true).success());
+    run_limited(root, test);
     source_unchanged(root);
     assert_eq!(fs::read_dir(root.join("dest")).unwrap().count(), 1);
 }
@@ -105,7 +98,7 @@ fn a_failed_cross_device_move_keeps_the_source_and_existing_destination() {
     fs::write(destination.path().join("photo"), ORIGINAL).unwrap();
     fs::rename(root.join("dest"), root.join("original")).unwrap();
     std::os::unix::fs::symlink(destination.path(), root.join("dest")).unwrap();
-    assert!(run_child(root, test, true).success());
+    run_limited(root, test);
     source_unchanged(root);
     assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 1);
 }
