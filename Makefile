@@ -18,7 +18,7 @@ EXEC_SED_Q := $(subst ','\'',$(EXEC_SED))
 DESKTOP_EXEC_SED_Q := $(subst ','\'',$(DESKTOP_EXEC_SED))
 TRYEXEC_SED_Q := $(subst ','\'',$(TRYEXEC_SED))
 
-.PHONY: all build dev seed check test fmt install uninstall clean
+.PHONY: all build dev check test fmt install uninstall clean
 
 all: build
 
@@ -28,6 +28,7 @@ build:
 dev:
 	cargo build --locked --profile test --workspace --bin tally
 
+.PHONY: seed
 seed:
 	tools/seed-target
 
