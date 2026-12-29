@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+import argparse
+import subprocess
+import sys
+import time
+
+POLL = 0.025
+TIMEOUT = 10
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--timeout", type=float, default=TIMEOUT)
+    parser.add_argument("geometry")
+    parser.add_argument("action", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not args.action or not 0 < args.timeout < float("inf"):
+        parser.error("provide an action and a positive timeout")
+    deadline = time.monotonic() + args.timeout
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        return left
+
+    def capture():
+        return subprocess.check_output(
+            ["grim", "-g", args.geometry, "-l", "0", "-"], timeout=remaining()
+        )
+
+    try:
+        before = capture()
+        subprocess.run(args.action, stdout=sys.stderr, check=True, timeout=remaining())
+        previous = before
+        while True:
+            current = capture()
+            if current != before and current == previous:
+                sys.stdout.buffer.write(current)
+                return
+            previous = current
+            time.sleep(min(POLL, remaining()))
+    except (TimeoutError, subprocess.TimeoutExpired):
+        sys.exit("Timed out waiting for a changed, stable frame")
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except OSError as error:
+        sys.exit(str(error))
+
+
+if __name__ == "__main__":
+    main()
