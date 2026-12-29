@@ -1,6 +1,12 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::SystemTime;
+
+use rustix::event::{PollFd, PollFlags, poll};
 
 use super::{NETWORK_FSTYPES, decode_mount};
 
@@ -8,6 +14,187 @@ const MOUNTINFO: &str = "/proc/self/mountinfo";
 const MOUNT_NOTES: &str = "/run/mount/utab";
 const MOUNT_PLANS: &str = "/etc/fstab";
 const NO_TRASH: &[u8] = b"x-gvfs-notrash";
+const WATCHER_THREAD_NAME: &str = "tally-mount-watch";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+struct NoTrashState {
+    utab_stamp: Option<FileStamp>,
+    utab_points: HashSet<PathBuf>,
+    fstab_stamp: Option<FileStamp>,
+    fstab_points: HashSet<PathBuf>,
+    combined: Arc<HashSet<PathBuf>>,
+}
+
+impl Default for NoTrashState {
+    fn default() -> Self {
+        Self {
+            utab_stamp: None,
+            utab_points: HashSet::new(),
+            fstab_stamp: None,
+            fstab_points: HashSet::new(),
+            combined: Arc::new(HashSet::new()),
+        }
+    }
+}
+
+struct NoTrashCache {
+    utab_path: PathBuf,
+    fstab_path: PathBuf,
+    state: RwLock<NoTrashState>,
+}
+
+impl NoTrashCache {
+    fn new(utab_path: PathBuf, fstab_path: PathBuf) -> Self {
+        Self {
+            utab_path,
+            fstab_path,
+            state: RwLock::new(NoTrashState::default()),
+        }
+    }
+
+    fn points(&self) -> Arc<HashSet<PathBuf>> {
+        let utab_stamp = FileStamp::of(&self.utab_path);
+        let fstab_stamp = FileStamp::of(&self.fstab_path);
+        {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if state.utab_stamp == utab_stamp && state.fstab_stamp == fstab_stamp {
+                return state.combined.clone();
+            }
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        if state.utab_stamp != utab_stamp {
+            state.utab_points = if utab_stamp.is_some() {
+                let bytes = std::fs::read(&self.utab_path).unwrap_or_default();
+                lines(&bytes).filter_map(noted_no_trash).collect()
+            } else {
+                HashSet::new()
+            };
+            state.utab_stamp = utab_stamp;
+            changed = true;
+        }
+        if state.fstab_stamp != fstab_stamp {
+            state.fstab_points = if fstab_stamp.is_some() {
+                let bytes = std::fs::read(&self.fstab_path).unwrap_or_default();
+                lines(&bytes).filter_map(planned_no_trash).collect()
+            } else {
+                HashSet::new()
+            };
+            state.fstab_stamp = fstab_stamp;
+            changed = true;
+        }
+        if changed {
+            let mut combined =
+                HashSet::with_capacity(state.utab_points.len() + state.fstab_points.len());
+            combined.extend(state.utab_points.iter().cloned());
+            combined.extend(state.fstab_points.iter().cloned());
+            state.combined = Arc::new(combined);
+        }
+        state.combined.clone()
+    }
+}
+
+struct MountCache {
+    path: PathBuf,
+    generation: AtomicU64,
+    watching: AtomicBool,
+    entry: RwLock<Option<(u64, Arc<MountTable>)>>,
+}
+
+impl MountCache {
+    fn start(path: PathBuf) -> Arc<Self> {
+        let cache = Arc::new(Self {
+            path,
+            generation: AtomicU64::new(0),
+            watching: AtomicBool::new(false),
+            entry: RwLock::new(None),
+        });
+        let Ok(file) = std::fs::File::open(&cache.path) else {
+            return cache;
+        };
+        let weak = Arc::downgrade(&cache);
+        let spawned = std::thread::Builder::new()
+            .name(WATCHER_THREAD_NAME.into())
+            .spawn(move || {
+                while let Some(cache) = weak.upgrade() {
+                    let mut watched = [PollFd::new(&file, PollFlags::PRI)];
+                    match poll(&mut watched, None) {
+                        Ok(_) => {
+                            let revents = watched[0].revents();
+                            if revents.contains(PollFlags::NVAL) || revents.is_empty() {
+                                cache.watching.store(false, AtomicOrdering::Release);
+                                break;
+                            }
+                            if revents.intersects(PollFlags::PRI | PollFlags::ERR) {
+                                cache.generation.fetch_add(1, AtomicOrdering::Release);
+                            }
+                        }
+                        Err(rustix::io::Errno::INTR) => {}
+                        Err(_) => {
+                            cache.watching.store(false, AtomicOrdering::Release);
+                            break;
+                        }
+                    }
+                }
+            });
+        if spawned.is_ok() {
+            cache.watching.store(true, AtomicOrdering::Release);
+        }
+        cache
+    }
+
+    fn get(&self) -> std::io::Result<Arc<MountTable>> {
+        if !self.watching.load(AtomicOrdering::Acquire) {
+            return MountTable::read_path(&self.path).map(Arc::new);
+        }
+        let current_gen = self.generation.load(AtomicOrdering::Acquire);
+        {
+            let guard = self.entry.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_gen, table)) = guard.as_ref()
+                && *cached_gen == current_gen
+            {
+                return Ok(table.clone());
+            }
+        }
+        let table = Arc::new(MountTable::read_path(&self.path)?);
+        let mut guard = self.entry.write().unwrap_or_else(|e| e.into_inner());
+        if self.generation.load(AtomicOrdering::Acquire) == current_gen {
+            *guard = Some((current_gen, table.clone()));
+        }
+        Ok(table)
+    }
+}
+
+fn global_cache() -> &'static Arc<MountCache> {
+    static CACHE: OnceLock<Arc<MountCache>> = OnceLock::new();
+    CACHE.get_or_init(|| MountCache::start(PathBuf::from(MOUNTINFO)))
+}
+
+pub(crate) fn no_trash_points() -> Arc<HashSet<PathBuf>> {
+    static OVERLAY: OnceLock<NoTrashCache> = OnceLock::new();
+    OVERLAY
+        .get_or_init(|| NoTrashCache::new(PathBuf::from(MOUNT_NOTES), PathBuf::from(MOUNT_PLANS)))
+        .points()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MountRecord {
@@ -52,14 +239,35 @@ pub(crate) struct MountTable {
 }
 
 impl MountTable {
+    pub fn cached() -> std::io::Result<Arc<Self>> {
+        global_cache().get()
+    }
+
     pub fn read() -> std::io::Result<Self> {
-        let mut table = Self::parse(&std::fs::read(MOUNTINFO)?);
-        let noted = std::fs::read(MOUNT_NOTES).unwrap_or_default();
-        let planned = std::fs::read(MOUNT_PLANS).unwrap_or_default();
-        table.keep_trash_off(&noted, &planned);
+        let mut table = Self::read_mountinfo()?;
+        let points = no_trash_points();
+        for record in &mut table.records {
+            record.trash_off |= points.contains(&record.mountpoint);
+        }
         Ok(table)
     }
 
+    pub fn read_mountinfo() -> std::io::Result<Self> {
+        Self::read_path(Path::new(MOUNTINFO))
+    }
+
+    fn read_path(path: &Path) -> std::io::Result<Self> {
+        Ok(Self::parse(&std::fs::read(path)?))
+    }
+
+    pub fn trash_disabled_at(&self, path: &Path) -> bool {
+        let Some(record) = self.holding(path) else {
+            return false;
+        };
+        record.trash_off || no_trash_points().contains(&record.mountpoint)
+    }
+
+    #[cfg(test)]
     pub fn keep_trash_off(&mut self, noted: &[u8], planned: &[u8]) {
         let points: HashSet<PathBuf> = lines(noted)
             .filter_map(noted_no_trash)
@@ -411,5 +619,97 @@ mod tests {
         .failure_dir("none")
         .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
         .check();
+    }
+
+    #[test]
+    fn mount_cache_falls_back_to_direct_read_when_watcher_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mountinfo");
+        let cache = MountCache::start(path.clone());
+        assert!(!cache.watching.load(AtomicOrdering::Acquire));
+        assert!(cache.get().is_err());
+        std::fs::write(&path, SAMPLE).unwrap();
+        let table = cache.get().unwrap();
+        assert_eq!(table.records().len(), 5);
+        std::fs::write(&path, &SAMPLE[..0]).unwrap();
+        assert!(cache.get().unwrap().records().is_empty());
+    }
+
+    #[test]
+    fn mount_cache_refreshes_when_generation_advances() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mountinfo");
+        std::fs::write(&path, SAMPLE).unwrap();
+        let cache = MountCache {
+            path: path.clone(),
+            generation: AtomicU64::new(0),
+            watching: AtomicBool::new(true),
+            entry: RwLock::new(None),
+        };
+        let first = cache.get().unwrap();
+        assert_eq!(first.records().len(), 5);
+        std::fs::write(&path, b"50 1 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+        assert!(Arc::ptr_eq(&first, &cache.get().unwrap()));
+        cache.generation.fetch_add(1, AtomicOrdering::Release);
+        let refreshed = cache.get().unwrap();
+        assert_eq!(refreshed.records().len(), 1);
+        assert_eq!(refreshed.records()[0].id, 50);
+    }
+
+    #[test]
+    fn no_trash_cache_tracks_updates_comments_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let utab = dir.path().join("utab");
+        let fstab = dir.path().join("fstab");
+        let cache = NoTrashCache::new(utab.clone(), fstab.clone());
+        assert!(cache.points().is_empty());
+
+        std::fs::write(
+            &utab,
+            b"SRC=/dev/sdb1 TARGET=/media/usb ROOT=/ OPTS=x-gvfs-notrash\n",
+        )
+        .unwrap();
+        let points = cache.points();
+        assert!(points.contains(Path::new("/media/usb")));
+        assert!(!points.contains(Path::new("/media/card")));
+
+        std::fs::write(
+            &fstab,
+            b"#UUID=1 /media/ignored ext4 x-gvfs-notrash 0 0\n\
+              UUID=2 /media/my\\040card exfat defaults,x-gvfs-notrash 0 0\n",
+        )
+        .unwrap();
+        let updated = cache.points();
+        assert!(updated.contains(Path::new("/media/usb")));
+        assert!(updated.contains(Path::new("/media/my card")));
+        assert!(!updated.contains(Path::new("/media/ignored")));
+
+        std::fs::remove_file(&utab).unwrap();
+        let after_remove = cache.points();
+        assert!(!after_remove.contains(Path::new("/media/usb")));
+        assert!(after_remove.contains(Path::new("/media/my card")));
+    }
+
+    #[test]
+    fn concurrent_cached_is_local_calls_stay_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().to_path_buf();
+        let missing = dir.path().join("does-not-exist");
+        let expected = super::super::is_local(&target);
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let target = target.clone();
+                let missing = missing.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..250 {
+                        assert_eq!(super::super::is_local(&target), expected);
+                        assert!(!super::super::is_local(&missing));
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 }

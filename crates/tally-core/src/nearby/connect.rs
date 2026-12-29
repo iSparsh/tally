@@ -9,11 +9,16 @@ use std::time::{Duration, Instant};
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, percent_encode};
 use ring::digest::{SHA256, digest};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use crate::nearby::clean_display_text;
 use crate::xdg::which;
 
-const MOUNT_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
+const MOUNT_POLL_START: Duration = Duration::from_millis(1);
+const MOUNT_POLL_MAX: Duration = Duration::from_millis(25);
+const UNMOUNT_POLL_START: Duration = Duration::from_millis(1);
+const UNMOUNT_POLL_MAX: Duration = Duration::from_millis(25);
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_SLUG_LEN: usize = 48;
 const TALLY_MOUNTS_SUBDIR: &str = "tally/mounts";
@@ -779,11 +784,14 @@ pub fn finish_unmount_running(
     match unmount_fn(mountpoint) {
         Ok(()) => {
             let deadline = Instant::now() + Duration::from_secs(3);
+            let mut backoff = UNMOUNT_POLL_START;
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
                     Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(50));
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        std::thread::sleep(backoff.min(remaining));
+                        backoff = (backoff * 2).min(UNMOUNT_POLL_MAX);
                     }
                     _ => {
                         let _ = child.kill();
@@ -840,7 +848,9 @@ fn wait_for_mount(
     mount_check: MountCheckFn,
     cancel: &AtomicBool,
 ) -> Result<RunningMount, String> {
+    let mut mount_file = fs::File::open(MOUNTINFO_PATH).ok();
     let deadline = Instant::now() + MOUNT_TIMEOUT;
+    let mut backoff = MOUNT_POLL_START;
     while Instant::now() < deadline {
         if cancel.load(Ordering::Acquire) {
             let _ = child.kill();
@@ -865,7 +875,45 @@ fn wait_for_mount(
                     stderr
                 });
             }
-            Ok(None) => std::thread::sleep(MOUNT_POLL_INTERVAL),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let wait = backoff.min(remaining);
+                if wait.is_zero() {
+                    break;
+                }
+                let mut reset_backoff = false;
+                let mut waited = false;
+                if let Some(file) = mount_file.as_ref() {
+                    let mut watched = [PollFd::new(file, PollFlags::PRI)];
+                    match poll(&mut watched, Timespec::try_from(wait).ok().as_ref()) {
+                        Ok(_) => {
+                            let revents = watched[0].revents();
+                            if revents.contains(PollFlags::NVAL) {
+                                mount_file = None;
+                            } else {
+                                waited = true;
+                                if revents.intersects(PollFlags::PRI | PollFlags::ERR) {
+                                    reset_backoff = true;
+                                }
+                            }
+                        }
+                        Err(rustix::io::Errno::INTR) => {
+                            waited = true;
+                        }
+                        Err(_) => {
+                            mount_file = None;
+                        }
+                    }
+                }
+                if !waited {
+                    std::thread::sleep(wait);
+                }
+                backoff = if reset_backoff {
+                    MOUNT_POLL_START
+                } else {
+                    (backoff * 2).min(MOUNT_POLL_MAX)
+                };
+            }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -885,13 +933,7 @@ fn default_unmount_fuse(path: &Path) -> Result<(), String> {
 }
 
 fn is_mountpoint_in_proc(mountpoint: &Path) -> bool {
-    let Ok(snapshot) = crate::mounts::MountSnapshot::read() else {
-        return false;
-    };
-    snapshot
-        .network_mounts()
-        .iter()
-        .any(|m| m.mountpoint == mountpoint)
+    crate::mounts::has_network_mount_fresh(mountpoint)
 }
 
 pub fn slug_for_key(prefix: &str, raw: &str, unique_key: &str) -> String {
@@ -1188,5 +1230,86 @@ mod tests {
                 .is_none()
         );
         drop(mgr);
+    }
+
+    #[test]
+    fn wait_for_mount_handles_fast_failure_cancel_and_backoff_unmount() {
+        fn ready_when_marker_exists(path: &Path) -> bool {
+            path.join(".mounted").exists()
+        }
+        fn never_ready(_path: &Path) -> bool {
+            false
+        }
+        fn fake_unmount(path: &Path) -> Result<(), String> {
+            let _ = fs::remove_file(path.join(".mounted"));
+            Ok(())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mounts_root = dir.path().join("mounts");
+        let failing = dir.path().join("fail-5ms");
+        write_exec(
+            &failing,
+            "#!/bin/sh\nsleep 0.005\necho 'permission denied' >&2\nexit 2\n",
+        );
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let err = start_rclone_mount(
+            &mounts_root,
+            "failfast",
+            "FailFast",
+            &failing,
+            None,
+            never_ready,
+            &cancel,
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(err.contains("permission denied"), "{err}");
+        assert!(elapsed < Duration::from_millis(120), "{elapsed:?}");
+
+        let slow = dir.path().join("slow");
+        write_exec(&slow, "#!/bin/sh\nexec sleep 5\n");
+        let cancel_slow = Arc::new(AtomicBool::new(false));
+        let trigger = cancel_slow.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            trigger.store(true, Ordering::Release);
+        });
+        let err = start_rclone_mount(
+            &mounts_root,
+            "slowcancel",
+            "SlowCancel",
+            &slow,
+            None,
+            never_ready,
+            &cancel_slow,
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+        let expected_slug = slug_for_key("cloud", "slowcancel", "slowcancel");
+        assert!(!mounts_root.join(expected_slug).exists());
+
+        let exits_after_unmount = dir.path().join("exit-after-unmount");
+        write_exec(
+            &exits_after_unmount,
+            "#!/bin/sh\nfor mp; do :; done\nmkdir -p \"$mp\"\ntouch \"$mp/.mounted\"\nwhile [ -f \"$mp/.mounted\" ]; do sleep 0.005; done\n",
+        );
+        let running = start_rclone_mount(
+            &mounts_root,
+            "backoff",
+            "Backoff",
+            &exits_after_unmount,
+            None,
+            ready_when_marker_exists,
+            &cancel,
+        )
+        .unwrap();
+        let mp = running.record.mountpoint.clone();
+        let start = Instant::now();
+        finish_unmount_running(&mp, running, fake_unmount).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(45));
+        assert!(!mp.exists());
     }
 }

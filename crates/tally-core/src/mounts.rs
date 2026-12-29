@@ -12,7 +12,7 @@ use crate::bus::{self, Object, Options};
 mod mountinfo;
 mod safety;
 
-pub(crate) use mountinfo::{MountRecord, MountTable};
+pub(crate) use mountinfo::{MountRecord, MountTable, no_trash_points};
 pub use safety::{
     Busy, BusyRoot, Holder, HolderReport, Reason, Removal, RemovalPlan, RootKind, holders, plan,
 };
@@ -172,15 +172,22 @@ impl MountSnapshot {
 }
 
 pub fn network_folders_below(root: &Path) -> Vec<PathBuf> {
-    let Ok(snapshot) = MountSnapshot::read() else {
+    let Ok(table) = MountTable::cached() else {
         return Vec::new();
     };
-    snapshot
-        .network_mounts()
+    extract_network_mounts(table.records())
         .into_iter()
         .map(|mount| mount.mountpoint)
         .filter(|point| point != root && point.starts_with(root))
         .collect()
+}
+
+pub(crate) fn has_network_mount_fresh(mountpoint: &Path) -> bool {
+    MountTable::read_mountinfo().is_ok_and(|table| {
+        extract_network_mounts(table.records())
+            .iter()
+            .any(|mount| mount.mountpoint == mountpoint)
+    })
 }
 
 fn extract_network_mounts(records: &[MountRecord]) -> Vec<NetworkMount> {
@@ -401,7 +408,10 @@ fn volume(
         .or_else(|| property::<String>(block, "IdLabel").filter(|v| !v.is_empty()))
         .or_else(|| mountpoint.as_ref().map(|p| p.display().to_string()))
         .unwrap_or_else(|| device.display().to_string());
-    let (used, free) = mountpoint.as_deref().map(capacity).unwrap_or_default();
+    let (used, free, stat_read_only) = mountpoint
+        .as_deref()
+        .map(mount_stat)
+        .unwrap_or((None, None, false));
     let protected = property::<bool>(physical_block, "HintSystem").unwrap_or(false)
         || property::<bool>(block, "HintSystem").unwrap_or(false)
         || mounts.iter().any(|p| protected_mount(p));
@@ -416,8 +426,7 @@ fn volume(
         ejectable: removable && (capability("Ejectable") || capability("CanPowerOff")),
         protected,
         writable: mountpoint.as_deref().is_some_and(writable),
-        read_only: property::<bool>(block, "ReadOnly")?
-            || mountpoint.as_deref().is_some_and(read_only_mount),
+        read_only: property::<bool>(block, "ReadOnly")? || stat_read_only,
         mounted_record: mountpoint
             .as_deref()
             .and_then(|path| table.unique_at(path))
@@ -688,6 +697,21 @@ fn protected_mount(path: &Path) -> bool {
     path == Path::new("/") || first_component(path).is_some_and(|c| PROTECTED_ROOTS.contains(&c))
 }
 
+fn mount_stat(path: &Path) -> (Option<u64>, Option<u64>, bool) {
+    let Ok(stat) = rustix::fs::statvfs(path) else {
+        return (None, None, false);
+    };
+    let used = stat
+        .f_blocks
+        .saturating_sub(stat.f_bfree)
+        .saturating_mul(stat.f_frsize);
+    (
+        Some(used),
+        Some(stat.f_bavail.saturating_mul(stat.f_frsize)),
+        stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY),
+    )
+}
+
 fn read_only_mount(path: &Path) -> bool {
     rustix::fs::statvfs(path)
         .is_ok_and(|s| s.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
@@ -698,17 +722,8 @@ pub fn writable(path: &Path) -> bool {
 }
 
 pub fn capacity(path: &Path) -> (Option<u64>, Option<u64>) {
-    let Ok(stat) = rustix::fs::statvfs(path) else {
-        return (None, None);
-    };
-    let used = stat
-        .f_blocks
-        .saturating_sub(stat.f_bfree)
-        .saturating_mul(stat.f_frsize);
-    (
-        Some(used),
-        Some(stat.f_bavail.saturating_mul(stat.f_frsize)),
-    )
+    let (used, free, _) = mount_stat(path);
+    (used, free)
 }
 
 fn resolve(bus: &DBusConnection, device: &Path) -> Result<String> {
@@ -899,7 +914,7 @@ pub fn is_local(path: &Path) -> bool {
     let Ok(canonical) = path.canonicalize() else {
         return false;
     };
-    MountTable::read()
+    MountTable::cached()
         .is_ok_and(|table| table.holding(&canonical).is_some_and(MountRecord::is_local))
 }
 
@@ -908,7 +923,7 @@ pub fn takes_changes(folder: &Path) -> bool {
 }
 
 pub(crate) fn takes_windows_names_only(folder: &Path) -> bool {
-    let (Ok(folder), Ok(table)) = (folder.canonicalize(), MountTable::read()) else {
+    let (Ok(folder), Ok(table)) = (folder.canonicalize(), MountTable::cached()) else {
         return false;
     };
     table
@@ -917,7 +932,7 @@ pub(crate) fn takes_windows_names_only(folder: &Path) -> bool {
 }
 
 pub(crate) fn trash_disabled(path: &Path) -> bool {
-    MountTable::read().is_ok_and(|table| table.holding(path).is_some_and(|mount| mount.trash_off))
+    MountTable::cached().is_ok_and(|table| table.trash_disabled_at(path))
 }
 
 #[cfg(test)]
@@ -1189,5 +1204,15 @@ mod visibility_tests {
             .unwrap()
             .insert("HintIgnore".into(), true.to_variant());
         assert!(volume(&objects, &interfaces, &names, &Default::default()).is_none());
+    }
+
+    #[test]
+    fn mount_stat_matches_capacity_and_has_network_mount_fresh_ignores_local_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let (used, free, ro) = mount_stat(dir.path());
+        assert_eq!((used, free), capacity(dir.path()));
+        assert_eq!(ro, read_only_mount(dir.path()));
+        assert!(!has_network_mount_fresh(dir.path()));
+        assert!(network_folders_below(dir.path()).is_empty());
     }
 }
