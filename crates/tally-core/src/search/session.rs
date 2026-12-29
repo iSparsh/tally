@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::index::{Index, Patch, Scratch};
+use super::index::{Index, Patch, Scratch, Siblings};
 use super::matcher::{Matcher, WORD};
 use super::mounts::MountGuard;
 use super::priors::Priors;
@@ -542,6 +542,9 @@ impl SearchSession {
                 changed = true;
             }
         }
+        if changed {
+            index.restore_postings();
+        }
         self.indexed_count.store(index.len(), Ordering::Release);
         drop(index);
         if changed {
@@ -812,7 +815,7 @@ impl SearchSession {
 
 fn filter_only_hits(filters: &QueryFilters, index: &Index) -> Vec<(i32, u32)> {
     let needs_path = filters.needs_path();
-    let mut scratch = Scratch::default();
+    let mut siblings = Siblings::default();
     let mut out = Vec::new();
     for (row_idx, row) in index.rows.iter().enumerate() {
         let is_dir = row.flags().is_dir();
@@ -821,7 +824,7 @@ fn filter_only_hits(filters: &QueryFilters, index: &Index) -> Vec<(i32, u32)> {
             continue;
         }
         if needs_path {
-            let rel = index.raw_into(row_idx, &mut scratch);
+            let rel = index.sibling_raw(row_idx, &mut siblings);
             if !filters.matches_excluded_path(rel) {
                 continue;
             }
@@ -833,7 +836,7 @@ fn filter_only_hits(filters: &QueryFilters, index: &Index) -> Vec<(i32, u32)> {
 
 fn retain_filtered(filters: &QueryFilters, index: &Index, hits: &mut Vec<(i32, u32)>) {
     let needs_path = filters.needs_path();
-    let mut scratch = Scratch::default();
+    let mut siblings = Siblings::default();
     hits.retain(|&(_, row_id)| {
         let row_idx = row_id as usize;
         let row = &index.rows[row_idx];
@@ -843,7 +846,7 @@ fn retain_filtered(filters: &QueryFilters, index: &Index, hits: &mut Vec<(i32, u
             return false;
         }
         if needs_path {
-            let rel = index.raw_into(row_idx, &mut scratch);
+            let rel = index.sibling_raw(row_idx, &mut siblings);
             if !filters.matches_excluded_path(rel) {
                 return false;
             }

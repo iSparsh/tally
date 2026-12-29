@@ -349,14 +349,7 @@ pub fn fuzzy_score(name: &str, query: &str) -> Option<u32> {
 }
 
 pub fn sort_hits(entries: &mut [Entry]) {
-    entries.sort_by(|a, b| {
-        let score = b.score().cmp(&a.score());
-        if score == std::cmp::Ordering::Equal {
-            crate::entry::natural_cmp(&a.name, &b.name)
-        } else {
-            score
-        }
-    });
+    crate::order::sort_scored(entries);
 }
 
 #[cfg(test)]
@@ -1048,6 +1041,143 @@ mod tests {
             session.wait_walk();
             assert!(!session.outdated(Instant::now()));
             assert_eq!(session.outdated(later), !watched);
+        }
+    }
+
+    #[test]
+    fn hits_sort_by_score_then_name_and_keep_ties_in_place() {
+        const NAMES: [&str; 12] = [
+            "a10", "a9", "A9", "a09", "é.txt", "É.txt", "a.TXT", "a.txt", "", "a\0", "1.5", "1.50",
+        ];
+        for count in [0, 1, 500, crate::listing::PARALLEL_FROM + 100] {
+            let mut entries: Vec<Entry> = (0..count)
+                .map(|i| {
+                    let name = NAMES[(i * 7 + i / 13) % NAMES.len()];
+                    let entry = Entry::from_path(format!("/{i}/{name}"), false);
+                    entry.set_score((i % 3) as u32);
+                    entry
+                })
+                .collect();
+            let mut wanted = entries.clone();
+            wanted.sort_by(|a, b| {
+                b.score()
+                    .cmp(&a.score())
+                    .then_with(|| crate::entry::natural_cmp(&a.name, &b.name))
+            });
+            sort_hits(&mut entries);
+            let paths = |entries: &[Entry]| entries.iter().map(Entry::path).collect::<Vec<_>>();
+            assert_eq!(paths(&entries), paths(&wanted), "{count}");
+        }
+    }
+
+    fn found_paths(session: &mut SearchSession, query: &str) -> Vec<Vec<u8>> {
+        let root = session.scope().to_path_buf();
+        let answer = session.query(query, 10_000, &root, None);
+        let mut paths: Vec<_> = answer.hits.into_iter().map(|hit| hit.rel_path).collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn excluded_words_hide_paths_in_any_case_and_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "keep.md",
+            "TeSt.md",
+            "a/keep.md",
+            "a/my-test.md",
+            "a/TEST/keep.md",
+            "a/tes/t.md",
+            "b/keep.md",
+            "b/tes",
+            "été/keep.md",
+            "b/TÉST.md",
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let mut session = SearchSession::open(dir.path().to_path_buf(), false, false).unwrap();
+        session.wait_walk();
+        let files = |session: &mut SearchSession, query: &str| {
+            found_paths(session, query)
+                .into_iter()
+                .map(|path| String::from_utf8(path).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            files(&mut session, "file: !test"),
+            [
+                "a/keep.md",
+                "a/tes/t.md",
+                "b/TÉST.md",
+                "b/keep.md",
+                "b/tes",
+                "keep.md",
+                "été/keep.md",
+            ]
+        );
+        assert_eq!(
+            files(&mut session, "file: !TEST !tés !été !a/t"),
+            ["a/keep.md", "b/keep.md", "b/tes", "keep.md"]
+        );
+        assert_eq!(
+            files(&mut session, "keep !a/te"),
+            ["a/keep.md", "b/keep.md", "keep.md", "été/keep.md"]
+        );
+    }
+
+    #[test]
+    fn a_batch_of_changed_folders_searches_like_a_fresh_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for folder in 0..30 {
+            let folder = root.join(format!("folder{folder}"));
+            std::fs::create_dir_all(folder.join("inner")).unwrap();
+            for file in 0..100 {
+                std::fs::write(folder.join(format!("file{file}")), "").unwrap();
+            }
+            std::fs::write(folder.join("inner/deep"), "").unwrap();
+        }
+        let mut session = SearchSession::open(root.to_path_buf(), false, false).unwrap();
+        session.wait_walk();
+        std::fs::remove_dir_all(root.join("folder1")).unwrap();
+        std::fs::rename(root.join("folder2"), root.join("renamed")).unwrap();
+        std::fs::remove_dir_all(root.join("folder3/inner")).unwrap();
+        std::fs::remove_file(root.join("folder4/file7")).unwrap();
+        std::fs::write(root.join("folder5/arrival"), "").unwrap();
+        std::fs::create_dir(root.join("folder6/fresh")).unwrap();
+        std::fs::write(root.join("folder6/fresh/arrival"), "").unwrap();
+        session.patch_paths(
+            &[
+                "folder1",
+                "folder1/file0",
+                "folder2",
+                "renamed",
+                "folder3/inner",
+                "folder3/inner/deep",
+                "folder4/file7",
+                "folder5/arrival",
+                "folder6/fresh",
+                "missing/never",
+            ]
+            .map(|path| root.join(path)),
+        );
+        let mut fresh = SearchSession::open(root.to_path_buf(), false, false).unwrap();
+        fresh.wait_walk();
+        assert_eq!(session.indexed_len(), fresh.indexed_len());
+        for query in [
+            "arrival",
+            "arival",
+            "deep",
+            "file7",
+            "renamed",
+            "folder1",
+            "dir:",
+            "file: !folder !inner",
+        ] {
+            let expected = found_paths(&mut fresh, query);
+            assert_eq!(found_paths(&mut session, query), expected, "{query}");
         }
     }
 }
