@@ -319,6 +319,7 @@ pub(crate) type About<'a> = &'a dyn Fn(&TrashItem) -> io::Result<()>;
 pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
     let mut report = ctx.report_so_far("Move to Trash");
     let total = report.items + paths.len() as u64;
+    let mut batch = TrashBatchCache::new();
     for path in paths {
         if !ctx.wait_here() {
             ctx.halt(&mut report);
@@ -349,7 +350,7 @@ pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
         };
         let about =
             |item: &TrashItem| ctx.expect(path, (Some(path), &item.trashed_path), part(item));
-        match trash_noted(path, &about) {
+        match trash_noted_cached(path, &mut batch, &about) {
             Ok(item) => report.absorb(part(&item)),
             Err(e) => {
                 if e.is::<NoTrash>() {
@@ -454,6 +455,115 @@ fn prepare(root: &Path) -> Result<()> {
     Ok(())
 }
 
+struct PreparedRoot {
+    root: PathBuf,
+    volume_top: Option<PathBuf>,
+    volume_device: Option<u64>,
+}
+
+impl PreparedRoot {
+    fn from_root(root: PathBuf) -> Self {
+        let volume_top = volume_root(&root).map(Path::to_owned);
+        let volume_device = volume_top
+            .as_ref()
+            .and_then(|_| root.metadata().ok().map(|m| m.dev()));
+        Self {
+            root,
+            volume_top,
+            volume_device,
+        }
+    }
+}
+
+enum CachedTrashRoot {
+    Ready(PreparedRoot),
+    NoTrash(String),
+}
+
+struct TrashBatchCache {
+    roots: HashMap<PathBuf, CachedTrashRoot>,
+    home: PathBuf,
+    home_dev: Option<u64>,
+    uid: u32,
+}
+
+impl TrashBatchCache {
+    fn new() -> Self {
+        let home = home_trash();
+        let home_dev = home
+            .ancestors()
+            .find(|p| p.exists())
+            .and_then(|p| p.metadata().ok())
+            .map(|m| m.dev());
+        Self {
+            roots: HashMap::new(),
+            home,
+            home_dev,
+            uid: rustix::process::getuid().as_raw(),
+        }
+    }
+
+    fn prepare_for(&mut self, topdir: &Path) -> Result<&PreparedRoot> {
+        if !self.roots.contains_key(topdir) {
+            let entry =
+                match ensure_trash_root_with_home(topdir, &self.home, self.home_dev, self.uid) {
+                    Ok((root, already_prepared)) => {
+                        let ready = if already_prepared {
+                            Ok(())
+                        } else {
+                            prepare(&root)
+                        };
+                        match ready {
+                            Ok(()) => CachedTrashRoot::Ready(PreparedRoot::from_root(root)),
+                            Err(error) => {
+                                if volume_root(&root).is_some() && no_trash(&error) {
+                                    CachedTrashRoot::NoTrash(format!(
+                                        "There is no Trash on this drive: {error}"
+                                    ))
+                                } else {
+                                    return Err(error);
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if error.is::<NoTrash>() {
+                            CachedTrashRoot::NoTrash(error.to_string())
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                };
+            self.roots.insert(topdir.to_owned(), entry);
+        }
+        match self.roots.get(topdir) {
+            Some(CachedTrashRoot::Ready(prepared)) => Ok(prepared),
+            Some(CachedTrashRoot::NoTrash(message)) => Err(NoTrash(message.clone()).into()),
+            None => bail!("missing Trash cache entry"),
+        }
+    }
+}
+
+fn trash_noted_cached(path: &Path, batch: &mut TrashBatchCache, about: About) -> Result<TrashItem> {
+    let parent = path
+        .parent()
+        .context("cannot trash a filesystem root")?
+        .canonicalize()?;
+    let path = parent.join(path.file_name().context("invalid file name")?);
+    anyhow::ensure!(
+        !crate::remote::is_gvfs(&path),
+        "this network location needs desktop Trash support"
+    );
+    let meta = path.symlink_metadata()?;
+    let topdir = topdir_for_with_dev(&path, meta.dev());
+    let prepared = batch.prepare_for(&topdir)?;
+    anyhow::ensure!(
+        !path.starts_with(&prepared.root),
+        "this item is already in Trash"
+    );
+    trash_into_prepared(&path, &meta, prepared, None, about)
+}
+
 pub fn trash_one_at(path: &Path, root: &Path) -> Result<TrashItem> {
     trash_into(path, root, &|_| Ok(()))
 }
@@ -482,12 +592,30 @@ fn trash_into_slot(
         }
         return Err(error);
     }
+    let prepared = PreparedRoot::from_root(root.to_owned());
+    trash_into_prepared(&path, &meta, &prepared, preferred, about)
+}
+
+fn trash_into_prepared(
+    path: &Path,
+    meta: &fs::Metadata,
+    prepared: &PreparedRoot,
+    preferred: Option<(&Path, &Path)>,
+    about: About,
+) -> Result<TrashItem> {
+    let root = prepared.root.as_path();
+    if root.starts_with(path) {
+        bail!("cannot move a folder into itself");
+    }
+    if meta.is_dir() {
+        crate::mounts::check_unmounted(path)?;
+    }
     let files = root.join(FILES_DIR);
     let info = root.join(INFO_DIR);
     let base = path.file_name().context("path has no file name")?;
-    let relative = match volume_root(root) {
+    let relative = match prepared.volume_top.as_deref() {
         Some(top) => path.strip_prefix(top)?,
-        None => &path,
+        None => path,
     };
     let encoded = percent_encode(relative.as_os_str().as_bytes(), PATH_ENCODE);
     let stamp = Local::now().format("%Y-%m-%dT%H:%M:%S");
@@ -517,12 +645,12 @@ fn trash_into_slot(
         let item = TrashItem {
             trashed_path: trashed_path.clone(),
             info_path: info_path.clone(),
-            original_path: path.clone(),
+            original_path: path.to_owned(),
             deleted_at: Some(SystemTime::now()),
             is_dir: meta.is_dir(),
             size: meta.len(),
-            volume_device: volume_root(root).and_then(|_| root.metadata().ok().map(|m| m.dev())),
-            receipt: Some(CopyRecord::before(&path, &trashed_path)),
+            volume_device: prepared.volume_device,
+            receipt: Some(CopyRecord::before(path, &trashed_path)),
         };
         about(&item)?;
         let mut file = match create_new_private(&info_path) {
@@ -532,7 +660,7 @@ fn trash_into_slot(
         };
         if let Err(e) = file
             .write_all(body.as_bytes())
-            .and_then(|_| rename_new(&path, &trashed_path))
+            .and_then(|_| rename_new(path, &trashed_path))
         {
             let _ = fs::remove_file(&info_path);
             if e.kind() == io::ErrorKind::AlreadyExists {
@@ -1554,35 +1682,51 @@ fn forget_directory_size(root: &Path, name: &OsStr) {
 }
 
 pub fn ensure_trash_root(topdir: &Path) -> Result<PathBuf> {
+    let home = home_trash();
+    let home_dev = home
+        .ancestors()
+        .find(|p| p.exists())
+        .context("missing data folder")?
+        .metadata()?
+        .dev();
+    let uid = rustix::process::getuid().as_raw();
+    ensure_trash_root_with_home(topdir, &home, Some(home_dev), uid).map(|(root, _)| root)
+}
+
+fn ensure_trash_root_with_home(
+    topdir: &Path,
+    home: &Path,
+    home_dev: Option<u64>,
+    uid: u32,
+) -> Result<(PathBuf, bool)> {
     if crate::mounts::trash_disabled(topdir) {
         return Err(NoTrash("Trash is turned off for this location".into()).into());
     }
-    let home = home_trash();
-    let existing = home
-        .ancestors()
-        .find(|p| p.exists())
-        .context("missing data folder")?;
-    if topdir.metadata()?.dev() == existing.metadata()?.dev() {
-        return Ok(home);
+    let home_dev = home_dev.context("missing data folder")?;
+    if topdir.metadata()?.dev() == home_dev {
+        return Ok((home.to_owned(), false));
     }
-    let uid = rustix::process::getuid().as_raw();
     let shared = topdir.join(".Trash");
     if sticky_real_dir(&shared) {
         let candidate = shared.join(uid.to_string());
         if prepare(&candidate).is_ok() {
-            return Ok(candidate);
+            return Ok((candidate, true));
         }
     }
-    Ok(topdir.join(format!(".Trash-{uid}")))
+    Ok((topdir.join(format!(".Trash-{uid}")), false))
 }
 
 pub fn topdir_for(path: &Path) -> PathBuf {
     let Some(meta) = path.symlink_metadata().ok() else {
         return PathBuf::from("/");
     };
+    topdir_for_with_dev(path, meta.dev())
+}
+
+fn topdir_for_with_dev(path: &Path, dev: u64) -> PathBuf {
     let mut current = path.parent().unwrap_or(Path::new("/"));
     while let Some(parent) = current.parent() {
-        if !parent.metadata().is_ok_and(|m| m.dev() == meta.dev()) {
+        if !parent.metadata().is_ok_and(|m| m.dev() == dev) {
             break;
         }
         current = parent;
@@ -1591,11 +1735,16 @@ pub fn topdir_for(path: &Path) -> PathBuf {
 }
 
 fn mounted_trash_dirs() -> Vec<PathBuf> {
-    let table = MountTable::read().unwrap_or_default();
+    let Ok(table) = MountTable::cached() else {
+        return Vec::new();
+    };
+    let no_trash = crate::mounts::no_trash_points();
     table
         .records()
         .iter()
-        .filter(|mount| mount.is_local() && !mount.trash_off)
+        .filter(|mount| {
+            mount.is_local() && !mount.trash_off && !no_trash.contains(&mount.mountpoint)
+        })
         .filter(|mount| !crate::remote::is_gvfs(&mount.mountpoint))
         .flat_map(|mount| trash_roots_at(&mount.mountpoint))
         .collect()
@@ -2445,5 +2594,65 @@ mod tests {
         .failure_dir("none")
         .suppress_health_check(tear_pbt::HealthCheck::TooSlow)
         .check();
+    }
+
+    #[test]
+    fn batch_cache_reuses_prepared_root_and_caches_unwritable_volume() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home-trash");
+        let files: Vec<PathBuf> = (0..5)
+            .map(|i| {
+                let path = dir.path().join(format!("item-{i}.txt"));
+                fs::write(&path, format!("data-{i}")).unwrap();
+                path
+            })
+            .collect();
+        let mut batch = TrashBatchCache {
+            roots: HashMap::new(),
+            home: home.clone(),
+            home_dev: dir.path().metadata().ok().map(|m| m.dev()),
+            uid: rustix::process::getuid().as_raw(),
+        };
+        for file in &files {
+            trash_noted_cached(file, &mut batch, &|_| Ok(())).unwrap();
+        }
+        assert_eq!(batch.roots.len(), 1);
+        assert_eq!(names(&home.join(FILES_DIR)).len(), 5);
+        assert_eq!(names(&home.join(INFO_DIR)).len(), 5);
+
+        let locked_vol = dir.path().join("locked-vol");
+        fs::create_dir(&locked_vol).unwrap();
+        let other_home = dir.path().join("other-trash");
+        fs::set_permissions(&locked_vol, fs::Permissions::from_mode(0o555)).unwrap();
+        if dir.path().metadata().unwrap().uid() != 0 {
+            let mut volume_batch = TrashBatchCache {
+                roots: HashMap::new(),
+                home: other_home,
+                home_dev: dir.path().metadata().ok().map(|m| m.dev() + 1),
+                uid: rustix::process::getuid().as_raw(),
+            };
+            let first_err = volume_batch.prepare_for(&locked_vol).err().unwrap();
+            assert!(first_err.is::<NoTrash>(), "{first_err:#}");
+            let second_err = volume_batch.prepare_for(&locked_vol).err().unwrap();
+            assert!(second_err.is::<NoTrash>(), "{second_err:#}");
+        }
+        fs::set_permissions(&locked_vol, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn batch_cache_reports_missing_source_without_masking_as_no_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home-trash");
+        let mut batch = TrashBatchCache {
+            roots: HashMap::new(),
+            home,
+            home_dev: dir.path().metadata().ok().map(|m| m.dev()),
+            uid: rustix::process::getuid().as_raw(),
+        };
+        let missing = dir.path().join("missing.txt");
+        let err = trash_noted_cached(&missing, &mut batch, &|_| Ok(())).unwrap_err();
+        assert!(!err.is::<NoTrash>(), "{err:#}");
     }
 }
