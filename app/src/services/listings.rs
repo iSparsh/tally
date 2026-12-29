@@ -253,6 +253,8 @@ impl Services {
             WRITABLE.learn(path);
             FREE_SPACE.learn(path);
             DEVICE.learn(path);
+        } else if let Some(folder) = request.location.transfer_destination() {
+            WRITABLE.get(&folder);
         }
         if cancel.load(Ordering::Acquire) {
             return;

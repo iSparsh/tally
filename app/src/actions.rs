@@ -590,14 +590,19 @@ pub fn cancel_inline_edit(ui: &mut Ui) {
     ui.inline_edit = None;
 }
 
-pub fn can_write_into(folder: &Path) -> bool {
-    match WRITABLE.get(folder) {
+fn check_destination(folder: &Path) -> Result<(), &'static str> {
+    let writable = match WRITABLE.get(folder) {
         Some(writable) => writable,
-        None if folder.is_absolute() && !tally_core::operations::is_remote(folder) => {
-            WRITABLE.learn(folder)
-        }
-        None => true,
-    }
+        None if folder.is_absolute() && !operations::is_remote(folder) => WRITABLE.learn(folder),
+        None => return Err("Checking folder permissions. Try again in a moment."),
+    };
+    writable
+        .then_some(())
+        .ok_or("You can’t add files to this folder")
+}
+
+pub fn can_write_into(folder: &Path) -> bool {
+    check_destination(folder).is_ok()
 }
 
 pub fn refused_in_archive(ui: &mut Ui) -> bool {
@@ -906,9 +911,7 @@ pub fn move_destination(ui: &Ui) -> Result<PathBuf, &'static str> {
     if moving.is_none_or(|moving| moving.all_in(&dest)) {
         return Err("Open the folder to move to");
     }
-    if !can_write_into(&dest) {
-        return Err("You can’t add files to this folder");
-    }
+    check_destination(&dest)?;
     Ok(dest)
 }
 
@@ -2910,8 +2913,8 @@ pub fn refuse_drop(ui: &mut Ui, dest: Option<&Path>, files: &[PathBuf]) {
         toast(ui, "Drops need a folder", None);
         return;
     };
-    if !can_write_into(dest) {
-        toast(ui, "You can’t add files to this folder", None);
+    if let Err(reason) = check_destination(dest) {
+        toast(ui, reason, None);
     } else if holds_itself(ui, dest, files) {
         toast(ui, "A folder can’t be moved into itself", None);
     }
@@ -3001,8 +3004,8 @@ fn place_files(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], asked: Option<rune
     if files.is_empty() {
         return;
     }
-    if !can_write_into(&dest) {
-        toast(ui, "You can’t add files to this folder", None);
+    if let Err(reason) = check_destination(&dest) {
+        toast(ui, reason, None);
         return;
     }
     if asked.is_none()
@@ -4349,6 +4352,24 @@ mod tests {
             assert_eq!(toolbar_new_folder_enabled(folder), writable, "{folder:?}");
         }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_drop_waits_for_the_first_gio_permission_reply() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let dest = PathBuf::from(tally_core::location::file_uri(&locked));
+        let files = [root.path().join("source")];
+        let ui = Ui::new(None, None);
+        assert!(!drop_allowed(&ui, &dest, &files));
+        crate::patience::wait_shown("folder permissions", || WRITABLE.get(&dest).is_some());
+        assert!(!drop_allowed(&ui, &dest, &files));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        WRITABLE.learn(&dest);
+        assert!(drop_allowed(&ui, &dest, &files));
     }
 
     #[test]
