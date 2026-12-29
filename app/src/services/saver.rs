@@ -52,6 +52,11 @@ impl Services {
         self.update_config_silent(f);
         self.save_config();
         let now = self.config.read().clone();
+        if before.search != now.search
+            && let Some(engine) = self.search_engine.get()
+        {
+            engine.set_rules(tally_core::search::SearchRules::from_config(&now.search));
+        }
         if before.thumbnails != now.thumbnails
             || before.views != now.views
             || before.appearance != now.appearance

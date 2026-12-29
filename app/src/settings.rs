@@ -84,6 +84,7 @@ pub const PLUGINS_TAB: usize = 8;
 pub const ADVANCED_TAB: usize = 9;
 const PERMISSIONS_NOTE: &str = "Plugins run with your permissions.";
 const SANDBOX_NOTE: &str = "Previewers run in a restricted sandbox.";
+const EXCLUDED_FOLDERS_PAGE: &str = "Excluded folders";
 
 pub struct AccentPick {
     hsv: Hsv,
@@ -96,6 +97,8 @@ pub struct SettingsState {
     pub cache_size: Option<u64>,
     pub search: TextEdit,
     pub terminal: TextEdit,
+    pub search_exclude_input: TextEdit,
+    pub show_default_excludes: bool,
     pub recorders: HashMap<String, ShortcutRecorderState>,
     pub conflict_owner: HashMap<String, String>,
     pub saved_at: HashMap<String, std::time::Instant>,
@@ -155,6 +158,8 @@ impl SettingsState {
             cache_size: None,
             search: TextEdit::new(""),
             terminal: TextEdit::new(config.general.terminal_command.clone()),
+            search_exclude_input: TextEdit::new(""),
+            show_default_excludes: false,
             recorders,
             conflict_owner: HashMap::new(),
             saved_at: HashMap::new(),
@@ -718,6 +723,9 @@ fn restore_defaults(s: &mut Ui, armed: bool) {
             .update_config(|c| *c = tally_core::config::Config::default());
         let config = s.services.config();
         if let Some(state) = s.settings.as_mut() {
+            state.terminal = TextEdit::new(config.general.terminal_command.clone());
+            state.search_exclude_input = TextEdit::new("");
+            state.show_default_excludes = false;
             state.conflict_owner.clear();
             state.saved_at.clear();
             for command in actions::COMMANDS {
@@ -830,7 +838,15 @@ fn tab_body(index: usize, s: &Ui, k: &Kit, query: &str, settings: &SettingsState
 }
 
 fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {
-    let c = &s.services.config().general;
+    if query.is_empty()
+        && settings.page.as_deref() == Some(Path::new(EXCLUDED_FOLDERS_PAGE))
+        && CAPTURE.with(|c| c.borrow().is_none())
+    {
+        return excluded_folders_page(s, k, settings);
+    }
+    let config = s.services.config();
+    let c = &config.general;
+    let sc = &config.search;
     let mut p = Panel::new(k, query);
 
     p.section("Opening");
@@ -924,7 +940,7 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
         },
     );
 
-    p.section("Command palette");
+    p.section("Search");
     p.choice(
         "Search files from",
         "Where the palette looks when you type a file name.",
@@ -947,6 +963,42 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
             })
         })
         .build(segment_kit(k)),
+    );
+    p.toggle(
+        "Respect .gitignore",
+        "Skip files and folders ignored by git.",
+        sc.respect_gitignore,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.search.respect_gitignore = !c.search.respect_gitignore)
+        },
+    );
+    let exclude_summary = excluded_folders_summary(sc);
+    p.custom(
+        "Excluded folders",
+        &exclude_summary,
+        row()
+            .key("settings-search-excluded")
+            .w_full()
+            .min_h(ROW_MIN_H)
+            .px(ROW_PX)
+            .py(ROW_PY)
+            .gap(ROW_GAP)
+            .items_center()
+            .radius(k.radius.md)
+            .hover(k.c.hover)
+            .cursor(rune::Cursor::Pointer)
+            .role("button")
+            .label("Open Excluded folders")
+            .on_press(|s: &mut Ui| go(s, 0, Some(PathBuf::from(EXCLUDED_FOLDERS_PAGE))))
+            .child(row_text(k, "Excluded folders", &exclude_summary))
+            .child(rune::icon(&lucide::CHEVRON_RIGHT, ROW_ICON).color(k.c.icon_muted)),
+    );
+    p.action(
+        "Search index",
+        "Rebuild cached file indexes from disk.",
+        Button::new("Rebuild")
+            .on_press(|s: &mut Ui| actions::run_command(s, "rebuild-search-index")),
     );
 
     p.section("Tabs and windows");
@@ -1060,6 +1112,274 @@ fn general(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El>
                 .key("settings-terminal-field"),
         ),
     );
+    if !query.is_empty() || CAPTURE.with(|c| c.borrow().is_some()) {
+        p.page(Some(Path::new(EXCLUDED_FOLDERS_PAGE)));
+        p.section(EXCLUDED_FOLDERS_PAGE);
+        p.toggle(
+            "Skip common build and cache folders",
+            "Skip dependency and build output folders automatically.",
+            sc.use_default_excludes,
+            |s: &mut Ui| {
+                s.services.update_config(|c| {
+                    c.search.use_default_excludes = !c.search.use_default_excludes
+                })
+            },
+        );
+        p.page(None);
+    }
+    p.finish()
+}
+
+fn excluded_folders_summary(sc: &tally_core::config::SearchConfig) -> String {
+    let total_defaults = tally_core::config::DEFAULT_EXCLUDED_FOLDERS.len();
+    let active_defaults = if sc.use_default_excludes {
+        tally_core::config::DEFAULT_EXCLUDED_FOLDERS
+            .iter()
+            .filter(|&&name| !sc.allow_defaults.iter().any(|a| a.trim() == name))
+            .count()
+    } else {
+        0
+    };
+    let custom = sc.exclude.len();
+    match (sc.use_default_excludes, active_defaults, custom) {
+        (true, active, 0) if active == total_defaults => "Built-in defaults".into(),
+        (true, active, 0) => format!("{active} of {total_defaults} built-in defaults"),
+        (true, active, n) if active == total_defaults => format!("Built-in defaults · {n} custom"),
+        (true, active, n) => format!("{active} built-in · {n} custom"),
+        (false, _, 0) => "None".into(),
+        (false, _, n) => format!("{n} custom"),
+    }
+}
+
+fn excluded_folders_page(s: &Ui, k: &Kit, settings: &SettingsState) -> Option<El> {
+    let config = s.services.config();
+    let sc = &config.search;
+    let mut p = Panel::new(k, "");
+    p.page(Some(Path::new(EXCLUDED_FOLDERS_PAGE)));
+
+    p.section("Your exclusions");
+    let current_folder = s
+        .pane()
+        .location
+        .native_path()
+        .filter(|path| {
+            let home = tally_core::Location::home();
+            let home = home.native_path();
+            home != Some(*path) && *path != Path::new("/")
+        })
+        .map(tally_core::location::display_local)
+        .filter(|shown| !sc.exclude.iter().any(|e| e == shown));
+    let can_add = !settings.search_exclude_input.text.trim().is_empty();
+    let add_bar = row()
+        .key("settings-search-exclude-add")
+        .w_full()
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(8.0)
+        .items_center()
+        .child(
+            el().grow(1.0).min_w(0.0).child(
+                TextInput::new(&settings.search_exclude_input)
+                    .width(None)
+                    .placeholder("Folder name or path…")
+                    .label("Folder name or path")
+                    .reveal_caret_on_focus(true)
+                    .on_edit(|s: &mut Ui| match s.settings.as_mut() {
+                        Some(owner) => &mut owner.search_exclude_input,
+                        None => stray(&mut s.stray),
+                    })
+                    .on_submit(|s: &mut Ui, _| add_search_exclude(s))
+                    .build(k)
+                    .key("settings-search-exclude-input"),
+            ),
+        )
+        .children(current_folder.map(|path| {
+            let add_path = path.clone();
+            IconButton::new(&lucide::FOLDER_PLUS)
+                .variant(IconButtonVariant::GhostMuted)
+                .help(format!("Exclude {path}"))
+                .on_press(move |s: &mut Ui| push_search_exclude(s, &add_path))
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
+        }))
+        .child(
+            Button::new("Add")
+                .variant(ButtonVariant::Neutral)
+                .disabled(!can_add)
+                .on_press(add_search_exclude)
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE),
+        );
+    p.custom("Add excluded folder", "", add_bar);
+
+    if sc.exclude.is_empty() {
+        p.custom(
+            "Empty exclusions",
+            "",
+            row().w_full().px(ROW_PX).py(ROW_PY).items_center().child(
+                text("No custom folders excluded.")
+                    .font(description_style(k))
+                    .color(k.c.text_muted),
+            ),
+        );
+    } else {
+        let count = sc.exclude.len();
+        for (idx, item) in sc.exclude.iter().enumerate() {
+            let target = item.clone();
+            let next_focus = if count == 1 {
+                "settings-search-exclude-input".to_owned()
+            } else if idx + 1 < count {
+                format!("settings-exclude-remove-{idx}")
+            } else {
+                format!("settings-exclude-remove-{}", idx - 1)
+            };
+            let remove = IconButton::new(&lucide::X)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Remove")
+                .on_press(move |s: &mut Ui, tx: &mut Tx| {
+                    let removed = target.clone();
+                    s.services.update_config(move |c| {
+                        c.search.exclude.retain(|entry| entry != &removed);
+                    });
+                    tx.focus(next_focus.clone(), false);
+                })
+                .build(k)
+                .key(format!("settings-exclude-remove-{idx}"))
+                .press_scale(crate::view::PRESS_SCALE);
+            let item_row = row()
+                .key(format!("settings-exclude-item-{idx}"))
+                .w_full()
+                .min_h(ROW_MIN_H)
+                .px(ROW_PX)
+                .py(ROW_PY)
+                .gap(ROW_GAP)
+                .items_center()
+                .child(rune::icon(&lucide::FOLDER, ROW_ICON).color(k.c.icon_muted))
+                .child(
+                    text(item.clone())
+                        .font(title_style(k))
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0),
+                )
+                .child(remove);
+            p.custom(item, "", item_row);
+        }
+    }
+
+    p.section("Built-in defaults");
+    p.toggle(
+        "Skip common build and cache folders",
+        "Skip dependency and build output folders automatically.",
+        sc.use_default_excludes,
+        |s: &mut Ui| {
+            s.services
+                .update_config(|c| c.search.use_default_excludes = !c.search.use_default_excludes)
+        },
+    );
+
+    let total_defaults = tally_core::config::DEFAULT_EXCLUDED_FOLDERS.len();
+    let active_defaults = tally_core::config::DEFAULT_EXCLUDED_FOLDERS
+        .iter()
+        .filter(|&&name| !sc.allow_defaults.iter().any(|a| a.trim() == name))
+        .count();
+    let disclosure_label = if sc.allow_defaults.is_empty() {
+        format!("Built-in folders ({total_defaults})")
+    } else {
+        format!("Built-in folders ({active_defaults}/{total_defaults})")
+    };
+    let chevron = if settings.show_default_excludes {
+        &lucide::CHEVRON_DOWN
+    } else {
+        &lucide::CHEVRON_RIGHT
+    };
+    let disclosure_row = row()
+        .key("settings-default-excludes-toggle")
+        .w_full()
+        .min_h(ROW_MIN_H)
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(ROW_GAP)
+        .items_center()
+        .radius(k.radius.md)
+        .hover(k.c.hover)
+        .cursor(rune::Cursor::Pointer)
+        .role("button")
+        .label(disclosure_label.clone())
+        .on_press(|s: &mut Ui| {
+            if let Some(state) = s.settings.as_mut() {
+                state.show_default_excludes = !state.show_default_excludes;
+            }
+        })
+        .child(rune::icon(chevron, ROW_ICON).color(k.c.icon_muted))
+        .child(
+            text(disclosure_label)
+                .font(title_style(k))
+                .color(if sc.use_default_excludes {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
+                .grow(1.0),
+        )
+        .children((!sc.allow_defaults.is_empty()).then(|| {
+            Button::new("Reset")
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(|s: &mut Ui| {
+                    s.services
+                        .update_config(|c| c.search.allow_defaults.clear());
+                })
+                .build(k)
+                .press_scale(crate::view::PRESS_SCALE)
+        }));
+    p.custom("Built-in folders", "", disclosure_row);
+
+    if settings.show_default_excludes {
+        for &folder in tally_core::config::DEFAULT_EXCLUDED_FOLDERS {
+            let excluded = !sc.allow_defaults.iter().any(|a| a.trim() == folder);
+            let master_on = sc.use_default_excludes;
+            let name = folder.to_owned();
+            let row_el = row()
+                .key(format!("settings-default-exclude-{folder}"))
+                .w_full()
+                .min_h(ROW_MIN_H)
+                .pl(ROW_PX + ROW_ICON + ROW_GAP)
+                .pr(ROW_PX)
+                .py(ROW_PY)
+                .gap(ROW_GAP)
+                .items_center()
+                .child(
+                    text(name.clone())
+                        .font(title_style(k))
+                        .color(if master_on && excluded {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .grow(1.0),
+                )
+                .child(
+                    Switch::new(excluded)
+                        .label(name.clone())
+                        .hide_label()
+                        .disabled(!master_on)
+                        .on_toggle(move |s: &mut Ui| {
+                            let target = name.clone();
+                            s.services.update_config(move |c| {
+                                if let Some(pos) =
+                                    c.search.allow_defaults.iter().position(|a| a == &target)
+                                {
+                                    c.search.allow_defaults.remove(pos);
+                                } else {
+                                    c.search.allow_defaults.push(target);
+                                }
+                            });
+                        })
+                        .build(k),
+                );
+            p.custom(folder, "", row_el);
+        }
+    }
     p.finish()
 }
 
@@ -3083,6 +3403,49 @@ fn commit_terminal(s: &mut Ui) {
         s.services
             .update_config(move |config| config.general.terminal_command = value);
     }
+}
+
+fn add_search_exclude(s: &mut Ui) {
+    let raw = s
+        .settings
+        .as_ref()
+        .map(|state| state.search_exclude_input.text.clone())
+        .unwrap_or_default();
+    if let Some(state) = s.settings.as_mut() {
+        state.search_exclude_input.replace_text("");
+    }
+    push_search_exclude(s, &raw);
+}
+
+fn push_search_exclude(s: &mut Ui, raw: &str) {
+    let items: Vec<String> = raw
+        .split([',', '\n'])
+        .map(|part| part.trim().trim_end_matches('/').to_owned())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    s.services.update_config(move |config| {
+        for item in items {
+            if config.search.use_default_excludes
+                && tally_core::config::DEFAULT_EXCLUDED_FOLDERS
+                    .iter()
+                    .any(|&name| name == item)
+            {
+                config.search.allow_defaults.retain(|a| a != &item);
+                continue;
+            }
+            if !config
+                .search
+                .exclude
+                .iter()
+                .any(|existing| existing == &item)
+            {
+                config.search.exclude.push(item);
+            }
+        }
+    });
 }
 
 pub fn command_keycaps(config: &Config, command: &actions::Command) -> Vec<String> {

@@ -391,9 +391,9 @@ impl Services {
                         .root()
                         .map(|root| {
                             let guard = self.readers.release(&root)?;
-                            self.palette_indexes
-                                .lock()
-                                .retain(|(path, _)| !path.starts_with(&root));
+                            if let Some(engine) = self.search_engine.get() {
+                                engine.evict_under(&root);
+                            }
                             Ok::<_, String>(guard)
                         })
                         .transpose()

@@ -57,7 +57,7 @@ pub fn action(label: &str) -> Option<&'static Icon> {
         "New Folder" => &lucide::FOLDER_PLUS,
         "New File" => &lucide::FILE_PLUS,
         "Select All" => &lucide::SQUARE_DASHED,
-        "Refresh" => &lucide::REFRESH_CW,
+        "Refresh" | "Rebuild Search Index" => &lucide::REFRESH_CW,
         "Parent Folder" => &lucide::ARROW_UP,
         "Home Folder" => &lucide::HOUSE,
         "Grid" | "Grid View" => &lucide::LAYOUT_GRID,

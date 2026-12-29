@@ -20,6 +20,7 @@ pub use removal::Removal;
 use busy::Busy;
 use removal::{Reach, Removals, Work};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -28,11 +29,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Sender, unbounded};
 use parking_lot::{Mutex, RwLock};
-
-use fff_search::{
-    FFFMode, FilePicker, FilePickerOptions, FuzzySearchOptions, PaginationArgs, QueryParser,
-    SharedFilePicker, SharedFrecency,
-};
 
 use tally_core::agent::WindowDef;
 use tally_core::archive;
@@ -45,7 +41,9 @@ use tally_core::operations::{
     self, Conflict, ConflictChoice, DeleteTarget, HistoryAction, OpContext, OpReport, Progress,
 };
 use tally_core::plugins::{Bundled, BundledSettings, PluginStore};
-use tally_core::search::{self, SearchControl, SearchEvent, SearchOptions};
+use tally_core::search::{
+    self, SearchControl, SearchEngine, SearchEvent, SearchOptions, SearchRules,
+};
 use tally_core::state::State;
 use tally_core::thumbnails::{self, MediaInfo, TextPreview};
 use tally_core::trash;
@@ -58,11 +56,8 @@ pub const PANIC_MESSAGE: &str = "Tally could not read this file safely";
 const FOUND_EVERY: Duration = Duration::from_millis(50);
 const FOUND_REST: u32 = 4;
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
-const PALETTE_INDEX_REST: Duration = Duration::from_secs(60);
+const SEARCH_INDEX_REST: Duration = Duration::from_secs(60);
 const SIZE_WORKERS: usize = 2;
-const PALETTE_INDEX_CACHE: usize = 4;
-const PALETTE_INDEX_WAIT: Duration = Duration::from_secs(8);
-const PALETTE_INDEX_POLL: Duration = Duration::from_millis(150);
 const PALETTE_INDEX_LIMIT: usize = 200;
 
 type MemberKey = (u64, PathBuf, Vec<String>, String);
@@ -402,7 +397,7 @@ pub struct Services {
     wakers: Mutex<HashMap<u64, rune::Waker>>,
     dirty: Mutex<HashSet<u64>>,
     images: OnceLock<rune::ImageCache>,
-    frecency: OnceLock<SharedFrecency>,
+    search_engine: OnceLock<Arc<SearchEngine>>,
     jobs: Sender<(Busy, Job)>,
     operations: Sender<Work>,
     joined: Mutex<HashSet<String>>,
@@ -420,7 +415,6 @@ pub struct Services {
     closed: Mutex<HashSet<u64>>,
     searches: Mutex<HashMap<u64, (u64, SearchControl)>>,
     palette_searches: Mutex<HashMap<u64, SearchControl>>,
-    palette_indexes: Mutex<Vec<(PathBuf, SharedFilePicker)>>,
     op_controls: Mutex<HashMap<u64, OpControl>>,
     claimed: Mutex<HashSet<PathBuf>>,
     pub away: AtomicBool,
@@ -738,6 +732,26 @@ pub struct PortalResponse {
 
 static SERVICES: OnceLock<Arc<Services>> = OnceLock::new();
 
+fn indexed_entry(
+    scope: &Path,
+    hit: &tally_core::search::QueryHit,
+    opts: &SearchOptions,
+    score: u32,
+) -> Option<tally_core::entry::Entry> {
+    let path = scope.join(std::ffi::OsStr::from_bytes(&hit.rel_path));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !opts.list.show_backups && name.ends_with('~') {
+        return None;
+    }
+    let mut entry = tally_core::entry::Entry::from_path(&path, opts.list.follow_links);
+    entry.hidden = hit.rule_hidden || name.starts_with('.');
+    entry.set_score(score);
+    Some(entry)
+}
+
 impl Services {
     pub fn global() -> Arc<Services> {
         SERVICES.get_or_init(Services::new).clone()
@@ -781,7 +795,7 @@ impl Services {
             wakers: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
             images: OnceLock::new(),
-            frecency: OnceLock::new(),
+            search_engine: OnceLock::new(),
             jobs,
             operations,
             joined: Mutex::default(),
@@ -799,7 +813,6 @@ impl Services {
             closed: Mutex::new(HashSet::new()),
             searches: Mutex::new(HashMap::new()),
             palette_searches: Mutex::new(HashMap::new()),
-            palette_indexes: Mutex::new(Vec::new()),
             op_controls: Mutex::new(HashMap::new()),
             claimed: Default::default(),
             away: AtomicBool::new(false),
@@ -895,10 +908,11 @@ impl Services {
                         .collect();
                     previous_roots = connected;
                     if !removed.is_empty() || !gone.is_empty() {
-                        let keep =
-                            |path: &Path| !removed.iter().any(|mount| path.starts_with(mount));
-
-                        worker.palette_indexes.lock().retain(|(path, _)| keep(path));
+                        if let Some(engine) = worker.search_engine.get() {
+                            for mount in &removed {
+                                engine.evict_under(mount);
+                            }
+                        }
                         for &window in &windows {
                             worker.push(
                                 window,
@@ -1465,6 +1479,20 @@ impl Services {
                             return;
                         }
                     };
+                    if tally_core::nearby::rclone::drive_holding(&root).is_none()
+                        && run.run_indexed_pane_search(
+                            window,
+                            pane,
+                            generation,
+                            &root,
+                            &query,
+                            &opts,
+                            filter.as_deref(),
+                            &stop,
+                        )
+                    {
+                        return;
+                    }
                     let mut found = Vec::new();
                     let mut fresh = false;
                     let mut due = Instant::now();
@@ -1554,34 +1582,48 @@ impl Services {
         control
     }
 
-    fn frecency(&self) -> SharedFrecency {
-        self.frecency
+    fn search_engine(&self) -> Arc<SearchEngine> {
+        self.search_engine
             .get_or_init(|| {
-                let shared = SharedFrecency::default();
-                let dir = tally_core::config::cache_dir().join("frecency");
-                let opened = std::fs::create_dir_all(&dir)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|_| {
-                        fff_search::frecency::FrecencyTracker::open(&dir).map_err(Into::into)
-                    })
-                    .and_then(|tracker| shared.init(tracker).map_err(Into::into));
-                if let Err(error) = opened {
-                    tracing::warn!("file history at {}: {error}", dir.display());
-                }
-                shared
+                let rules = SearchRules::from_config(&self.config().search);
+                Arc::new(SearchEngine::with_rules(
+                    &tally_core::config::cache_dir(),
+                    rules,
+                ))
             })
             .clone()
+    }
+
+    pub fn rebuild_search_index(&self, prewarm_root: Option<PathBuf>) {
+        let services = self.shared();
+        std::thread::spawn(move || {
+            let engine = services.search_engine();
+            engine.set_rules(SearchRules::from_config(&services.config().search));
+            engine.rebuild();
+            if let Some(root) = prewarm_root
+                && root != Path::new("/")
+                && let Ok(_lease) = services.readers.enter(&root, None)
+            {
+                engine.prewarm(&root, false);
+            }
+        });
     }
 
     pub fn track_open(&self, path: &Path) {
         let services = self.shared();
         let path = path.to_path_buf();
         blocking::unblock(move || {
-            if let Ok(guard) = services.frecency().read()
-                && let Some(tracker) = guard.as_ref()
-            {
-                let _ = tracker.track_access(&path);
-            }
+            services.search_engine().track_open(&path);
+        })
+        .detach();
+    }
+
+    pub fn track_choice(&self, query: &str, path: &Path) {
+        let services = self.shared();
+        let query = query.to_owned();
+        let path = path.to_path_buf();
+        blocking::unblock(move || {
+            services.search_engine().track_choice(&query, &path);
         })
         .detach();
     }
@@ -1590,45 +1632,13 @@ impl Services {
         let services = self.shared();
         let opened = self.palettes_opened.load(Ordering::Relaxed);
         self.background(move || {
-            std::thread::sleep(PALETTE_INDEX_REST);
-            if services.palettes_opened.load(Ordering::Relaxed) == opened {
-                let indexes = std::mem::take(&mut *services.palette_indexes.lock());
-                drop(indexes);
+            std::thread::sleep(SEARCH_INDEX_REST);
+            if services.palettes_opened.load(Ordering::Relaxed) == opened
+                && let Some(engine) = services.search_engine.get()
+            {
+                engine.trim_idle();
             }
         });
-    }
-
-    fn palette_index(&self, root: &Path) -> Option<SharedFilePicker> {
-        if !tally_core::mounts::is_local(root)
-            || !tally_core::mounts::network_folders_below(root).is_empty()
-        {
-            return None;
-        }
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let mut indexes = self.palette_indexes.lock();
-        if let Some((_, picker)) = indexes.iter().find(|(path, _)| path == &root) {
-            return Some(picker.clone());
-        }
-        let shared = SharedFilePicker::default();
-        let options = FilePickerOptions {
-            base_path: root.to_string_lossy().into_owned(),
-            mode: FFFMode::Neovim,
-            watch: true,
-            enable_fs_root_scanning: true,
-            enable_home_dir_scanning: true,
-            ..FilePickerOptions::default()
-        };
-        if let Err(error) =
-            FilePicker::new_with_shared_state(shared.clone(), self.frecency(), options)
-        {
-            tracing::warn!("palette index for {}: {error}", root.display());
-            return None;
-        }
-        indexes.push((root, shared.clone()));
-        while indexes.len() > PALETTE_INDEX_CACHE {
-            indexes.remove(0);
-        }
-        Some(shared)
     }
 
     pub fn prewarm_palette_index(&self, root: PathBuf) {
@@ -1639,9 +1649,100 @@ impl Services {
         let services = self.shared();
         std::thread::spawn(move || {
             if let Ok(_lease) = services.readers.enter(&root, None) {
-                services.palette_index(&root);
+                services.search_engine().prewarm(&root, false);
             }
         });
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn run_indexed_pane_search(
+        &self,
+        window: u64,
+        pane: u64,
+        generation: u64,
+        root: &Path,
+        query: &str,
+        opts: &SearchOptions,
+        filter: Option<&crate::state::ChooserFilter>,
+        cancel: &AtomicBool,
+    ) -> bool {
+        let engine = self.search_engine();
+        if !engine.is_indexable(root) {
+            return false;
+        }
+        let started = Instant::now();
+        engine.query_streaming(
+            root,
+            root,
+            query,
+            opts.list.show_hidden,
+            opts.max_results,
+            cancel,
+            |scope, answer| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let done = !answer.walking;
+                let scanned = answer.indexed;
+                let capped = answer.total > opts.max_results;
+                let total = answer.hits.len();
+                let mut entries = Vec::with_capacity(total);
+                for (rank, hit) in answer.hits.iter().enumerate() {
+                    let Some(entry) = indexed_entry(scope, hit, opts, (total - rank) as u32) else {
+                        continue;
+                    };
+                    entry.read_details();
+                    entry.mime();
+                    if filter.is_some_and(|f| !f.allows(&entry)) {
+                        continue;
+                    }
+                    entries.push(entry);
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let wrapped = Arc::new(Entries::from(entries));
+                let shown = Arrange {
+                    filter: None,
+                    sort: Default::default(),
+                    group: tally_core::entry::GroupKey::None,
+                    ranked: true,
+                }
+                .apply(&wrapped);
+                self.push(
+                    window,
+                    Event::Found {
+                        pane,
+                        generation,
+                        entries: wrapped,
+                        shown,
+                    },
+                );
+                if done {
+                    self.push(
+                        window,
+                        Event::Search {
+                            pane,
+                            generation,
+                            event: SearchEvent::Done {
+                                scanned,
+                                elapsed: started.elapsed(),
+                                capped,
+                            },
+                        },
+                    );
+                } else {
+                    self.push(
+                        window,
+                        Event::Search {
+                            pane,
+                            generation,
+                            event: SearchEvent::Progress { scanned },
+                        },
+                    );
+                }
+            },
+        )
     }
 
     fn run_indexed_palette(
@@ -1653,91 +1754,62 @@ impl Services {
         opts: &SearchOptions,
         cancel: &AtomicBool,
     ) -> bool {
-        let Some(shared) = self.palette_index(root) else {
+        let engine = self.search_engine();
+        if !engine.is_indexable(root) {
             return false;
-        };
-        let deadline = Instant::now() + PALETTE_INDEX_WAIT;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return true;
-            }
-            if shared.wait_for_scan(PALETTE_INDEX_POLL) || Instant::now() >= deadline {
-                break;
-            }
         }
-        let Ok(guard) = shared.read() else {
-            return false;
-        };
-        let Some(picker) = guard.as_ref() else {
-            return false;
-        };
-        let parser = QueryParser::default();
-        let parsed = parser.parse(query);
-        let found = picker.fuzzy_search_mixed(
-            &parsed,
-            None,
-            FuzzySearchOptions {
-                max_threads: 0,
-                current_file: None,
-                pagination: PaginationArgs {
-                    offset: 0,
-                    limit: opts.max_results.min(PALETTE_INDEX_LIMIT),
-                },
-                ..FuzzySearchOptions::default()
-            },
-        );
-        let total = found.items.len();
-        let mut entries = Vec::new();
-        for (rank, item) in found.items.iter().enumerate() {
-            let path = match item {
-                fff_search::MixedItemRef::File(file) => {
-                    file.absolute_path(picker, picker.base_path())
+        let near = opts.priority.first().map(PathBuf::as_path).unwrap_or(root);
+        let limit = opts.max_results.min(PALETTE_INDEX_LIMIT);
+        let started = Instant::now();
+        engine.query_streaming(
+            root,
+            near,
+            query,
+            opts.list.show_hidden,
+            limit,
+            cancel,
+            |scope, answer| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
                 }
-                fff_search::MixedItemRef::Dir(dir) => {
-                    picker.base_path().join(dir.relative_path(picker))
+                let done = !answer.walking;
+                let scanned = answer.indexed;
+                let total = answer.hits.len();
+                let entries: Vec<_> = answer
+                    .hits
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(rank, hit)| {
+                        indexed_entry(scope, hit, opts, (total - rank) as u32)
+                    })
+                    .collect();
+                if cancel.load(Ordering::Relaxed) {
+                    return;
                 }
-            };
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if !opts.list.show_backups && name.ends_with('~') {
-                continue;
-            }
-            if !opts.list.show_hidden && name.starts_with('.') {
-                continue;
-            }
-            let entry = tally_core::entry::Entry::from_path(&path, opts.list.follow_links);
-            entry.set_score((total - rank) as u32);
-            entries.push(entry);
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return true;
-        }
-        if !entries.is_empty() {
-            self.push(
-                window,
-                Event::PaletteSearch {
-                    generation,
-                    event: SearchEvent::Batch(entries),
-                },
-            );
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return true;
-        }
-        self.push(
-            window,
-            Event::PaletteSearch {
-                generation,
-                event: SearchEvent::Done {
-                    scanned: found.total_files,
-                    elapsed: Duration::ZERO,
-                    capped: false,
-                },
+                if !entries.is_empty() {
+                    self.push(
+                        window,
+                        Event::PaletteSearch {
+                            generation,
+                            event: SearchEvent::Batch(entries),
+                        },
+                    );
+                }
+                if done && !cancel.load(Ordering::Relaxed) {
+                    self.push(
+                        window,
+                        Event::PaletteSearch {
+                            generation,
+                            event: SearchEvent::Done {
+                                scanned,
+                                elapsed: started.elapsed(),
+                                capped: false,
+                            },
+                        },
+                    );
+                }
             },
-        );
-        true
+        )
     }
 
     pub fn start_palette_search(
@@ -2705,6 +2777,32 @@ impl Services {
             removals.block(id, scope.as_deref(), &report.operation);
         }
         drop(removals);
+        if let Some(engine) = self.search_engine.get() {
+            let mut changed = Vec::new();
+            changed.extend(report.created.iter().cloned());
+            for (from, to) in &report.completed {
+                changed.push(from.clone());
+                changed.push(to.clone());
+            }
+            for (from, to) in &report.moved {
+                changed.push(from.clone());
+                changed.push(to.clone());
+            }
+            for (_, to) in &report.copied {
+                changed.push(to.clone());
+            }
+            for item in &report.trashed {
+                changed.push(item.original_path.clone());
+                changed.push(item.trashed_path.clone());
+            }
+            for item in &report.restored {
+                changed.push(item.original.clone());
+                changed.push(item.target.clone());
+            }
+            if !changed.is_empty() {
+                engine.patch_paths(&changed);
+            }
+        }
         self.push(
             window,
             Event::Op {

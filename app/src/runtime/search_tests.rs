@@ -454,3 +454,125 @@ fn palette_lists_the_closest_names_first_however_many_files_match_loosely() {
         );
     });
 }
+
+#[test]
+fn search_settings_gitignore_excludes_and_rebuild_work_end_to_end() {
+    isolated(|home| {
+        for rel in [
+            ".git/HEAD",
+            "src/render_frame.rs",
+            "src/search_engine.rs",
+            "docs/quarterly_report.pdf",
+            "docs/draft_report.pdf",
+            "docs/café_menu.pdf",
+            "generated/bundle.js",
+            "archive/legacy_notes.txt",
+            "node_modules/pkg/dep.js",
+            "debug.log",
+        ] {
+            let full = home.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, b"demo").unwrap();
+        }
+        std::fs::write(home.join(".gitignore"), "generated/\n*.log\n").unwrap();
+
+        let mut b = Browser::open(home, true);
+        let search_palette = |b: &mut Browser, query: &str| {
+            let owned = query.to_owned();
+            b.rt.update(|s, _| {
+                if s.palette.is_none() {
+                    crate::palette::open(s);
+                }
+                if let Some(p) = s.palette.as_mut() {
+                    p.edit.replace_text(owned);
+                }
+                crate::palette::query_changed(s);
+            });
+            b.wait(|s| s.palette.as_ref().is_some_and(|p| p.files_done));
+        };
+
+        search_palette(&mut b, "redner_frame");
+        assert_eq!(
+            &*b.rt.state.palette.as_ref().unwrap().files[0].name,
+            "render_frame.rs"
+        );
+
+        search_palette(&mut b, "dep.js");
+        assert!(
+            b.rt.state
+                .palette
+                .as_ref()
+                .unwrap()
+                .files
+                .iter()
+                .all(|e| &*e.name != "dep.js")
+        );
+
+        search_palette(&mut b, "*.pdf !draft");
+        let pdfs: Vec<String> =
+            b.rt.state
+                .palette
+                .as_ref()
+                .unwrap()
+                .files
+                .iter()
+                .map(|e| e.name.to_string())
+                .collect();
+        assert!(pdfs.contains(&"quarterly_report.pdf".to_string()));
+        assert!(pdfs.contains(&"café_menu.pdf".to_string()));
+        assert!(!pdfs.contains(&"draft_report.pdf".to_string()));
+
+        search_palette(&mut b, "bundle");
+        assert!(
+            b.rt.state
+                .palette
+                .as_ref()
+                .unwrap()
+                .files
+                .iter()
+                .any(|e| &*e.name == "bundle.js")
+        );
+
+        b.key(Key::Escape);
+        b.rt.update(|s, _| {
+            s.services.update_config(|c| {
+                c.search.respect_gitignore = true;
+                c.search.exclude.push("archive".into());
+                c.search.allow_defaults.push("target".into());
+            });
+        });
+
+        search_palette(&mut b, "bundle");
+        assert!(
+            b.rt.state
+                .palette
+                .as_ref()
+                .unwrap()
+                .files
+                .iter()
+                .all(|e| &*e.name != "bundle.js")
+        );
+
+        search_palette(&mut b, "legacy_notes");
+        assert!(
+            b.rt.state
+                .palette
+                .as_ref()
+                .unwrap()
+                .files
+                .iter()
+                .all(|e| &*e.name != "legacy_notes.txt")
+        );
+
+        search_palette(&mut b, "Rebuild Search");
+        b.key(Key::Enter);
+        b.wait(|s| s.palette.is_none());
+        assert!(
+            b.rt.state
+                .toasts
+                .entries()
+                .iter()
+                .any(|e| e.options.title.contains("Rebuilding search index"))
+        );
+    });
+}
