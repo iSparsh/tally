@@ -88,29 +88,16 @@ gio = { version = "0.22.11", features = ["v2_76"] }
 rustix = "1"
 regex = "1"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 debug = false
-opt-level = 2
-
-[profile.test.package."*"]
-debug = false
-opt-level = 2
 debug-assertions = false
+opt-level = 1
 
-[profile.test.package.gio]
+[profile.dev.package.gio]
 debug-assertions = true
-
-[profile.fuzz]
-inherits = "dev"
-debug-assertions = false
-overflow-checks = true
-
-[profile.fuzz.package.gio]
-debug-assertions = true
-
-[profile.fuzz.package."*"]
-debug = false
-opt-level = 2
 
 [profile.release]
 codegen-units = 1
