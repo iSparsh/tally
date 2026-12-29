@@ -2,6 +2,7 @@ use gio::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use anyhow::{Context, Result, bail};
@@ -14,6 +15,160 @@ const NO_HOME: &str = "/nonexistent";
 const SETTLED_MIMES: [&str; 3] = ["application/ogg", "image/png", "text/markdown"];
 const MIME_SNIFF_BYTES: usize = 4096;
 const NEUTRAL_DIR: &str = "/";
+const MIME_CACHE_LIMIT: usize = 1024;
+const SPECIAL_STACK_BYTES: usize = 64;
+const MIME_GLOBS_FILE: &str = "mime/globs2";
+
+type FastHashMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+type MimeCache = FastHashMap<Box<str>, Option<Box<str>>>;
+
+fn push_unique(list: &mut Vec<Box<str>>, value: &str) -> bool {
+    if list.iter().any(|existing| existing.as_ref() == value) {
+        return false;
+    }
+    list.push(value.into());
+    true
+}
+
+struct SpecialGlobs {
+    enabled: bool,
+    exact: Vec<Box<str>>,
+    exact_max_len: usize,
+    prefixes: Vec<Box<str>>,
+    suffixes: Vec<Box<str>>,
+    excluded_exts: Vec<Box<str>>,
+    compound_exts: Vec<Box<str>>,
+}
+
+impl SpecialGlobs {
+    fn load() -> Self {
+        let mut enabled = false;
+        let mut exact = Vec::new();
+        let mut exact_max_len = 0;
+        let mut prefixes = Vec::new();
+        let mut suffixes = Vec::new();
+        let mut excluded_exts = Vec::new();
+        let mut compound_exts = Vec::new();
+        let mut dirs = Vec::with_capacity(5);
+        dirs.push(data_home());
+        dirs.extend(data_dirs());
+        for dir in dirs {
+            let Ok(text) = std::fs::read_to_string(dir.join(MIME_GLOBS_FILE)) else {
+                continue;
+            };
+            enabled = true;
+            for line in text.lines() {
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let Some(glob) = line.split(':').nth(2) else {
+                    continue;
+                };
+                if glob.is_empty() {
+                    continue;
+                }
+                let lower = glob.to_ascii_lowercase();
+                if let Some(after) = lower.strip_prefix("*.") {
+                    if let Some((first, second)) = after.split_once('.')
+                        && !first.is_empty()
+                        && !second.is_empty()
+                        && !second.contains('.')
+                        && !after.contains(['*', '?', '['])
+                    {
+                        push_unique(&mut compound_exts, after);
+                    }
+                    continue;
+                }
+                if let Some(prefix) = lower.strip_suffix('*')
+                    && !prefix.is_empty()
+                    && !prefix.contains(['*', '?', '['])
+                {
+                    push_unique(&mut prefixes, prefix);
+                    continue;
+                }
+                if let Some(suffix) = lower.strip_prefix('*')
+                    && !suffix.is_empty()
+                    && !suffix.contains(['*', '?', '['])
+                {
+                    push_unique(&mut suffixes, suffix);
+                    continue;
+                }
+                if !lower.contains(['*', '?', '[']) {
+                    if lower.contains('.') && push_unique(&mut exact, &lower) {
+                        exact_max_len = exact_max_len.max(lower.len());
+                    }
+                    continue;
+                }
+                if let Some((_, ext)) = lower.rsplit_once('.')
+                    && !ext.is_empty()
+                    && !ext.contains(['*', '?', '['])
+                {
+                    push_unique(&mut excluded_exts, ext);
+                }
+            }
+        }
+        Self {
+            enabled,
+            exact,
+            exact_max_len,
+            prefixes,
+            suffixes,
+            excluded_exts,
+            compound_exts,
+        }
+    }
+
+    fn is_compound_ext(&self, ext: &str) -> bool {
+        let bytes = ext.as_bytes();
+        self.compound_exts
+            .iter()
+            .any(|known| bytes.eq_ignore_ascii_case(known.as_bytes()))
+    }
+
+    fn is_special(&self, name: &str, ext: &str) -> bool {
+        let name_bytes = name.as_bytes();
+        let ext_bytes = ext.as_bytes();
+        if self
+            .excluded_exts
+            .iter()
+            .any(|blocked| ext_bytes.eq_ignore_ascii_case(blocked.as_bytes()))
+        {
+            return true;
+        }
+        if self.prefixes.iter().any(|prefix| {
+            let pb = prefix.as_bytes();
+            name_bytes.len() >= pb.len() && name_bytes[..pb.len()].eq_ignore_ascii_case(pb)
+        }) {
+            return true;
+        }
+        if self.suffixes.iter().any(|suffix| {
+            let sb = suffix.as_bytes();
+            name_bytes.len() >= sb.len()
+                && name_bytes[name_bytes.len() - sb.len()..].eq_ignore_ascii_case(sb)
+        }) {
+            return true;
+        }
+        if name_bytes.len() <= self.exact_max_len {
+            if name_bytes.len() <= SPECIAL_STACK_BYTES {
+                let mut lower = [0u8; SPECIAL_STACK_BYTES];
+                for (dst, &src) in lower[..name_bytes.len()].iter_mut().zip(name_bytes) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                let lowered = &lower[..name_bytes.len()];
+                return self.exact.iter().any(|item| item.as_bytes() == lowered);
+            }
+            return self
+                .exact
+                .iter()
+                .any(|item| name_bytes.eq_ignore_ascii_case(item.as_bytes()));
+        }
+        false
+    }
+}
+
+static SPECIAL_GLOBS: LazyLock<SpecialGlobs> = LazyLock::new(SpecialGlobs::load);
+static FILENAME_MIMES: LazyLock<RwLock<MimeCache>> = LazyLock::new(RwLock::default);
+static FILENAME_MIMES_FULL: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, Default)]
 pub struct UserDirs {
@@ -302,6 +457,9 @@ pub fn matches_mime(mime: &str, pattern: &str) -> bool {
     if mime.contains('\0') || pattern.contains('\0') {
         return false;
     }
+    if mime == pattern {
+        return true;
+    }
     if let Some(prefix) = pattern.strip_suffix('*') {
         return mime.starts_with(prefix);
     }
@@ -363,17 +521,87 @@ pub fn default_app(mime: &str) -> Option<String> {
         .map(|id| id.to_string())
 }
 
-pub fn filename_mime(path: &Path) -> Option<String> {
-    use std::os::unix::ffi::OsStrExt;
-    if path.as_os_str().as_bytes().contains(&0) {
-        return None;
-    }
+fn guess_filename_mime(path: &Path) -> Option<String> {
     let (mime, uncertain) = gio::content_type_guess(Some(path), None);
     let settled = !uncertain
         || SETTLED_MIMES
             .iter()
             .any(|known| gio::content_type_is_a(&mime, known));
     settled.then(|| mime.to_string())
+}
+
+fn cacheable_extension(path: &Path) -> Option<&str> {
+    use std::os::unix::ffi::OsStrExt;
+    let special = &*SPECIAL_GLOBS;
+    if !special.enabled {
+        return None;
+    }
+    if path.as_os_str().as_bytes().ends_with(b"/") {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    if name.starts_with('.') {
+        return None;
+    }
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    let key = if let Some((outer, mid)) = stem.rsplit_once('.') {
+        if outer.is_empty() || mid.is_empty() || outer.contains('.') {
+            return None;
+        }
+        let compound = &name[outer.len() + 1..];
+        if !special.is_compound_ext(compound) {
+            return None;
+        }
+        compound
+    } else {
+        ext
+    };
+    if special.is_special(name, key) {
+        return None;
+    }
+    Some(key)
+}
+
+pub(crate) fn with_filename_mime<R>(path: &Path, f: impl FnOnce(Option<&str>) -> R) -> R {
+    use std::os::unix::ffi::OsStrExt;
+    if path.as_os_str().as_bytes().contains(&0) {
+        return f(None);
+    }
+    let Some(ext) = cacheable_extension(path) else {
+        let guessed = guess_filename_mime(path);
+        return f(guessed.as_deref());
+    };
+    {
+        let cache = FILENAME_MIMES
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get(ext) {
+            return f(cached.as_deref());
+        }
+    }
+    let guessed = guess_filename_mime(path);
+    if !FILENAME_MIMES_FULL.load(Ordering::Relaxed) {
+        let mut cache = FILENAME_MIMES
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.len() < MIME_CACHE_LIMIT {
+            let value = guessed.as_deref().map(Box::from);
+            cache.entry(Box::from(ext)).or_insert(value);
+            if cache.len() >= MIME_CACHE_LIMIT {
+                FILENAME_MIMES_FULL.store(true, Ordering::Relaxed);
+            }
+        } else {
+            FILENAME_MIMES_FULL.store(true, Ordering::Relaxed);
+        }
+    }
+    f(guessed.as_deref())
+}
+
+pub fn filename_mime(path: &Path) -> Option<String> {
+    with_filename_mime(path, |mime| mime.map(str::to_owned))
 }
 
 pub fn detect_mime(path: &Path) -> String {
@@ -671,6 +899,165 @@ mod tests {
         }];
         write_bookmarks_to(&path, &items).unwrap();
         assert_eq!(read_bookmarks_from(&path), items);
+    }
+
+    #[test]
+    fn filename_mime_matches_gio_on_matrix() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let names = [
+            "foo.png",
+            "foo.PNG",
+            "foo.Png",
+            "foo.jpg",
+            "foo.pdf",
+            "foo.txt",
+            "foo.TXT",
+            "foo.md",
+            "foo.Md",
+            "foo.rs",
+            "foo.c",
+            "foo.h",
+            "foo.ogg",
+            "foo.json",
+            "foo.toml",
+            "foo.xml",
+            "foo.db",
+            "foo.zip",
+            "foo.mp3",
+            "foo.mp4",
+            "foo.unknownext99999",
+            "archive.tar.gz",
+            "archive.tar.bz2",
+            "archive.tar.xz",
+            "archive.tar.zst",
+            "types.d.ts",
+            "a.b.png",
+            "file.eps.gz",
+            "foo.svg.gz",
+            "model.xmi.tar.bz2",
+            "libfoo.so.1",
+            "Makefile",
+            "Makefile.am",
+            "Makefile.in",
+            "README",
+            "README.md",
+            "README.foo",
+            "README.tar.gz",
+            "Dockerfile",
+            "Dockerfile.dev",
+            "CMakeLists.txt",
+            "cmakelists.txt",
+            "pom.xml",
+            "settings.xml",
+            "meson.build",
+            "thumbs.db",
+            "ehthumbs.db",
+            "Cargo.toml",
+            "perf.data",
+            "todo.txt",
+            "Uapi16Manifest.gz",
+            "001.vdr",
+            "noext",
+            "foo.",
+            "foo.txt~",
+            "foo.txt%",
+            "foo.txt,v",
+            ".gitignore",
+            ".env",
+            ".hidden.png",
+            ".tar.gz",
+            ".",
+            "/tmp/foo.png/",
+            "/tmp/dir/",
+            "foo\0.png",
+        ];
+        for name in names {
+            let path = Path::new(name);
+            let expected = if name.contains('\0') {
+                None
+            } else {
+                guess_filename_mime(path)
+            };
+            assert_eq!(filename_mime(path), expected, "{name:?}");
+            assert_eq!(filename_mime(path), expected, "repeat {name:?}");
+        }
+        for raw in [b"photo-\xff.png".as_slice(), b"photo.\xff".as_slice()] {
+            let path = Path::new(OsStr::from_bytes(raw));
+            assert_eq!(filename_mime(path), guess_filename_mime(path));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let link = dir.path().join("alias.png");
+        std::fs::write(&target, b"hello").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(filename_mime(&link), guess_filename_mime(&link));
+    }
+
+    #[test]
+    fn filename_mime_unique_extensions_stay_bounded() {
+        for i in 0..(MIME_CACHE_LIMIT * 2) {
+            let path = PathBuf::from(format!("u_{i}.zzuniq{i:05}"));
+            assert_eq!(filename_mime(&path), guess_filename_mime(&path));
+        }
+        let len = FILENAME_MIMES
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert!(len <= MIME_CACHE_LIMIT);
+        assert!(FILENAME_MIMES_FULL.load(Ordering::Relaxed));
+        for name in ["foo.png", "bar.rs", "x.tar.gz", "CMakeLists.txt"] {
+            let path = Path::new(name);
+            assert_eq!(filename_mime(path), guess_filename_mime(path));
+        }
+    }
+
+    #[test]
+    fn filename_mime_concurrent_threads_match_reference() {
+        let samples: Vec<PathBuf> = (0..128)
+            .map(|i| match i % 8 {
+                0 => PathBuf::from(format!("a_{i}.png")),
+                1 => PathBuf::from(format!("a_{i}.tar.gz")),
+                2 => PathBuf::from(format!("a_{i}.PNG")),
+                3 => PathBuf::from("CMakeLists.txt"),
+                4 => PathBuf::from("README.foo"),
+                5 => PathBuf::from(".hidden.png"),
+                6 => PathBuf::from(format!("a_{i}.uext{i:03}")),
+                _ => PathBuf::from(format!("a_{i}.rs")),
+            })
+            .collect();
+        let expected: Vec<Option<String>> =
+            samples.iter().map(|p| guess_filename_mime(p)).collect();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let samples = &samples;
+                let expected = &expected;
+                scope.spawn(move || {
+                    for round in 0..4 {
+                        for idx in 0..samples.len() {
+                            let i = (idx + t * 17 + round * 31) % samples.len();
+                            assert_eq!(filename_mime(&samples[i]), expected[i]);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn matches_mime_handles_exact_glob_inheritance_and_nul() {
+        assert!(matches_mime("image/png", "image/png"));
+        assert!(matches_mime("", ""));
+        assert!(matches_mime("image/png", "image/*"));
+        assert!(!matches_mime("text/plain", "image/*"));
+        assert!(!matches_mime("image/png", "*/*"));
+        assert_eq!(
+            matches_mime("text/markdown", "text/plain"),
+            gio::content_type_is_a("text/markdown", "text/plain")
+        );
+        assert!(!matches_mime("application/x-tar", "application/pdf"));
+        assert!(!matches_mime("image/png\0", "image/png"));
+        assert!(!matches_mime("image/png", "image/\0png"));
     }
 
     #[test]

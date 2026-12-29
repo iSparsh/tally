@@ -250,7 +250,13 @@ pub fn matching_menu_actions(s: &Ui, surface: MenuSurface) -> Vec<PluginActionIn
         return Vec::new();
     };
     let catalog = s.services.plugins();
-    if catalog.records.is_empty() {
+    let has_surface_actions = catalog.records.iter().any(|r| {
+        r.usable()
+            && r.manifest
+                .as_ref()
+                .is_some_and(|m| m.actions.iter().any(|a| a.menus.contains(&surface)))
+    });
+    if !has_surface_actions {
         return Vec::new();
     }
     let (paths, has_folder, mimes) = match surface {
@@ -258,16 +264,14 @@ pub fn matching_menu_actions(s: &Ui, surface: MenuSurface) -> Vec<PluginActionIn
             let paths = selection_paths_for_menu(s);
             let mut has_folder = false;
             let mut mimes = Vec::with_capacity(paths.len());
+            let pane = s.pane();
             for path in &paths {
-                let is_dir = s
-                    .pane()
-                    .entry(path)
-                    .is_some_and(|entry| entry.is_dir_like());
-                has_folder |= is_dir;
-                let mime = if is_dir {
-                    Some("inode/directory".to_owned())
-                } else {
-                    tally_core::xdg::filename_mime(path)
+                let mime = match pane.entry(path) {
+                    Some(entry) => {
+                        has_folder |= entry.is_dir_like();
+                        entry.mime().map(str::to_owned)
+                    }
+                    None => tally_core::xdg::filename_mime(path),
                 };
                 mimes.push(mime);
             }
@@ -501,20 +505,25 @@ fn selection_matches(
     paths: &[PathBuf],
     settings: &BTreeMap<String, SettingValue>,
 ) -> bool {
+    let needs_folder_scan =
+        surface == MenuSurface::File && (!action.folders || !action.mime.is_empty());
+    let needs_mimes = surface == MenuSurface::File && !action.mime.is_empty();
     let mut has_folder = false;
-    let mut mimes = Vec::with_capacity(paths.len());
-    for path in paths {
-        let is_dir = ui
-            .pane()
-            .entry(path)
-            .is_some_and(|entry| entry.is_dir_like());
-        has_folder |= is_dir;
-        let mime = if is_dir {
-            Some("inode/directory".to_owned())
-        } else {
-            tally_core::xdg::filename_mime(path)
-        };
-        mimes.push(mime);
+    let mut mimes = Vec::with_capacity(if needs_mimes { paths.len() } else { 0 });
+    if needs_folder_scan {
+        let pane = ui.pane();
+        for path in paths {
+            let entry = pane.entry(path);
+            let is_dir = entry.is_some_and(|entry| entry.is_dir_like());
+            has_folder |= is_dir;
+            if needs_mimes {
+                let mime = match entry {
+                    Some(entry) => entry.mime().map(str::to_owned),
+                    None => tally_core::xdg::filename_mime(path),
+                };
+                mimes.push(mime);
+            }
+        }
     }
     let ctx = SelectionContext {
         surface,

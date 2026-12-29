@@ -471,7 +471,7 @@ impl Entry {
                 if self.is_dir_like() {
                     return Some(Mime::of(FOLDER_MIME));
                 }
-                crate::xdg::filename_mime(Path::new(&*self.name)).map(|mime| Mime::of(&mime))
+                crate::xdg::with_filename_mime(Path::new(&*self.name), |mime| mime.map(Mime::of))
             })
             .map(|mime| mime.name.as_str())
     }
