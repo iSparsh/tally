@@ -63,6 +63,7 @@ pub struct NetworkMount {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "test-fixtures", derive(Default))]
 pub struct Drive {
     pub device: PathBuf,
     uuid: String,

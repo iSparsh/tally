@@ -363,3 +363,706 @@ fn the_accent_picker_takes_the_keyboard_and_escape_leaves_settings_open() {
     let settings = f.rt.state.settings.as_ref().expect("settings stay open");
     assert!(settings.accent.is_none());
 }
+
+fn pane_key(f: &Fixture) -> String {
+    crate::state::pane_focus_key(f.rt.state.pane().id)
+}
+
+fn open_apps(count: usize) -> Vec<tally_core::xdg::AppEntry> {
+    (0..count)
+        .map(|i| tally_core::xdg::AppEntry {
+            id: format!("app{i:02}.desktop"),
+            name: format!("App {i:02}"),
+            icon: None,
+            comment: None,
+        })
+        .collect()
+}
+
+fn dummy_job(
+    id: u64,
+    label: &str,
+    current: std::path::PathBuf,
+    paused: bool,
+    queued: bool,
+) -> crate::services::JobView {
+    crate::services::JobView {
+        queued,
+        id,
+        label: label.into(),
+        progress: tally_core::operations::Progress {
+            operation: label.into(),
+            current,
+            done_items: 0,
+            total_items: 1,
+            done_bytes: 0,
+            total_bytes: 100,
+            paused,
+            passed: Vec::new(),
+        },
+        running: true,
+        paused,
+        kind: crate::services::JobKind::Transfer,
+        started: (!queued).then(|| std::time::Instant::now() - std::time::Duration::from_secs(5)),
+        ended: None,
+        heard: Some(std::time::Instant::now()),
+        pace: None,
+        first: None,
+        items: 1,
+        trail: std::collections::VecDeque::new(),
+        opened: None,
+        destination: Some(std::path::PathBuf::from("/tmp/dest")),
+        report: None,
+        origin: None,
+        diagnostic: None,
+        seen: false,
+        note: None,
+    }
+}
+
+fn test_conflict(f: &Fixture) -> tally_core::operations::Conflict {
+    tally_core::operations::Conflict {
+        source: f.path("a.txt"),
+        destination: f.path("b.txt"),
+        is_dir: false,
+        top_level: true,
+    }
+}
+
+fn mounted_drive(f: &Fixture) -> tally_core::mounts::Drive {
+    let mut drive = tally_core::mounts::Drive::default();
+    drive.name = "Backup".into();
+    drive.device = f.path("device");
+    drive.mountpoint = Some(f.path("mount"));
+    drive.removable = true;
+    drive
+}
+
+#[test]
+fn focused_cancel_enter_and_space_dismiss_dialogs_without_acting() {
+    crate::isolated_test::run(
+        "keys::modal_tests::focused_cancel_enter_and_space_dismiss_dialogs_without_acting",
+        || {
+            for confirm_key in [Key::Enter, Key::Text(" ".into())] {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                let file_a = f.path("a.txt");
+                let entry = f.rt.state.pane().entry(&file_a).cloned().unwrap();
+                let target = tally_core::operations::DeleteTarget::selected(&entry);
+                let drive = mounted_drive(&f);
+                for dialog in [
+                    Dialog::ConfirmDelete {
+                        targets: vec![target.clone()],
+                        in_trash: false,
+                        no_trash: false,
+                    },
+                    Dialog::EmptyTrash {
+                        targets: vec![target],
+                        size: 1,
+                    },
+                    Dialog::RestoreItem(Box::new(entry)),
+                    Dialog::ReplaceSave(vec![file_a.clone()]),
+                    Dialog::ClearRecent,
+                    Dialog::Quit,
+                    Dialog::Eject {
+                        drive: drive.clone(),
+                    },
+                    Dialog::EjectTrash {
+                        drive: drive.clone(),
+                        count: 2,
+                        size: 42,
+                    },
+                    Dialog::EjectWarning {
+                        drive: drive.clone(),
+                        error: "check failed".into(),
+                    },
+                    Dialog::Unlock {
+                        drive: drive.clone(),
+                        edit: rune::TextEdit::new("secret"),
+                        error: None,
+                    },
+                ] {
+                    f.set(|s| s.dialog = Some(dialog));
+                    f.focus_button("Cancel");
+                    f.press(confirm_key.clone());
+                    assert!(f.rt.state.dialog.is_none());
+                    assert!(file_a.exists());
+                    assert!(f.rt.state.jobs.is_empty());
+                    assert!(f.rt.state.leaving.is_none());
+                    assert!(!f.rt.state.drive_busy.contains(&drive.device));
+                }
+                let (reply, answers) = crossbeam_channel::unbounded();
+                let conflict = test_conflict(&f);
+                f.set(|s| {
+                    s.conflicts.push((42, conflict.clone(), reply, false));
+                    s.dialog = Some(Dialog::Conflict {
+                        conflict,
+                        apply_to_all: false,
+                    });
+                });
+                f.focus_button("Cancel");
+                f.press(confirm_key.clone());
+                assert!(f.rt.state.dialog.is_none(), "Conflict {confirm_key:?}");
+                assert!(answers.try_recv().is_err(), "Conflict answered on Cancel");
+                assert!(
+                    f.rt.state.cancelling_jobs.contains(&42),
+                    "Conflict job cancelled"
+                );
+
+                let into = f.path("sub");
+                std::fs::create_dir_all(&into).unwrap();
+                std::fs::write(into.join("a.txt"), "there").unwrap();
+                let moving = file_a.clone();
+                f.rt.update(move |s, _| {
+                    crate::actions::paste_paths(s, vec![moving], into, false);
+                });
+                until(&mut f, |s| !s.conflicts.is_empty());
+                assert!(f.rt.state.services.working());
+                f.set(|s| s.dialog = Some(Dialog::Quit));
+                f.focus_button("Cancel");
+                f.press(confirm_key.clone());
+                assert!(
+                    !matches!(f.rt.state.dialog, Some(Dialog::Quit)),
+                    "Quit working {confirm_key:?}"
+                );
+                assert!(f.rt.state.leaving.is_none(), "Quit working {confirm_key:?}");
+                let (_, _, reply, _) = f.rt.state.conflicts.remove(0);
+                let _ = reply.send(tally_core::operations::ConflictChoice::Skip);
+                until(&mut f, |s| s.jobs.iter().all(|job| !job.running));
+            }
+        },
+    );
+}
+
+#[test]
+fn drive_eject_dialogs_warn_and_respect_cancel() {
+    crate::isolated_test::run(
+        "keys::modal_tests::drive_eject_dialogs_warn_and_respect_cancel",
+        || {
+            let mut f = Fixture::new(&["a.txt"]);
+            let drive = mounted_drive(&f);
+            let mount = drive.mountpoint.clone().unwrap();
+            f.set(|s| {
+                s.jobs
+                    .push(dummy_job(7, "Copy", mount.join("file.bin"), false, false));
+                s.dialog = Some(Dialog::Eject {
+                    drive: drive.clone(),
+                });
+            });
+            let texts: Vec<String> = f.rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(
+                texts.iter().any(|t| t.contains("Operations in progress")),
+                "Eject should warn about active job: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == "Queue Eject"),
+                "Eject should offer Queue Eject: {texts:?}"
+            );
+            assert_eq!(focused_name(&f), "Cancel");
+            f.press(Key::Enter);
+            assert!(f.rt.state.dialog.is_none());
+            assert!(!f.rt.state.drive_busy.contains(&drive.device));
+
+            f.set(|s| {
+                s.dialog = Some(Dialog::EjectWarning {
+                    drive: drive.clone(),
+                    error: "trash check failed".into(),
+                });
+            });
+            let texts: Vec<String> = f.rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(
+                texts.iter().any(|t| t.contains("Operations in progress")),
+                "EjectWarning should warn about active job: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == "Queue Eject"),
+                "EjectWarning should offer Queue Eject: {texts:?}"
+            );
+            f.focus_button("More Info");
+            f.press(Key::Enter);
+            assert!(matches!(
+                f.rt.state.dialog,
+                Some(Dialog::ErrorDetails { .. })
+            ));
+            f.press(Key::Escape);
+            assert!(f.rt.state.dialog.is_none());
+        },
+    );
+}
+
+#[test]
+fn nested_popups_dismiss_top_layer_first() {
+    crate::isolated_test::run(
+        "keys::modal_tests::nested_popups_dismiss_top_layer_first",
+        || {
+            let mut f = Fixture::new(&["a.txt", "b.txt"]);
+            let file = f.path("a.txt");
+
+            f.set(|s| {
+                s.window_size = [500.0, 700.0];
+                s.sidebar_open = true;
+                s.preview_open = true;
+            });
+            assert!(f.rt.state.sidebar_open && f.rt.state.preview_open);
+            f.press(Key::Escape);
+            assert!(
+                !f.rt.state.preview_open,
+                "Escape closed sidebar before preview drawer"
+            );
+            assert!(f.rt.state.sidebar_open, "Escape closed both narrow drawers");
+            f.press(Key::Escape);
+            assert!(!f.rt.state.sidebar_open);
+
+            f.set(|s| {
+                s.window_size = [500.0, 700.0];
+                s.preview_open = true;
+                let entry = s.pane().entry(&file).unwrap();
+                s.access_edit = Some(crate::state::AccessEdit {
+                    field: crate::state::AccessField::Permissions,
+                    target: tally_core::operations::DeleteTarget::selected(entry),
+                    seen: entry.mode,
+                    mode: 0o644,
+                });
+            });
+            f.press(Key::Escape);
+            assert!(f.rt.state.access_edit.is_none());
+            assert!(f.rt.state.preview_open);
+            f.press(Key::Escape);
+            assert!(!f.rt.state.preview_open);
+
+            f.set(|s| {
+                s.window_size = [1280.0, 800.0];
+                s.operations_open = true;
+                crate::actions::open_properties(s, file.clone());
+            });
+            f.press(Key::Escape);
+            assert!(f.rt.state.dialog.is_none());
+            assert!(f.rt.state.operations_open);
+            f.press(Key::Escape);
+            assert!(!f.rt.state.operations_open);
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+
+            f.set(|s| {
+                crate::actions::show_settings(s, None);
+                crate::palette::open(s);
+            });
+            f.press(Key::Escape);
+            assert!(f.rt.state.palette.is_none());
+            assert!(f.rt.state.settings.is_some());
+            f.press(Key::Escape);
+            assert!(f.rt.state.settings.is_none());
+
+            f.set(|s| {
+                crate::actions::open_properties(s, file.clone());
+                s.context_menu = Some(crate::menus::ContextMenuState {
+                    point: rune::PointerPress { x: 100.0, y: 100.0 },
+                    target: Some(file.clone()),
+                    drive: None,
+                    place: None,
+                    tab: None,
+                    tailnet: None,
+                });
+            });
+            f.press(Key::Escape);
+            assert!(
+                f.rt.state.context_menu.is_none(),
+                "Escape should close context menu above dialog"
+            );
+            assert!(
+                f.rt.state.dialog.is_some(),
+                "Escape closed dialog underneath context menu"
+            );
+            f.press(Key::Escape);
+            assert!(f.rt.state.dialog.is_none());
+
+            f.set(|s| {
+                crate::palette::open(s);
+                s.context_menu = Some(crate::menus::ContextMenuState {
+                    point: rune::PointerPress { x: 100.0, y: 100.0 },
+                    target: Some(file.clone()),
+                    drive: None,
+                    place: None,
+                    tab: None,
+                    tailnet: None,
+                });
+            });
+            f.press(Key::Escape);
+            assert!(f.rt.state.context_menu.is_none());
+            assert!(f.rt.state.palette.is_some());
+            f.press(Key::Escape);
+            assert!(f.rt.state.palette.is_none());
+
+            f.set(|s| {
+                crate::actions::open_glance(s);
+                s.context_menu = Some(crate::menus::ContextMenuState {
+                    point: rune::PointerPress { x: 100.0, y: 100.0 },
+                    target: Some(file.clone()),
+                    drive: None,
+                    place: None,
+                    tab: None,
+                    tailnet: None,
+                });
+            });
+            f.rt.frame(0.05);
+            f.press(Key::Escape);
+            assert!(
+                f.rt.state.context_menu.is_none(),
+                "context_menu over glance stayed open on Escape; glance={}",
+                f.rt.state.glance.is_some()
+            );
+            assert!(f.rt.state.glance.is_some());
+            f.press(Key::Escape);
+            assert!(f.rt.state.glance.is_none());
+
+            f.rt.hooks.on_field_menu = Some(crate::menus::open_field_menu);
+            let right_click = |f: &mut Fixture, label: &str| {
+                let rect =
+                    f.rt.elements()
+                        .into_iter()
+                        .find(|e| e.role == "textbox" && e.label.as_deref() == Some(label))
+                        .unwrap_or_else(|| panic!("no textbox {label}"))
+                        .rect;
+                let (x, y) = (rect[0] + 12.0, rect[1] + rect[3] / 2.0);
+                f.rt.secondary_down(x, y);
+                f.rt.secondary_up(x, y);
+                f.frame();
+            };
+
+            f.press_with(Key::Command('l'), ctrl());
+            right_click(&mut f, "Location");
+            assert!(f.rt.state.field_menu.is_some());
+            f.press(Key::Delete);
+            f.press_with(Key::Command('t'), ctrl());
+            assert!(file.exists());
+            assert_eq!(f.rt.state.tabs.len(), 1);
+            f.press(Key::Escape);
+            assert!(f.rt.state.field_menu.is_none());
+            assert!(f.rt.state.location_edit.is_some());
+            f.press(Key::Escape);
+            assert!(f.rt.state.location_edit.is_none());
+
+            f.press_with(Key::Command('f'), ctrl());
+            right_click(&mut f, "Search files");
+            assert!(f.rt.state.field_menu.is_some());
+            f.press(Key::Escape);
+            assert!(f.rt.state.field_menu.is_none());
+            assert!(f.rt.state.search_open);
+            f.press(Key::Escape);
+            assert!(!f.rt.state.search_open);
+
+            f.set(|s| crate::actions::run_command(s, "connect-server"));
+            right_click(&mut f, "Address");
+            assert!(f.rt.state.field_menu.is_some());
+            f.press(Key::Escape);
+            assert!(f.rt.state.field_menu.is_none());
+            assert!(matches!(f.rt.state.dialog, Some(Dialog::ConnectServer(_))));
+            f.press(Key::Escape);
+            assert!(f.rt.state.dialog.is_none());
+
+            f.set(|s| {
+                s.open_with_apps = open_apps(3);
+                s.open_with_filter = rune::TextEdit::new("app");
+                s.open_with_selected = 2;
+                s.dialog = Some(Dialog::OpenWith {
+                    paths: vec![file.clone()],
+                });
+            });
+            f.blur();
+            f.press(Key::Escape);
+            assert!(f.rt.state.dialog.is_none());
+            assert!(
+                f.rt.state.open_with_filter.text.is_empty(),
+                "Escape via on_key should clear open_with_filter"
+            );
+            assert_eq!(
+                f.rt.state.open_with_selected, 0,
+                "Escape via on_key should reset open_with_selected"
+            );
+        },
+    );
+}
+
+#[test]
+fn waiting_jobs_operations_popover_and_preview_focus_return_cleanly() {
+    crate::isolated_test::run(
+        "keys::modal_tests::waiting_jobs_operations_popover_and_preview_focus_return_cleanly",
+        || {
+            let mut f = Fixture::new(&["a.txt", "b.txt"]);
+            let file = f.path("a.txt");
+            let job_path = f.path("a.txt");
+            f.set(|s| {
+                s.jobs.push(dummy_job(99, "Copy", job_path, true, false));
+                s.operations_open = true;
+            });
+            let before_tabs = f.rt.state.tabs.len();
+            f.press(Key::Delete);
+            f.press_with(Key::Delete, shift());
+            f.press_with(Key::Command('t'), ctrl());
+            f.press_with(Key::Command('l'), ctrl());
+            f.press(Key::Function(3));
+            assert!(file.exists(), "Delete bypassed operations popover");
+            assert!(
+                f.rt.state.dialog.is_none(),
+                "Shift+Delete bypassed operations popover"
+            );
+            assert_eq!(
+                f.rt.state.tabs.len(),
+                before_tabs,
+                "Ctrl+T bypassed operations popover"
+            );
+            assert!(
+                f.rt.state.location_edit.is_none(),
+                "Ctrl+L bypassed operations popover"
+            );
+            assert_eq!(
+                f.rt.state.tab().panes.len(),
+                1,
+                "F3 bypassed operations popover"
+            );
+            f.press(Key::Escape);
+            assert!(!f.rt.state.operations_open);
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+
+            f.rt.click("operations-button");
+            f.frame();
+            assert!(f.rt.state.operations_open);
+            let mut reached_details = false;
+            for _ in 0..10 {
+                f.press(Key::Tab);
+                let name = focused_name(&f);
+                assert!(
+                    matches!(
+                        name.as_str(),
+                        "Close" | "Show Details" | "Hide Details" | "Resume" | "Cancel"
+                    ),
+                    "{name:?} {:?}",
+                    f.focused_key()
+                );
+                reached_details |= name.ends_with("Details");
+            }
+            assert!(reached_details);
+            f.press(Key::Escape);
+            assert!(!f.rt.state.operations_open);
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+
+            f.set(|s| {
+                s.window_size = [1280.0, 800.0];
+                s.preview_open = true;
+            });
+            tab_to(&mut f, "Permissions: ");
+            f.press(Key::Escape);
+            assert_eq!(f.focused(), Some((pane_key(&f), true)));
+
+            f.set(|s| {
+                s.window_size = [500.0, 700.0];
+                s.preview_open = true;
+            });
+            for _ in 0..TAB_LIMIT {
+                f.press(Key::Tab);
+                if f.focused_key().as_deref() == Some("preview-drawer-close") {
+                    break;
+                }
+            }
+            f.press(Key::Escape);
+            assert!(!f.rt.state.preview_open);
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+
+            let (reply, answers) = crossbeam_channel::unbounded();
+            let conflict = test_conflict(&f);
+            f.set(|s| {
+                s.operations_open = true;
+                s.conflicts.push((99, conflict, reply, false));
+            });
+            assert!(matches!(f.rt.state.dialog, Some(Dialog::Conflict { .. })));
+            f.press_with(Key::Delete, shift());
+            assert!(matches!(f.rt.state.dialog, Some(Dialog::Conflict { .. })));
+            f.press(Key::Escape);
+            assert!(answers.try_recv().is_err());
+            assert!(f.rt.state.dialog.is_none());
+            assert!(f.rt.state.operations_open);
+            f.press(Key::Escape);
+            assert!(!f.rt.state.operations_open);
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+
+            f.set(|s| {
+                s.window_size = [1280.0, 800.0];
+                s.preview_open = true;
+                let entry = s.pane().entry(&file).unwrap();
+                s.access_edit = Some(crate::state::AccessEdit {
+                    field: crate::state::AccessField::Permissions,
+                    target: tally_core::operations::DeleteTarget::selected(entry),
+                    seen: entry.mode,
+                    mode: 0o644,
+                });
+            });
+            let (reply, answers) = crossbeam_channel::unbounded();
+            let conflict = test_conflict(&f);
+            f.set(|s| s.conflicts.push((100, conflict, reply, false)));
+            assert!(matches!(f.rt.state.dialog, Some(Dialog::Conflict { .. })));
+            f.press(Key::Escape);
+            assert!(answers.try_recv().is_err());
+            assert!(f.rt.state.dialog.is_none());
+            assert!(f.rt.state.access_edit.is_some());
+            f.press(Key::Escape);
+            assert!(f.rt.state.access_edit.is_none());
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+        },
+    );
+}
+
+#[test]
+fn split_tab_switches_active_pane_and_traps_modal_focus() {
+    crate::isolated_test::run(
+        "keys::modal_tests::split_tab_switches_active_pane_and_traps_modal_focus",
+        || {
+            let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+            f.press(Key::Function(3));
+            until(&mut f, |s| s.tab().panes.len() == 2 && !s.pane().loading);
+            let p0 = f.rt.state.tab().panes[0].id;
+            let p1 = f.rt.state.tab().panes[1].id;
+            let k0 = crate::state::pane_focus_key(p0);
+            let k1 = crate::state::pane_focus_key(p1);
+            assert_eq!(f.focused_key(), Some(k1.clone()));
+            assert_eq!(f.rt.state.tab().active, 1);
+            f.press(Key::Function(6));
+            assert_eq!(f.focused_key(), Some(k0.clone()));
+            assert_eq!(f.rt.state.tab().active, 0);
+
+            let mut reached_second = false;
+            for _ in 0..TAB_LIMIT {
+                f.press(Key::Tab);
+                if f.focused_key().as_deref() == Some(&k1) {
+                    reached_second = true;
+                    break;
+                }
+            }
+            assert!(reached_second, "Tab never reached second split pane");
+            assert_eq!(f.rt.state.tab().active, 1);
+
+            let p0_before = f.rt.state.tab().panes[0].cursor.clone();
+            let p1_before = f.rt.state.tab().panes[1].cursor.clone();
+            f.press(Key::Down);
+            assert_eq!(f.rt.state.tab().panes[0].cursor, p0_before);
+            assert_ne!(f.rt.state.tab().panes[1].cursor, p1_before);
+
+            let mut reached_first = false;
+            for _ in 0..TAB_LIMIT {
+                f.press_with(Key::Tab, shift());
+                if f.focused_key().as_deref() == Some(&k0) {
+                    reached_first = true;
+                    break;
+                }
+            }
+            assert!(
+                reached_first,
+                "Shift+Tab never returned to first split pane"
+            );
+            assert_eq!(f.rt.state.tab().active, 0);
+
+            let file = f.path("a.txt");
+            f.set(|s| crate::actions::open_properties(s, file));
+            for _ in 0..10 {
+                f.press(Key::Tab);
+                let fk = f.focused_key().unwrap_or_default();
+                assert!(
+                    fk != k0 && fk != k1,
+                    "Tab escaped modal into split pane {fk}"
+                );
+            }
+            f.press(Key::Escape);
+            assert_eq!(f.focused_key(), Some(k0.clone()));
+
+            for _ in 0..TAB_LIMIT {
+                f.press(Key::Tab);
+                if f.focused_key().as_deref() == Some("pane-close-0") {
+                    break;
+                }
+            }
+            assert_eq!(f.focused_key().as_deref(), Some("pane-close-0"));
+            f.press(Key::Enter);
+            assert_eq!(f.rt.state.tab().panes.len(), 1);
+            assert_eq!(f.focused(), Some((k1, true)));
+        },
+    );
+}
+
+#[test]
+fn location_and_search_dismiss_cleanly_in_every_order() {
+    crate::isolated_test::run(
+        "keys::modal_tests::location_and_search_dismiss_cleanly_in_every_order",
+        || {
+            let mut f = Fixture::new(&["alpha.txt", "beta.txt"]);
+            let start = f.rt.state.pane().location.clone();
+
+            f.press_with(Key::Command('l'), ctrl());
+            assert!(f.rt.state.location_edit.is_some());
+            f.type_text("/nonexistent");
+            f.press(Key::Escape);
+            assert!(f.rt.state.location_edit.is_none());
+            assert_eq!(f.rt.state.pane().location, start);
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+
+            f.press_with(Key::Command('l'), ctrl());
+            assert!(f.rt.state.location_edit.is_some());
+            f.blur();
+            f.press(Key::Escape);
+            assert!(f.rt.state.location_edit.is_none());
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+
+            f.press_with(Key::Command('f'), ctrl());
+            assert!(f.rt.state.search_open);
+            f.type_text("alpha");
+            assert_eq!(f.rt.state.search_edit.text, "alpha");
+            f.press(Key::Escape);
+            assert!(!f.rt.state.search_open);
+            assert!(f.rt.state.search_edit.text.is_empty());
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+
+            f.press_with(Key::Command('f'), ctrl());
+            f.type_text("beta");
+            f.press_with(Key::Command('l'), ctrl());
+            assert!(f.rt.state.search_open && f.rt.state.location_edit.is_some());
+            f.press(Key::Escape);
+            assert!(f.rt.state.location_edit.is_none());
+            assert!(f.rt.state.search_open);
+            f.press(Key::Escape);
+            assert!(!f.rt.state.search_open || f.focused_key() == Some(pane_key(&f)));
+            if f.rt.state.search_open {
+                f.press(Key::Escape);
+            }
+            assert!(!f.rt.state.search_open);
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+
+            f.press_with(Key::Command('l'), ctrl());
+            assert!(f.rt.state.location_edit.is_some());
+            f.press_with(Key::Command('f'), ctrl());
+            assert!(f.rt.state.search_open);
+            assert!(
+                f.rt.state.location_edit.is_none(),
+                "opening search should close location_edit"
+            );
+            f.press(Key::Escape);
+            assert!(!f.rt.state.search_open);
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+
+            f.press_with(Key::Command('f'), ctrl());
+            f.type_text("alpha");
+            f.press(Key::Tab);
+            assert_ne!(f.focused_key(), Some(pane_key(&f)));
+            f.press(Key::Escape);
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+            assert!(f.rt.state.search_open);
+            f.press(Key::Escape);
+            assert!(!f.rt.state.search_open);
+            assert!(f.rt.state.search_edit.text.is_empty());
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+
+            f.type_text("be");
+            assert!(f.rt.state.search_open);
+            assert_eq!(f.rt.state.search_edit.text, "be");
+            f.press(Key::Escape);
+            assert!(!f.rt.state.search_open);
+            assert!(f.rt.state.search_edit.text.is_empty());
+            assert_eq!(f.focused_key(), Some(pane_key(&f)));
+        },
+    );
+}

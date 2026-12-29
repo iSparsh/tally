@@ -531,7 +531,10 @@ pub fn panes_area(child: El) -> El {
 pub fn pane_close(s: &Ui, k: &Kit, index: usize) -> El {
     crate::toolbar::command_button(s, "close-pane", &lucide::X, "Close Pane")
         .control_size(ControlSize::Small)
-        .on_press(move |s: &mut Ui| s.close_pane(s.active_tab, index))
+        .on_press(move |s: &mut Ui, tx: &mut Tx| {
+            s.close_pane(s.active_tab, index);
+            crate::keys::back_to_pane(s, tx);
+        })
         .build(k)
         .press_scale(crate::view::PRESS_SCALE)
         .key(format!("pane-close-{index}"))

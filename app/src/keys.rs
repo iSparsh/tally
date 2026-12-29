@@ -89,6 +89,16 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return leaving;
     }
+    if s.context_menu.is_some() {
+        if matches!(&ev.key, Key::Escape) {
+            s.context_menu = None;
+            if s.inline_edit.is_none() && s.location_edit.is_none() {
+                s.focus = FocusArea::View;
+            }
+            return true;
+        }
+        return false;
+    }
     if s.glance.is_some() {
         if mods.shift && crate::glance::skip(s, &ev.key) {
             return true;
@@ -148,6 +158,8 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 Some(crate::state::Dialog::IncomingTransfer { .. })
             ) {
                 crate::nearby::decline_incoming_transfer(s);
+            } else if matches!(s.dialog, Some(crate::state::Dialog::OpenWith { .. })) {
+                crate::dialogs::dismiss_open_with(s);
             } else {
                 s.dialog = None;
             }
@@ -164,21 +176,19 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         back_to_pane(s, tx);
         return true;
     }
-    if s.context_menu.is_some() && matches!(&ev.key, Key::Escape) {
-        s.context_menu = None;
-        s.focus = FocusArea::View;
-        return true;
-    }
-    if s.context_menu.is_some() || s.menus.display_open || s.menus.main_open {
+    if s.menus.display_open || s.menus.main_open {
         return false;
     }
     if s.access_edit.is_some() {
         return crate::preview::access_key(s, ev, tx);
     }
-    if s.operations_open && matches!(&ev.key, Key::Escape) {
-        s.operations_open = false;
-        s.focus = FocusArea::View;
-        return true;
+    if s.operations_open {
+        if matches!(&ev.key, Key::Escape) {
+            s.operations_open = false;
+            s.focus = FocusArea::View;
+            return true;
+        }
+        return false;
     }
     if let Some(settings) = &s.settings {
         let recording = settings.recorders.values().any(|r| r.is_recording());
@@ -193,6 +203,15 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if matches!(&ev.key, Key::Escape) && vim::escape(s, tx, waiting) {
+        return true;
+    }
+    if matches!(&ev.key, Key::Escape)
+        && s.dragging.is_empty()
+        && s.preview_open
+        && !crate::view::preview_fits(s)
+    {
+        s.preview_open = false;
+        back_to_pane(s, tx);
         return true;
     }
     if matches!(&ev.key, Key::Escape)
@@ -300,6 +319,7 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('f') && !mods.shift {
+        s.location_edit = None;
         s.search_open = true;
         s.search_edit.focused = true;
         s.focus = FocusArea::Search;
