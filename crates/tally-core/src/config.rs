@@ -595,6 +595,13 @@ impl Default for Thumbnails {
     }
 }
 
+impl Thumbnails {
+    pub fn allows(&self, size: u64) -> bool {
+        self.policy != ThumbnailPolicy::Never
+            && size <= self.max_file_mib.saturating_mul(1024 * 1024)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThumbnailPolicy {

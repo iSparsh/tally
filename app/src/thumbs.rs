@@ -5,27 +5,39 @@ use std::path::{Path, PathBuf};
 use rune::Image;
 
 const IMAGES_KEPT: usize = 1024;
+const FAILURES_KEPT: usize = 8192;
 
 #[derive(Default)]
 pub struct Thumbs {
     images: HashMap<PathBuf, Option<Image>>,
     oldest: VecDeque<PathBuf>,
+    failed: VecDeque<PathBuf>,
 }
 
 impl Thumbs {
     pub fn insert(&mut self, path: PathBuf, image: Option<Image>) {
         let holds = image.is_some();
-        let held = self
-            .images
-            .insert(path.clone(), image)
-            .is_some_and(|old| old.is_some());
-        if holds && !held {
-            self.oldest.push_back(path);
-        } else if !holds && held {
-            self.oldest.retain(|other| other != &path);
+        let (queue, other, kept) = if holds {
+            (&mut self.oldest, &mut self.failed, IMAGES_KEPT)
+        } else {
+            (&mut self.failed, &mut self.oldest, FAILURES_KEPT)
+        };
+        match self.images.get_mut(&path) {
+            Some(held) => {
+                let moved = held.is_some() != holds;
+                *held = image;
+                if moved {
+                    other.retain(|other| other != &path);
+                    queue.push_back(path);
+                }
+            }
+            None => {
+                queue.push_back(path.clone());
+                self.images.insert(path, image);
+            }
         }
-        while self.oldest.len() > IMAGES_KEPT {
-            if let Some(path) = self.oldest.pop_front() {
+        while queue.len() > kept {
+            if let Some(path) = queue.pop_front() {
                 self.images.remove(&path);
             }
         }
@@ -36,11 +48,14 @@ impl Thumbs {
             .retain(|path, image| keep(path, image.is_some()));
         self.oldest
             .retain(|path| matches!(self.images.get(path), Some(Some(_))));
+        self.failed
+            .retain(|path| matches!(self.images.get(path), Some(None)));
     }
 
     pub fn clear(&mut self) {
         self.images.clear();
         self.oldest.clear();
+        self.failed.clear();
     }
 }
 

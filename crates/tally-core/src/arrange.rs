@@ -66,12 +66,23 @@ impl Arrange {
 }
 
 fn matching(entries: &[Entry], needle: &str) -> Vec<usize> {
-    let keep = |i: &usize| entries[*i].name.to_lowercase().contains(needle);
+    let keep = |i: &usize| mentions(&entries[*i].name, needle);
     if entries.len() < PARALLEL_FROM {
         (0..entries.len()).filter(keep).collect()
     } else {
         (0..entries.len()).into_par_iter().filter(keep).collect()
     }
+}
+
+fn mentions(name: &str, needle: &str) -> bool {
+    if !name.is_ascii() {
+        return name.to_lowercase().contains(needle);
+    }
+    needle.is_empty()
+        || name
+            .as_bytes()
+            .windows(needle.len())
+            .any(|part| part.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -184,6 +195,33 @@ impl Arrangement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtering_ignores_case_like_lowercasing_both_sides() {
+        let names = [
+            "",
+            "a",
+            "Read.ME",
+            "readme",
+            "xİy",
+            "K",
+            "ÉTÉ.txt",
+            "été",
+            "ΟΔΟΣ",
+        ];
+        let needles = [
+            "", "a", "me", ".me", "readme!", "i", "k", "é", "té.", "ς", "σ",
+        ];
+        for name in names {
+            for needle in needles {
+                assert_eq!(
+                    mentions(name, needle),
+                    name.to_lowercase().contains(needle),
+                    "{name:?} {needle:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn lookups_agree_with_the_rows_they_describe() {

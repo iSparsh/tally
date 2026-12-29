@@ -124,6 +124,7 @@ fn line_height(style: rune::TextStyle) -> f32 {
 const CUT_OPACITY: f32 = 0.55;
 const DRAG_SOURCE_OPACITY: f32 = 0.35;
 const FALLBACK_VIEWPORT: [f32; 2] = [760.0, 600.0];
+const FALLBACK_GRID_WIDTH: f32 = 900.0;
 const ROW_INPUT_INSET: f32 = 2.0;
 const TILE_INPUT_HEIGHT: f32 = 28.0;
 
@@ -187,10 +188,17 @@ fn is_drop_target(s: &Ui, pane_id: u64, path: &Path) -> bool {
     matches!(&s.spring, Some((SpringTarget::Folder(p, DropSite::Pane(id)), _)) if p == path && *id == pane_id)
 }
 
-fn drag_source(e: El, s: &Ui, k: &Kit, pane_id: u64, path: &Path, whole_selection: bool) -> El {
+fn drag_source(
+    e: El,
+    s: &Ui,
+    k: &Kit,
+    pane_id: u64,
+    path: &Arc<Path>,
+    whole_selection: bool,
+) -> El {
     let card = CardStyle::from_kit(k);
-    let carried = path.to_path_buf();
-    let lifted = path.to_path_buf();
+    let carried = path.clone();
+    let lifted = path.clone();
     e.opacity(entry_opacity(s, path))
         .opacity_motion(k.motion.control)
         .drag_out(move |s: &Ui| {
@@ -275,7 +283,7 @@ fn drag_visual(s: &Ui, pane: &Pane, entry: &Entry) -> drag_card::Visual {
     if let Some(Some(image)) = pane.thumbnails.get(&entry.path()) {
         return drag_card::Visual::Picture(image.clone());
     }
-    if let Some(image) = system_icon(s, entry, drag_card::VISUAL)
+    if let Some(image) = system_icon(s, &s.services.config(), entry, drag_card::VISUAL)
         && image.size().is_some()
     {
         return drag_card::Visual::Picture(image);
@@ -283,18 +291,19 @@ fn drag_visual(s: &Ui, pane: &Pane, entry: &Entry) -> drag_card::Visual {
     drag_card::Visual::Icon(builtin_icon(entry))
 }
 
-fn folder_drop(e: El, pane_id: u64, target: PathBuf) -> El {
+fn folder_drop(e: El, pane_id: u64, target: &Arc<Path>) -> El {
     let refuse = target.clone();
     let hover = target.clone();
     let feedback = target.clone();
+    let target = target.clone();
     e.on_drop_files(move |s: &mut Ui, files, tx| {
-        actions::drop_files(s, pane_id, Some(target.clone()), files, tx)
+        actions::drop_files(s, pane_id, Some(target.to_path_buf()), files, tx)
     })
     .accepts_drag(move |_: &Ui, paths| actions::takes_from(&refuse, paths))
     .on_drop_hover(move |s: &mut Ui, over, tx: &mut Tx| {
         actions::spring_hover(
             s,
-            SpringTarget::Folder(hover.clone(), DropSite::Pane(pane_id)),
+            SpringTarget::Folder(hover.to_path_buf(), DropSite::Pane(pane_id)),
             over,
             tx,
         )
@@ -346,9 +355,9 @@ fn tile_selection_fill(s: &Ui, k: &Kit, focused: bool) -> Color {
 
 fn context_handler(
     pane_id: u64,
-    path: PathBuf,
+    path: Arc<Path>,
 ) -> impl Fn(&mut Ui, rune::PointerPress, &mut Tx) + Clone + 'static {
-    move |s, point, _| actions::context_for(s, pane_id, Some(path.clone()), point)
+    move |s, point, _| actions::context_for(s, pane_id, Some(path.to_path_buf()), point)
 }
 
 fn current_folder(pane: &Pane) -> Option<PathBuf> {
@@ -384,9 +393,9 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
             .child(place_banner(s, pane, k))
             .child(miller(s, cx, pane, &config).grow(1.0));
     }
-    let viewport = cx
-        .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
-        .unwrap_or(FALLBACK_VIEWPORT);
+    let measured = cx.layout_size(&format!("{}-scroll", pane.scroll_key_for()));
+    let viewport = measured.unwrap_or(FALLBACK_VIEWPORT);
+    let grid_width = measured.map_or(FALLBACK_GRID_WIDTH, |size| size[0]);
     let columns = if view == ViewMode::List {
         fitted_columns(&config, viewport[0], pane.shows_location())
     } else {
@@ -399,15 +408,14 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         el()
     };
     let body = if view == ViewMode::Grid {
-        grid(s, cx, pane, k, &config, focused, viewport[1])
+        grid(s, pane, k, &config, focused, [grid_width, viewport[1]])
     } else {
         list(s, pane, k, &config, &columns, focused, viewport)
     };
     let draft = draft_inline(s, pane).map_or_else(el, |inline| {
         if view == ViewMode::Grid {
             let layout = grid_layout(
-                cx.layout_size(&format!("{}-scroll", pane.scroll_key_for()))
-                    .map_or(900.0, |size| size[0]),
+                grid_width,
                 grid_icon_size(s, &config),
                 grid_captions(pane, &config),
             );
@@ -731,7 +739,7 @@ fn list(
     let cols = columns.to_vec();
     let selected_key = cursor_index(pane).map(|i| RowKey::entry(pane.entries.keys()[i]));
     let reveal = s.marquee.as_ref().is_none_or(|m| !m.active_in(pane.id));
-    let rows = col()
+    let mut rows = col()
         .key(list_rows_key(pane))
         .role("listbox")
         .label(pane.location.title())
@@ -778,15 +786,18 @@ fn list(
             },
         )
         .virtual_rows_version(version)
-        .virtual_row_heights(move |s: &Ui, i| {
-            match s.find_pane(key_prefix).and_then(|p| p.shown.rows.get(i)) {
-                Some(Row::Group(_)) => GROUP_HEADER_HEIGHT,
-                _ => height,
-            }
-        })
-        .virtual_row_heights_version((version, height.to_bits()))
         .reveal_selected(reveal)
         .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
+    if pane.shown.headers() > 0 {
+        rows = rows
+            .virtual_row_heights(move |s: &Ui, i| {
+                match s.find_pane(key_prefix).and_then(|p| p.shown.rows.get(i)) {
+                    Some(Row::Group(_)) => GROUP_HEADER_HEIGHT,
+                    _ => height,
+                }
+            })
+            .virtual_row_heights_version((version, height.to_bits()));
+    }
     if pane.shown.rows.is_empty() && !pane.loading {
         return pane_scroll(pane).child(empty_state(s, pane, k));
     }
@@ -835,17 +846,19 @@ fn list_row(
 ) -> El {
     let entry = &pane.entries[index];
     want(pane, index);
-    let path = entry.path();
+    let path: Arc<Path> = entry.path().into();
     let selected = pane.is_selected(index);
     let pane_id = pane.id;
     let dropping = entry.is_dir_like() && is_drop_target(s, pane_id, &path);
     let press = {
         let path = path.clone();
-        move |s: &mut Ui, tx: &mut Tx| actions::click_entry(s, pane_id, path.clone(), tx.mods())
+        move |s: &mut Ui, tx: &mut Tx| {
+            actions::click_entry(s, pane_id, path.to_path_buf(), tx.mods())
+        }
     };
     let open = {
         let path = path.clone();
-        move |s: &mut Ui, tx: &mut Tx| actions::double_click_entry(s, path.clone(), tx.mods())
+        move |s: &mut Ui, tx: &mut Tx| actions::double_click_entry(s, path.to_path_buf(), tx.mods())
     };
     let context = context_handler(pane_id, path.clone());
     let mut r = hoverable(
@@ -884,15 +897,19 @@ fn list_row(
         r = r.border(1.0, k.c.border_strong);
     }
     if entry.is_dir_like() {
-        r = folder_drop(r, pane_id, path.clone());
+        r = folder_drop(r, pane_id, &path);
     }
     if entry.is_dir_like()
         && !pane.location.is_archive()
-        && !pane.folder_sizes.contains_key(&path)
+        && !pane.folder_sizes.contains_key(&*path)
         && config.views.calculate_folder_sizes
     {
-        s.services
-            .request_folder_size(s.id, pane_id, path.clone(), config.views.folder_size_limit);
+        s.services.request_folder_size(
+            s.id,
+            pane_id,
+            path.to_path_buf(),
+            config.views.folder_size_limit,
+        );
     }
     let item = row()
         .key(format!("{}-item", path.to_string_lossy()))
@@ -900,7 +917,9 @@ fn list_row(
         .items_center()
         .shrink()
         .cursor(rune::Cursor::Default)
-        .child(entry_visual(s, pane, entry, k, config, icon_size, false));
+        .child(entry_visual(
+            s, pane, entry, &path, k, config, icon_size, false,
+        ));
     let item = match renaming(s, pane_id, &path) {
         Some(inline) => item.grow(1.0).child(
             inline_input(inline, k, height - ROW_INPUT_INSET * 2.0, false)
@@ -1111,9 +1130,9 @@ fn tile_row(layout: GridLayout) -> El {
         .items_start()
 }
 
-fn tile_cell(layout: GridLayout, entry: &Entry, tile: El) -> El {
+fn tile_cell(layout: GridLayout, path: &Path, tile: El) -> El {
     row()
-        .key(format!("cell-{}", entry.path().to_string_lossy()))
+        .key(format!("cell-{}", path.to_string_lossy()))
         .size(layout.cell_w, layout.tile_h)
         .justify_center()
         .items_start()
@@ -1122,19 +1141,15 @@ fn tile_cell(layout: GridLayout, entry: &Entry, tile: El) -> El {
 
 fn grid(
     s: &Ui,
-    cx: &mut Cx<Ui>,
     pane: &Pane,
     k: &'static Kit,
     config: &Arc<Config>,
     focused: bool,
-    viewport_h: f32,
+    [width, viewport_h]: [f32; 2],
 ) -> El {
     if pane.opening() {
         return reading(k, READING_SPINNER_SIZE).h_full();
     }
-    let width = cx
-        .layout_size(&format!("{}-scroll", pane.scroll_key_for()))
-        .map_or(900.0, |s| s[0]);
     let layout = grid_layout(
         width,
         grid_icon_size(s, config),
@@ -1192,11 +1207,7 @@ fn grid(
                         let mut r = tile_row(layout);
                         for row in &pane.shown.rows[tiles] {
                             if let Row::Entry(i) = row {
-                                r = r.child(tile_cell(
-                                    layout,
-                                    &pane.entries[*i],
-                                    grid_tile(s, pane, *i, k, &cfg, layout, focused),
-                                ));
+                                r = r.child(grid_tile(s, pane, *i, k, &cfg, layout, focused));
                             }
                         }
                         r
@@ -1244,18 +1255,22 @@ fn grid_tile(
 ) -> El {
     let entry = &pane.entries[index];
     want(pane, index);
-    let path = entry.path();
+    let path: Arc<Path> = entry.path().into();
     let selected = pane.is_selected(index);
     let pane_id = pane.id;
     let icon_size = grid_icon_size(s, config);
     let dropping = entry.is_dir_like() && is_drop_target(s, pane_id, &path);
     if entry.is_dir_like()
         && !pane.location.is_archive()
-        && !pane.folder_sizes.contains_key(&path)
+        && !pane.folder_sizes.contains_key(&*path)
         && config.views.calculate_folder_sizes
     {
-        s.services
-            .request_folder_size(s.id, pane_id, path.clone(), config.views.folder_size_limit);
+        s.services.request_folder_size(
+            s.id,
+            pane_id,
+            path.to_path_buf(),
+            config.views.folder_size_limit,
+        );
     }
     let mut tile = no_autoscroll(hoverable(
         k,
@@ -1281,11 +1296,13 @@ fn grid_tile(
     .cursor(rune::Cursor::Default)
     .on_press({
         let path = path.clone();
-        move |s: &mut Ui, tx: &mut Tx| actions::click_entry(s, pane_id, path.clone(), tx.mods())
+        move |s: &mut Ui, tx: &mut Tx| {
+            actions::click_entry(s, pane_id, path.to_path_buf(), tx.mods())
+        }
     })
     .on_double_press({
         let path = path.clone();
-        move |s: &mut Ui, tx: &mut Tx| actions::double_click_entry(s, path.clone(), tx.mods())
+        move |s: &mut Ui, tx: &mut Tx| actions::double_click_entry(s, path.to_path_buf(), tx.mods())
     })
     .on_secondary_press(context_handler(pane_id, path.clone()));
     tile = drag_source(tile, s, k, pane_id, &path, true);
@@ -1295,9 +1312,11 @@ fn grid_tile(
         tile = tile.border(1.0, k.c.border_strong);
     }
     if entry.is_dir_like() {
-        tile = folder_drop(tile, pane_id, path.clone());
+        tile = folder_drop(tile, pane_id, &path);
     }
-    tile = tile.child(entry_visual(s, pane, entry, k, config, icon_size, true));
+    tile = tile.child(entry_visual(
+        s, pane, entry, &path, k, config, icon_size, true,
+    ));
     let mut label = text(entry.name.clone())
         .font(k.ty.text_small)
         .color(k.c.text_base)
@@ -1317,9 +1336,7 @@ fn grid_tile(
     let mut captions = Vec::new();
     if pane.search.is_some() {
         captions.push(
-            entry
-                .path()
-                .parent()
+            path.parent()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
         );
@@ -1351,7 +1368,7 @@ fn grid_tile(
                 .truncate_middle()
         })));
     }
-    tile
+    tile_cell(layout, &path, tile)
 }
 
 static USER_DIRS: OnceLock<tally_core::xdg::UserDirs> = OnceLock::new();
@@ -1408,20 +1425,27 @@ struct Emblem {
     png: &'static [u8],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn entry_visual(
     s: &Ui,
     pane: &Pane,
     entry: &Entry,
+    path: &Path,
     k: &Kit,
     config: &Config,
     size: f32,
     tile: bool,
 ) -> El {
-    let thumb = pane.thumbnails.get(&entry.path()).and_then(|i| i.as_ref());
-    if entry.has_details() && !entry.is_dir_like() && !pane.thumbnails.contains_key(&entry.path()) {
+    let held = pane.thumbnails.get(path);
+    let thumb = held.and_then(|i| i.as_ref());
+    if held.is_none()
+        && entry.has_details()
+        && !entry.is_dir_like()
+        && (entry.is_symlink() || config.thumbnails.allows(entry.size))
+    {
         s.services.request_thumbnail(
             s.id,
-            entry.path(),
+            path.to_path_buf(),
             false,
             &config.thumbnails,
             (entry.size, entry.modified),
@@ -1442,8 +1466,8 @@ fn entry_visual(
         None if tile => el()
             .size(size, size)
             .center()
-            .child(entry_icon(s, entry, size, true)),
-        None => entry_icon(s, entry, size, false),
+            .child(icon_of(s, config, entry, size, true)),
+        None => icon_of(s, config, entry, size, false),
     };
     if !config.views.show_emblems {
         return visual;
@@ -1453,7 +1477,7 @@ fn entry_visual(
     } else if entry.is_dir()
         && s.drives
             .iter()
-            .any(|d| d.mountpoint.as_ref() == Some(&entry.path()))
+            .any(|d| d.mountpoint.as_deref() == Some(path))
     {
         &DRIVE_EMBLEM
     } else {
@@ -1465,7 +1489,7 @@ fn entry_visual(
     } else {
         0.0
     };
-    let image = theme_image(s, &[emblem.name], side).unwrap_or_else(|| {
+    let image = image_in(s, config, &[emblem.name], side).unwrap_or_else(|| {
         s.services
             .images()
             .load_scaled(emblem.png, side, display_scale())
@@ -1478,8 +1502,8 @@ fn entry_visual(
         .child(badge.absolute(inset, size - side - inset))
 }
 
-fn system_icon(s: &Ui, entry: &Entry, side: f32) -> Option<rune::Image> {
-    if s.services.config().appearance.icon_theme != IconTheme::System {
+fn system_icon(s: &Ui, config: &Config, entry: &Entry, side: f32) -> Option<rune::Image> {
+    if config.appearance.icon_theme != IconTheme::System {
         return None;
     }
     let known = entry
@@ -1501,7 +1525,11 @@ fn system_icon(s: &Ui, entry: &Entry, side: f32) -> Option<rune::Image> {
 pub(crate) const CHEVRON_NAMES: [&str; 2] = ["go-next-symbolic", "pan-end-symbolic"];
 
 pub(crate) fn theme_image(s: &Ui, names: &[&str], size: f32) -> Option<rune::Image> {
-    if names.is_empty() || s.services.config().appearance.icon_theme != IconTheme::System {
+    image_in(s, &s.services.config(), names, size)
+}
+
+fn image_in(s: &Ui, config: &Config, names: &[&str], size: f32) -> Option<rune::Image> {
+    if names.is_empty() || config.appearance.icon_theme != IconTheme::System {
         return None;
     }
     let image = s
@@ -1530,7 +1558,18 @@ pub(crate) fn theme_glyph(
     size: f32,
     color: Color,
 ) -> El {
-    match theme_image(s, names, size) {
+    glyph(s, &s.services.config(), names, fallback, size, color)
+}
+
+fn glyph(
+    s: &Ui,
+    config: &Config,
+    names: &[&str],
+    fallback: &'static rune::Icon,
+    size: f32,
+    color: Color,
+) -> El {
+    match image_in(s, config, names, size) {
         Some(image) => el()
             .size(size, size)
             .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
@@ -1550,8 +1589,12 @@ fn builtin_icon(entry: &Entry) -> &'static rune::Icon {
 }
 
 pub(crate) fn entry_icon(s: &Ui, entry: &Entry, size: f32, tile: bool) -> El {
+    icon_of(s, &s.services.config(), entry, size, tile)
+}
+
+fn icon_of(s: &Ui, config: &Config, entry: &Entry, size: f32, tile: bool) -> El {
     let side = size.round();
-    if let Some(image) = system_icon(s, entry, side) {
+    if let Some(image) = system_icon(s, config, entry, side) {
         return el()
             .size(side, side)
             .pixels_fit(image.pixels(), rune::SurfaceFit::Fit);
@@ -1734,7 +1777,7 @@ fn empty_state(s: &Ui, pane: &Pane, k: &Kit) -> El {
         .child(text(message).font(k.ty.ui).color(k.c.text_muted))
 }
 
-fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
+fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Arc<Config>) -> El {
     let k = crate::view::kit_for(s, cx);
     let icon_size = config.miller_icon_size();
     let height = row_height(config.views.density, icon_size);
@@ -1775,6 +1818,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                 Some(column) if !active => column.shown.stamp(),
                 _ => pane.shown.stamp(),
             };
+            let cfg = config.clone();
             let rows = col()
                 .key(miller_rows_key(pane.id, index))
                 .role("listbox")
@@ -1790,7 +1834,7 @@ fn miller(s: &Ui, cx: &mut Cx<Ui>, pane: &Pane, config: &Config) -> El {
                         let pane = s.find_pane(pane_id);
                         emit(miller_row_key(pane, index, active, i).as_str());
                     },
-                    move |s: &Ui, i| miller_row(s, pane_id, index, i, k, icon_size, height),
+                    move |s: &Ui, i| miller_row(s, pane_id, index, i, k, &cfg, icon_size, height),
                 )
                 .reveal_selected(active && !marqueeing)
                 .virtual_rows_version(stamp)
@@ -1941,12 +1985,14 @@ fn miller_index(pane: &Pane, column_index: usize, active: bool, place: usize) ->
     shown.order.get(place).copied()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn miller_row(
     s: &Ui,
     pane_id: u64,
     column_index: usize,
     index: usize,
     k: &Kit,
+    config: &Config,
     icon_size: f32,
     height: f32,
 ) -> El {
@@ -1966,12 +2012,12 @@ fn miller_row(
         return el();
     };
     want_from(wanted, entries, position);
-    let path = entry.path();
+    let path: Arc<Path> = entry.path().into();
     let dropping = entry.is_dir_like() && is_drop_target(s, pane_id, &path);
     let selected = if active {
         pane.is_selected(position)
     } else {
-        column.is_some_and(|column| column.selection.as_ref() == Some(&path))
+        column.is_some_and(|column| column.selection.as_deref() == Some(&*path))
     };
     let location = pane
         .miller
@@ -1980,7 +2026,7 @@ fn miller_row(
     let press = {
         let path = path.clone();
         let location = location.clone();
-        move |s: &mut Ui| actions::miller_click(s, pane_id, location.clone(), path.clone())
+        move |s: &mut Ui| actions::miller_click(s, pane_id, location.clone(), path.to_path_buf())
     };
     let context = {
         let path = path.clone();
@@ -1989,14 +2035,14 @@ fn miller_row(
                 .find_pane(pane_id)
                 .is_some_and(|pane| pane.selection.contains(&path))
             {
-                actions::miller_click(s, pane_id, location.clone(), path.clone());
+                actions::miller_click(s, pane_id, location.clone(), path.to_path_buf());
             }
-            actions::context_for(s, pane_id, Some(path.clone()), point);
+            actions::context_for(s, pane_id, Some(path.to_path_buf()), point);
         }
     };
     let open = {
         let path = path.clone();
-        move |s: &mut Ui| actions::miller_open(s, path.clone())
+        move |s: &mut Ui| actions::miller_open(s, path.to_path_buf())
     };
     let mut r = hoverable(
         k,
@@ -2030,14 +2076,11 @@ fn miller_row(
         r = r.border(1.0, k.c.border_strong);
     }
     if entry.is_dir_like() {
-        r = folder_drop(r, pane_id, path.clone());
+        r = folder_drop(r, pane_id, &path);
     }
-    let config = s.services.config();
-    let item = row()
-        .gap(6.0)
-        .items_center()
-        .shrink()
-        .child(entry_visual(s, pane, entry, k, &config, icon_size, false));
+    let item = row().gap(6.0).items_center().shrink().child(entry_visual(
+        s, pane, entry, &path, k, config, icon_size, false,
+    ));
     let item = match renaming(s, pane_id, &path) {
         Some(inline) => item
             .grow(1.0)
@@ -2053,8 +2096,9 @@ fn miller_row(
     };
     let r = r.child(row().grow(1.0).min_w(0.0).child(no_autoscroll(item)));
     if entry.is_dir_like() {
-        r.child(theme_glyph(
+        r.child(glyph(
             s,
+            config,
             &CHEVRON_NAMES,
             &crate::lucide::CHEVRON_RIGHT,
             MILLER_CHEVRON,

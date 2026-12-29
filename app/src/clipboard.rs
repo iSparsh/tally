@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 use rune::{ClipboardOffer, Tx};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tally_core::location::{Location, file_uri, uri_to_path};
 
 use crate::actions;
@@ -25,6 +26,7 @@ struct Selection {
 }
 
 static CLIP: Mutex<Option<Selection>> = Mutex::new(None);
+static CUTTING: AtomicBool = AtomicBool::new(false);
 
 fn offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
     let mut gnome = String::from(if cut { "cut" } else { "copy" });
@@ -89,16 +91,27 @@ pub fn set(paths: Vec<PathBuf>, cut: bool, tx: &mut Tx) {
 
 fn hold(content: ClipboardOffer, paths: HashSet<PathBuf>, cut: bool, tx: &mut Tx) {
     let owner = Arc::new(());
-    *CLIP.lock() = Some(Selection {
-        paths,
-        cut,
-        paste: None,
-        owner: owner.clone(),
-    });
+    {
+        let mut clip = CLIP.lock();
+        *clip = Some(Selection {
+            paths,
+            cut,
+            paste: None,
+            owner: owner.clone(),
+        });
+        CUTTING.store(cut, Ordering::Release);
+    }
     let services = crate::services::Services::global();
     services.wake();
     tx.copy_formats(content.on_lost(move || {
-        let lost = CLIP.lock().take_if(|clip| Arc::ptr_eq(&owner, &clip.owner));
+        let lost = {
+            let mut clip = CLIP.lock();
+            let lost = clip.take_if(|clip| Arc::ptr_eq(&owner, &clip.owner));
+            if lost.is_some() {
+                CUTTING.store(false, Ordering::Release);
+            }
+            lost
+        };
         if lost.is_some() {
             services.wake();
         }
@@ -349,9 +362,11 @@ pub fn summary() -> Option<(usize, bool)> {
 }
 
 pub fn is_cut(path: &Path) -> bool {
-    CLIP.lock()
-        .as_ref()
-        .is_some_and(|c| c.cut && c.paths.contains(path))
+    CUTTING.load(Ordering::Acquire)
+        && CLIP
+            .lock()
+            .as_ref()
+            .is_some_and(|c| c.cut && c.paths.contains(path))
 }
 
 #[cfg(test)]

@@ -14,12 +14,29 @@ const ESCAPE: u8 = 1;
 const NUMBER: u8 = 1;
 const TEXT: u8 = 2;
 const NO_TIME: i128 = i128::MAX;
+const NAMES_PER_ARENA: usize = 1024;
 
-struct Key {
+struct Key<'a> {
     class: u8,
     rank: i128,
-    name: Box<[u8]>,
+    name: &'a [u8],
     index: u32,
+}
+
+struct Names {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Names {
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let name = &self.bytes[start..end];
+            start = end;
+            name
+        })
+    }
 }
 
 fn push_integer(out: &mut Vec<u8>, digits: &[u8]) {
@@ -88,12 +105,29 @@ fn push_text(out: &mut Vec<u8>, text: &str) {
     out.push(END);
 }
 
-fn natural_key(name: &str) -> Box<[u8]> {
+fn push_natural_key(out: &mut Vec<u8>, name: &str) {
     let (base, extension) = split_extension(name);
-    let mut out = Vec::with_capacity(name.len() + 16);
-    push_text(&mut out, base);
-    push_text(&mut out, extension);
-    out.into_boxed_slice()
+    push_text(out, base);
+    push_text(out, extension);
+}
+
+fn names_of(entries: &[Entry], chosen: &[usize], key: SortKey) -> Names {
+    let mut bytes = Vec::new();
+    let ends = chosen
+        .iter()
+        .map(|&index| {
+            let entry = &entries[index];
+            if key == SortKey::Location {
+                let place = entry.place();
+                let folder = place.parent().map(|folder| folder.to_string_lossy());
+                push_natural_key(&mut bytes, &folder.unwrap_or_default());
+            } else {
+                push_natural_key(&mut bytes, &entry.name);
+            }
+            bytes.len()
+        })
+        .collect();
+    Names { bytes, ends }
 }
 
 fn time_rank(time: Option<SystemTime>) -> i128 {
@@ -115,13 +149,30 @@ fn label_of(entry: &Entry, key: SortKey) -> String {
     }
 }
 
+fn label_source(entry: &Entry, key: SortKey) -> Option<u64> {
+    match key {
+        SortKey::Owner => Some(entry.uid.into()),
+        SortKey::Group => Some(entry.gid.into()),
+        SortKey::Permissions => Some(u64::from(entry.mode & 0o777) | (entry.kind as u64) << 32),
+        _ => None,
+    }
+}
+
 fn label_ranks(entries: &[Entry], chosen: &[usize], key: SortKey) -> Vec<i128> {
     let mut places: HashMap<String, usize> = HashMap::new();
+    let mut known: HashMap<u64, usize> = HashMap::new();
     let seen: Vec<usize> = chosen
         .iter()
         .map(|&i| {
-            let next = places.len();
-            *places.entry(label_of(&entries[i], key)).or_insert(next)
+            let entry = &entries[i];
+            let mut place = || {
+                let next = places.len();
+                *places.entry(label_of(entry, key)).or_insert(next)
+            };
+            match label_source(entry, key) {
+                Some(source) => *known.entry(source).or_insert_with(place),
+                None => place(),
+            }
         })
         .collect();
     let mut labels: Vec<(String, usize)> = places.into_iter().collect();
@@ -156,7 +207,15 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
         SortKey::Type | SortKey::Owner | SortKey::Group | SortKey::Permissions
     )
     .then(|| label_ranks(entries, &chosen, sort.key));
-    let key = |at: usize| {
+    let parallel = chosen.len() >= PARALLEL_FROM;
+    let arena = |part: &[usize]| names_of(entries, part, sort.key);
+    let arenas: Vec<Names> = if parallel {
+        chosen.par_chunks(NAMES_PER_ARENA).map(arena).collect()
+    } else {
+        chosen.chunks(NAMES_PER_ARENA).map(arena).collect()
+    };
+    let names: Vec<&[u8]> = arenas.iter().flat_map(Names::iter).collect();
+    let key = |at: usize, name| {
         let index = chosen[at];
         let entry = &entries[index];
         let folder = entry.is_dir_like();
@@ -176,14 +235,6 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
                 labels.as_ref().map_or(0, |ranks| ranks[at])
             }
         };
-        let name = match sort.key {
-            SortKey::Location => {
-                let place = entry.place();
-                let folder = place.parent().map(|folder| folder.to_string_lossy());
-                natural_key(&folder.unwrap_or_default())
-            }
-            _ => natural_key(&entry.name),
-        };
         Key {
             class,
             rank,
@@ -196,7 +247,7 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
             let ord = a
                 .rank
                 .cmp(&b.rank)
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.name.cmp(b.name))
                 .then_with(|| {
                     let (a, b) = (&entries[a.index as usize], &entries[b.index as usize]);
                     let place = match sort.key {
@@ -209,14 +260,16 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
         })
     };
     let last = |a: &Key, b: &Key| -> Ordering { compare(a, b).then(a.index.cmp(&b.index)) };
-    if chosen.len() < PARALLEL_FROM {
-        let mut keys: Vec<Key> = (0..chosen.len()).map(key).collect();
-        keys.sort_unstable_by(last);
-        keys.into_iter().map(|key| key.index as usize).collect()
-    } else {
-        let mut keys: Vec<Key> = (0..chosen.len()).into_par_iter().map(key).collect();
+    if parallel {
+        let named = names.into_par_iter().enumerate();
+        let mut keys: Vec<Key> = named.map(|(at, name)| key(at, name)).collect();
         keys.par_sort_unstable_by(last);
         keys.par_iter().map(|key| key.index as usize).collect()
+    } else {
+        let named = names.into_iter().enumerate();
+        let mut keys: Vec<Key> = named.map(|(at, name)| key(at, name)).collect();
+        keys.sort_unstable_by(last);
+        keys.into_iter().map(|key| key.index as usize).collect()
     }
 }
 
@@ -243,6 +296,12 @@ mod tests {
         SortKey::Location,
         SortKey::Items,
     ];
+
+    fn natural_key(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_natural_key(&mut out, name);
+        out
+    }
 
     struct Random(u64);
 

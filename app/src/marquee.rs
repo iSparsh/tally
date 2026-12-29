@@ -31,6 +31,7 @@ pub struct Marquee {
     mode: Mode,
     active: bool,
     viewport: Option<[f32; 4]>,
+    measured_height: f32,
     tick: Option<f64>,
 }
 
@@ -138,6 +139,7 @@ pub fn attach(
         pane_id,
         scroll_key,
         layout,
+        viewport_h,
     ))
 }
 
@@ -149,7 +151,7 @@ fn measure_viewport(tx: &mut Tx, scroll_key: &str) {
     });
 }
 
-fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
+fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout, viewport_h: f32) -> El {
     rows.on_drag(move |s: &mut Ui, d, tx| match d.phase {
         rune::Phase::Down => {
             s.focus_pane_id(pane_id);
@@ -182,6 +184,7 @@ fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
                 mode,
                 active: false,
                 viewport: None,
+                measured_height: viewport_h,
                 tick: None,
             });
             measure_viewport(tx, &scroll_key);
@@ -211,7 +214,10 @@ fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
                 }
                 None => marquee.tick = None,
             }
-            measure_viewport(tx, &scroll_key);
+            if marquee.viewport.is_none() || marquee.measured_height != viewport_h {
+                marquee.measured_height = viewport_h;
+                measure_viewport(tx, &scroll_key);
+            }
             let marquee = marquee.clone();
             if let Some(pane) = s.find_pane_mut(pane_id).filter(|pane| !pane.single) {
                 select(pane, &marquee, layout);
@@ -273,14 +279,16 @@ fn select(pane: &mut Pane, marquee: &Marquee, layout: Layout) {
     };
     let anchor = nearest(marquee.from);
     let cursor = nearest(marquee.to);
-    let mut base = marquee.base.clone();
-    base.rebase(&pane.entries);
     let mut selection = match marquee.mode {
         Mode::Replace => Selection::on(&pane.entries),
-        Mode::Extend | Mode::Toggle => base.clone(),
+        Mode::Extend | Mode::Toggle => {
+            let mut base = marquee.base.clone();
+            base.rebase(&pane.entries);
+            base
+        }
     };
     for (index, _) in &hits {
-        if marquee.mode == Mode::Toggle && base.has(*index) {
+        if marquee.mode == Mode::Toggle && selection.has(*index) {
             selection.unmark(*index);
         } else {
             selection.mark(*index);
@@ -292,7 +300,9 @@ fn select(pane: &mut Pane, marquee: &Marquee, layout: Layout) {
     if cursor.is_some() {
         pane.cursor = cursor;
     }
-    pane.selection = selection;
+    if !pane.selection.based_on(&pane.entries) || pane.selection != selection {
+        pane.selection = selection;
+    }
 }
 
 fn items_within(pane: &Pane, layout: Layout, rect: [f32; 4], mut f: impl FnMut(usize, [f32; 4])) {
@@ -408,6 +418,7 @@ mod tests {
             mode,
             active: true,
             viewport: Some(VIEWPORT),
+            measured_height: VIEWPORT[3],
             tick: None,
         }
     }
