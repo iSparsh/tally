@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use rune::{El, Tx, el};
 use rune_kit::Kit;
@@ -30,8 +32,7 @@ pub struct Marquee {
     base_anchor: Option<PathBuf>,
     mode: Mode,
     active: bool,
-    viewport: Option<[f32; 4]>,
-    measured_height: f32,
+    view: Option<View>,
     tick: Option<f64>,
 }
 
@@ -59,32 +60,28 @@ pub enum Layout {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct View {
+    left: f32,
     top: f32,
+    width: f32,
     height: f32,
     offset: f32,
     max: f32,
-    width: f32,
 }
 
 impl View {
-    fn measure(
-        viewport: [f32; 4],
-        window: [f32; 2],
-        local: [f32; 2],
-        content: [f32; 2],
-    ) -> Option<View> {
-        let height = viewport[3];
-        if height.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return None;
-        }
-        let max = (content[1] - height).max(0.0);
-        Some(View {
-            top: viewport[1],
+    fn new([left, top, width, height]: [f32; 4], offset: f32, max: f32) -> Option<View> {
+        (height > 0.0).then_some(View {
+            left,
+            top,
+            width,
             height,
-            offset: (viewport[1] - (window[1] - local[1])).clamp(0.0, max),
+            offset,
             max,
-            width: content[0].max(0.0),
         })
+    }
+
+    fn point(&self, window: [f32; 2]) -> [f32; 2] {
+        [window[0] - self.left, window[1] - self.top + self.offset]
     }
 
     fn clamp(&self, point: [f32; 2]) -> [f32; 2] {
@@ -139,19 +136,27 @@ pub fn attach(
         pane_id,
         scroll_key,
         layout,
-        viewport_h,
     ))
 }
 
-fn measure_viewport(tx: &mut Tx, scroll_key: &str) {
-    tx.read_layout(scroll_key.to_owned(), |s: &mut Ui, rect, _| {
-        if let Some(marquee) = s.marquee.as_mut() {
-            marquee.viewport = rect;
+fn read_view(tx: &mut Tx, scroll_key: &str, f: impl FnOnce(&mut Ui, View, &mut Tx) + 'static) {
+    let rect = Rc::new(Cell::new(None));
+    let seen = rect.clone();
+    tx.read_layout(scroll_key.to_owned(), move |_: &mut Ui, rect, _| {
+        seen.set(rect);
+    });
+    tx.read_scroll_offset(scroll_key.to_owned(), move |s: &mut Ui, pos, tx| {
+        let view = rect
+            .get()
+            .zip(pos)
+            .and_then(|(rect, pos)| View::new(rect, pos.offset[1], pos.max[1]));
+        if let Some(view) = view {
+            f(s, view, tx);
         }
     });
 }
 
-fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout, viewport_h: f32) -> El {
+fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
     rows.on_drag(move |s: &mut Ui, d, tx| match d.phase {
         rune::Phase::Down => {
             s.focus_pane_id(pane_id);
@@ -176,52 +181,42 @@ fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout, viewport_
             s.focus = FocusArea::View;
             s.marquee = Some(Marquee {
                 pane: pane_id,
-                from: [d.start_x, d.start_y],
-                to: [d.x, d.y],
+                from: [0.0; 2],
+                to: [0.0; 2],
                 base,
                 base_cursor,
                 base_anchor,
                 mode,
                 active: false,
-                viewport: None,
-                measured_height: viewport_h,
+                view: None,
                 tick: None,
             });
-            measure_viewport(tx, &scroll_key);
+            let press = d.window_point();
+            read_view(tx, &scroll_key, move |s, view, _| {
+                if let Some(marquee) = s.marquee.as_mut() {
+                    marquee.from = view.point(press);
+                    marquee.to = marquee.from;
+                    marquee.view = Some(view);
+                }
+            });
         }
         rune::Phase::Move => {
             let Some(marquee) = s.marquee.as_mut() else {
                 return;
             };
             if !marquee.active && d.dx.hypot(d.dy) < THRESHOLD {
-                marquee.to = [d.x, d.y];
                 return;
             }
             marquee.active = true;
             let window = d.window_point();
-            let view = marquee
-                .viewport
-                .and_then(|viewport| View::measure(viewport, window, [d.x, d.y], [d.w, d.h]));
-            marquee.to = view.map_or([d.x, d.y], |view| view.clamp([d.x, d.y]));
-            match view.filter(|view| view.engaged(window[1])) {
-                Some(view) => {
-                    let now = tx.clock();
-                    if let Some(next) = view.step(window[1], elapsed(marquee.tick, now)) {
-                        tx.scroll_to_y(scroll_key.clone(), next);
-                    }
-                    marquee.tick = Some(now);
-                    tx.drag_repeat_after(AutoScrollConfig::default().interval);
-                }
-                None => marquee.tick = None,
+            if marquee.view.is_some_and(|view| view.engaged(window[1])) {
+                tx.drag_repeat_after(AutoScrollConfig::default().interval);
             }
-            if marquee.viewport.is_none() || marquee.measured_height != viewport_h {
-                marquee.measured_height = viewport_h;
-                measure_viewport(tx, &scroll_key);
-            }
-            let marquee = marquee.clone();
-            if let Some(pane) = s.find_pane_mut(pane_id).filter(|pane| !pane.single) {
-                select(pane, &marquee, layout);
-            }
+            let now = tx.clock();
+            let key = scroll_key.clone();
+            read_view(tx, &scroll_key, move |s, view, tx| {
+                follow(s, view, window, now, key, layout, tx);
+            });
         }
         rune::Phase::Up => {
             let Some(marquee) = s.marquee.take() else {
@@ -242,6 +237,34 @@ fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout, viewport_
             }
         }
     })
+}
+
+fn follow(
+    s: &mut Ui,
+    view: View,
+    window: [f32; 2],
+    now: f64,
+    scroll_key: String,
+    layout: Layout,
+    tx: &mut Tx,
+) {
+    let Some(marquee) = s.marquee.as_mut() else {
+        return;
+    };
+    marquee.view = Some(view);
+    marquee.to = view.clamp(view.point(window));
+    if view.engaged(window[1]) {
+        if let Some(next) = view.step(window[1], elapsed(marquee.tick, now)) {
+            tx.scroll_to_y(scroll_key, next);
+        }
+        marquee.tick = Some(now);
+    } else {
+        marquee.tick = None;
+    }
+    let marquee = marquee.clone();
+    if let Some(pane) = s.find_pane_mut(marquee.pane).filter(|pane| !pane.single) {
+        select(pane, &marquee, layout);
+    }
 }
 
 fn overlay(s: &Ui, pane_id: u64, k: &Kit) -> El {
@@ -417,8 +440,7 @@ mod tests {
             base_anchor: None,
             mode,
             active: true,
-            viewport: Some(VIEWPORT),
-            measured_height: VIEWPORT[3],
+            view: None,
             tick: None,
         }
     }
@@ -444,28 +466,16 @@ mod tests {
     }
 
     fn view(offset: f32, content_h: f32) -> View {
-        let window_y = 300.0;
-        let local_y = window_y - VIEWPORT[1] + offset;
-        View::measure(
-            VIEWPORT,
-            [10.0, window_y],
-            [10.0, local_y],
-            [WIDTH, content_h],
-        )
-        .expect("view")
+        View::new(VIEWPORT, offset, (content_h - VIEWPORT[3]).max(0.0)).expect("view")
     }
 
     #[test]
-    fn scroll_offset_and_bounds_come_from_pointer_geometry() {
+    fn points_follow_the_scroll_position() {
         let v = view(2000.0, 14_000.0);
-        assert_eq!(v.offset, 2000.0);
-        assert_eq!(v.max, 14_000.0 - VIEWPORT[3]);
+        assert_eq!(v.point([10.0, 300.0]), [10.0, 2200.0]);
         assert_eq!(v.clamp([-5.0, 0.0]), [0.0, 2000.0]);
         assert_eq!(v.clamp([WIDTH + 40.0, 9000.0]), [WIDTH, 2400.0]);
-        assert_eq!(
-            View::measure([0.0, 0.0, 10.0, 0.0], [0.0; 2], [0.0; 2], [1.0; 2]),
-            None
-        );
+        assert_eq!(View::new([0.0, 0.0, 10.0, 0.0], 0.0, 0.0), None);
     }
 
     #[test]
@@ -803,6 +813,17 @@ mod runtime_tests {
             .collect();
         selected.sort();
         assert_eq!(selected, under);
+        let drawn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref().is_some_and(|key| key.ends_with("marquee")))
+            .map(|e| e.rect)
+            .expect("marquee drawn");
+        let expected = [x + w / 2.0, top, gutter - (x + w / 2.0), bottom - top];
+        assert!(
+            drawn.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1.0),
+            "{drawn:?} {expected:?}"
+        );
         rt.pointer_up(x + w / 2.0, bottom);
         rt.frame(FRAME);
         rt.update(|s, _| s.pane_mut().clear_selection());
@@ -922,6 +943,50 @@ mod runtime_tests {
                 let expected = 2.0 * GRID_PAD + lines as f32 * (grid.tile_h + super::GRID_ROW_GAP);
                 assert_eq!(content_height(&rt), f64::from(expected));
                 assert_marquee_takes_the_items_under_it(&mut rt, grid.tile_h);
+            },
+        );
+    }
+
+    #[test]
+    fn marquee_takes_the_items_under_it_deep_in_a_large_folder() {
+        crate::isolated_test::run(
+            "marquee::runtime_tests::marquee_takes_the_items_under_it_deep_in_a_large_folder",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                for n in 0..2500 {
+                    std::fs::write(dir.path().join(format!("more-{n:04}.txt")), b"").unwrap();
+                }
+                for view in [ViewMode::List, ViewMode::Grid, ViewMode::Miller] {
+                    let mut rt = runtime(&dir, view);
+                    rt.poll = Some(crate::runtime::poll);
+                    rt.update(|s, _| crate::actions::set_view(s, view));
+                    settle(&mut rt);
+                    for offset in [4000.0, 8000.0, 13_000.0] {
+                        let key = scroll_key(&rt);
+                        rt.update(|_, tx| tx.scroll_to_y(key, offset));
+                        hold(&mut rt, 0.5);
+                        let config = rt.state.services.config();
+                        let height = match view {
+                            ViewMode::Grid => {
+                                crate::browser::grid_layout(
+                                    viewport(&rt)[2],
+                                    config.views.grid_icon_size,
+                                    0,
+                                )
+                                .tile_h
+                            }
+                            ViewMode::List => crate::browser::row_height(
+                                config.views.density,
+                                config.list_icon_size(),
+                            ),
+                            ViewMode::Miller => crate::browser::row_height(
+                                config.views.density,
+                                config.miller_icon_size(),
+                            ),
+                        };
+                        assert_marquee_takes_the_items_under_it(&mut rt, height);
+                    }
+                }
             },
         );
     }
