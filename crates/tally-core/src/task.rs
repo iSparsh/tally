@@ -489,7 +489,7 @@ impl Task {
             }),
             Self::Rename { .. } => {
                 let (from, to) = report.moved.first()?;
-                (from != to && !is_remote(from)).then(|| HistoryAction::Move {
+                (from != to).then(|| HistoryAction::Move {
                     pairs: vec![(from.clone(), to.clone())],
                     emptied: Vec::new(),
                 })

@@ -2744,25 +2744,35 @@ pub fn rename_in(path: &Path, new_name: &str, ctx: &OpContext) -> Result<OpRepor
     };
     let parent = path.parent().context("item has no parent folder")?;
     let new_name = ctx.fitted(parent, valid_name(new_name)?);
+    if is_remote(path) {
+        let file = gio_file(path);
+        let folder = file.parent().context("item has no parent folder")?;
+        let target = folder
+            .child_for_display_name(&new_name)
+            .or_else(|_| named::child(&folder, &new_name))?;
+        if target.equal(&file) {
+            return Ok(renamed(path.to_owned()));
+        }
+        let dest = PathBuf::from(target.uri().as_str());
+        if ctx.finished(path) {
+            return Ok(renamed(dest));
+        }
+        let begun = ctx.earlier().making.contains_key(path);
+        return ctx.cancellable(|cancel| {
+            if target.query_exists(Some(cancel)) {
+                if begun && !file.query_exists(Some(cancel)) && !cancel.is_cancelled() {
+                    return Ok(renamed(dest));
+                }
+                bail!("a file of that name already exists");
+            }
+            ctx.note(|journal| journal.making(path, &dest))?;
+            let to = file.set_display_name(&new_name, Some(cancel))?;
+            Ok(renamed(PathBuf::from(to.uri().as_str())))
+        });
+    }
     let dest = parent.join(&new_name);
     if dest == path || ctx.finished(path) {
         return Ok(renamed(dest));
-    }
-    if is_remote(path) {
-        let file = gio_file(path);
-        let target = file
-            .parent()
-            .context("item has no parent folder")?
-            .child_for_display_name(&new_name)?;
-        let target = PathBuf::from(target.uri().as_str());
-        let begun = ctx.earlier().making.contains_key(path);
-        let exists = |file: &gio::File| file.query_exists(gio::Cancellable::NONE);
-        if begun && !exists(&file) && exists(&gio_file(&target)) {
-            return Ok(renamed(target));
-        }
-        ctx.note(|journal| journal.making(path, &target))?;
-        let to = file.set_display_name(&new_name, gio::Cancellable::NONE)?;
-        return Ok(renamed(PathBuf::from(to.uri().as_str())));
     }
     if dest.symlink_metadata().is_ok() {
         if case_alias(path, &dest)? {
