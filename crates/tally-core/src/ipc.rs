@@ -61,7 +61,7 @@ pub fn socket_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("TALLY_RUNTIME_DIR") {
         return PathBuf::from(dir).join("ipc.sock");
     }
-    if let Some(dir) = dirs::runtime_dir() {
+    if let Some(dir) = crate::xdg::runtime_dir() {
         return dir.join("tally/ipc.sock");
     }
     let uid = rustix::process::getuid().as_raw();

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 
 use crate::config::SearchConfig;
 
@@ -41,8 +41,8 @@ impl SearchRules {
     }
 
     pub fn fingerprint(&self) -> u64 {
-        let mut hasher = Sha256::new();
-        hasher.update([u8::from(self.respect_gitignore)]);
+        let mut hasher = Context::new(&SHA256);
+        hasher.update(&[u8::from(self.respect_gitignore)]);
         let mut items: Vec<&str> = self
             .exclude
             .iter()
@@ -53,12 +53,14 @@ impl SearchRules {
         items.dedup();
         for item in items {
             hasher.update(item.as_bytes());
-            hasher.update([0]);
+            hasher.update(&[0]);
         }
-        let digest = hasher.finalize();
-        u64::from_le_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        ])
+        hasher
+            .finish()
+            .as_ref()
+            .first_chunk()
+            .copied()
+            .map_or(0, u64::from_le_bytes)
     }
 }
 
@@ -70,7 +72,7 @@ pub(crate) struct CompiledRules {
 
 impl CompiledRules {
     pub(crate) fn new(root: &Path, rules: &SearchRules) -> Self {
-        let home = dirs::home_dir();
+        let home = crate::xdg::home_dir();
         let mut exclude_names = BTreeSet::new();
         let mut exclude_paths = Vec::new();
         for raw in &rules.exclude {

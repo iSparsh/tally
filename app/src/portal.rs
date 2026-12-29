@@ -2,19 +2,52 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use gio::glib::{MainContext, MainLoop, Variant};
+use gio::prelude::*;
+use gio::{DBusConnection, DBusMethodInvocation, DBusNodeInfo};
+use tally_core::bus;
 use tally_core::location::Location;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
-use crate::services::{PortalChoice, PortalFilter, PortalRequest};
+use crate::services::PortalRequest;
 
 static STARTED: OnceLock<()> = OnceLock::new();
 const CLOSE_POLL: Duration = Duration::from_millis(500);
+
+const FILE_MANAGER: &str = "org.freedesktop.FileManager1";
+const FILE_MANAGER_PATH: &str = "/org/freedesktop/FileManager1";
+const FILE_MANAGER_METHODS: &str = r#"<node>
+<interface name="org.freedesktop.FileManager1">
+<method name="ShowItems"><arg name="URIs" type="as" direction="in"/><arg name="StartupId" type="s" direction="in"/></method>
+<method name="ShowFolders"><arg name="URIs" type="as" direction="in"/><arg name="StartupId" type="s" direction="in"/></method>
+<method name="ShowItemProperties"><arg name="URIs" type="as" direction="in"/><arg name="StartupId" type="s" direction="in"/></method>
+</interface>
+</node>"#;
+
+const CHOOSER_NAME: &str = "org.freedesktop.impl.portal.desktop.tally";
+const CHOOSER_PATH: &str = "/org/freedesktop/portal/desktop";
+const CHOOSER_METHODS: &str = r#"<node>
+<interface name="org.freedesktop.impl.portal.FileChooser">
+<method name="OpenFile"><arg name="handle" type="o" direction="in"/><arg name="app_id" type="s" direction="in"/><arg name="parent_window" type="s" direction="in"/><arg name="title" type="s" direction="in"/><arg name="options" type="a{sv}" direction="in"/><arg name="response" type="u" direction="out"/><arg name="results" type="a{sv}" direction="out"/></method>
+<method name="SaveFile"><arg name="handle" type="o" direction="in"/><arg name="app_id" type="s" direction="in"/><arg name="parent_window" type="s" direction="in"/><arg name="title" type="s" direction="in"/><arg name="options" type="a{sv}" direction="in"/><arg name="response" type="u" direction="out"/><arg name="results" type="a{sv}" direction="out"/></method>
+<method name="SaveFiles"><arg name="handle" type="o" direction="in"/><arg name="app_id" type="s" direction="in"/><arg name="parent_window" type="s" direction="in"/><arg name="title" type="s" direction="in"/><arg name="options" type="a{sv}" direction="in"/><arg name="response" type="u" direction="out"/><arg name="results" type="a{sv}" direction="out"/></method>
+</interface>
+</node>"#;
+const REQUEST_METHODS: &str = r#"<node>
+<interface name="org.freedesktop.impl.portal.Request">
+<method name="Close"/>
+</interface>
+</node>"#;
+
+const CHOSEN: u32 = 0;
+const CANCELLED: u32 = 1;
+const FAILED: u32 = 2;
+
+type Values = HashMap<String, Variant>;
 
 pub fn start(_services: Arc<crate::services::Services>) {
     if STARTED.set(()).is_err() {
@@ -30,31 +63,27 @@ pub fn start(_services: Arc<crate::services::Services>) {
         .ok();
 }
 
-struct FileChooser;
-
-struct FileManager {
-    services: Arc<crate::services::Services>,
-}
-
-#[zbus::interface(name = "org.freedesktop.FileManager1")]
-impl FileManager {
-    fn show_items(&self, uris: Vec<String>, startup_id: String) {
-        show(&self.services, &uris, false, &startup_id);
-    }
-
-    fn show_folders(&self, folders: Vec<String>, startup_id: String) {
-        show(&self.services, &folders, true, &startup_id);
-    }
-
-    fn show_item_properties(&self, uris: Vec<String>, startup_id: String) {
-        if let Some(path) = uris
-            .iter()
-            .find_map(|u| tally_core::location::uri_to_path(u))
-        {
-            self.services
-                .push_command(crate::services::AppCommand::Properties(path));
+fn manage(
+    services: &Arc<crate::services::Services>,
+    method: &str,
+    call: Option<(Vec<String>, String)>,
+) {
+    let Some((uris, startup_id)) = call else {
+        return;
+    };
+    match method {
+        "ShowItems" => show(services, &uris, false, &startup_id),
+        "ShowFolders" => show(services, &uris, true, &startup_id),
+        "ShowItemProperties" => {
+            if let Some(path) = uris
+                .iter()
+                .find_map(|uri| tally_core::location::uri_to_path(uri))
+            {
+                services.push_command(crate::services::AppCommand::Properties(path));
+            }
+            services.activate(&startup_id);
         }
-        self.services.activate(&startup_id);
+        _ => (),
     }
 }
 
@@ -93,53 +122,6 @@ fn grouped_locations(uris: &[String], folders: bool) -> Vec<(Location, Vec<PathB
     groups
 }
 
-#[zbus::interface(name = "org.freedesktop.impl.portal.FileChooser")]
-impl FileChooser {
-    async fn open_file(
-        &self,
-        #[zbus(object_server)] server: &zbus::ObjectServer,
-        handle: OwnedObjectPath,
-        _app_id: String,
-        parent_window: String,
-        title: String,
-        options: HashMap<String, OwnedValue>,
-    ) -> (u32, HashMap<String, OwnedValue>) {
-        choose(server, handle, Kind::Open, parent_window, title, options).await
-    }
-
-    async fn save_file(
-        &self,
-        #[zbus(object_server)] server: &zbus::ObjectServer,
-        handle: OwnedObjectPath,
-        _app_id: String,
-        parent_window: String,
-        title: String,
-        options: HashMap<String, OwnedValue>,
-    ) -> (u32, HashMap<String, OwnedValue>) {
-        choose(server, handle, Kind::Save, parent_window, title, options).await
-    }
-
-    async fn save_files(
-        &self,
-        #[zbus(object_server)] server: &zbus::ObjectServer,
-        handle: OwnedObjectPath,
-        _app_id: String,
-        parent_window: String,
-        title: String,
-        options: HashMap<String, OwnedValue>,
-    ) -> (u32, HashMap<String, OwnedValue>) {
-        choose(
-            server,
-            handle,
-            Kind::SaveFiles,
-            parent_window,
-            title,
-            options,
-        )
-        .await
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Open,
@@ -147,17 +129,13 @@ enum Kind {
     SaveFiles,
 }
 
-struct RequestHandle {
-    id: u64,
-    closed: Arc<std::sync::atomic::AtomicBool>,
-}
-
-#[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
-impl RequestHandle {
-    async fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        let id = self.id;
-        blocking::unblock(move || request_close(id)).await;
+impl Kind {
+    fn of(method: &str) -> Self {
+        match method {
+            "SaveFile" => Self::Save,
+            "SaveFiles" => Self::SaveFiles,
+            _ => Self::Open,
+        }
     }
 }
 
@@ -165,11 +143,11 @@ fn parse_request(
     kind: Kind,
     parent_window: String,
     title: String,
-    options: &HashMap<String, OwnedValue>,
+    options: &Values,
 ) -> Result<PortalRequest, String> {
     let save = kind != Kind::Open;
     let current_file = if kind == Kind::Save {
-        option_bytes(options, "current_file").and_then(absolute_path)
+        option(options, "current_file").and_then(absolute_path)
     } else {
         None
     };
@@ -178,7 +156,7 @@ fn parse_request(
     } else {
         Vec::new()
     };
-    let current_folder = option_bytes(options, "current_folder")
+    let current_folder = option(options, "current_folder")
         .and_then(absolute_path)
         .or_else(|| {
             current_file
@@ -186,7 +164,7 @@ fn parse_request(
                 .and_then(|p| p.parent().map(PathBuf::from))
         })
         .map(|path| tally_core::location::file_uri(&path));
-    let current_name = option_string(options, "current_name").or_else(|| {
+    let current_name = option(options, "current_name").or_else(|| {
         current_file
             .as_ref()
             .and_then(|p| p.file_name())
@@ -195,9 +173,9 @@ fn parse_request(
     Ok(PortalRequest {
         id: next_request_id(),
         save,
-        multiple: kind == Kind::Open && option_bool(options, "multiple").unwrap_or(false),
+        multiple: kind == Kind::Open && option(options, "multiple").unwrap_or(false),
         directory: kind == Kind::SaveFiles
-            || (kind == Kind::Open && option_bool(options, "directory").unwrap_or(false)),
+            || (kind == Kind::Open && option(options, "directory").unwrap_or(false)),
         title: if title.is_empty() {
             if save { "Save".into() } else { "Open".into() }
         } else {
@@ -208,25 +186,17 @@ fn parse_request(
         filters: if kind == Kind::SaveFiles {
             Vec::new()
         } else {
-            options
-                .get("filters")
-                .and_then(|v| Vec::<PortalFilter>::try_from(v.clone()).ok())
-                .unwrap_or_default()
+            option(options, "filters").unwrap_or_default()
         },
         current_filter: if kind == Kind::SaveFiles {
             None
         } else {
-            options
-                .get("current_filter")
-                .and_then(|v| PortalFilter::try_from(v.clone()).ok())
+            option(options, "current_filter")
         },
-        choices: options
-            .get("choices")
-            .and_then(|v| Vec::<PortalChoice>::try_from(v.clone()).ok())
-            .unwrap_or_default(),
-        accept_label: option_string(options, "accept_label"),
+        choices: option(options, "choices").unwrap_or_default(),
+        accept_label: option(options, "accept_label"),
         parent_window: (!parent_window.is_empty()).then_some(parent_window),
-        modal: option_bool(options, "modal").unwrap_or(true),
+        modal: option(options, "modal").unwrap_or(true),
         files,
     })
 }
@@ -243,11 +213,8 @@ fn absolute_path(mut bytes: Vec<u8>) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-fn save_file_names(options: &HashMap<String, OwnedValue>) -> Result<Vec<String>, String> {
-    let raw = options
-        .get("files")
-        .and_then(|v| Vec::<Vec<u8>>::try_from(v.clone()).ok())
-        .unwrap_or_default();
+fn save_file_names(options: &Values) -> Result<Vec<String>, String> {
+    let raw: Vec<Vec<u8>> = option(options, "files").unwrap_or_default();
     if raw.is_empty() {
         return Err("no files to save".into());
     }
@@ -271,57 +238,55 @@ fn save_file_names(options: &HashMap<String, OwnedValue>) -> Result<Vec<String>,
     Ok(names)
 }
 
-async fn choose(
-    server: &zbus::ObjectServer,
-    handle: OwnedObjectPath,
-    kind: Kind,
-    parent_window: String,
-    title: String,
-    options: HashMap<String, OwnedValue>,
-) -> (u32, HashMap<String, OwnedValue>) {
+async fn choose(bus: DBusConnection, kind: Kind, call: Variant) -> (u32, Values) {
+    let Some((handle, _, parent_window, title, options)) =
+        call.get::<(String, String, String, String, Values)>()
+    else {
+        return (FAILED, Values::new());
+    };
     let request = match parse_request(kind, parent_window, title, &options) {
         Ok(request) => request,
         Err(e) => {
             tracing::warn!("file chooser: {e}");
-            return (2, HashMap::new());
+            return (FAILED, Values::new());
         }
     };
-    let mut results = HashMap::new();
-    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let object = RequestHandle {
-        id: request.id,
-        closed: closed.clone(),
+    let id = request.id;
+    let closed = Arc::new(AtomicBool::new(false));
+    let close = {
+        let closed = closed.clone();
+        move |_: &DBusConnection, _: &str, _: Variant, invocation: DBusMethodInvocation| {
+            closed.store(true, Ordering::Release);
+            crate::services::detached(move || request_close(id));
+            invocation.return_value(None);
+        }
     };
-    if !matches!(server.at(&handle, object).await, Ok(true)) {
-        return (2, results);
-    }
+    let Ok(registered) = export(&bus, &handle, REQUEST_METHODS, close) else {
+        return (FAILED, Values::new());
+    };
     let cancel = closed.clone();
-    let response = blocking::unblock(move || forward(request, &cancel)).await;
-    let _ = server.remove::<RequestHandle, _>(&handle).await;
-    if closed.load(std::sync::atomic::Ordering::Acquire) {
-        return (1, results);
+    let response = gio::spawn_blocking(move || forward(request, &cancel)).await;
+    let _ = bus.unregister_object(registered);
+    if closed.load(Ordering::Acquire) {
+        return (CANCELLED, Values::new());
     }
     match response {
-        Ok(response) if !response.cancelled => {
-            let Some(uris) = owned(response.uris) else {
-                return (2, results);
-            };
-            results.insert("uris".into(), uris);
-            if let Some(filter) = response.current_filter.and_then(owned) {
-                results.insert("current_filter".into(), filter);
+        Ok(Ok(response)) if !response.cancelled => {
+            let mut results = Values::from([("uris".into(), response.uris.to_variant())]);
+            if let Some(filter) = response.current_filter {
+                results.insert("current_filter".into(), filter.to_variant());
             }
-            if !response.choices.is_empty()
-                && let Some(choices) = owned(response.choices)
-            {
-                results.insert("choices".into(), choices);
+            if !response.choices.is_empty() {
+                results.insert("choices".into(), response.choices.to_variant());
             }
-            (0, results)
+            (CHOSEN, results)
         }
-        Ok(_) => (1, results),
-        Err(e) => {
+        Ok(Ok(_)) => (CANCELLED, Values::new()),
+        Ok(Err(e)) => {
             tracing::warn!("file chooser: {e}");
-            (2, results)
+            (FAILED, Values::new())
         }
+        Err(_) => (FAILED, Values::new()),
     }
 }
 
@@ -347,32 +312,11 @@ fn next_request_id() -> u64 {
     }
 }
 
-fn option_bool(options: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
-    options
-        .get(key)
-        .and_then(|v| bool::try_from(v.clone()).ok())
+fn option<T: FromVariant>(options: &Values, key: &str) -> Option<T> {
+    options.get(key)?.get()
 }
 
-fn option_string(options: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
-    options
-        .get(key)
-        .and_then(|v| String::try_from(v.clone()).ok())
-}
-
-fn option_bytes(options: &HashMap<String, OwnedValue>, key: &str) -> Option<Vec<u8>> {
-    options
-        .get(key)
-        .and_then(|v| Vec::<u8>::try_from(v.clone()).ok())
-}
-
-fn owned(value: impl Into<zbus::zvariant::Value<'static>>) -> Option<OwnedValue> {
-    OwnedValue::try_from(value.into()).ok()
-}
-
-fn forward(
-    request: PortalRequest,
-    closed: &std::sync::atomic::AtomicBool,
-) -> Result<crate::services::PortalResponse> {
+fn forward(request: PortalRequest, closed: &AtomicBool) -> Result<crate::services::PortalResponse> {
     let mut stream = connect_or_launch()?;
     stream.set_read_timeout(Some(CLOSE_POLL))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -438,26 +382,58 @@ fn connect_or_launch() -> Result<UnixStream> {
     bail!("Tally did not start")
 }
 
+fn export(
+    bus: &DBusConnection,
+    path: &str,
+    methods: &str,
+    handle: impl Fn(&DBusConnection, &str, Variant, DBusMethodInvocation) + 'static,
+) -> Result<gio::RegistrationId> {
+    let node = DBusNodeInfo::for_xml(methods)?;
+    let interface = node.interfaces().first().context("no interface")?;
+    Ok(bus
+        .register_object(path, interface)
+        .method_call(move |bus, _, _, _, method, call, invocation| {
+            handle(&bus, method, call, invocation)
+        })
+        .build()?)
+}
+
 fn serve(with_file_manager: bool) -> Result<()> {
-    let connection =
-        zbus::blocking::Connection::session().context("connecting to the session bus")?;
-    if with_file_manager {
-        let services = crate::services::Services::global();
-        connection
-            .object_server()
-            .at("/org/freedesktop/FileManager1", FileManager { services })
-            .context("exporting FileManager1")?;
-        connection.request_name("org.freedesktop.FileManager1")?;
-    } else {
-        connection
-            .object_server()
-            .at("/org/freedesktop/portal/desktop", FileChooser)
-            .context("exporting FileChooser")?;
-        connection.request_name("org.freedesktop.impl.portal.desktop.tally")?;
-    }
-    loop {
-        std::thread::sleep(Duration::from_secs(3600));
-    }
+    let context = MainContext::new();
+    context.with_thread_default(|| {
+        let bus = bus::session().context("connecting to the session bus")?;
+        if with_file_manager {
+            let services = crate::services::Services::global();
+            export(
+                &bus,
+                FILE_MANAGER_PATH,
+                FILE_MANAGER_METHODS,
+                move |_, method, call, invocation| {
+                    manage(&services, method, call.get());
+                    invocation.return_value(None);
+                },
+            )?;
+            bus::own_name(&bus, FILE_MANAGER)?;
+        } else {
+            export(
+                &bus,
+                CHOOSER_PATH,
+                CHOOSER_METHODS,
+                |bus, method, call, invocation| {
+                    let answer = choose(bus.clone(), Kind::of(method), call);
+                    invocation.return_future_local(async { Ok(Some(answer.await.to_variant())) });
+                },
+            )?;
+            bus::own_name(&bus, CHOOSER_NAME)?;
+        }
+        let serving = MainLoop::new(Some(&context), false);
+        bus.connect_closed({
+            let serving = serving.clone();
+            move |_, _, _| serving.quit()
+        });
+        serving.run();
+        Ok(())
+    })?
 }
 
 pub fn run_daemon() -> Result<()> {
@@ -467,6 +443,7 @@ pub fn run_daemon() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::{PortalChoice, PortalFilter};
 
     #[test]
     fn reveal_preserves_remote_uris_and_refuses_foreign_file_hosts() {
@@ -509,29 +486,25 @@ mod tests {
         assert_eq!(grouped_locations(&uris, true).len(), 3);
     }
 
-    fn options(pairs: Vec<(&str, zbus::zvariant::Value<'static>)>) -> HashMap<String, OwnedValue> {
-        pairs
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), OwnedValue::try_from(v).unwrap()))
-            .collect()
+    fn options(pairs: Vec<(&str, Variant)>) -> Values {
+        pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
     }
 
-    fn bytes(text: &str) -> zbus::zvariant::Value<'static> {
+    fn bytes(text: &str) -> Variant {
         let mut raw = text.as_bytes().to_vec();
         raw.push(0);
-        zbus::zvariant::Value::from(raw)
+        raw.to_variant()
     }
 
-    fn names(list: &[&str]) -> zbus::zvariant::Value<'static> {
-        zbus::zvariant::Value::from(
-            list.iter()
-                .map(|n| {
-                    let mut raw = n.as_bytes().to_vec();
-                    raw.push(0);
-                    raw
-                })
-                .collect::<Vec<Vec<u8>>>(),
-        )
+    fn names(list: &[&str]) -> Variant {
+        list.iter()
+            .map(|n| {
+                let mut raw = n.as_bytes().to_vec();
+                raw.push(0);
+                raw
+            })
+            .collect::<Vec<Vec<u8>>>()
+            .to_variant()
     }
 
     #[test]
@@ -543,8 +516,8 @@ mod tests {
             &options(vec![
                 ("files", names(&["a.txt", "b c.png"])),
                 ("current_folder", bytes("/tmp/out")),
-                ("accept_label", "_Export".into()),
-                ("multiple", true.into()),
+                ("accept_label", "_Export".to_variant()),
+                ("multiple", true.to_variant()),
             ]),
         )
         .unwrap();
@@ -586,7 +559,7 @@ mod tests {
                 Kind::SaveFiles,
                 String::new(),
                 String::new(),
-                &options(vec![("files", zbus::zvariant::Value::from(vec![invalid]))]),
+                &options(vec![("files", vec![invalid].to_variant())]),
             )
             .is_err()
         );
@@ -610,7 +583,7 @@ mod tests {
             &options(vec![
                 ("current_file", bytes("/tmp/out/report.pdf")),
                 ("current_folder", bytes("/srv")),
-                ("current_name", "draft.pdf".into()),
+                ("current_name", "draft.pdf".to_variant()),
             ]),
         )
         .unwrap();
@@ -644,14 +617,14 @@ mod tests {
             String::new(),
             String::new(),
             &options(vec![
-                ("filters", filters.clone().into()),
-                ("current_filter", filters[1].clone().into()),
-                ("choices", choices.clone().into()),
-                ("multiple", true.into()),
-                ("directory", false.into()),
-                ("current_name", "ignored".into()),
+                ("filters", filters.to_variant()),
+                ("current_filter", filters[1].to_variant()),
+                ("choices", choices.to_variant()),
+                ("multiple", true.to_variant()),
+                ("directory", false.to_variant()),
+                ("current_name", "ignored".to_variant()),
                 ("files", names(&["ignored"])),
-                ("modal", false.into()),
+                ("modal", false.to_variant()),
             ]),
         )
         .unwrap();

@@ -3,7 +3,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crc32fast::Hasher;
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 
 use super::blocks::Blocks;
 use super::index::Index;
@@ -27,13 +27,13 @@ pub(crate) fn snapshot_path(
     show_hidden: bool,
     rules_fingerprint: u64,
 ) -> PathBuf {
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     hasher.update(root.as_os_str().as_bytes());
-    hasher.update([u8::from(show_hidden)]);
-    hasher.update(rules_fingerprint.to_le_bytes());
-    let digest = hasher.finalize();
+    hasher.update(&[u8::from(show_hidden)]);
+    hasher.update(&rules_fingerprint.to_le_bytes());
+    let digest = hasher.finish();
     let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
+    for byte in &digest.as_ref()[..8] {
         hex.push_str(&format!("{byte:02x}"));
     }
     cache_dir.join(SNAPSHOT_DIR).join(format!("{hex}.bin"))

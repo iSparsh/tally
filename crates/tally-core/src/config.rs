@@ -6,6 +6,7 @@ use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 
 use crate::entry::{GroupKey, SortKey};
+use crate::xdg;
 
 pub const SCHEMA_VERSION: u32 = 1;
 const BESIDE_LOCATION: &str = "operations";
@@ -714,16 +715,17 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<(Config, Vec<String>)> {
         let mut unknown = Vec::new();
-        let config: Config = serde_ignored::deserialize(toml::Deserializer::new(text), |path| {
-            unknown.push(path.to_string())
-        })
-        .map_err(|error| {
-            let line = error
-                .span()
-                .and_then(|span| text.get(..span.start))
-                .map_or(1, |before| before.matches('\n').count() + 1);
-            anyhow::anyhow!("line {line}: {}", error.message())
-        })?;
+        let config: Config = toml::Deserializer::parse(text)
+            .and_then(|parsed| {
+                serde_ignored::deserialize(parsed, |path| unknown.push(path.to_string()))
+            })
+            .map_err(|error| {
+                let line = error
+                    .span()
+                    .and_then(|span| text.get(..span.start))
+                    .map_or(1, |before| before.matches('\n').count() + 1);
+                anyhow::anyhow!("line {line}: {}", error.message())
+            })?;
         let mut warnings: Vec<String> = unknown
             .into_iter()
             .map(|p| format!("unknown setting `{p}`"))
@@ -824,36 +826,21 @@ pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("TALLY_CONFIG_DIR") {
         return PathBuf::from(dir);
     }
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("~/.config"))
-        .join("tally")
+    xdg::xdg_config_home().join("tally")
 }
 
 pub fn state_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("TALLY_STATE_DIR") {
         return PathBuf::from(dir);
     }
-    dirs::state_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/state"))
-        .join("tally")
+    xdg::state_home().join("tally")
 }
 
 pub fn cache_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("TALLY_CACHE_DIR") {
         return PathBuf::from(dir);
     }
-    dirs::cache_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".cache"))
-        .join("tally")
-}
-
-pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("TALLY_DATA_DIR") {
-        return PathBuf::from(dir);
-    }
-    dirs::data_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
-        .join("tally")
+    xdg::cache_home().join("tally")
 }
 
 #[cfg(test)]

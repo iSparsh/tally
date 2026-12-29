@@ -6,6 +6,7 @@ use serde_json::Value;
 use tally_core::location::Location;
 
 use crate::actions;
+use crate::services::newest::Lane;
 use crate::services::{AppCommand, OpEvent, PortalRequest, PortalResponse};
 use crate::state::{Dialog, StatusNote, Ui};
 
@@ -205,8 +206,9 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
             s.location_suggestion = None;
             s.location_highlight = None;
             let asked = text.clone();
-            s.services.offload(
+            s.services.newest_offload(
                 s.id,
+                Lane::Suggestions,
                 move || path_suggestions(&text),
                 move |s, _, (suggestions, first)| {
                     if s.location_suggest_query.as_ref() == Some(&asked) {
@@ -1314,7 +1316,7 @@ fn cancelled_chooser() -> PortalResponse {
 
 pub fn path_suggestions(input: &str) -> (Vec<String>, Option<String>) {
     let expanded = if let Some(rest) = input.strip_prefix("~/") {
-        dirs::home_dir()
+        tally_core::xdg::home_dir()
             .map(|h| h.join(rest).to_string_lossy().into_owned())
             .unwrap_or_else(|| input.to_string())
     } else {

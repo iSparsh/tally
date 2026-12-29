@@ -77,6 +77,7 @@ fn description_style(k: &Kit) -> TextStyle {
 }
 
 const THUMBNAILS_TAB: usize = 5;
+const SAVED_SHOWN: std::time::Duration = std::time::Duration::from_millis(1400);
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
 pub const SHORTCUTS_TAB: usize = 7;
 pub const PLUGINS_TAB: usize = 8;
@@ -314,7 +315,7 @@ pub fn poll(s: &mut Ui, tx: &mut Tx) -> bool {
     let Some(state) = s.settings.as_mut() else {
         return false;
     };
-    if matches!(state.tab, PLUGINS_TAB | THUMBNAILS_TAB) {
+    if !s.away && matches!(state.tab, PLUGINS_TAB | THUMBNAILS_TAB) {
         match state.looked_at.map(|at| at.elapsed()) {
             Some(age) if age < LOOK_AGAIN => tx.wake_after(LOOK_AGAIN - age),
             _ => {
@@ -2307,219 +2308,140 @@ fn keybinds(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El
             category = command.category;
             p.section(category);
         }
-        let Some(recorder) = settings.recorders.get(command.id) else {
+        let default =
+            default_shortcut(command).filter(|_| config.keybinds.contains_key(command.id));
+        let Some(control) = shortcut_control(k, settings, command.id, command.label, default)
+        else {
             continue;
         };
-        let owner = settings.conflict_owner.get(command.id).cloned();
-        let current = effective_shortcut(&config, command);
-        let change_id = command.id;
-        let access_id = command.id.to_owned();
-        let _ = current;
-
-        let customized = config.keybinds.contains_key(command.id);
-        let default = default_shortcut(command);
-        let show_reset = customized && default.is_some();
-        let reset_id = command.id;
-        let reset_default = default.clone();
-        let reset = IconButton::new(&lucide::ROTATE_CCW)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .help("Reset to default shortcut")
-            .on_press(move |s: &mut Ui| {
-                s.services.update_config(move |config| {
-                    config.keybinds.remove(reset_id);
-                });
-                if let Some(state) = s.settings.as_mut() {
-                    state.conflict_owner.remove(reset_id);
-                    if let Some(recorder) = state.recorders.get_mut(reset_id) {
-                        recorder.finish_change(reset_default.clone(), Ok(()));
-                    }
-                }
-            });
-
-        let labels = recorder.keycaps();
-        let face = if recorder.is_recording() && recorder.refused().is_none() {
-            crate::keycaps::listening(k, format!("keys-{}", command.id), "Press shortcut", &labels)
-        } else if labels.is_empty() {
-            crate::keycaps::placeholder(k, "Off")
-        } else {
-            crate::keycaps::tray(
-                k,
-                format!("keys-{}", command.id),
-                crate::keycaps::KeySize::Small,
-                &labels,
-            )
-        };
-        let visual = row()
-            .key(format!("shortcut-{}", command.id))
-            .role("button")
-            .label(command.label)
-            .focus_on_press()
-            .radius(crate::keycaps::tray_radius(k))
-            .cursor(rune::Cursor::Pointer)
-            .focus_ring(1.5, 2.0, k.c.border_focus)
-            .child(face);
-        let recorder_el = headless::ShortcutRecorder::new(
-            format!("shortcut-{}", command.id),
-            recorder,
-            visual,
-            move |s: &mut Ui| {
-                s.settings
-                    .as_mut()
-                    .and_then(|settings| settings.recorders.get_mut(&access_id))
-                    .unwrap_or(&mut s.stray_recorder)
-            },
-        )
-        .label(command.label)
-        .allow_unmodified(true)
-        .on_change(move |s: &mut Ui, next, _tx| assign_shortcut(s, change_id, next))
-        .build();
-        let saved = settings
-            .saved_at
-            .get(command.id)
-            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1400));
-        let mut control = row().items_center().gap(4.0);
-        if show_reset {
-            control = control.child(
-                el().key(format!("reset-{}", command.id))
-                    .child(reset.build(k).press_scale(crate::view::PRESS_SCALE)),
-            );
-        }
-        if recorder.is_recording() && recorder.rejection().is_none() {
-            control = control
-                .child(recorder_hint(
-                    k,
-                    format!("clear-hint-{}", command.id),
-                    "⌫",
-                    "Clear",
-                ))
-                .child(recorder_hint(
-                    k,
-                    format!("cancel-hint-{}", command.id),
-                    "Esc",
-                    "Cancel",
-                ));
-        }
-        control = control.child(recorder_el);
-        if saved {
-            control = control.child(rune::icon(&lucide::CHECK, 16.0).color(k.c.success.fg));
-        }
-        if let Some(rejection) = recorder.rejection() {
-            let copy = match (&owner, recorder.refused()) {
-                (Some(owner), Some(chord)) => {
-                    format!("{} is used by {}.", chord.keycaps().join(" "), owner)
-                }
-                _ => shortcut_rejection_message(rejection, recorder.refused()),
-            };
-            control = control.child(crate::keycaps::rejection_alert(k, copy));
-        }
-
         p.custom(
             command.label,
             &format!("{} shortcut. Record a chord or clear it.", command.category),
-            row()
-                .w_full()
-                .min_h(ROW_MIN_H)
-                .px(ROW_PX)
-                .py(ROW_PY)
-                .gap(ROW_GAP)
-                .items_center()
-                .child(
-                    text(command.label.to_owned())
-                        .font(title_style(k))
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(control),
+            shortcut_row(
+                text(command.label.to_owned())
+                    .font(title_style(k))
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+                control,
+            ),
         );
     }
     let plugin_actions = s.services.plugins().all_enabled_actions();
     if !plugin_actions.is_empty() {
         p.section("Plugins");
         for action in plugin_actions {
-            let Some(recorder) = settings.recorders.get(&action.full_id) else {
+            let Some(control) = shortcut_control(k, settings, &action.full_id, &action.label, None)
+            else {
                 continue;
             };
-            let owner = settings.conflict_owner.get(&action.full_id).cloned();
-            let change_id = action.full_id.clone();
-            let access_id = action.full_id.clone();
-            let labels = recorder.keycaps();
-            let face = if recorder.is_recording() && recorder.refused().is_none() {
-                crate::keycaps::listening(
-                    k,
-                    format!("keys-{}", action.full_id),
-                    "Press shortcut",
-                    &labels,
-                )
-            } else if labels.is_empty() {
-                crate::keycaps::placeholder(k, "Off")
-            } else {
-                crate::keycaps::tray(
-                    k,
-                    format!("keys-{}", action.full_id),
-                    crate::keycaps::KeySize::Small,
-                    &labels,
-                )
-            };
-            let visual = row()
-                .key(format!("shortcut-{}", action.full_id))
-                .role("button")
-                .label(action.label.clone())
-                .focus_on_press()
-                .radius(crate::keycaps::tray_radius(k))
-                .cursor(rune::Cursor::Pointer)
-                .focus_ring(1.5, 2.0, k.c.border_focus)
-                .child(face);
-            let recorder_el = headless::ShortcutRecorder::new(
-                format!("shortcut-{}", action.full_id),
-                recorder,
-                visual,
-                move |s: &mut Ui| {
-                    s.settings
-                        .as_mut()
-                        .and_then(|settings| settings.recorders.get_mut(&access_id))
-                        .unwrap_or(&mut s.stray_recorder)
-                },
-            )
-            .label(action.label.clone())
-            .allow_unmodified(true)
-            .on_change(move |s: &mut Ui, next, _tx| assign_shortcut(s, &change_id, next))
-            .build();
-            let saved = settings
-                .saved_at
-                .get(&action.full_id)
-                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1400));
-            let mut control = row().items_center().gap(4.0).child(recorder_el);
-            if saved {
-                control = control.child(rune::icon(&lucide::CHECK, 16.0).color(k.c.success.fg));
-            }
-            if let Some(rejection) = recorder.rejection() {
-                let copy = match (&owner, recorder.refused()) {
-                    (Some(owner), Some(chord)) => {
-                        format!("{} is used by {}.", chord.keycaps().join(" "), owner)
-                    }
-                    _ => shortcut_rejection_message(rejection, recorder.refused()),
-                };
-                control = control.child(crate::keycaps::rejection_alert(k, copy));
-            }
             p.custom(
                 &action.label,
                 &action.plugin_name,
-                row()
-                    .w_full()
-                    .min_h(ROW_MIN_H)
-                    .px(ROW_PX)
-                    .py(ROW_PY)
-                    .gap(ROW_GAP)
-                    .items_center()
-                    .child(row_text(k, &action.label, &action.plugin_name))
-                    .child(control),
+                shortcut_row(row_text(k, &action.label, &action.plugin_name), control),
             );
         }
     }
     p.finish()
+}
+
+fn shortcut_row(name: El, control: El) -> El {
+    row()
+        .w_full()
+        .min_h(ROW_MIN_H)
+        .px(ROW_PX)
+        .py(ROW_PY)
+        .gap(ROW_GAP)
+        .items_center()
+        .child(name)
+        .child(control)
+}
+
+fn shortcut_control(
+    k: &Kit,
+    settings: &SettingsState,
+    id: &str,
+    label: &str,
+    default: Option<Shortcut>,
+) -> Option<El> {
+    let recorder = settings.recorders.get(id)?;
+    let key = |part: &str| format!("{part}-{id}");
+    let labels = recorder.keycaps();
+    let face = if recorder.is_recording() && recorder.refused().is_none() {
+        crate::keycaps::listening(k, key("keys"), "Press shortcut", &labels)
+    } else if labels.is_empty() {
+        crate::keycaps::placeholder(k, "Off")
+    } else {
+        crate::keycaps::tray(k, key("keys"), crate::keycaps::KeySize::Small, &labels)
+    };
+    let visual = row()
+        .key(key("shortcut"))
+        .role("button")
+        .label(label.to_owned())
+        .focus_on_press()
+        .radius(crate::keycaps::tray_radius(k))
+        .cursor(rune::Cursor::Pointer)
+        .focus_ring(1.5, 2.0, k.c.border_focus)
+        .child(face);
+    let (change_id, access_id) = (id.to_owned(), id.to_owned());
+    let recorder_el =
+        headless::ShortcutRecorder::new(key("shortcut"), recorder, visual, move |s: &mut Ui| {
+            s.settings
+                .as_mut()
+                .and_then(|settings| settings.recorders.get_mut(&access_id))
+                .unwrap_or(&mut s.stray_recorder)
+        })
+        .label(label.to_owned())
+        .allow_unmodified(true)
+        .on_change(move |s: &mut Ui, next, _tx| assign_shortcut(s, &change_id, next))
+        .build();
+    let mut control = row().items_center().gap(4.0);
+    if let Some(default) = default {
+        let reset_id = id.to_owned();
+        let reset = IconButton::new(&lucide::ROTATE_CCW)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Reset to default shortcut")
+            .on_press(move |s: &mut Ui| {
+                s.services.update_config(|config| {
+                    config.keybinds.remove(&reset_id);
+                });
+                if let Some(state) = s.settings.as_mut() {
+                    state.conflict_owner.remove(&reset_id);
+                    if let Some(recorder) = state.recorders.get_mut(&reset_id) {
+                        recorder.finish_change(Some(default.clone()), Ok(()));
+                    }
+                }
+            });
+        control = control.child(
+            el().key(key("reset"))
+                .child(reset.build(k).press_scale(crate::view::PRESS_SCALE)),
+        );
+    }
+    if recorder.is_recording() && recorder.rejection().is_none() {
+        control = control
+            .child(recorder_hint(k, key("clear-hint"), "⌫", "Clear"))
+            .child(recorder_hint(k, key("cancel-hint"), "Esc", "Cancel"));
+    }
+    control = control.child(recorder_el);
+    if settings
+        .saved_at
+        .get(id)
+        .is_some_and(|at| at.elapsed() < SAVED_SHOWN)
+    {
+        control = control.child(rune::icon(&lucide::CHECK, 16.0).color(k.c.success.fg));
+    }
+    if let Some(rejection) = recorder.rejection() {
+        let copy = match (settings.conflict_owner.get(id), recorder.refused()) {
+            (Some(owner), Some(chord)) => {
+                format!("{} is used by {owner}.", chord.keycaps().join(" "))
+            }
+            _ => shortcut_rejection_message(rejection, recorder.refused()),
+        };
+        control = control.child(crate::keycaps::rejection_alert(k, copy));
+    }
+    Some(control)
 }
 
 fn plugins_tab(s: &Ui, k: &Kit, query: &str, settings: &SettingsState) -> Option<El> {

@@ -212,9 +212,6 @@ pub fn click_entry(ui: &mut Ui, pane_id: u64, path: PathBuf, mods: Mods) {
     ui.focus_pane_id(pane_id);
     let config = ui.services.config();
     ui.focus = FocusArea::View;
-    if let Some(name) = path.file_name() {
-        crate::drag_card::prepare(&name.to_string_lossy());
-    }
     let Some(pane) = ui.find_pane_mut(pane_id) else {
         return;
     };
@@ -1817,12 +1814,12 @@ pub fn show_settings(ui: &mut Ui, tab: Option<usize>) {
 }
 
 pub(crate) fn tree_id(path: &Path) -> Option<String> {
-    let inside = path.strip_prefix(dirs::home_dir()?).ok()?;
+    let inside = path.strip_prefix(tally_core::xdg::home_dir()?).ok()?;
     (!inside.as_os_str().is_empty()).then(|| inside.to_string_lossy().into_owned())
 }
 
 pub(crate) fn tree_path(id: &str) -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(id)
+    tally_core::xdg::home_dir().unwrap_or_default().join(id)
 }
 
 pub fn follow_folder_tree(ui: &mut Ui, tx: &mut Tx) {
@@ -1861,7 +1858,9 @@ pub fn ensure_folder_tree(ui: &mut Ui) {
     if ui.folder_tree_ready || !ui.services.config().appearance.sidebar_tree {
         return;
     }
-    let Some(home) = dirs::home_dir() else { return };
+    let Some(home) = tally_core::xdg::home_dir() else {
+        return;
+    };
     ui.services.offload(
         ui.id,
         move || folder_tree(&home, &[]),
@@ -1876,7 +1875,9 @@ pub fn refresh_folder_tree(ui: &mut Ui, touched: Vec<PathBuf>) {
     if !ui.folder_tree_ready || !ui.services.config().appearance.sidebar_tree {
         return;
     }
-    let Some(home) = dirs::home_dir() else { return };
+    let Some(home) = tally_core::xdg::home_dir() else {
+        return;
+    };
     let touched: Vec<PathBuf> = touched
         .into_iter()
         .filter(|path| path.starts_with(&home))

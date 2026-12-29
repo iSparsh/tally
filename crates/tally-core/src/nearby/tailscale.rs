@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::nearby::{
-    TransferProgress, clean_display_text, current_username, find_program, http, sanitize_flat_name,
+    TransferProgress, clean_display_text, current_username, http, sanitize_flat_name,
     unique_wire_name, write_stream_atomically,
 };
 use crate::plugins::TailnetProtocol;
+use crate::xdg::which;
 
 const DEFAULT_SOCKETS: [&str; 2] = [
     "/run/tailscale/tailscaled.sock",
@@ -20,6 +21,14 @@ const DEFAULT_SOCKETS: [&str; 2] = [
 ];
 const ENV_SOCKET: &str = "TALLY_TAILSCALE_SOCK";
 const LOCALAPI_HOST: &str = "local-tailscaled.sock";
+const STATUS: &str = "/localapi/v0/status";
+const PREFS: &str = "/localapi/v0/prefs";
+const SIGN_IN: &str = "/localapi/v0/login-interactive";
+const WAITING_FILES: &str = "/localapi/v0/files/";
+const SEND_FILE: &str = "/localapi/v0/file-put/";
+const JSON: &str = "application/json";
+const NOT_FOUND: u16 = 404;
+const UNREACHABLE: &str = "Could not reach Tailscale";
 const FILE_SHARING_CAP: &str = "https://tailscale.com/cap/file-sharing";
 const MULLVAD_SUFFIX: &str = ".mullvad.ts.net";
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -127,7 +136,10 @@ impl std::fmt::Display for TailscaleError {
             Self::NotInstalled => f.write_str("Tailscale is not installed."),
             Self::DaemonStopped => f.write_str("Tailscale is not running."),
             Self::NeedsPermission { command } => {
-                write!(f, "Tailscale needs operator permission. Run: {command}")
+                write!(
+                    f,
+                    "Tailscale needs permission for your account. Run in terminal: {command}"
+                )
             }
             Self::Cancelled => f.write_str("Transfer cancelled."),
             Self::Message(msg) => f.write_str(msg),
@@ -175,7 +187,7 @@ impl TailscaleClient {
 
     fn is_installed(&self) -> bool {
         self.binary_present
-            .unwrap_or_else(|| find_program("tailscale").is_some())
+            .unwrap_or_else(|| which("tailscale").is_some())
     }
 
     fn connect(&self, timeout: Duration) -> Result<UnixStream, TailscaleError> {
@@ -194,55 +206,55 @@ impl TailscaleClient {
                     TailscaleError::NotInstalled
                 }
             }
-            io::ErrorKind::PermissionDenied => TailscaleError::NeedsPermission {
-                command: Self::operator_command(),
-            },
-            _ => TailscaleError::Message(format!("Could not reach Tailscale: {err}")),
+            io::ErrorKind::PermissionDenied => Self::needs_permission(),
+            _ => failed(UNREACHABLE, err),
         })?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         Ok(stream)
     }
 
-    fn call(&self, method: &str, target: &str, body: &[u8]) -> Result<(), TailscaleError> {
-        let failed =
-            |e: io::Error| TailscaleError::Message(format!("Could not reach Tailscale: {e}"));
-        let mut stream = self.connect(STATUS_TIMEOUT)?;
-        let kind = (!body.is_empty()).then_some("application/json");
+    fn needs_permission() -> TailscaleError {
+        TailscaleError::NeedsPermission {
+            command: Self::operator_command(),
+        }
+    }
+
+    fn send(
+        &self,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        timeout: Duration,
+        failure: &str,
+    ) -> Result<Reply, TailscaleError> {
+        let mut stream = self.connect(timeout)?;
+        let kind = (!body.is_empty()).then_some(JSON);
         http::write_request_bytes(&mut stream, method, target, LOCALAPI_HOST, kind, body)
-            .map_err(failed)?;
-        let mut reader = BufReader::new(stream);
-        let head = http::read_response_head(&mut reader).map_err(failed)?;
-        let reply = http::read_body_bytes(
-            &mut reader,
-            head.content_length,
-            head.chunked,
-            MAX_REPLY_BYTES,
-        )
-        .unwrap_or_default();
-        if (200..300).contains(&head.status) {
-            return Ok(());
-        }
-        let detail = extract_error(&reply);
-        if matches!(head.status, 401 | 403) || is_permission_text(&detail) {
-            return Err(TailscaleError::NeedsPermission {
-                command: Self::operator_command(),
-            });
-        }
-        Err(TailscaleError::Message(if detail.is_empty() {
-            format!("Tailscale returned status {}.", head.status)
-        } else {
-            detail
-        }))
+            .map_err(|e| failed(failure, e))?;
+        Reply::read(stream, failure)
+    }
+
+    fn ask(
+        &self,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        timeout: Duration,
+        failure: &str,
+    ) -> Result<Reply, TailscaleError> {
+        self.send(method, target, body, timeout, failure)?
+            .accepted(failure)
     }
 
     pub fn set_connected(&self, on: bool) -> Result<(), TailscaleError> {
         let body = serde_json::json!({ "WantRunning": on, "WantRunningSet": true }).to_string();
-        self.call("PATCH", "/localapi/v0/prefs", body.as_bytes())
+        self.ask("PATCH", PREFS, body.as_bytes(), STATUS_TIMEOUT, UNREACHABLE)
+            .map(drop)
     }
 
     pub fn sign_in(&self) -> Result<Option<String>, TailscaleError> {
-        self.call("POST", "/localapi/v0/login-interactive", &[])?;
+        self.ask("POST", SIGN_IN, &[], STATUS_TIMEOUT, UNREACHABLE)?;
         let deadline = Instant::now() + SIGN_IN_WAIT;
         while Instant::now() < deadline {
             let raw = self.raw_status()?;
@@ -286,122 +298,33 @@ impl TailscaleClient {
         Ok(())
     }
 
+    fn status_body(&self) -> Result<Vec<u8>, TailscaleError> {
+        self.ask("GET", STATUS, &[], STATUS_TIMEOUT, UNREACHABLE)?
+            .body(UNREACHABLE)
+    }
+
     fn raw_status(&self) -> Result<RawStatus, TailscaleError> {
-        let failed =
-            |e: io::Error| TailscaleError::Message(format!("Could not reach Tailscale: {e}"));
-        let mut stream = self.connect(STATUS_TIMEOUT)?;
-        http::write_request_bytes(
-            &mut stream,
-            "GET",
-            "/localapi/v0/status",
-            LOCALAPI_HOST,
-            None,
-            &[],
-        )
-        .map_err(failed)?;
-        let mut reader = BufReader::new(stream);
-        let head = http::read_response_head(&mut reader).map_err(failed)?;
-        let body = http::read_body_bytes(
-            &mut reader,
-            head.content_length,
-            head.chunked,
-            MAX_JSON_BYTES,
-        )
-        .map_err(failed)?;
-        serde_json::from_slice(&body)
+        serde_json::from_slice(&self.status_body()?)
             .map_err(|_| TailscaleError::Message("Could not read Tailscale status.".into()))
     }
 
     pub fn status(&self) -> TailscaleState {
-        let mut stream = match self.connect(STATUS_TIMEOUT) {
-            Ok(s) => s,
-            Err(TailscaleError::NotInstalled) => return TailscaleState::NotInstalled,
-            Err(TailscaleError::DaemonStopped) => return TailscaleState::DaemonStopped,
+        match self.status_body() {
+            Ok(body) => parse_status_json(&body),
+            Err(TailscaleError::NotInstalled) => TailscaleState::NotInstalled,
+            Err(TailscaleError::DaemonStopped) => TailscaleState::DaemonStopped,
             Err(TailscaleError::NeedsPermission { command }) => {
-                return TailscaleState::NeedsPermission { command };
+                TailscaleState::NeedsPermission { command }
             }
-            Err(TailscaleError::Cancelled) => return TailscaleState::Error("Cancelled.".into()),
-            Err(TailscaleError::Message(msg)) => return TailscaleState::Error(msg),
-        };
-        if let Err(err) = http::write_request_bytes(
-            &mut stream,
-            "GET",
-            "/localapi/v0/status",
-            LOCALAPI_HOST,
-            None,
-            &[],
-        ) {
-            return TailscaleState::Error(format!("Could not ask Tailscale for status: {err}"));
+            Err(err) => TailscaleState::Error(err.to_string()),
         }
-        let mut reader = BufReader::new(stream);
-        let head = match http::read_response_head(&mut reader) {
-            Ok(head) => head,
-            Err(err) => {
-                return TailscaleState::Error(format!("Could not read Tailscale status: {err}"));
-            }
-        };
-        let body = http::read_body_bytes(
-            &mut reader,
-            head.content_length,
-            head.chunked,
-            MAX_JSON_BYTES,
-        )
-        .unwrap_or_default();
-        if head.status == 401 || head.status == 403 {
-            return TailscaleState::NeedsPermission {
-                command: Self::operator_command(),
-            };
-        }
-        if head.status != 200 {
-            let detail = extract_error(&body);
-            return TailscaleState::Error(if detail.is_empty() {
-                format!("Tailscale returned status {}.", head.status)
-            } else {
-                detail
-            });
-        }
-        parse_status_json(&body)
     }
 
     pub fn waiting_files(&self) -> Result<Vec<WaitingFile>, TailscaleError> {
-        let mut stream = self.connect(STATUS_TIMEOUT)?;
-        http::write_request_bytes(
-            &mut stream,
-            "GET",
-            "/localapi/v0/files/",
-            LOCALAPI_HOST,
-            None,
-            &[],
-        )
-        .map_err(|e| TailscaleError::Message(format!("Could not check Taildrop inbox: {e}")))?;
-        let mut reader = BufReader::new(stream);
-        let head = http::read_response_head(&mut reader)
-            .map_err(|e| TailscaleError::Message(format!("Could not read Taildrop inbox: {e}")))?;
-        let body = http::read_body_bytes(
-            &mut reader,
-            head.content_length,
-            head.chunked,
-            MAX_JSON_BYTES,
-        )
-        .map_err(|e| TailscaleError::Message(format!("Could not read Taildrop inbox: {e}")))?;
-        if head.status == 401 || head.status == 403 {
-            return Err(TailscaleError::NeedsPermission {
-                command: Self::operator_command(),
-            });
-        }
-        if head.status != 200 {
-            let detail = extract_error(&body);
-            if is_permission_text(&detail) {
-                return Err(TailscaleError::NeedsPermission {
-                    command: Self::operator_command(),
-                });
-            }
-            return Err(TailscaleError::Message(if detail.is_empty() {
-                format!("Could not read Taildrop inbox (status {}).", head.status)
-            } else {
-                detail
-            }));
-        }
+        let failure = "Could not read Taildrop inbox";
+        let body = self
+            .ask("GET", WAITING_FILES, &[], STATUS_TIMEOUT, failure)?
+            .body(failure)?;
         let raw: Option<Vec<RawWaitingFile>> = serde_json::from_slice(&body)
             .map_err(|e| TailscaleError::Message(format!("Invalid Taildrop inbox reply: {e}")))?;
         let mut out = Vec::new();
@@ -479,7 +402,7 @@ impl TailscaleClient {
             })?;
             let mut stream = self.connect(TRANSFER_TIMEOUT)?;
             let encoded_name = http::encode_path_segment(&name);
-            let target = format!("/localapi/v0/file-put/{encoded_peer}/{encoded_name}");
+            let target = format!("{SEND_FILE}{encoded_peer}/{encoded_name}");
             let base_bytes = done_bytes;
             let write_result = http::write_request_stream(
                 &mut stream,
@@ -503,43 +426,17 @@ impl TailscaleClient {
                     });
                 },
             );
-            if let Err(err) = write_result {
-                if cancel.load(Ordering::Acquire) || err.kind() == io::ErrorKind::Interrupted {
-                    return Err(TailscaleError::Cancelled);
-                }
-                return Err(TailscaleError::Message(format!(
-                    "Could not send {name}: {err}"
-                )));
-            }
-            let mut reader = BufReader::new(stream);
-            let head = http::read_response_head(&mut reader).map_err(|e| {
-                if cancel.load(Ordering::Acquire) {
-                    TailscaleError::Cancelled
-                } else {
-                    TailscaleError::Message(format!("Could not finish sending {name}: {e}"))
-                }
-            })?;
-            let body =
-                http::read_body_bytes(&mut reader, head.content_length, head.chunked, 64 * 1024)
-                    .unwrap_or_default();
-            if head.status == 401 || head.status == 403 {
-                return Err(TailscaleError::NeedsPermission {
-                    command: Self::operator_command(),
-                });
-            }
-            if !(200..300).contains(&head.status) {
-                let detail = extract_error(&body);
-                if is_permission_text(&detail) {
-                    return Err(TailscaleError::NeedsPermission {
-                        command: Self::operator_command(),
-                    });
-                }
-                return Err(TailscaleError::Message(if detail.is_empty() {
-                    format!("Could not send {name} (status {}).", head.status)
-                } else {
-                    detail
-                }));
-            }
+            let failure = format!("Could not send {name}");
+            write_result
+                .map_err(|e| failed(&failure, e))
+                .and_then(|_| Reply::read(stream, &failure)?.accepted(&failure))
+                .map_err(|e| {
+                    if cancel.load(Ordering::Acquire) {
+                        TailscaleError::Cancelled
+                    } else {
+                        e
+                    }
+                })?;
             done_bytes = done_bytes.saturating_add(size);
             done_items = done_items.saturating_add(1);
             on_progress(&TransferProgress {
@@ -565,36 +462,10 @@ impl TailscaleClient {
         let safe_name = sanitize_flat_name(name).ok_or_else(|| {
             TailscaleError::Message("Waiting file has an invalid file name.".into())
         })?;
-        let mut stream = self.connect(TRANSFER_TIMEOUT)?;
-        let encoded = http::encode_path_segment(name);
-        let target = format!("/localapi/v0/files/{encoded}");
-        http::write_request_bytes(&mut stream, "GET", &target, LOCALAPI_HOST, None, &[])
-            .map_err(|e| TailscaleError::Message(format!("Could not download {safe_name}: {e}")))?;
-        let mut reader = BufReader::new(stream);
-        let head = http::read_response_head(&mut reader).map_err(|e| {
-            TailscaleError::Message(format!("Could not read {safe_name} from Taildrop: {e}"))
-        })?;
-        if head.status == 401 || head.status == 403 {
-            return Err(TailscaleError::NeedsPermission {
-                command: Self::operator_command(),
-            });
-        }
-        if head.status != 200 {
-            let body =
-                http::read_body_bytes(&mut reader, head.content_length, head.chunked, 64 * 1024)
-                    .unwrap_or_default();
-            let detail = extract_error(&body);
-            if is_permission_text(&detail) {
-                return Err(TailscaleError::NeedsPermission {
-                    command: Self::operator_command(),
-                });
-            }
-            return Err(TailscaleError::Message(if detail.is_empty() {
-                format!("Could not save {safe_name} (status {}).", head.status)
-            } else {
-                detail
-            }));
-        }
+        let failure = format!("Could not save {safe_name}");
+        let target = format!("{WAITING_FILES}{}", http::encode_path_segment(name));
+        let Reply { head, mut reader } =
+            self.ask("GET", &target, &[], TRANSFER_TIMEOUT, &failure)?;
         let total_bytes = head.content_length.or(expected_size).unwrap_or(0);
         let max_bytes = head.content_length.or(expected_size);
         let mut body_reader = http::BodyReader::new(&mut reader, head.content_length, head.chunked);
@@ -619,7 +490,7 @@ impl TailscaleClient {
             if cancel.load(Ordering::Acquire) || e.kind() == io::ErrorKind::Interrupted {
                 TailscaleError::Cancelled
             } else {
-                TailscaleError::Message(format!("Could not save {safe_name}: {e}"))
+                failed(&failure, e)
             }
         })?;
         let _ = self.discard_waiting_file(name);
@@ -627,32 +498,61 @@ impl TailscaleClient {
     }
 
     pub fn discard_waiting_file(&self, name: &str) -> Result<(), TailscaleError> {
-        let mut stream = self.connect(STATUS_TIMEOUT)?;
-        let encoded = http::encode_path_segment(name);
-        let target = format!("/localapi/v0/files/{encoded}");
-        http::write_request_bytes(&mut stream, "DELETE", &target, LOCALAPI_HOST, None, &[])
-            .map_err(|e| TailscaleError::Message(format!("Could not remove {name}: {e}")))?;
-        let mut reader = BufReader::new(stream);
-        let head = http::read_response_head(&mut reader)
-            .map_err(|e| TailscaleError::Message(format!("Could not remove {name}: {e}")))?;
-        if head.status == 401 || head.status == 403 {
-            return Err(TailscaleError::NeedsPermission {
-                command: Self::operator_command(),
-            });
+        let target = format!("{WAITING_FILES}{}", http::encode_path_segment(name));
+        let failure = format!("Could not discard {name}");
+        let reply = self.send("DELETE", &target, &[], STATUS_TIMEOUT, &failure)?;
+        if reply.head.status == NOT_FOUND {
+            return Ok(());
         }
-        if !(200..300).contains(&head.status) && head.status != 404 {
-            let body =
-                http::read_body_bytes(&mut reader, head.content_length, head.chunked, 64 * 1024)
-                    .unwrap_or_default();
-            let detail = extract_error(&body);
-            return Err(TailscaleError::Message(if detail.is_empty() {
-                format!("Could not discard {name} (status {}).", head.status)
-            } else {
-                detail
-            }));
-        }
-        Ok(())
+        reply.accepted(&failure).map(drop)
     }
+}
+
+struct Reply {
+    head: http::ResponseHead,
+    reader: BufReader<UnixStream>,
+}
+
+impl Reply {
+    fn read(stream: UnixStream, failure: &str) -> Result<Self, TailscaleError> {
+        let mut reader = BufReader::new(stream);
+        let head = http::read_response_head(&mut reader).map_err(|e| failed(failure, e))?;
+        Ok(Self { head, reader })
+    }
+
+    fn accepted(mut self, failure: &str) -> Result<Self, TailscaleError> {
+        let status = self.head.status;
+        if (200..300).contains(&status) {
+            return Ok(self);
+        }
+        let detail = extract_error(&self.bytes(MAX_REPLY_BYTES).unwrap_or_default());
+        Err(
+            if matches!(status, 401 | 403) || is_permission_text(&detail) {
+                TailscaleClient::needs_permission()
+            } else if detail.is_empty() {
+                TailscaleError::Message(format!("{failure} (status {status})."))
+            } else {
+                TailscaleError::Message(detail)
+            },
+        )
+    }
+
+    fn bytes(&mut self, limit: usize) -> io::Result<Vec<u8>> {
+        http::read_body_bytes(
+            &mut self.reader,
+            self.head.content_length,
+            self.head.chunked,
+            limit,
+        )
+    }
+
+    fn body(mut self, failure: &str) -> Result<Vec<u8>, TailscaleError> {
+        self.bytes(MAX_JSON_BYTES).map_err(|e| failed(failure, e))
+    }
+}
+
+fn failed(failure: &str, error: io::Error) -> TailscaleError {
+    TailscaleError::Message(format!("{failure}: {error}"))
 }
 
 #[derive(Deserialize)]

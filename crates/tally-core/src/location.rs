@@ -50,7 +50,7 @@ pub struct ArchiveLocation {
 
 impl Location {
     pub fn home() -> Location {
-        Location::Local(dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")))
+        Location::Local(crate::xdg::home_dir().unwrap_or_else(|| PathBuf::from("/")))
     }
 
     pub fn local(path: impl Into<PathBuf>) -> Location {
@@ -137,9 +137,9 @@ impl Location {
             });
         }
         let expanded = if input == "~" {
-            dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+            crate::xdg::home_dir().unwrap_or_else(|| PathBuf::from("/"))
         } else if let Some(rest) = input.strip_prefix("~/") {
-            dirs::home_dir()
+            crate::xdg::home_dir()
                 .unwrap_or_else(|| PathBuf::from("/"))
                 .join(rest)
         } else if let Some(path) = uri_to_path(input) {
@@ -164,7 +164,7 @@ impl Location {
     pub fn title(&self) -> String {
         match self {
             Location::Local(path) => {
-                if Some(path) == dirs::home_dir().as_ref() {
+                if Some(path) == crate::xdg::home_dir().as_ref() {
                     return "Home".into();
                 }
                 path.file_name().map_or_else(
@@ -416,7 +416,7 @@ impl Location {
 }
 
 pub fn local_breadcrumbs(path: &Path) -> Vec<(String, Location)> {
-    let home = dirs::home_dir();
+    let home = crate::xdg::home_dir();
     let mut base = PathBuf::new();
     let mut rest: Vec<String> = Vec::new();
     let mut root_label = "/".to_string();
@@ -462,7 +462,7 @@ pub fn local_breadcrumbs(path: &Path) -> Vec<(String, Location)> {
 }
 
 pub fn display_local(path: &Path) -> String {
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = crate::xdg::home_dir() {
         if path == home {
             return "~".into();
         }
@@ -671,7 +671,7 @@ mod tests {
         assert_eq!(Location::from_input("network:", None), Location::Network);
         assert_eq!(
             Location::from_input("~/x", None),
-            Location::local(dirs::home_dir().unwrap().join("x"))
+            Location::local(crate::xdg::home_dir().unwrap().join("x"))
         );
         assert!(matches!(
             Location::from_input("sftp://host/x", None),
@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn breadcrumbs_start_at_home() {
-        let home = dirs::home_dir().unwrap();
+        let home = crate::xdg::home_dir().unwrap();
         let crumbs = Location::local(home.join("Documents/notes")).breadcrumbs();
         assert_eq!(crumbs.first().unwrap().0, "Home");
         assert_eq!(crumbs.last().unwrap().0, "notes");

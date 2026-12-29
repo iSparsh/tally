@@ -539,15 +539,15 @@ fn normalize_member(name: &str) -> String {
 
 pub fn list_folder(location: &ArchiveLocation, opts: ListOptions) -> Result<Vec<Entry>> {
     let catalog = catalog_with_password(&location.source, opts.archive_password.as_deref())?;
-    let prefix = location.inner.join("/");
+    let prefix: String = location
+        .inner
+        .iter()
+        .map(|part| format!("{part}/"))
+        .collect();
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
     let mut inside: HashMap<&str, (u64, HashSet<&str>)> = HashMap::new();
     for member in &catalog.members {
-        let rest = if prefix.is_empty() {
-            member.path.as_str()
-        } else if let Some(rest) = member.path.strip_prefix(&format!("{prefix}/")) {
-            rest
-        } else {
+        let Some(rest) = member.path.strip_prefix(prefix.as_str()) else {
             continue;
         };
         if rest.is_empty() {
@@ -1324,7 +1324,7 @@ impl<'a> Extractor<'a> {
     }
 }
 
-fn selected_set(catalog: &Catalog, members: Option<&[String]>) -> HashSet<String> {
+fn selected_set<'a>(catalog: &'a Catalog, members: Option<&[String]>) -> HashSet<&'a str> {
     match members {
         Some(chosen) => {
             let chosen: HashSet<&Path> = chosen.iter().map(Path::new).collect();
@@ -1336,10 +1336,10 @@ fn selected_set(catalog: &Catalog, members: Option<&[String]>) -> HashSet<String
                         .ancestors()
                         .any(|folder| chosen.contains(folder))
                 })
-                .map(|member| member.path.clone())
+                .map(|member| member.path.as_str())
                 .collect()
         }
-        None => catalog.members.iter().map(|m| m.path.clone()).collect(),
+        None => catalog.members.iter().map(|m| m.path.as_str()).collect(),
     }
 }
 
@@ -1374,7 +1374,7 @@ fn local_system_time(naive: chrono::NaiveDateTime) -> Option<SystemTime> {
 
 fn extract_zip(
     catalog: &Catalog,
-    selected: &HashSet<String>,
+    selected: &HashSet<&str>,
     limits: &ExtractLimits,
     x: &mut Extractor,
 ) -> Result<()> {
@@ -1397,7 +1397,7 @@ fn extract_zip(
             Err(e) => return Err(e.into()),
         };
         let name = entry.name()?.into_owned();
-        if !selected.contains(&normalize_member(&name)) {
+        if !selected.contains(normalize_member(&name).as_str()) {
             continue;
         }
         if name.contains('\0') {
@@ -1448,7 +1448,7 @@ fn extract_zip(
 
 fn extract_tar(
     catalog: &Catalog,
-    selected: &HashSet<String>,
+    selected: &HashSet<&str>,
     limits: &ExtractLimits,
     x: &mut Extractor,
 ) -> Result<()> {
@@ -1468,7 +1468,7 @@ fn extract_tar(
         let mut entry = entry?;
         let raw_path = entry.path()?.into_owned();
         let raw = raw_path.to_string_lossy();
-        if !selected.contains(&normalize_member(&raw)) {
+        if !selected.contains(normalize_member(&raw).as_str()) {
             continue;
         }
         let relative = x.placed(safe_relative_path(&raw_path)?);
@@ -1715,7 +1715,7 @@ fn extract_seven(
     let declared: u64 = catalog
         .members
         .iter()
-        .filter(|m| !m.is_dir && selected.contains(&m.path))
+        .filter(|m| !m.is_dir && selected.contains(m.path.as_str()))
         .map(|m| m.size)
         .fold(0u64, u64::saturating_add);
     if declared > x.budget.cap {
@@ -1888,7 +1888,7 @@ fn unpack(
     let sealed = catalog
         .members
         .iter()
-        .any(|member| member.encrypted && selected.contains(&member.path));
+        .any(|member| member.encrypted && selected.contains(member.path.as_str()));
     if sealed && password.is_none() {
         bail!(PASSWORD_NEEDED);
     }
@@ -1899,7 +1899,7 @@ fn unpack(
     x.total_bytes = catalog
         .members
         .iter()
-        .filter(|m| !m.is_dir && selected.contains(&m.path))
+        .filter(|m| !m.is_dir && selected.contains(m.path.as_str()))
         .map(|m| m.size)
         .fold(0u64, u64::saturating_add);
     let outcome = match catalog.format {
@@ -2023,8 +2023,7 @@ fn temp_area() -> &'static Mutex<TempArea> {
 }
 
 fn temp_base() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
+    crate::xdg::runtime_dir()
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir)
 }

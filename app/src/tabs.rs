@@ -6,7 +6,7 @@ use rune_kit::shell::{
     TabDragMode, TabDragPhase, TabDropOnto, TabItem, TabOrientation, TabOverflow, TabStrip,
     TabTearMove, TabTearOut, TearOutSpec,
 };
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
+use rune_kit::{ControlSize, Kit};
 use tally_core::location::Location;
 
 use crate::lucide;
@@ -132,11 +132,8 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             })
         })
         .collect();
-    let add = IconButton::new(&lucide::PLUS)
-        .variant(IconButtonVariant::GhostMuted)
+    let add = crate::toolbar::command_button(s, "new-tab", &lucide::PLUS, "New Tab")
         .control_size(ControlSize::Small)
-        .help("New Tab")
-        .shortcut("Ctrl+T")
         .on_press(|s: &mut Ui| {
             let location = s.pane().location.clone();
             s.add_tab(location);
@@ -511,12 +508,9 @@ pub fn panes_area(child: El) -> El {
         .child(child)
 }
 
-pub fn pane_close(k: &Kit, index: usize) -> El {
-    IconButton::new(&lucide::X)
-        .variant(IconButtonVariant::GhostMuted)
+pub fn pane_close(s: &Ui, k: &Kit, index: usize) -> El {
+    crate::toolbar::command_button(s, "close-pane", &lucide::X, "Close Pane")
         .control_size(ControlSize::Small)
-        .help("Close Pane")
-        .shortcut("Ctrl+Alt+W")
         .on_press(move |s: &mut Ui| s.close_pane(s.active_tab, index))
         .build(k)
         .press_scale(crate::view::PRESS_SCALE)

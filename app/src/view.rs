@@ -386,7 +386,6 @@ fn workspace(s: &Ui, cx: &mut Cx<Ui>, k: &Kit) -> El {
 pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     s.window_focused.set(cx.window_focused());
     let k = kit_for(s, cx);
-    let _config = s.services.config();
     let mut layer: Vec<El> = Vec::new();
     let tab_bar = tab_bar(s, k, &mut layer);
     let toolbar = crate::toolbar::view(s, cx, &mut layer);
@@ -666,7 +665,7 @@ fn browser_pane(s: &Ui, cx: &mut Cx<Ui>, k: &Kit, index: usize) -> El {
         body = body.child(crate::toolbar::vim_status_chip(k, keys));
     }
     if tab.panes.len() > 1 {
-        body = body.child(crate::tabs::pane_close(k, index));
+        body = body.child(crate::tabs::pane_close(s, k, index));
     }
     body = body.child(
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

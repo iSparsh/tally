@@ -52,6 +52,7 @@ const ID_BASE: u64 = 1 << 50;
 
 pub static NEXT_ID: AtomicU64 = AtomicU64::new(ID_BASE);
 
+const BACKGROUND_THREAD: &str = "tally-background";
 pub const PANIC_MESSAGE: &str = "Tally could not read this file safely";
 const FOUND_EVERY: Duration = Duration::from_millis(50);
 const FOUND_REST: u32 = 4;
@@ -326,8 +327,17 @@ pub fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+pub fn detached(work: impl FnOnce() + Send + 'static) {
+    if let Err(error) = std::thread::Builder::new()
+        .name(BACKGROUND_THREAD.into())
+        .spawn(work)
+    {
+        tracing::error!("starting background work: {error}");
+    }
+}
+
 pub fn discard<T: Send + 'static>(value: T) {
-    blocking::unblock(move || drop(value)).detach();
+    detached(move || drop(value));
 }
 
 pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
@@ -1231,7 +1241,7 @@ impl Services {
     ) {
         let services = self.shared();
         let busy = Busy::on(window);
-        blocking::unblock(move || {
+        detached(move || {
             let _busy = busy.begin();
             let follow: Box<Follow> = match guarded(work) {
                 Ok(done) => Box::new(move |ui, tx| then(ui, tx, done)),
@@ -1240,8 +1250,7 @@ impl Services {
                 }),
             };
             services.push(window, Event::Then(Followup(follow)));
-        })
-        .detach();
+        });
     }
 
     pub fn newest_offload<T: Send + 'static>(
@@ -1267,10 +1276,9 @@ impl Services {
     }
 
     pub fn background(&self, work: impl FnOnce() + Send + 'static) {
-        blocking::unblock(move || {
+        detached(move || {
             let _ = guarded(work);
-        })
-        .detach();
+        });
     }
 
     pub fn request_thumbnail(
@@ -1612,20 +1620,14 @@ impl Services {
     pub fn track_open(&self, path: &Path) {
         let services = self.shared();
         let path = path.to_path_buf();
-        blocking::unblock(move || {
-            services.search_engine().track_open(&path);
-        })
-        .detach();
+        detached(move || services.search_engine().track_open(&path));
     }
 
     pub fn track_choice(&self, query: &str, path: &Path) {
         let services = self.shared();
         let query = query.to_owned();
         let path = path.to_path_buf();
-        blocking::unblock(move || {
-            services.search_engine().track_choice(&query, &path);
-        })
-        .detach();
+        detached(move || services.search_engine().track_choice(&query, &path));
     }
 
     pub fn rest_palette_indexes(&self) {

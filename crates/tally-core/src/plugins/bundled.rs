@@ -178,7 +178,7 @@ impl BundledSettings {
 pub fn home_path(typed: &str) -> Option<PathBuf> {
     let path = match typed.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            dirs::home_dir()?.join(rest.trim_start_matches('/'))
+            crate::xdg::home_dir()?.join(rest.trim_start_matches('/'))
         }
         _ => PathBuf::from(typed),
     };

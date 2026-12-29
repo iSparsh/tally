@@ -16,7 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 serde_ignored.workspace = true
-dirs.workspace = true
 walkdir.workspace = true
 jwalk.workspace = true
 ignore.workspace = true
@@ -24,27 +23,21 @@ chrono.workspace = true
 crossbeam-channel.workspace = true
 percent-encoding.workspace = true
 image.workspace = true
-md5.workspace = true
 zip.workspace = true
 tar.workspace = true
 flate2.workspace = true
 bzip2.workspace = true
 xz2.workspace = true
 zstd.workspace = true
-shlex.workspace = true
 libc.workspace = true
-rustix = { version = "1", features = ["event", "fs", "process", "rand", "stdio", "thread"] }
-zbus.workspace = true
-gio = { version = "0.22.11", features = ["v2_76"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "rand", "stdio", "thread"] }
+gio.workspace = true
 png = "0.18"
 rayon = "1.12.0"
 roxmltree = "0.21"
 crc32fast = "1.5"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
-sha2 = "0.10"
-socket2 = "0.6"
-encoding_rs = "0.8.44"
 foldhash.workspace = true
 
 [dev-dependencies]

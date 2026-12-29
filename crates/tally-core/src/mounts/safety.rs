@@ -2,13 +2,12 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::OwnedObjectPath;
+use crate::bus::{self, Object};
 
 use super::mountinfo::{MountRecord, MountTable};
 use super::{
-    BLOCK, DISK, ENCRYPTED, FILESYSTEM, Properties, SWAPSPACE, UDISKS, device_path, mountpoints,
-    objects, protected_mount, resolve,
+    BLOCK, DISK, ENCRYPTED, FILESYSTEM, NO_OBJECT, Properties, SWAPSPACE, UDISKS, device_path,
+    mountpoints, objects, property, protected_mount, resolve,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,12 +185,11 @@ pub(crate) fn recheck(drive: &super::Drive, removal: Removal) -> Result<RemovalP
 }
 
 pub(crate) fn guard(drive: &super::Drive) -> Result<(), Busy> {
-    let bus = Connection::system()
-        .map_err(|_| Busy::new(Removal::Eject, &drive.device, Reason::Unavailable))?;
-    let disk = Proxy::new(&bus, UDISKS, &drive.physical, DISK)
-        .map_err(|_| Busy::new(Removal::Eject, &drive.device, Reason::Unavailable))?;
-    if disk.get_property::<String>("Id").ok() != Some(drive.drive_id.clone())
-        || disk.get_property::<u64>("TimeDetected").ok() != Some(drive.drive_time)
+    let bus =
+        bus::system().map_err(|_| Busy::new(Removal::Eject, &drive.device, Reason::Unavailable))?;
+    let disk = Object::new(&bus, UDISKS, &drive.physical, DISK);
+    if disk.property::<String>("Id").ok() != Some(drive.drive_id.clone())
+        || disk.property::<u64>("TimeDetected").ok() != Some(drive.drive_time)
     {
         return Err(Busy::new(Removal::Eject, &drive.device, Reason::Changed));
     }
@@ -202,7 +200,7 @@ pub(crate) fn guard(drive: &super::Drive) -> Result<(), Busy> {
     let volumes: Vec<_> = objects
         .keys()
         .filter_map(|object| facts(&objects, object))
-        .filter(|volume| volume.physical == drive.physical.as_str())
+        .filter(|volume| volume.physical == drive.physical)
         .filter(|volume| volume.filesystem || volume.swap || volume.encrypted_open)
         .collect();
     if volumes.iter().any(|volume| volume.system) {
@@ -235,14 +233,14 @@ pub(crate) fn guard(drive: &super::Drive) -> Result<(), Busy> {
 }
 
 pub(crate) fn scan(drive: &super::Drive) -> Result<Scan, Reason> {
-    let bus = Connection::system().map_err(|_| Reason::Unavailable)?;
+    let bus = bus::system().map_err(|_| Reason::Unavailable)?;
     let objects = objects(&bus).map_err(|_| Reason::Unavailable)?;
     let path = resolve(&bus, &drive.device).map_err(|_| Reason::Changed)?;
     let selected = facts(&objects, &path).ok_or(Reason::Changed)?;
     if selected.uuid != drive.uuid
         || selected.number != drive.number
         || selected.block_id != drive.block_id
-        || selected.physical != drive.physical.as_str()
+        || selected.physical != drive.physical
         || selected.drive_id != drive.drive_id
         || selected.drive_time != drive.drive_time
         || selected.parent.as_deref() != drive.parent_device.as_deref()
@@ -438,19 +436,19 @@ fn clean_name(name: &str) -> String {
         .collect()
 }
 
-fn facts(objects: &super::Objects, path: &OwnedObjectPath) -> Option<VolumeFacts> {
+fn facts(objects: &super::Objects, path: &str) -> Option<VolumeFacts> {
     let interfaces = objects.get(path)?;
     let block = interfaces.get(BLOCK)?;
     let device = device_path(block)?;
-    let backing = property::<OwnedObjectPath>(block, "CryptoBackingDevice")
-        .filter(|object| object.as_str() != "/");
+    let backing =
+        property::<String>(block, "CryptoBackingDevice").filter(|object| object != NO_OBJECT);
     let parent = backing
         .as_ref()
         .and_then(|object| objects.get(object))
         .and_then(|interfaces| interfaces.get(BLOCK))
         .and_then(device_path);
     let physical_block = physical_block(objects, path)?;
-    let drive = property::<OwnedObjectPath>(physical_block, "Drive")?;
+    let drive = property::<String>(physical_block, "Drive")?;
     let disk = objects.get(&drive).and_then(|object| object.get(DISK));
     let capability = |key| {
         disk.and_then(|disk| property::<bool>(disk, key))
@@ -478,9 +476,9 @@ fn facts(objects: &super::Objects, path: &OwnedObjectPath) -> Option<VolumeFacts
             .unwrap_or(false),
         encrypted_open: interfaces
             .get(ENCRYPTED)
-            .and_then(|encrypted| property::<OwnedObjectPath>(encrypted, "CleartextDevice"))
-            .is_some_and(|clear| clear.as_str() != "/"),
-        physical: drive.as_str().to_owned(),
+            .and_then(|encrypted| property::<String>(encrypted, "CleartextDevice"))
+            .is_some_and(|clear| clear != NO_OBJECT),
+        physical: drive.clone(),
         drive_id: disk
             .and_then(|disk| property::<String>(disk, "Id"))
             .unwrap_or_default(),
@@ -493,27 +491,17 @@ fn facts(objects: &super::Objects, path: &OwnedObjectPath) -> Option<VolumeFacts
     })
 }
 
-fn physical_block<'a>(
-    objects: &'a super::Objects,
-    path: &OwnedObjectPath,
-) -> Option<&'a Properties> {
-    let mut current = path.clone();
+fn physical_block<'a>(objects: &'a super::Objects, path: &str) -> Option<&'a Properties> {
+    let mut current = path.to_owned();
     for _ in 0..8 {
         let block = objects.get(&current)?.get(BLOCK)?;
-        let backing = property::<OwnedObjectPath>(block, "CryptoBackingDevice");
+        let backing = property::<String>(block, "CryptoBackingDevice");
         match backing {
-            Some(backing) if backing.as_str() != "/" => current = backing,
+            Some(backing) if backing != NO_OBJECT => current = backing,
             _ => return Some(block),
         }
     }
     None
-}
-
-fn property<T: TryFrom<zbus::zvariant::OwnedValue>>(
-    properties: &Properties,
-    name: &str,
-) -> Option<T> {
-    properties.get(name)?.try_clone().ok()?.try_into().ok()
 }
 
 fn volume_roots(volume: &VolumeFacts, table: &MountTable) -> Vec<PathBuf> {
@@ -599,8 +587,7 @@ mod tests {
 
     #[test]
     fn udisks_partitions_share_their_drive_including_encrypted_children() {
-        use zbus::zvariant::{OwnedValue, Value};
-        let id = |s: &str| OwnedObjectPath::try_from(s).unwrap();
+        use gio::glib::variant::ToVariant;
         let mut objects = super::super::Objects::new();
         for (path, dev, backing, drive) in [
             ("/first", "/dev/sdb1", "/", "/disk"),
@@ -611,30 +598,21 @@ mod tests {
             let mut block = Properties::new();
             block.insert(
                 "Device".into(),
-                OwnedValue::try_from(Value::from(format!("{dev}\0").into_bytes())).unwrap(),
+                format!("{dev}\0").into_bytes().to_variant(),
             );
-            block.insert(
-                "Drive".into(),
-                OwnedValue::try_from(Value::from(id(drive))).unwrap(),
-            );
-            block.insert(
-                "CryptoBackingDevice".into(),
-                OwnedValue::try_from(Value::from(id(backing))).unwrap(),
-            );
+            block.insert("Drive".into(), drive.to_variant());
+            block.insert("CryptoBackingDevice".into(), backing.to_variant());
             objects
-                .entry(id(path))
+                .entry(path.into())
                 .or_default()
                 .insert(BLOCK.into(), block);
         }
-        let first = facts(&objects, &id("/first")).unwrap();
-        let clear = facts(&objects, &id("/cleartext")).unwrap();
+        let first = facts(&objects, "/first").unwrap();
+        let clear = facts(&objects, "/cleartext").unwrap();
         assert_eq!(first.physical, "/disk");
         assert_eq!(clear.physical, first.physical);
         assert_eq!(clear.parent.as_deref(), Some(Path::new("/dev/sdb2")));
-        assert_ne!(
-            facts(&objects, &id("/other")).unwrap().physical,
-            first.physical
-        );
+        assert_ne!(facts(&objects, "/other").unwrap().physical, first.physical);
     }
 
     fn volume(device: &str) -> VolumeFacts {

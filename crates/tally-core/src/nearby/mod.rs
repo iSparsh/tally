@@ -1,3 +1,4 @@
+mod certificate;
 pub mod connect;
 pub mod http;
 pub mod localsend;
@@ -9,6 +10,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::xdg;
 
 const COPY_BUF: usize = 64 * 1024;
 const MAX_FILENAME_BYTES: usize = 255;
@@ -41,8 +44,9 @@ pub fn default_device_name() -> String {
 }
 
 pub fn default_receive_dir() -> PathBuf {
-    dirs::download_dir()
-        .or_else(dirs::home_dir)
+    xdg::UserDirs::load()
+        .downloads
+        .or_else(xdg::home_dir)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
@@ -120,34 +124,6 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
-}
-
-pub fn unique_destination(dir: &Path, relative: &Path) -> io::Result<PathBuf> {
-    let candidate = dir.join(relative);
-    if !candidate.exists() && candidate.symlink_metadata().is_err() {
-        return Ok(candidate);
-    }
-    let parent = candidate.parent().unwrap_or(dir);
-    let file_name = candidate
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_string());
-    let (stem, ext) = split_stem_ext(&file_name);
-    for n in 2..=10_000u32 {
-        let next_name = if ext.is_empty() {
-            format!("{stem} ({n})")
-        } else {
-            format!("{stem} ({n}).{ext}")
-        };
-        let next = parent.join(next_name);
-        if !next.exists() && next.symlink_metadata().is_err() {
-            return Ok(next);
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not pick a free file name",
-    ))
 }
 
 fn split_stem_ext(name: &str) -> (&str, &str) {
@@ -321,27 +297,6 @@ pub fn write_stream_atomically<R: Read>(
         }
     };
     Ok((target, written))
-}
-
-pub fn find_program(name: &str) -> Option<PathBuf> {
-    find_program_in(name, std::env::var_os("PATH").as_deref())
-}
-
-pub fn find_program_in(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    let paths = path_env?;
-    for dir in std::env::split_paths(paths) {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
 }
 
 #[cfg(test)]

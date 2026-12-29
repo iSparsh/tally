@@ -1,6 +1,6 @@
 use std::os::fd::OwnedFd;
 
-use zbus::blocking::{Connection, Proxy};
+use tally_core::bus::{self, Object};
 
 use super::*;
 
@@ -50,9 +50,7 @@ impl Services {
     }
 }
 
-pub fn hold() -> zbus::Result<OwnedFd> {
-    let bus = Connection::system()?;
-    let held: zbus::zvariant::OwnedFd =
-        Proxy::new(&bus, NAME, PATH, MANAGER)?.call("Inhibit", &(WHAT, WHO, WHY, MODE))?;
-    Ok(held.into())
+pub fn hold() -> anyhow::Result<OwnedFd> {
+    let bus = bus::system()?;
+    Object::new(&bus, NAME, PATH, MANAGER).call_for_file("Inhibit", &(WHAT, WHO, WHY, MODE))
 }

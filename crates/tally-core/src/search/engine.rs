@@ -205,7 +205,7 @@ impl SearchEngine {
     }
 
     pub fn trim_idle(&self) {
-        let home = dirs::home_dir().and_then(|p| p.canonicalize().ok().or(Some(p)));
+        let home = crate::xdg::home_dir().and_then(|p| p.canonicalize().ok().or(Some(p)));
         let removed: Vec<CachedSession> = {
             let mut guard = self
                 .sessions

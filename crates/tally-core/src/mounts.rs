@@ -1,16 +1,18 @@
-use gio::prelude::*;
+use std::collections::HashMap;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::OwnedValue;
-use zbus::zvariant::{OwnedObjectPath, Value};
+use gio::DBusConnection;
+use gio::glib::Variant;
+use gio::prelude::*;
+
+use crate::bus::{self, Object, Options};
 
 mod mountinfo;
 mod safety;
 
+pub(crate) use mountinfo::{MountRecord, MountTable};
 pub use safety::{
     Busy, BusyRoot, Holder, HolderReport, Reason, Removal, RemovalPlan, RootKind, holders, plan,
 };
@@ -20,7 +22,7 @@ const UDISKS: &str = "org.freedesktop.UDisks2";
 const FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
 const ENCRYPTED: &str = "org.freedesktop.UDisks2.Encrypted";
 const SWAPSPACE: &str = "org.freedesktop.UDisks2.Swapspace";
-type Options = HashMap<&'static str, Value<'static>>;
+const NO_OBJECT: &str = "/";
 
 const WINDOWS_NAME_FSTYPES: &[&str] = &["vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"];
 const NETWORK_FSTYPES: &[&str] = &[
@@ -64,11 +66,11 @@ pub struct NetworkMount {
 pub struct Drive {
     pub device: PathBuf,
     uuid: String,
-    physical: OwnedObjectPath,
+    physical: String,
     ejectable: bool,
     pub name: String,
     pub mountpoint: Option<PathBuf>,
-    mounted_record: Option<std::sync::Arc<mountinfo::MountRecord>>,
+    mounted_record: Option<std::sync::Arc<MountRecord>>,
     pub fstype: String,
     pub size: u64,
     pub removable: bool,
@@ -118,7 +120,7 @@ impl Drive {
         self.root.as_deref()
     }
 
-    fn same_mount(&self, table: &mountinfo::MountTable) -> bool {
+    fn same_mount(&self, table: &MountTable) -> bool {
         match self.mountpoint.as_deref() {
             None => self.mounted_record.is_none(),
             Some(path) => self
@@ -140,15 +142,6 @@ impl Drive {
         self.portable_mounted && self.unmountable && !self.protected
     }
 
-    pub fn capacity_ratio(&self) -> Option<f32> {
-        let (used, free) = (self.used?, self.free?);
-        if used + free == 0 {
-            None
-        } else {
-            Some(used as f32 / (used + free) as f32)
-        }
-    }
-
     pub fn plan(&self, removal: Removal) -> Result<RemovalPlan, Busy> {
         safety::plan(self, removal)
     }
@@ -157,7 +150,7 @@ impl Drive {
 #[derive(Default, PartialEq, Eq)]
 pub struct MountSnapshot {
     partitions: Vec<u8>,
-    table: mountinfo::MountTable,
+    table: MountTable,
 }
 
 impl MountSnapshot {
@@ -165,12 +158,8 @@ impl MountSnapshot {
         let mounts = std::fs::read(MOUNT_TABLE)?;
         Ok(Self {
             partitions: std::fs::read("/proc/partitions").unwrap_or_default(),
-            table: mountinfo::MountTable::parse(&mounts),
+            table: MountTable::parse(&mounts),
         })
-    }
-
-    pub(crate) fn contains_mount(&self, folder: &Path) -> bool {
-        self.table.contains_mount(folder)
     }
 
     pub fn removed(&self, current: &Self) -> Vec<PathBuf> {
@@ -194,8 +183,8 @@ pub fn network_folders_below(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn extract_network_mounts(records: &[mountinfo::MountRecord]) -> Vec<NetworkMount> {
-    let mut by_point: HashMap<&Path, &mountinfo::MountRecord> = HashMap::new();
+fn extract_network_mounts(records: &[MountRecord]) -> Vec<NetworkMount> {
+    let mut by_point: HashMap<&Path, &MountRecord> = HashMap::new();
     for rec in records {
         let is_fuse = NETWORK_FUSE_FSTYPES.contains(&rec.fstype.as_str());
         let is_net = NETWORK_FSTYPES.contains(&rec.fstype.as_str());
@@ -212,7 +201,7 @@ fn extract_network_mounts(records: &[mountinfo::MountRecord]) -> Vec<NetworkMoun
             }
         }
     }
-    let deduped: Vec<&mountinfo::MountRecord> = by_point.into_values().collect();
+    let deduped: Vec<&MountRecord> = by_point.into_values().collect();
     let mut out = Vec::new();
     for rec in &deduped {
         let is_child_automount = matches!(rec.fstype.as_str(), "cifs" | "smb3" | "smbfs")
@@ -263,8 +252,8 @@ fn is_ignored_network_mountpoint(path: &Path) -> bool {
 }
 
 pub fn unmount_fuse(path: &Path) -> Result<()> {
-    let bin = crate::nearby::find_program("fusermount3")
-        .or_else(|| crate::nearby::find_program("fusermount"))
+    let bin = crate::xdg::which("fusermount3")
+        .or_else(|| crate::xdg::which("fusermount"))
         .ok_or_else(|| {
             anyhow::anyhow!("fusermount3 is not installed. Cannot disconnect FUSE mount.")
         })?;
@@ -313,32 +302,34 @@ pub(crate) fn decode_mount(mut value: &[u8]) -> PathBuf {
     std::ffi::OsString::from_vec(bytes).into()
 }
 
-pub(crate) fn check_unmounted(path: &Path) -> std::io::Result<()> {
-    if MountSnapshot::read()?.contains_mount(&path.canonicalize()?) {
+pub(crate) fn check_unmounted(path: &Path) -> std::io::Result<MountTable> {
+    let table = MountTable::read()?;
+    if table.contains_mount(&path.canonicalize()?) {
         return Err(std::io::Error::other(
             "unmount the volumes in this folder first",
         ));
     }
-    Ok(())
+    Ok(table)
 }
 
 const BLOCK: &str = "org.freedesktop.UDisks2.Block";
 const DISK: &str = "org.freedesktop.UDisks2.Drive";
-type Properties = HashMap<String, OwnedValue>;
-type Objects = HashMap<OwnedObjectPath, HashMap<String, Properties>>;
+type Properties = HashMap<String, Variant>;
+type Objects = HashMap<String, HashMap<String, Properties>>;
 
-fn objects(bus: &Connection) -> Result<Objects> {
-    let proxy = Proxy::new(
+fn objects(bus: &DBusConnection) -> Result<Objects> {
+    let manager = Object::new(
         bus,
         UDISKS,
         "/org/freedesktop/UDisks2",
         "org.freedesktop.DBus.ObjectManager",
-    )?;
-    Ok(proxy.call("GetManagedObjects", &())?)
+    );
+    let (objects,) = manager.call("GetManagedObjects", &())?;
+    Ok(objects)
 }
 
-fn property<T: TryFrom<OwnedValue>>(properties: &Properties, name: &str) -> Option<T> {
-    properties.get(name)?.try_clone().ok()?.try_into().ok()
+fn property<T: FromVariant>(properties: &Properties, name: &str) -> Option<T> {
+    T::from_variant(properties.get(name)?)
 }
 
 fn device_path(block: &Properties) -> Option<PathBuf> {
@@ -365,25 +356,25 @@ fn volume(
     objects: &Objects,
     interfaces: &HashMap<String, Properties>,
     names: &HashMap<PathBuf, String>,
-    table: &mountinfo::MountTable,
+    table: &MountTable,
 ) -> Option<Drive> {
     let block = interfaces.get(BLOCK)?;
     let device = device_path(block)?;
-    let backing = property::<OwnedObjectPath>(block, "CryptoBackingDevice")?;
+    let backing = property::<String>(block, "CryptoBackingDevice")?;
     let parent = objects.get(&backing).and_then(|obj| obj.get(BLOCK));
     let parent_device = parent.and_then(device_path);
     let physical_block = parent.unwrap_or(block);
     if property::<bool>(block, "HintIgnore")? || property::<bool>(physical_block, "HintIgnore")? {
         return None;
     }
-    let physical = property::<OwnedObjectPath>(physical_block, "Drive")?;
+    let physical = property::<String>(physical_block, "Drive")?;
     let disk = objects.get(&physical).and_then(|obj| obj.get(DISK));
     let capability = |key| disk.and_then(|d| property::<bool>(d, key)).unwrap_or(false);
     let removable = capability("Removable") || capability("MediaRemovable");
     let unlocked = parent.is_some();
     let encrypted = interfaces.get(ENCRYPTED);
     if let Some(e) = encrypted
-        && property::<OwnedObjectPath>(e, "CleartextDevice")?.as_str() != "/"
+        && property::<String>(e, "CleartextDevice")? != NO_OBJECT
     {
         return None;
     }
@@ -555,7 +546,7 @@ fn portable_drive(portable: &Portable) -> Drive {
     Drive {
         device: PathBuf::from(&portable.root),
         uuid: portable.root.clone(),
-        physical: OwnedObjectPath::default(),
+        physical: NO_OBJECT.into(),
         ejectable: false,
         name: portable.name.clone(),
         mountpoint: None,
@@ -653,8 +644,8 @@ impl Volumes {
 
 impl DesktopVolumes {
     pub fn drives(&self) -> Result<Vec<Drive>> {
-        let objects = objects(&Connection::system()?)?;
-        let table = mountinfo::MountTable::read()?;
+        let objects = objects(&bus::system()?)?;
+        let table = MountTable::read()?;
         let mut drives: Vec<_> = objects
             .values()
             .filter_map(|interfaces| volume(&objects, interfaces, &self.names, &table))
@@ -720,56 +711,56 @@ pub fn capacity(path: &Path) -> (Option<u64>, Option<u64>) {
     )
 }
 
-fn resolve(bus: &Connection, device: &Path) -> Result<OwnedObjectPath> {
-    let manager = Proxy::new(
+fn resolve(bus: &DBusConnection, device: &Path) -> Result<String> {
+    let manager = Object::new(
         bus,
         UDISKS,
         "/org/freedesktop/UDisks2/Manager",
         "org.freedesktop.UDisks2.Manager",
-    )?;
+    );
     let spec = HashMap::from([(
         "path",
-        Value::from(device.to_str().context("invalid device path")?),
+        device.to_str().context("invalid device path")?.to_variant(),
     )]);
-    let paths: Vec<OwnedObjectPath> = manager.call("ResolveDevice", &(spec, Options::new()))?;
+    let (paths,): (Vec<String>,) = manager.call("ResolveDevice", &(spec, Options::new()))?;
     let [path] = paths.as_slice() else {
         bail!("could not identify {}", device.display());
     };
     Ok(path.clone())
 }
 
-fn block(bus: &Connection, drive: &Drive) -> Result<OwnedObjectPath> {
+fn block(bus: &DBusConnection, drive: &Drive) -> Result<String> {
     let path = resolve(bus, &drive.device)?;
-    let proxy = Proxy::new(bus, UDISKS, &path, BLOCK)?;
-    if proxy.get_property::<String>("IdUUID")? != drive.uuid
-        || proxy.get_property::<String>("Id")? != drive.block_id
-        || proxy.get_property::<bool>("HintIgnore")?
+    let proxy = Object::new(bus, UDISKS, &path, BLOCK);
+    if proxy.property::<String>("IdUUID")? != drive.uuid
+        || proxy.property::<String>("Id")? != drive.block_id
+        || proxy.property::<bool>("HintIgnore")?
     {
         bail!("the drive has changed");
     }
-    let backing: OwnedObjectPath = proxy.get_property("CryptoBackingDevice")?;
+    let backing: String = proxy.property("CryptoBackingDevice")?;
     if drive.unlocked {
         let parent = drive
             .parent_device
             .as_deref()
             .context("missing encrypted device")?;
         if resolve(bus, parent)? != backing
-            || Proxy::new(bus, UDISKS, &backing, ENCRYPTED)?
-                .get_property::<OwnedObjectPath>("CleartextDevice")?
+            || Object::new(bus, UDISKS, &backing, ENCRYPTED)
+                .property::<String>("CleartextDevice")?
                 != path
         {
             bail!("the encrypted volume has changed");
         }
     }
     let physical = if drive.unlocked { &backing } else { &path };
-    let disk = Proxy::new(bus, UDISKS, physical, BLOCK)?;
-    if disk.get_property::<OwnedObjectPath>("Drive")? != drive.physical {
+    let disk = Object::new(bus, UDISKS, physical, BLOCK);
+    if disk.property::<String>("Drive")? != drive.physical {
         bail!("the drive has changed");
     }
-    if drive.physical.as_str() != "/" {
-        let drive_proxy = Proxy::new(bus, UDISKS, &drive.physical, DISK)?;
-        if drive_proxy.get_property::<String>("Id")? != drive.drive_id
-            || drive_proxy.get_property::<u64>("TimeDetected")? != drive.drive_time
+    if drive.physical != NO_OBJECT {
+        let drive_proxy = Object::new(bus, UDISKS, &drive.physical, DISK);
+        if drive_proxy.property::<String>("Id")? != drive.drive_id
+            || drive_proxy.property::<u64>("TimeDetected")? != drive.drive_time
         {
             bail!("the drive has changed");
         }
@@ -777,18 +768,18 @@ fn block(bus: &Connection, drive: &Drive) -> Result<OwnedObjectPath> {
     Ok(path.clone())
 }
 
-fn mount_block(bus: &Connection, path: &OwnedObjectPath) -> Result<PathBuf> {
-    let fs = Proxy::new(bus, UDISKS, path, FILESYSTEM)?;
-    let mounted: String = fs.call("Mount", &(Options::new(),))?;
+fn mount_block(bus: &DBusConnection, path: &str) -> Result<PathBuf> {
+    let fs = Object::new(bus, UDISKS, path, FILESYSTEM);
+    let (mounted,): (String,) = fs.call("Mount", &(Options::new(),))?;
     Ok(PathBuf::from(mounted))
 }
 
 pub fn mount(drive: &Drive) -> Result<PathBuf> {
-    let bus = Connection::system()?;
+    let bus = bus::system()?;
     let path = block(&bus, drive)?;
     if let Some(mounted) = &drive.mountpoint {
-        let fs = Proxy::new(&bus, UDISKS, &path, FILESYSTEM)?;
-        let mounts: Vec<Vec<u8>> = fs.get_property("MountPoints")?;
+        let fs = Object::new(&bus, UDISKS, &path, FILESYSTEM);
+        let mounts: Vec<Vec<u8>> = fs.property("MountPoints")?;
         if mounts
             .iter()
             .any(|m| m.strip_suffix(&[0]) == Some(mounted.as_os_str().as_bytes()))
@@ -801,31 +792,27 @@ pub fn mount(drive: &Drive) -> Result<PathBuf> {
 }
 
 pub fn unlock(drive: &Drive, passphrase: &str) -> Result<PathBuf> {
-    let bus = Connection::system()?;
+    let bus = bus::system()?;
     let device = block(&bus, drive)?;
     if !drive.locked() {
         bail!("this volume is not locked");
     }
-    let encrypted = Proxy::new(&bus, UDISKS, &device, ENCRYPTED)?;
-    if encrypted
-        .get_property::<OwnedObjectPath>("CleartextDevice")?
-        .as_str()
-        != "/"
-    {
+    let encrypted = Object::new(&bus, UDISKS, &device, ENCRYPTED);
+    if encrypted.property::<String>("CleartextDevice")? != NO_OBJECT {
         bail!("the encrypted volume is already unlocked");
     }
-    let clear: OwnedObjectPath = encrypted.call("Unlock", &(passphrase, Options::new()))?;
+    let (clear,): (String,) = encrypted.call("Unlock", &(passphrase, Options::new()))?;
     let snapshot = objects(&bus)?;
     let current = snapshot
         .get(&device)
         .and_then(|v| v.get(ENCRYPTED))
-        .and_then(|v| property::<OwnedObjectPath>(v, "CleartextDevice"));
+        .and_then(|v| property::<String>(v, "CleartextDevice"));
     let clear_block = snapshot
         .get(&clear)
         .and_then(|v| v.get(BLOCK))
         .context("the unlocked volume disappeared")?;
     if current.as_ref() != Some(&clear)
-        || property::<OwnedObjectPath>(clear_block, "CryptoBackingDevice").as_ref() != Some(&device)
+        || property::<String>(clear_block, "CryptoBackingDevice").as_ref() != Some(&device)
         || property::<bool>(clear_block, "HintIgnore") != Some(false)
         || block(&bus, drive)? != device
     {
@@ -843,23 +830,18 @@ pub fn unlock(drive: &Drive, passphrase: &str) -> Result<PathBuf> {
     }
 }
 
-fn unmount_block(
-    bus: &Connection,
-    path: &OwnedObjectPath,
-    expected: &Path,
-    drive: &Drive,
-) -> Result<()> {
-    let fs = Proxy::new(bus, UDISKS, path, FILESYSTEM)?;
-    let mounts: Vec<Vec<u8>> = fs.get_property("MountPoints")?;
+fn unmount_block(bus: &DBusConnection, path: &str, expected: &Path, drive: &Drive) -> Result<()> {
+    let fs = Object::new(bus, UDISKS, path, FILESYSTEM);
+    let mounts: Vec<Vec<u8>> = fs.property("MountPoints")?;
     if mounts.len() != 1
         || mounts[0].strip_suffix(&[0]) != Some(expected.as_os_str().as_bytes())
         || protected_mount(expected)
-        || !drive.same_mount(&mountinfo::MountTable::read()?)
+        || !drive.same_mount(&MountTable::read()?)
     {
         bail!("the mount points have changed or the drive has multiple mounts");
     }
-    fs.call::<_, _, ()>("Unmount", &(Options::new(),))?;
-    if mountinfo::MountTable::read()?
+    fs.call::<()>("Unmount", &(Options::new(),))?;
+    if MountTable::read()?
         .records()
         .iter()
         .any(|record| record.mountpoint == expected)
@@ -871,7 +853,7 @@ fn unmount_block(
 
 pub fn unmount(drive: &Drive) -> Result<()> {
     let plan = safety::plan(drive, Removal::Unmount)?;
-    let bus = Connection::system()?;
+    let bus = bus::system()?;
     let path = block(&bus, drive)?;
     let expected = plan.roots.first().context("not mounted")?;
     unmount_block(&bus, &path, expected, drive)
@@ -879,17 +861,17 @@ pub fn unmount(drive: &Drive) -> Result<()> {
 
 pub fn eject(drive: &Drive) -> Result<()> {
     let plan = safety::plan(drive, Removal::Eject)?;
-    let bus = Connection::system()?;
+    let bus = bus::system()?;
     let path = block(&bus, drive)?;
-    let physical: OwnedObjectPath = if drive.unlocked {
-        Proxy::new(&bus, UDISKS, &path, BLOCK)?.get_property("CryptoBackingDevice")?
+    let physical: String = if drive.unlocked {
+        Object::new(&bus, UDISKS, &path, BLOCK).property("CryptoBackingDevice")?
     } else {
         path.clone()
     };
-    let disk = Proxy::new(&bus, UDISKS, &drive.physical, DISK)?;
-    let method = if disk.get_property::<bool>("Ejectable")? {
+    let disk = Object::new(&bus, UDISKS, &drive.physical, DISK);
+    let method = if disk.property::<bool>("Ejectable")? {
         "Eject"
-    } else if disk.get_property::<bool>("CanPowerOff")? {
+    } else if disk.property::<bool>("CanPowerOff")? {
         "PowerOff"
     } else {
         bail!("this drive only supports unmounting");
@@ -905,11 +887,11 @@ pub fn eject(drive: &Drive) -> Result<()> {
         if block(&bus, drive)? != path {
             bail!("the encrypted volume changed during removal");
         }
-        let encrypted = Proxy::new(&bus, UDISKS, &physical, ENCRYPTED)?;
-        encrypted.call::<_, _, ()>("Lock", &(Options::new(),))?;
+        let encrypted = Object::new(&bus, UDISKS, &physical, ENCRYPTED);
+        encrypted.call::<()>("Lock", &(Options::new(),))?;
     }
     safety::guard(drive)?;
-    disk.call::<_, _, ()>(method, &(Options::new(),))?;
+    disk.call::<()>(method, &(Options::new(),))?;
     Ok(())
 }
 
@@ -917,72 +899,21 @@ pub fn is_local(path: &Path) -> bool {
     let Ok(canonical) = path.canonicalize() else {
         return false;
     };
-    let Ok(text) = std::fs::read_to_string("/proc/self/mounts") else {
-        return canonical.starts_with("/home") || canonical.starts_with("/tmp");
-    };
-    mount_fstype(&text, &canonical).is_some_and(local_fstype)
+    MountTable::read()
+        .is_ok_and(|table| table.holding(&canonical).is_some_and(MountRecord::is_local))
 }
 
 pub(crate) fn takes_windows_names_only(folder: &Path) -> bool {
-    let (Ok(folder), Ok(text)) = (
-        folder.canonicalize(),
-        std::fs::read_to_string("/proc/self/mounts"),
-    ) else {
+    let (Ok(folder), Ok(table)) = (folder.canonicalize(), MountTable::read()) else {
         return false;
     };
-    mount_fstype(&text, &folder).is_some_and(|fstype| WINDOWS_NAME_FSTYPES.contains(&fstype))
-}
-
-fn mount_fstype<'a>(mounts: &'a str, path: &Path) -> Option<&'a str> {
-    let mut best: Option<(usize, &str)> = None;
-    for line in mounts.lines() {
-        let mut parts = line.split_whitespace().skip(1);
-        let (Some(mount), Some(fstype)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let mount = decode_mount(mount.as_bytes());
-        if path.starts_with(&mount) && best.is_none_or(|(len, _)| mount.as_os_str().len() >= len) {
-            best = Some((mount.as_os_str().len(), fstype));
-        }
-    }
-    best.map(|(_, fstype)| fstype)
-}
-
-pub(crate) fn local_fstype(fstype: &str) -> bool {
-    fstype != "autofs"
-        && !NETWORK_FSTYPES.contains(&fstype)
-        && fstype != "fuse"
-        && !fstype.starts_with("fuse.")
+    table
+        .holding(&folder)
+        .is_some_and(|mount| WINDOWS_NAME_FSTYPES.contains(&mount.fstype.as_str()))
 }
 
 pub(crate) fn trash_disabled(path: &Path) -> bool {
-    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
-        return false;
-    };
-    notrash_mount(&mounts, path)
-}
-
-fn notrash_mount(mounts: &str, path: &Path) -> bool {
-    let mut best: Option<(usize, bool)> = None;
-    for line in mounts.lines() {
-        let mut parts = line.split_whitespace();
-        let _device = parts.next();
-        let (Some(mount), Some(_fstype), Some(options)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let mount = decode_mount(mount.as_bytes());
-        if path.starts_with(&mount)
-            && best.is_none_or(|(length, _)| mount.as_os_str().len() >= length)
-        {
-            best = Some((
-                mount.as_os_str().len(),
-                options.split(',').any(|option| option == "x-gvfs-notrash"),
-            ));
-        }
-    }
-    best.is_some_and(|(_, disabled)| disabled)
+    MountTable::read().is_ok_and(|table| table.holding(path).is_some_and(|mount| mount.trash_off))
 }
 
 #[cfg(test)]
@@ -991,13 +922,19 @@ mod tests {
 
     #[test]
     fn memory_and_pool_filesystems_count_as_local() {
-        let mounts = "/dev/nvme0n1p2 / btrfs rw 0 0\n\
-                      tmpfs /tmp tmpfs rw 0 0\n\
-                      tank/data /tank zfs rw 0 0\n\
-                      /dev/sdb1 /mnt/win fuseblk rw 0 0\n\
-                      host:/share /mnt/nfs nfs4 rw 0 0\n\
-                      me@box:/ /mnt/ssh fuse.sshfs rw 0 0\n";
-        let local = |path: &str| mount_fstype(mounts, Path::new(path)).is_some_and(local_fstype);
+        let table = MountTable::parse(
+            b"30 1 259:2 / / rw - btrfs /dev/nvme0n1p2 rw\n\
+              31 30 0:40 / /tmp rw - tmpfs tmpfs rw\n\
+              32 30 0:41 / /tank rw - zfs tank/data rw\n\
+              33 30 8:17 / /mnt/win rw - fuseblk /dev/sdb1 rw\n\
+              34 30 0:42 / /mnt/nfs rw - nfs4 host:/share rw\n\
+              35 30 0:43 / /mnt/ssh rw - fuse.sshfs me@box:/ rw\n",
+        );
+        let local = |path: &str| {
+            table
+                .holding(Path::new(path))
+                .is_some_and(MountRecord::is_local)
+        };
         assert!(local("/home/me/a.png"));
         assert!(local("/tmp/x/a.png"));
         assert!(local("/tank/a.png"));
@@ -1007,16 +944,27 @@ mod tests {
     }
 
     #[test]
+    fn the_topmost_of_two_mounts_on_one_folder_holds_it() {
+        let table = MountTable::parse(
+            b"30 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+              31 50 8:17 / /mnt/share rw - vfat /dev/sdb1 rw\n\
+              50 30 0:42 / /mnt/share rw - nfs4 host:/share rw\n",
+        );
+        let held = table.holding(Path::new("/mnt/share/a")).unwrap();
+        assert_eq!(held.fstype, "vfat");
+    }
+
+    #[test]
     fn notrash_mount_option_applies_to_its_mount_and_not_others() {
-        let mounts = "/dev/sdb1 /media/bus vfat rw,x-gvfs-notrash 0 0\n\
-                      /dev/sdc1 /media/home ext4 rw 0 0\n\
-                      /dev/sdd1 /media/encoded\\040drive exfat rw,x-gvfs-notrash 0 0\n";
-        assert!(notrash_mount(mounts, Path::new("/media/bus/item")));
-        assert!(notrash_mount(
-            mounts,
-            Path::new("/media/encoded drive/item")
-        ));
-        assert!(!notrash_mount(mounts, Path::new("/media/home/item")));
+        let table = MountTable::parse(
+            b"31 1 8:17 / /media/bus rw,x-gvfs-notrash - vfat /dev/sdb1 rw\n\
+              32 1 8:33 / /media/home rw - ext4 /dev/sdc1 rw\n\
+              33 1 8:49 / /media/encoded\\040drive rw - exfat /dev/sdd1 rw,x-gvfs-notrash\n",
+        );
+        let off = |path: &str| table.holding(Path::new(path)).unwrap().trash_off;
+        assert!(off("/media/bus/item"));
+        assert!(off("/media/encoded drive/item"));
+        assert!(!off("/media/home/item"));
     }
 
     #[test]
@@ -1029,7 +977,7 @@ mod tests {
             45 44 0:55 / /mnt/nas/child rw - cifs //nas.local/media/child rw\n\
             46 30 0:56 / /mnt/nfs rw - nfs4 server:/export rw\n";
         let snapshot = MountSnapshot {
-            table: mountinfo::MountTable::parse(raw),
+            table: MountTable::parse(raw),
             ..Default::default()
         };
         let mounts = snapshot.network_mounts();
@@ -1058,7 +1006,7 @@ mod device_tests {
         let path = decode_mount(br"/media/My\040Drive\134A\011B");
         assert_eq!(path, Path::new("/media/My Drive\\A\tB"));
         let snapshot = |id| MountSnapshot {
-            table: mountinfo::MountTable::parse(
+            table: MountTable::parse(
                 format!("{id} 1 8:17 / /media/My\\040Drive\\134A\\011B rw - ext4 /dev/sdb1 rw\n")
                     .as_bytes(),
             ),
@@ -1197,46 +1145,28 @@ mod visibility_tests {
     use super::*;
     #[test]
     fn ignored_boot_partition_stays_hidden_even_on_an_ejectable_drive() {
-        let disk = OwnedObjectPath::try_from("/disk").unwrap();
+        let disk = "/disk".to_string();
         let objects = HashMap::from([(
             disk.clone(),
             HashMap::from([(
                 DISK.into(),
                 HashMap::from([
-                    ("Removable".into(), true.into()),
-                    ("Ejectable".into(), true.into()),
+                    ("Removable".into(), true.to_variant()),
+                    ("Ejectable".into(), true.to_variant()),
                 ]),
             )]),
         )]);
         let block = HashMap::from([
-            (
-                "Device".into(),
-                OwnedValue::try_from(Value::from(b"/dev/test1\0".to_vec())).unwrap(),
-            ),
-            (
-                "Drive".into(),
-                OwnedValue::try_from(Value::from(disk)).unwrap(),
-            ),
-            (
-                "CryptoBackingDevice".into(),
-                OwnedValue::try_from(Value::from(OwnedObjectPath::try_from("/").unwrap())).unwrap(),
-            ),
-            ("HintIgnore".into(), false.into()),
-            ("ReadOnly".into(), false.into()),
-            ("Size".into(), 1024u64.into()),
-            (
-                "IdType".into(),
-                OwnedValue::try_from(Value::from("vfat")).unwrap(),
-            ),
-            (
-                "IdUUID".into(),
-                OwnedValue::try_from(Value::from("1234")).unwrap(),
-            ),
+            ("Device".into(), b"/dev/test1\0".to_vec().to_variant()),
+            ("Drive".into(), disk.to_variant()),
+            ("CryptoBackingDevice".into(), NO_OBJECT.to_variant()),
+            ("HintIgnore".into(), false.to_variant()),
+            ("ReadOnly".into(), false.to_variant()),
+            ("Size".into(), 1024u64.to_variant()),
+            ("IdType".into(), "vfat".to_variant()),
+            ("IdUUID".into(), "1234".to_variant()),
         ]);
-        let fs = HashMap::from([(
-            "MountPoints".into(),
-            OwnedValue::try_from(Value::from(Vec::<Vec<u8>>::new())).unwrap(),
-        )]);
+        let fs = HashMap::from([("MountPoints".into(), Vec::<Vec<u8>>::new().to_variant())]);
         let mut interfaces = HashMap::from([(BLOCK.into(), block), (FILESYSTEM.into(), fs)]);
         let names = HashMap::from([(PathBuf::from("/dev/test1"), "Boot".into())]);
         let drive = volume(&objects, &interfaces, &names, &Default::default()).unwrap();
@@ -1245,7 +1175,7 @@ mod visibility_tests {
         interfaces
             .get_mut(BLOCK)
             .unwrap()
-            .insert("HintIgnore".into(), true.into());
+            .insert("HintIgnore".into(), true.to_variant());
         assert!(volume(&objects, &interfaces, &names, &Default::default()).is_none());
     }
 }
