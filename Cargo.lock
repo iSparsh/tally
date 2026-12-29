@@ -1980,6 +1980,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -2146,6 +2148,7 @@ dependencies = [
  "serde_json",
  "tally-core",
  "tear-host",
+ "tear-run",
  "tempfile",
 ]
 
@@ -2158,6 +2161,7 @@ dependencies = [
  "serde_json",
  "tally-core",
  "tear-host",
+ "tear-run",
  "tempfile",
 ]
 
@@ -2179,6 +2183,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
+name = "tear-det"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=ddecb8dcef31f320f67fc771985454e550497307#ddecb8dcef31f320f67fc771985454e550497307"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "tear-host"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/tear?rev=ddecb8dcef31f320f67fc771985454e550497307#ddecb8dcef31f320f67fc771985454e550497307"
@@ -2186,6 +2198,17 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tear-protocol",
+]
+
+[[package]]
+name = "tear-mbt-core"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=ddecb8dcef31f320f67fc771985454e550497307#ddecb8dcef31f320f67fc771985454e550497307"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tear-pbt-core",
  "tear-protocol",
 ]
 
@@ -2225,6 +2248,21 @@ source = "git+https://github.com/anomalyco/tear?rev=ddecb8dcef31f320f67fc7719854
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "tear-run"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=ddecb8dcef31f320f67fc771985454e550497307#ddecb8dcef31f320f67fc771985454e550497307"
+dependencies = [
+ "getrandom 0.4.4",
+ "libc",
+ "serde",
+ "serde_json",
+ "tear-det",
+ "tear-mbt-core",
+ "tear-pbt-core",
+ "tear-protocol",
 ]
 
 [[package]]

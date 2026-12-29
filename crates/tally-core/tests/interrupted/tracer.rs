@@ -55,7 +55,8 @@ const FILE_CALLS: &[c_long] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interruption {
-    Nothing,
+    Count,
+    Finish,
     Kill(usize),
     Fail(usize, i32),
 }
@@ -187,7 +188,13 @@ pub fn run_watched(
     let mut calls = 0;
     let mut hit = None;
     loop {
-        match traced.next() {
+        let stop = if interruption == Interruption::Finish || hit.is_some() {
+            ptrace(libc::PTRACE_CONT, traced.pid, 0, 0)?;
+            traced.stopped()
+        } else {
+            traced.next()
+        };
+        match stop {
             Some(SYSCALL_STOP) => (),
             Some(libc::SIGSTOP) => {
                 ptrace(libc::PTRACE_DETACH, traced.pid, 0, 0)?;
@@ -240,12 +247,12 @@ pub fn run_watched(
             Some(SYSCALL_STOP),
             "no answer to call {call}"
         );
-        let mut exit = traced.registers()?;
         if let Some(error) = failing {
+            let mut exit = traced.registers()?;
             exit.rax = i64::from(-error) as u64;
             traced.set_registers(&exit)?;
         } else if let (Some(disk), Some(change)) = (disk.as_mut(), change)
-            && exit.rax as i64 >= 0
+            && traced.registers()?.rax as i64 >= 0
         {
             disk.after(change);
         }
