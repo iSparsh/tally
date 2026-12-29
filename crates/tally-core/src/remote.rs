@@ -5,7 +5,7 @@ use gio::glib;
 use gio::prelude::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -241,8 +241,27 @@ pub fn unmount(uri: &str) -> Result<()> {
     Ok(())
 }
 
+static GVFS_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn gvfs_dir() -> &'static PathBuf {
+    GVFS_DIR.get_or_init(|| crate::location::normalize(gio::glib::user_runtime_dir().join("gvfs")))
+}
+
+pub(crate) fn is_gvfs_normalized(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let dir_bytes = gvfs_dir().as_os_str().as_bytes();
+    let bytes = path.as_os_str().as_bytes();
+    bytes
+        .strip_prefix(dir_bytes)
+        .is_some_and(|rest| rest.is_empty() || rest[0] == b'/' || dir_bytes.ends_with(b"/"))
+}
+
 pub fn is_gvfs(path: &std::path::Path) -> bool {
-    path.starts_with(gio::glib::user_runtime_dir().join("gvfs"))
+    if crate::location::is_normalized(path) {
+        is_gvfs_normalized(path)
+    } else {
+        path.starts_with(gvfs_dir())
+    }
 }
 
 struct AuthState {

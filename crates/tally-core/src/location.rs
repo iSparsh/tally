@@ -473,7 +473,30 @@ pub fn display_local(path: &Path) -> String {
     path.display().to_string()
 }
 
+pub(crate) fn is_normalized(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes == b"/" {
+        return true;
+    }
+    if bytes.ends_with(b"/") {
+        return false;
+    }
+    let start = usize::from(bytes[0] == b'/');
+    for part in bytes[start..].split(|&b| b == b'/') {
+        if part.is_empty() || part == b"." || part == b".." {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn normalize(path: PathBuf) -> PathBuf {
+    if is_normalized(&path) {
+        return path;
+    }
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
@@ -710,6 +733,34 @@ mod tests {
             .unwrap();
         assert_eq!(parent.title(), "a@b");
         assert_eq!(parent.parent().unwrap().title(), "host");
+    }
+
+    #[test]
+    fn normalize_matches_expected_on_edge_cases() {
+        for (input, expected) in [
+            ("", "/"),
+            ("/", "/"),
+            ("//", "/"),
+            ("/a/b/", "/a/b"),
+            ("/a//b", "/a/b"),
+            ("/a/./b", "/a/b"),
+            ("/a/../b", "/b"),
+            ("./a", "a"),
+            ("../a", "../a"),
+            (".", "/"),
+            ("..", ".."),
+            ("/a/.hidden/b..c/d", "/a/.hidden/b..c/d"),
+            ("a/b/c", "a/b/c"),
+            ("/.a", "/.a"),
+            ("/a.", "/a."),
+            ("/..a", "/..a"),
+        ] {
+            assert_eq!(
+                normalize(PathBuf::from(input)),
+                PathBuf::from(expected),
+                "{input:?}"
+            );
+        }
     }
 
     #[test]

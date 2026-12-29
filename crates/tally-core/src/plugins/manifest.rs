@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -353,11 +354,20 @@ impl ActionDef {
             if ctx.surface != MenuSurface::File || ctx.mimes.is_empty() {
                 return false;
             }
+            let mut last_ok: Option<&str> = None;
             if !ctx.mimes.iter().all(|item_mime| {
                 item_mime.as_deref().is_some_and(|mime| {
-                    self.mime
+                    if last_ok == Some(mime) {
+                        return true;
+                    }
+                    let ok = self
+                        .mime
                         .iter()
-                        .any(|pattern| crate::xdg::matches_mime(mime, pattern))
+                        .any(|pattern| crate::xdg::matches_mime(mime, pattern));
+                    if ok {
+                        last_ok = Some(mime);
+                    }
+                    ok
                 })
             }) {
                 return false;
@@ -370,8 +380,22 @@ impl ActionDef {
             }
             match ctx.surface {
                 MenuSurface::File => {
-                    if ctx.paths.is_empty()
-                        || !ctx.paths.iter().all(|path| path_under_any(path, &roots))
+                    if ctx.paths.is_empty() {
+                        return false;
+                    }
+                    let shared_folder_ok = ctx
+                        .folder
+                        .filter(|folder| {
+                            crate::location::is_normalized(folder) && path_under_any(folder, &roots)
+                        })
+                        .is_some_and(|folder| {
+                            ctx.paths.iter().all(|path| {
+                                is_direct_normal_child(path, folder)
+                                    && !crate::remote::is_gvfs_normalized(path)
+                            })
+                        });
+                    if !shared_folder_ok
+                        && !ctx.paths.iter().all(|path| path_under_any(path, &roots))
                     {
                         return false;
                     }
@@ -388,6 +412,21 @@ impl ActionDef {
         }
         true
     }
+}
+
+fn is_direct_normal_child(path: &Path, folder: &Path) -> bool {
+    let folder_bytes = folder.as_os_str().as_bytes();
+    let path_bytes = path.as_os_str().as_bytes();
+    let rest = if folder_bytes == b"/" {
+        path_bytes.strip_prefix(b"/")
+    } else {
+        path_bytes
+            .strip_prefix(folder_bytes)
+            .and_then(|after| after.strip_prefix(b"/"))
+    };
+    rest.is_some_and(|name| {
+        !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/')
+    })
 }
 
 fn resolve_under_roots(
@@ -432,7 +471,11 @@ fn path_under_any(path: &Path, roots: &[PathBuf]) -> bool {
     if !path.is_absolute() || crate::remote::is_gvfs(path) {
         return false;
     }
-    let normalized = crate::location::normalize(path.to_path_buf());
+    let normalized = if crate::location::is_normalized(path) {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        std::borrow::Cow::Owned(crate::location::normalize(path.to_path_buf()))
+    };
     roots.iter().any(|root| normalized.starts_with(root))
 }
 
@@ -1507,5 +1550,59 @@ input = { key = "checksum", title = "Verify", label = "SHA-256", submit = "Verif
             ..ctx_ok
         };
         assert!(!action.matches(&ctx_folder, &settings));
+
+        let mixed_paths = [synced.join("a.png"), other.join("b.png")];
+        let ctx_multi_folder = SelectionContext {
+            surface: MenuSurface::File,
+            folder: Some(&synced),
+            paths: &mixed_paths,
+            has_folder: false,
+            mimes: &[Some("image/png".into()), Some("image/png".into())],
+        };
+        assert!(!action.matches(&ctx_multi_folder, &settings));
+
+        let escape_paths = [synced.join("..")];
+        let ctx_escape = SelectionContext {
+            surface: MenuSurface::File,
+            folder: Some(&synced),
+            paths: &escape_paths,
+            has_folder: false,
+            mimes: &[Some("image/png".into())],
+        };
+        assert!(!action.matches(&ctx_escape, &settings));
+
+        let runtime = gio::glib::user_runtime_dir();
+        let mut runtime_settings = BTreeMap::new();
+        runtime_settings.insert(
+            "root".into(),
+            SettingValue::String(runtime.display().to_string()),
+        );
+        let gvfs_child = [runtime.join("gvfs")];
+        let ctx_gvfs = SelectionContext {
+            surface: MenuSurface::File,
+            folder: Some(&runtime),
+            paths: &gvfs_child,
+            has_folder: false,
+            mimes: &[Some("image/png".into())],
+        };
+        assert!(!action.matches(&ctx_gvfs, &runtime_settings));
+
+        let mixed_mimes_paths = [
+            synced.join("a.png"),
+            synced.join("b.png"),
+            synced.join("c.txt"),
+        ];
+        let ctx_mixed_mimes = SelectionContext {
+            surface: MenuSurface::File,
+            folder: Some(&synced),
+            paths: &mixed_mimes_paths,
+            has_folder: false,
+            mimes: &[
+                Some("image/png".into()),
+                Some("image/png".into()),
+                Some("text/plain".into()),
+            ],
+        };
+        assert!(!action.matches(&ctx_mixed_mimes, &settings));
     }
 }
