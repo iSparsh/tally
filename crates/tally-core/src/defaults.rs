@@ -7,9 +7,16 @@ use gio::glib::{self, KeyFile, KeyFileFlags};
 
 use crate::{bus, safe_fs, xdg};
 
+pub const SHOW_FILES_FLAG: &str = "--show-files";
+const PICK_FILES_FLAG: &str = "--portal-only";
+
 const DESKTOP_ID: &str = "dev.tally.Tally.desktop";
 const PROGRAM: &str = "tally";
 const ENTRY_GROUP: &str = "Desktop Entry";
+const ENTRY: &str = include_str!("../../../assets/dev.tally.Tally.desktop.in");
+const ICON_FILE: &str = "icons/hicolor/scalable/apps/dev.tally.Tally.svg";
+const ICON: &[u8] = include_bytes!("../../../assets/dev.tally.Tally.svg");
+const ADDED_KEY: &str = "X-Tally-Added";
 
 const FOLDERS: &str = "inode/directory";
 const APPS_FILE: &str = "mimeapps.list";
@@ -20,11 +27,16 @@ const APPS_POLL: Duration = Duration::from_millis(20);
 const SERVICE_FILE: &str = "dbus-1/services/org.freedesktop.FileManager1.service";
 const SERVICE_ASIDE: &str = "before-tally";
 const SERVICE_GROUP: &str = "D-BUS Service";
-pub const SHOW_FILES_FLAG: &str = "--show-files";
 const SERVICE_NAME: &str = "org.freedesktop.FileManager1";
 
 const PICKER: &str = "org.freedesktop.impl.portal.FileChooser";
 const PICKER_BACKEND: &str = "tally";
+const PICKER_FILE: &str = "xdg-desktop-portal/portals/tally.portal";
+const PICKER_GROUP: &str = "portal";
+const PICKER_ENTRY: &str = include_str!("../../../assets/tally.portal");
+const PICKER_SERVICE_FILE: &str =
+    "dbus-1/services/org.freedesktop.impl.portal.desktop.tally.service";
+const PICKER_SERVICE_NAME: &str = "org.freedesktop.impl.portal.desktop.tally";
 const PICKER_NONE: &str = "none";
 const PORTAL_DIR: &str = "xdg-desktop-portal";
 const PORTAL_FILE: &str = "portals.conf";
@@ -35,20 +47,6 @@ const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_SYSTEM_CONFIG: &str = "/etc";
 const PORTAL_SYSTEM_DATA: &str = "/usr/share";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    Folders,
-    Picker,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Standing {
-    pub can_open_folders: bool,
-    pub opens_folders: bool,
-    pub can_pick_files: bool,
-    pub picks_files: bool,
-}
-
 pub struct Defaults {
     config: PathBuf,
     data: PathBuf,
@@ -57,6 +55,7 @@ pub struct Defaults {
     portal_config: PathBuf,
     portal_data: PathBuf,
     desktops: Vec<String>,
+    running: Option<PathBuf>,
 }
 
 impl Defaults {
@@ -74,20 +73,12 @@ impl Defaults {
                 .filter(|name| !name.is_empty() && !name.contains('/'))
                 .map(str::to_lowercase)
                 .collect(),
+            running: std::env::current_exe().ok(),
         }
     }
 
-    pub fn standing(&self) -> Standing {
-        Standing {
-            can_open_folders: self.program().is_some(),
-            opens_folders: opens_folders(),
-            can_pick_files: self.data_dirs().chain([&self.portal_data]).any(|dir| {
-                dir.join(PORTAL_DIR)
-                    .join(format!("portals/{PICKER_BACKEND}.portal"))
-                    .is_file()
-            }),
-            picks_files: self.picks_files(),
-        }
+    pub fn is_tally(&self) -> bool {
+        opens_folders() && self.picks_files()
     }
 
     pub fn answers_for_files(&self) -> bool {
@@ -105,30 +96,93 @@ impl Defaults {
         Ok(())
     }
 
-    pub fn set(&self, role: Role, on: bool) -> Result<()> {
-        match role {
-            Role::Folders => {
-                if !on {
-                    self.release_service()?;
-                }
-                self.route_folders(on)?;
-                if !folders_settle(on) {
-                    if on {
-                        self.route_folders(false)?;
-                        bail!("Another setting still opens folders in a different app");
-                    }
-                    bail!("No other file manager is set up");
-                }
-                if on {
-                    self.claim_service()?;
-                }
-                reload_bus().context("Show in folder changes after you sign in again")
+    pub fn set(&self, tally: bool) -> Result<()> {
+        if tally {
+            self.add_entries()?;
+            self.route_folders(true)?;
+            if !folders_settle(true) {
+                self.route_folders(false)?;
+                self.drop_entries()?;
+                bail!("Another setting still opens folders in a different app");
             }
-            Role::Picker => {
-                self.route_picker(on)?;
-                restart_portal().context("Other apps follow after you sign in again")
+            self.claim_service()?;
+            self.route_picker(true)?;
+        } else {
+            self.release_service()?;
+            self.route_folders(false)?;
+            self.route_picker(false)?;
+            self.drop_entries()?;
+        }
+        reload_bus()
+            .and_then(|()| restart_portal())
+            .context("Some apps follow after you sign in again")?;
+        ensure!(folders_settle(tally), "No other file manager is installed");
+        Ok(())
+    }
+
+    fn add_entries(&self) -> Result<()> {
+        if self.program().is_none() {
+            let running = self
+                .running
+                .as_deref()
+                .filter(|path| path.is_file())
+                .context("Tally was moved or updated. Open it again first")?;
+            let path = running.to_str().context("Tally's path is not text")?;
+            let keys = KeyFile::new();
+            keys.load_from_data(ENTRY, KeyFileFlags::KEEP_TRANSLATIONS)?;
+            keys.set_string(ENTRY_GROUP, "Exec", &format!("{} %U", entry_word(path)));
+            keys.set_string(ENTRY_GROUP, "TryExec", path);
+            keys.set_boolean(ENTRY_GROUP, ADDED_KEY, true);
+            safe_fs::save(&self.data.join(ICON_FILE), ICON)?;
+            safe_fs::save(&self.entry(), keys.to_data().as_bytes())?;
+        }
+        let ours = self.data.join(PICKER_FILE);
+        let found = self
+            .data_dirs()
+            .chain([&self.portal_data])
+            .any(|dir| dir.join(PICKER_FILE).is_file());
+        if !found || was_added(&ours, PICKER_GROUP) {
+            let keys = KeyFile::new();
+            keys.load_from_data(PICKER_ENTRY, KeyFileFlags::NONE)?;
+            keys.set_boolean(PICKER_GROUP, ADDED_KEY, true);
+            self.write_service(PICKER_SERVICE_FILE, PICKER_SERVICE_NAME, PICK_FILES_FLAG)?;
+            safe_fs::save(&ours, keys.to_data().as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn drop_entries(&self) -> Result<()> {
+        for (marked, group, with) in [
+            (self.entry(), ENTRY_GROUP, ICON_FILE),
+            (
+                self.data.join(PICKER_FILE),
+                PICKER_GROUP,
+                PICKER_SERVICE_FILE,
+            ),
+        ] {
+            if was_added(&marked, group) {
+                let with = self.data.join(with);
+                if with.is_file() {
+                    std::fs::remove_file(with)?;
+                }
+                std::fs::remove_file(marked)?;
             }
         }
+        Ok(())
+    }
+
+    fn entry(&self) -> PathBuf {
+        self.data.join("applications").join(DESKTOP_ID)
+    }
+
+    fn write_service(&self, file: &str, name: &str, flag: &str) -> Result<()> {
+        let program = self.program().context("Tally could not be found")?;
+        let command = glib::shell_quote(program);
+        let command = command.to_str().context("Tally's path is not text")?;
+        let keys = KeyFile::new();
+        keys.set_value(SERVICE_GROUP, "Name", name);
+        keys.set_value(SERVICE_GROUP, "Exec", &format!("{command} {flag}"));
+        safe_fs::save(&self.data.join(file), keys.to_data().as_bytes())
     }
 
     fn data_dirs(&self) -> impl Iterator<Item = &PathBuf> {
@@ -166,21 +220,11 @@ impl Defaults {
     }
 
     fn claim_service(&self) -> Result<()> {
-        let program = self.program().context("Tally is not installed")?;
         let path = self.data.join(SERVICE_FILE);
         if path.is_file() && !self.is_our_service(&path) {
             std::fs::rename(&path, path.with_extension(SERVICE_ASIDE))?;
         }
-        let keys = KeyFile::new();
-        let command = glib::shell_quote(program);
-        let command = command.to_str().context("Tally's path is not text")?;
-        keys.set_value(SERVICE_GROUP, "Name", SERVICE_NAME);
-        keys.set_value(
-            SERVICE_GROUP,
-            "Exec",
-            &format!("{command} {SHOW_FILES_FLAG}"),
-        );
-        safe_fs::save(&path, keys.to_data().as_bytes())
+        self.write_service(SERVICE_FILE, SERVICE_NAME, SHOW_FILES_FLAG)
     }
 
     fn release_service(&self) -> Result<()> {
@@ -350,6 +394,27 @@ fn folders_settle(on: bool) -> bool {
     true
 }
 
+fn was_added(path: &Path, group: &str) -> bool {
+    read_keys(path).is_ok_and(|keys| keys.boolean(group, ADDED_KEY).unwrap_or(false))
+}
+
+fn entry_word(path: &str) -> String {
+    let path = path.replace('%', "%%");
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._+-%".contains(c);
+    if path.chars().all(plain) {
+        return path;
+    }
+    let mut word = String::from("\"");
+    for c in path.chars() {
+        if matches!(c, '"' | '`' | '$' | '\\') {
+            word.push('\\');
+        }
+        word.push(c);
+    }
+    word.push('"');
+    word
+}
+
 fn read_keys(path: &Path) -> Result<KeyFile> {
     let keys = KeyFile::new();
     let text = match std::fs::read_to_string(path) {
@@ -432,6 +497,7 @@ mod tests {
             portal_config: root.join("sysconf"),
             portal_data: root.join("datadir"),
             desktops: vec!["hyprland".into()],
+            running: Some(root.join("my apps/tally")),
         };
         let program = write(root.join("my apps/tally"), "");
         safe_fs::make_writable(&program).unwrap();
@@ -518,6 +584,44 @@ mod tests {
         assert!(!defaults.picks_files());
         assert_eq!(picker_order(&defaults), ["other", "gtk"]);
         assert!(std::fs::read_to_string(own).unwrap().starts_with("# mine"));
+    }
+
+    #[test]
+    fn a_bare_program_adds_its_own_entries_and_takes_them_away() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = Defaults {
+            shared_data: Vec::new(),
+            ..fixture(root.path())
+        };
+        let files = [ICON_FILE, PICKER_FILE, PICKER_SERVICE_FILE];
+        assert_eq!(defaults.program(), None);
+        defaults.add_entries().unwrap();
+        assert_eq!(defaults.program(), defaults.running);
+        assert!(files.iter().all(|file| defaults.data.join(file).is_file()));
+        let command = read_keys(&defaults.entry())
+            .unwrap()
+            .string(ENTRY_GROUP, "Exec")
+            .unwrap();
+        assert_eq!(
+            xdg::command_words(&command).unwrap(),
+            [defaults.running.as_ref().unwrap().to_str().unwrap(), "%U"]
+        );
+        defaults.drop_entries().unwrap();
+        assert!(!defaults.entry().exists());
+        assert!(files.iter().all(|file| !defaults.data.join(file).exists()));
+    }
+
+    #[test]
+    fn installed_entries_are_kept_when_tally_stops_being_the_default() {
+        let root = tempfile::tempdir().unwrap();
+        let mut defaults = fixture(root.path());
+        defaults.data = root.path().join("usr");
+        let portal = write(defaults.data.join(PICKER_FILE), PICKER_ENTRY);
+        let entry = std::fs::read(defaults.entry()).unwrap();
+        defaults.add_entries().unwrap();
+        defaults.drop_entries().unwrap();
+        assert_eq!(std::fs::read(defaults.entry()).unwrap(), entry);
+        assert_eq!(std::fs::read_to_string(portal).unwrap(), PICKER_ENTRY);
     }
 
     #[test]

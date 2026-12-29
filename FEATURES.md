@@ -20,9 +20,9 @@
 6. **Places:** an adaptive sidebar with shared bookmarks, drives with usage and
    unmount, LUKS unlock prompts, and optional folder trees.
 7. **File picker:** a portal backend that provides Tally's Open and Save dialogs
-   to other applications, turned on in Settings.
-8. **Desktop integration:** a switch to become the default file manager, SFTP,
-   SMB, and WebDAV locations, Open With, terminal actions, and custom scripts.
+   to other applications, set up from Settings.
+8. **Desktop integration:** one button to make Tally the default file manager,
+   SFTP, SMB, and WebDAV locations, Open With, terminal actions, and custom scripts.
 9. **Configuration:** built-in settings, live-reloaded TOML, icon themes, and
    configurable colors.
 10. **Command palette:** commands, files, individual settings, and operations

@@ -66,8 +66,8 @@ For a user-local install, use `make install PREFIX="$HOME/.local"` and make sure
 and the same `PREFIX`.
 
 Installing leaves your current file manager and file picker as they are. To use
-Tally instead, turn on **Default file manager** and **Default file picker** in
-Settings > General. Turn them off there before you uninstall.
+Tally instead, choose **Make Default** in Settings > General. Choose
+**Switch Back** there before you uninstall.
 
 ## Run
 
