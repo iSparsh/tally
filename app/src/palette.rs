@@ -51,13 +51,13 @@ const MODES: [(PaletteMode, &str, &str, &str); 3] = [
     (
         PaletteMode::Search,
         "All",
-        "Ctrl+P",
+        "palette",
         "Search commands, folders, and files",
     ),
     (
         PaletteMode::Folders,
         "Folders",
-        "Ctrl+Shift+P",
+        "goto",
         "Go to a folder or paste a path",
     ),
     (
@@ -982,8 +982,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
             MODE_TABS_WIDTH
         }));
     for (i, mode) in visible_modes.iter().enumerate() {
-        if !mode.2.is_empty() {
-            tabs = tabs.shortcut(i, mode.2);
+        if let Some(shortcut) = crate::menus::command_shortcut(s, mode.2) {
+            tabs = tabs.shortcut(i, shortcut);
         }
     }
     let tabs = tabs
@@ -1431,6 +1431,7 @@ fn shortcut_chips(k: &Kit, shortcut: &[String]) -> El {
 mod tests {
     use super::*;
     use crate::keys::tests::Fixture;
+    use rune::Mods;
 
     fn entry(path: PathBuf, score: u32) -> FileEntry {
         let entry = FileEntry::from_path(path, false);
@@ -1711,5 +1712,38 @@ mod tests {
         sort_files(&mut files, "report *.txt", Some(dir.path()));
         let names: Vec<&str> = files.iter().map(|item| item.name.as_ref()).collect();
         assert_eq!(names, ["report-10.txt", "report-2.txt", "report-a.txt"]);
+    }
+    #[test]
+    fn switching_palette_modes_respects_cleared_and_reassigned_keys() {
+        crate::isolated_test::run(
+            "palette::tests::switching_palette_modes_respects_cleared_and_reassigned_keys",
+            || {
+                let mut f = Fixture::new(&["file"]);
+                f.rt.state.services.update_config(|config| {
+                    config.keybinds.insert("palette".into(), vec![]);
+                    config.keybinds.insert("goto".into(), vec!["Ctrl+J".into()]);
+                });
+                f.set(open);
+                f.type_text("file");
+                let ctrl = Mods {
+                    ctrl: true,
+                    ..Default::default()
+                };
+                f.press_with(
+                    Key::Command('p'),
+                    Mods {
+                        shift: true,
+                        ..ctrl
+                    },
+                );
+                assert!(f.rt.state.palette.as_ref().unwrap().mode == PaletteMode::Search);
+                f.press_with(Key::Command('j'), ctrl);
+                assert!(f.rt.state.palette.as_ref().unwrap().mode == PaletteMode::Folders);
+                f.press_with(Key::Command('p'), ctrl);
+                let palette = f.rt.state.palette.as_ref().unwrap();
+                assert!(palette.mode == PaletteMode::Folders);
+                assert_eq!(palette.edit.text, "file");
+            },
+        );
     }
 }

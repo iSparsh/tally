@@ -125,12 +125,12 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             crate::palette::close(s, tx);
             return true;
         }
-        if ev.is_command('p') {
-            if mods.shift {
-                crate::palette::open_folders(s);
-            } else {
-                crate::palette::open(s);
-            }
+        if command_shortcut(s, ev, tx, "goto") {
+            crate::palette::open_folders(s);
+            return true;
+        }
+        if command_shortcut(s, ev, tx, "palette") {
+            crate::palette::open(s);
             return true;
         }
         return false;
