@@ -369,6 +369,7 @@ fn isolated_services() -> Isolated {
         wakers: Mutex::default(),
         dirty: Mutex::default(),
         images: OnceLock::new(),
+        themed_icons: Default::default(),
         search_engine: OnceLock::new(),
         jobs,
         operations,

@@ -86,6 +86,8 @@ const DRIVE_EMBLEM: Emblem = Emblem {
     png: include_bytes!("../assets/emblems/drive.png"),
 };
 const DEFAULT_SCALE: f32 = 2.0;
+const THEMED_ICON_CACHE_CAP: usize = 512;
+const GENERIC_ICON_NAMES: &[&str] = &["text-x-generic"];
 const WHEEL_ZOOM_DIRECTION: f32 = 1.0;
 
 static SCALE_BITS: AtomicU32 = AtomicU32::new(DEFAULT_SCALE.to_bits());
@@ -1458,10 +1460,6 @@ fn folder_icon_names(path: &Path) -> Vec<&'static str> {
         .collect()
 }
 
-fn generic_icon_names() -> Vec<&'static str> {
-    vec!["text-x-generic"]
-}
-
 struct Emblem {
     name: &'static str,
     png: &'static [u8],
@@ -1545,6 +1543,178 @@ fn entry_visual(
         .child(badge.absolute(inset, size - side - inset))
 }
 
+struct IconKey {
+    names: Box<[Box<str>]>,
+    theme: Option<Box<str>>,
+    size_bits: u32,
+    scale_bits: u32,
+}
+
+impl IconKey {
+    fn new(names: &[&str], theme: Option<&str>, size_bits: u32, scale_bits: u32) -> Self {
+        Self {
+            names: names.iter().map(|&name| Box::from(name)).collect(),
+            theme: theme.map(Box::from),
+            size_bits,
+            scale_bits,
+        }
+    }
+
+    fn matches(
+        &self,
+        names: &[&str],
+        theme: Option<&str>,
+        size_bits: u32,
+        scale_bits: u32,
+    ) -> bool {
+        self.size_bits == size_bits
+            && self.scale_bits == scale_bits
+            && self.theme.as_deref() == theme
+            && self.names.len() == names.len()
+            && self.names.iter().zip(names).all(|(a, b)| a.as_ref() == *b)
+    }
+}
+
+struct CachedIcon {
+    key: IconKey,
+    used: u64,
+    image: rune::Image,
+}
+
+pub(crate) struct ThemedIconCache {
+    cap: usize,
+    tick: u64,
+    len: usize,
+    buckets: std::collections::HashMap<u64, Vec<CachedIcon>>,
+}
+
+impl Default for ThemedIconCache {
+    fn default() -> Self {
+        Self::new(THEMED_ICON_CACHE_CAP)
+    }
+}
+
+impl ThemedIconCache {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            tick: 0,
+            len: 0,
+            buckets: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.tick = 0;
+        self.len = 0;
+        self.buckets.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn get(
+        &mut self,
+        names: &[&str],
+        theme: Option<&str>,
+        size: f32,
+        scale: f32,
+    ) -> Option<rune::Image> {
+        if self.cap == 0 {
+            return None;
+        }
+        let size_bits = f32_bits(size);
+        let scale_bits = f32_bits(scale);
+        let hash = icon_key_hash(names, theme, size_bits, scale_bits);
+        let bucket = self.buckets.get_mut(&hash)?;
+        let entry = bucket
+            .iter_mut()
+            .find(|entry| entry.key.matches(names, theme, size_bits, scale_bits))?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.used = self.tick;
+        Some(entry.image.clone())
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        names: &[&str],
+        theme: Option<&str>,
+        size: f32,
+        scale: f32,
+        image: rune::Image,
+    ) {
+        if self.cap == 0 {
+            return;
+        }
+        let size_bits = f32_bits(size);
+        let scale_bits = f32_bits(scale);
+        let hash = icon_key_hash(names, theme, size_bits, scale_bits);
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if let Some(bucket) = self.buckets.get_mut(&hash)
+            && let Some(entry) = bucket
+                .iter_mut()
+                .find(|entry| entry.key.matches(names, theme, size_bits, scale_bits))
+        {
+            entry.used = now;
+            return;
+        }
+        if self.len >= self.cap {
+            self.evict_lru();
+        }
+        self.buckets.entry(hash).or_default().push(CachedIcon {
+            key: IconKey::new(names, theme, size_bits, scale_bits),
+            used: now,
+            image,
+        });
+        self.len += 1;
+    }
+
+    fn evict_lru(&mut self) {
+        let mut oldest: Option<(u64, usize, u64)> = None;
+        for (&hash, bucket) in &self.buckets {
+            for (index, entry) in bucket.iter().enumerate() {
+                if oldest.is_none_or(|(_, _, used)| entry.used < used) {
+                    oldest = Some((hash, index, entry.used));
+                }
+            }
+        }
+        if let Some((hash, index, _)) = oldest
+            && let Some(bucket) = self.buckets.get_mut(&hash)
+        {
+            bucket.swap_remove(index);
+            self.len -= 1;
+            if bucket.is_empty() {
+                self.buckets.remove(&hash);
+            }
+        }
+    }
+}
+
+fn f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+fn icon_key_hash(names: &[&str], theme: Option<&str>, size_bits: u32, scale_bits: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    names.hash(&mut hasher);
+    theme.hash(&mut hasher);
+    size_bits.hash(&mut hasher);
+    scale_bits.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn cached_themed_icon(s: &Ui, names: &[&str], size: f32) -> rune::Image {
+    s.services.themed_icon(names, None, size, display_scale())
+}
+
 fn system_icon(s: &Ui, config: &Config, entry: &Entry, side: f32) -> Option<rune::Image> {
     if config.appearance.icon_theme != IconTheme::System {
         return None;
@@ -1553,15 +1723,17 @@ fn system_icon(s: &Ui, config: &Config, entry: &Entry, side: f32) -> Option<rune
         .known_mime()
         .filter(|mime| !entry.is_dir_like() && !mime.is_empty())
         .and_then(tally_core::xdg::known_mime_icons);
-    let refs = match &known {
-        Some(names) => names.iter().map(String::as_str).collect(),
-        None if entry.is_dir_like() => folder_icon_names(&entry.path()),
-        None => generic_icon_names(),
+    let image = match &known {
+        Some(names) => {
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            cached_themed_icon(s, &refs, side)
+        }
+        None if entry.is_dir_like() => {
+            let refs = folder_icon_names(&entry.path());
+            cached_themed_icon(s, &refs, side)
+        }
+        None => cached_themed_icon(s, GENERIC_ICON_NAMES, side),
     };
-    let image = s
-        .services
-        .images()
-        .themed_icon(&refs, None, side, display_scale());
     (!image.is_not_found()).then_some(image)
 }
 
@@ -1575,10 +1747,7 @@ fn image_in(s: &Ui, config: &Config, names: &[&str], size: f32) -> Option<rune::
     if names.is_empty() || config.appearance.icon_theme != IconTheme::System {
         return None;
     }
-    let image = s
-        .services
-        .images()
-        .themed_icon(names, None, size, display_scale());
+    let image = cached_themed_icon(s, names, size);
     (!image.is_not_found()).then_some(image)
 }
 
@@ -2382,4 +2551,182 @@ fn archive_banner(s: &Ui, pane: &Pane, k: &Kit) -> Option<El> {
                 .press_scale(crate::view::PRESS_SCALE),
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_image(
+        services: &crate::services::Services,
+        name: &str,
+        size: f32,
+        scale: f32,
+    ) -> rune::Image {
+        services
+            .images()
+            .themed_icon(&[name], Some("hicolor"), size, scale)
+    }
+
+    #[test]
+    fn themed_icon_cache_hits_and_evicts_lru_at_cap() {
+        let ui = Ui::new(None, None);
+        let mut cache = ThemedIconCache::new(2);
+        let a = test_image(&ui.services, "icon-a", 16.0, 2.0);
+        let b = test_image(&ui.services, "icon-b", 16.0, 2.0);
+        let c = test_image(&ui.services, "icon-c", 16.0, 2.0);
+
+        assert!(cache.get(&["icon-a"], Some("hicolor"), 16.0, 2.0).is_none());
+        cache.insert(&["icon-a"], Some("hicolor"), 16.0, 2.0, a.clone());
+        cache.insert(&["icon-b"], Some("hicolor"), 16.0, 2.0, b.clone());
+        assert_eq!(cache.len(), 2);
+
+        let hit_a = cache.get(&["icon-a"], Some("hicolor"), 16.0, 2.0).unwrap();
+        assert_eq!(hit_a.id(), a.id());
+
+        cache.insert(&["icon-c"], Some("hicolor"), 16.0, 2.0, c.clone());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&["icon-b"], Some("hicolor"), 16.0, 2.0).is_none());
+        assert_eq!(
+            cache
+                .get(&["icon-a"], Some("hicolor"), 16.0, 2.0)
+                .unwrap()
+                .id(),
+            a.id()
+        );
+        assert_eq!(
+            cache
+                .get(&["icon-c"], Some("hicolor"), 16.0, 2.0)
+                .unwrap()
+                .id(),
+            c.id()
+        );
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.get(&["icon-a"], Some("hicolor"), 16.0, 2.0).is_none());
+    }
+
+    #[test]
+    fn themed_icon_cache_separates_keys_and_respects_zero_cap() {
+        let ui = Ui::new(None, None);
+        let mut cache = ThemedIconCache::new(8);
+        let base = test_image(&ui.services, "text-x-generic", 16.0, 1.0);
+        let other_size = test_image(&ui.services, "text-x-generic", 32.0, 1.0);
+        let other_scale = test_image(&ui.services, "text-x-generic", 16.0, 2.0);
+        let other_theme = test_image(&ui.services, "text-x-generic", 16.0, 1.0);
+
+        cache.insert(
+            &["text-x-generic"],
+            Some("hicolor"),
+            16.0,
+            1.0,
+            base.clone(),
+        );
+        cache.insert(
+            &["text-x-generic"],
+            Some("hicolor"),
+            32.0,
+            1.0,
+            other_size.clone(),
+        );
+        cache.insert(
+            &["text-x-generic"],
+            Some("hicolor"),
+            16.0,
+            2.0,
+            other_scale.clone(),
+        );
+        cache.insert(
+            &["text-x-generic"],
+            Some("Adwaita"),
+            16.0,
+            1.0,
+            other_theme.clone(),
+        );
+        cache.insert(&["text-x-generic"], None, 0.0, 1.0, base.clone());
+        assert_eq!(cache.len(), 5);
+        assert_eq!(
+            cache
+                .get(&["text-x-generic"], Some("hicolor"), 16.0, 1.0)
+                .unwrap()
+                .id(),
+            base.id()
+        );
+        assert_eq!(
+            cache
+                .get(&["text-x-generic"], Some("hicolor"), 32.0, 1.0)
+                .unwrap()
+                .id(),
+            other_size.id()
+        );
+        assert_eq!(
+            cache
+                .get(&["text-x-generic"], Some("hicolor"), 16.0, 2.0)
+                .unwrap()
+                .id(),
+            other_scale.id()
+        );
+        assert!(
+            cache
+                .get(&["text-x-generic"], Some("Breeze"), 16.0, 1.0)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&["text-x-generic", "other"], Some("hicolor"), 16.0, 1.0)
+                .is_none()
+        );
+        assert_eq!(
+            cache
+                .get(&["text-x-generic"], None, -0.0, 1.0)
+                .unwrap()
+                .id(),
+            base.id()
+        );
+
+        let mut disabled = ThemedIconCache::new(0);
+        disabled.insert(&["text-x-generic"], Some("hicolor"), 16.0, 1.0, base);
+        assert_eq!(disabled.len(), 0);
+        assert!(
+            disabled
+                .get(&["text-x-generic"], Some("hicolor"), 16.0, 1.0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn system_icon_caches_per_size_and_clears_on_theme_change() {
+        crate::isolated_test::run(
+            "browser::tests::system_icon_caches_per_size_and_clears_on_theme_change",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let file = tmp.path().join("note.txt");
+                std::fs::write(&file, "x").unwrap();
+                let entry = Entry::from_path(&file, false);
+                let ui = Ui::new(Some(Location::local(tmp.path().to_path_buf())), None);
+                ui.services.update_config_silent(|c| {
+                    c.appearance.icon_theme = IconTheme::System;
+                });
+                let config = ui.services.config();
+
+                let first = system_icon(&ui, &config, &entry, 16.0);
+                let second = system_icon(&ui, &config, &entry, 16.0);
+                assert_eq!(
+                    first.as_ref().map(rune::Image::id),
+                    second.as_ref().map(rune::Image::id)
+                );
+                assert_eq!(ui.services.themed_icons.lock().len(), 1);
+
+                let _ = system_icon(&ui, &config, &entry, 32.0);
+                assert_eq!(ui.services.themed_icons.lock().len(), 2);
+
+                ui.services.update_config(|c| {
+                    c.appearance.icon_theme = IconTheme::Tally;
+                });
+                assert_eq!(ui.services.themed_icons.lock().len(), 0);
+                assert!(system_icon(&ui, &ui.services.config(), &entry, 16.0).is_none());
+            },
+        );
+    }
 }
