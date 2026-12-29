@@ -345,13 +345,12 @@ struct Isolated {
     services: Arc<Services>,
     queue: crossbeam_channel::Receiver<Work>,
     _refresh: crossbeam_channel::Receiver<()>,
-    _jobs: crossbeam_channel::Receiver<(Busy, Job)>,
     _sizes: crossbeam_channel::Receiver<(Busy, SizeJob)>,
 }
 
 fn isolated_services() -> Isolated {
     let (refresh, refresh_rx) = crossbeam_channel::bounded(1);
-    let (jobs, jobs_rx) = crossbeam_channel::unbounded();
+    let jobs = JobQueue::new();
     let (sizes, sizes_rx) = crossbeam_channel::unbounded();
     let (operations, queue) = crossbeam_channel::unbounded();
     let services = Arc::new(Services {
@@ -377,7 +376,6 @@ fn isolated_services() -> Isolated {
         finding: Mutex::default(),
         removals: Mutex::default(),
         readers: Default::default(),
-        thumb_pending: Mutex::default(),
         sizes,
         size_pending: Mutex::default(),
         visits: Mutex::default(),
@@ -408,7 +406,6 @@ fn isolated_services() -> Isolated {
         services,
         queue,
         _refresh: refresh_rx,
-        _jobs: jobs_rx,
         _sizes: sizes_rx,
     }
 }

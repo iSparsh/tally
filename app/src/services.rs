@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Sender, unbounded};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use tally_core::agent::WindowDef;
 use tally_core::archive;
@@ -285,12 +285,242 @@ impl JobView {
     }
 }
 
-struct ThumbJob {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ThumbKey {
     window: u64,
     path: PathBuf,
     large: bool,
+}
+
+enum ThumbOwners {
+    One(u64),
+    Many(Vec<u64>),
+    Window,
+}
+
+impl ThumbOwners {
+    fn new(pane: Option<u64>) -> Self {
+        match pane {
+            Some(pane) => Self::One(pane),
+            None => Self::Window,
+        }
+    }
+
+    fn add(&mut self, pane: Option<u64>) {
+        let Some(pane) = pane else {
+            *self = Self::Window;
+            return;
+        };
+        match self {
+            Self::Window => {}
+            Self::One(existing) if *existing != pane => {
+                let first = *existing;
+                *self = Self::Many(vec![first, pane]);
+            }
+            Self::Many(panes) if !panes.contains(&pane) => panes.push(pane),
+            _ => {}
+        }
+    }
+
+    fn remove_pane(&mut self, pane: u64) -> bool {
+        match self {
+            Self::Window => false,
+            Self::One(existing) => *existing == pane,
+            Self::Many(panes) => {
+                panes.retain(|&id| id != pane);
+                panes.is_empty()
+            }
+        }
+    }
+}
+
+struct PendingThumb {
+    token: u64,
+    owners: ThumbOwners,
+}
+
+struct ThumbJob {
+    key: ThumbKey,
+    token: u64,
     settings: Thumbnails,
     stamp: (u64, Option<SystemTime>),
+}
+
+#[derive(Default)]
+struct JobQueueInner {
+    interactive: VecDeque<(Busy, Job)>,
+    thumbs: Vec<(Busy, ThumbJob)>,
+    pending: HashMap<ThumbKey, PendingThumb>,
+    next_token: u64,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct JobQueue {
+    inner: Mutex<JobQueueInner>,
+    wake: Condvar,
+}
+
+impl JobQueue {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn enqueue_interactive(&self, busy: Busy, job: Job) {
+        let mut inner = self.inner.lock();
+        if inner.closed {
+            return;
+        }
+        inner.interactive.push_back((busy, job));
+        drop(inner);
+        self.wake.notify_one();
+    }
+
+    fn enqueue_thumb(
+        &self,
+        window: u64,
+        pane: Option<u64>,
+        path: PathBuf,
+        large: bool,
+        settings: &Thumbnails,
+        stamp: (u64, Option<SystemTime>),
+    ) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.closed {
+            return false;
+        }
+        let key = ThumbKey {
+            window,
+            path,
+            large,
+        };
+        if let Some(existing) = inner.pending.get_mut(&key) {
+            existing.owners.add(pane);
+            return false;
+        }
+        inner.next_token = inner.next_token.wrapping_add(1);
+        let token = inner.next_token;
+        inner.pending.insert(
+            key.clone(),
+            PendingThumb {
+                token,
+                owners: ThumbOwners::new(pane),
+            },
+        );
+        inner.thumbs.push((
+            Busy::on(window),
+            ThumbJob {
+                key,
+                token,
+                settings: settings.clone(),
+                stamp,
+            },
+        ));
+        drop(inner);
+        self.wake.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<(Busy, Job)> {
+        let mut inner = self.inner.lock();
+        loop {
+            if let Some(item) = inner.interactive.pop_front() {
+                return Some(item);
+            }
+            if let Some((busy, thumb)) = inner.thumbs.pop() {
+                return Some((busy, Job::Thumb(thumb)));
+            }
+            if inner.closed {
+                return None;
+            }
+            self.wake.wait(&mut inner);
+        }
+    }
+
+    fn finish_thumb(&self, key: &ThumbKey, token: u64) {
+        let mut inner = self.inner.lock();
+        if inner
+            .pending
+            .get(key)
+            .is_some_and(|entry| entry.token == token)
+        {
+            inner.pending.remove(key);
+        }
+    }
+
+    fn cancel_pane(&self, pane: u64) -> usize {
+        let mut inner = self.inner.lock();
+        if inner.pending.is_empty() {
+            return 0;
+        }
+        let mut dropped = false;
+        inner.pending.retain(|_, entry| {
+            if entry.owners.remove_pane(pane) {
+                dropped = true;
+                false
+            } else {
+                true
+            }
+        });
+        if !dropped {
+            return 0;
+        }
+        let JobQueueInner {
+            pending, thumbs, ..
+        } = &mut *inner;
+        let before = thumbs.len();
+        thumbs.retain(|(_, job)| {
+            pending
+                .get(&job.key)
+                .is_some_and(|entry| entry.token == job.token)
+        });
+        before - thumbs.len()
+    }
+
+    fn cancel_window(&self, window: u64) -> usize {
+        let mut inner = self.inner.lock();
+        if inner.pending.is_empty() && inner.thumbs.is_empty() {
+            return 0;
+        }
+        inner.pending.retain(|key, _| key.window != window);
+        let before = inner.thumbs.len();
+        inner.thumbs.retain(|(_, job)| job.key.window != window);
+        before - inner.thumbs.len()
+    }
+
+    fn shutdown(&self) {
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        inner.interactive.clear();
+        inner.thumbs.clear();
+        inner.pending.clear();
+        drop(inner);
+        self.wake.notify_all();
+    }
+
+    #[cfg(test)]
+    fn pending_for_window(&self, window: u64) -> usize {
+        self.inner
+            .lock()
+            .pending
+            .keys()
+            .filter(|key| key.window == window)
+            .count()
+    }
+
+    #[cfg(test)]
+    fn has_pending(&self, window: u64, path: &Path, large: bool) -> bool {
+        self.inner.lock().pending.contains_key(&ThumbKey {
+            window,
+            path: path.to_path_buf(),
+            large,
+        })
+    }
+
+    #[cfg(test)]
+    fn queued_thumbs(&self) -> usize {
+        self.inner.lock().thumbs.len()
+    }
 }
 
 struct MemberJob {
@@ -439,13 +669,12 @@ pub struct Services {
     dirty: Mutex<HashSet<u64>>,
     images: OnceLock<rune::ImageCache>,
     search_engine: OnceLock<Arc<SearchEngine>>,
-    jobs: Sender<(Busy, Job)>,
+    jobs: JobQueue,
     operations: Sender<Work>,
     joined: Mutex<HashSet<String>>,
     finding: Mutex<()>,
     removals: Mutex<Removals>,
     readers: readers::Readers,
-    thumb_pending: Mutex<HashSet<(u64, PathBuf, bool)>>,
 
     sizes: Sender<(Busy, SizeJob)>,
     size_pending: Mutex<HashSet<(u64, PathBuf)>>,
@@ -848,7 +1077,7 @@ impl Services {
         let state = State::load();
         let (saver, saves) = saver::Saver::new();
         let (refresh, requests) = crossbeam_channel::bounded(1);
-        let (jobs, receive) = unbounded::<(Busy, Job)>();
+        let jobs = JobQueue::new();
         let (sizes, size_jobs) = unbounded::<(Busy, SizeJob)>();
         let (operations, submitted) = unbounded::<Work>();
         let (recorded, operation_rx) = unbounded::<Work>();
@@ -880,7 +1109,6 @@ impl Services {
             finding: Mutex::default(),
             removals: Mutex::default(),
             readers: Default::default(),
-            thumb_pending: Mutex::new(HashSet::new()),
 
             sizes,
             size_pending: Mutex::new(HashSet::new()),
@@ -909,12 +1137,11 @@ impl Services {
             nearby: nearby::NearbyServices::default(),
         });
         for _ in 0..count {
-            let rx = receive.clone();
             let services = services.clone();
             std::thread::Builder::new()
                 .name("tally-files".into())
                 .spawn(move || {
-                    while let Ok((busy, job)) = rx.recv() {
+                    while let Some((busy, job)) = services.jobs.pop() {
                         let _busy = busy.begin();
                         let _ = guarded(|| services.run_job(job));
                     }
@@ -1096,6 +1323,7 @@ impl Services {
         self.removals.lock().detach(window);
         self.cancel_palette_search(window);
         self.cancel_listings(window);
+        self.jobs.cancel_window(window);
         let cancelled_searches: Vec<SearchControl> = {
             let mut searches = self.searches.lock();
             let mut out = Vec::new();
@@ -1354,29 +1582,17 @@ impl Services {
     pub fn request_thumbnail(
         &self,
         window: u64,
+        pane: Option<u64>,
         path: PathBuf,
         large: bool,
         settings: &Thumbnails,
         stamp: (u64, Option<SystemTime>),
     ) {
-        if !path.is_absolute()
-            || !self
-                .thumb_pending
-                .lock()
-                .insert((window, path.clone(), large))
-        {
+        if !path.is_absolute() {
             return;
         }
-        let _ = self.jobs.send((
-            Busy::on(window),
-            Job::Thumb(ThumbJob {
-                window,
-                path,
-                large,
-                settings: settings.clone(),
-                stamp,
-            }),
-        ));
+        self.jobs
+            .enqueue_thumb(window, pane, path, large, settings, stamp);
     }
 
     pub fn read_text(&self, path: &Path, max_bytes: usize) -> Result<TextPreview, String> {
@@ -1398,9 +1614,8 @@ impl Services {
     }
 
     pub fn request_media_info(&self, window: u64, path: PathBuf) {
-        let _ = self
-            .jobs
-            .send((Busy::on(window), Job::Media { window, path }));
+        self.jobs
+            .enqueue_interactive(Busy::on(window), Job::Media { window, path });
     }
 
     pub fn request_member(
@@ -1419,7 +1634,7 @@ impl Services {
         if !self.member_pending.lock().insert(key) {
             return;
         }
-        let _ = self.jobs.send((
+        self.jobs.enqueue_interactive(
             Busy::on(window),
             Job::Member(MemberJob {
                 window,
@@ -1427,7 +1642,7 @@ impl Services {
                 name,
                 password,
             }),
-        ));
+        );
     }
 
     pub fn request_folder_size(&self, window: u64, pane: u64, path: PathBuf, limit: u64) {
@@ -1474,6 +1689,11 @@ impl Services {
         if let Some(visit) = self.visits.lock().remove(&pane) {
             visit.left.store(true, Ordering::Relaxed);
         }
+        self.jobs.cancel_pane(pane);
+    }
+
+    pub fn shutdown_jobs(&self) {
+        self.jobs.shutdown();
     }
 
     fn measure_folder(&self, job: SizeJob) {
@@ -1505,14 +1725,14 @@ impl Services {
     }
 
     pub fn probe_folders(&self, window: u64, paths: Vec<PathBuf>, remote: HashSet<PathBuf>) {
-        let _ = self.jobs.send((
+        self.jobs.enqueue_interactive(
             Busy::on(window),
             Job::Folders {
                 window,
                 paths,
                 remote,
             },
-        ));
+        );
     }
 
     pub fn start_search(
@@ -2586,29 +2806,29 @@ impl Services {
     fn run_job(&self, job: Job) {
         match job {
             Job::Thumb(job) => {
+                let key = job.key;
+                let token = job.token;
                 let result = guarded(|| {
-                    let _lease = self.readers.enter(&job.path, None)?;
+                    let _lease = self.readers.enter(&key.path, None)?;
                     thumbnails::thumbnail_with_settings(
-                        &job.path,
-                        job.large,
+                        &key.path,
+                        key.large,
                         &job.settings,
                         job.settings.policy != ThumbnailPolicy::Local
-                            || tally_core::mounts::is_local(&job.path),
+                            || tally_core::mounts::is_local(&key.path),
                     )
                     .map_err(|e| e.to_string())
                 })
                 .and_then(|result| result);
-                self.thumb_pending
-                    .lock()
-                    .remove(&(job.window, job.path.clone(), job.large));
+                self.jobs.finish_thumb(&key, token);
 
                 self.push(
-                    job.window,
+                    key.window,
                     Event::Thumbnail {
                         settings: job.settings,
                         stamp: job.stamp,
-                        path: job.path,
-                        large: job.large,
+                        path: key.path,
+                        large: key.large,
                         result,
                     },
                 );
@@ -3313,5 +3533,160 @@ mod tests {
         assert!(!links.is_open());
         assert_eq!(links.close(6), None);
         assert!(!links.claim(6, 60));
+    }
+
+    #[test]
+    fn interactive_jobs_jump_ahead_of_queued_thumbs_in_fifo_order() {
+        let queue = JobQueue::new();
+        let settings = Thumbnails::default();
+        for i in 0..500usize {
+            assert!(queue.enqueue_thumb(
+                1,
+                Some(10),
+                PathBuf::from(format!("/tmp/t_{i:04}.jpg")),
+                false,
+                &settings,
+                (0, None),
+            ));
+        }
+        for i in 0..3usize {
+            queue.enqueue_interactive(
+                Busy::on(1),
+                Job::Media {
+                    window: 1,
+                    path: PathBuf::from(format!("/tmp/m_{i}.jpg")),
+                },
+            );
+        }
+        let mut got_media = Vec::new();
+        for _ in 0..3 {
+            match queue.pop().unwrap().1 {
+                Job::Media { path, .. } => got_media.push(path),
+                _ => panic!("expected interactive job ahead of thumbnails"),
+            }
+        }
+        assert_eq!(
+            got_media,
+            vec![
+                PathBuf::from("/tmp/m_0.jpg"),
+                PathBuf::from("/tmp/m_1.jpg"),
+                PathBuf::from("/tmp/m_2.jpg"),
+            ]
+        );
+        assert_eq!(queue.queued_thumbs(), 500);
+        queue.shutdown();
+    }
+
+    #[test]
+    fn newest_thumbnail_jumps_ahead_of_older_queued_thumbnails() {
+        let queue = JobQueue::new();
+        let settings = Thumbnails::default();
+        for i in 0..500usize {
+            assert!(queue.enqueue_thumb(
+                1,
+                Some(10),
+                PathBuf::from(format!("/tmp/old_{i:04}.jpg")),
+                false,
+                &settings,
+                (0, None),
+            ));
+        }
+        let newest = PathBuf::from("/tmp/newest.jpg");
+        assert!(queue.enqueue_thumb(1, Some(10), newest.clone(), false, &settings, (0, None)));
+        match queue.pop().unwrap().1 {
+            Job::Thumb(job) => assert_eq!(job.key.path, newest),
+            _ => panic!("expected newest thumbnail"),
+        }
+        match queue.pop().unwrap().1 {
+            Job::Thumb(job) => assert_eq!(job.key.path, PathBuf::from("/tmp/old_0499.jpg")),
+            _ => panic!("expected lifo order for thumbnails"),
+        }
+        queue.shutdown();
+    }
+
+    #[test]
+    fn cancelling_pane_drops_its_thumbs_clears_pending_and_preserves_other_pane() {
+        let queue = JobQueue::new();
+        let settings = Thumbnails::default();
+        let shared = PathBuf::from("/tmp/shared.jpg");
+        let a_only = PathBuf::from("/tmp/a_only.jpg");
+        let b_only = PathBuf::from("/tmp/b_only.jpg");
+        let glance = PathBuf::from("/tmp/glance.jpg");
+
+        assert!(queue.enqueue_thumb(1, Some(100), a_only.clone(), false, &settings, (0, None)));
+        assert!(queue.enqueue_thumb(1, Some(200), b_only.clone(), false, &settings, (0, None)));
+        assert!(queue.enqueue_thumb(1, Some(100), shared.clone(), false, &settings, (0, None)));
+        assert!(!queue.enqueue_thumb(1, Some(200), shared.clone(), false, &settings, (0, None)));
+        assert!(queue.enqueue_thumb(1, Some(100), glance.clone(), true, &settings, (0, None)));
+        assert!(!queue.enqueue_thumb(1, None, glance.clone(), true, &settings, (0, None)));
+
+        assert_eq!(queue.cancel_pane(100), 1);
+        assert!(!queue.has_pending(1, &a_only, false));
+        assert!(queue.has_pending(1, &b_only, false));
+        assert!(queue.has_pending(1, &shared, false));
+        assert!(queue.has_pending(1, &glance, true));
+        assert!(queue.enqueue_thumb(1, Some(100), a_only.clone(), false, &settings, (0, None)));
+        assert!(queue.has_pending(1, &a_only, false));
+
+        assert_eq!(queue.cancel_pane(200), 2);
+        assert!(!queue.has_pending(1, &b_only, false));
+        assert!(!queue.has_pending(1, &shared, false));
+        assert!(queue.has_pending(1, &glance, true));
+        assert!(queue.has_pending(1, &a_only, false));
+
+        assert_eq!(queue.cancel_window(1), 2);
+        assert_eq!(queue.pending_for_window(1), 0);
+        assert_eq!(queue.queued_thumbs(), 0);
+        queue.shutdown();
+    }
+
+    #[test]
+    fn cancelling_in_flight_thumb_does_not_clobber_requeued_request() {
+        let queue = JobQueue::new();
+        let settings = Thumbnails::default();
+        let path = PathBuf::from("/tmp/revisit.jpg");
+
+        assert!(queue.enqueue_thumb(1, Some(10), path.clone(), false, &settings, (0, None)));
+        let Job::Thumb(first) = queue.pop().unwrap().1 else {
+            panic!("expected thumb");
+        };
+        assert_eq!(queue.cancel_pane(10), 0);
+        assert!(!queue.has_pending(1, &path, false));
+
+        assert!(queue.enqueue_thumb(1, Some(10), path.clone(), false, &settings, (0, None)));
+        assert!(queue.has_pending(1, &path, false));
+        queue.finish_thumb(&first.key, first.token);
+        assert!(queue.has_pending(1, &path, false));
+
+        let Job::Thumb(second) = queue.pop().unwrap().1 else {
+            panic!("expected thumb");
+        };
+        queue.finish_thumb(&second.key, second.token);
+        assert!(!queue.has_pending(1, &path, false));
+        queue.shutdown();
+    }
+
+    #[test]
+    fn shutdown_wakes_all_sleeping_workers_without_deadlock() {
+        let queue = Arc::new(JobQueue::new());
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let q = queue.clone();
+            handles.push(std::thread::spawn(move || while q.pop().is_some() {}));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        queue.shutdown();
+        let settings = Thumbnails::default();
+        assert!(!queue.enqueue_thumb(
+            1,
+            Some(1),
+            PathBuf::from("/tmp/after_shutdown.jpg"),
+            false,
+            &settings,
+            (0, None),
+        ));
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 }

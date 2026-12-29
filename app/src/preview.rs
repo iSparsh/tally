@@ -536,6 +536,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     if pending {
         s.services.request_thumbnail(
             s.id,
+            Some(pane.id),
             entry.path(),
             true,
             &config.thumbnails,

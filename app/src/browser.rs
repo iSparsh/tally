@@ -1487,6 +1487,7 @@ fn entry_visual(
     {
         s.services.request_thumbnail(
             s.id,
+            Some(pane.id),
             path.to_path_buf(),
             false,
             &config.thumbnails,

@@ -317,6 +317,7 @@ fn main() {
 
 fn put_away() {
     ipc::stop();
+    Services::global().shutdown_jobs();
     Services::global().cleanup_nearby();
     Services::global().flush_saves();
     Services::global().finish_session();

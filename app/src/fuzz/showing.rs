@@ -317,7 +317,7 @@ fn work_property() {
                         .map(|meta| (meta.len(), meta.modified().ok()))
                         .unwrap_or((0, None));
                     let settings = services.config().thumbnails.clone();
-                    services.request_thumbnail(window, path, false, &settings, stamp);
+                    services.request_thumbnail(window, Some(pane), path, false, &settings, stamp);
                 }
                 WorkReq::FolderSize => {
                     services.request_folder_size(window, pane, home().join("many"), 0)
