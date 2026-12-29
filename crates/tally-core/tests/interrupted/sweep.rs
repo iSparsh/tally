@@ -82,9 +82,7 @@ pub fn main() {
         .flat_map(|scenario| MODES.map(|mode| (scenario, mode)))
         .filter(|(scenario, mode)| *mode == Mode::Usual || scenario.writes_files());
     for case in cases {
-        let calls = finishes_and_flushes(case);
-        let expected = finished_tree(case);
-        let trash = finished_trash(case);
+        let (calls, expected, trash) = finishes_and_flushes(case);
         let killed = AtomicUsize::new(0);
         (0..calls).into_par_iter().for_each(|at| {
             killed.fetch_add(
@@ -138,7 +136,7 @@ fn play(role: &str) {
     fs::write(world.here.join(REPORT), text).unwrap();
 }
 
-fn finishes_and_flushes(case: Case) -> usize {
+fn finishes_and_flushes(case: Case) -> (usize, [Tree; 2], Tree) {
     let (scenario, _) = case;
     let place = Place::new(case);
     let mut disk = Disk::new(place.world.sources(), place.world.results());
@@ -146,25 +144,11 @@ fn finishes_and_flushes(case: Case) -> usize {
     let watched = scenario.writes_before_removing().then_some(&mut disk);
     let Outcome {
         calls, finished, ..
-    } = tracer::run_watched(command, Interruption::Nothing, watched).unwrap();
+    } = tracer::run_watched(command, Interruption::Count, watched).unwrap();
     assert!(finished && calls > 0);
     assert_eq!(report(&place.world), OK, "{scenario:?}");
     assert_eq!(place.world.unfinished(), 0, "{scenario:?}");
-    calls
-}
-
-fn finished_tree(case: Case) -> [Tree; 2] {
-    let (scenario, _) = case;
-    let place = Place::new(case);
-    tracer::run(place.command(scenario, WORK), Interruption::Nothing).unwrap();
-    trees(&place.world)
-}
-
-fn finished_trash(case: Case) -> Tree {
-    let (scenario, _) = case;
-    let place = Place::new(case);
-    tracer::run(place.command(scenario, WORK), Interruption::Nothing).unwrap();
-    trash(&place.world)
+    (calls, trees(&place.world), trash(&place.world))
 }
 
 fn trash(world: &World) -> Tree {
@@ -287,7 +271,7 @@ fn survives_a_kill(case: Case, at: usize, expected: &[Tree; 2], trashed: &Tree) 
     tracer::run(place.command(scenario, RECOVER), again).unwrap();
     let when = format!("{when} and another during recovery");
     whole(scenario, world, &before, expected, &when);
-    tracer::run(place.command(scenario, RECOVER), Interruption::Nothing).unwrap();
+    tracer::run(place.command(scenario, RECOVER), Interruption::Finish).unwrap();
     whole(scenario, world, &before, expected, &when);
     nothing_lost(scenario, world, &before, &when);
     nothing_unfinished(scenario, world, &when);
