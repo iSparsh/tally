@@ -623,6 +623,7 @@ fn ensure_still(ui: &Ui, entry: &Entry) {
     if facts_snapshot(entry).poster.is_none() {
         ui.services.request_thumbnail(
             ui.id,
+            None,
             entry.path(),
             true,
             &ui.services.config().thumbnails,
