@@ -1,3 +1,23 @@
+mod bits;
+mod blocks;
+pub mod engine;
+pub mod index;
+pub mod matcher;
+pub mod mounts;
+mod name_bits;
+mod names;
+mod pool;
+pub mod priors;
+mod query;
+mod row;
+pub mod rules;
+pub mod score;
+pub mod session;
+mod snapshot;
+pub mod typo;
+pub mod walk;
+pub mod watch;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +28,16 @@ use crossbeam_channel::Sender;
 use crate::entry::Entry;
 use crate::listing::ListOptions;
 use crate::nearby::rclone::{MountedDrive, RcloneClient};
+
+pub use engine::SearchEngine;
+pub use index::Index;
+pub use matcher::Matcher;
+pub use mounts::MountGuard;
+pub use priors::{ChoiceStore, FrecencyStore, Priors};
+pub use rules::SearchRules;
+pub use score::QueryScratch;
+pub use session::{DEFAULT_WINDOW, QueryAnswer, QueryHit, SearchSession};
+pub use walk::walk_local_sync;
 
 const KERNEL_FOLDERS: [&str; 2] = ["proc", "sys"];
 const KERNEL_FILESYSTEMS: [u64; 2] = [0x9fa0, 0x6265_6572];
@@ -397,11 +427,6 @@ mod tests {
                 > fuzzy_score("old-photo.png", "photo").unwrap()
         );
     }
-}
-
-#[cfg(test)]
-mod integration_tests {
-    use super::*;
 
     #[test]
     fn walks_subfolders_and_reports_matches() {
@@ -557,5 +582,343 @@ mod integration_tests {
             names_in(&dir.path().join("node_modules/pkg"), true),
             vec!["ignored.txt"]
         );
+    }
+
+    #[test]
+    fn indexed_session_ranks_exact_typo_path_extension_and_deep_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        for rel in [
+            "projects/editor/src/components/render_frame.rs",
+            "Documents/reference/architecture_diagram.svg",
+            "archive/2024/client/reports/quarterly_review.pdf",
+            "projects/editor/src/other_render.rs",
+            "archive/2024/notes_quarterly.txt",
+        ] {
+            let full = dir.path().join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, b"x").unwrap();
+        }
+        let mut session = SearchSession::open(dir.path().to_path_buf(), false, false).unwrap();
+        session.wait_walk();
+        for (query, expected) in [
+            (
+                "render_frame.rs",
+                "projects/editor/src/components/render_frame.rs",
+            ),
+            (
+                "redner_frame.rs",
+                "projects/editor/src/components/render_frame.rs",
+            ),
+            (
+                "editor/src/components/render",
+                "projects/editor/src/components/render_frame.rs",
+            ),
+            (".svg", "Documents/reference/architecture_diagram.svg"),
+            (
+                "archive/2024/client/reports/quarterly",
+                "archive/2024/client/reports/quarterly_review.pdf",
+            ),
+        ] {
+            let ans = session.query(query, 20, dir.path(), None);
+            let first = ans
+                .hits
+                .first()
+                .map(|h| String::from_utf8_lossy(&h.rel_path).into_owned());
+            assert_eq!(first.as_deref(), Some(expected), "query={query}");
+        }
+    }
+
+    #[test]
+    fn mount_guard_blocks_network_fuse_virtual_and_unmounted_autofs() {
+        let sample = "\
+30 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+31 30 0:4 / /proc rw - proc proc rw\n\
+32 30 0:5 / /sys rw - sysfs sysfs rw\n\
+41 30 0:51 / /mnt/sshbox rw - fuse.sshfs alice@box:/srv rw\n\
+42 30 0:52 / /mnt/nas rw - cifs //nas/share rw\n\
+43 30 0:53 / /mnt/nfs rw - nfs4 server:/export rw\n\
+44 30 0:54 / /mnt/rclone rw - fuse.rclone gdrive: rw\n\
+45 30 0:55 / /mnt/ntfs rw - fuseblk /dev/sdb1 rw\n\
+46 30 0:56 / /mnt/auto rw - autofs systemd-1 rw\n\
+47 30 0:57 / /mnt/vm rw - virtiofs share rw\n";
+        let guard = MountGuard::from_mountinfo(sample);
+        assert!(guard.is_indexable(Path::new("/home/me")));
+        assert!(!guard.is_indexable(Path::new("/proc")));
+        assert!(!guard.is_indexable(Path::new("/sys")));
+        assert!(!guard.is_indexable(Path::new("/mnt/sshbox")));
+        assert!(!guard.is_indexable(Path::new("/mnt/nas")));
+        assert!(!guard.is_indexable(Path::new("/mnt/nfs")));
+        assert!(!guard.is_indexable(Path::new("/mnt/rclone")));
+        assert!(!guard.is_indexable(Path::new("/mnt/ntfs")));
+        assert!(!guard.is_indexable(Path::new("/mnt/auto")));
+        assert!(!guard.is_indexable(Path::new("/run/user/1000/gvfs/sftp:host=a")));
+        assert!(guard.skip_subdir(Path::new("/mnt/sshbox")));
+        assert!(guard.skip_subdir(Path::new("/mnt/nas")));
+        assert!(guard.skip_subdir(Path::new("/mnt/nfs")));
+        assert!(guard.skip_subdir(Path::new("/mnt/auto/lazy")));
+        assert!(!guard.skip_subdir(Path::new("/home/me/docs")));
+        assert!(!guard.supports_inotify(Path::new("/mnt/vm")));
+        assert!(guard.supports_inotify(Path::new("/home/me")));
+    }
+
+    #[test]
+    fn live_session_patches_created_renamed_and_deleted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("before.txt"), b"a").unwrap();
+        let mut session = SearchSession::open(dir.path().to_path_buf(), false, true).unwrap();
+        session.wait_walk();
+        assert_eq!(session.query("before", 10, dir.path(), None).hits.len(), 1);
+        std::fs::write(sub.join("added_live.txt"), b"b").unwrap();
+        session.patch_paths(&[sub.join("added_live.txt")]);
+        assert_eq!(
+            session.query("added_live", 10, dir.path(), None).hits.len(),
+            1
+        );
+        std::fs::rename(sub.join("before.txt"), sub.join("renamed_live.txt")).unwrap();
+        session.patch_paths(&[sub.join("before.txt"), sub.join("renamed_live.txt")]);
+        assert!(
+            session
+                .query("before", 10, dir.path(), None)
+                .hits
+                .is_empty()
+        );
+        assert_eq!(
+            session
+                .query("renamed_live", 10, dir.path(), None)
+                .hits
+                .len(),
+            1
+        );
+        std::fs::remove_file(sub.join("renamed_live.txt")).unwrap();
+        session.patch_paths(&[sub.join("renamed_live.txt")]);
+        assert!(
+            session
+                .query("renamed_live", 10, dir.path(), None)
+                .hits
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn frecency_store_persists_and_boosts_opened_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let root = dir.path().join("files");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("item_a.txt");
+        let b = root.join("item_b.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let store = FrecencyStore::open(&cache);
+        store.track_open(&b);
+        store.track_open(&b);
+        let reloaded = FrecencyStore::open(&cache);
+        let priors = reloaded.snapshot();
+        let mut session = SearchSession::open(root.clone(), false, false).unwrap();
+        session.wait_walk();
+        let ans = session.query("item", 10, &root, Some(&priors));
+        assert_eq!(
+            ans.hits.first().map(|h| h.rel_path.as_slice()),
+            Some(b"item_b.txt".as_slice())
+        );
+    }
+
+    #[test]
+    fn query_filters_accent_folding_and_exclusions_work() {
+        let dir = tempfile::tempdir().unwrap();
+        for rel in [
+            "docs/café_menu.pdf",
+            "docs/cafe_notes.txt",
+            "docs/draft_report.pdf",
+            "docs/final_report.pdf",
+            "src/lib.rs",
+            "src/reports",
+        ] {
+            let full = dir.path().join(rel);
+            if rel.ends_with("reports") {
+                std::fs::create_dir_all(&full).unwrap();
+            } else {
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(&full, b"x").unwrap();
+            }
+        }
+        let mut session = SearchSession::open(dir.path().to_path_buf(), false, false).unwrap();
+        session.wait_walk();
+
+        let cafe = session.query("cafe menu", 10, dir.path(), None);
+        assert_eq!(
+            cafe.hits.first().map(|h| h.rel_path.as_slice()),
+            Some("docs/café_menu.pdf".as_bytes())
+        );
+
+        let pdf_only = session.query("*.pdf !draft", 10, dir.path(), None);
+        let paths: Vec<String> = pdf_only
+            .hits
+            .iter()
+            .map(|h| String::from_utf8_lossy(&h.rel_path).into_owned())
+            .collect();
+        assert!(paths.contains(&"docs/final_report.pdf".to_string()));
+        assert!(paths.contains(&"docs/café_menu.pdf".to_string()));
+        assert!(!paths.contains(&"docs/draft_report.pdf".to_string()));
+        assert!(!paths.contains(&"docs/cafe_notes.txt".to_string()));
+
+        let dirs_only = session.query("reports dir:", 10, dir.path(), None);
+        assert_eq!(dirs_only.hits.len(), 1);
+        assert!(dirs_only.hits[0].is_dir);
+        assert_eq!(dirs_only.hits[0].rel_path, b"src/reports");
+
+        let ext_combo = session.query("ext:rs,txt !notes", 10, dir.path(), None);
+        assert_eq!(ext_combo.hits.len(), 1);
+        assert_eq!(ext_combo.hits[0].rel_path, b"src/lib.rs");
+    }
+
+    #[test]
+    fn choice_store_latches_and_requires_two_picks_to_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let root = dir.path().join("files");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let short = root.join("rep.txt");
+        let long = root.join("report_annual_summary.pdf");
+        let alt = root.join("repository_guide.md");
+        for p in [&short, &long, &alt] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let store = ChoiceStore::open(&cache);
+        store.track_choice("rep", &long);
+        let priors = ChoiceStore::open(&cache).snapshot();
+        let mut session = SearchSession::open(root.clone(), false, false).unwrap();
+        session.wait_walk();
+
+        let ans = session.query("rep", 10, &root, Some(&priors));
+        assert_eq!(
+            ans.hits.first().map(|h| h.rel_path.as_slice()),
+            Some(b"report_annual_summary.pdf".as_slice())
+        );
+
+        store.track_choice("rep", &alt);
+        let still_long = store.snapshot();
+        let ans = session.query("rep", 10, &root, Some(&still_long));
+        assert_eq!(
+            ans.hits.first().map(|h| h.rel_path.as_slice()),
+            Some(b"report_annual_summary.pdf".as_slice())
+        );
+
+        store.track_choice("rep", &alt);
+        let promoted = store.snapshot();
+        let ans = session.query("rep", 10, &root, Some(&promoted));
+        assert_eq!(
+            ans.hits.first().map(|h| h.rel_path.as_slice()),
+            Some(b"repository_guide.md".as_slice())
+        );
+    }
+
+    #[test]
+    fn snapshot_round_trips_and_rejects_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let snap = dir.path().join("cache/index.bin");
+        std::fs::create_dir_all(root.join("alpha/beta")).unwrap();
+        std::fs::write(root.join("alpha/beta/target_file.rs"), b"ok").unwrap();
+
+        let mut cold =
+            SearchSession::open_cached(root.clone(), false, false, Some(snap.clone())).unwrap();
+        cold.wait_walk();
+        assert!(snap.exists());
+
+        let mut loaded = SearchSession::load_snapshot_only(root.clone(), false, &snap).unwrap();
+        let ans = loaded.query("target_file", 10, &root, None);
+        assert_eq!(
+            ans.hits.first().map(|h| h.rel_path.as_slice()),
+            Some(b"alpha/beta/target_file.rs".as_slice())
+        );
+
+        let mut bytes = std::fs::read(&snap).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&snap, &bytes).unwrap();
+        assert!(SearchSession::load_snapshot_only(root, false, &snap).is_none());
+    }
+
+    #[test]
+    fn indexed_session_respects_gitignore_and_excluded_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(dir.path().join("build/out")).unwrap();
+        std::fs::create_dir_all(dir.path().join("archive/old")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "build/\n*.log\n").unwrap();
+        std::fs::write(dir.path().join("main.rs"), b"a").unwrap();
+        std::fs::write(dir.path().join("debug.log"), b"b").unwrap();
+        std::fs::write(dir.path().join("build/out/bundle.js"), b"c").unwrap();
+        std::fs::write(dir.path().join("node_modules/pkg/dep.js"), b"d").unwrap();
+        std::fs::write(dir.path().join("archive/old/legacy.txt"), b"e").unwrap();
+
+        let mut plain = SearchSession::open_with_rules(
+            dir.path().to_path_buf(),
+            false,
+            false,
+            SearchRules::default(),
+            None,
+        )
+        .unwrap();
+        plain.wait_walk();
+        assert_eq!(plain.query("bundle", 10, dir.path(), None).hits.len(), 1);
+        assert_eq!(plain.query("debug.log", 10, dir.path(), None).hits.len(), 1);
+        assert_eq!(plain.query("dep.js", 10, dir.path(), None).hits.len(), 1);
+
+        let rules = SearchRules {
+            respect_gitignore: true,
+            exclude: vec!["node_modules".into(), "archive/old".into()],
+        };
+        let mut filtered =
+            SearchSession::open_with_rules(dir.path().to_path_buf(), false, false, rules, None)
+                .unwrap();
+        filtered.wait_walk();
+        assert_eq!(
+            filtered.query("main.rs", 10, dir.path(), None).hits.len(),
+            1
+        );
+        assert!(
+            filtered
+                .query("bundle", 10, dir.path(), None)
+                .hits
+                .is_empty()
+        );
+        assert!(
+            filtered
+                .query("debug.log", 10, dir.path(), None)
+                .hits
+                .is_empty()
+        );
+        assert!(
+            filtered
+                .query("dep.js", 10, dir.path(), None)
+                .hits
+                .is_empty()
+        );
+        assert!(
+            filtered
+                .query("legacy.txt", 10, dir.path(), None)
+                .hits
+                .is_empty()
+        );
+
+        let mut cfg = crate::config::SearchConfig::default();
+        let default_rules = SearchRules::from_config(&cfg);
+        assert!(default_rules.exclude.iter().any(|e| e == "node_modules"));
+        assert!(default_rules.exclude.iter().any(|e| e == "target"));
+        cfg.allow_defaults.push("target".into());
+        let overridden = SearchRules::from_config(&cfg);
+        assert!(overridden.exclude.iter().any(|e| e == "node_modules"));
+        assert!(!overridden.exclude.iter().any(|e| e == "target"));
+        cfg.use_default_excludes = false;
+        cfg.exclude.push("archive/old".into());
+        let custom_only = SearchRules::from_config(&cfg);
+        assert_eq!(custom_only.exclude, vec!["archive/old"]);
     }
 }

@@ -15,7 +15,7 @@ categories = ["gui"]
 
 [workspace.dependencies]
 tally-core = { path = "crates/tally-core" }
-fff-search = "0.11"
+foldhash = "0.2.0"
 notify = "=9.0.0-rc.4"
 rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f", default-features = false, features = [
     "accessibility",
@@ -94,16 +94,10 @@ regex = "1"
 debug = false
 opt-level = 2
 
-[profile.dev.package.fff-search]
-debug-assertions = false
-
 [profile.test.package."*"]
 debug = false
 opt-level = 2
 debug-assertions = false
-
-[profile.test.package.glib]
-debug-assertions = true
 
 [profile.test.package.gio]
 debug-assertions = true
@@ -112,9 +106,6 @@ debug-assertions = true
 inherits = "dev"
 debug-assertions = false
 overflow-checks = true
-
-[profile.fuzz.package.glib]
-debug-assertions = true
 
 [profile.fuzz.package.gio]
 debug-assertions = true
@@ -127,9 +118,6 @@ opt-level = 2
 codegen-units = 1
 lto = "fat"
 strip = "symbols"
-
-[profile.release.package.glib]
-debug-assertions = true
 
 [profile.release.package.gio]
 debug-assertions = true

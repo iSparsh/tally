@@ -45,6 +45,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 sha2 = "0.10"
 socket2 = "0.6"
 encoding_rs = "0.8.44"
+foldhash.workspace = true
 
 [dev-dependencies]
 walkdir.workspace = true
