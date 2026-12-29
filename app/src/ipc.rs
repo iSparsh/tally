@@ -1,5 +1,6 @@
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -17,11 +18,12 @@ const PING_LIMIT: Duration = Duration::from_secs(1);
 const REPLY_LIMIT: Duration = Duration::from_secs(15);
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 64;
+const LOCK_SUFFIX: &str = "lock";
 
 static STARTED: OnceLock<()> = OnceLock::new();
 static SOCKET: OnceLock<(u64, u64)> = OnceLock::new();
 
-fn identity(path: &std::path::Path) -> Option<(u64, u64)> {
+fn identity(path: &Path) -> Option<(u64, u64)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     Some((meta.dev(), meta.ino()))
 }
@@ -45,8 +47,7 @@ pub fn start(services: std::sync::Arc<Services>) {
                 let _ = std::fs::create_dir_all(parent);
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
-            let _ = std::fs::remove_file(&path);
-            let listener = match UnixListener::bind(&path) {
+            let listener = match claim(&path) {
                 Ok(listener) => listener,
                 Err(e) => {
                     tracing::warn!("IPC socket {}: {e}", path.display());
@@ -86,6 +87,19 @@ pub fn start(services: std::sync::Arc<Services>) {
             }
         })
         .ok();
+}
+
+fn claim(path: &Path) -> std::io::Result<UnixListener> {
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path.with_added_extension(LOCK_SUFFIX))?;
+    lock.lock()?;
+    if UnixStream::connect(path).is_ok() {
+        return Err(std::io::ErrorKind::AddrInUse.into());
+    }
+    let _ = std::fs::remove_file(path);
+    UnixListener::bind(path)
 }
 
 fn serve(mut stream: UnixStream, services: std::sync::Arc<Services>) -> Result<()> {
@@ -367,4 +381,23 @@ pub fn raw(text: &str) -> Result<Value> {
         .cloned()
         .unwrap_or_else(|| value.clone());
     request(&method, params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_socket_is_kept_and_a_stale_one_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ipc.sock");
+        let live = claim(&path).unwrap();
+        let held = identity(&path);
+        let error = claim(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        assert_eq!(identity(&path), held);
+        drop(live);
+        claim(&path).unwrap();
+        assert!(UnixStream::connect(&path).is_err());
+    }
 }

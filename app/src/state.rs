@@ -223,6 +223,7 @@ pub struct Pane {
     pub thumbnails: Thumbs,
     pub folder_sizes: HashMap<PathBuf, Measured>,
     pub pending_selection: Vec<PathBuf>,
+    pub pending_properties: Option<PathBuf>,
     pub renamed: Vec<Renamed>,
     pub archive_password: Option<String>,
     pub query: String,
@@ -277,6 +278,7 @@ impl Pane {
             thumbnails: Thumbs::default(),
             folder_sizes: HashMap::new(),
             pending_selection: Vec::new(),
+            pending_properties: None,
             renamed: Vec::new(),
             archive_password: None,
             query: String::new(),
@@ -328,6 +330,7 @@ impl Pane {
             thumbnails: Thumbs::default(),
             folder_sizes: Default::default(),
             pending_selection: Vec::new(),
+            pending_properties: None,
             renamed: Vec::new(),
             archive_password: self.archive_password.clone(),
             query: if self.filter.is_some() {
@@ -702,6 +705,7 @@ impl Pane {
         self.empty_entries();
         self.clear_selection();
         self.pending_selection.clear();
+        self.pending_properties = None;
         self.renamed.clear();
         self.folder_sizes.clear();
         self.filter = None;

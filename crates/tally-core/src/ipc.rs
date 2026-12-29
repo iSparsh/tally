@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -78,13 +78,12 @@ pub fn send_request(request: &Request, timeout: Duration) -> Result<Response> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write_line(&mut stream, request)?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    if line.trim().is_empty() {
+    let mut bytes = Vec::new();
+    read_message(&mut BufReader::new(stream), &mut bytes)?;
+    if bytes.trim_ascii().is_empty() {
         bail!("Tally closed the connection");
     }
-    serde_json::from_str(&line).context("reading Tally's reply")
+    serde_json::from_slice(&bytes).context("reading Tally's reply")
 }
 
 pub fn write_line(stream: &mut UnixStream, value: &impl Serialize) -> Result<()> {
@@ -95,25 +94,35 @@ pub fn write_line(stream: &mut UnixStream, value: &impl Serialize) -> Result<()>
     Ok(())
 }
 
-pub fn read_line(stream: &UnixStream) -> Result<Request> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut bytes = Vec::new();
+pub fn read_message(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> std::io::Result<()> {
     loop {
-        let chunk = reader.fill_buf()?;
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if chunk.is_empty() {
-            break;
+            return Ok(());
         }
         let end = chunk.iter().position(|byte| *byte == b'\n');
         let take = end.map_or(chunk.len(), |at| at + 1);
         if bytes.len() + take > MESSAGE_LIMIT as usize {
-            bail!("request is too large");
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "message is too large",
+            ));
         }
         bytes.extend_from_slice(&chunk[..take]);
         reader.consume(take);
         if end.is_some() {
-            break;
+            return Ok(());
         }
     }
+}
+
+pub fn read_line(stream: &UnixStream) -> Result<Request> {
+    let mut bytes = Vec::new();
+    read_message(&mut BufReader::new(stream.try_clone()?), &mut bytes)?;
     let line =
         String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("request is not valid text"))?;
     if line.trim().is_empty() {
@@ -132,6 +141,21 @@ pub struct Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_split_by_a_read_timeout_arrives_whole() {
+        let (mut left, right) = UnixStream::pair().unwrap();
+        right
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+        let mut reader = BufReader::new(right);
+        let mut bytes = Vec::new();
+        left.write_all(b"first ").unwrap();
+        assert!(read_message(&mut reader, &mut bytes).is_err());
+        left.write_all(b"second\n").unwrap();
+        read_message(&mut reader, &mut bytes).unwrap();
+        assert_eq!(bytes, b"first second\n");
+    }
 
     #[test]
     fn oversized_and_malformed_requests_are_refused() {

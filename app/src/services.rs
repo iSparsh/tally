@@ -655,6 +655,7 @@ pub enum AppCommand {
     Reveal {
         folder: Location,
         selection: Vec<PathBuf>,
+        properties: bool,
     },
     Properties(PathBuf),
     OpenWindow {
@@ -1182,7 +1183,9 @@ impl Services {
     }
 
     pub fn push(&self, window: u64, event: Event) {
-        let window = self.event_window(window, &event);
+        let Some(window) = self.event_window(window, &event) else {
+            return;
+        };
         let done = matches!(
             event,
             Event::Op {
@@ -1206,7 +1209,7 @@ impl Services {
         }
     }
 
-    fn event_window(&self, window: u64, event: &Event) -> u64 {
+    fn event_window(&self, window: u64, event: &Event) -> Option<u64> {
         let done = matches!(
             event,
             Event::Op {
@@ -1215,13 +1218,13 @@ impl Services {
             }
         );
         if !done || self.registry.contains(window) || self.wakers.lock().contains_key(&window) {
-            return window;
+            return Some(window);
         }
         self.registry
             .focused()
             .filter(|id| self.registry.contains(*id))
             .or_else(|| self.registry.first())
-            .unwrap_or(window)
+            .or_else(|| (!self.closed.lock().contains(&window)).then_some(window))
     }
 
     pub fn drain(&self, window: u64) -> Vec<Event> {
@@ -2994,6 +2997,31 @@ mod tests {
         assert!(report.cancelled, "{report:?}");
         assert!(report.copied.is_empty());
         assert_eq!(std::fs::read(dst.join("note")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn a_job_finishing_after_the_last_browser_closed_leaves_no_inbox() {
+        crate::isolated_test::run(
+            "services::tests::a_job_finishing_after_the_last_browser_closed_leaves_no_inbox",
+            || {
+                let services = Services::global();
+                let closed = services.registry.next_id();
+                let picker = services.registry.next_id();
+                services.attach(picker, Arc::new(|| {}));
+                services.detach(closed);
+                services.push(
+                    closed,
+                    Event::Op {
+                        id: 1,
+                        event: OpEvent::Done {
+                            report: Default::default(),
+                        },
+                    },
+                );
+                assert!(!services.inbox_open(closed));
+                assert!(!services.inbox_open(picker));
+            },
+        );
     }
 
     #[test]

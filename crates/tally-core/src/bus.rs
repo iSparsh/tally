@@ -7,7 +7,8 @@ use gio::glib::{self, Variant};
 use gio::prelude::*;
 use gio::{BusType, Cancellable, DBusCallFlags, DBusConnection, UnixFDList};
 
-const WAIT_FOREVER: i32 = i32::MAX;
+const DEFAULT_TIMEOUT_MS: i32 = 30_000;
+const NO_TIMEOUT_MS: i32 = i32::MAX;
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const DAEMON: &str = "org.freedesktop.DBus";
 const DAEMON_PATH: &str = "/org/freedesktop/DBus";
@@ -64,11 +65,22 @@ impl<'a> Object<'a> {
     }
 
     pub fn call<T: FromVariant>(&self, method: &str, arguments: &impl ToVariant) -> Result<T> {
-        read(method, &self.send(self.interface, method, arguments)?)
+        let reply = self.send(self.interface, method, arguments, DEFAULT_TIMEOUT_MS)?;
+        read(method, &reply)
+    }
+
+    pub fn call_unhurried<T: FromVariant>(
+        &self,
+        method: &str,
+        arguments: &impl ToVariant,
+    ) -> Result<T> {
+        let reply = self.send(self.interface, method, arguments, NO_TIMEOUT_MS)?;
+        read(method, &reply)
     }
 
     pub fn property<T: FromVariant>(&self, name: &str) -> Result<T> {
-        let reply = self.send(PROPERTIES, "Get", &(self.interface, name))?;
+        let arguments = (self.interface, name);
+        let reply = self.send(PROPERTIES, "Get", &arguments, DEFAULT_TIMEOUT_MS)?;
         let (value,): (Variant,) = read(name, &reply)?;
         read(name, &value)
     }
@@ -82,7 +94,7 @@ impl<'a> Object<'a> {
             Some(&arguments.to_variant()),
             None,
             DBusCallFlags::NONE,
-            WAIT_FOREVER,
+            DEFAULT_TIMEOUT_MS,
             None::<&UnixFDList>,
             Cancellable::NONE,
         )?;
@@ -95,6 +107,7 @@ impl<'a> Object<'a> {
         interface: &str,
         method: &str,
         arguments: &impl ToVariant,
+        timeout_ms: i32,
     ) -> Result<Variant, glib::Error> {
         self.bus.call_sync(
             Some(self.service),
@@ -104,7 +117,7 @@ impl<'a> Object<'a> {
             Some(&arguments.to_variant()),
             None,
             DBusCallFlags::NONE,
-            WAIT_FOREVER,
+            timeout_ms,
             Cancellable::NONE,
         )
     }
