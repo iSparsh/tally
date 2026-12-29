@@ -119,6 +119,24 @@ fn gio_confirmations_reject_same_size_replacements_before_delete() {
 }
 
 #[test]
+fn deleting_a_full_folder_by_address_spares_what_its_links_point_to() {
+    let root = tempfile::tempdir().unwrap();
+    let shown = root.path().join("shown");
+    let outside = root.path().join("outside");
+    fs::create_dir_all(shown.join("folder/inner")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(shown.join("folder/inner/note"), "gone").unwrap();
+    fs::write(outside.join("keep"), "keep").unwrap();
+    std::os::unix::fs::symlink(&outside, shown.join("folder/link")).unwrap();
+    let entries = tally_core::remote::list(&tally_core::location::file_uri(&shown)).unwrap();
+    let selected = operations::DeleteTarget::selected(&entries[0]);
+    let report = operations::delete_confirmed(&[selected], &OpContext::default());
+    assert!(report.ok(), "{:?}", report.failed);
+    assert_eq!(fs::read_dir(&shown).unwrap().count(), 0);
+    assert_eq!(fs::read(outside.join("keep")).unwrap(), b"keep");
+}
+
+#[test]
 fn replacing_the_new_copy_cannot_trigger_source_deletion() {
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicBool, Ordering};

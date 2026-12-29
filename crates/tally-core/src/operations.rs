@@ -54,6 +54,9 @@ const CONTROL_RECHECK: Duration = Duration::from_secs(1);
 pub(crate) const STOPPED: &str = "stopped";
 const NEW_FOLDER: &str = "New Folder";
 const NEW_FILE: &str = "New File";
+const NESTING_LIMIT: usize = 256;
+const NESTED_TOO_DEEP: &str = "folder nesting limit exceeded";
+const GIO_KIND_ATTRIBUTES: &str = "standard::type,standard::is-symlink";
 const GIO_CAN_WRITE: &str = "access::can-write";
 const GIO_CONFLICT_ATTRIBUTES: &str = "standard::type,etag::value,id::file";
 const GIO_DIRECTORY_ATTRIBUTES: &str = "unix::mode,time::modified,time::modified-usec";
@@ -210,6 +213,25 @@ impl OpContext {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+
+    pub(crate) fn cancellable<T>(&self, run: impl FnOnce(&gio::Cancellable) -> T) -> T {
+        let cancel = gio::Cancellable::new();
+        let over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                self.follow_control(|| {
+                    if self.cancelled() {
+                        cancel.cancel();
+                    }
+                    !cancel.is_cancelled() && !over.load(Ordering::Acquire)
+                });
+            });
+            let result = run(&cancel);
+            over.store(true, Ordering::Release);
+            control_changed();
+            result
+        })
     }
 
     pub(crate) fn settled(&self, part: &Path) {
@@ -2676,21 +2698,60 @@ fn delete_each<'a>(
             report.failed.push((path.to_owned(), error.to_string()));
             continue;
         }
-        let removed = if needs_gio(path) {
-            gio_file(path)
-                .delete(gio::Cancellable::NONE)
-                .map(|()| sweep.removed(path))
-                .map_err(io::Error::other)
+        let file = gio_file(path);
+        let removed = if !needs_gio(path) {
+            trash::sweep_tree(path, &mut sweep).map_err(Into::into)
+        } else if file.is_native() {
+            trash::sweep_tree(&gio_path(&file), &mut sweep).map_err(Into::into)
         } else {
-            trash::sweep_tree(path, &mut sweep)
+            ctx.cancellable(|cancel| sweep_remote(&file, 0, cancel, &mut sweep))
         };
         match removed {
             Ok(()) => ctx.part(path, OpReport::one(), &mut report),
             Err(_) if ctx.halt(&mut report) => break,
-            Err(e) => report.failed.push((path.to_owned(), e.to_string())),
+            Err(e) => report.failed.push((path.to_owned(), format!("{e:#}"))),
         }
     }
     report
+}
+
+fn sweep_remote(
+    file: &gio::File,
+    depth: usize,
+    cancel: &gio::Cancellable,
+    sweep: &mut trash::Sweep,
+) -> Result<()> {
+    let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
+    match file.delete(Some(cancel)) {
+        Err(e) if e.matches(gio::IOErrorEnum::NotEmpty) => {
+            anyhow::ensure!(depth < NESTING_LIMIT, NESTED_TOO_DEEP);
+            let info = file.query_info(GIO_KIND_ATTRIBUTES, flags, Some(cancel))?;
+            anyhow::ensure!(
+                info.file_type() == gio::FileType::Directory && !info.is_symlink(),
+                e
+            );
+            for child in remote_children(file, cancel)? {
+                sweep.check()?;
+                sweep_remote(&child, depth + 1, cancel, sweep)?;
+            }
+            file.delete(Some(cancel))?;
+        }
+        Err(e) if depth > 0 && e.matches(gio::IOErrorEnum::NotFound) => return Ok(()),
+        other => other?,
+    }
+    sweep.removed(&gio_path(file));
+    Ok(())
+}
+
+fn remote_children(folder: &gio::File, cancel: &gio::Cancellable) -> Result<Vec<gio::File>> {
+    let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
+    let listing = folder.enumerate_children("standard::name", flags, Some(cancel))?;
+    let mut children = Vec::new();
+    while let Some(info) = listing.next_file(Some(cancel))? {
+        let name = named::name(&info).context("invalid folder entry")?;
+        children.push(named::child(folder, name)?);
+    }
+    Ok(children)
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -2965,7 +3026,8 @@ fn undo_copy(record: &CopyRecord, ctx: &OpContext) -> Result<bool> {
         if !record.verify()? {
             return Ok(false);
         }
-        gio_file(&record.destination).trash(gio::Cancellable::NONE)?;
+        let file = gio_file(&record.destination);
+        ctx.cancellable(|cancel| file.trash(Some(cancel)))?;
         return Ok(true);
     }
     let undone = undone_copy(record, true);
@@ -3371,6 +3433,7 @@ impl HistoryAction {
                     }
                     match undo_copy(record, ctx) {
                         Ok(changed) => report.absorb(undone_copy(record, changed)),
+                        Err(_) if needs_gio(&record.destination) && ctx.halt(&mut report) => break,
                         Err(e) => report
                             .failed
                             .push((record.destination.clone(), format!("{e:#}"))),
@@ -3948,7 +4011,7 @@ impl Transfer<'_> {
         record: bool,
     ) -> Result<()> {
         self.check()?;
-        anyhow::ensure!(depth < 256, "folder nesting limit exceeded");
+        anyhow::ensure!(depth < NESTING_LIMIT, NESTED_TOO_DEEP);
         anyhow::ensure!(
             !wanted.has_prefix(file),
             "cannot transfer a folder into itself"
@@ -4526,6 +4589,65 @@ mod gio_tests {
         let failed = gio_replay_pairs(&report.copied, false);
         assert!(!failed.ok());
         assert_eq!(fs::read(dst.join("note")).unwrap(), b"data");
+    }
+
+    fn remote_folder(root: &Path, files: usize) -> gio::File {
+        let folder = root.join("folder");
+        fs::create_dir_all(folder.join("inner/deep")).unwrap();
+        for at in 0..files {
+            fs::write(folder.join(format!("inner/deep/{at}")), "gone").unwrap();
+        }
+        gio::File::for_path(folder)
+    }
+
+    #[test]
+    fn deleting_a_remote_folder_takes_its_contents_but_not_what_links_point_to() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "keep").unwrap();
+        let folder = remote_folder(root.path(), 3);
+        let path = folder.path().unwrap();
+        std::os::unix::fs::symlink(&outside, path.join("inner/link")).unwrap();
+        std::os::unix::fs::symlink("nowhere", path.join("dangling")).unwrap();
+        let ctx = OpContext::default();
+        let mut sweep = trash::Sweep::new(&ctx, "Delete", std::iter::empty());
+        ctx.cancellable(|cancel| sweep_remote(&folder, 0, cancel, &mut sweep))
+            .unwrap();
+        assert!(path.symlink_metadata().is_err());
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn cancelling_a_remote_folder_delete_leaves_the_rest_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = remote_folder(root.path(), 200);
+        let mut ctx = OpContext::default();
+        let cancelled = ctx.cancel.clone();
+        ctx.progress = Some(Arc::new(move |_| cancelled.store(true, Ordering::Relaxed)));
+        let mut sweep = trash::Sweep::new(&ctx, "Delete", std::iter::empty());
+        ctx.cancellable(|cancel| sweep_remote(&folder, 0, cancel, &mut sweep))
+            .unwrap_err();
+        let left = fs::read_dir(folder.path().unwrap().join("inner/deep")).unwrap();
+        assert!((1..200).contains(&left.count()));
+    }
+
+    #[test]
+    fn cancelling_a_job_interrupts_the_remote_request_it_waits_on() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("note");
+        fs::write(&path, "keep").unwrap();
+        let ctx = OpContext::default();
+        let result = ctx.cancellable(|cancel| {
+            let (told, interrupted) = std::sync::mpsc::channel();
+            cancel.connect_cancelled(move |_| told.send(()).unwrap());
+            ctx.cancel.store(true, Ordering::Relaxed);
+            control_changed();
+            interrupted.recv().unwrap();
+            gio::File::for_path(&path).delete(Some(cancel))
+        });
+        assert!(result.unwrap_err().matches(gio::IOErrorEnum::Cancelled));
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
     }
 
     fn gio_tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {

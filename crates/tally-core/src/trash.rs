@@ -330,8 +330,10 @@ pub fn trash_paths(paths: &[PathBuf], ctx: &OpContext) -> OpReport {
         }
         if crate::operations::is_remote(path) {
             use gio::prelude::*;
-            match crate::operations::gio_file(path).trash(gio::Cancellable::NONE) {
+            let file = crate::operations::gio_file(path);
+            match ctx.cancellable(|cancel| file.trash(Some(cancel))) {
                 Ok(()) => ctx.part(path, OpReport::one(), &mut report),
+                Err(e) if e.matches(gio::IOErrorEnum::Cancelled) && ctx.halt(&mut report) => break,
                 Err(e) => {
                     if e.matches(gio::IOErrorEnum::NotSupported) {
                         offer_delete(path, &mut report);
@@ -1120,7 +1122,7 @@ impl<'a> Sweep<'a> {
         }
     }
 
-    fn check(&self) -> io::Result<()> {
+    pub(crate) fn check(&self) -> io::Result<()> {
         if self.ctx.wait_here() {
             Ok(())
         } else {
