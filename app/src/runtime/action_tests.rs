@@ -27,3 +27,32 @@ fn a_remote_action_that_does_not_exist_is_refused_and_not_remembered() {
     assert_eq!(send(&mut f, "press", json!("list")), Ok(Value::Null));
     assert_eq!(f.rt.state.pane().view, ViewMode::List);
 }
+
+#[test]
+fn files_shown_at_launch_open_without_an_extra_home_tab() {
+    let mut f = Fixture::new(&["a.txt"]);
+    let folders = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    f.rt.state.waiting_for_files = true;
+    for folder in &folders {
+        let command = crate::services::AppCommand::Reveal {
+            folder: tally_core::Location::local(folder.path().to_path_buf()),
+            selection: Vec::new(),
+            properties: false,
+        };
+        f.rt.update(|s, tx| super::handle_command(s, command, tx));
+    }
+    let shown: Vec<_> =
+        f.rt.state
+            .tabs
+            .iter()
+            .map(|tab| {
+                tab.active_pane()
+                    .location
+                    .native_path()
+                    .unwrap()
+                    .to_path_buf()
+            })
+            .collect();
+    assert_eq!(shown, folders.each_ref().map(|folder| folder.path()));
+    assert_eq!(f.rt.state.active_tab, 1);
+}

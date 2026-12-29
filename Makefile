@@ -65,6 +65,7 @@ install: build
 	sed -e 's|@TALLY_EXEC@|$(EXEC_SED_Q)|g' assets/tally-portal.service.in | install -Dm644 /dev/stdin "$(DESTDIR)$(SYSTEMD_USER_DIR)/tally-portal.service"
 	install -Dm644 LICENSE "$(DESTDIR)$(DATADIR)/doc/tally/LICENSE"
 	install -Dm644 README.md "$(DESTDIR)$(DATADIR)/doc/tally/README.md"
+	$(if $(DESTDIR),,-update-desktop-database -q "$(DATADIR)/applications")
 
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/tally"
@@ -77,6 +78,7 @@ uninstall:
 	rm -f "$(DESTDIR)$(SYSTEMD_USER_DIR)/tally-portal.service"
 	rm -f "$(DESTDIR)$(DATADIR)/doc/tally/LICENSE"
 	rm -f "$(DESTDIR)$(DATADIR)/doc/tally/README.md"
+	$(if $(DESTDIR),,-update-desktop-database -q "$(DATADIR)/applications")
 
 clean:
 	cargo clean

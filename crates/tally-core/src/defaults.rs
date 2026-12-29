@@ -20,6 +20,7 @@ const APPS_POLL: Duration = Duration::from_millis(20);
 const SERVICE_FILE: &str = "dbus-1/services/org.freedesktop.FileManager1.service";
 const SERVICE_ASIDE: &str = "before-tally";
 const SERVICE_GROUP: &str = "D-BUS Service";
+pub const SHOW_FILES_FLAG: &str = "--show-files";
 const SERVICE_NAME: &str = "org.freedesktop.FileManager1";
 
 const PICKER: &str = "org.freedesktop.impl.portal.FileChooser";
@@ -174,7 +175,11 @@ impl Defaults {
         let command = glib::shell_quote(program);
         let command = command.to_str().context("Tally's path is not text")?;
         keys.set_value(SERVICE_GROUP, "Name", SERVICE_NAME);
-        keys.set_value(SERVICE_GROUP, "Exec", command);
+        keys.set_value(
+            SERVICE_GROUP,
+            "Exec",
+            &format!("{command} {SHOW_FILES_FLAG}"),
+        );
         safe_fs::save(&path, keys.to_data().as_bytes())
     }
 
