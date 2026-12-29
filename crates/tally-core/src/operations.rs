@@ -721,6 +721,8 @@ pub struct Emptied {
     path: PathBuf,
     mode: u32,
     #[serde(default)]
+    group: Option<u32>,
+    #[serde(default)]
     modified: Option<std::time::SystemTime>,
     #[serde(default)]
     attributes: Vec<(Vec<u8>, Vec<u8>)>,
@@ -1186,11 +1188,7 @@ impl<'a> Transfer<'a> {
                                 "the source changed during the merge"
                             );
                             let mut part = OpReport {
-                                emptied: vec![Emptied::capture(
-                                    source,
-                                    meta.mode() & 0o7777,
-                                    meta.modified().ok(),
-                                )?],
+                                emptied: vec![Emptied::capture(source, &meta)?],
                                 ..Default::default()
                             };
                             if top {
@@ -2943,7 +2941,7 @@ pub enum HistoryAction {
 }
 
 impl Emptied {
-    fn capture(path: &Path, mode: u32, modified: Option<std::time::SystemTime>) -> Result<Self> {
+    fn capture(path: &Path, meta: &fs::Metadata) -> Result<Self> {
         let folder = fs::File::options()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -2951,8 +2949,9 @@ impl Emptied {
         let attributes = read_attributes(&folder)?;
         Ok(Self {
             path: path.into(),
-            mode,
-            modified,
+            mode: meta.mode() & 0o7777,
+            group: Some(meta.gid()),
+            modified: meta.modified().ok(),
             attributes,
         })
     }
@@ -2981,6 +2980,11 @@ impl Emptied {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&self.path)?;
+        let current = folder.metadata()?.gid();
+        if let Some(group) = self.group.filter(|group| *group != current) {
+            std::os::unix::fs::fchown(&folder, None, Some(group))
+                .context("could not restore the folder's group")?;
+        }
         write_attributes(&folder, &self.attributes, false)?;
         folder.set_permissions(fs::Permissions::from_mode(self.mode))?;
         if let Some(time) = self.modified {
@@ -4501,6 +4505,38 @@ mod gio_tests {
         assert_eq!(fs::read(source.join("first")).unwrap(), b"one");
         assert_eq!(fs::read(source.join("second")).unwrap(), b"two");
         assert_eq!(fs::read_dir(&existing).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn undoing_a_merged_move_gives_the_emptied_folder_its_group_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source/project");
+        let dest = dir.path().join("target");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(dest.join("project")).unwrap();
+        fs::write(source.join("first"), "one").unwrap();
+        let made = source.metadata().unwrap();
+        let Some((group, _)) = crate::entry::joinable_groups(made.uid())
+            .into_iter()
+            .find(|(group, _)| *group != made.gid())
+        else {
+            return;
+        };
+        std::os::unix::fs::chown(&source, None, Some(group)).unwrap();
+        let report = move_paths(
+            std::slice::from_ref(&source),
+            &dest,
+            &merge_skipping_files(),
+        );
+        assert!(report.ok(), "{report:?}");
+        assert!(source.symlink_metadata().is_err());
+        let action = HistoryAction::Move {
+            pairs: report.moved,
+            emptied: report.emptied,
+        };
+        let undone = action.reverse_with(&OpContext::default()).unwrap();
+        assert!(undone.ok(), "{undone:?}");
+        assert_eq!(source.metadata().unwrap().gid(), group);
     }
 
     #[test]
