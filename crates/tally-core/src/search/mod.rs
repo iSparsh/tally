@@ -805,6 +805,27 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_restores_the_last_row_across_multiple_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let snap = root.join("index.bin");
+        let mut index = Index::new();
+        for n in 0..=32_768 {
+            assert!(index.push_path(format!("folder{n}/item{n}").as_bytes(), false));
+        }
+        index.finish();
+        SearchSession::from_index(root.clone(), false, index)
+            .save_snapshot(&snap)
+            .unwrap();
+        let mut loaded = SearchSession::load_snapshot_only(root.clone(), false, &snap).unwrap();
+        let result = loaded.query("item32768", 1, &root, None);
+        assert_eq!(result.hits[0].rel_path, b"folder32768/item32768");
+        let file = std::fs::File::options().write(true).open(&snap).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 5).unwrap();
+        assert!(SearchSession::load_snapshot_only(root, false, &snap).is_none());
+    }
+
+    #[test]
     fn snapshot_round_trips_and_rejects_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("tree");
