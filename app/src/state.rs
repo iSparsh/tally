@@ -2340,15 +2340,16 @@ impl Ui {
         let id = services.registry.next_id();
         let location = initial.unwrap_or_else(Location::home);
         let mut pane = Pane::new(id * 16 + 1, location, &config);
-        if chooser.is_some() {
+        if let Some(chooser) = &chooser {
             pane.view = config.chooser.view_mode;
             pane.sort.key = config.chooser.sort_by;
             pane.sort.descending = config.chooser.sort_descending;
-            pane.show_hidden = config.chooser.show_hidden;
+            pane.show_hidden = chooser
+                .request
+                .show_hidden
+                .unwrap_or(config.chooser.show_hidden);
             pane.auto_select = false;
-            pane.single = chooser
-                .as_ref()
-                .is_some_and(|chooser| !chooser.request.multiple);
+            pane.single = !chooser.request.multiple;
         }
         let mut ui = Ui::with_tabs(id, services, &config, chooser, vec![Tab::new(pane)]);
         ui.start_listing();
@@ -2652,7 +2653,7 @@ impl Ui {
         config: &Config,
         changed: Option<Vec<std::ffi::OsString>>,
     ) {
-        let saved = if config.views.remember_folder_views {
+        let saved = if !self.chooser_mode && config.views.remember_folder_views {
             let uri = self
                 .find_pane(pane_id)
                 .filter(|pane| pane.visited.as_ref() != Some(&pane.location))

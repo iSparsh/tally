@@ -1509,6 +1509,7 @@ menus = ["file"]
                             filters: Vec::new(),
                             current_filter: None,
                             choices: Vec::new(),
+                            show_hidden: None,
                             accept_label: None,
                             parent_window: None,
                             files: Vec::new(),

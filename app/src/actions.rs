@@ -4610,6 +4610,7 @@ mod tests {
                 accept_label: None,
                 parent_window: None,
                 files: Vec::new(),
+                show_hidden: None,
                 modal: false,
             },
             reply,

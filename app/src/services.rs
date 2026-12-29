@@ -1013,6 +1013,8 @@ pub struct PortalRequest {
     #[serde(default)]
     pub choices: Vec<PortalChoice>,
     #[serde(default)]
+    pub show_hidden: Option<bool>,
+    #[serde(default)]
     pub accept_label: Option<String>,
     #[serde(default)]
     pub parent_window: Option<String>,
