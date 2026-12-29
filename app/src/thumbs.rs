@@ -49,6 +49,18 @@ impl Thumbs {
         }
     }
 
+    fn trim(&mut self, holds: bool) {
+        let kept = if holds { IMAGES_KEPT } else { FAILURES_KEPT };
+        let raw = if holds {
+            self.oldest.len()
+        } else {
+            self.failed.len()
+        };
+        if raw > kept.saturating_mul(2) {
+            self.compact(holds);
+        }
+    }
+
     fn evict(&mut self, holds: bool) {
         let kept = if holds { IMAGES_KEPT } else { FAILURES_KEPT };
         loop {
@@ -80,14 +92,7 @@ impl Thumbs {
                 self.live_failed = self.live_failed.saturating_sub(1);
             }
         }
-        let raw = if holds {
-            self.oldest.len()
-        } else {
-            self.failed.len()
-        };
-        if raw > kept.saturating_mul(2) {
-            self.compact(holds);
-        }
+        self.trim(holds);
     }
 
     pub fn insert(&mut self, path: PathBuf, image: Option<Image>) {
@@ -126,6 +131,7 @@ impl Thumbs {
         self.cleanup_front(holds);
         self.cleanup_front(!holds);
         self.evict(holds);
+        self.trim(!holds);
     }
 
     pub fn insert_error(&mut self, path: PathBuf, error: String) {
@@ -257,5 +263,262 @@ mod tests {
             thumbs.error(Path::new("/tmp/tally-thumbs-failed-32")),
             Some("error 32")
         );
+    }
+
+    #[derive(Default)]
+    struct Model {
+        images: HashMap<PathBuf, Option<usize>>,
+        errors: HashMap<PathBuf, String>,
+        oldest: std::collections::VecDeque<PathBuf>,
+        failed: std::collections::VecDeque<PathBuf>,
+    }
+
+    impl Model {
+        fn insert(&mut self, path: PathBuf, image: Option<usize>) {
+            self.errors.remove(&path);
+            let holds = image.is_some();
+            let (queue, other, kept) = if holds {
+                (&mut self.oldest, &mut self.failed, IMAGES_KEPT)
+            } else {
+                (&mut self.failed, &mut self.oldest, FAILURES_KEPT)
+            };
+            match self.images.get_mut(&path) {
+                Some(held) => {
+                    let moved = held.is_some() != holds;
+                    *held = image;
+                    if moved {
+                        other.retain(|other| other != &path);
+                        queue.push_back(path);
+                    }
+                }
+                None => {
+                    queue.push_back(path.clone());
+                    self.images.insert(path, image);
+                }
+            }
+            while queue.len() > kept {
+                if let Some(path) = queue.pop_front() {
+                    self.images.remove(&path);
+                    self.errors.remove(&path);
+                }
+            }
+        }
+
+        fn insert_error(&mut self, path: PathBuf, error: String) {
+            self.insert(path.clone(), None);
+            self.errors.insert(path, error);
+        }
+
+        fn retain(&mut self, keep: impl Fn(&Path, bool) -> bool) {
+            self.images
+                .retain(|path, image| keep(path, image.is_some()));
+            self.oldest
+                .retain(|path| matches!(self.images.get(path), Some(Some(_))));
+            self.failed
+                .retain(|path| matches!(self.images.get(path), Some(None)));
+            let images = &self.images;
+            self.errors
+                .retain(|path, _| images.get(path).is_some_and(Option::is_none));
+        }
+
+        fn clear(&mut self) {
+            self.images.clear();
+            self.errors.clear();
+            self.oldest.clear();
+            self.failed.clear();
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            self.0 = value;
+            value
+        }
+
+        fn below(&mut self, limit: usize) -> usize {
+            (self.next() % limit as u64) as usize
+        }
+    }
+
+    fn keep_residue(path: &Path, residue: usize) -> bool {
+        let byte = path
+            .as_os_str()
+            .as_encoded_bytes()
+            .last()
+            .copied()
+            .unwrap_or(0);
+        usize::from(byte) % 7 != residue
+    }
+
+    fn check_bounds(thumbs: &Thumbs, model: &Model) {
+        let live_images = model
+            .images
+            .values()
+            .filter(|image| image.is_some())
+            .count();
+        let live_failed = model.images.len() - live_images;
+        assert_eq!(thumbs.live_images, live_images);
+        assert_eq!(thumbs.live_failed, live_failed);
+        assert!(live_images <= IMAGES_KEPT);
+        assert!(live_failed <= FAILURES_KEPT);
+        assert_eq!(thumbs.stamps.len(), model.images.len());
+        assert!(thumbs.oldest.len() <= IMAGES_KEPT * 2);
+        assert!(thumbs.failed.len() <= FAILURES_KEPT * 2);
+    }
+
+    fn check_exact(thumbs: &Thumbs, model: &Model, image_ids: &[rune::ImageId]) {
+        check_bounds(thumbs, model);
+        assert_eq!(thumbs.images.len(), model.images.len());
+        assert_eq!(thumbs.errors.len(), model.errors.len());
+        for (path, expected) in &model.images {
+            let held = thumbs
+                .images
+                .get(path)
+                .unwrap_or_else(|| panic!("missing {}", path.display()));
+            match expected {
+                Some(index) => {
+                    assert_eq!(held.as_ref().map(rune::Image::id), Some(image_ids[*index]))
+                }
+                None => assert!(held.is_none()),
+            }
+        }
+        for (path, error) in &model.errors {
+            assert_eq!(thumbs.error(path), Some(error.as_str()));
+        }
+        let oldest_live: Vec<&PathBuf> = thumbs
+            .oldest
+            .iter()
+            .filter(|(seq, path)| thumbs.stamps.get(path) == Some(seq))
+            .map(|(_, path)| path)
+            .collect();
+        assert_eq!(oldest_live, model.oldest.iter().collect::<Vec<_>>());
+        let failed_live: Vec<&PathBuf> = thumbs
+            .failed
+            .iter()
+            .filter(|(seq, path)| thumbs.stamps.get(path) == Some(seq))
+            .map(|(_, path)| path)
+            .collect();
+        assert_eq!(failed_live, model.failed.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pathological_flip_flopping_keeps_queues_bounded() {
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let image = cache.rgba(1, 1, vec![7, 8, 9, 255]);
+        let mut thumbs = Thumbs::default();
+        let hot: Vec<PathBuf> = (0..8)
+            .map(|index| PathBuf::from(format!("/tmp/tally-thumbs-hot-{index}")))
+            .collect();
+        for round in 0..40_000 {
+            let path = hot[(round / 2) % hot.len()].clone();
+            if round % 2 == 0 {
+                thumbs.insert(path, None);
+            } else {
+                thumbs.insert(path, Some(image.clone()));
+            }
+        }
+        assert!(thumbs.oldest.len() <= IMAGES_KEPT * 2);
+        assert!(thumbs.failed.len() <= FAILURES_KEPT * 2);
+        assert_eq!(thumbs.live_images, 8);
+        assert_eq!(thumbs.live_failed, 0);
+        assert_eq!(thumbs.images.len(), 8);
+        assert_eq!(thumbs.stamps.len(), 8);
+    }
+
+    #[test]
+    fn randomized_operations_match_reference_and_respect_caps() {
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let images: Vec<rune::Image> = (0..12)
+            .map(|index| cache.rgba(1, 1, vec![index * 17, index * 9, index * 5, 255]))
+            .collect();
+        let image_ids: Vec<rune::ImageId> = images.iter().map(rune::Image::id).collect();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut thumbs = Thumbs::default();
+        let mut model = Model::default();
+        for round in 0..3_000 {
+            let path = PathBuf::from(format!("/tmp/tally-thumbs-hot-{}", rng.below(96)));
+            match rng.below(14) {
+                0..=4 => {
+                    let index = rng.below(images.len());
+                    thumbs.insert(path.clone(), Some(images[index].clone()));
+                    model.insert(path, Some(index));
+                }
+                5..=8 => {
+                    thumbs.insert(path.clone(), None);
+                    model.insert(path, None);
+                }
+                9..=10 => {
+                    let error = format!("error-{round}");
+                    thumbs.insert_error(path.clone(), error.clone());
+                    model.insert_error(path, error);
+                }
+                11..=12 => {
+                    let residue = rng.below(7);
+                    thumbs.retain(|entry, _| keep_residue(entry, residue));
+                    model.retain(|entry, _| keep_residue(entry, residue));
+                }
+                _ => {
+                    thumbs.clear();
+                    model.clear();
+                }
+            }
+            check_bounds(&thumbs, &model);
+            check_exact(&thumbs, &model, &image_ids);
+        }
+        let mut thumbs = Thumbs::default();
+        let mut model = Model::default();
+        for index in 0..8_100 {
+            let path = PathBuf::from(format!("/tmp/tally-thumbs-big-{index}"));
+            let error = format!("big-error-{index}");
+            thumbs.insert_error(path.clone(), error.clone());
+            model.insert_error(path, error);
+        }
+        for index in 0..900 {
+            let path = PathBuf::from(format!("/tmp/tally-thumbs-big-img-{index}"));
+            let image = index % images.len();
+            thumbs.insert(path.clone(), Some(images[image].clone()));
+            model.insert(path, Some(image));
+        }
+        check_exact(&thumbs, &model, &image_ids);
+        for round in 0..2_000 {
+            let index = rng.below(10_000);
+            let path = PathBuf::from(format!("/tmp/tally-thumbs-big-{index}"));
+            match rng.below(14) {
+                0..=4 => {
+                    let image = rng.below(images.len());
+                    thumbs.insert(path.clone(), Some(images[image].clone()));
+                    model.insert(path, Some(image));
+                }
+                5..=8 => {
+                    let error = format!("error-{round}");
+                    thumbs.insert_error(path.clone(), error.clone());
+                    model.insert_error(path, error);
+                }
+                9..=10 => {
+                    thumbs.insert(path.clone(), None);
+                    model.insert(path, None);
+                }
+                11..=12 => {
+                    let residue = rng.below(7);
+                    thumbs.retain(|entry, _| keep_residue(entry, residue));
+                    model.retain(|entry, _| keep_residue(entry, residue));
+                }
+                _ => {
+                    let image = rng.below(images.len());
+                    thumbs.insert(path.clone(), Some(images[image].clone()));
+                    model.insert(path, Some(image));
+                }
+            }
+            check_bounds(&thumbs, &model);
+            if round % 25 == 0 || round == 1_999 {
+                check_exact(&thumbs, &model, &image_ids);
+            }
+        }
     }
 }
