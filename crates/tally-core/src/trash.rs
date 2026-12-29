@@ -754,24 +754,12 @@ pub(crate) fn restore_paths(items: &[TrashItem]) -> Result<Vec<PathBuf>> {
     for item in items {
         plans.push(plan_restore(&item.trashed_path, item.volume_device)?);
     }
-    let mut moved: Vec<(PathBuf, PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut moved: Vec<(DeleteTarget, PathBuf, Vec<PathBuf>)> = Vec::new();
     for plan in &plans {
         match commit_restore(plan) {
             Ok((target, created)) => moved.push((target, plan.trashed.clone(), created)),
             Err(e) => {
-                let mut stuck = Vec::new();
-                for (target, trashed, created) in moved.iter().rev() {
-                    match crate::safe_fs::rename_new(target, trashed) {
-                        Ok(()) => {
-                            for folder in created.iter().rev() {
-                                let _ = fs::remove_dir(folder);
-                            }
-                        }
-                        Err(error) => {
-                            stuck.push(format!("{}: {error}", target.display()));
-                        }
-                    }
-                }
+                let stuck = rollback_restore(&moved);
                 if stuck.is_empty() {
                     return Err(e);
                 }
@@ -782,7 +770,28 @@ pub(crate) fn restore_paths(items: &[TrashItem]) -> Result<Vec<PathBuf>> {
     for plan in &plans {
         let _ = fs::remove_file(&plan.info_path);
     }
-    Ok(moved.into_iter().map(|(target, _, _)| target).collect())
+    Ok(moved
+        .into_iter()
+        .map(|(target, _, _)| target.path)
+        .collect())
+}
+
+fn rollback_restore(moved: &[(DeleteTarget, PathBuf, Vec<PathBuf>)]) -> Vec<String> {
+    let mut stuck = Vec::new();
+    for (target, trashed, created) in moved.iter().rev() {
+        let result = target
+            .verify()
+            .and_then(|()| Ok(rename_new(&target.path, trashed)?));
+        match result {
+            Ok(()) => {
+                for folder in created.iter().rev() {
+                    let _ = fs::remove_dir(folder);
+                }
+            }
+            Err(error) => stuck.push(format!("{}: {error}", target.path.display())),
+        }
+    }
+    stuck
 }
 
 pub fn restore_items(items: &[TrashItem], ctx: &OpContext) -> OpReport {
@@ -1038,17 +1047,21 @@ fn plan_restore(trashed: &Path, volume_device: Option<u64>) -> Result<RestorePla
     })
 }
 
-fn commit_restore(plan: &RestorePlan) -> Result<(PathBuf, Vec<PathBuf>)> {
+fn commit_restore(plan: &RestorePlan) -> Result<(DeleteTarget, Vec<PathBuf>)> {
+    let mut item = DeleteTarget::local(plan.trashed.clone())?;
     let mut created = Vec::new();
     match move_restored(
         &plan.trashed,
         &plan.target,
         Some(plan.device),
-        None,
+        Some(&item),
         &|_| Ok(()),
         &mut created,
     ) {
-        Ok(target) => Ok((target, created)),
+        Ok(target) => {
+            item.path = target;
+            Ok((item, created))
+        }
         Err(error) => {
             for folder in created.iter().rev() {
                 let _ = fs::remove_dir(folder);
@@ -2198,6 +2211,37 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_rollback_keeps_replacements_at_both_ends_and_reports_the_stuck_paths() {
+        let (dir, root, _) = fixture();
+        let mut moved = Vec::new();
+        for name in ["ok", "occupied", "replaced"] {
+            let original = dir.path().join(name);
+            fs::write(&original, name).unwrap();
+            let item = trash_one_at(&original, &root).unwrap();
+            let plan = plan_restore(&item.trashed_path, item.volume_device).unwrap();
+            let (target, created) = commit_restore(&plan).unwrap();
+            moved.push((target, item.trashed_path, created));
+        }
+        fs::write(&moved[1].1, "new in trash").unwrap();
+        fs::rename(&moved[2].0.path, dir.path().join("saved")).unwrap();
+        fs::write(&moved[2].0.path, "new outside").unwrap();
+        let stuck = rollback_restore(&moved);
+        assert_eq!(stuck.len(), 2);
+        for (target, _, _) in &moved[1..] {
+            assert!(
+                stuck
+                    .iter()
+                    .any(|line| line.starts_with(target.path.to_str().unwrap()))
+            );
+        }
+        assert_eq!(fs::read(&moved[0].1).unwrap(), b"ok");
+        assert_eq!(fs::read(&moved[1].1).unwrap(), b"new in trash");
+        assert_eq!(fs::read(&moved[1].0.path).unwrap(), b"occupied");
+        assert_eq!(fs::read(&moved[2].0.path).unwrap(), b"new outside");
+        assert!(!moved[2].1.exists());
+    }
+
+    #[test]
     fn a_failed_bulk_restore_returns_moved_items_to_the_trash() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -3342,7 +3386,7 @@ mod tests {
         fs::write(&replaced, "two").unwrap();
         add_info(&root, "missing");
         add_info(&root, "replaced");
-        let targets = vec![
+        let targets = [
             DeleteTarget::local(missing.clone()).unwrap(),
             DeleteTarget::local(replaced.clone()).unwrap(),
         ];
