@@ -25,6 +25,10 @@ all: build
 build:
 	cargo build --release --locked -p tally
 
+.PHONY: fast
+fast:
+	cargo build --profile fast --locked -p tally
+
 dev:
 	cargo build --locked --profile test --workspace --bin tally
 

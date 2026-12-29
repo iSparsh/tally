@@ -119,3 +119,10 @@ strip = "symbols"
 
 [profile.release.package.gio]
 debug-assertions = true
+
+[profile.fast]
+inherits = "release"
+codegen-units = 16
+incremental = true
+lto = "off"
+strip = "none"
