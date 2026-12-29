@@ -296,12 +296,22 @@ fn write(
     } else {
         zip::CompressionMethod::Deflated
     };
+    let level = match compression {
+        Compression::Fast => Some(1),
+        Compression::Balanced => Some(6),
+        Compression::Maximum => Some(9),
+        Compression::None => None,
+    };
+    let mut options = zip::write::SimpleFileOptions::default()
+        .compression_method(method)
+        .large_file(true);
+    if let Some(level) = level {
+        options = options.compression_level(Some(level));
+    }
     let mut packer = Packer {
         output,
         part,
-        options: zip::write::SimpleFileOptions::default()
-            .compression_method(method)
-            .large_file(true),
+        options,
         saved: (Instant::now(), 0),
         meter,
         journal: ctx.journal.as_ref(),
@@ -625,6 +635,13 @@ fn add_to_zip(
     zip.start_file(&name, options.unix_permissions(item.meta.mode() & 0o777))?;
     let file = open(&item.source)?;
     let mut body = Metered::new(file, item.meta.len(), &item.source, meter);
-    io::copy(&mut body, zip)?;
+    let mut buffer = vec![0u8; BODY_CHUNK];
+    loop {
+        let read = body.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        zip.write_all(&buffer[..read])?;
+    }
     Ok(())
 }
