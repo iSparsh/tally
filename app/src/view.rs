@@ -500,6 +500,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     }
     crate::tabs::split_drop(s, k, &mut layer);
     crate::tabs::pane_ghost(s, k, &mut layer);
+    crate::preview::overlay(s, k, &mut layer);
     crate::operations_ui::overlay(s, k, &mut layer);
     crate::dialogs::view(s, cx, &mut layer);
     if let Some(palette) = &s.palette {

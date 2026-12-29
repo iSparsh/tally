@@ -21,7 +21,9 @@ use crate::drag_card::{self, CardStyle};
 use crate::marquee;
 use crate::row_key::RowKey;
 use crate::selection::Selection;
-use crate::state::{DropSite, InlineEdit, InlineKind, Pane, Row, SpringTarget, Ui, stray};
+use crate::state::{
+    DropSite, InlineEdit, InlineKind, InlineSpot, Pane, Row, SpringTarget, Ui, stray,
+};
 
 const NEED_WIDTH: f32 = 420.0;
 const ROW_HEIGHT_COMPACT: f32 = 28.0;
@@ -901,7 +903,7 @@ fn list_row(
         .child(entry_visual(s, pane, entry, k, config, icon_size, false));
     let item = match renaming(s, pane_id, &path) {
         Some(inline) => item.grow(1.0).child(
-            inline_input(inline, k, height - ROW_INPUT_INSET * 2.0)
+            inline_input(inline, k, height - ROW_INPUT_INSET * 2.0, false)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
@@ -972,12 +974,15 @@ fn list_row(
 
 fn renaming<'a>(s: &'a Ui, pane_id: u64, path: &Path) -> Option<&'a InlineEdit> {
     s.inline_edit.as_ref().filter(|inline| {
-        inline.pane == pane_id && matches!(&inline.kind, InlineKind::Rename(p) if p == path)
+        inline.pane == pane_id
+            && inline.spot == InlineSpot::List
+            && matches!(&inline.kind, InlineKind::Rename(p) if p == path)
     })
 }
 
-fn inline_input(inline: &InlineEdit, k: &Kit, height: f32) -> El {
+pub fn inline_input(inline: &InlineEdit, k: &Kit, height: f32, invalid: bool) -> El {
     TextInput::new(&inline.edit)
+        .invalid(invalid)
         .width(None)
         .label("Name")
         .height(height)
@@ -1028,7 +1033,7 @@ fn draft_row(s: &Ui, inline: &InlineEdit, k: &Kit, icon_size: f32, height: f32) 
         .gap(ROW_GAP)
         .items_center()
         .child(entry_icon(s, &draft_entry(inline), icon_size, false))
-        .child(inline_input(inline, k, height - ROW_INPUT_INSET * 2.0).grow(1.0))
+        .child(inline_input(inline, k, height - ROW_INPUT_INSET * 2.0, false).grow(1.0))
 }
 
 fn draft_tile(s: &Ui, inline: &InlineEdit, k: &Kit, icon_size: f32, layout: GridLayout) -> El {
@@ -1045,7 +1050,7 @@ fn draft_tile(s: &Ui, inline: &InlineEdit, k: &Kit, icon_size: f32, layout: Grid
                 icon_size,
                 true,
             )))
-            .child(inline_input(inline, k, TILE_INPUT_HEIGHT)),
+            .child(inline_input(inline, k, TILE_INPUT_HEIGHT, false)),
     )
 }
 
@@ -1306,7 +1311,7 @@ fn grid_tile(
         tally_core::config::FilenameTruncation::End => label,
     };
     tile = match renaming(s, pane_id, &path) {
-        Some(inline) => tile.child(inline_input(inline, k, TILE_INPUT_HEIGHT)),
+        Some(inline) => tile.child(inline_input(inline, k, TILE_INPUT_HEIGHT, false)),
         None => tile.child(label),
     };
     let mut captions = Vec::new();
@@ -2036,7 +2041,7 @@ fn miller_row(
     let item = match renaming(s, pane_id, &path) {
         Some(inline) => item
             .grow(1.0)
-            .child(inline_input(inline, k, height - ROW_INPUT_INSET * 2.0).grow(1.0)),
+            .child(inline_input(inline, k, height - ROW_INPUT_INSET * 2.0, false).grow(1.0)),
         None => item.child(
             text(entry.name.clone())
                 .font(k.ty.ui_compact)

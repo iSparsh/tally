@@ -2374,8 +2374,8 @@ fn inline_confirm_sequence(cx: &mut PropCx<'_>, dark: bool, kind: InlineKind, na
         && !trimmed.contains('\0')
         && trimmed.len() <= 255;
     press(&mut app, Key::Enter, Mods::default());
-    let refused =
-        !trimmed.is_empty() && !valid || target_exists && !matches!(kind, InlineKind::Rename);
+    let refused = !trimmed.is_empty() && !valid
+        || target_exists && !(matches!(kind, InlineKind::Rename) && trimmed == "a.txt");
     if refused {
         app.tick(FRAMES[1]);
         let kept = app.rt.state.inline_edit.as_ref();

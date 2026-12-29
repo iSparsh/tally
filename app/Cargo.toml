@@ -37,7 +37,7 @@ regex.workspace = true
 walkdir.workspace = true
 png = "0.18"
 globset = "0.4"
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
 rune = { workspace = true, features = ["headless"] }

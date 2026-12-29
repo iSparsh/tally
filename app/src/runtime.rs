@@ -110,6 +110,7 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         });
         changed = true;
     }
+    changed |= crate::preview::settle(s);
     let (surfaced, offer_wake) = crate::nearby::surface_queued_dialogs(s);
     if surfaced {
         changed = true;

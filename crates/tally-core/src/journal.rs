@@ -52,6 +52,8 @@ pub enum Kind {
     Delete,
     Create,
     Rename,
+    Chmod,
+    Chown,
     History,
     Undo,
     Redo,

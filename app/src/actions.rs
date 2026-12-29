@@ -7,7 +7,7 @@ use tally_core::archive::{self, ArchiveFormat, Compression};
 use tally_core::config::{ActivationMode, Config, TypingMode, ViewMode, Views};
 use tally_core::entry::{GroupKey, LinkState, SortKey};
 use tally_core::location::{ArchiveLocation, Location};
-use tally_core::operations::ConflictChoice;
+use tally_core::operations::{self, ConflictChoice};
 use tally_core::search::SearchOptions;
 use tally_core::task::Retry;
 
@@ -39,8 +39,8 @@ const TRASH_FIXED: &[&str] = &[
 ];
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename", "move-to"];
 use crate::state::{
-    Dialog, FocusArea, Glance, InlineEdit, InlineKind, PendingArchive, RenameProblem, Renamed,
-    SavePlan, SpringTarget, Ui, plan_save,
+    AccessEdit, AccessField, Dialog, FocusArea, Glance, InlineEdit, InlineKind, InlineSpot,
+    PendingArchive, RenameProblem, Renamed, SavePlan, SpringTarget, Ui, plan_save,
 };
 
 pub fn selected_paths(ui: &Ui) -> Vec<PathBuf> {
@@ -490,7 +490,7 @@ pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: Po
     });
 }
 
-fn name_problem(ui: &Ui, inline: &InlineEdit) -> Option<String> {
+pub fn name_problem(ui: &Ui, inline: &InlineEdit) -> Option<String> {
     let name = inline.edit.text.trim();
     if let InlineKind::Rename(target) = &inline.kind
         && target
@@ -506,9 +506,11 @@ fn name_problem(ui: &Ui, inline: &InlineEdit) -> Option<String> {
         return Some(problem.to_string());
     }
     let pane = ui.find_pane(inline.pane)?;
-    let parent = pane.location.native_path()?;
-    let taken = !matches!(inline.kind, InlineKind::Rename(_))
-        && pane.entries.position(&parent.join(name)).is_some();
+    let wanted = match &inline.kind {
+        InlineKind::Rename(path) => path.with_file_name(name),
+        InlineKind::NewFolder | InlineKind::NewFile => pane.location.native_path()?.join(name),
+    };
+    let taken = pane.entries.position(&wanted).is_some();
     taken.then(|| format!("“{name}” already exists here"))
 }
 
@@ -660,6 +662,10 @@ pub fn start_rename(ui: &mut Ui) {
         });
         return;
     }
+    rename_at(ui, &entry, InlineSpot::List);
+}
+
+pub fn rename_at(ui: &mut Ui, entry: &tally_core::Entry, spot: InlineSpot) {
     let name = entry.name.clone();
     let mut edit = crate::state::stem_selected(name.into(), entry.is_dir_like());
     edit.focused = true;
@@ -667,8 +673,56 @@ pub fn start_rename(ui: &mut Ui) {
     ui.inline_edit = Some(InlineEdit {
         pane,
         kind: InlineKind::Rename(entry.path()),
+        spot,
         edit,
     });
+}
+
+pub fn close_access(ui: &mut Ui) {
+    ui.access_edit = None;
+}
+
+pub fn commit_permissions(ui: &mut Ui) {
+    let Some(edit) = ui.access_edit.take() else {
+        return;
+    };
+    let AccessEdit {
+        field: AccessField::Permissions,
+        target,
+        seen,
+        mode,
+    } = edit
+    else {
+        return;
+    };
+    if seen != mode {
+        submit_access(ui, Operation::Chmod { target, seen, mode });
+    }
+}
+
+pub fn choose_owner(ui: &mut Ui, id: u32) {
+    let Some(edit) = ui.access_edit.take() else {
+        return;
+    };
+    let (owner, group) = match edit.field {
+        AccessField::Permissions => return,
+        AccessField::Owner => (Some(id), None),
+        AccessField::Group => (None, Some(id)),
+    };
+    submit_access(
+        ui,
+        Operation::Chown {
+            target: edit.target,
+            owner,
+            group,
+        },
+    );
+}
+
+fn submit_access(ui: &mut Ui, operation: Operation) {
+    let label = kind_label(operation.kind());
+    let id = ui.services.submit_operation(ui.id, operation);
+    track_job(ui, id, label);
 }
 
 fn start_new_item(ui: &mut Ui, kind: InlineKind, unsupported: &str) {
@@ -683,7 +737,12 @@ fn start_new_item(ui: &mut Ui, kind: InlineKind, unsupported: &str) {
     let mut edit = TextEdit::new("");
     edit.focused = true;
     let pane = ui.pane().id;
-    ui.inline_edit = Some(InlineEdit { pane, kind, edit });
+    ui.inline_edit = Some(InlineEdit {
+        pane,
+        kind,
+        spot: InlineSpot::List,
+        edit,
+    });
 }
 
 pub fn new_folder(ui: &mut Ui) {
@@ -1442,6 +1501,8 @@ pub fn kind_label(kind: tally_core::journal::Kind) -> &'static str {
         Kind::Delete => "Delete",
         Kind::Rename => "Rename",
         Kind::Restore => "Restore",
+        Kind::Chmod => operations::SET_PERMISSIONS,
+        Kind::Chown => operations::SET_OWNER,
         Kind::Create => "New item",
         Kind::History | Kind::Undo => "Undo",
         Kind::Redo => "Redo",

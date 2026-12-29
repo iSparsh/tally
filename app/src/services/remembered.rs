@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 const LIMIT: usize = 1024;
 
 pub static WRITABLE: Remembered<bool> = Remembered::new(operations::can_write_into, 2);
+pub static CHANGEABLE: Remembered<bool> = Remembered::new(tally_core::mounts::takes_changes, 2);
 pub static FREE_SPACE: Remembered<Option<u64>> =
     Remembered::new(|path| tally_core::mounts::capacity(path).1, 2);
 pub static DEVICE: Remembered<Option<u64>> = Remembered::new(device_of, 5);

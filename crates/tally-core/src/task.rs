@@ -124,6 +124,16 @@ pub enum Task {
         #[serde(skip)]
         password: Option<String>,
     },
+    Chmod {
+        target: DeleteTarget,
+        seen: u32,
+        mode: u32,
+    },
+    Chown {
+        target: DeleteTarget,
+        owner: Option<u32>,
+        group: Option<u32>,
+    },
     History {
         action: HistoryAction,
         direction: HistoryDirection,
@@ -144,6 +154,8 @@ impl Task {
             Self::Rename { .. } | Self::BatchRename { .. } => Kind::Rename,
             Self::Compress { .. } => Kind::Compress,
             Self::Extract { .. } => Kind::Extract,
+            Self::Chmod { .. } => Kind::Chmod,
+            Self::Chown { .. } => Kind::Chown,
             Self::History { direction, .. } => match direction {
                 HistoryDirection::Undo => Kind::Undo,
                 HistoryDirection::Redo => Kind::Redo,
@@ -168,6 +180,7 @@ impl Task {
             Self::BatchRename { pairs } => pairs.iter().map(|(from, _)| from.clone()).collect(),
             Self::Compress { sources, .. } => sources.clone(),
             Self::Extract { archive, .. } => vec![archive.clone()],
+            Self::Chmod { target, .. } | Self::Chown { target, .. } => vec![target.path.clone()],
             Self::History { .. } => Vec::new(),
         }
     }
@@ -364,6 +377,16 @@ impl Task {
                 }
             }
             .unwrap_or_else(|error| archive::stopped_report(&error, archive, &dest)),
+            Self::Chmod { target, seen, mode } => {
+                operations::set_permissions(&target, seen, mode, ctx)
+                    .unwrap_or_else(failed(operations::SET_PERMISSIONS, target.path))
+            }
+            Self::Chown {
+                target,
+                owner,
+                group,
+            } => operations::set_owner(&target, owner, group, ctx)
+                .unwrap_or_else(failed(operations::SET_OWNER, target.path)),
             Self::History { action, direction } => match direction {
                 HistoryDirection::Undo => action.reverse_with(ctx),
                 HistoryDirection::Redo => action.forward(ctx),
@@ -387,7 +410,7 @@ impl Task {
             return None;
         }
         match self {
-            Self::History { .. } => None,
+            Self::History { .. } | Self::Chmod { .. } | Self::Chown { .. } => None,
             Self::Copy { .. } | Self::Move { .. } => Some("Replacing files"),
             Self::Delete { .. } => Some("Deleting"),
             Self::Compress { .. } => Some("Compressing"),
@@ -397,6 +420,10 @@ impl Task {
     }
 
     pub fn undoable(&self, report: &OpReport) -> Option<HistoryAction> {
+        let changed = || {
+            let change = report.access.first()?;
+            (change.before != change.after).then(|| change.clone())
+        };
         let made = || report.created.first().filter(|path| !is_remote(path));
         match self {
             Self::Copy { .. } => (!report.copied.is_empty()).then(|| HistoryAction::Copy {
@@ -458,6 +485,8 @@ impl Task {
             Self::Extract { .. } => (!report.receipts.is_empty()).then(|| HistoryAction::Restore {
                 items: report.receipts.iter().map(trash::made_item).collect(),
             }),
+            Self::Chmod { .. } => changed().map(|change| HistoryAction::Chmod { change }),
+            Self::Chown { .. } => changed().map(|change| HistoryAction::Chown { change }),
             Self::Delete { .. } | Self::Compress { .. } | Self::History { .. } => None,
         }
     }

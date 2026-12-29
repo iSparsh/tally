@@ -172,6 +172,9 @@ fn route(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.menus.display_open || s.menus.main_open {
         return false;
     }
+    if s.access_edit.is_some() {
+        return crate::preview::access_key(s, ev, tx);
+    }
     if s.operations_open && matches!(&ev.key, Key::Escape) {
         s.operations_open = false;
         s.focus = FocusArea::View;

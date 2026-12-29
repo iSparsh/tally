@@ -1,6 +1,8 @@
+mod access;
 pub(crate) mod draft;
 mod flush;
 mod target;
+pub use access::{Access, AccessChange, SET_OWNER, SET_PERMISSIONS, set_owner, set_permissions};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read, Seek};
@@ -761,6 +763,8 @@ pub struct OpReport {
     pub trashed: Vec<TrashItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub restored: Vec<trash::Restored>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub access: Vec<AccessChange>,
     #[serde(skip_serializing_if = "blank")]
     pub bytes: u64,
     #[serde(skip_serializing_if = "blank")]
@@ -796,6 +800,7 @@ impl OpReport {
         self.receipts.extend(part.receipts);
         self.trashed.extend(part.trashed);
         self.restored.extend(part.restored);
+        self.access.extend(part.access);
     }
 
     pub(crate) fn one() -> Self {
@@ -2929,6 +2934,12 @@ pub enum HistoryAction {
         links: Vec<(PathBuf, PathBuf)>,
         hard: bool,
     },
+    Chmod {
+        change: AccessChange,
+    },
+    Chown {
+        change: AccessChange,
+    },
 }
 
 impl Emptied {
@@ -3204,6 +3215,8 @@ impl HistoryAction {
             HistoryAction::CreateDir { .. } => "Create Folder",
             HistoryAction::CreateFile { .. } => "Create File",
             HistoryAction::Link { .. } => "Create Link",
+            HistoryAction::Chmod { .. } => SET_PERMISSIONS,
+            HistoryAction::Chown { .. } => SET_OWNER,
         }
     }
 
@@ -3398,6 +3411,8 @@ impl HistoryAction {
                 }
                 Ok(report)
             }
+            HistoryAction::Chmod { change } => Ok(change.replay_mode(false, ctx)),
+            HistoryAction::Chown { change } => Ok(change.replay_owner(false, ctx)),
         }
     }
 
@@ -3514,6 +3529,8 @@ impl HistoryAction {
                     Ok(fs::remove_file(link)?)
                 }))
             }
+            HistoryAction::Chmod { change } => Ok(change.replay_mode(true, ctx)),
+            HistoryAction::Chown { change } => Ok(change.replay_owner(true, ctx)),
         }
     }
 }

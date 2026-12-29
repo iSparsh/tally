@@ -8,7 +8,7 @@ use rune_kit::{
 };
 use tally_core::entry::format_size;
 use tally_core::journal::{Kind, Unfinished};
-use tally_core::operations::{Conflict, OpReport};
+use tally_core::operations::{Conflict, OpReport, SET_OWNER, SET_PERMISSIONS};
 
 use crate::actions;
 use crate::diagnostics::shown_name;
@@ -416,6 +416,14 @@ fn job_title(job: &JobView, phase: JobPhase) -> String {
         "Rename" | "Batch Rename" => {
             format!("{} {subject}", tense("Renaming", "Renamed", "Rename"))
         }
+        SET_PERMISSIONS => format!(
+            "{} permissions of {subject}",
+            tense("Changing", "Changed", "Change")
+        ),
+        SET_OWNER => format!(
+            "{} ownership of {subject}",
+            tense("Changing", "Changed", "Change")
+        ),
         "Move to Trash" | "Trash" => {
             format!("{} {subject} to Trash", tense("Moving", "Moved", "Move"))
         }

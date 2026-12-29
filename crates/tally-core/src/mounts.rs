@@ -903,6 +903,10 @@ pub fn is_local(path: &Path) -> bool {
         .is_ok_and(|table| table.holding(&canonical).is_some_and(MountRecord::is_local))
 }
 
+pub fn takes_changes(folder: &Path) -> bool {
+    is_local(folder) && !read_only_mount(folder)
+}
+
 pub(crate) fn takes_windows_names_only(folder: &Path) -> bool {
     let (Ok(folder), Ok(table)) = (folder.canonicalize(), MountTable::read()) else {
         return false;

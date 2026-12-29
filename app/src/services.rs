@@ -14,7 +14,7 @@ mod session;
 pub(crate) use jobs::Record;
 pub use jobs::{OpControl, Question};
 pub use listings::{ListRequest, Reply, resolve};
-pub use remembered::{DEVICE, FREE_SPACE, IS_FOLDER, WRITABLE};
+pub use remembered::{CHANGEABLE, DEVICE, FREE_SPACE, IS_FOLDER, WRITABLE};
 pub use removal::Removal;
 
 use busy::Busy;
@@ -2464,6 +2464,7 @@ impl Services {
                     tally_core::mounts::Volumes::follow(|snapshot| {
                         *services.desktop.write() = snapshot;
                         WRITABLE.expire();
+                        CHANGEABLE.expire();
                         FREE_SPACE.expire();
                         DEVICE.expire();
                         IS_FOLDER.expire();

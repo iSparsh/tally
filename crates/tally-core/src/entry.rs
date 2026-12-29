@@ -52,8 +52,16 @@ static UNREAD: Details = Details {
     error: None,
 };
 
+pub const ROOT: u32 = 0;
 const FOLDER_MIME: &str = "inode/directory";
 const UNCOUNTED: u64 = u64::MAX;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rights {
+    pub permissions: bool,
+    pub owner: bool,
+    pub group: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Measured {
@@ -524,6 +532,23 @@ impl Entry {
         self.size_or_folder().unwrap_or(0)
     }
 
+    pub fn rights(&self, euid: u32) -> Rights {
+        let fixed = !self.has_details()
+            || self.error.is_some()
+            || self.kind == EntryKind::Symlink
+            || self.archive_index().is_some()
+            || !self.path().is_absolute();
+        if fixed {
+            return Rights::default();
+        }
+        let holds = euid == ROOT || self.uid == euid;
+        Rights {
+            permissions: holds,
+            owner: euid == ROOT,
+            group: holds,
+        }
+    }
+
     pub fn permissions(&self) -> String {
         mode_string(self.mode, self.kind)
     }
@@ -707,12 +732,39 @@ pub fn group_name(gid: u32) -> String {
     passwd_field(gid, 1).unwrap_or_else(|| gid.to_string())
 }
 
+pub fn all_users() -> Vec<(u32, String)> {
+    by_name(named_ids(0).iter().map(|(id, name)| (*id, name.clone())))
+}
+
+pub fn joinable_groups(euid: u32) -> Vec<(u32, String)> {
+    if euid == ROOT {
+        return by_name(named_ids(1).iter().map(|(id, name)| (*id, name.clone())));
+    }
+    let mut mine: Vec<u32> = rustix::process::getgroups()
+        .unwrap_or_default()
+        .into_iter()
+        .chain([rustix::process::getegid()])
+        .map(rustix::process::Gid::as_raw)
+        .collect();
+    mine.sort_unstable();
+    mine.dedup();
+    by_name(mine.into_iter().map(|gid| (gid, group_name(gid))))
+}
+
+fn by_name(ids: impl Iterator<Item = (u32, String)>) -> Vec<(u32, String)> {
+    let mut ids: Vec<_> = ids.collect();
+    ids.sort_by(|(a, first), (b, second)| natural_cmp(first, second).then(a.cmp(b)));
+    ids
+}
+
 fn passwd_field(id: u32, field: usize) -> Option<String> {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
+    named_ids(field).get(&id).cloned()
+}
+
+fn named_ids(field: usize) -> &'static HashMap<u32, String> {
     static USERS: OnceLock<HashMap<u32, String>> = OnceLock::new();
     static GROUPS: OnceLock<HashMap<u32, String>> = OnceLock::new();
-    let map = if field == 0 {
+    if field == 0 {
         USERS.get_or_init(|| {
             let mut map = HashMap::new();
             if let Ok(data) = std::fs::read_to_string("/etc/passwd") {
@@ -744,8 +796,7 @@ fn passwd_field(id: u32, field: usize) -> Option<String> {
             }
             map
         })
-    };
-    map.get(&id).cloned()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
