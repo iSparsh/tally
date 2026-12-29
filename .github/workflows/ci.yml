@@ -3,6 +3,10 @@ name: CI
 on:
   pull_request:
     paths: &code
+      - ".cargo/**"
+      - "clippy.toml"
+      - "rustfmt.toml"
+      - ".rustfmt.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -15,7 +19,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -31,45 +35,24 @@ env:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Install toolchain
         run: rustup toolchain install
-      - &native-dependencies
-        name: Install native dependencies
+      - run: cargo fmt --all --check
+      - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libglib2.0-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev liblzma-dev bubblewrap
+          sudo apt-get install -y --no-install-recommends pkg-config libglib2.0-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev liblzma-dev bubblewrap \
+            libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           pkg-config --print-errors --exists 'glib-2.0 >= 2.76' 'gio-2.0 >= 2.76'
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-tally
-          cache-on-failure: true
+          prefix-key: v2-tally
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo fmt --all --check
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
-
-  test:
-    if: github.event_name != 'pull_request'
-    needs: check
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install toolchain
-        run: rustup toolchain install
-      - *native-dependencies
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-tally
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install media playback
-        run: sudo apt-get install -y --no-install-recommends libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good
       - run: cargo test --workspace --locked --no-fail-fast
