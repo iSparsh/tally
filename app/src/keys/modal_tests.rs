@@ -1066,3 +1066,43 @@ fn location_and_search_dismiss_cleanly_in_every_order() {
         },
     );
 }
+
+#[test]
+fn accessible_cursor_and_selection_survive_sorting_and_refresh() {
+    crate::isolated_test::run(
+        "keys::modal_tests::accessible_cursor_and_selection_survive_sorting_and_refresh",
+        || {
+            for view in [ViewMode::List, ViewMode::Grid, ViewMode::Miller] {
+                let mut f = Fixture::new(&[]);
+                for n in 0..180 {
+                    std::fs::write(f.path(&format!("note-{n:03}")), "x").unwrap();
+                }
+                f.set(|s| {
+                    crate::actions::set_view(s, view);
+                    crate::actions::refresh(s);
+                });
+                until(&mut f, |s| s.pane().entries.len() == 180);
+                f.press(Key::Home);
+                f.press_with(Key::End, shift());
+                let check = |f: &mut Fixture, step: &str| {
+                    f.rt.settle_all();
+                    f.frame();
+                    let tree = f.rt.accessibility_tree();
+                    let (_, group) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+                    assert_eq!(group.description(), Some("180 selected"), "{view:?} {step}");
+                    assert_eq!(
+                        active_row(f).as_deref(),
+                        Some("note-179"),
+                        "{view:?} {step}"
+                    );
+                };
+                check(&mut f, "end");
+                f.set(|s| crate::actions::sort_by(s, tally_core::entry::SortKey::Name));
+                check(&mut f, "sort");
+                f.set(crate::actions::refresh);
+                until(&mut f, |s| !s.pane().loading);
+                check(&mut f, "refresh");
+            }
+        },
+    );
+}

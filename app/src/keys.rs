@@ -27,6 +27,7 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.ring_before = tx.focus_visible();
     }
     let pane = s.pane().id;
+    let selected = s.pane().selection.len();
     let handled = route(s, ev, tx);
     let open = s.overlay_open();
     if (was_open || pane != s.pane().id) && !open && returns_to_pane(s) {
@@ -36,6 +37,17 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if tx.focused().is_some_and(|key| key != pane) && !tx.focus_within(&pane) {
             tx.focus(pane, tx.focus_visible());
         }
+    }
+    let count = s.pane().selection.len();
+    if handled
+        && !was_open
+        && !open
+        && pane == s.pane().id
+        && count != selected
+        && (count != 1 || selected > 1)
+        && returns_to_pane(s)
+    {
+        tx.announce(format!("{count} selected"), rune::LiveRegion::Polite);
     }
     s.overlay_was_open = open;
     handled
@@ -682,6 +694,7 @@ fn open_cursor(s: &mut Ui, mods: rune::Mods) {
 }
 
 pub fn settle_focus(s: &mut Ui, tx: &mut Tx) -> bool {
+    crate::browser::reveal_reordered_cursor(s, tx);
     if s.field_menu.is_some() {
         return false;
     }

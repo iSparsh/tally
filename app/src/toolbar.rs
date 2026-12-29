@@ -618,7 +618,10 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
     if let Some(error) = &pane.error {
         status.push_str(&format!(
             " · {}",
-            crate::diagnostics::folder_problem(&pane.location, error)
+            crate::diagnostics::sanitize_inline(&crate::diagnostics::folder_problem(
+                &pane.location,
+                error
+            ))
         ));
     }
     let free = pane

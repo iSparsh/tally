@@ -21,6 +21,7 @@ const DISCLOSURE_SIZE: f32 = 12.0;
 const MENU_ICON_SIZE: f32 = 14.0;
 const MENU_MIN_WIDTH: f32 = 220.0;
 const CONTEXT_MENU_MIN_WIDTH: f32 = 232.0;
+const POINT_OFFSET: f32 = 2.0;
 const CONTEXT_MENU_ROOM: f32 = 288.0;
 const MENU_PADDING_COMPACT: f32 = 4.0;
 const MENU_PADDING: f32 = 8.0;
@@ -460,6 +461,10 @@ fn cancel_removal_item(k: &Kit, icons_on: bool, key: std::path::PathBuf) -> Menu
 }
 
 fn roomy_point(point: PointerPress, window: f32) -> PointerPress {
+    let point = PointerPress {
+        x: point.x.min(window - MENU_PADDING - POINT_OFFSET).max(0.0),
+        ..point
+    };
     let right = window - CONTEXT_MENU_ROOM;
     if point.x <= right || point.x >= CONTEXT_MENU_ROOM {
         return point;
@@ -512,7 +517,7 @@ pub fn field_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
     let mut menu = Menu::new("field-menu")
         .label("Text actions")
         .open(true)
-        .at(point.x + 2.0, point.y + 2.0)
+        .at(point.x + POINT_OFFSET, point.y + POINT_OFFSET)
         .padding(menu_padding(s))
         .min_width(CONTEXT_MENU_MIN_WIDTH)
         .inner_border(0.0)
@@ -582,7 +587,7 @@ fn place_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, place: 
     let mut menu = Menu::new("place-menu")
         .label("Folder actions")
         .open(true)
-        .at(point.x + 2.0, point.y + 2.0)
+        .at(point.x + POINT_OFFSET, point.y + POINT_OFFSET)
         .padding(menu_padding(s))
         .min_width(CONTEXT_MENU_MIN_WIDTH)
         .inner_border(0.0)
@@ -646,7 +651,7 @@ fn tailnet_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, targe
     let mut menu = Menu::new("tailnet-menu")
         .label("Device actions")
         .open(true)
-        .at(point.x + 2.0, point.y + 2.0)
+        .at(point.x + POINT_OFFSET, point.y + POINT_OFFSET)
         .padding(menu_padding(s))
         .min_width(CONTEXT_MENU_MIN_WIDTH)
         .inner_border(0.0)
@@ -761,7 +766,7 @@ fn tab_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, tab: usiz
     let mut menu = Menu::new("tab-menu")
         .label("Tab actions")
         .open(true)
-        .at(point.x + 2.0, point.y + 2.0)
+        .at(point.x + POINT_OFFSET, point.y + POINT_OFFSET)
         .padding(menu_padding(s))
         .min_width(CONTEXT_MENU_MIN_WIDTH)
         .inner_border(0.0)
@@ -825,7 +830,7 @@ fn drive_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>, point: PointerPress, drive: 
     let mut menu = Menu::new("drive-menu")
         .label("Drive actions")
         .open(true)
-        .at(point.x + 2.0, point.y + 2.0)
+        .at(point.x + POINT_OFFSET, point.y + POINT_OFFSET)
         .padding(menu_padding(s))
         .min_width(CONTEXT_MENU_MIN_WIDTH)
         .inner_border(0.0)
@@ -1009,7 +1014,7 @@ pub fn context_menu(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
             "Folder actions"
         })
         .open(true)
-        .at(point.x + 2.0, point.y + 2.0)
+        .at(point.x + POINT_OFFSET, point.y + POINT_OFFSET)
         .padding(menu_padding(s))
         .min_width(CONTEXT_MENU_MIN_WIDTH)
         .inner_border(0.0)
@@ -1824,24 +1829,28 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_opened_mid_window_shows_every_row_and_never_leaves_the_window() {
+    fn context_menus_fit_the_window_and_scroll_to_the_last_item() {
         let tmp = tempfile::tempdir().unwrap();
-        for (height, whole) in [(1000.0, true), (700.0, true), (320.0, false)] {
+        for (width, height, x, y, whole) in [
+            (1280., 1000., 700., 500., true),
+            (1280., 700., 700., 350., true),
+            (480., 320., 1., 1., false),
+            (480., 320., 479., 319., false),
+            (480., 320., 479., 1., false),
+            (480., 320., 1., 319., false),
+        ] {
             let mut ui = Ui::new(Some(Location::local(tmp.path().to_path_buf())), None);
-            ui.window_size = [1280.0, height];
+            ui.window_size = [width, height];
             ui.last_frame_size = ui.window_size;
             ui.context_menu = Some(ContextMenuState {
                 tailnet: None,
-                point: PointerPress {
-                    x: 700.0,
-                    y: height / 2.0,
-                },
+                point: PointerPress { x, y },
                 target: None,
                 drive: None,
                 place: None,
                 tab: None,
             });
-            let mut rt = Runtime::new(ui, crate::view::view, (1280.0, height), Env::new(true, 1.0));
+            let mut rt = Runtime::new(ui, crate::view::view, (width, height), Env::new(true, 1.0));
             rt.frame(0.0);
             rt.frame(0.1);
             let elements = rt.elements();
@@ -1849,7 +1858,8 @@ mod tests {
                 .iter()
                 .find(|e| e.role == "menu" && e.path.contains("context-menu"))
                 .expect("menu");
-            let [_, top, _, tall] = menu.rect;
+            let [left, top, wide, tall] = menu.rect;
+            assert!(left >= 0.0 && left + wide <= width, "{:?}", menu.rect);
             assert!(
                 top >= 0.0 && top + tall <= height,
                 "{height}: {:?}",
@@ -1861,6 +1871,27 @@ mod tests {
                 .expect("last row");
             let [_, y, _, h] = last.rect;
             assert_eq!(y + h <= top + tall, whole, "{height}: {:?}", last.rect);
+            if !whole {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::End,
+                    mods: Default::default(),
+                });
+                rt.frame(0.1);
+                rt.settle_all();
+                rt.frame(0.1);
+                let after = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.path == last.path)
+                    .unwrap();
+                let [_, y, _, h] = after.rect;
+                assert!(
+                    y >= top && y + h <= top + tall,
+                    "{:?} {:?}",
+                    menu.rect,
+                    after.rect
+                );
+            }
         }
     }
 }

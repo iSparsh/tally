@@ -712,6 +712,36 @@ fn cursor_index(pane: &Pane) -> Option<usize> {
     pane.entries.position(pane.cursor.as_ref()?)
 }
 
+pub fn reveal_reordered_cursor(s: &mut Ui, tx: &mut Tx) {
+    let pane = s.pane();
+    let position = cursor_index(pane)
+        .and_then(|i| Some((pane.id, pane.entries.keys()[i], pane.shown.row_of(i)?)));
+    let previous = std::mem::replace(&mut s.cursor_position, position);
+    let (Some((id, key, row)), Some((old_id, old_key, old_row))) = (position, previous) else {
+        return;
+    };
+    if id != old_id
+        || key != old_key
+        || row == old_row
+        || s.marquee.as_ref().is_some_and(|drag| drag.active_in(id))
+    {
+        return;
+    }
+    let pane = s.pane();
+    let Some((scroll, mut item)) = cursor_layout_keys(pane) else {
+        return;
+    };
+    if pane.layout() == ViewMode::Grid {
+        let columns = pane.grid_columns.load(Ordering::Relaxed).max(1);
+        let rows = GridRows::new(pane, columns);
+        let Some(key) = rows.holding(row).and_then(|i| grid_row_key(pane, &rows, i)) else {
+            return;
+        };
+        item = format!("{}-grid-rows/{}", pane.scroll_key_for(), key.as_str());
+    }
+    tx.scroll_into_view_in(scroll, item);
+}
+
 pub fn cursor_layout_keys(pane: &Pane) -> Option<(String, String)> {
     let cursor = pane.cursor.as_ref()?;
     let row = RowKey::entry(pane.entries.keys()[pane.entries.position(cursor)?]);
