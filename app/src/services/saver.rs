@@ -52,11 +52,18 @@ impl Services {
         self.update_config_silent(f);
         self.save_config();
         let now = self.config.read().clone();
+        self.apply_search_rules(&now);
         if before.thumbnails != now.thumbnails
             || before.views != now.views
             || before.appearance != now.appearance
         {
             self.wake();
+        }
+    }
+
+    fn apply_search_rules(&self, config: &Config) {
+        if let Some(engine) = self.search_engine.get() {
+            engine.set_rules(SearchRules::from_config(&config.search));
         }
     }
 
@@ -204,9 +211,11 @@ impl Services {
         }
         let mut config = self.config.write();
         if self.saver.unsaved.load(Ordering::Acquire) == 0 {
-            *config = Arc::new(loaded.config);
+            let now = Arc::new(loaded.config);
+            *config = now.clone();
             *self.saver.seen.lock() = current;
             drop(config);
+            self.apply_search_rules(&now);
             self.wake();
         }
     }

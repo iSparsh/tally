@@ -22,7 +22,6 @@ rune.workspace = true
 rune-kit.workspace = true
 rune-theme-opencode.workspace = true
 tally-core.workspace = true
-fff-search.workspace = true
 rune-fs-watch.workspace = true
 anyhow.workspace = true
 gio.workspace = true

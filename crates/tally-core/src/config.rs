@@ -19,6 +19,19 @@ pub const MILLER_ICON_COMPACT: f32 = 16.0;
 pub const MILLER_ICON_COMFORTABLE: f32 = 24.0;
 pub const INTERFACE_SCALES: [f32; 8] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 pub const INTERFACE_SCALE_LIMITS: (f32, f32) = (0.5, 3.0);
+pub const DEFAULT_EXCLUDED_FOLDERS: &[&str] = &[
+    "node_modules",
+    "__pycache__",
+    "target",
+    "venv",
+    "dist",
+    "build",
+    "vendor",
+    "CMakeFiles",
+    "Pods",
+    "DerivedData",
+    "lost+found",
+];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +43,7 @@ pub struct Config {
     pub columns: Columns,
     pub thumbnails: Thumbnails,
     pub chooser: Chooser,
+    pub search: SearchConfig,
     pub keybinds: BTreeMap<String, Vec<String>>,
     pub advanced: Advanced,
 }
@@ -44,8 +58,29 @@ impl Default for Config {
             columns: Columns::default(),
             thumbnails: Thumbnails::default(),
             chooser: Chooser::default(),
+            search: SearchConfig::default(),
             keybinds: BTreeMap::new(),
             advanced: Advanced::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    pub respect_gitignore: bool,
+    pub use_default_excludes: bool,
+    pub exclude: Vec<String>,
+    pub allow_defaults: Vec<String>,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            respect_gitignore: false,
+            use_default_excludes: true,
+            exclude: Vec::new(),
+            allow_defaults: Vec::new(),
         }
     }
 }

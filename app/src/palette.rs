@@ -649,17 +649,26 @@ fn name_match(name: &str, query: &str) -> u8 {
 
 pub fn sort_files(files: &mut [FileEntry], query: &str, near: Option<&Path>) {
     let query = query.trim().trim_end_matches('/').to_lowercase();
+    let structured = query.contains('/')
+        || query.contains(' ')
+        || query.contains(':')
+        || query.contains('*')
+        || query.contains('!');
     let wanted = query.rsplit('/').next().unwrap_or_default();
     let home = Location::home();
     let home = home.native_path();
     files.sort_by(|a, b| {
+        if structured {
+            return b
+                .score()
+                .cmp(&a.score())
+                .then_with(|| tally_core::entry::natural_cmp(&a.name, &b.name))
+                .then_with(|| a.path().cmp(&b.path()));
+        }
         let grade = name_match(&a.name, wanted);
         grade
             .cmp(&name_match(&b.name, wanted))
-            .then_with(|| match grade {
-                LOOSE_MATCH => b.score().cmp(&a.score()),
-                _ => std::cmp::Ordering::Equal,
-            })
+            .then_with(|| b.score().cmp(&a.score()))
             .then_with(|| proximity(&a.path(), near, home).cmp(&proximity(&b.path(), near, home)))
             .then_with(|| {
                 a.path()
@@ -670,6 +679,39 @@ pub fn sort_files(files: &mut [FileEntry], query: &str, near: Option<&Path>) {
             .then_with(|| tally_core::entry::natural_cmp(&a.name, &b.name))
             .then_with(|| a.path().cmp(&b.path()))
     });
+}
+
+pub fn merge_files(s: &mut Ui, entries: Vec<FileEntry>, near: Option<&Path>) {
+    let commands_len = s
+        .palette
+        .as_ref()
+        .map_or(0, |p| matches(s, &p.edit.text, p.mode).len());
+    let Some(palette) = s.palette.as_mut() else {
+        return;
+    };
+    let pinned_path = (palette.selected > 0 && palette.selected >= commands_len)
+        .then(|| {
+            palette
+                .files
+                .get(palette.selected - commands_len)
+                .map(FileEntry::path)
+        })
+        .flatten();
+    for entry in entries {
+        let path = entry.path();
+        if let Some(existing) = palette.files.iter_mut().find(|item| item.path() == path) {
+            existing.set_score(entry.score());
+        } else {
+            palette.files.push(entry);
+        }
+    }
+    sort_files(&mut palette.files, &palette.searched, near);
+    palette.files.truncate(STREAM_LIMIT);
+    if let Some(path) = pinned_path
+        && let Some(pos) = palette.files.iter().position(|item| item.path() == path)
+    {
+        palette.selected = commands_len + pos;
+    }
 }
 
 fn scope_label(scope: PaletteSearch) -> &'static str {
@@ -755,7 +797,7 @@ fn restart_files(s: &mut Ui) {
             _ => Vec::new(),
         },
         priority: near.into_iter().collect(),
-        respect_ignore: true,
+        rules: tally_core::search::SearchRules::from_config(&s.services.config().search),
     };
     s.services
         .start_palette_search(window, generation, root, query, opts);
@@ -836,6 +878,14 @@ fn files(palette: &PaletteState) -> Vec<FileEntry> {
 }
 
 fn run_file(s: &mut Ui, tx: &mut Tx, path: PathBuf) {
+    let query = s
+        .palette
+        .as_ref()
+        .map(|p| p.searched.clone())
+        .unwrap_or_default();
+    if !query.is_empty() {
+        s.services.track_choice(&query, &path);
+    }
     close(s, tx);
     actions::go_to_entry(s, &path);
 }

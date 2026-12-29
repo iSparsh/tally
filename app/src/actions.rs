@@ -1791,7 +1791,7 @@ pub fn run_search(ui: &mut Ui) {
                 max_depth: 0,
                 skip: Vec::new(),
                 priority: Vec::new(),
-                respect_ignore: true,
+                rules: tally_core::search::SearchRules::from_config(&config.search),
             },
             filter,
         },
@@ -3205,6 +3205,12 @@ pub const COMMANDS: &[Command] = &[
         shortcut: "Ctrl+F",
     },
     Command {
+        id: "rebuild-search-index",
+        label: "Rebuild Search Index",
+        category: "Navigation",
+        shortcut: "",
+    },
+    Command {
         id: "edit-location",
         label: "Edit Location",
         category: "Navigation",
@@ -3591,6 +3597,16 @@ pub fn run_command(ui: &mut Ui, id: &str) {
             ui.search_open = true;
             ui.search_edit.focused = true;
             ui.focus = FocusArea::Search;
+        }
+        "rebuild-search-index" => {
+            let root = ui
+                .pane()
+                .location
+                .native_path()
+                .map(Path::to_path_buf)
+                .or_else(|| Location::home().native_path().map(Path::to_path_buf));
+            ui.services.rebuild_search_index(root);
+            toast(ui, "Rebuilding search index", None);
         }
         "edit-location" => {
             ui.location_edit = Some(TextEdit::new(ui.pane().location.display_path()));
