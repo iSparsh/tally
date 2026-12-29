@@ -2537,6 +2537,15 @@ impl Ui {
     }
 
     pub fn start_pane_listing(&mut self, pane_id: u64, config: &Config) {
+        self.refresh_pane_listing(pane_id, config, None);
+    }
+
+    pub fn refresh_pane_listing(
+        &mut self,
+        pane_id: u64,
+        config: &Config,
+        changed: Option<Vec<std::ffi::OsString>>,
+    ) {
         let saved = if config.views.remember_folder_views {
             let uri = self
                 .find_pane(pane_id)
@@ -2565,7 +2574,7 @@ impl Ui {
         {
             pane.sort = config.sort();
         }
-        self.request_listing(pane_id, config);
+        self.request_listing_with(pane_id, config, changed);
     }
 
     fn chooser_filter(&self) -> Option<Arc<ChooserFilter>> {
@@ -2573,6 +2582,15 @@ impl Ui {
     }
 
     fn request_listing(&mut self, pane_id: u64, config: &Config) {
+        self.request_listing_with(pane_id, config, None);
+    }
+
+    fn request_listing_with(
+        &mut self,
+        pane_id: u64,
+        config: &Config,
+        changed: Option<Vec<std::ffi::OsString>>,
+    ) {
         let (window, filter) = (self.id, self.chooser_filter());
         let Some(pane) = self.find_pane_mut(pane_id) else {
             return;
@@ -2585,6 +2603,20 @@ impl Ui {
             pane.visited = Some(pane.location.clone());
             pane.visit += 1;
         }
+        let patch = changed
+            .filter(|names| {
+                !moved
+                    && matches!(pane.location, Location::Local(_))
+                    && pane.search.is_none()
+                    && !pane.entries.is_empty()
+                    && pane.entries.detailed()
+                    && pane.entries.typed()
+                    && names.len() <= tally_core::listing::INCREMENTAL_LIMIT
+            })
+            .map(|names| crate::services::listings::ListingPatch {
+                base: pane.entries.clone(),
+                names,
+            });
         let request = ListRequest {
             window,
             pane: pane_id,
@@ -2594,6 +2626,7 @@ impl Ui {
             filter,
             how: pane.how(),
             whole: !pane.entries.is_empty(),
+            patch,
         };
         if moved {
             self.services.leave(pane_id);
@@ -2640,6 +2673,7 @@ impl Ui {
                 ranked: false,
             },
             whole: false,
+            patch: None,
         });
     }
 

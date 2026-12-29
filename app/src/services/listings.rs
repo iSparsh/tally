@@ -1,5 +1,6 @@
 use super::*;
 use crossbeam_channel::Receiver;
+use std::ffi::OsString;
 use tally_core::arrange::{Arrange, Arrangement};
 use tally_core::listing::{Entries, Listing, Names};
 
@@ -7,6 +8,11 @@ const FIRST_ROWS: usize = 64;
 const FIRST_BUDGET: Duration = Duration::from_millis(8);
 const WHOLE_BELOW: usize = 1024;
 const WANTED_LIMIT: usize = 4096;
+
+pub struct ListingPatch {
+    pub base: Arc<Entries>,
+    pub names: Vec<OsString>,
+}
 
 pub struct ListRequest {
     pub window: u64,
@@ -17,6 +23,7 @@ pub struct ListRequest {
     pub filter: Option<Arc<crate::state::ChooserFilter>>,
     pub how: Arrange,
     pub whole: bool,
+    pub patch: Option<ListingPatch>,
 }
 
 #[derive(Debug, Default)]
@@ -216,25 +223,37 @@ impl Services {
             Ok(lease) => lease,
             Err(error) => return self.fail_listing(request, cancel, error, false),
         };
-        let names = {
-            let _origin = Origin::note(&request.location, request.window);
-            self.read_names(request, cancel)
-        };
-        let names = match names {
-            Ok(names) => names,
-            Err(Some(error)) => {
-                let missing = !location_exists(&request.location);
-                return self.fail_listing(request, cancel, error, missing);
+        let patched = match (&request.location, &request.patch) {
+            (Location::Local(path), Some(patch)) => {
+                patch
+                    .base
+                    .patch(path, &patch.names, &request.opts, |entry| {
+                        request
+                            .filter
+                            .as_ref()
+                            .is_none_or(|filter| filter.allows(entry))
+                    })
             }
-            Err(None) => return,
+            _ => None,
+        };
+        let (entries, folder) = if let Some(entries) = patched {
+            (entries, None)
+        } else {
+            let _origin = Origin::note(&request.location, request.window);
+            match self.read_names(request, cancel) {
+                Ok(names) => (Arc::new(Entries::from(names.entries)), names.folder),
+                Err(Some(error)) => {
+                    let missing = !location_exists(&request.location);
+                    return self.fail_listing(request, cancel, error, missing);
+                }
+                Err(None) => return,
+            }
         };
         if let Location::Local(path) = &request.location {
             WRITABLE.learn(path);
             FREE_SPACE.learn(path);
             DEVICE.learn(path);
         }
-        let folder = names.folder;
-        let entries = Arc::new(Entries::from(names.entries));
         if cancel.load(Ordering::Acquire) {
             return;
         }
@@ -245,7 +264,9 @@ impl Services {
             error: None,
         };
         if request.whole || !request.how.ready(&entries) {
-            entries.fill(folder.as_ref(), &crossbeam_channel::never(), cancel, || ());
+            if !entries.detailed() || !entries.typed() {
+                entries.fill(folder.as_ref(), &crossbeam_channel::never(), cancel, || ());
+            }
             entries.total();
             if !self.superseded(request, cancel) {
                 let reply = Reply {
@@ -342,6 +363,7 @@ mod tests {
                 ranked: false,
             },
             whole: false,
+            patch: None,
         });
         let deadline = Instant::now() + WAIT;
         while Instant::now() < deadline {
@@ -375,5 +397,63 @@ mod tests {
             .map(|&i| listing.entries[i].size)
             .collect();
         assert_eq!(sizes, (0..FILES as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn listing_patch_updates_and_falls_back_above_limit() {
+        const WINDOW: u64 = u64::MAX - 1;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"alpha").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"beta").unwrap();
+        let location = Location::local(dir.path());
+        let base = tally_core::listing::list(&location, Default::default()).entries;
+        base.index();
+        let services = Services::global();
+        services.attach(WINDOW, Arc::new(|| {}));
+
+        let send = |generation: u64, names: Vec<OsString>| {
+            services.start_listing(ListRequest {
+                window: WINDOW,
+                pane: WINDOW,
+                generation,
+                location: location.clone(),
+                opts: Default::default(),
+                filter: None,
+                how: Arrange {
+                    filter: None,
+                    sort: Sort::default(),
+                    group: GroupKey::None,
+                    ranked: false,
+                },
+                whole: true,
+                patch: Some(ListingPatch {
+                    base: base.clone(),
+                    names,
+                }),
+            });
+            let deadline = Instant::now() + WAIT;
+            while Instant::now() < deadline {
+                for event in services.drain(WINDOW) {
+                    if let Event::Listed { listing, .. } = event {
+                        return listing;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("no listing arrived");
+        };
+
+        std::fs::write(dir.path().join("c.txt"), b"gamma").unwrap();
+        let patched = send(1, vec![OsString::from("c.txt")]);
+        assert!(patched.entries.find(&dir.path().join("c.txt")).is_some());
+        assert_eq!(patched.entries.len(), 3);
+
+        std::fs::write(dir.path().join("d.txt"), b"delta").unwrap();
+        let overflow: Vec<OsString> = (0..=tally_core::listing::INCREMENTAL_LIMIT)
+            .map(|i| OsString::from(format!("missing-{i}.txt")))
+            .collect();
+        let full = send(2, overflow);
+        assert!(full.entries.find(&dir.path().join("d.txt")).is_some());
+        assert_eq!(full.entries.len(), 4);
     }
 }

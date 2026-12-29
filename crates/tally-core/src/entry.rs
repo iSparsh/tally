@@ -382,6 +382,19 @@ impl Entry {
         entry
     }
 
+    pub(crate) fn listed_with_details(
+        folder: Arc<OsStr>,
+        leaf: &OsStr,
+        kind: EntryKind,
+        details: Details,
+        follow_links: bool,
+    ) -> Entry {
+        let mut entry = Self::listed(folder, leaf, kind, follow_links);
+        entry.details = OnceLock::from(details);
+        entry.mime();
+        entry
+    }
+
     pub fn from_path(path: impl Into<PathBuf>, follow_links: bool) -> Entry {
         let path = path.into();
         let mut entry = Self::unlisted(path.clone());
@@ -595,7 +608,7 @@ impl Details {
         }
     }
 
-    fn at(folder: &impl AsFd, name: &OsStr) -> std::io::Result<Details> {
+    pub(crate) fn at(folder: &impl AsFd, name: &OsStr) -> std::io::Result<Details> {
         use rustix::fs::{AtFlags, StatxFlags, StatxTimestamp};
         let stat = rustix::fs::statx(
             folder,
