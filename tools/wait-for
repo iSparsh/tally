@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -eu
+
+timeout_seconds=${WAIT_TIMEOUT:-10}
+interval=${WAIT_INTERVAL:-0.025}
+
+if (( $# == 0 )) || [[ ! $timeout_seconds =~ [1-9] || ! $interval =~ [1-9] ]]; then
+    exit 2
+fi
+
+status=0
+timeout --kill-after=1s "${timeout_seconds}s" bash -c '
+    interval=$1
+    shift
+    until "$@"; do
+        status=$?
+        if (( status != 1 )); then
+            exit "$status"
+        fi
+        sleep "$interval" || exit 2
+    done
+' wait-for "$interval" "$@" || status=$?
+if (( status == 124 )); then
+    printf 'Timed out after %s seconds waiting for %s\n' "$timeout_seconds" "$1" >&2
+fi
+exit "$status"
