@@ -1390,19 +1390,29 @@ pub fn path_suggestions(input: &str) -> (Vec<String>, Option<String>) {
         return (Vec::new(), None);
     };
     let prefix_lower = prefix.to_lowercase();
-    let mut named: Vec<PathBuf> = read
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.to_lowercase().starts_with(&prefix_lower)
-                && (!name.starts_with('.') || prefix.starts_with('.'))
-        })
-        .map(|entry| entry.path())
-        .collect();
+    let mut named: Vec<PathBuf> = Vec::new();
+    for entry in read.flatten() {
+        let is_dir = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => true,
+            Ok(kind) if kind.is_symlink() => entry.path().is_dir(),
+            Ok(_) => false,
+            Err(_) => entry.path().is_dir(),
+        };
+        if !is_dir {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.to_lowercase().starts_with(&prefix_lower)
+            || (name.starts_with('.') && !prefix.starts_with('.'))
+        {
+            continue;
+        }
+        named.push(entry.path());
+    }
     named.sort();
     let out: Vec<String> = named
         .into_iter()
-        .filter(|path| path.is_dir())
         .take(SUGGESTION_LIMIT)
         .map(|path| format!("{}/", path.display()))
         .collect();
@@ -1434,3 +1444,5 @@ mod action_tests;
 mod listing_tear;
 #[cfg(test)]
 mod search_tests;
+#[cfg(test)]
+mod suggestion_tests;

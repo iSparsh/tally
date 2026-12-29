@@ -964,18 +964,29 @@ impl Pane {
     }
 
     pub fn keep_for_search(&mut self, moved: &[(PathBuf, PathBuf)]) -> Kept {
-        let now = |path: &Path| {
-            moved
-                .iter()
-                .find_map(|(from, to)| {
-                    let rest = path.strip_prefix(from).ok()?;
-                    Some(if rest.as_os_str().is_empty() {
-                        to.clone()
-                    } else {
-                        to.join(rest)
-                    })
-                })
-                .unwrap_or_else(|| path.to_path_buf())
+        let mut index: HashMap<&Path, (&Path, usize)> = HashMap::with_capacity(moved.len());
+        for (at, (from, to)) in moved.iter().enumerate() {
+            index.entry(from.as_path()).or_insert((to.as_path(), at));
+        }
+        let target = |path: &Path| {
+            let mut best: Option<(usize, &Path, &Path)> = None;
+            for candidate in path.ancestors() {
+                if let Some(&(to, at)) = index.get(candidate)
+                    && best.is_none_or(|(best_at, _, _)| at < best_at)
+                {
+                    best = Some((at, candidate, to));
+                    if at == 0 {
+                        break;
+                    }
+                }
+            }
+            let (_, from, to) = best?;
+            let rest = path.strip_prefix(from).ok()?;
+            Some(if rest.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(rest)
+            })
         };
         let marked = self.marked();
         let earlier = self
@@ -992,8 +1003,11 @@ impl Pane {
             ),
         };
         Kept {
-            selected: selected.iter().map(|path| now(path)).collect(),
-            cursor: cursor.as_deref().map(now),
+            selected: selected
+                .into_iter()
+                .map(|path| target(&path).unwrap_or(path))
+                .collect(),
+            cursor: cursor.map(|path| target(&path).unwrap_or(path)),
             nearby,
             marked: (0, None),
         }
@@ -3132,10 +3146,15 @@ impl Ui {
             .title_override
             .clone()
             .unwrap_or_else(|| format!("{} - Tally", self.pane().location.title()));
-        let picked = self
+        let picked: Vec<Vec<(u64, &Selection)>> = self
             .tabs
             .iter()
-            .map(|tab| tab.panes.iter().map(|p| p.selection.clone()).collect())
+            .map(|tab| {
+                tab.panes
+                    .iter()
+                    .map(|pane| (pane.selection.revision(), &pane.selection))
+                    .collect()
+            })
             .collect();
         let info = WindowInfo {
             id: self.id,
@@ -3145,7 +3164,7 @@ impl Ui {
             active_pane: self.pane().location.title(),
             focused: self.services.registry.focused() == Some(self.id),
         };
-        if self.services.registry.show(info, picked) {
+        if self.services.registry.show(info, &picked) {
             self.services.windows_changed();
         }
     }
@@ -4117,6 +4136,114 @@ mod tab_tests {
         assert_eq!(closed.len(), 20);
         assert_eq!(closed.first(), Some(&Location::local("/folder-5")));
         assert_eq!(closed.last(), Some(&Location::local("/folder-24")));
+    }
+}
+
+#[cfg(test)]
+mod search_keep_tests {
+    use super::*;
+
+    fn pane(paths: &[&str], cursor: Option<&str>) -> Pane {
+        let mut pane = Pane::new(1, Location::local("/root"), &Config::default());
+        pane.selection = Selection::from_iter(paths.iter().map(PathBuf::from));
+        pane.cursor = cursor.map(PathBuf::from);
+        pane
+    }
+
+    #[test]
+    fn nested_directory_moves_rewrite_each_selected_descendant() {
+        let mut pane = pane(
+            &[
+                "/root/other.txt",
+                "/root/work/project",
+                "/root/work/project/src/main.rs",
+            ],
+            Some("/root/work/project/src/main.rs"),
+        );
+        let moved = vec![
+            (
+                PathBuf::from("/root/work/project"),
+                PathBuf::from("/archive/project"),
+            ),
+            (
+                PathBuf::from("/root/other.txt"),
+                PathBuf::from("/elsewhere/other.txt"),
+            ),
+            (
+                PathBuf::from("/root/work/project/src/main.rs"),
+                PathBuf::from("/wrong/place.rs"),
+            ),
+        ];
+        let kept = pane.keep_for_search(&moved);
+        assert_eq!(kept.selected.len(), 3);
+        assert!(kept.selected.contains(&PathBuf::from("/archive/project")));
+        assert!(
+            kept.selected
+                .contains(&PathBuf::from("/archive/project/src/main.rs"))
+        );
+        assert!(
+            kept.selected
+                .contains(&PathBuf::from("/elsewhere/other.txt"))
+        );
+        assert_eq!(
+            kept.cursor,
+            Some(PathBuf::from("/archive/project/src/main.rs"))
+        );
+    }
+
+    #[test]
+    fn earlier_moves_win_over_later_exact_and_duplicate_moves() {
+        let mut pane = pane(&["/root/work/project/src/main.rs"], None);
+        let parent_first = vec![
+            (
+                PathBuf::from("/root/work/project"),
+                PathBuf::from("/archive/project"),
+            ),
+            (
+                PathBuf::from("/root/work/project/src/main.rs"),
+                PathBuf::from("/wrong/place.rs"),
+            ),
+        ];
+        let kept = pane.keep_for_search(&parent_first);
+        assert_eq!(
+            kept.selected,
+            vec![PathBuf::from("/archive/project/src/main.rs")]
+        );
+        let exact_first = vec![
+            (
+                PathBuf::from("/root/work/project/src/main.rs"),
+                PathBuf::from("/exact/main.rs"),
+            ),
+            (
+                PathBuf::from("/root/work/project"),
+                PathBuf::from("/archive/project"),
+            ),
+        ];
+        let kept = pane.keep_for_search(&exact_first);
+        assert_eq!(kept.selected, vec![PathBuf::from("/exact/main.rs")]);
+        let duplicates = vec![
+            (PathBuf::from("/root/work/project"), PathBuf::from("/first")),
+            (
+                PathBuf::from("/root/work/project"),
+                PathBuf::from("/second"),
+            ),
+        ];
+        let kept = pane.keep_for_search(&duplicates);
+        assert_eq!(kept.selected, vec![PathBuf::from("/first/src/main.rs")]);
+    }
+
+    #[test]
+    fn non_matching_paths_and_prefix_siblings_are_left_unchanged() {
+        let mut pane = pane(&["/root/work/project-copy/file.txt"], None);
+        let moved = vec![(
+            PathBuf::from("/root/work/project"),
+            PathBuf::from("/archive/project"),
+        )];
+        let kept = pane.keep_for_search(&moved);
+        assert_eq!(
+            kept.selected,
+            vec![PathBuf::from("/root/work/project-copy/file.txt")]
+        );
     }
 }
 
