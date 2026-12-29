@@ -194,7 +194,6 @@ impl std::fmt::Debug for Followup {
 pub enum OpEvent {
     Adopted {
         job: Box<JobView>,
-        answer: Option<ConflictChoice>,
     },
     Started {
         items: Vec<PathBuf>,
@@ -2915,6 +2914,9 @@ impl Services {
             let services = services.clone();
             let control = control.clone();
             Arc::new(move |conflict: &Conflict| {
+                if let Some(choice) = control.standing(conflict.is_dir) {
+                    return choice;
+                }
                 let (tx, rx) = unbounded();
                 services.tell(
                     window,
@@ -3372,6 +3374,283 @@ mod tests {
         let control = OpControl::new(1, None, Arc::default());
         control.cancel();
         assert_eq!(control.answer(&receiver), ConflictChoice::Skip);
+    }
+
+    const CROWD: usize = 2000;
+
+    struct Asking {
+        ui: crate::state::Ui,
+        window: u64,
+        waiting: VecDeque<(u64, OpEvent)>,
+        from: PathBuf,
+        to: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Asking {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+            std::fs::create_dir_all(&from).unwrap();
+            std::fs::create_dir_all(&to).unwrap();
+            let ui = crate::state::Ui::new(None, None);
+            Self {
+                window: ui.id,
+                waiting: VecDeque::new(),
+                ui,
+                from,
+                to,
+                _dir: dir,
+            }
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            std::fs::write(self.from.join(name), "new").unwrap();
+            std::fs::write(self.to.join(name), "old").unwrap();
+            self.from.join(name)
+        }
+
+        fn folder(&self, name: &str) -> PathBuf {
+            std::fs::create_dir(self.from.join(name)).unwrap();
+            std::fs::create_dir(self.to.join(name)).unwrap();
+            std::fs::write(self.from.join(name).join("inside"), "new").unwrap();
+            self.from.join(name)
+        }
+
+        fn copy(&self, paths: Vec<PathBuf>) -> u64 {
+            let dest = self.to.clone();
+            self.ui
+                .services
+                .submit_operation(self.window, Operation::Copy { paths, dest })
+        }
+
+        fn next(&mut self) -> (u64, OpEvent) {
+            crate::patience::wait("the job", || {
+                self.waiting
+                    .extend(
+                        self.ui
+                            .services
+                            .drain(self.window)
+                            .into_iter()
+                            .filter_map(|event| match event {
+                                Event::Op { id, event }
+                                    if matches!(
+                                        event,
+                                        OpEvent::Conflict { .. } | OpEvent::Done { .. }
+                                    ) =>
+                                {
+                                    Some((id, event))
+                                }
+                                _ => None,
+                            }),
+                    );
+                !self.waiting.is_empty()
+            });
+            self.waiting.pop_front().unwrap()
+        }
+
+        fn answer(&mut self, question: Question, choice: ConflictChoice, apply_to_all: bool) {
+            self.ui.dialog = Some(crate::state::Dialog::Conflict {
+                conflict: question.1.clone(),
+                apply_to_all,
+            });
+            self.ui.conflicts.push(question);
+            crate::actions::resolve_conflict(&mut self.ui, choice);
+        }
+
+        fn run(
+            &mut self,
+            job: u64,
+            apply_to_all: bool,
+            pick: impl Fn(&Conflict) -> ConflictChoice,
+        ) -> (Vec<bool>, OpReport) {
+            let mut asked = Vec::new();
+            loop {
+                match self.next() {
+                    (id, OpEvent::Conflict { conflict, reply }) => {
+                        assert_eq!(id, job);
+                        asked.push(conflict.is_dir);
+                        let choice = pick(&conflict);
+                        self.answer((id, conflict, reply, false), choice, apply_to_all);
+                    }
+                    (id, OpEvent::Done { report }) if id == job => return (asked, *report),
+                    _ => {}
+                }
+            }
+        }
+
+        fn holds(&self, name: &str) -> String {
+            std::fs::read_to_string(self.to.join(name)).unwrap()
+        }
+    }
+
+    #[test]
+    fn skipping_all_asks_once_for_a_crowd_of_files() {
+        crate::isolated_test::run(
+            "services::tests::skipping_all_asks_once_for_a_crowd_of_files",
+            || {
+                let mut asking = Asking::new();
+                let names: Vec<String> = (0..CROWD).map(|i| format!("{i:05}")).collect();
+                let job = asking.copy(names.iter().map(|name| asking.file(name)).collect());
+                let (asked, report) = asking.run(job, true, |_| ConflictChoice::Skip);
+                assert_eq!(asked, [false]);
+                assert!(report.ok() && report.created.is_empty());
+                assert!(names.iter().all(|name| asking.holds(name) == "old"));
+            },
+        );
+    }
+
+    #[test]
+    fn an_answer_for_all_stays_with_its_kind() {
+        crate::isolated_test::run(
+            "services::tests::an_answer_for_all_stays_with_its_kind",
+            || {
+                for folders_first in [false, true] {
+                    let mut asking = Asking::new();
+                    let files = [asking.file("a"), asking.file("b")];
+                    let folders = [asking.folder("c"), asking.folder("d")];
+                    let paths = if folders_first {
+                        [folders, files].concat()
+                    } else {
+                        [files, folders].concat()
+                    };
+                    let job = asking.copy(paths);
+                    let (asked, report) = asking.run(job, true, |conflict| {
+                        if conflict.is_dir {
+                            ConflictChoice::Merge
+                        } else {
+                            ConflictChoice::Replace
+                        }
+                    });
+                    assert_eq!(asked, [folders_first, !folders_first]);
+                    assert!(report.ok(), "{:?}", report.failed);
+                    for name in ["a", "b", "c/inside", "d/inside"] {
+                        assert_eq!(asking.holds(name), "new");
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn skip_and_keep_both_for_all_cover_files_and_folders() {
+        crate::isolated_test::run(
+            "services::tests::skip_and_keep_both_for_all_cover_files_and_folders",
+            || {
+                for choice in [ConflictChoice::Skip, ConflictChoice::KeepBoth] {
+                    let mut asking = Asking::new();
+                    let paths = vec![asking.file("a"), asking.folder("c"), asking.file("b")];
+                    let job = asking.copy(paths);
+                    let (asked, report) = asking.run(job, true, |_| choice);
+                    assert_eq!(asked.len(), 1);
+                    assert!(report.ok(), "{:?}", report.failed);
+                    assert_eq!(asking.holds("a"), "old");
+                    let kept = if choice == ConflictChoice::KeepBoth {
+                        3
+                    } else {
+                        0
+                    };
+                    assert_eq!(report.created.len(), kept);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn a_single_answer_is_asked_again_and_cancel_still_stops() {
+        crate::isolated_test::run(
+            "services::tests::a_single_answer_is_asked_again_and_cancel_still_stops",
+            || {
+                let mut asking = Asking::new();
+                let names = ["a", "b", "c"];
+                let paths: Vec<_> = names.iter().map(|name| asking.file(name)).collect();
+                let job = asking.copy(paths.clone());
+                let (asked, report) = asking.run(job, false, |_| ConflictChoice::Skip);
+                assert_eq!(asked.len(), names.len());
+                assert!(!report.cancelled);
+
+                let job = asking.copy(paths);
+                let (id, OpEvent::Conflict { .. }) = asking.next() else {
+                    panic!("nothing was asked");
+                };
+                assert_eq!(id, job);
+                asking.ui.services.cancel_operation(job);
+                let (_, OpEvent::Done { report }) = asking.next() else {
+                    panic!("a cancelled job asked again");
+                };
+                assert!(report.cancelled);
+                assert!(names.iter().all(|name| asking.holds(name) == "old"));
+            },
+        );
+    }
+
+    #[test]
+    fn replacing_all_in_one_job_leaves_the_next_job_to_ask() {
+        crate::isolated_test::run(
+            "services::tests::replacing_all_in_one_job_leaves_the_next_job_to_ask",
+            || {
+                let mut asking = Asking::new();
+                let first = asking.copy(vec![asking.file("a"), asking.file("b")]);
+                let second = asking.copy(vec![asking.file("c"), asking.file("d")]);
+                let (asked, _) = asking.run(first, true, |_| ConflictChoice::Replace);
+                assert_eq!(asked.len(), 1);
+                let (asked, _) = asking.run(second, false, |_| ConflictChoice::Skip);
+                assert_eq!(asked.len(), 2);
+                assert_eq!(
+                    (asking.holds("a"), asking.holds("b")),
+                    ("new".into(), "new".into())
+                );
+                assert_eq!(
+                    (asking.holds("c"), asking.holds("d")),
+                    ("old".into(), "old".into())
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn an_answer_for_all_holds_after_the_job_changes_windows() {
+        crate::isolated_test::run(
+            "services::tests::an_answer_for_all_holds_after_the_job_changes_windows",
+            || {
+                let mut asking = Asking::new();
+                let job = asking.copy(vec![asking.file("a"), asking.file("b")]);
+                let (id, OpEvent::Conflict { conflict, reply }) = asking.next() else {
+                    panic!("nothing was asked");
+                };
+                let other = crate::state::Ui::new(None, None);
+                let (from, to) = (asking.window, other.id);
+                asking.ui.services.hand_over(
+                    from,
+                    to,
+                    Vec::new(),
+                    vec![(id, conflict, reply, false)],
+                );
+                asking.window = to;
+                let (asked, report) = asking.run(job, true, |_| ConflictChoice::Replace);
+                assert_eq!(asked.len(), 1);
+                assert!(report.ok(), "{:?}", report.failed);
+                assert_eq!(asking.holds("b"), "new");
+            },
+        );
+    }
+
+    #[test]
+    fn a_standing_answer_gives_way_to_cancel_and_quit() {
+        let control = OpControl::new(1, None, Arc::default());
+        assert_eq!(control.standing(false), None);
+        control.remember(ConflictChoice::Replace);
+        assert_eq!(control.standing(false), Some(ConflictChoice::Replace));
+        assert_eq!(control.standing(true), None);
+        control.cancel();
+        assert_eq!(control.standing(false), Some(ConflictChoice::Skip));
+
+        let control = OpControl::new(1, None, Arc::default());
+        control.remember(ConflictChoice::Merge);
+        assert_eq!(control.standing(false), None);
+        control.suspended.store(true, Ordering::Release);
+        assert_eq!(control.standing(true), Some(ConflictChoice::Skip));
+        assert!(!control.cancel.load(Ordering::Acquire));
     }
 
     #[test]

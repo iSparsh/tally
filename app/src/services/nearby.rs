@@ -366,13 +366,7 @@ impl Services {
             total: items.len(),
             reported: None,
         };
-        self.push_op(
-            &transfer,
-            OpEvent::Adopted {
-                job: Box::new(job),
-                answer: None,
-            },
-        );
+        self.push_op(&transfer, OpEvent::Adopted { job: Box::new(job) });
         self.push_op(&transfer, OpEvent::Started { destination, items });
         (transfer, cancel)
     }

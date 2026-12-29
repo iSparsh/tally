@@ -740,8 +740,7 @@ fn handle_event(
         crate::services::Event::Running(running) => actions::rejoin(s, running),
         crate::services::Event::Unfinished(record) => s.unfinished.push(*record),
         crate::services::Event::Op { id, event } => match event {
-            OpEvent::Adopted { job, answer } => {
-                s.conflict_default = s.conflict_default.or(answer);
+            OpEvent::Adopted { job } => {
                 s.jobs.push(*job);
                 actions::trim_jobs(&mut s.jobs);
             }
@@ -763,21 +762,13 @@ fn handle_event(
                 if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
                     job.heard = None;
                 }
-                if let Some(choice) = s.conflict_default.filter(|choice| match choice {
-                    tally_core::operations::ConflictChoice::Merge => conflict.is_dir,
-                    tally_core::operations::ConflictChoice::Replace => !conflict.is_dir,
-                    _ => true,
-                }) {
-                    let _ = reply.send(choice);
-                } else {
-                    if s.away {
-                        let (title, detail) = crate::operations_ui::question_notice(&conflict);
-                        s.services.call_back(s.id, title, detail);
-                    }
-                    let apply = false;
-                    s.conflicts.push((id, conflict, reply, apply));
-                    s.surface_conflict();
+                if s.away {
+                    let (title, detail) = crate::operations_ui::question_notice(&conflict);
+                    s.services.call_back(s.id, title, detail);
                 }
+                let apply = false;
+                s.conflicts.push((id, conflict, reply, apply));
+                s.surface_conflict();
             }
             OpEvent::Password {
                 archive,
@@ -808,7 +799,6 @@ fn handle_event(
                     s.jobs.retain(|job| job.id != id);
                 }
                 let failed = !report.failed.is_empty() && !asking;
-                s.conflict_default = None;
                 s.drop_questions(id);
                 let mut label = if report.operation.is_empty() {
                     "File operation".to_string()

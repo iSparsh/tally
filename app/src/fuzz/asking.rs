@@ -2016,7 +2016,7 @@ fn conflict_choice_for(label: &str) -> tally_core::operations::ConflictChoice {
     }
 }
 
-fn confirm_queued_conflicts(dir_first: bool, apply: bool, pick: u8) {
+fn confirm_queued_conflicts(dir_first: bool, apply: bool, pick: u8, other_job: u64) {
     use tally_core::operations::ConflictChoice;
     fixture();
     reset_config();
@@ -2048,7 +2048,8 @@ fn confirm_queued_conflicts(dir_first: bool, apply: bool, pick: u8) {
     let shown = first.clone();
     app.rt.update(move |s, _| {
         s.conflicts.push((1, first.clone(), first_tx, false));
-        s.conflicts.push((2, second.clone(), second_tx, false));
+        s.conflicts
+            .push((other_job, second.clone(), second_tx, false));
         s.dialog = Some(Dialog::Conflict {
             conflict: shown,
             apply_to_all: apply,
@@ -2082,7 +2083,7 @@ fn confirm_queued_conflicts(dir_first: bool, apply: bool, pick: u8) {
         "first conflict answer for {label}"
     );
     let all_compatible = matches!(choice, ConflictChoice::Skip | ConflictChoice::KeepBoth);
-    if apply && all_compatible {
+    if apply && all_compatible && other_job == 1 {
         assert_eq!(
             second_answer,
             Some(choice),
@@ -2222,7 +2223,9 @@ fn conflict_dialog_answers_only_the_conflicts_it_means_to() {
             for dir_first in [false, true] {
                 for apply in [false, true] {
                     for pick in 0..3 {
-                        confirm_queued_conflicts(dir_first, apply, pick);
+                        for other_job in [1, 2] {
+                            confirm_queued_conflicts(dir_first, apply, pick, other_job);
+                        }
                     }
                 }
             }
