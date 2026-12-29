@@ -1,4 +1,5 @@
 mod own_home;
+mod selection;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -293,8 +294,7 @@ fn main() {
             }
         }
     }
-    if args.iter().any(|arg| arg == "--list") {
-        println!("handover: test");
+    if !selection::Selection::new().run("handover") {
         return;
     }
     for kind in [Kind::Copy, Kind::Move] {

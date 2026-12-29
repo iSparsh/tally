@@ -69,29 +69,10 @@ pub fn main() {
     if let Ok(role) = std::env::var(ROLE) {
         return play(&role);
     }
-    let list = std::env::args().any(|arg| arg == "--list");
-    let mut args = std::env::args().skip(1);
-    let mut chosen = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--format" | "--color" | "--test-threads" => {
-                args.next();
-            }
-            _ if !arg.starts_with('-') => chosen.push(arg),
-            _ => (),
-        }
-    }
-    let wanted = |scenario: &Scenario| {
-        chosen.is_empty() || chosen.iter().any(|name| *name == format!("{scenario:?}"))
-    };
-    let scenarios = ALL.into_iter().filter(wanted);
-    if list {
-        for scenario in scenarios {
-            println!("{scenario:?}: test");
-        }
-        return;
-    }
-    let cases = scenarios
+    let selection = crate::selection::Selection::new();
+    let cases = ALL
+        .into_iter()
+        .filter(|scenario| selection.run(&format!("{scenario:?}")))
         .flat_map(|scenario| MODES.map(|mode| (scenario, mode)))
         .filter(|(scenario, mode)| *mode == Mode::Usual || scenario.writes_files());
     for case in cases {
