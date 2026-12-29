@@ -3,7 +3,7 @@ pub(crate) use pack::Saved;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
@@ -395,11 +395,9 @@ fn read_zip(file: File) -> Result<Vec<Member>> {
     Ok(out)
 }
 
-fn read_tar(file: File, format: ArchiveFormat) -> Result<Vec<Member>> {
-    let reader = stream_from(file, format, LIST_MAX_BYTES, LIST_MAX_TIME)?;
-    let mut archive = tar::Archive::new(reader);
+fn tar_members<R: Read>(entries: io::Result<tar::Entries<'_, R>>) -> Result<Vec<Member>> {
     let mut out = Vec::new();
-    for (i, entry) in archive.entries()?.enumerate() {
+    for (i, entry) in entries?.enumerate() {
         if i as u64 >= MAX_ENTRIES {
             bail!("the archive has too many files to list");
         }
@@ -423,6 +421,17 @@ fn read_tar(file: File, format: ArchiveFormat) -> Result<Vec<Member>> {
         });
     }
     Ok(out)
+}
+
+fn read_tar(file: File, format: ArchiveFormat) -> Result<Vec<Member>> {
+    if format == ArchiveFormat::Tar {
+        let reader = SeekGuard::new(file, LIST_MAX_BYTES, LIST_MAX_TIME)?;
+        let mut archive = tar::Archive::new(reader);
+        return tar_members(archive.entries_with_seek());
+    }
+    let reader = stream_from(file, format, LIST_MAX_BYTES, LIST_MAX_TIME)?;
+    let mut archive = tar::Archive::new(reader);
+    tar_members(archive.entries())
 }
 
 fn read_seven(path: &Path, password: Option<&str>) -> Result<Vec<Member>> {
@@ -814,6 +823,79 @@ impl<R: Read> Read for Guard<R> {
     }
 }
 
+struct SeekGuard {
+    inner: File,
+    pos: u64,
+    len: u64,
+    limit: u64,
+    deadline: Instant,
+}
+
+impl SeekGuard {
+    fn new(file: File, limit: u64, time: Duration) -> Result<Self> {
+        let len = file.metadata()?.len();
+        let pos = (&file).stream_position()?;
+        Ok(Self {
+            inner: file,
+            pos,
+            len,
+            limit,
+            deadline: Instant::now() + time,
+        })
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if Instant::now() > self.deadline {
+            return Err(io::Error::other("reading the archive took too long"));
+        }
+        Ok(())
+    }
+}
+
+impl Read for SeekGuard {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        if self.pos >= self.limit {
+            return Err(io::Error::other("the archive is too large to read"));
+        }
+        let want = buf
+            .len()
+            .min((self.limit - self.pos).min(usize::MAX as u64) as usize);
+        let n = self.inner.read(&mut buf[..want])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for SeekGuard {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.check()?;
+        let next = match to {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(offset) => self.len.checked_add_signed(offset),
+            SeekFrom::Current(offset) => self.pos.checked_add_signed(offset),
+        };
+        let Some(next) = next else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek position out of bounds",
+            ));
+        };
+        if next > self.limit {
+            return Err(io::Error::other("the archive is too large to read"));
+        }
+        if next > self.len {
+            return Err(io::Error::other("unexpected EOF during skip"));
+        }
+        if next == self.pos {
+            return Ok(next);
+        }
+        self.inner.seek(SeekFrom::Start(next))?;
+        self.pos = next;
+        Ok(next)
+    }
+}
+
 fn open_stream(
     path: &Path,
     format: ArchiveFormat,
@@ -951,7 +1033,7 @@ struct Extractor<'a> {
     report: OpReport,
     written: HashSet<PathBuf>,
     links: Vec<(PathBuf, PathBuf)>,
-    folders: Vec<(PathBuf, u32, Option<SystemTime>)>,
+    folders: HashMap<PathBuf, (u32, Option<SystemTime>)>,
     named: HashMap<PathBuf, PathBuf>,
     at: usize,
     reached: usize,
@@ -990,7 +1072,7 @@ impl<'a> Extractor<'a> {
             },
             written: Default::default(),
             links: Vec::new(),
-            folders: Vec::new(),
+            folders: HashMap::new(),
             named: HashMap::new(),
             at: 0,
             reached: ctx.earlier().reached,
@@ -1062,8 +1144,7 @@ impl<'a> Extractor<'a> {
         let fd = open_relative_dir(&self.dest_fd, relative)?;
         drop(fd);
         if let Some((mode, modified)) = meta {
-            self.folders.retain(|(path, ..)| path != relative);
-            self.folders.push((relative.to_owned(), mode, modified));
+            self.folders.insert(relative.to_owned(), (mode, modified));
         }
         Ok(())
     }
@@ -1313,9 +1394,9 @@ impl<'a> Extractor<'a> {
         }
         if !self.report.suspended {
             use std::os::unix::fs::PermissionsExt;
-            self.folders
-                .sort_by_key(|(relative, ..)| std::cmp::Reverse(relative.components().count()));
-            for (relative, mode, modified) in std::mem::take(&mut self.folders) {
+            let mut folders: Vec<_> = std::mem::take(&mut self.folders).into_iter().collect();
+            folders.sort_by_key(|(relative, ..)| std::cmp::Reverse(relative.components().count()));
+            for (relative, (mode, modified)) in folders {
                 let applied = (|| -> Result<()> {
                     let fd = open_relative_dir(&self.dest_fd, &relative)?;
                     let file = fs::File::from(fd);
@@ -1457,20 +1538,12 @@ fn extract_zip(
     Ok(())
 }
 
-fn extract_tar(
-    catalog: &Catalog,
+fn extract_tar_entries<R: Read>(
+    entries: io::Result<tar::Entries<'_, R>>,
     selected: &HashSet<&str>,
-    limits: &ExtractLimits,
     x: &mut Extractor,
 ) -> Result<()> {
-    let stream = open_stream(
-        &catalog.source,
-        catalog.format,
-        limits.scan_bytes,
-        limits.time,
-    )?;
-    let mut archive = tar::Archive::new(stream);
-    for (i, entry) in archive.entries()?.enumerate() {
+    for (i, entry) in entries?.enumerate() {
         x.passed_to(i);
         if !x.ctx.wait_here() {
             x.halted();
@@ -1533,6 +1606,31 @@ fn extract_tar(
         x.tell(x.dest.join(&relative), 0);
     }
     Ok(())
+}
+
+fn extract_tar(
+    catalog: &Catalog,
+    selected: &HashSet<&str>,
+    limits: &ExtractLimits,
+    x: &mut Extractor,
+) -> Result<()> {
+    if catalog.format == ArchiveFormat::Tar {
+        let reader = SeekGuard::new(
+            crate::safe_fs::open_regular(&catalog.source)?,
+            limits.scan_bytes,
+            limits.time,
+        )?;
+        let mut archive = tar::Archive::new(reader);
+        return extract_tar_entries(archive.entries_with_seek(), selected, x);
+    }
+    let stream = open_stream(
+        &catalog.source,
+        catalog.format,
+        limits.scan_bytes,
+        limits.time,
+    )?;
+    let mut archive = tar::Archive::new(stream);
+    extract_tar_entries(archive.entries(), selected, x)
 }
 
 fn extract_stream(catalog: &Catalog, limits: &ExtractLimits, x: &mut Extractor) -> Result<()> {
@@ -3772,5 +3870,271 @@ mod hostile_tests {
                 .flatten()
                 .all(|e| !e.file_name().to_string_lossy().starts_with(".tally"))
         );
+    }
+
+    #[test]
+    fn duplicate_folders_keep_the_last_mode_and_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = scene("duplicate.tar");
+        let mut builder = tar::Builder::new(Vec::new());
+        for (mode, mtime) in [(0o700, 1_600_000_000), (0o750, 1_600_000_600)] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(mode);
+            header.set_mtime(mtime);
+            header.set_cksum();
+            builder.append_data(&mut header, "d", &[][..]).unwrap();
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "d/note.txt", &b"note"[..])
+            .unwrap();
+        fs::write(&s.archive, builder.into_inner().unwrap()).unwrap();
+        run(&s).unwrap();
+        let meta = fs::metadata(s.dest.join("d")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o750);
+        let expected = system_time_from_unix(1_600_000_600).unwrap();
+        let apart = meta
+            .modified()
+            .unwrap()
+            .duration_since(expected)
+            .unwrap_or_else(|e| e.duration());
+        assert!(apart <= Duration::from_secs(2), "{apart:?}");
+        assert_eq!(fs::read(s.dest.join("d/note.txt")).unwrap(), b"note");
+    }
+
+    #[test]
+    fn nested_read_only_folders_are_restored_deepest_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = scene("deep-dirs.tar");
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut folders = Vec::new();
+        for i in 0..128 {
+            folders.push(format!("d{i:03}"));
+        }
+        let mut deep = String::new();
+        for _ in 0..32 {
+            if !deep.is_empty() {
+                deep.push('/');
+            }
+            deep.push('n');
+            folders.push(deep.clone());
+        }
+        for name in &folders {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o555);
+            header.set_cksum();
+            builder.append_data(&mut header, name, &[][..]).unwrap();
+        }
+        let path = format!("{deep}/note.txt");
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o444);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, &path, &b"deep"[..])
+            .unwrap();
+        fs::write(&s.archive, builder.into_inner().unwrap()).unwrap();
+        run(&s).unwrap();
+        for name in &folders {
+            let path = s.dest.join(name);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o555,
+                "{name}"
+            );
+        }
+        assert_eq!(fs::read(s.dest.join(&path)).unwrap(), b"deep");
+        for name in folders.iter().rev() {
+            let path = s.dest.join(name);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn truncated_and_corrupt_plain_tar_is_rejected() {
+        let s = scene("truncated.tar");
+        Tarball::new().file("a", &vec![7u8; 4096]).write(&s.archive);
+        let whole = fs::read(&s.archive).unwrap();
+        fs::write(&s.archive, &whole[..600]).unwrap();
+        assert!(read_members(File::open(&s.archive).unwrap(), ArchiveFormat::Tar).is_err());
+        assert!(extract(&s.archive, None, &s.dest, None, &OpContext::default()).is_err());
+        fs::write(&s.archive, &whole).unwrap();
+        let catalog = Catalog {
+            source: s.archive.clone(),
+            format: ArchiveFormat::Tar,
+            members: vec![Member {
+                path: "a".into(),
+                is_dir: false,
+                size: 4096,
+                modified: None,
+                encrypted: false,
+                index: 0,
+            }],
+            files: 1,
+            modified: None,
+            compressed_size: whole.len() as u64,
+            encrypted: false,
+        };
+        fs::write(&s.archive, &whole[..600]).unwrap();
+        let error = extract_into(
+            &catalog,
+            None,
+            &s.dest,
+            None,
+            &OpContext::default(),
+            &ExtractLimits::default(),
+        )
+        .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        let _ = fs::remove_dir_all(&s.dest);
+        let mut corrupt = whole.clone();
+        corrupt[0] ^= 0xff;
+        fs::write(&s.archive, corrupt).unwrap();
+        assert!(read_members(File::open(&s.archive).unwrap(), ArchiveFormat::Tar).is_err());
+    }
+
+    #[test]
+    fn plain_tar_listing_stops_at_the_entry_cap() {
+        let s = scene("too-many.tar");
+        let mut header = tar::Header::new_old();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(0);
+        header.set_cksum();
+        let block = header.as_bytes().to_vec();
+        let file = File::create(&s.archive).unwrap();
+        let mut out = std::io::BufWriter::new(file);
+        for _ in 0..=MAX_ENTRIES {
+            out.write_all(&block).unwrap();
+        }
+        out.flush().unwrap();
+        let error = read_members(File::open(&s.archive).unwrap(), ArchiveFormat::Tar).unwrap_err();
+        assert!(error.to_string().contains("too many files"), "{error}");
+    }
+
+    #[test]
+    fn plain_tar_scan_limit_stops_reads_and_skips() {
+        let s = scene("scan-limit.tar");
+        Tarball::new()
+            .file("big", &vec![9u8; 64 * BLOCK])
+            .file("tiny", b"ok")
+            .write(&s.archive);
+        let catalog = catalog(&s.archive).unwrap();
+        let limits = ExtractLimits {
+            scan_bytes: 8 * BLOCK as u64,
+            ..ExtractLimits::default()
+        };
+        let chosen = ["tiny".to_owned()];
+        let error = extract_into(
+            &catalog,
+            Some(&chosen),
+            &s.dest,
+            None,
+            &OpContext::default(),
+            &limits,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("too large to read"), "{error}");
+        let _ = fs::remove_dir_all(&s.dest);
+        let error = extract_into(
+            &catalog,
+            None,
+            &s.dest,
+            None,
+            &OpContext::default(),
+            &limits,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("too large to read"), "{error}");
+        let _ = fs::remove_dir_all(&s.dest);
+    }
+
+    #[test]
+    fn plain_tar_reading_honours_the_deadline() {
+        let s = scene("slow.tar");
+        Tarball::new().file("a", b"a").write(&s.archive);
+        let guard = SeekGuard::new(
+            File::open(&s.archive).unwrap(),
+            u64::MAX,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let mut archive = tar::Archive::new(guard);
+        let mut entries = archive.entries_with_seek().unwrap();
+        match entries.next().unwrap() {
+            Ok(_) => panic!("expected a deadline error"),
+            Err(error) => assert!(error.to_string().contains("took too long"), "{error}"),
+        }
+    }
+
+    #[test]
+    fn zip_compression_levels_change_size_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("text");
+        fs::create_dir(&src).unwrap();
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+            "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+        ];
+        let mut data = Vec::new();
+        let mut state = 0x1234_5678u64;
+        while data.len() < 512 * 1024 {
+            for _ in 0..12 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let word = words[((state >> 33) as usize) % words.len()];
+                data.extend_from_slice(word.as_bytes());
+                data.push(b' ');
+            }
+            data.extend_from_slice(b"\n");
+        }
+        fs::write(src.join("words.txt"), &data).unwrap();
+        let mut sizes = Vec::new();
+        for compression in [
+            Compression::Fast,
+            Compression::Balanced,
+            Compression::Maximum,
+            Compression::None,
+        ] {
+            let out = dir.path().join(format!("out-{compression:?}.zip"));
+            let report = create(
+                std::slice::from_ref(&src),
+                &out,
+                ArchiveFormat::Zip,
+                compression,
+                None,
+                &OpContext::default(),
+            )
+            .unwrap();
+            assert!(report.ok());
+            sizes.push((compression, fs::metadata(&out).unwrap().len()));
+            let dest = dir.path().join(format!("out-{compression:?}"));
+            extract(&out, None, &dest, None, &OpContext::default()).unwrap();
+            assert_eq!(fs::read(dest.join("text/words.txt")).unwrap(), data);
+        }
+        let size = |compression| {
+            sizes
+                .iter()
+                .find(|(kind, _)| *kind == compression)
+                .unwrap()
+                .1
+        };
+        assert!(
+            size(Compression::Maximum) < size(Compression::Fast),
+            "maximum {} fast {}",
+            size(Compression::Maximum),
+            size(Compression::Fast)
+        );
+        assert!(size(Compression::Fast) < size(Compression::None));
+        assert!(size(Compression::Maximum) <= size(Compression::Balanced));
     }
 }
