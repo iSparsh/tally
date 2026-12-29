@@ -48,6 +48,12 @@ pub fn release_name(bus: &DBusConnection, name: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn is_owned(bus: &DBusConnection, name: &str) -> Result<bool> {
+    let daemon = Object::new(bus, DAEMON, DAEMON_PATH, DAEMON);
+    let (owned,): (bool,) = daemon.call("NameHasOwner", &(name,))?;
+    Ok(owned)
+}
+
 pub fn reload(bus: &DBusConnection) -> Result<()> {
     let daemon = Object::new(bus, DAEMON, DAEMON_PATH, DAEMON);
     daemon.call::<()>("ReloadConfig", &())

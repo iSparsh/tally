@@ -9,6 +9,7 @@ use crate::{bus, safe_fs, xdg};
 
 const DESKTOP_ID: &str = "dev.tally.Tally.desktop";
 const PROGRAM: &str = "tally";
+const ENTRY_GROUP: &str = "Desktop Entry";
 
 const FOLDERS: &str = "inode/directory";
 const APPS_FILE: &str = "mimeapps.list";
@@ -29,6 +30,9 @@ const PORTAL_FILE: &str = "portals.conf";
 const PORTAL_GROUP: &str = "preferred";
 const PORTAL_DEFAULT: &str = "default";
 const PORTAL_UNIT: &str = "xdg-desktop-portal.service";
+const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_SYSTEM_CONFIG: &str = "/etc";
+const PORTAL_SYSTEM_DATA: &str = "/usr/share";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -49,6 +53,8 @@ pub struct Defaults {
     data: PathBuf,
     shared_config: Vec<PathBuf>,
     shared_data: Vec<PathBuf>,
+    portal_config: PathBuf,
+    portal_data: PathBuf,
     desktops: Vec<String>,
 }
 
@@ -59,6 +65,8 @@ impl Defaults {
             data: xdg::data_home(),
             shared_config: glib::system_config_dirs(),
             shared_data: xdg::data_dirs(),
+            portal_config: PORTAL_SYSTEM_CONFIG.into(),
+            portal_data: PORTAL_SYSTEM_DATA.into(),
             desktops: std::env::var("XDG_CURRENT_DESKTOP")
                 .unwrap_or_default()
                 .split(':')
@@ -72,9 +80,11 @@ impl Defaults {
         Standing {
             can_open_folders: self.program().is_some(),
             opens_folders: opens_folders(),
-            can_pick_files: self
-                .data_file(&format!("{PORTAL_DIR}/portals/{PICKER_BACKEND}.portal"))
-                .is_some(),
+            can_pick_files: self.data_dirs().chain([&self.portal_data]).any(|dir| {
+                dir.join(PORTAL_DIR)
+                    .join(format!("portals/{PICKER_BACKEND}.portal"))
+                    .is_file()
+            }),
             picks_files: self.picks_files(),
         }
     }
@@ -83,11 +93,11 @@ impl Defaults {
         opens_folders()
             || self
                 .data_dirs()
-                .any(|dir| is_our_service(&dir.join(SERVICE_FILE)))
+                .any(|dir| self.is_our_service(&dir.join(SERVICE_FILE)))
     }
 
     pub fn drop_stale_service(&self) -> Result<()> {
-        if !opens_folders() && is_our_service(&self.data.join(SERVICE_FILE)) {
+        if !opens_folders() && self.is_our_service(&self.data.join(SERVICE_FILE)) {
             self.release_service()?;
             reload_bus()?;
         }
@@ -132,14 +142,32 @@ impl Defaults {
 
     fn program(&self) -> Option<PathBuf> {
         let entry = self.data_file(&format!("applications/{DESKTOP_ID}"))?;
-        let program = read_keys(&entry).ok()?.string("Desktop Entry", "TryExec");
-        xdg::which(program.ok()?.as_str())
+        let keys = read_keys(&entry).ok()?;
+        let program = match keys.string(ENTRY_GROUP, "TryExec") {
+            Ok(program) => program.to_string(),
+            Err(_) => xdg::command_words(&keys.string(ENTRY_GROUP, "Exec").ok()?)?
+                .into_iter()
+                .next()?,
+        };
+        xdg::which(&program)
+    }
+
+    fn is_our_service(&self, path: &Path) -> bool {
+        let command = read_keys(path)
+            .ok()
+            .and_then(|keys| keys.value(SERVICE_GROUP, "Exec").ok())
+            .and_then(|command| xdg::command_words(&command));
+        let Some(program) = command.and_then(|words| words.into_iter().next()) else {
+            return false;
+        };
+        let program = Path::new(&program);
+        program.file_name() == Some(PROGRAM.as_ref()) || self.program().as_deref() == Some(program)
     }
 
     fn claim_service(&self) -> Result<()> {
         let program = self.program().context("Tally is not installed")?;
         let path = self.data.join(SERVICE_FILE);
-        if path.is_file() && !is_our_service(&path) {
+        if path.is_file() && !self.is_our_service(&path) {
             std::fs::rename(&path, path.with_extension(SERVICE_ASIDE))?;
         }
         let keys = KeyFile::new();
@@ -152,7 +180,7 @@ impl Defaults {
 
     fn release_service(&self) -> Result<()> {
         let path = self.data.join(SERVICE_FILE);
-        if is_our_service(&path) {
+        if self.is_our_service(&path) {
             std::fs::remove_file(&path)?;
         }
         let aside = path.with_extension(SERVICE_ASIDE);
@@ -218,8 +246,9 @@ impl Defaults {
         let dirs: Vec<&PathBuf> = self
             .shared_config
             .iter()
-            .chain([&self.data])
+            .chain([&self.portal_config, &self.data])
             .chain(&self.shared_data)
+            .chain([&self.portal_data])
             .collect();
         self.portal_files(&dirs)
     }
@@ -316,18 +345,6 @@ fn folders_settle(on: bool) -> bool {
     true
 }
 
-fn is_our_service(path: &Path) -> bool {
-    let command = read_keys(path)
-        .ok()
-        .and_then(|keys| keys.value(SERVICE_GROUP, "Exec").ok())
-        .and_then(|command| xdg::command_words(&command));
-    command.is_some_and(|words| {
-        words
-            .first()
-            .is_some_and(|program| Path::new(program).file_name() == Some(PROGRAM.as_ref()))
-    })
-}
-
 fn read_keys(path: &Path) -> Result<KeyFile> {
     let keys = KeyFile::new();
     let text = match std::fs::read_to_string(path) {
@@ -371,6 +388,9 @@ fn reload_bus() -> Result<()> {
 }
 
 fn restart_portal() -> Result<()> {
+    if bus::session().is_ok_and(|bus| !bus::is_owned(&bus, PORTAL_NAME).unwrap_or(true)) {
+        return Ok(());
+    }
     let done = Command::new("systemctl")
         .args(["--user", "try-restart", PORTAL_UNIT])
         .output()?;
@@ -404,6 +424,8 @@ mod tests {
             data: root.join("data"),
             shared_config: vec![root.join("etc")],
             shared_data: vec![root.join("usr")],
+            portal_config: root.join("sysconf"),
+            portal_data: root.join("datadir"),
             desktops: vec!["hyprland".into()],
         };
         let program = write(root.join("my apps/tally"), "");
@@ -494,13 +516,47 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_program_without_a_try_exec_line_is_still_ours() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = fixture(root.path());
+        let renamed = root.path().join("tally-files");
+        std::fs::rename(root.path().join("my apps/tally"), &renamed).unwrap();
+        write(
+            root.path().join("usr/applications").join(DESKTOP_ID),
+            &format!("[Desktop Entry]\nExec=\"{}\" %U\n", renamed.display()),
+        );
+        assert_eq!(defaults.program(), Some(renamed));
+        defaults.claim_service().unwrap();
+        let path = defaults.data.join(SERVICE_FILE);
+        assert!(defaults.is_our_service(&path));
+        defaults.release_service().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_file_picker_set_for_the_whole_computer_is_kept_as_the_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = fixture(root.path());
+        write(
+            root.path().join("datadir/xdg-desktop-portal/portals.conf"),
+            SYSTEM,
+        );
+        write(
+            root.path().join("sysconf/xdg-desktop-portal/portals.conf"),
+            "[preferred]\ndefault=kde\n",
+        );
+        defaults.route_picker(true).unwrap();
+        assert_eq!(picker_order(&defaults), ["tally", "kde"]);
+    }
+
+    #[test]
     fn showing_files_returns_to_the_handler_it_replaced() {
         let root = tempfile::tempdir().unwrap();
         let defaults = fixture(root.path());
         let path = write(defaults.data.join(SERVICE_FILE), OTHER_SERVICE);
-        assert!(!is_our_service(&path));
+        assert!(!defaults.is_our_service(&path));
         defaults.claim_service().unwrap();
-        assert!(is_our_service(&path));
+        assert!(defaults.is_our_service(&path));
         defaults.claim_service().unwrap();
         defaults.release_service().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), OTHER_SERVICE);
