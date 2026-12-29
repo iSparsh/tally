@@ -13,8 +13,17 @@ const WEBP_ANIMATION: &[u8] = b"ANIM";
 const APNG_CONTROL: &[u8] = b"acTL";
 const PNG_DATA: &[u8] = b"IDAT";
 const PNG_END: &[u8] = b"IEND";
+const PNG_FRAME_CONTROL: &[u8] = b"fcTL";
 const PNG_CHUNK_HEADER: usize = 8;
 const PNG_CHUNK_OVERHEAD: usize = 12;
+const GIF_HEADER_BYTES: usize = 13;
+const GIF_EXTENSION: u8 = 0x21;
+const GIF_IMAGE: u8 = 0x2c;
+const GIF_TRAILER: u8 = 0x3b;
+const GIF_PACKED_TABLE: u8 = 0x80;
+const GIF_TABLE_SIZE_MASK: u8 = 0x07;
+const WEBP_HEADER_BYTES: usize = 12;
+const WEBP_FRAME: &[u8] = b"ANMF";
 const WEBP_HEADER_SCAN: usize = 256;
 const PLAIN_CODEC_MAGIC: &[&[u8]] = &[
     b"II*\0",
@@ -59,6 +68,153 @@ fn motion_limits() -> rune::ImageLimits {
     rune::ImageLimits::new()
         .with_max_alloc(IMAGE_MAX_ALLOC)
         .with_stream_animations_over(STREAM_OVER)
+}
+
+fn decode_motion_limits() -> rune::ImageLimits {
+    rune::ImageLimits::new()
+        .with_max_alloc(IMAGE_MAX_ALLOC)
+        .with_stream_animations_over(u64::MAX)
+        .with_mips(false)
+}
+
+fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(&len) = bytes.get(pos) {
+        pos += 1;
+        if len == 0 {
+            return pos;
+        }
+        pos = pos.saturating_add(usize::from(len));
+        if pos >= bytes.len() {
+            return bytes.len();
+        }
+    }
+    bytes.len()
+}
+
+fn scan_gif_frame_count(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < GIF_HEADER_BYTES {
+        return None;
+    }
+    let packed = bytes[10];
+    let mut pos = GIF_HEADER_BYTES;
+    if packed & GIF_PACKED_TABLE != 0 {
+        let gct_len = 3usize << ((packed & GIF_TABLE_SIZE_MASK) + 1);
+        pos = pos.checked_add(gct_len)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+    let mut count = 0usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            GIF_TRAILER => break,
+            GIF_EXTENSION => {
+                let Some(next) = pos.checked_add(2).filter(|&p| p <= bytes.len()) else {
+                    break;
+                };
+                pos = skip_gif_sub_blocks(bytes, next);
+            }
+            GIF_IMAGE => {
+                let Some(mut next) = pos.checked_add(10).filter(|&p| p <= bytes.len()) else {
+                    break;
+                };
+                let img_packed = bytes[pos + 9];
+                if img_packed & GIF_PACKED_TABLE != 0 {
+                    let lct_len = 3usize << ((img_packed & GIF_TABLE_SIZE_MASK) + 1);
+                    let Some(after) = next.checked_add(lct_len).filter(|&p| p < bytes.len()) else {
+                        break;
+                    };
+                    next = after;
+                }
+                if next >= bytes.len() {
+                    break;
+                }
+                pos = skip_gif_sub_blocks(bytes, next + 1);
+                count += 1;
+            }
+            0x00 => pos += 1,
+            _ => break,
+        }
+    }
+    Some(count)
+}
+
+fn scan_webp_frame_count(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < WEBP_HEADER_BYTES {
+        return None;
+    }
+    let mut pos = WEBP_HEADER_BYTES;
+    let mut count = 0usize;
+    while let Some(header) = pos.checked_add(8).and_then(|end| bytes.get(pos..end)) {
+        let len = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+        let data_start = pos + 8;
+        let Some(data_end) = data_start
+            .checked_add(len)
+            .filter(|&end| end <= bytes.len())
+        else {
+            break;
+        };
+        if &header[..4] == WEBP_FRAME && len >= 16 {
+            count += 1;
+        }
+        let Some(next) = data_end.checked_add(len & 1) else {
+            break;
+        };
+        pos = next;
+    }
+    Some(count)
+}
+
+fn scan_apng_frame_count(bytes: &[u8]) -> Option<usize> {
+    if !bytes.starts_with(PNG_MAGIC) {
+        return None;
+    }
+    let mut pos = PNG_MAGIC.len();
+    let mut count = 0usize;
+    while let Some(header) = pos
+        .checked_add(PNG_CHUNK_HEADER)
+        .and_then(|end| bytes.get(pos..end))
+    {
+        let len = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
+        let kind = &header[4..8];
+        let Some(next) = pos
+            .checked_add(PNG_CHUNK_OVERHEAD)
+            .and_then(|base| base.checked_add(len))
+            .filter(|&end| end <= bytes.len())
+        else {
+            break;
+        };
+        if kind == PNG_FRAME_CONTROL && len == 26 {
+            count += 1;
+        } else if kind == PNG_END {
+            break;
+        }
+        pos = next;
+    }
+    Some(count)
+}
+
+fn scan_frame_count(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(GIF_MAGIC) {
+        scan_gif_frame_count(bytes)
+    } else if bytes.starts_with(RIFF_MAGIC) && bytes.get(8..12) == Some(WEBP_MAGIC) {
+        scan_webp_frame_count(bytes)
+    } else if bytes.starts_with(PNG_MAGIC) {
+        scan_apng_frame_count(bytes)
+    } else {
+        None
+    }
+}
+
+fn target_animation_side(bytes: &[u8], max_px: u32, limits: rune::ImageLimits) -> Option<u32> {
+    let info = rune::image::probe_raster(bytes, limits).ok()?;
+    let [width, height] = info.upright_size.unwrap_or(info.encoded_size);
+    let frames = scan_frame_count(bytes)?;
+    if frames <= 1 {
+        return None;
+    }
+    let (w, h) = frame_size(width, height, max_px, frames);
+    Some(w.max(h))
 }
 
 fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
@@ -156,8 +312,12 @@ fn frame_size(width: u32, height: u32, max_px: u32, frames: usize) -> (u32, u32)
 }
 
 fn decode_motion(bytes: &[u8], max_px: u32) -> Result<Option<Rgba>> {
+    let limits = decode_motion_limits();
     let cache = rune::ImageCache::new(Arc::new(|| {}));
-    let image = cache.load_with_limits(bytes.to_vec(), motion_limits());
+    let image = match target_animation_side(bytes, max_px, limits) {
+        Some(side) => cache.load_scaled_with_limits(bytes.to_vec(), side as f32, 1.0, limits),
+        None => cache.load_with_limits(bytes.to_vec(), limits),
+    };
     image.wait().map_err(|e| anyhow!("{e}"))?;
     let Some(ends) = image.frame_ends().filter(|ends| ends.len() > 1) else {
         return Ok(None);
@@ -316,5 +476,82 @@ mod tests {
         overflow.extend_from_slice(&u32::MAX.to_be_bytes());
         overflow.extend_from_slice(b"IHDR");
         assert!(!may_move(&overflow));
+    }
+
+    #[test]
+    fn animations_above_stream_threshold_keep_every_frame_and_dimensions() {
+        let colors: Vec<[u8; 4]> = (0..60u8)
+            .map(|i| {
+                [
+                    i.wrapping_mul(4),
+                    255 - i.wrapping_mul(3),
+                    i.wrapping_mul(7),
+                    255,
+                ]
+            })
+            .collect();
+        let mut out = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+            encoder
+                .set_repeat(image::codecs::gif::Repeat::Infinite)
+                .unwrap();
+            let frames = colors.iter().map(|color| {
+                let buffer = image::RgbaImage::from_pixel(640, 480, image::Rgba(*color));
+                image::Frame::from_parts(buffer, 0, 0, image::Delay::from_numer_denom_ms(50, 1))
+            });
+            encoder.encode_frames(frames).unwrap();
+        }
+        assert_eq!(scan_frame_count(&out), Some(60));
+        let moving = decode(&out, 2400, true).unwrap();
+        assert_eq!((moving.width, moving.height), (640, 480));
+        assert_eq!(moving.frame_count(), 60);
+        assert_eq!(moving.delays_ms, vec![50; 60]);
+    }
+
+    #[test]
+    fn oversized_and_corrupt_animations_are_rejected_cleanly() {
+        assert!(decode(b"GIF89a", 64, true).is_err());
+        assert!(decode(b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x2c", 64, true).is_err());
+        assert_eq!(scan_frame_count(b"GIF89a\x01\x00\x01\x00\x80"), None);
+        assert_eq!(
+            scan_frame_count(b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x21"),
+            Some(0)
+        );
+        assert_eq!(
+            scan_frame_count(b"RIFF\x00\x00\x00\x00WEBP\xff\xff"),
+            Some(0)
+        );
+        assert_eq!(scan_frame_count(PNG_MAGIC), Some(0));
+        assert_eq!(scan_frame_count(b"not an image"), None);
+
+        let mut giant_gif = b"GIF89a".to_vec();
+        giant_gif.extend_from_slice(&(IMAGE_MAX_SIDE as u16).to_le_bytes());
+        giant_gif.extend_from_slice(&(IMAGE_MAX_SIDE as u16).to_le_bytes());
+        giant_gif.extend_from_slice(&[0x00, 0x00, 0x00, 0x3b]);
+        assert!(decode(&giant_gif, 64, true).is_err());
+
+        let (w, h) = frame_size(800, 600, 2400, 120);
+        assert!(u64::from(w) * u64::from(h) * 4 * 120 <= ANIMATION_MAX_BYTES as u64);
+        assert!(
+            Rgba::animated(
+                1024,
+                1024,
+                vec![0; 1024 * 1024 * 4 * 33],
+                vec![50; 33],
+                1024
+            )
+            .is_err()
+        );
+        assert!(
+            Rgba::animated(
+                1,
+                1,
+                vec![0; 4 * (ANIMATION_MAX_FRAMES + 1)],
+                vec![50; ANIMATION_MAX_FRAMES + 1],
+                1
+            )
+            .is_err()
+        );
     }
 }
