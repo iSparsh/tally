@@ -14,6 +14,13 @@ pub struct OpControl {
     pub(super) apart: Arc<AtomicBool>,
     pub(super) begun: Arc<AtomicBool>,
     stop: (Sender<()>, crossbeam_channel::Receiver<()>),
+    standing: Arc<Mutex<Standing>>,
+}
+
+#[derive(Default)]
+struct Standing {
+    files: Option<ConflictChoice>,
+    folders: Option<ConflictChoice>,
 }
 
 pub(crate) enum Record {
@@ -79,6 +86,7 @@ impl OpControl {
             apart: Arc::default(),
             begun: Arc::default(),
             stop: crossbeam_channel::bounded(1),
+            standing: Arc::default(),
         }
     }
 
@@ -98,6 +106,37 @@ impl OpControl {
         self.cancel.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire)
     }
 
+    pub(super) fn remember(&self, choice: ConflictChoice) {
+        let mut standing = self.standing.lock();
+        if choice != ConflictChoice::Merge {
+            standing.files = Some(choice);
+        }
+        if choice != ConflictChoice::Replace {
+            standing.folders = Some(choice);
+        }
+    }
+
+    pub(super) fn standing(&self, is_dir: bool) -> Option<ConflictChoice> {
+        let standing = self.standing.lock();
+        let choice = if is_dir {
+            standing.folders
+        } else {
+            standing.files
+        }?;
+        Some(if self.stopping() {
+            self.give_up()
+        } else {
+            choice
+        })
+    }
+
+    fn give_up(&self) -> ConflictChoice {
+        if !self.suspended.load(Ordering::Acquire) {
+            self.cancel.store(true, Ordering::Release);
+        }
+        ConflictChoice::Skip
+    }
+
     pub(super) fn answer(
         &self,
         answers: &crossbeam_channel::Receiver<ConflictChoice>,
@@ -110,10 +149,7 @@ impl OpControl {
                 recv(self.stop.1) -> _ => (),
             }
         }
-        if !self.suspended.load(Ordering::Acquire) {
-            self.cancel.store(true, Ordering::Release);
-        }
-        ConflictChoice::Skip
+        self.give_up()
     }
 }
 
@@ -127,6 +163,12 @@ impl Services {
             .lock()
             .values()
             .any(|control| control.window == window)
+    }
+
+    pub fn remember_choice(&self, id: u64, choice: ConflictChoice) {
+        if let Some(control) = self.op_controls.lock().get(&id) {
+            control.remember(choice);
+        }
     }
 
     pub fn put_down_all(&self) {
@@ -153,14 +195,7 @@ impl Services {
         self.push(window, Event::Op { id, event });
     }
 
-    pub fn hand_over(
-        &self,
-        from: u64,
-        to: u64,
-        jobs: Vec<JobView>,
-        questions: Vec<Question>,
-        answer: Option<ConflictChoice>,
-    ) {
+    pub fn hand_over(&self, from: u64, to: u64, jobs: Vec<JobView>, questions: Vec<Question>) {
         let mut controls = self.op_controls.lock();
         for control in controls.values_mut().filter(|c| c.window == from) {
             control.window = to;
@@ -171,10 +206,7 @@ impl Services {
             let inbox = inboxes.entry(to).or_default();
             inbox.extend(jobs.into_iter().map(|job| Event::Op {
                 id: job.id,
-                event: OpEvent::Adopted {
-                    job: Box::new(job),
-                    answer,
-                },
+                event: OpEvent::Adopted { job: Box::new(job) },
             }));
             inbox.extend(
                 unread

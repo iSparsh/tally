@@ -16,7 +16,7 @@ use tally_core::entry::{Entry, GroupKey, Measured, Sort, SortKey};
 use tally_core::listing::{Entries, ListOptions, Listing};
 use tally_core::location::Location;
 use tally_core::mounts::Drive;
-use tally_core::operations::{Conflict, ConflictChoice};
+use tally_core::operations::Conflict;
 use tally_core::state::FolderView;
 use tally_core::thumbnails::MediaInfo;
 
@@ -2126,7 +2126,6 @@ pub struct Ui {
     pub sidebar_tucked: bool,
     pub preview_tucked: bool,
     pub leaving: Option<Leaving>,
-    pub conflict_default: Option<ConflictChoice>,
     pub overlay_was_open: bool,
     pub ring_before: bool,
     pub focus_lost: bool,
@@ -2335,7 +2334,6 @@ impl Ui {
             sidebar_tucked: config.appearance.show_sidebar
                 && config.appearance.window_width < crate::view::NARROW_WIDTH,
             leaving: None,
-            conflict_default: None,
             overlay_was_open: false,
             ring_before: false,
             focus_lost: false,

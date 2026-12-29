@@ -108,8 +108,7 @@ pub fn close_window(s: &mut Ui, tx: &mut rune::Tx) {
 fn hand_over(s: &mut Ui, other: u64) {
     let jobs = s.jobs.extract_if(.., |job| job.running).collect();
     let questions = std::mem::take(&mut s.conflicts);
-    s.services
-        .hand_over(s.id, other, jobs, questions, s.conflict_default.take());
+    s.services.hand_over(s.id, other, jobs, questions);
 }
 
 fn step_away(s: &mut Ui) {

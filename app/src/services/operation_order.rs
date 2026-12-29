@@ -389,7 +389,6 @@ impl Trial {
                         self.windows[other],
                         views,
                         questions,
-                        None,
                     );
                     for job in self.jobs.iter_mut().filter(live) {
                         cx.collect("handed-over");

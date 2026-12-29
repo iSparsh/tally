@@ -3216,11 +3216,11 @@ pub fn resolve_conflict(ui: &mut Ui, choice: ConflictChoice) {
         ConflictChoice::Replace => !conflict.is_dir,
         _ => true,
     };
-    if apply {
-        ui.conflict_default = Some(choice);
+    if apply && let Some(job) = ui.conflicts.first().map(|(job, ..)| *job) {
+        ui.services.remember_choice(job, choice);
         let mut kept = Vec::new();
         for item in ui.conflicts.drain(..) {
-            if fits(&item.1) {
+            if item.0 == job && fits(&item.1) {
                 let _ = item.2.send(choice);
             } else {
                 kept.push(item);
