@@ -146,7 +146,7 @@ pub fn list_entries() -> Result<Vec<Entry>> {
         }
         entry.modified = item.visited.or(item.modified);
         if item.mime.is_some() {
-            entry.set_mime(item.mime.clone());
+            entry.set_mime(item.mime.as_deref());
         }
         entry.set_real_path(Some(path));
         out.push(entry);
