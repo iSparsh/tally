@@ -101,7 +101,7 @@ debug-assertions = true
 
 [profile.release]
 codegen-units = 1
-lto = "fat"
+lto = "thin"
 strip = "symbols"
 
 [profile.release.package.gio]
