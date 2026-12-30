@@ -4780,6 +4780,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn grouping_a_list_scrolled_home_shows_the_first_heading() {
+        use tally_core::config::ViewMode;
+        for view in [ViewMode::List, ViewMode::Grid] {
+            let names: Vec<String> = (0..400).map(|i| format!("{i:03}.txt")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut f = Fixture::new(&names);
+            f.set(|s| crate::actions::set_view(s, view));
+            for key in [Key::End, Key::Home] {
+                f.press(key);
+                for _ in 0..30 {
+                    f.frame();
+                }
+            }
+            f.set(|s| crate::actions::set_group(s, tally_core::entry::GroupKey::Type));
+            for _ in 0..30 {
+                f.frame();
+            }
+            let scroll = format!("{}-scroll", f.rt.state.pane().scroll_key_for());
+            let elements = f.rt.elements();
+            let view_top = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(scroll.as_str()))
+                .unwrap()
+                .rect[1];
+            let heading = elements.iter().find(|e| e.role == "heading").unwrap();
+            assert!(heading.rect[1] >= view_top, "{view:?} {:?}", heading.rect);
+        }
+    }
+
+    #[test]
+    fn quick_look_says_why_a_file_cannot_be_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, words) in [
+            ("broken.link", "This link is broken"),
+            ("secret.txt", "You don’t have permission"),
+        ] {
+            let mut f = Fixture::new(&["secret.txt"]);
+            std::os::unix::fs::symlink(f.path("gone"), f.path("broken.link")).unwrap();
+            std::fs::set_permissions(f.path("secret.txt"), PermissionsExt::from_mode(0o000))
+                .unwrap();
+            f.set(Ui::reload_current);
+            let path = f.path(name);
+            until(&mut f, |s| s.pane().entry(&path).is_some());
+            f.set(|s| s.pane_mut().select_only(path.clone()));
+            f.press(Key::Text(" ".into()));
+            f.set(|s| s.preview_open = false);
+            assert!(!says(&f, words), "{name}");
+            until(&mut f, |_| true);
+            assert!(says(&f, words), "{name}");
+        }
+    }
+
+    #[test]
     fn a_link_to_nothing_reads_as_broken_when_links_are_not_followed() {
         crate::isolated_test::run(
             "keys::tests::a_link_to_nothing_reads_as_broken_when_links_are_not_followed",

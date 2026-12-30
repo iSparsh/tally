@@ -39,6 +39,7 @@ const FOOTER_HEIGHT: f32 = 36.0;
 const FOOTER_FULL_WIDTH: f32 = 440.0;
 const MODE_TABS_WIDTH: f32 = 168.0;
 const MODE_TABS_WIDE: f32 = 236.0;
+const SHORT_SEARCH_PLACEHOLDER: &str = "Search…";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PaletteMode {
@@ -78,8 +79,12 @@ impl PaletteMode {
         MODES[(self.index() + 1) % len].0
     }
 
-    fn placeholder(self) -> &'static str {
-        MODES[self.index()].3
+    fn placeholder(self, width: f32) -> &'static str {
+        if self == PaletteMode::Search && width < PANEL_WIDTH {
+            SHORT_SEARCH_PLACEHOLDER
+        } else {
+            MODES[self.index()].3
+        }
     }
 }
 
@@ -1025,7 +1030,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, palette: &PaletteState
         })
         .autofocus()
         .leading_icon(&crate::lucide::SEARCH)
-        .placeholder(palette.mode.placeholder());
+        .placeholder(palette.mode.placeholder(width));
     if !palette.edit.text.is_empty() {
         field = field.clear_button().on_action(|s: &mut Ui, tx: &mut Tx| {
             if let Some(palette) = s.palette.as_mut() {

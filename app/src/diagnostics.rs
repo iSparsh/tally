@@ -29,6 +29,7 @@ const CAUSES: &[(Errno, &str)] = &[
     (Errno::PERM, "This isn’t allowed here"),
     (Errno::BUSY, "It is in use"),
 ];
+pub const BROKEN_LINK: &str = "This link is broken";
 const MAX_REPORT_ITEMS: usize = 20;
 const TOAST_TOKEN_MAX_CHARS: usize = 32;
 const REDACTED: &str = "[redacted]";

@@ -574,6 +574,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
     let tab_name = TABS[settings.tab.min(TABS.len() - 1)].0;
     let page = settings.page.as_ref().filter(|_| query.is_empty());
     let on_plugins_tab = query.is_empty() && settings.tab == PLUGINS_TAB;
+    let tight = compact || narrow;
     let armed = !on_plugins_tab
         && settings
             .restore_armed
@@ -598,7 +599,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                 .as_ref()
                 .is_some_and(|(id, _)| id == &pid_owned);
             let label = if can_undo { "Undo" } else { "Restore defaults" };
-            let btn = if compact {
+            let btn = if tight {
                 IconButton::new(&lucide::ROTATE_CCW)
                     .variant(IconButtonVariant::GhostMuted)
                     .help(label)
@@ -648,7 +649,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
         .press_scale(crate::view::PRESS_SCALE);
         let btn = if armed {
             btn.no_press_on_return()
-        } else if compact {
+        } else if tight {
             IconButton::new(&lucide::ROTATE_CCW)
                 .variant(IconButtonVariant::GhostMuted)
                 .help("Restore defaults")
@@ -680,7 +681,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, settings: &SettingsSta
                 .build(k)
                 .press_scale(crate::view::PRESS_SCALE)
         }))
-        .children((!compact).then(|| breadcrumb(s, k, tab_name, page, !query.is_empty())))
+        .children(
+            (!compact && !(tight && armed))
+                .then(|| breadcrumb(s, k, tab_name, page, !query.is_empty())),
+        )
         .child(
             page_search
                 .filter(|_| !armed)

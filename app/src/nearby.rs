@@ -25,6 +25,8 @@ use crate::services::{NearbyEvent, RECEIVE_ENDED, TailscaleAsk};
 use crate::state::{Dialog, Ui, stray};
 
 const PICKER_WIDTH: f32 = 520.0;
+const PICKER_NAME_ROOM: f32 = 190.0;
+const PICKER_NAME_ADVANCE: f32 = 8.5;
 const PICKER_MAX_HEIGHT: f32 = 560.0;
 const PICKER_HEAD_HEIGHT: f32 = 52.0;
 const PICKER_FOOTER_HEIGHT: f32 = 36.0;
@@ -1414,7 +1416,10 @@ pub fn send_picker_view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>, picker: &S
     let selected = selected_index(&items, picker.selected_key.as_deref());
     let width = PICKER_WIDTH.min(s.window_size[0] - 32.0);
     let max_h = PICKER_MAX_HEIGHT.min(s.window_size[1] - 48.0);
-    let summary = summarize_sources(&picker.sources);
+    let summary = fit_name(
+        &summarize_sources(&picker.sources),
+        ((width - PICKER_NAME_ROOM) / PICKER_NAME_ADVANCE).max(0.0) as usize,
+    );
 
     let mut field = TextInput::new(&picker.edit)
         .plain()
@@ -1672,6 +1677,34 @@ pub fn summarize_sources(paths: &[PathBuf]) -> String {
             .unwrap_or_else(|| only.display().to_string()),
         many => format!("{} items", many.len()),
     }
+}
+
+fn fit_name(name: &str, room: usize) -> String {
+    let wide = |c: char| if c < '\u{2e80}' { 1 } else { 2 };
+    if name.chars().map(wide).sum::<usize>() <= room {
+        return name.to_owned();
+    }
+    let mut left = room.saturating_sub(1);
+    let mut take = |c: &char| {
+        let fits = wide(*c) <= left;
+        left = left.saturating_sub(wide(*c));
+        fits
+    };
+    let mut chars = name.chars();
+    let (mut head, mut tail) = (String::new(), Vec::new());
+    loop {
+        match chars.next() {
+            Some(c) if take(&c) => head.push(c),
+            _ => break,
+        }
+        match chars.next_back() {
+            Some(c) if take(&c) => tail.push(c),
+            _ => break,
+        }
+    }
+    head.push('…');
+    head.extend(tail.into_iter().rev());
+    head
 }
 
 pub fn device_icon(os: &str) -> &'static rune::Icon {
@@ -2622,6 +2655,13 @@ fn tailscale_callout(s: &Ui, k: &Kit) -> Option<El> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_name_keeps_both_ends_within_its_room() {
+        assert_eq!(super::fit_name("plain.txt", 20), "plain.txt");
+        assert_eq!(super::fit_name("quarterly figures.txt", 11), "quart…s.txt");
+        assert_eq!(super::fit_name("日本語のファイル.md", 11), "日本語….md");
+    }
+
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
