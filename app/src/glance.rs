@@ -68,7 +68,10 @@ const SKIP_SECONDS: f64 = 5.0;
 const SKIP_HELP: &str = "Shift+← and Shift+→ skip 5 seconds";
 const CUT_NOTE: &str = "Only the start of this file is shown.";
 const PAGES_KEPT: usize = 8;
+const PAGES_MAX_BYTES: usize = 96 << 20;
+const AHEAD_MAX_BYTES: usize = 96 << 20;
 const NEXT_PREPARED: isize = 3;
+const HEAVY_PREPARED: isize = 1;
 const PREPARED_AT_ONCE: usize = 4;
 const SPINNER_AFTER: Duration = Duration::from_millis(150);
 const FACTS_KEPT: usize = 256;
@@ -171,7 +174,13 @@ impl Paper {
     }
 }
 
-static PAGES: Mutex<VecDeque<(Page, rune::Image)>> = Mutex::new(VecDeque::new());
+struct CachedPage {
+    page: Page,
+    image: rune::Image,
+    bytes: usize,
+}
+
+static PAGES: Mutex<VecDeque<CachedPage>> = Mutex::new(VecDeque::new());
 static PIXEL_RATIO: AtomicU32 = AtomicU32::new(DEFAULT_PIXEL_RATIO.to_bits());
 static FACTS: OnceLock<Mutex<Remembered>> = OnceLock::new();
 
@@ -291,6 +300,8 @@ impl Drop for Ahead {
         for cancel in self.loading.values() {
             cancel.cancel();
         }
+        PAGES.lock().clear();
+        HANDLES.with(|handles| handles.borrow_mut().clear());
     }
 }
 
@@ -423,6 +434,60 @@ enum Body {
     Failed(String),
 }
 
+impl Body {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Picture(image) => image.size().map_or(0, |[w, h]| {
+                (w as usize).saturating_mul(h as usize).saturating_mul(4)
+            }),
+            Self::Text { content, .. } => content.text.len(),
+            Self::Table(table) => {
+                table.header.len() + table.rows.iter().map(|row| row.len()).sum::<usize>()
+            }
+            Self::Video | Self::Failed(_) => 0,
+        }
+    }
+}
+
+impl Prepared {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Ready(loaded) => loaded.body.as_ref().map_or(0, Body::approx_bytes),
+            Self::Refused(_) | Self::Skipped => 0,
+        }
+    }
+}
+
+fn is_heavy_preview(entry: &Entry) -> bool {
+    matches!(kind_of(entry, None), Kind::Image | Kind::Pdf)
+}
+
+fn trim_ahead(
+    ready: &mut HashMap<PathBuf, (Stamp, Prepared)>,
+    shown: &Path,
+    order: &[(Entry, bool)],
+) {
+    let mut total: usize = ready.values().map(|(_, found)| found.approx_bytes()).sum();
+    if total <= AHEAD_MAX_BYTES {
+        return;
+    }
+    for (entry, early) in order.iter().rev() {
+        if !early {
+            continue;
+        }
+        let path = entry.path();
+        if path == shown {
+            continue;
+        }
+        if let Some((_, removed)) = ready.remove(&path) {
+            total = total.saturating_sub(removed.approx_bytes());
+            if total <= AHEAD_MAX_BYTES {
+                break;
+            }
+        }
+    }
+}
+
 impl From<Body> for GlanceContent {
     fn from(body: Body) -> Self {
         match body {
@@ -467,6 +532,7 @@ fn wanted(ui: &Ui) -> Vec<(Entry, bool)> {
         };
         if let Some(entry) = pane.nth_visible(index).map(|at| pane.entries[at].clone())
             && !entry.is_dir_like()
+            && (step.abs() <= HEAVY_PREPARED || !is_heavy_preview(&entry))
         {
             wanted.push((entry, true));
         }
@@ -485,6 +551,7 @@ pub fn request_preview(ui: &mut Ui) {
     ahead
         .ready
         .retain(|path, _| *path == shown || wanted.iter().any(|(entry, _)| entry.path() == *path));
+    trim_ahead(&mut ahead.ready, &shown, &wanted);
     for (path, cancel) in &ahead.loading {
         if *path != shown && !wanted.iter().any(|(entry, _)| entry.path() == *path) {
             cancel.cancel();
@@ -625,7 +692,7 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
     };
     update_facts(&path, stamp, |facts| facts.kind = Some(kind));
     if ahead {
-        prepare_facts(services, &path, stamp, kind, px);
+        prepare_facts(services, &path, stamp, kind, px, &cancel);
     }
     Prepared::Ready(Box::new(Loaded {
         entry,
@@ -641,7 +708,11 @@ fn prepare_facts(
     stamp: Stamp,
     kind: Kind,
     px: u32,
+    cancel: &tally_core::plugins::CancelHandle,
 ) {
+    if cancel.is_cancelled() {
+        return;
+    }
     let facts = facts_at(path, stamp);
     if kind == Kind::Pdf {
         let _ = read_page(
@@ -654,9 +725,15 @@ fn prepare_facts(
             },
         );
     }
+    if cancel.is_cancelled() {
+        return;
+    }
     if matches!(kind, Kind::Video | Kind::Audio) && facts.poster.is_none() {
         let poster = services.read_still(path, &services.config().thumbnails);
         update_facts(path, stamp, |facts| facts.poster = poster);
+    }
+    if cancel.is_cancelled() {
+        return;
     }
     let probed = matches!(kind, Kind::Image | Kind::Pdf | Kind::Video | Kind::Audio);
     if probed && facts.info.is_none() {
@@ -922,11 +999,33 @@ fn ensure_media(ui: &mut Ui, entry: &Entry) {
     });
 }
 
+fn page_bytes(width: u32, height: u32) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4)
+}
+
+fn store_page(pages: &mut VecDeque<CachedPage>, page: Page, image: rune::Image, bytes: usize) {
+    if page.px >= PAGE_DETAIL_PX {
+        return;
+    }
+    if let Some(at) = pages.iter().position(|entry| entry.page == page) {
+        pages.remove(at);
+    }
+    pages.push_back(CachedPage { page, image, bytes });
+    while pages.len() > PAGES_KEPT
+        || (pages.len() > 1
+            && pages.iter().map(|entry| entry.bytes).sum::<usize>() > PAGES_MAX_BYTES)
+    {
+        pages.pop_front();
+    }
+}
+
 fn kept_page(wanted: &Page) -> Option<rune::Image> {
     let mut pages = PAGES.lock();
-    let at = pages.iter().position(|(page, _)| page == wanted)?;
+    let at = pages.iter().position(|entry| entry.page == *wanted)?;
     let found = pages.remove(at)?;
-    let image = found.1.clone();
+    let image = found.image.clone();
     pages.push_back(found);
     Some(image)
 }
@@ -935,21 +1034,19 @@ fn read_page(services: &crate::services::Services, page: &Page) -> Result<rune::
     if let Some(image) = kept_page(page) {
         return Ok(image);
     }
-    let image = crate::services::guarded(|| {
+    let (image, bytes) = crate::services::guarded(|| {
         let (width, height, rgba) = render_page(page)?;
+        let bytes = page_bytes(width, height);
         let image = services.images().rgba(width, height, rgba);
         match image.wait() {
-            Ok(_) => Ok(image),
+            Ok(_) => Ok((image, bytes)),
             Err(_) => Err(PDF_ERROR.to_owned()),
         }
     })
     .unwrap_or_else(|_| Err(PDF_ERROR.into()))?;
     image.warm();
     let mut pages = PAGES.lock();
-    pages.push_back((page.clone(), image.clone()));
-    while pages.len() > PAGES_KEPT {
-        pages.pop_front();
-    }
+    store_page(&mut pages, page.clone(), image.clone(), bytes);
     Ok(image)
 }
 
@@ -2235,5 +2332,106 @@ mod tests {
         let held = facts_map().lock();
         assert_eq!(held.facts.len(), held.oldest.len());
         assert!(held.facts.len() <= kept);
+    }
+
+    #[test]
+    fn page_cache_skips_zoomed_detail_and_honors_byte_budget() {
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let image = || cache.rgba(1, 1, vec![0, 0, 0, 255]);
+        let stamp = Stamp {
+            size: 1,
+            modified: None,
+        };
+        let make = |number, px| Page {
+            path: PathBuf::from("/tmp/doc.pdf"),
+            stamp,
+            number,
+            px,
+        };
+        let mut pages = VecDeque::new();
+        store_page(&mut pages, make(1, PAGE_DETAIL_PX), image(), 90 << 20);
+        assert!(pages.is_empty());
+
+        store_page(&mut pages, make(1, 1600), image(), 40 << 20);
+        store_page(&mut pages, make(2, 1600), image(), 40 << 20);
+        store_page(&mut pages, make(3, 1600), image(), 40 << 20);
+        let kept: Vec<u32> = pages.iter().map(|entry| entry.page.number).collect();
+        let total: usize = pages.iter().map(|entry| entry.bytes).sum();
+        assert_eq!(kept, [2, 3]);
+        assert!(total <= PAGES_MAX_BYTES);
+    }
+
+    #[test]
+    fn closing_glance_clears_cached_pages_and_handles() {
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let image = cache.rgba(1, 1, vec![0, 0, 0, 255]);
+        let page = Page {
+            path: PathBuf::from("/tmp/close.pdf"),
+            stamp: Stamp {
+                size: 1,
+                modified: None,
+            },
+            number: 1,
+            px: 1600,
+        };
+        {
+            let mut pages = PAGES.lock();
+            store_page(&mut pages, page, image.clone(), 4);
+            assert!(!pages.is_empty());
+        }
+        HANDLES.with(|handles| {
+            handles
+                .borrow_mut()
+                .insert(PathBuf::from("/tmp/poster.png"), image);
+        });
+        drop(Ahead::default());
+        assert!(PAGES.lock().is_empty());
+        assert!(HANDLES.with(|handles| handles.borrow().is_empty()));
+    }
+
+    #[test]
+    fn heavy_neighbor_prefetch_stays_bounded_while_text_keeps_three_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            Entry::from_path(&path, true)
+        };
+        assert!(is_heavy_preview(&entry("photo.jpg")));
+        assert!(is_heavy_preview(&entry("slides.pdf")));
+        assert!(!is_heavy_preview(&entry("notes.txt")));
+
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let big = |v: u8| {
+            let image = cache.rgba(2048, 2048, vec![v; 2048 * 2048 * 4]);
+            image.wait().unwrap();
+            image
+        };
+        let stamp = Stamp {
+            size: 1,
+            modified: None,
+        };
+        let make_ready = |e: &Entry, v: u8| {
+            Prepared::Ready(Box::new(Loaded {
+                entry: e.clone(),
+                kind: Kind::Image,
+                playable: true,
+                body: Some(Body::Picture(big(v))),
+            }))
+        };
+        let mut ready = HashMap::new();
+        let mut order = Vec::new();
+        let shown = entry("0.png");
+        ready.insert(shown.path(), (stamp, make_ready(&shown, 1)));
+        order.push((shown.clone(), false));
+        for i in 1..=7u8 {
+            let e = entry(&format!("{i}.png"));
+            ready.insert(e.path(), (stamp, make_ready(&e, i + 1)));
+            order.push((e, true));
+        }
+        trim_ahead(&mut ready, &shown.path(), &order);
+        let total: usize = ready.values().map(|(_, found)| found.approx_bytes()).sum();
+        assert!(ready.contains_key(&shown.path()));
+        assert!(total <= AHEAD_MAX_BYTES);
     }
 }
