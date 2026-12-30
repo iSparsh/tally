@@ -40,7 +40,7 @@ const TRASH_FIXED: &[&str] = &[
 const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename", "move-to"];
 use crate::state::{
     AccessEdit, AccessField, Dialog, FocusArea, Glance, InlineEdit, InlineKind, InlineSpot,
-    PendingArchive, RenameProblem, Renamed, SavePlan, SpringTarget, Ui, plan_save,
+    PathSet, PendingArchive, RenameProblem, Renamed, SavePlan, SpringTarget, Ui, plan_save,
 };
 
 pub fn selected_paths(ui: &Ui) -> Vec<PathBuf> {
@@ -891,22 +891,19 @@ pub fn start_move(ui: &mut Ui) {
     }
     let paths = selected_paths(ui);
     if !paths.is_empty() {
-        ui.moving = Some(paths);
+        ui.moving = Some(PathSet::new(paths));
     }
 }
 
 pub fn move_destination(ui: &Ui) -> Result<PathBuf, &'static str> {
-    let files = ui.moving.as_deref().unwrap_or_default();
     let Some(dest) = ui.pane().location.transfer_destination() else {
         return Err("Files can’t be moved here");
     };
-    if holds_itself(&dest, files) {
+    let moving = ui.moving.as_ref();
+    if moving.is_some_and(|moving| moving.holds(&dest)) {
         return Err("A folder can’t be moved into itself");
     }
-    if files
-        .iter()
-        .all(|path| path.parent() == Some(dest.as_path()))
-    {
+    if moving.is_none_or(|moving| moving.all_in(&dest)) {
         return Err("Open the folder to move to");
     }
     if !can_write_into(&dest) {
@@ -919,7 +916,10 @@ pub fn finish_move(ui: &mut Ui) {
     let Ok(dest) = move_destination(ui) else {
         return;
     };
-    let files = droppable(&dest, &ui.moving.take().unwrap_or_default());
+    let Some(moving) = ui.moving.take() else {
+        return;
+    };
+    let files = droppable(&dest, moving.files());
     transfer(ui, rune::DragOperation::Move, dest, files);
 }
 
@@ -2851,38 +2851,58 @@ pub fn confirm_archive_password(ui: &mut Ui) {
 
 fn same_filesystem(
     files: &[PathBuf],
+    carried: Option<&PathSet>,
     dest: &Path,
     device: impl Fn(&Path) -> Option<Option<u64>>,
 ) -> Option<bool> {
-    if files.is_empty()
-        || tally_core::operations::is_remote(dest)
-        || files.iter().any(|p| tally_core::operations::is_remote(p))
-    {
+    let remote = || match carried {
+        Some(carried) => carried.has_remote(),
+        None => files.iter().any(|p| tally_core::operations::is_remote(p)),
+    };
+    if files.is_empty() || tally_core::operations::is_remote(dest) || remote() {
         return Some(false);
     }
+    match carried {
+        Some(carried) => all_on_device(carried.parents(), dest, device),
+        None => all_on_device(files.iter().map(|file| file.parent()), dest, device),
+    }
+}
+
+fn all_on_device<'a>(
+    parents: impl Iterator<Item = Option<&'a Path>>,
+    dest: &Path,
+    device: impl Fn(&Path) -> Option<Option<u64>>,
+) -> Option<bool> {
     let target = device(dest)?;
-    let mut parents = std::collections::HashSet::new();
-    for parent in files.iter().map(|file| file.parent()) {
+    let mut checked = std::collections::HashSet::new();
+    for parent in parents {
         let Some(parent) = parent else {
             return Some(false);
         };
-        if parents.insert(parent) && (target.is_none() || device(parent)? != target) {
+        if checked.insert(parent) && (target.is_none() || device(parent)? != target) {
             return Some(false);
         }
     }
     Some(true)
 }
 
-pub fn holds_itself(dest: &Path, files: &[PathBuf]) -> bool {
-    files.iter().any(|path| dest.starts_with(path))
+pub fn holds_itself(ui: &Ui, dest: &Path, files: &[PathBuf]) -> bool {
+    match ui.carried_as(files) {
+        Some(carried) => carried.holds(dest),
+        None => files.iter().any(|path| dest.starts_with(path)),
+    }
 }
 
-pub fn takes_from(dest: &Path, files: &[PathBuf]) -> bool {
-    !holds_itself(dest, files) && !files.iter().any(|path| path.parent() == Some(dest))
+pub fn takes_from(ui: &Ui, dest: &Path, files: &[PathBuf]) -> bool {
+    !holds_itself(ui, dest, files)
+        && !match ui.carried_as(files) {
+            Some(carried) => carried.has_child_in(dest),
+            None => files.iter().any(|path| path.parent() == Some(dest)),
+        }
 }
 
-pub fn drop_allowed(dest: &Path, files: &[PathBuf]) -> bool {
-    can_write_into(dest) && takes_from(dest, files)
+pub fn drop_allowed(ui: &Ui, dest: &Path, files: &[PathBuf]) -> bool {
+    can_write_into(dest) && takes_from(ui, dest, files)
 }
 
 pub fn refuse_drop(ui: &mut Ui, dest: Option<&Path>, files: &[PathBuf]) {
@@ -2892,7 +2912,7 @@ pub fn refuse_drop(ui: &mut Ui, dest: Option<&Path>, files: &[PathBuf]) {
     };
     if !can_write_into(dest) {
         toast(ui, "You can’t add files to this folder", None);
-    } else if holds_itself(dest, files) {
+    } else if holds_itself(ui, dest, files) {
         toast(ui, "A folder can’t be moved into itself", None);
     }
 }
@@ -2946,7 +2966,7 @@ fn usual_operation(ui: &Ui, dest: &Path, files: &[PathBuf]) -> Option<rune::Drag
     use tally_core::config::DropAction;
     match ui.services.config().general.drop_action {
         DropAction::Auto => {
-            let same = same_filesystem(files, dest, |path| DEVICE.get(path));
+            let same = same_filesystem(files, ui.carried_as(files), dest, |path| DEVICE.get(path));
             Some(if same == Some(true) {
                 DragOperation::Move
             } else {
@@ -2960,7 +2980,7 @@ fn usual_operation(ui: &Ui, dest: &Path, files: &[PathBuf]) -> Option<rune::Drag
 }
 
 pub fn drop_feedback(ui: &Ui, dest: &Path, info: &rune::DropInfo) -> rune::DropFeedback {
-    if !can_write_into(dest) || !takes_from(dest, info.paths()) {
+    if !can_write_into(dest) || !takes_from(ui, dest, info.paths()) {
         return rune::DropFeedback::none();
     }
     let operation = held_operation(info.mods())
@@ -2991,7 +3011,7 @@ fn place_files(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], asked: Option<rune
         ui.services.offload(
             ui.id,
             move || {
-                let same = same_filesystem(&files, &dest, |path| Some(DEVICE.learn(path)));
+                let same = same_filesystem(&files, None, &dest, |path| Some(DEVICE.learn(path)));
                 let operation = if same == Some(true) {
                     DragOperation::Move
                 } else {

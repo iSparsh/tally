@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2114,7 +2115,7 @@ pub struct Ui {
     pub search_scope: TypingMode,
     pub palette: Option<crate::palette::PaletteState>,
     pub send_picker: Option<crate::nearby::SendPickerState>,
-    pub moving: Option<Vec<PathBuf>>,
+    pub moving: Option<PathSet>,
     pub nearby: crate::nearby::NearbyState,
     pub glance: Option<Glance>,
     pub dialog: Option<Dialog>,
@@ -2153,6 +2154,7 @@ pub struct Ui {
     pub trash_hovered: bool,
     pub spring: Option<(SpringTarget, Instant)>,
     pub dragging: Selection,
+    pub carried: Option<PathSet>,
     pub marquee: Option<crate::marquee::Marquee>,
     pub status_note: Option<StatusNote>,
     pub chooser_mode: bool,
@@ -2194,6 +2196,97 @@ pub struct Ui {
     pub closed_tabs: Vec<Location>,
 }
 
+pub struct PathSet {
+    files: Vec<PathBuf>,
+    members: HashSet<PathBuf>,
+    parents: HashSet<PathBuf>,
+    orphan: bool,
+    remote: bool,
+    seen: Cell<usize>,
+}
+
+impl PathSet {
+    pub fn new(files: Vec<PathBuf>) -> PathSet {
+        let mut members = HashSet::with_capacity(files.len());
+        let mut parents = HashSet::new();
+        let mut orphan = false;
+        let mut remote = false;
+        let mut last = None;
+        for file in &files {
+            members.insert(file.clone());
+            match file.parent() {
+                Some(parent) if last != Some(parent.as_os_str()) => {
+                    last = Some(parent.as_os_str());
+                    if !parents.contains(parent) {
+                        parents.insert(parent.to_path_buf());
+                    }
+                }
+                Some(_) => {}
+                None => orphan = true,
+            }
+            remote |= tally_core::operations::is_remote(file);
+        }
+        PathSet {
+            files,
+            members,
+            parents,
+            orphan,
+            remote,
+            seen: Cell::new(0),
+        }
+    }
+
+    pub fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.members.contains(path)
+    }
+
+    pub fn holds(&self, dest: &Path) -> bool {
+        dest.ancestors().any(|folder| self.members.contains(folder))
+            || self.members.contains(Path::new(""))
+    }
+
+    pub fn has_child_in(&self, dest: &Path) -> bool {
+        self.parents.contains(dest)
+    }
+
+    pub fn all_in(&self, dest: &Path) -> bool {
+        !self.orphan && self.parents.len() <= usize::from(self.parents.contains(dest))
+    }
+
+    pub fn parents(&self) -> impl Iterator<Item = Option<&Path>> {
+        self.parents
+            .iter()
+            .map(|parent| Some(parent.as_path()))
+            .chain(self.orphan.then_some(None))
+    }
+
+    pub fn has_remote(&self) -> bool {
+        self.remote
+    }
+
+    fn is(&self, files: &[PathBuf]) -> bool {
+        if files.len() != self.files.len()
+            || files.first() != self.files.first()
+            || files.last() != self.files.last()
+        {
+            return false;
+        }
+        let at = files.as_ptr().addr();
+        if self.seen.get() == at {
+            return true;
+        }
+        let same = files == self.files;
+        if same {
+            self.seen.set(at);
+        }
+        same
+    }
+}
+
 fn remember_closed(closed: &mut Vec<Location>, tab: &Tab) {
     closed.push(tab.active_pane().location.clone());
     if closed.len() > 20 {
@@ -2213,7 +2306,11 @@ impl Ui {
     pub fn moving_away(&self, path: &Path) -> bool {
         self.moving
             .as_ref()
-            .is_some_and(|paths| paths.iter().any(|moving| moving == path))
+            .is_some_and(|moving| moving.contains(path))
+    }
+
+    pub fn carried_as(&self, files: &[PathBuf]) -> Option<&PathSet> {
+        self.carried.as_ref().filter(|carried| carried.is(files))
     }
 
     pub fn managed_mount_path(&self, remote: &str) -> Option<PathBuf> {
@@ -2361,6 +2458,7 @@ impl Ui {
             trash_hovered: false,
             spring: None,
             dragging: Selection::default(),
+            carried: None,
             marquee: None,
             status_note: None,
             chooser_mode,

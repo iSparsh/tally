@@ -394,7 +394,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         content = chooser(s, k, content, &mut layer);
     }
     if let Some(files) = &s.moving {
-        content = move_bar(s, k, content, files);
+        content = move_bar(s, k, content, files.files());
     }
 
     let status = el().h(edge_gutter());
