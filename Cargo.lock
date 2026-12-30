@@ -2073,6 +2073,7 @@ dependencies = [
  "flate2",
  "gio",
  "globset",
+ "ignore",
  "image",
  "libc",
  "parking_lot",

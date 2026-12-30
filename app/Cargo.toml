@@ -34,6 +34,7 @@ tracing-subscriber.workspace = true
 tracing-journald.workspace = true
 regex.workspace = true
 walkdir.workspace = true
+ignore.workspace = true
 png = "0.18"
 globset = "0.4"
 rustix = { workspace = true, features = ["event", "fs", "process"] }
