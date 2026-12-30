@@ -213,7 +213,7 @@ fn empty_search_and_clear_button_restore_folder_and_cancel_search() {
             b.assert_restored(&search);
             assert!(b.rt.state.search_open && b.rt.state.search_edit.text.is_empty());
             assert_eq!(b.rows(), FOLDER);
-            b.click("Clear");
+            b.key(Key::Escape);
             assert!(!b.rt.state.search_open);
         }
     });

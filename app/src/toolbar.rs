@@ -446,16 +446,10 @@ fn search_field(s: &Ui, k: &Kit) -> El {
         .leading_icon(&lucide::SEARCH)
         .clear_button()
         .on_action(|s: &mut Ui, tx: &mut rune::Tx| {
-            if s.search_edit.text.is_empty() {
-                actions::clear_search(s);
-                s.focus = FocusArea::View;
-                crate::keys::back_to_pane(s, tx);
-            } else {
-                s.search_edit.replace_text("");
-                s.search_edit.focused = true;
-                actions::run_search(s);
-                tx.focus("search-field", false);
-            }
+            s.search_edit.replace_text("");
+            s.search_edit.focused = true;
+            actions::run_search(s);
+            tx.focus("search-field", false);
         })
         .on_edit(|s: &mut Ui| &mut s.search_edit)
         .on_change(|s: &mut Ui, _| actions::run_search(s))
