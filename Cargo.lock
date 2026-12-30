@@ -2065,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "tally"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "tally-core"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "bzip2",
@@ -2132,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "tally-tear-history"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "serde",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "tally-tear-transfers"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "serde",

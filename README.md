@@ -47,7 +47,7 @@ sudo zypper install gcc gcc-c++ make git pkg-config cmake fontconfig-devel      
 Clone the latest alpha (or drop `--branch` for `main`) and build:
 
 ```sh
-git clone --branch v0.1.0-alpha.3 https://github.com/iSparsh/tally.git
+git clone --branch v0.1.0-alpha.4 https://github.com/iSparsh/tally.git
 cd tally
 cargo build --release --locked
 ./target/release/tally

@@ -29,8 +29,8 @@
     from one place, with a Folders mode for quick navigation.
 11. **Agent support and IPC:** a window definition format and lean IPC for
     agent-driven workflows.
-12. **Fast search:** a Rust search path with directory walking and fuzzy
-    matching backed by `fff-search`.
+12. **Fast search:** fuzzy search over an index that is kept on disk, so
+    results are ready when Tally opens.
 13. **Go to:** the palette's Folders mode, with common system paths, recently
     visited folders, and path autocompletion, bound to Ctrl+Shift+P by default.
 14. **Logging:** systemd journal support following the volatile-log convention
