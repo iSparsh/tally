@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 3 ]]; then
+  echo "Usage: packaging/deb/build TARBALL VERSION OUT_DIR" >&2
+  exit 2
+fi
+tarball=$1
+version=$2
+out=$3
+here=$(cd "$(dirname "$0")" && pwd)
+arch=$(dpkg --print-architecture)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+umask 022
+
+mkdir -p "$work/pkg/DEBIAN" "$work/src/debian"
+chmod 755 "$work" "$work/pkg"
+tar -C "$work/pkg" --strip-components=1 --no-same-owner -xzf "$tarball"
+install -Dm644 "$work/pkg/usr/share/doc/tally/LICENSE" "$work/pkg/usr/share/doc/tally-fm/copyright"
+
+printf 'Source: tally-fm\n\nPackage: tally-fm\nArchitecture: any\n' > "$work/src/debian/control"
+shlibs=$(cd "$work/src" && dpkg-shlibdeps -O -e"$work/pkg/usr/bin/tally" | sed -n 's/^shlibs:Depends=//p' | sed 's/libglib2.0-0t64 ([^)]*), //;s/, libglib2.0-0t64 ([^)]*)//')
+[[ -n $shlibs ]]
+size=$(du -sk --exclude=DEBIAN "$work/pkg" | cut -f1)
+
+sed -e "s/@VERSION@/${version/-/\~}-1/" -e "s/@ARCH@/$arch/" -e "s/@SIZE@/$size/" \
+  -e "s/@SHLIBS@/$shlibs/" "$here/control" > "$work/pkg/DEBIAN/control"
+dpkg-deb --root-owner-group --build "$work/pkg" "$out/tally-fm_${version}_$arch.deb"

@@ -1,0 +1,15 @@
+Package: tally-fm
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Tally contributors <iSparsh@users.noreply.github.com>
+Installed-Size: @SIZE@
+Section: utils
+Priority: optional
+Homepage: https://github.com/iSparsh/tally
+Depends: @SHLIBS@, libglib2.0-0t64 (>= 2.76), libfontconfig1, libwayland-client0, libxkbcommon0, libvulkan1, shared-mime-info, hicolor-icon-theme
+Recommends: mesa-vulkan-drivers, fonts-dejavu-core | fonts-noto-core | fonts-liberation, bubblewrap, gvfs, gvfs-backends, udisks2, libheif1, libdav1d7, libgstreamer1.0-0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, poppler-utils, ffmpeg | ffmpegthumbnailer, xdg-desktop-portal, libicu74 | libicu76 | libicu78
+Suggests: 7zip, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, fuse3, sshfs, rclone, tailscale, zoxide
+Conflicts: tally
+Description: fast, native file manager for Wayland
+ Grid, list and Miller views, tabs and split view, archives, drives, remote
+ locations, a command palette that searches files, and a desktop file chooser.
