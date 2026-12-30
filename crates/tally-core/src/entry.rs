@@ -22,6 +22,12 @@ pub enum LinkState {
 }
 
 #[derive(Clone, Debug, Default)]
+struct DetailsExtra {
+    remote_version: Option<crate::remote::Version>,
+    error: Option<Box<str>>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Details {
     pub size: u64,
     pub modified: Option<SystemTime>,
@@ -33,8 +39,7 @@ pub struct Details {
     pub nlink: u32,
     pub inode: u64,
     pub dev: u64,
-    pub(crate) remote_version: Option<Box<crate::remote::Version>>,
-    pub error: Option<Box<str>>,
+    extra: Option<Box<DetailsExtra>>,
 }
 
 static UNREAD: Details = Details {
@@ -48,8 +53,7 @@ static UNREAD: Details = Details {
     nlink: 1,
     inode: 0,
     dev: 0,
-    remote_version: None,
-    error: None,
+    extra: None,
 };
 
 pub const ROOT: u32 = 0;
@@ -125,16 +129,21 @@ impl Count {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct FolderMeasure {
+    size: Count,
+    items: Count,
+    partial: Flag,
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
-    folder: Arc<OsStr>,
+    folder: Arc<OsString>,
     pub name: Box<str>,
     rare: Option<Box<Rare>>,
     details: OnceLock<Details>,
     mime: OnceLock<Option<&'static Mime>>,
-    folder_size: Count,
-    folder_items: Count,
-    folder_partial: Flag,
+    measured: OnceLock<Box<FolderMeasure>>,
     score: Score,
     pub kind: EntryKind,
     pub link_state: LinkState,
@@ -250,7 +259,7 @@ impl Entry {
         entry
     }
 
-    pub(crate) fn from_uri(folder: Arc<OsStr>, leaf: &OsStr, name: &OsStr) -> Entry {
+    pub(crate) fn from_uri(folder: Arc<OsString>, leaf: &OsStr, name: &OsStr) -> Entry {
         let mut entry = Self::named(folder, leaf);
         if name != leaf {
             entry.rename(name);
@@ -260,7 +269,7 @@ impl Entry {
 
     pub(crate) fn unlisted(path: PathBuf) -> Entry {
         let (folder, leaf) = split_path(&path);
-        let mut entry = Self::named(folder.into(), leaf);
+        let mut entry = Self::named(Arc::new(folder.to_os_string()), leaf);
         let raw = path.file_name().unwrap_or(path.as_os_str());
         if raw != leaf {
             entry.rename(raw);
@@ -268,16 +277,14 @@ impl Entry {
         entry
     }
 
-    fn named(folder: Arc<OsStr>, leaf: &OsStr) -> Entry {
+    fn named(folder: Arc<OsString>, leaf: &OsStr) -> Entry {
         let mut entry = Entry {
             folder,
             name: Box::default(),
             rare: None,
             details: OnceLock::new(),
             mime: OnceLock::new(),
-            folder_size: Count::default(),
-            folder_items: Count::default(),
-            folder_partial: Flag::default(),
+            measured: OnceLock::new(),
             score: Score::default(),
             kind: EntryKind::Other,
             link_state: LinkState::Unchecked,
@@ -320,17 +327,17 @@ impl Entry {
     pub fn path(&self) -> PathBuf {
         let leaf = self.leaf();
         let mut path = OsString::with_capacity(self.folder.len() + leaf.len());
-        path.push(&self.folder);
+        path.push(self.folder.as_os_str());
         path.push(leaf);
         path.into()
     }
 
     pub fn is_at(&self, path: &Path) -> bool {
-        split_path(path) == (&*self.folder, self.leaf())
+        split_path(path) == (self.folder.as_os_str(), self.leaf())
     }
 
     pub(crate) fn parts(&self) -> (&OsStr, &OsStr) {
-        (&self.folder, self.leaf())
+        (self.folder.as_os_str(), self.leaf())
     }
 
     pub fn link_target(&self) -> Option<&Path> {
@@ -371,7 +378,7 @@ impl Entry {
     }
 
     pub(crate) fn listed(
-        folder: Arc<OsStr>,
+        folder: Arc<OsString>,
         leaf: &OsStr,
         kind: EntryKind,
         follow_links: bool,
@@ -383,7 +390,7 @@ impl Entry {
     }
 
     pub(crate) fn listed_with_details(
-        folder: Arc<OsStr>,
+        folder: Arc<OsString>,
         leaf: &OsStr,
         kind: EntryKind,
         details: Details,
@@ -403,7 +410,7 @@ impl Entry {
                 entry.kind = meta.file_type().into();
                 entry.details = OnceLock::from(Details::from(&meta));
             }
-            Err(e) => entry.error = Some(e.to_string().into()),
+            Err(e) => entry.set_error(Some(e.to_string().into())),
         }
         entry.resolve_link(follow_links);
         entry.mime();
@@ -528,27 +535,33 @@ impl Entry {
     }
 
     pub fn folder_size(&self) -> Option<u64> {
-        self.folder_size.get()
+        self.measured.get().and_then(|m| m.size.get())
     }
 
     pub fn folder_items(&self) -> Option<u64> {
-        self.folder_items.get()
+        self.measured.get().and_then(|m| m.items.get())
     }
 
     pub fn folder(&self) -> Measured {
-        Measured {
-            size: self.folder_size(),
-            items: self.folder_items(),
-            partial: self.folder_partial.0.load(AtomicOrdering::Relaxed),
-        }
+        self.measured
+            .get()
+            .map_or_else(Measured::default, |m| Measured {
+                size: m.size.get(),
+                items: m.items.get(),
+                partial: m.partial.0.load(AtomicOrdering::Relaxed),
+            })
     }
 
     pub fn set_folder(&self, found: Measured) {
-        self.folder_size.set(found.size);
-        self.folder_items.set(found.items);
-        self.folder_partial
-            .0
-            .store(found.partial, AtomicOrdering::Relaxed);
+        if found == Measured::default() && self.measured.get().is_none() {
+            return;
+        }
+        let m = self
+            .measured
+            .get_or_init(|| Box::new(FolderMeasure::default()));
+        m.size.set(found.size);
+        m.items.set(found.items);
+        m.partial.0.store(found.partial, AtomicOrdering::Relaxed);
     }
 
     pub fn score(&self) -> u32 {
@@ -565,7 +578,7 @@ impl Entry {
 
     pub fn rights(&self, euid: u32) -> Rights {
         let fixed = !self.has_details()
-            || self.error.is_some()
+            || self.error().is_some()
             || self.kind == EntryKind::Symlink
             || self.archive_index().is_some()
             || !self.path().is_absolute();
@@ -594,6 +607,36 @@ impl Entry {
 }
 
 impl Details {
+    pub fn error(&self) -> Option<&str> {
+        self.extra.as_ref()?.error.as_deref()
+    }
+
+    pub fn set_error(&mut self, error: Option<Box<str>>) {
+        if let Some(error) = error {
+            self.extra.get_or_insert_default().error = Some(error);
+        } else if let Some(extra) = self.extra.as_mut() {
+            extra.error = None;
+            if extra.remote_version.is_none() {
+                self.extra = None;
+            }
+        }
+    }
+
+    pub(crate) fn remote_version(&self) -> Option<&crate::remote::Version> {
+        self.extra.as_ref()?.remote_version.as_ref()
+    }
+
+    pub(crate) fn set_remote_version(&mut self, version: Option<crate::remote::Version>) {
+        if let Some(version) = version {
+            self.extra.get_or_insert_default().remote_version = Some(version);
+        } else if let Some(extra) = self.extra.as_mut() {
+            extra.remote_version = None;
+            if extra.error.is_none() {
+                self.extra = None;
+            }
+        }
+    }
+
     fn of(meta: std::io::Result<Metadata>) -> Details {
         match meta {
             Ok(meta) => Details::from(&meta),
@@ -602,10 +645,9 @@ impl Details {
     }
 
     fn failed(error: impl std::fmt::Display) -> Details {
-        Details {
-            error: Some(error.to_string().into()),
-            ..UNREAD.clone()
-        }
+        let mut details = UNREAD.clone();
+        details.set_error(Some(error.to_string().into()));
+        details
     }
 
     pub(crate) fn at(folder: &impl AsFd, name: &OsStr) -> std::io::Result<Details> {
@@ -635,8 +677,7 @@ impl Details {
             nlink: stat.stx_nlink,
             inode: stat.stx_ino,
             dev: rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor),
-            remote_version: None,
-            error: None,
+            extra: None,
         })
     }
 }
@@ -655,8 +696,7 @@ impl From<&Metadata> for Details {
             nlink: meta.nlink() as u32,
             inode: meta.ino(),
             dev: meta.dev(),
-            remote_version: None,
-            error: None,
+            extra: None,
         }
     }
 }

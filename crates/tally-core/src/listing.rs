@@ -286,12 +286,12 @@ fn place_of_pair(places: &[u32], keys: &[u64], key: u64, idx: u32) -> usize {
     places.partition_point(|&i| (keys[i as usize], i) < (key, idx))
 }
 
-fn folder_prefix(path: &Path) -> Arc<OsStr> {
+fn folder_prefix(path: &Path) -> Arc<OsString> {
     let mut parent = path.as_os_str().to_owned();
     if !parent.as_bytes().ends_with(b"/") {
         parent.push("/");
     }
-    parent.into()
+    Arc::new(parent)
 }
 
 impl Entries {
@@ -533,7 +533,7 @@ fn local_names(path: &Path, opts: &ListOptions) -> anyhow::Result<Names> {
     };
     if let Some(error) = failure {
         let mut entry = Entry::unlisted(path.join("<unreadable>"));
-        entry.error = Some(error.to_string().into());
+        entry.set_error(Some(error.to_string().into()));
         entries.push(entry);
     }
     Ok(Names {

@@ -5,7 +5,7 @@ use gio::glib;
 use gio::prelude::*;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -304,13 +304,13 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
     };
     let container = children.container();
     let container_uri = container.uri();
-    let mut shared_folder: Arc<OsStr> = if container_uri.ends_with('/') {
-        Arc::from(OsStr::new(container_uri.as_str()))
+    let mut shared_folder: Arc<OsString> = if container_uri.ends_with('/') {
+        Arc::new(OsString::from(container_uri.as_str()))
     } else {
         let mut base = String::with_capacity(container_uri.len() + 1);
         base.push_str(container_uri.as_str());
         base.push('/');
-        Arc::from(OsStr::new(&base))
+        Arc::new(OsString::from(base))
     };
     let plain_ok = is_hierarchical_scheme(container_uri.as_str());
     let mut out = Vec::new();
@@ -325,12 +325,12 @@ fn enumerate(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<Entry>> {
             let child = children.child(&info);
             let child_uri = child.uri();
             let (child_folder, leaf) = crate::entry::split_path(Path::new(child_uri.as_str()));
-            if child_folder != &*shared_folder {
-                shared_folder = Arc::from(child_folder);
+            if child_folder != shared_folder.as_os_str() {
+                shared_folder = Arc::new(child_folder.to_os_string());
             }
             Entry::from_uri(Arc::clone(&shared_folder), leaf, raw)
         };
-        entry.remote_version = Some(Box::new(Version::from_info(&info)));
+        entry.set_remote_version(Some(Version::from_info(&info)));
         entry.kind = match info.file_type() {
             gio::FileType::Directory => EntryKind::Dir,
             gio::FileType::SymbolicLink => EntryKind::Symlink,
@@ -852,6 +852,7 @@ fn save_from_prompt(save: prompt::Save) -> gio::PasswordSave {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::ffi::OsStr;
     use std::rc::Rc;
 
     fn handler(
@@ -1144,8 +1145,8 @@ mod tests {
         assert_eq!(entries.len(), 2);
         for entry in &entries {
             assert_eq!(entry.kind, EntryKind::File);
-            assert!(entry.error.is_none());
-            assert!(entry.remote_version.is_some());
+            assert!(entry.error().is_none());
+            assert!(entry.remote_version().is_some());
             assert!(!entry.has_rare());
             assert_ne!(entry.known_mime(), Some("application/pdf"));
             assert_ne!(entry.known_mime(), Some("application/x-shellscript"));
@@ -1206,7 +1207,7 @@ mod tests {
             raw_entry.path().as_os_str(),
             OsStr::new(expected_raw_uri.as_str())
         );
-        let shared = Arc::from(OsStr::new("sftp://host/dir/"));
+        let shared = Arc::new(OsString::from("sftp://host/dir/"));
         let same = Entry::from_uri(
             Arc::clone(&shared),
             OsStr::new("doc.txt"),

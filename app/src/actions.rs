@@ -2520,7 +2520,7 @@ pub fn recheck_properties(ui: &mut Ui, pane: u64) {
             match entry {
                 _ if !same => {}
                 None => ui.dialog = None,
-                Some(entry) if entry.error.is_none() && facts(&entry) != before => {
+                Some(entry) if entry.error().is_none() && facts(&entry) != before => {
                     show_properties(ui, entry)
                 }
                 Some(_) => {}
@@ -2530,12 +2530,12 @@ pub fn recheck_properties(ui: &mut Ui, pane: u64) {
 }
 
 fn show_properties(ui: &mut Ui, entry: tally_core::Entry) {
-    if let Some(error) = entry.error.clone() {
+    if let Some(error) = entry.error() {
         error_for_path(
             ui,
             "Could not read properties",
             &entry.path(),
-            error,
+            error.to_owned(),
             Some("Properties"),
         );
         return;

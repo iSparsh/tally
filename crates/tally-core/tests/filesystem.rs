@@ -295,7 +295,7 @@ fn gio_enumeration_preserves_newlines_tabs_and_link_identity() {
     assert!(
         entries
             .iter()
-            .any(|e| &*e.name == "line\nwith\ttab" && e.size == 5 && e.error.is_none())
+            .any(|e| &*e.name == "line\nwith\ttab" && e.size == 5 && e.error().is_none())
     );
     assert!(
         entries
