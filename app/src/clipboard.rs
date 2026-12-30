@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use rune::{ClipboardOffer, Tx};
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tally_core::location::{Location, file_uri, uri_to_path};
 
 use crate::actions;
@@ -26,6 +26,7 @@ struct Selection {
 }
 
 static CLIP: Mutex<Option<Selection>> = Mutex::new(None);
+static COPY_REQUEST: AtomicU64 = AtomicU64::new(0);
 static CUTTING: AtomicBool = AtomicBool::new(false);
 
 fn offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
@@ -75,17 +76,23 @@ pub fn copy(s: &mut Ui, cut: bool, tx: &mut Tx) {
     if selected.len() <= COPY_IN_PLACE {
         return set(selected.iter().collect(), cut, tx);
     }
+    let request = COPY_REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     s.services.offload(
         s.id,
         move || {
             let paths: Vec<_> = selected.iter().collect();
             (offer(&paths, cut), paths.into_iter().collect())
         },
-        move |_, tx, (content, paths)| hold(content, paths, cut, tx),
+        move |_, tx, (content, paths)| {
+            if COPY_REQUEST.load(Ordering::Relaxed) == request {
+                hold(content, paths, cut, tx);
+            }
+        },
     );
 }
 
 pub fn set(paths: Vec<PathBuf>, cut: bool, tx: &mut Tx) {
+    COPY_REQUEST.fetch_add(1, Ordering::Relaxed);
     hold(offer(&paths, cut), paths.into_iter().collect(), cut, tx);
 }
 
@@ -382,6 +389,60 @@ pub fn is_cut(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_cut_cannot_replace_a_newer_copy() {
+        crate::isolated_test::run(
+            "clipboard::tests::a_slow_cut_cannot_replace_a_newer_copy",
+            || {
+                use crate::keys::tests::{Fixture, until};
+                let mut f = Fixture::new(&["new"]);
+                let new = f.path("new");
+                f.rt.update(|s, tx| {
+                    s.pane_mut().selection = (0..=COPY_IN_PLACE)
+                        .map(|n| PathBuf::from(format!("/tmp/{n}")))
+                        .collect();
+                    copy(s, true, tx);
+                    set(vec![new.clone()], false, tx);
+                });
+                until(&mut f, |_| true);
+                assert_eq!(summary(), Some((1, false)));
+                assert!(CLIP.lock().as_ref().unwrap().paths.contains(&new));
+            },
+        );
+    }
+
+    #[test]
+    fn partial_moves_keep_only_unfinished_cut_items_and_respect_new_owners() {
+        crate::isolated_test::run(
+            "clipboard::tests::partial_moves_keep_only_unfinished_cut_items_and_respect_new_owners",
+            || {
+                use crate::keys::tests::Fixture;
+                use tally_core::operations::{OpContext, move_paths};
+                let mut f = Fixture::new(&["first", "second", "new"]);
+                let first = f.path("first");
+                let second = f.path("second");
+                let dest = f.path("dest");
+                std::fs::create_dir(&dest).unwrap();
+                let paths = vec![first.clone(), second.clone()];
+                std::fs::remove_file(&second).unwrap();
+                let report = move_paths(&paths, &dest, &OpContext::default());
+                assert_eq!(report.failed.len(), 1);
+                f.rt.update(|_, tx| {
+                    set(paths, true, tx);
+                    CLIP.lock().as_mut().unwrap().paste = Some(5);
+                    finished(5, &report, tx);
+                    assert!(!is_cut(&first));
+                    assert!(is_cut(&second));
+                    CLIP.lock().as_mut().unwrap().paste = Some(6);
+                    set(vec![first.clone()], false, tx);
+                    finished(6, &report, tx);
+                    assert_eq!(summary(), Some((1, false)));
+                    assert!(CLIP.lock().as_ref().unwrap().paths.contains(&first));
+                });
+            },
+        );
+    }
 
     #[test]
     fn remote_and_local_files_are_available_to_other_desktops_and_terminals() {
