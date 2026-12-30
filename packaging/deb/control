@@ -1,7 +1,7 @@
 Package: tally-fm
 Version: @VERSION@
 Architecture: @ARCH@
-Maintainer: Tally contributors <iSparsh@users.noreply.github.com>
+Maintainer: Tally contributors <sparsh@sparshmishra.com>
 Installed-Size: @SIZE@
 Section: utils
 Priority: optional
