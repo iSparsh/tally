@@ -980,6 +980,16 @@ pub enum AppCommand {
 }
 
 impl AppCommand {
+    pub fn needs_browser(&self) -> bool {
+        matches!(
+            self,
+            AppCommand::Reveal { .. }
+                | AppCommand::Properties(_)
+                | AppCommand::Action { .. }
+                | AppCommand::Focus { .. }
+        )
+    }
+
     pub fn target(&self) -> Option<u64> {
         match self {
             AppCommand::SetWindow { window, .. }
@@ -1417,6 +1427,10 @@ impl Services {
         self.choosers.is_open()
     }
 
+    pub fn serving(&self) -> bool {
+        self.chooser_open() || self.registry.first().is_some() || self.working()
+    }
+
     pub fn take_dirty(&self, window: u64) -> bool {
         self.dirty.lock().remove(&window)
     }
@@ -1545,7 +1559,7 @@ impl Services {
         Config::path()
     }
 
-    fn shared(&self) -> Arc<Services> {
+    pub fn shared(&self) -> Arc<Services> {
         SERVICES.get().cloned().unwrap_or_else(Services::global)
     }
 
@@ -2734,9 +2748,23 @@ impl Services {
         self.wake();
     }
 
+    pub fn stand_in(&self) -> Option<u64> {
+        let closed = self.closed.lock();
+        self.wakers
+            .lock()
+            .keys()
+            .filter(|id| !closed.contains(id))
+            .min()
+            .copied()
+    }
+
+    pub fn answers_commands(&self) -> bool {
+        self.registry.first().or_else(|| self.stand_in()).is_some()
+    }
+
     pub fn take_commands_for(&self, window: u64) -> Vec<AppCommand> {
         let focused = self.registry.focused();
-        let primary = self.registry.first();
+        let primary = self.registry.first().or_else(|| self.stand_in());
         let mut queue = self.commands.lock();
         let mut out = Vec::new();
         let mut keep = VecDeque::new();

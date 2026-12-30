@@ -198,7 +198,7 @@ pub fn follow_view_settings(ui: &mut Ui, before: &Views, config: &Config) {
 
 pub fn persist_view(ui: &Ui) {
     let config = ui.services.config();
-    if ui.chooser_request.is_none() && config.views.remember_folder_views {
+    if ui.browses() && config.views.remember_folder_views {
         let state = ui.pane().view_folder_state(&config);
         ui.services
             .state

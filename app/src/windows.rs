@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{AppSpec, TransientParent, WindowSpec};
 
@@ -7,6 +7,7 @@ use crate::services::Services;
 use crate::state::{Leaving, Ui};
 
 const STOP_LIMIT: Duration = Duration::from_secs(5);
+const HOST_LIMIT: Duration = Duration::from_secs(30);
 
 pub fn spec() -> AppSpec<Ui> {
     let config = Services::global().config();
@@ -129,6 +130,32 @@ pub fn come_back(s: &mut Ui) {
     s.services.take_back_notice();
 }
 
+pub fn watch_host(services: &Services) {
+    let services = services.shared();
+    std::thread::Builder::new()
+        .name("tally-host".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(HOST_LIMIT);
+                services.wake();
+            }
+        })
+        .ok();
+}
+
+pub fn poll_host(s: &mut Ui, since: Instant, tx: &mut rune::Tx) {
+    s.services.take_dirty(s.id);
+    s.services.drain(s.id);
+    for command in s.services.take_commands_for(s.id) {
+        crate::runtime::handle_command(s, command, tx);
+    }
+    if s.services.serving() {
+        s.hosting = Some(Instant::now());
+    } else if since.elapsed() >= HOST_LIMIT {
+        tx.quit();
+    }
+}
+
 pub fn poll(s: &mut Ui, tx: &mut rune::Tx) {
     match s.leaving {
         Some(Leaving::Stopping { since }) => {
@@ -193,6 +220,7 @@ pub fn open_new_window(s: &Ui, location: tally_core::location::Location) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::AppCommand;
 
     #[test]
     fn chooser_parent_accepts_portal_window_handles() {
@@ -232,6 +260,54 @@ mod tests {
                 rt.frame(0.1);
                 assert!(!services.registry.ids().contains(&closing_id));
                 assert_eq!(services.registry.ids(), [kept_id]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_hidden_host_answers_until_a_browser_window_opens() {
+        crate::isolated_test::run(
+            "windows::tests::a_hidden_host_answers_until_a_browser_window_opens",
+            || {
+                let ask = || AppCommand::Action {
+                    window: None,
+                    action: "navigate".into(),
+                    args: serde_json::json!("/usr"),
+                    reply: None,
+                };
+                let host = Ui::new_host();
+                let services = host.services.clone();
+                assert!(!services.answers_commands());
+                services.attach(host.id, std::sync::Arc::new(|| ()));
+                assert!(services.registry.ids().is_empty());
+                assert!(services.answers_commands());
+                services.push_command(ask());
+                assert_eq!(services.take_commands_for(host.id).len(), 1);
+
+                let browser = Ui::new(None, None);
+                services.attach(browser.id, std::sync::Arc::new(|| ()));
+                services.push_command(ask());
+                assert!(services.take_commands_for(host.id).is_empty());
+                assert_eq!(services.take_commands_for(browser.id).len(), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn a_host_stays_while_a_dialog_or_browser_window_is_open() {
+        crate::isolated_test::run(
+            "windows::tests::a_host_stays_while_a_dialog_or_browser_window_is_open",
+            || {
+                let services = Ui::new_host().services.clone();
+                assert!(!services.serving());
+                assert!(services.claim_chooser(7, 70));
+                assert!(services.serving());
+                services.release_chooser(7);
+                assert!(!services.serving());
+                let browser = Ui::new(None, None);
+                assert!(services.serving());
+                services.registry.remove(browser.id);
+                assert!(!services.serving());
             },
         );
     }

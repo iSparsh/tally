@@ -32,8 +32,11 @@ pub fn setup(s: &mut Ui, waker: Waker) {
         },
     );
     s.update_window_info();
-    if s.chooser_request.is_none() {
+    if s.browses() {
         s.services.registry.focus(s.id);
+    }
+    if s.hosting.is_some() {
+        crate::windows::watch_host(&s.services);
     }
     if s.services.config().advanced.ipc {
         crate::ipc::start(s.services.clone());
@@ -48,7 +51,7 @@ pub fn setup(s: &mut Ui, waker: Waker) {
     crate::bundled::look(s);
     s.services.background(crate::browser::learn_user_dirs);
     actions::read_templates(s);
-    if s.chooser_request.is_none() {
+    if s.browses() {
         actions::ensure_folder_tree(s);
     }
 }
@@ -64,6 +67,10 @@ fn answer_for_files() {
 }
 
 pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
+    if let Some(since) = s.hosting {
+        crate::windows::poll_host(s, since, tx);
+        return false;
+    }
     let shown = match &s.dialog {
         Some(Dialog::RemoteAuth { id, .. }) => Some(*id),
         _ => None,
@@ -158,8 +165,9 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    let first = s.first_command.take();
     let commands = s.services.take_commands_for(s.id);
-    for command in commands {
+    for command in first.into_iter().chain(commands) {
         changed = true;
         handle_command(s, command, tx);
     }
@@ -911,7 +919,24 @@ fn handle_event(
     let _ = tx;
 }
 
-fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
+fn open_browser_for(s: &mut Ui, command: AppCommand) {
+    if s.services.registry.first().is_some() {
+        s.services.push_command(command);
+        return;
+    }
+    let mut state = Ui::new(None, None);
+    state.waiting_for_files = matches!(command, AppCommand::Reveal { .. });
+    state.first_command = Some(command);
+    state.update_window_info();
+    let key = format!("tally-window-{}", state.id);
+    let _ = rune::open_window(crate::windows::window_spec(key, state));
+}
+
+pub fn handle_command(s: &mut Ui, command: AppCommand, tx: &mut Tx) {
+    if !s.browses() && command.needs_browser() && command.target() != Some(s.id) {
+        open_browser_for(s, command);
+        return;
+    }
     let quiet = matches!(
         command,
         AppCommand::OpenWindow { .. }
@@ -1344,10 +1369,6 @@ fn begin_chooser(
     request: PortalRequest,
     reply: crossbeam_channel::Sender<PortalResponse>,
 ) {
-    if s.chooser_request.is_some() {
-        let _ = reply.send(cancelled_chooser());
-        return;
-    }
     let id = request.id;
     let state = Ui::new_chooser(request, reply.clone());
     let window = state.id;

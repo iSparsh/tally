@@ -23,8 +23,8 @@ use tally_core::thumbnails::MediaInfo;
 
 use crate::selection::Selection;
 use crate::services::{
-    JobView, ListRequest, PortalRequest, PortalResponse, Reply, Services, WindowInfo, discard,
-    next_id,
+    AppCommand, JobView, ListRequest, PortalRequest, PortalResponse, Reply, Services, WindowInfo,
+    discard, next_id,
 };
 use crate::thumbs::Thumbs;
 
@@ -2181,6 +2181,8 @@ pub struct Ui {
     pub dropbox_folders: Vec<tally_core::nearby::rclone::DropboxFolder>,
     pub missing: tally_core::needs::Missing,
     pub waiting_for_files: bool,
+    pub hosting: Option<Instant>,
+    pub first_command: Option<AppCommand>,
     pub window_focused: std::cell::Cell<bool>,
     pub drive_busy: HashSet<PathBuf>,
     pub remote_busy: HashSet<String>,
@@ -2485,6 +2487,8 @@ impl Ui {
             dropbox_folders: Vec::new(),
             missing: Default::default(),
             waiting_for_files: false,
+            hosting: None,
+            first_command: None,
             window_focused: std::cell::Cell::new(true),
             drive_busy: HashSet::new(),
             remote_busy: HashSet::new(),
@@ -2512,6 +2516,13 @@ impl Ui {
         };
         ui.tuck_panels();
         ui.update_window_info();
+        ui
+    }
+
+    pub fn new_host() -> Ui {
+        let mut ui = Ui::new(None, None);
+        ui.hosting = Some(Instant::now());
+        ui.services.registry.remove(ui.id);
         ui
     }
 
@@ -2838,7 +2849,7 @@ impl Ui {
     }
 
     pub fn remember_arrival(&mut self, pane_id: u64) {
-        let remembers = self.chooser_request.is_none();
+        let remembers = self.browses();
         let Some(pane) = self.find_pane_mut(pane_id) else {
             return;
         };
@@ -3235,11 +3246,15 @@ impl Ui {
         self.update_window_info();
     }
 
+    pub fn browses(&self) -> bool {
+        self.chooser_request.is_none() && self.hosting.is_none()
+    }
+
     pub fn update_window_info(&mut self) {
         if self.closed {
             return;
         }
-        if self.chooser_request.is_some() {
+        if !self.browses() {
             return;
         }
         let mut def = WindowDef {
