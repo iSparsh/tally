@@ -1117,6 +1117,8 @@ fn delete_checked<T>(
     let mut sweep =
         Sweep::new(ctx, "Delete", targets.iter().map(|t| path_of(t).as_path())).forced();
     let resumed = ctx.journal.as_ref().is_some_and(Journal::resumed);
+    let mut forgotten = HashMap::new();
+    let mut completed = Vec::new();
     for target in targets {
         let path = path_of(target);
         if !ctx.wait_here() {
@@ -1132,11 +1134,16 @@ fn delete_checked<T>(
         } else {
             verify(target)
         };
-        match checked.and_then(|_| remove_trashed(roots, path, &mounts, &mut sweep)) {
-            Ok(()) => ctx.part(path, OpReport::one(), &mut report),
+        match checked.and_then(|_| remove_trashed(roots, path, &mounts, &mut sweep, &mut forgotten))
+        {
+            Ok(()) => completed.push(path.clone()),
             Err(_) if ctx.halt(&mut report) => break,
             Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
+    }
+    forget_directory_sizes(&mut forgotten);
+    for path in completed {
+        ctx.part(&path, OpReport::one(), &mut report);
     }
     report
 }
@@ -1159,27 +1166,32 @@ fn empty_in(roots: &[PathBuf], ctx: &OpContext) -> OpReport {
     }
     let mounts = removal_mounts();
     let mut sweep = Sweep::new(ctx, "Empty Trash", work.iter().map(PathBuf::as_path)).forced();
+    let mut forgotten = HashMap::new();
     for path in &work {
         if !ctx.wait_here() {
             report.cancelled = true;
+            forget_directory_sizes(&mut forgotten);
             return report;
         }
         sweep.starting(path);
         if ctx.halt(&mut report) {
+            forget_directory_sizes(&mut forgotten);
             return report;
         }
-        match remove_trashed(roots, path, &mounts, &mut sweep) {
+        match remove_trashed(roots, path, &mounts, &mut sweep, &mut forgotten) {
             Ok(()) => {
                 report.succeeded += 1;
                 report.items += 1;
             }
             Err(_) if ctx.cancelled() => {
                 report.cancelled = true;
+                forget_directory_sizes(&mut forgotten);
                 return report;
             }
             Err(e) => report.failed.push((path.clone(), format!("{e:#}"))),
         }
     }
+    forget_directory_sizes(&mut forgotten);
     for root in roots {
         report.succeeded += purge_orphan_infos(root);
         if report.failed.is_empty() {
@@ -1331,6 +1343,7 @@ fn remove_trashed(
     path: &Path,
     mounts: &[PathBuf],
     sweep: &mut Sweep,
+    forgotten: &mut HashMap<PathBuf, HashSet<OsString>>,
 ) -> Result<()> {
     let located = locate_trashed(roots, path)?;
     if let Err(error) = remove_in(
@@ -1340,9 +1353,12 @@ fn remove_trashed(
         mounts,
         sweep,
     ) {
-        forget_directory_size(&located.root, &located.name);
-        return Err(error)
-            .with_context(|| format!("could not remove {}", located.name.to_string_lossy()));
+        let message = format!("could not remove {}", located.name.to_string_lossy());
+        forgotten
+            .entry(located.root)
+            .or_default()
+            .insert(located.name);
+        return Err(error).with_context(|| message);
     }
     match fs::remove_file(
         located
@@ -1353,7 +1369,10 @@ fn remove_trashed(
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    forget_directory_size(&located.root, &located.name);
+    forgotten
+        .entry(located.root)
+        .or_default()
+        .insert(located.name);
     Ok(())
 }
 
@@ -1659,26 +1678,33 @@ impl DirectorySizes {
     }
 }
 
-fn forget_directory_size(root: &Path, name: &OsStr) {
-    let cache = root.join(DIRECTORY_SIZES);
-    let Ok(text) = fs::read_to_string(&cache) else {
-        return;
-    };
-    let wanted = name.as_bytes();
-    let kept: Vec<&str> = text
-        .lines()
-        .filter(|line| {
-            line.splitn(3, ' ')
-                .nth(2)
-                .is_none_or(|encoded| percent_decode_str(encoded).ne(wanted.iter().copied()))
-        })
-        .collect();
-    if kept.len() == text.lines().count() {
-        return;
+fn forget_directory_sizes(forgotten: &mut HashMap<PathBuf, HashSet<OsString>>) {
+    for (root, names) in forgotten.drain() {
+        if names.is_empty() {
+            continue;
+        }
+        let cache = root.join(DIRECTORY_SIZES);
+        let Ok(text) = fs::read_to_string(&cache) else {
+            continue;
+        };
+        let wanted: HashSet<&[u8]> = names.iter().map(|name| name.as_bytes()).collect();
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                let Some(encoded) = line.splitn(3, ' ').nth(2) else {
+                    return true;
+                };
+                let decoded: Vec<u8> = percent_decode_str(encoded).collect();
+                !wanted.contains(decoded.as_slice())
+            })
+            .collect();
+        if kept.len() == text.lines().count() {
+            continue;
+        }
+        drop_stale_sizes(&root);
+        let body = kept.iter().map(|l| format!("{l}\n")).collect::<String>();
+        let _ = crate::safe_fs::write_atomic(&cache, |f| Ok(f.write_all(body.as_bytes())?));
     }
-    drop_stale_sizes(root);
-    let body = kept.iter().map(|l| format!("{l}\n")).collect::<String>();
-    let _ = crate::safe_fs::write_atomic(&cache, |f| Ok(f.write_all(body.as_bytes())?));
 }
 
 pub fn ensure_trash_root(topdir: &Path) -> Result<PathBuf> {
@@ -2414,6 +2440,146 @@ mod tests {
         delete_items_in(&roots, &[root.join("files/d")], &OpContext::default());
         let cache = fs::read_to_string(root.join("directorysizes")).unwrap();
         assert_eq!(cache, "20 200 keep%20me\n30 300 keep\n");
+    }
+
+    #[test]
+    fn deleting_several_folders_prunes_the_directory_size_cache_in_one_update() {
+        let (_dir, root, roots) = fixture();
+        for name in ["a", "b", "keep", "space folder"] {
+            fs::create_dir_all(root.join(FILES_DIR).join(name)).unwrap();
+        }
+        fs::write(
+            root.join(DIRECTORY_SIZES),
+            "10 100 a\n20 200 b\n30 300 keep\n40 400 space%20folder\n50 500 other\n",
+        )
+        .unwrap();
+        let targets: Vec<PathBuf> = ["a", "b", "space folder"]
+            .map(|name| root.join(FILES_DIR).join(name))
+            .into_iter()
+            .collect();
+        let report = delete_items_in(&roots, &targets, &OpContext::default());
+        assert!(report.ok(), "{:?}", report.failed);
+        assert_eq!(report.succeeded, 3);
+        assert_eq!(
+            fs::read_to_string(root.join(DIRECTORY_SIZES)).unwrap(),
+            "30 300 keep\n50 500 other\n"
+        );
+        assert_eq!(names(&root.join(FILES_DIR)), ["keep"]);
+    }
+
+    #[test]
+    fn a_partial_failed_delete_still_prunes_deleted_entries_from_the_size_cache() {
+        let (dir, root, roots) = fixture();
+        for name in ["a", "b", "keep"] {
+            fs::create_dir(root.join(FILES_DIR).join(name)).unwrap();
+            add_info(&root, name);
+        }
+        fs::write(
+            root.join(DIRECTORY_SIZES),
+            "10 100 a\n20 200 b\n30 300 keep\n",
+        )
+        .unwrap();
+        let report = delete_items_in(
+            &roots,
+            &[
+                root.join(FILES_DIR).join("a"),
+                dir.path().join("outside"),
+                root.join(FILES_DIR).join("b"),
+            ],
+            &OpContext::default(),
+        );
+        assert_eq!(report.succeeded, 2);
+        assert_eq!(report.failed.len(), 1);
+        assert!(!root.join(FILES_DIR).join("a").exists());
+        assert!(!root.join(FILES_DIR).join("b").exists());
+        assert!(root.join(FILES_DIR).join("keep").exists());
+        assert_eq!(
+            fs::read_to_string(root.join(DIRECTORY_SIZES)).unwrap(),
+            "30 300 keep\n"
+        );
+        assert!(root.join(INFO_DIR).join("keep.trashinfo").exists());
+        assert!(!root.join(INFO_DIR).join("a.trashinfo").exists());
+        assert!(!root.join(INFO_DIR).join("b.trashinfo").exists());
+    }
+
+    #[test]
+    fn cancelling_a_delete_prunes_finished_entries_from_the_size_cache() {
+        let (_dir, root, roots) = fixture();
+        for name in ["a", "b", "keep"] {
+            fs::create_dir(root.join(FILES_DIR).join(name)).unwrap();
+            add_info(&root, name);
+        }
+        fs::write(
+            root.join(DIRECTORY_SIZES),
+            "10 100 a\n20 200 b\n30 300 keep\n",
+        )
+        .unwrap();
+        let mut ctx = OpContext::default();
+        let cancel = ctx.cancel.clone();
+        let second = root.join(FILES_DIR).join("b");
+        let cancelled_at = second.clone();
+        ctx.progress = Some(std::sync::Arc::new(move |progress: Progress| {
+            if progress.current == cancelled_at {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }));
+        let report = delete_items_in(
+            &roots,
+            &[root.join(FILES_DIR).join("a"), second.clone()],
+            &ctx,
+        );
+        assert!(report.cancelled);
+        assert_eq!(report.succeeded, 1);
+        assert!(!root.join(FILES_DIR).join("a").exists());
+        assert!(second.exists());
+        assert_eq!(
+            fs::read_to_string(root.join(DIRECTORY_SIZES)).unwrap(),
+            "20 200 b\n30 300 keep\n"
+        );
+        assert!(root.join(INFO_DIR).join("b.trashinfo").exists());
+        assert!(root.join(INFO_DIR).join("keep.trashinfo").exists());
+        assert!(!root.join(INFO_DIR).join("a.trashinfo").exists());
+    }
+
+    #[test]
+    fn deleting_succeeds_with_a_missing_or_damaged_directory_size_cache() {
+        let (_dir, root, roots) = fixture();
+        fs::create_dir(root.join(FILES_DIR).join("no-cache")).unwrap();
+        add_info(&root, "no-cache");
+        let report = delete_items_in(
+            &roots,
+            &[root.join(FILES_DIR).join("no-cache")],
+            &OpContext::default(),
+        );
+        assert!(report.ok(), "{:?}", report.failed);
+        assert!(!root.join(FILES_DIR).join("no-cache").exists());
+        assert!(!root.join(DIRECTORY_SIZES).exists());
+
+        let damaged = b"garbage\n10 1 gone\n\xff\xfe\n";
+        fs::write(root.join(DIRECTORY_SIZES), damaged).unwrap();
+        fs::create_dir(root.join(FILES_DIR).join("gone")).unwrap();
+        add_info(&root, "gone");
+        let report = delete_items_in(
+            &roots,
+            &[root.join(FILES_DIR).join("gone")],
+            &OpContext::default(),
+        );
+        assert!(report.ok(), "{:?}", report.failed);
+        assert_eq!(fs::read(root.join(DIRECTORY_SIZES)).unwrap(), damaged);
+
+        fs::write(root.join(DIRECTORY_SIZES), "garbage\n10 1 gone\n").unwrap();
+        fs::create_dir(root.join(FILES_DIR).join("gone")).unwrap();
+        add_info(&root, "gone");
+        let report = delete_items_in(
+            &roots,
+            &[root.join(FILES_DIR).join("gone")],
+            &OpContext::default(),
+        );
+        assert!(report.ok(), "{:?}", report.failed);
+        assert_eq!(
+            fs::read_to_string(root.join(DIRECTORY_SIZES)).unwrap(),
+            "garbage\n"
+        );
     }
 
     #[test]
