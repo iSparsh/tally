@@ -1,44 +1,69 @@
-# Tally feature list
+# Features
 
-1. **Browsing:** grid, list, and Miller columns that open the next folder as you
-   move, with tabs, separate windows, split view, adjustable zoom, sortable
-   detail columns, type or modified-date grouping, and view settings remembered
-   per folder.
-2. **Navigation and search:** clickable breadcrumbs, path completion, recursive
-   filename search through subfolders as you type, and instant filtering of the
-   current folder.
-3. **Thumbnails and previews:** images, video, text, and PDF pages, plus file and
-   media metadata. Space opens and closes a floating, interactive glance
-   preview.
-4. **File operations:** copy, move, links, in-place rename and new folders,
-   batch rename, folder merging, conflict choices, Trash and restoration, with
-   Undo and Redo for most actions. Drag and drop moves within a drive and copies
-   across drives, onto folders, the sidebar and Trash, and folders open when
-   you hover a drag over them.
-5. **Archives:** browse, create, and extract, with password prompts for encrypted
-   formats.
-6. **Places:** an adaptive sidebar with shared bookmarks, drives with usage and
-   unmount, LUKS unlock prompts, and optional folder trees.
-7. **File picker:** a portal backend that provides Tally's Open and Save dialogs
-   to other applications, set up from Settings.
-8. **Desktop integration:** one button to make Tally the default file manager,
-   SFTP, SMB, and WebDAV locations, Open With, terminal actions, and custom scripts.
-9. **Configuration:** built-in settings, live-reloaded TOML, icon themes, and
-   configurable colors.
-10. **Command palette:** commands, files, individual settings, and operations
-    from one place, with a Folders mode for quick navigation.
-11. **Agent support and IPC:** a window definition format and lean IPC for
-    agent-driven workflows.
-12. **Fast search:** a Rust search path with directory walking and fuzzy
-    matching backed by `fff-search`.
-13. **Go to:** the palette's Folders mode, with common system paths, recently
-    visited folders, and path autocompletion, bound to Ctrl+Shift+P by default.
-14. **Logging:** systemd journal support following the volatile-log convention
-    used by established file managers.
-15. **Recents:** a collapsed Recents section at the top of the sidebar with
-    recently accessed files, folders, and locations. Expanded, it shows the last
-    10 recent locations.
-16. **Keyboard:** a simple interface language that maps cleanly to
-    keyboard-driven navigation.
-17. **Settings GUI:** tabs and sections for configuration, including keyboard
-    shortcuts, so most options can be set without editing TOML.
+## Browsing
+
+- Grid, list and column views with adjustable zoom
+- Tabs, separate windows and split view
+- Drag tabs to reorder, split or detach them
+- Sortable columns, and grouping by type or date modified
+- View settings remembered per folder
+
+## Search and navigation
+
+- Command palette for files, folders, commands and settings (`Ctrl+P`)
+- Go to Folder with path completion and recent folders (`Ctrl+Shift+P`)
+- Recursive search and current-folder filtering
+- Search index stored on disk
+- Breadcrumbs and editable paths
+- Recent files and folders in the sidebar
+
+## Previews
+
+- Quick Look for images, video, audio, PDFs, text and CSV (`Space`)
+- Preview pane with file and media details
+- Editable names, permissions and groups in the preview pane
+- Thumbnails for images, video and PDFs
+
+## File operations
+
+- Copy, move, link, rename and bulk rename
+- Folder merging and per-file conflict choices
+- Trash, restore, undo and redo
+- Interrupted copies and moves resume after a crash or restart
+- Undo skips files that have changed since the operation
+- Drag and drop between folders, tabs, windows and other apps
+
+## Archives
+
+- Browse archives as folders
+- Create ZIP, TAR, TAR.GZ and 7z archives
+- Password-protected archives
+
+## Drives and network
+
+- USB drives with usage, unmount and eject
+- LUKS-encrypted drives
+- SFTP, SMB, WebDAV, FTP and NFS
+- Google Drive, Dropbox and OneDrive through rclone
+- LocalSend and Taildrop
+
+## Desktop integration
+
+- Default file manager
+- Open and Save dialogs for other apps through the desktop portal
+- Open With and Open Terminal Here
+- Freedesktop icon themes, Trash and thumbnail cache
+
+## Customization
+
+- Graphical settings, and a TOML config that reloads on change
+- Custom keyboard shortcuts and optional Vim keys
+- Configurable colors, toolbar and list columns
+- Plugins and scripts in menus and the command palette
+- Command-line control with `tally --action`
+
+## Accessibility
+
+- Full keyboard navigation
+- Screen reader labels for files, tabs and dialogs
+- Adjustable interface size

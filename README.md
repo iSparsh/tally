@@ -4,73 +4,82 @@
 
 <h1 align="center">Tally</h1>
 
-<p align="center">A fast, native file manager for Wayland, built with
-<a href="https://github.com/anomalyco/rune">Rune</a>.</p>
+<p align="center">A fast, native file manager for Wayland.</p>
 
-> **Alpha.** Tally is under active development. Expect rough edges, and back up
-> anything important before using it for bulk file operations.
+![Tally showing a folder of photos in light and dark mode](assets/screenshot.png)
 
-Tally is a Linux file manager built around a GPU-rendered interface, a light UI
-thread, and native desktop standards. It is inspired by
-[Luciole](https://github.com/noctalia-dev/luciole) for its Linux and Wayland
-focus and by [File Pilot](https://filepilot.tech/) for several interaction ideas.
+Tally is a GPU-rendered file manager for Linux, built in [Rune](https://github.com/anomalyco/rune).
 
-## Why Tally
+> [!WARNING]
+> Tally is in alpha. Expect bugs, and back up important files before large operations.
 
-1. A beautiful, GPU-rendered interface powered by Rune.
-2. A light hot path: file operations run off the UI thread so the interface
-   reacts without delays.
-3. Native XDG and freedesktop support, including acting as the default file
-   manager and as the system file picker.
-4. A snappy feel that stays out of the way.
+## Contents
 
-Grid, list and Miller views, tabs and split view, drag and drop, Space to
-glance, archives, drives and LUKS, remote locations, a command palette that
-searches files, folders and settings, and Undo for most operations. See
-[FEATURES.md](FEATURES.md) for the full list.
+- [Features](#features)
+- [Install](#install)
+  - [Arch Linux](#arch-linux)
+  - [Debian and Ubuntu](#debian-and-ubuntu)
+  - [Fedora](#fedora)
+  - [openSUSE](#opensuse)
+  - [Nix](#nix)
+- [Usage](#usage)
+- [Build from source](#build-from-source)
+- [Contributing](#contributing)
+- [Credits](#credits)
 
-## Requirements
+## Features
 
-- Linux with a Wayland session and a Vulkan, OpenGL or software renderer.
-- Rust `1.101.0` or newer (pinned in `rust-toolchain.toml`).
-- `git`, `pkg-config`, `cmake`, a C toolchain, and the GLib, Fontconfig and
-  liblzma headers:
+- **Command palette:** find files, folders, commands and settings from one place with `Ctrl+P`.
+- **Split view:** drag tabs to split, reorder or detach them, and drop files between panes.
+- **Quick Look:** press `Space` to preview images, video, audio, PDFs and text.
+- **Persistent search:** fuzzy search over an index stored on disk.
+- **Resumable operations:** interrupted copies and moves continue after a crash or restart.
+- **Safe undo:** undo and redo skip files that have changed since the operation.
+- **Nearby sharing:** send and receive files with LocalSend and Taildrop.
+- **Vim keys:** optional Vim-style navigation and commands.
+- **Plugins and scripts:** add actions to menus and the command palette, or control Tally with `tally --action`.
 
-```sh
-sudo pacman -S --needed base-devel git pkg-config cmake fontconfig glib2 xz                      # Arch
-sudo apt install build-essential git pkg-config cmake libfontconfig1-dev libglib2.0-dev liblzma-dev  # Debian / Ubuntu
-sudo dnf install gcc gcc-c++ make git pkgconf-pkg-config cmake fontconfig-devel glib2-devel xz-devel  # Fedora
-sudo zypper install gcc gcc-c++ make git pkg-config cmake fontconfig-devel glib2-devel xz-devel       # openSUSE
-```
+See [FEATURES.md](FEATURES.md) for the full list.
 
-## Build and install
+## Install
 
-Clone the latest alpha (or drop `--branch` for `main`) and build:
+Tally requires a Wayland session. For every distro except Nix, download the package from [Releases](https://github.com/iSparsh/tally/releases) and run the command from the same folder. Packages do not update automatically yet.
 
-```sh
-git clone --branch v0.1.0-alpha.3 https://github.com/iSparsh/tally.git
-cd tally
-cargo build --release --locked
-./target/release/tally
-```
-
-The first build fetches the pinned Rune revision and takes a few minutes.
-
-Install system-wide, then log out and back in to see Tally in your launcher:
+### Arch Linux
 
 ```sh
-sudo make install
+sudo pacman -U ./tally-fm-bin-*.pkg.tar.zst
 ```
 
-For a user-local install, use `make install PREFIX="$HOME/.local"` and make sure
-`$HOME/.local/bin` is on your session's `PATH`. Uninstall with `make uninstall`
-and the same `PREFIX`.
+### Debian and Ubuntu
 
-Installing leaves your current file manager and file picker as they are. To use
-Tally instead, choose **Make Default** in Settings > General. Choose
-**Switch Back** there before you uninstall.
+Requires Debian 13 or Ubuntu 24.04 or newer.
 
-## Run
+```sh
+sudo apt install ./tally-fm_*.deb
+```
+
+### Fedora
+
+```sh
+sudo dnf install ./tally-fm-*.rpm
+```
+
+### openSUSE
+
+Requires Tumbleweed.
+
+```sh
+sudo zypper install --allow-unsigned-rpm ./tally-fm-*.rpm
+```
+
+### Nix
+
+```sh
+nix run github:iSparsh/tally
+```
+
+## Usage
 
 ```sh
 tally [PATH]
@@ -78,10 +87,54 @@ tally --new-window [PATH]
 tally --help
 ```
 
-Settings live in `~/.config/tally/config.toml` and reload live. Check them with
-`tally config validate`.
+To make Tally the default file manager, go to **Settings > General** and select **Make Default**. Select **Switch Back** before uninstalling.
 
-## Development
+Settings are stored in `~/.config/tally/config.toml` and reload when the file changes. Run `tally config validate` to check for errors.
+
+## Build from source
+
+### Dependencies
+
+Install [Rust](https://rustup.rs) and the packages for your distro.
+
+#### Arch Linux
+
+```sh
+sudo pacman -S --needed base-devel git pkg-config cmake fontconfig glib2 xz
+```
+
+#### Debian and Ubuntu
+
+```sh
+sudo apt install build-essential git pkg-config cmake libfontconfig1-dev libglib2.0-dev liblzma-dev
+```
+
+#### Fedora
+
+```sh
+sudo dnf install gcc gcc-c++ make git pkgconf-pkg-config cmake fontconfig-devel glib2-devel xz-devel
+```
+
+#### openSUSE
+
+```sh
+sudo zypper install gcc gcc-c++ make git pkg-config cmake fontconfig-devel glib2-devel xz-devel
+```
+
+### Build and install
+
+```sh
+git clone https://github.com/iSparsh/tally.git
+cd tally
+cargo build --release --locked
+sudo make install
+```
+
+Run `sudo make uninstall` to remove it.
+
+## Contributing
+
+Report bugs and request features in [Issues](https://github.com/iSparsh/tally/issues). Before opening a pull request, run:
 
 ```sh
 cargo fmt --all --check
@@ -89,6 +142,6 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-## License
+## Credits
 
-Tally is released under the [MIT License](LICENSE).
+Thanks to projects like [Flea](https://github.com/thisisgm/flea), [Luciole](https://github.com/noctalia-dev/luciole), [File Pilot](https://filepilot.tech/), [Dolphin](https://apps.kde.org/dolphin/) and [Nautilus](https://apps.gnome.org/Nautilus/).
