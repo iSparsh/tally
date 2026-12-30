@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -290,6 +290,7 @@ pub struct FrecencyStore {
 
 impl FrecencyStore {
     pub fn open(dir: &Path) -> Self {
+        let _ = std::fs::create_dir_all(dir);
         let path = dir.join(FRECENCY_FILE);
         let records = load_frecency(&path);
         Self {
@@ -347,7 +348,10 @@ impl FrecencyStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        let _ = crate::safe_fs::save(&self.path, serialized.as_bytes());
+        let _ = crate::safe_fs::write_atomic(&self.path, |file| {
+            file.write_all(serialized.as_bytes())?;
+            Ok(())
+        });
     }
 
     pub fn snapshot(&self) -> Priors {
@@ -397,6 +401,7 @@ pub struct ChoiceStore {
 
 impl ChoiceStore {
     pub fn open(dir: &Path) -> Self {
+        let _ = std::fs::create_dir_all(dir);
         let path = dir.join(CHOICE_FILE);
         let records = load_choices(&path);
         Self {
@@ -484,7 +489,10 @@ impl ChoiceStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        let _ = crate::safe_fs::save(&self.path, serialized.as_bytes());
+        let _ = crate::safe_fs::write_atomic(&self.path, |file| {
+            file.write_all(serialized.as_bytes())?;
+            Ok(())
+        });
     }
 
     pub fn snapshot(&self) -> Priors {
@@ -753,4 +761,59 @@ fn read_zoxide_paths(limit: Duration) -> Option<Vec<Vec<u8>>> {
     }
     rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Some(rows.into_iter().map(|(path, _)| path).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn only_entry(dir: &Path) -> String {
+        let names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        names.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn frecency_store_replaces_atomically_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        let store = FrecencyStore::open(&cache);
+        store.track_open(&first);
+        store.track_open(&second);
+        store.track_open(&first);
+        assert_eq!(only_entry(&cache), FRECENCY_FILE);
+        let text = fs::read_to_string(cache.join(FRECENCY_FILE)).unwrap();
+        assert!(text.contains("first.txt"), "{text}");
+        assert!(text.contains("second.txt"), "{text}");
+        let reloaded = FrecencyStore::open(&cache);
+        let priors = reloaded.snapshot();
+        assert!(priors.files.contains_key(first.as_os_str().as_bytes()));
+        assert!(priors.files.contains_key(second.as_os_str().as_bytes()));
+    }
+
+    #[test]
+    fn choice_store_replaces_atomically_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        let store = ChoiceStore::open(&cache);
+        store.track_choice("fir", &first);
+        store.track_choice("fir", &second);
+        store.track_choice("fir", &second);
+        assert_eq!(only_entry(&cache), CHOICE_FILE);
+        let reloaded = ChoiceStore::open(&cache);
+        let priors = reloaded.snapshot();
+        assert_eq!(
+            priors.choices.get("fir").map(Vec::as_slice),
+            Some(second.as_os_str().as_bytes())
+        );
+    }
 }
