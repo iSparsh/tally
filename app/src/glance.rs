@@ -52,6 +52,7 @@ const TEXT_LINE_MAX_CHARS: usize = 120;
 const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const PAGE_HEADER_BYTES: usize = 64;
+const PDF_PAGE_KEY_TAG: [u8; 8] = *b"tlypdfpg";
 const FRAME_KEY: &str = "image-preview";
 const UNSUPPORTED: &str = "This file type isn’t supported";
 const PDF_ERROR: &str = "Could not render this page";
@@ -1056,7 +1057,12 @@ fn read_page(services: &crate::services::Services, page: &Page) -> Result<rune::
     let (image, bytes) = crate::services::guarded(|| {
         let (width, height, rgba) = render_page(page)?;
         let bytes = page_bytes(width, height);
-        let image = services.images().rgba(width, height, rgba);
+        let image = services.images().rgba_keyed(
+            crate::decoder::unique_image_key(PDF_PAGE_KEY_TAG),
+            width,
+            height,
+            rgba,
+        );
         match image.wait() {
             Ok(_) => Ok((image, bytes)),
             Err(_) => Err(PDF_ERROR.to_owned()),
