@@ -9,11 +9,13 @@ mod names;
 mod pool;
 pub mod priors;
 mod query;
+mod reconcile;
 mod row;
 pub mod rules;
 pub mod score;
 pub mod session;
 mod snapshot;
+mod stamps;
 pub mod typo;
 pub mod walk;
 pub mod watch;
@@ -354,6 +356,8 @@ pub fn sort_hits(entries: &mut [Entry]) {
 
 #[cfg(test)]
 mod tests {
+    use super::snapshot::{load_snapshot, save_snapshot};
+    use super::stamps::Stamp;
     use super::*;
 
     #[test]
@@ -1307,5 +1311,239 @@ mod tests {
             let expected = found_paths(&mut fresh, query);
             assert_eq!(found_paths(&mut session, query), expected, "{query}");
         }
+    }
+
+    fn reopened(root: &Path, saved: &Path, rules: &SearchRules) -> SearchSession {
+        let mut session = SearchSession::open_with_rules(
+            root.to_path_buf(),
+            false,
+            true,
+            rules.clone(),
+            Some(saved.to_path_buf()),
+        )
+        .unwrap();
+        session.wait_walk();
+        session
+    }
+
+    fn retime(root: &Path, saved: &Path, change: impl FnOnce(&mut Index)) {
+        let fingerprint = SearchRules::default().fingerprint();
+        let mut index = load_snapshot(saved, root, false, fingerprint).unwrap();
+        change(&mut index);
+        save_snapshot(saved, root, false, fingerprint, &index).unwrap();
+    }
+
+    fn file_id(path: &Path) -> u64 {
+        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(path).unwrap())
+    }
+
+    fn assert_matches_a_fresh_walk(session: &mut SearchSession) {
+        let root = session.scope().to_path_buf();
+        let mut fresh = SearchSession::open(root, false, false).unwrap();
+        fresh.wait_walk();
+        assert_eq!(session.indexed_len(), fresh.indexed_len());
+        for query in ["dir:", "file:", "note"] {
+            assert_eq!(
+                found_paths(session, query),
+                found_paths(&mut fresh, query),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unchanged_tree_is_not_saved_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let saved = dir.path().join("index.bin");
+        let rules = SearchRules::default();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/note.txt"), "").unwrap();
+        drop(reopened(&root, &saved, &rules));
+        let written = file_id(&saved);
+
+        let mut session = reopened(&root, &saved, &rules);
+        assert_eq!(found(&mut session, "note"), vec!["a/b/note.txt"]);
+        drop(session);
+        assert_eq!(file_id(&saved), written);
+
+        retime(&root, &saved, |index| index.stamps.scanned_at = i64::MAX);
+        let settled = file_id(&saved);
+        drop(reopened(&root, &saved, &rules));
+        assert_eq!(file_id(&saved), settled);
+    }
+
+    #[test]
+    fn changes_made_while_closed_are_patched_into_a_saved_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("tree");
+        let saved = dir.path().join("index.bin");
+        let rules = SearchRules::default();
+        for folder in [
+            "gone/inner",
+            "old/inner",
+            "moved/deep/deeper",
+            "target",
+            "swap_a/same",
+            "swap_b/same",
+            "stays/put",
+        ] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in [
+            "gone/inner/note-gone",
+            "old/inner/note-old",
+            "moved/deep/deeper/note-deep",
+            "swap_a/same/note-a",
+            "swap_b/same/note-b",
+            "stays/put/note-removed",
+            "stays/put/note-before",
+            "note-turns-into-folder",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        drop(reopened(&root, &saved, &rules));
+        retime(&root, &saved, |index| index.stamps.scanned_at = i64::MAX);
+
+        std::fs::remove_dir_all(root.join("gone")).unwrap();
+        std::fs::rename(root.join("old"), root.join("new")).unwrap();
+        std::fs::rename(root.join("moved/deep"), root.join("target/deep")).unwrap();
+        std::fs::rename(root.join("swap_a"), root.join("swap_c")).unwrap();
+        std::fs::rename(root.join("swap_b"), root.join("swap_a")).unwrap();
+        std::fs::rename(root.join("swap_c"), root.join("swap_b")).unwrap();
+        std::fs::remove_file(root.join("stays/put/note-removed")).unwrap();
+        std::fs::rename(
+            root.join("stays/put/note-before"),
+            root.join("stays/put/note-after"),
+        )
+        .unwrap();
+        std::fs::write(root.join("stays/put/note-created"), "").unwrap();
+        std::fs::remove_file(root.join("note-turns-into-folder")).unwrap();
+        std::fs::create_dir_all(root.join("note-turns-into-folder/fresh")).unwrap();
+        std::fs::write(root.join("note-turns-into-folder/fresh/note-new"), "").unwrap();
+
+        let mut session = reopened(&root, &saved, &rules);
+        assert_matches_a_fresh_walk(&mut session);
+        drop(session);
+        let mut stored = SearchSession::load_snapshot_only(root, false, &saved).unwrap();
+        assert_matches_a_fresh_walk(&mut stored);
+    }
+
+    #[test]
+    fn files_added_to_a_saved_index_can_be_removed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let saved = dir.path().join("index.bin");
+        let rules = SearchRules::default();
+        let folders = ["a", "b", "c"];
+        for folder in folders {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("note"), "").unwrap();
+        }
+        drop(reopened(&root, &saved, &rules));
+        for folder in folders {
+            std::fs::write(root.join(folder).join("note-added"), "").unwrap();
+        }
+        drop(reopened(&root, &saved, &rules));
+        for folder in folders {
+            std::fs::remove_file(root.join(folder).join("note-added")).unwrap();
+            let mut session = reopened(&root, &saved, &rules);
+            assert_matches_a_fresh_walk(&mut session);
+        }
+    }
+
+    #[test]
+    fn a_change_that_leaves_a_recent_folder_time_alone_is_still_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let saved = dir.path().join("index.bin");
+        let rules = SearchRules::default();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("note-first"), "").unwrap();
+        drop(reopened(&root, &saved, &rules));
+
+        std::fs::write(root.join("note-second"), "").unwrap();
+        retime(&root, &saved, |index| {
+            index.stamps.root = Stamp::of(&rustix::fs::stat(&root).unwrap());
+        });
+
+        let mut session = reopened(&root, &saved, &rules);
+        assert_eq!(found(&mut session, "note"), ["note-first", "note-second"]);
+    }
+
+    #[test]
+    fn rule_files_edited_in_place_while_closed_take_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let saved = dir.path().join("index.bin");
+        let rules = SearchRules {
+            respect_gitignore: true,
+            exclude: Vec::new(),
+        };
+        std::fs::create_dir_all(root.join("repo/inner")).unwrap();
+        std::fs::create_dir(root.join("shelf")).unwrap();
+        std::fs::write(root.join("repo/.gitignore"), "nothing\n").unwrap();
+        std::fs::write(root.join("repo/inner/note-ignored"), "").unwrap();
+        std::fs::write(root.join("shelf/.hidden"), "nothing\n").unwrap();
+        std::fs::write(root.join("shelf/note-hidden"), "").unwrap();
+        let mut session = reopened(&root, &saved, &rules);
+        assert_eq!(found(&mut session, "note").len(), 2);
+        drop(session);
+
+        std::fs::write(root.join("repo/.gitignore"), "note-ignored\n").unwrap();
+        let mut session = reopened(&root, &saved, &rules);
+        assert_eq!(found(&mut session, "note"), vec!["shelf/note-hidden"]);
+        drop(session);
+
+        std::fs::write(root.join("shelf/.hidden"), "note-hidden\n").unwrap();
+        let mut session = reopened(&root, &saved, &rules);
+        assert!(found(&mut session, "note").is_empty());
+    }
+
+    #[test]
+    fn a_folder_locked_while_closed_loses_its_files_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let saved = dir.path().join("index.bin");
+        let rules = SearchRules::default();
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("note"), "").unwrap();
+        drop(reopened(&root, &saved, &rules));
+
+        let mode = std::os::unix::fs::PermissionsExt::from_mode;
+        std::fs::set_permissions(&locked, mode(0o000)).unwrap();
+        for _ in 0..2 {
+            let mut session = reopened(&root, &saved, &rules);
+            let answer = session.query("note", 10, &root, None);
+            assert!(answer.hits.is_empty());
+            assert_eq!(answer.partial, Some("unreadable"));
+        }
+        std::fs::set_permissions(&locked, mode(0o700)).unwrap();
+        let mut session = reopened(&root, &saved, &rules);
+        assert_eq!(found(&mut session, "note"), vec!["locked/note"]);
+    }
+
+    #[test]
+    fn an_index_saved_in_an_older_format_is_walked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let saved = dir.path().join("index.bin");
+        let rules = SearchRules::default();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("note"), "").unwrap();
+        drop(reopened(&root, &saved, &rules));
+
+        let mut bytes = std::fs::read(&saved).unwrap();
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let end = bytes.len() - 4;
+        let crc = crc32fast::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&saved, bytes).unwrap();
+        assert!(SearchSession::load_snapshot_only(root.clone(), false, &saved).is_none());
+
+        let mut session = reopened(&root, &saved, &rules);
+        assert_eq!(found(&mut session, "note"), vec!["note"]);
+        assert!(SearchSession::load_snapshot_only(root, false, &saved).is_some());
     }
 }

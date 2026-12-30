@@ -18,13 +18,15 @@ struct Directory {
 
 const _: () = assert!(std::mem::size_of::<Directory>() == 28);
 
+type Spans = HashMap<u32, Vec<(u32, u32)>, Seeded>;
+
 pub(crate) struct Blocks {
     dirs: Vec<Directory>,
     bits: Vec<u64>,
     lookup: Vec<u32>,
     hash: Seeded,
     root: (u32, u32),
-    extra: HashMap<u32, Vec<(u32, u32)>, Seeded>,
+    extra: Spans,
     child: u32,
 }
 
@@ -215,6 +217,16 @@ impl Blocks {
 
     pub(crate) fn raw_root(&self) -> (u32, u32, u32) {
         (self.root.0, self.root.1, self.child)
+    }
+
+    pub(crate) fn extra_spans(&self) -> impl ExactSizeIterator<Item = (u32, &[(u32, u32)])> {
+        self.extra
+            .iter()
+            .map(|(&dir, spans)| (dir, spans.as_slice()))
+    }
+
+    pub(crate) fn restore_extra_spans(&mut self, dir: u32, spans: Vec<(u32, u32)>) {
+        self.extra.insert(dir, spans);
     }
 
     pub(crate) fn from_snapshot(

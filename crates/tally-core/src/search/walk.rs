@@ -21,6 +21,7 @@ use super::mounts::MountGuard;
 use super::names::{EMPTY, PreparedName, Refusal};
 use super::row::RowFlags;
 use super::rules::{CompiledRules, IgnoreChain, SearchRules};
+use super::stamps::{Stamp, now_nanos, rules_mark};
 use super::watch::WatchCore;
 
 const DENTS_BYTES: usize = 131_072;
@@ -61,6 +62,7 @@ pub(crate) struct DirectoryRead {
     pub(crate) watch_failed: bool,
     pub(crate) has_gitignore: bool,
     pub(crate) has_git_dir: bool,
+    pub(crate) stamp: Stamp,
     dot_hidden: Option<HashSet<Vec<u8>>>,
 }
 
@@ -78,11 +80,20 @@ impl DirectoryRead {
         self.watch_failed = watch_failed;
         self.has_gitignore = false;
         self.has_git_dir = false;
+        self.stamp = Stamp::default();
         self.dot_hidden = None;
     }
 
     fn len(&self) -> usize {
         self.spans.len()
+    }
+
+    fn mark_rules(&mut self, dir: &Path, is_root: bool, respect_gitignore: bool) {
+        let ruled = self.dot_hidden.is_some()
+            || (respect_gitignore && (self.has_gitignore || self.has_git_dir));
+        if is_root || ruled {
+            self.stamp.rules = rules_mark(dir, is_root, respect_gitignore);
+        }
     }
 
     pub(crate) fn visible_entries(
@@ -218,10 +229,17 @@ fn read_fd_into(
     }
 }
 
-pub(crate) fn read_dir_local(dir: &Path, follow: bool) -> std::io::Result<DirectoryRead> {
-    let fd = open_dir(dir, follow)?;
+pub(crate) fn read_dir_local(
+    dir: &Path,
+    is_root: bool,
+    respect_gitignore: bool,
+) -> std::io::Result<DirectoryRead> {
+    let fd = open_dir(dir, is_root)?;
+    let stamp = Stamp::of(&rustix::fs::fstat(&fd)?);
     let mut out = DirectoryRead::default();
     read_fd_into(&fd, || false, false, &mut out);
+    out.stamp = stamp;
+    out.mark_rules(dir, is_root, respect_gitignore);
     Ok(out)
 }
 
@@ -313,6 +331,7 @@ impl PrepBatch {
             max_name_len,
             partial: read.partial,
             watch_failed: read.watch_failed,
+            stamp: read.stamp,
         });
         Ok(())
     }
@@ -583,6 +602,7 @@ struct OpenedDir {
     hint: Option<DirHint>,
     ignore: IgnoreChain,
     watch_failed: bool,
+    stamp: Stamp,
 }
 
 fn rel_of(root: &Path, dir: &Path) -> PathBuf {
@@ -596,11 +616,14 @@ pub(crate) fn walk_local(ctx: &WalkContext<'_>) -> usize {
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, WALK_THREADS);
-    let seeds = ctx
-        .index
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .walk_seeds();
+    let seeds = {
+        let mut index = ctx
+            .index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        index.stamps.scanned_at = now_nanos();
+        index.walk_seeds()
+    };
     let root_ignore = IgnoreChain::for_root(ctx.root, ctx.rules.respect_gitignore);
     let initial = vec![LocalQueued {
         dir: ctx.root.to_path_buf(),
@@ -693,9 +716,9 @@ fn worker(ctx: &WalkContext<'_>, queue: &Queue<LocalQueued>, seeds: WalkSeeds) -
                     continue;
                 }
             };
-            match ctx.mounts.visit_fd(&fd) {
-                Ok(true) => {}
-                Ok(false) => continue,
+            let stamp = match ctx.mounts.visit_fd(&fd) {
+                Ok(Some(stat)) => Stamp::of(&stat),
+                Ok(None) => continue,
                 Err(_) => {
                     ctx.index
                         .lock()
@@ -703,7 +726,7 @@ fn worker(ctx: &WalkContext<'_>, queue: &Queue<LocalQueued>, seeds: WalkSeeds) -
                         .mark_partial("unreadable");
                     continue;
                 }
-            }
+            };
             opened.push(OpenedDir {
                 rel: rel_of(ctx.root, &queued.dir),
                 dir: queued.dir,
@@ -711,6 +734,7 @@ fn worker(ctx: &WalkContext<'_>, queue: &Queue<LocalQueued>, seeds: WalkSeeds) -
                 hint: queued.hint,
                 ignore: queued.ignore,
                 watch_failed: false,
+                stamp,
             });
         }
         if let Some(watch) = &ctx.watch {
@@ -732,6 +756,12 @@ fn worker(ctx: &WalkContext<'_>, queue: &Queue<LocalQueued>, seeds: WalkSeeds) -
                 || ctx.cancel.load(Ordering::Relaxed),
                 item.watch_failed,
                 &mut dir_buf,
+            );
+            dir_buf.stamp = item.stamp;
+            dir_buf.mark_rules(
+                &item.dir,
+                item.rel.as_os_str().is_empty(),
+                ctx.rules.respect_gitignore,
             );
             if let Err(reason) = batch.push_directory(item, &dir_buf, ctx.show_hidden, ctx.rules) {
                 ctx.index

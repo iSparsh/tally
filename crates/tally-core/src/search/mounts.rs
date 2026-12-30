@@ -161,14 +161,14 @@ impl MountGuard {
         }
     }
 
-    pub(crate) fn visit_fd(&self, fd: impl AsFd) -> std::io::Result<bool> {
+    pub(crate) fn visit_fd(&self, fd: impl AsFd) -> std::io::Result<Option<rustix::fs::Stat>> {
         let stat = rustix::fs::fstat(fd).map_err(std::io::Error::from)?;
         let identity = (stat.st_dev, stat.st_ino);
         let mut guard = self
             .visited
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard.insert(identity))
+        Ok(guard.insert(identity).then_some(stat))
     }
 
     fn is_mount_point(&self, dir: &Path) -> bool {
