@@ -9,9 +9,10 @@ use super::blocks::Blocks;
 use super::index::Index;
 use super::names::{Names, SLAB};
 use super::row::Row;
+use super::stamps::{Stamp, Stamps};
 
 const MAGIC: &[u8; 8] = b"TLYIDX01";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const SNAPSHOT_DIR: &str = "search-index";
 const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SNAPSHOT_NAMES: u32 = 20_000_000;
@@ -97,6 +98,13 @@ impl<W: Write> ChunkWriter<W> {
         self.write_bytes(&v.to_le_bytes())
     }
 
+    fn write_stamp(&mut self, stamp: Stamp) -> std::io::Result<()> {
+        self.write_u64(stamp.ino)?;
+        self.write_u64(stamp.mtime.cast_unsigned())?;
+        self.write_u64(stamp.ctime.cast_unsigned())?;
+        self.write_u64(stamp.rules)
+    }
+
     fn finish(mut self) -> std::io::Result<()> {
         self.flush_buf()?;
         let crc = self.hasher.finalize();
@@ -160,6 +168,15 @@ impl SnapshotReader {
 
     fn read_u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.read()?))
+    }
+
+    fn read_stamp(&mut self) -> Option<Stamp> {
+        Some(Stamp {
+            ino: self.read_u64()?,
+            mtime: self.read_u64()?.cast_signed(),
+            ctime: self.read_u64()?.cast_signed(),
+            rules: self.read_u64()?,
+        })
     }
 
     fn finish(self) -> Option<()> {
@@ -230,6 +247,23 @@ pub(crate) fn save_snapshot(
         }
         for &bits in index.blocks.raw_bits() {
             w.write_u64(bits)?;
+        }
+
+        w.write_u64(index.stamps.scanned_at.cast_unsigned())?;
+        w.write_stamp(index.stamps.root)?;
+        for dir in 0..index.blocks.len() as u32 {
+            w.write_stamp(index.stamps.get(Some(dir)))?;
+        }
+
+        let extra = index.blocks.extra_spans();
+        w.write_u32(u32::try_from(extra.len()).map_err(|_| std::io::ErrorKind::InvalidData)?)?;
+        for (dir, spans) in extra {
+            w.write_u32(dir)?;
+            w.write_u32(u32::try_from(spans.len()).map_err(|_| std::io::ErrorKind::InvalidData)?)?;
+            for &(start, end) in spans {
+                w.write_u32(start)?;
+                w.write_u32(end)?;
+            }
         }
 
         w.write_u32(u32::try_from(index.rows.len()).map_err(|_| std::io::ErrorKind::InvalidData)?)?;
@@ -354,7 +388,34 @@ pub(crate) fn load_snapshot(
             dir_bits.push(u64::from_le_bytes(*bits));
         }
     }
-    let blocks = Blocks::from_snapshot(raw_dirs, dir_bits, (root_start, root_end), root_child)?;
+    let mut blocks = Blocks::from_snapshot(raw_dirs, dir_bits, (root_start, root_end), root_child)?;
+
+    let scanned_at = r.read_u64()?.cast_signed();
+    let root = r.read_stamp()?;
+    if dir_count > r.remaining() / 32 {
+        return None;
+    }
+    let mut dirs = Vec::with_capacity(dir_count);
+    for _ in 0..dir_count {
+        dirs.push(r.read_stamp()?);
+    }
+
+    let extra_count = r.read_u32()? as usize;
+    if extra_count > r.remaining() / 8 {
+        return None;
+    }
+    for _ in 0..extra_count {
+        let dir = r.read_u32()?;
+        let span_count = r.read_u32()? as usize;
+        if span_count > r.remaining() / 8 {
+            return None;
+        }
+        let mut spans = Vec::with_capacity(span_count);
+        for _ in 0..span_count {
+            spans.push((r.read_u32()?, r.read_u32()?));
+        }
+        blocks.restore_extra_spans(dir, spans);
+    }
 
     let row_count = r.read_u32()? as usize;
     if row_count > MAX_SNAPSHOT_ROWS as usize || row_count.checked_mul(8)? != r.remaining() {
@@ -374,6 +435,11 @@ pub(crate) fn load_snapshot(
     r.finish()?;
 
     let mut index = Index::from_parts(names, blocks, rows);
+    index.stamps = Stamps {
+        scanned_at,
+        root,
+        dirs,
+    };
     index.finish();
     Some(index)
 }

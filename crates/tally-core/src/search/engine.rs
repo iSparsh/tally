@@ -14,6 +14,7 @@ use super::snapshot::{clear_snapshots, snapshot_path};
 
 const MAX_SESSIONS: usize = 4;
 const STREAM_POLL: Duration = Duration::from_millis(20);
+const RECONCILE_POLL: Duration = Duration::from_millis(1);
 const STREAM_BATCH_EVERY: Duration = Duration::from_millis(80);
 const IDLE_EVICT_AFTER: Duration = Duration::from_secs(300);
 
@@ -342,6 +343,7 @@ impl SearchEngine {
         let mut last_indexed = usize::MAX;
         let mut last_sent = Instant::now();
         let mut sent_any = false;
+        let mut asked = false;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return true;
@@ -352,11 +354,16 @@ impl SearchEngine {
             let early = walking
                 && (session.indexed_len() == last_indexed
                     || last_sent.elapsed() < STREAM_BATCH_EVERY);
-            if sent_any && (early || reconciling) {
+            if (asked && reconciling) || (sent_any && early) {
                 drop(session);
-                std::thread::sleep(STREAM_POLL);
+                std::thread::sleep(if reconciling {
+                    RECONCILE_POLL
+                } else {
+                    STREAM_POLL
+                });
                 continue;
             }
+            asked = true;
             let mut answer = session.query_from(root, query, limit, folder, Some(&priors));
             drop(session);
             answer.walking |= reconciling;
@@ -370,7 +377,11 @@ impl SearchEngine {
             if done {
                 return true;
             }
-            std::thread::sleep(STREAM_POLL);
+            std::thread::sleep(if reconciling {
+                RECONCILE_POLL
+            } else {
+                STREAM_POLL
+            });
         }
     }
 }

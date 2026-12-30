@@ -12,6 +12,7 @@ use super::matcher::{Matcher, WORD};
 use super::mounts::MountGuard;
 use super::priors::Priors;
 use super::query::{QueryFilters, parse_query};
+use super::reconcile::{Reconciled, reconcile, watch_checked};
 use super::rules::{CompiledRules, IgnoreChain, SearchRules};
 use super::score::{
     PARALLEL_ROWS_AT, QueryScratch, RankOrder, Rows, class, class_counts, drop_typos, hide_typos,
@@ -152,7 +153,7 @@ pub struct SearchSession {
     reconciling: Arc<AtomicBool>,
     walk_cancel: Arc<AtomicBool>,
     indexed_count: Arc<AtomicUsize>,
-    handle: Option<std::thread::JoinHandle<usize>>,
+    handle: Option<std::thread::JoinHandle<()>>,
     watch: Option<Watch>,
     pending_patches: BTreeSet<PathBuf>,
     last_query: String,
@@ -234,74 +235,76 @@ impl SearchSession {
         let handle = std::thread::Builder::new()
             .name("tally-search-walk".into())
             .spawn(move || {
-                if is_warm {
-                    let fresh = Arc::new(Mutex::new(Index::new()));
-                    let scratch_count = AtomicUsize::new(0);
-                    let ctx = WalkContext {
-                        index: &fresh,
-                        root: &thread_scope,
-                        show_hidden,
-                        mounts: &thread_mounts,
-                        rules: &thread_rules,
-                        cancel: &thread_cancel,
-                        indexed: &scratch_count,
-                        watch: thread_watch,
-                    };
-                    let dirs = walk_local(&ctx);
-                    if !thread_cancel.load(Ordering::Relaxed) {
-                        let mut fresh_guard = fresh
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if let Some(ref snap) = snapshot_file {
-                            let _ = save_snapshot(
-                                snap,
-                                &thread_scope,
-                                show_hidden,
-                                rules_fingerprint,
-                                &fresh_guard,
-                            );
-                        }
-                        let mut live = thread_index
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let next_epoch = live.epoch.wrapping_add(1).max(1);
-                        let mut replacement = Index::new();
-                        std::mem::swap(&mut *fresh_guard, &mut replacement);
-                        replacement.epoch = next_epoch;
-                        let new_len = replacement.len();
-                        *live = replacement;
-                        thread_indexed.store(new_len, Ordering::Release);
-                    }
-                    thread_reconciling.store(false, Ordering::Release);
-                    dirs
-                } else {
-                    let ctx = WalkContext {
-                        index: &thread_index,
-                        root: &thread_scope,
-                        show_hidden,
-                        mounts: &thread_mounts,
-                        rules: &thread_rules,
-                        cancel: &thread_cancel,
-                        indexed: &thread_indexed,
-                        watch: thread_watch,
-                    };
-                    let dirs = walk_local(&ctx);
-                    thread_done.store(true, Ordering::Release);
-                    if !thread_cancel.load(Ordering::Relaxed)
-                        && let Some(ref snap) = snapshot_file
-                    {
-                        let guard = thread_index
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let save = |index: &Index| {
+                    if let Some(ref snap) = snapshot_file {
                         let _ = save_snapshot(
                             snap,
                             &thread_scope,
                             show_hidden,
                             rules_fingerprint,
-                            &guard,
+                            index,
                         );
                     }
-                    dirs
+                };
+                let ctx = WalkContext {
+                    index: &thread_index,
+                    root: &thread_scope,
+                    show_hidden,
+                    mounts: &thread_mounts,
+                    rules: &thread_rules,
+                    cancel: &thread_cancel,
+                    indexed: &thread_indexed,
+                    watch: thread_watch,
+                };
+                if !is_warm {
+                    walk_local(&ctx);
+                    thread_done.store(true, Ordering::Release);
+                    save(
+                        &thread_index
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
+                    return;
+                }
+                match reconcile(&ctx) {
+                    Reconciled::Patched {
+                        save: changed,
+                        dirs,
+                        since,
+                    } => {
+                        thread_reconciling.store(false, Ordering::Release);
+                        watch_checked(&ctx, &dirs, since);
+                        if changed {
+                            save(
+                                &thread_index
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                            );
+                        }
+                    }
+                    Reconciled::Rewalk => {
+                        let fresh = Mutex::new(Index::new());
+                        let scratch_count = AtomicUsize::new(0);
+                        walk_local(&WalkContext {
+                            index: &fresh,
+                            indexed: &scratch_count,
+                            watch: ctx.watch.clone(),
+                            ..ctx
+                        });
+                        if !thread_cancel.load(Ordering::Relaxed) {
+                            let mut replacement = fresh
+                                .into_inner()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            save(&replacement);
+                            let mut live = thread_index
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            replacement.epoch = live.epoch.wrapping_add(1).max(1);
+                            thread_indexed.store(replacement.len(), Ordering::Release);
+                            *live = replacement;
+                        }
+                        thread_reconciling.store(false, Ordering::Release);
+                    }
                 }
             })
             .ok();
@@ -480,9 +483,6 @@ impl SearchSession {
     fn sync_landed(&mut self) {
         if self.landed.is_some() || self.walking() || self.reconciling() {
             return;
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
         }
         self.landed = Some(Instant::now());
         self.unwatched = self.watch.is_none()
@@ -856,5 +856,30 @@ impl Drop for SearchSession {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_index_watches_its_folders_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let saved = dir.path().join("index.bin");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        let open = || {
+            let mut session =
+                SearchSession::open_cached(root.clone(), false, true, Some(saved.clone())).unwrap();
+            session.wait_walk();
+            session
+        };
+        drop(open());
+        let session = open();
+        let core = &session.watch.as_ref().unwrap().core;
+        core.drain();
+        std::fs::write(root.join("a/b/fresh"), "").unwrap();
+        assert!(core.drain().dirs.contains(Path::new("a/b")));
     }
 }

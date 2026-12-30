@@ -10,6 +10,7 @@ use super::mounts::MountGuard;
 use super::names::{EMPTY, Names, PreparedName, Refusal, SLAB, Seeded};
 use super::row::{Row, RowFlags};
 use super::rules::{CompiledRules, IgnoreChain};
+use super::stamps::{Stamp, Stamps};
 use super::walk::{DirectoryRead, read_dir_local};
 use super::watch::WatchCore;
 
@@ -50,6 +51,13 @@ pub(crate) struct PreparedDir {
     pub(crate) max_name_len: usize,
     pub(crate) partial: Option<Refusal>,
     pub(crate) watch_failed: bool,
+    pub(crate) stamp: Stamp,
+}
+
+pub(crate) struct IndexedDir {
+    pub(crate) rel: Vec<u8>,
+    pub(crate) stamp: Stamp,
+    pub(crate) filled: bool,
 }
 
 pub(crate) struct PreparedBatchView<'a> {
@@ -146,6 +154,7 @@ fn zeroed<T: Copy + Default>(len: usize) -> Result<Vec<T>, Refusal> {
 pub(crate) enum Patch {
     Skipped,
     Unchanged,
+    Unreadable,
     Changed,
 }
 
@@ -166,6 +175,7 @@ pub struct Index {
     pub(crate) partial: Option<Refusal>,
     pub(crate) watch_degraded: bool,
     pub(crate) epoch: u64,
+    pub(crate) stamps: Stamps,
     retired_bytes: usize,
 }
 
@@ -185,6 +195,7 @@ impl Index {
             partial: None,
             watch_degraded: false,
             epoch: 0,
+            stamps: Stamps::default(),
             retired_bytes: 0,
         }
     }
@@ -198,6 +209,7 @@ impl Index {
             partial: None,
             watch_degraded: false,
             epoch: 0,
+            stamps: Stamps::default(),
             retired_bytes: 0,
         }
     }
@@ -443,6 +455,10 @@ impl Index {
             }
         };
         let row_count = dir.row_range.len();
+        let stamped = (parent != EMPTY).then_some(parent);
+        if dir.partial.is_none() {
+            self.stamps.set(stamped, dir.stamp);
+        }
         if row_count == 0 {
             return (true, parent);
         }
@@ -557,6 +573,7 @@ impl Index {
         self.names.finish();
         self.blocks.finish();
         self.rows.shrink_to_fit();
+        self.stamps.dirs.shrink_to_fit();
         if self.len() >= PARALLEL_SCORE_AT && self.partial != Some("cancelled") {
             self.postings = Postings::build(self).ok();
         }
@@ -578,6 +595,8 @@ impl Index {
                 .map_or(0, |postings| postings.bytes(allocated))
             + self.blocks.bytes(allocated)
             + count(self.rows.len(), self.rows.capacity()) * std::mem::size_of::<Row>()
+            + count(self.stamps.dirs.len(), self.stamps.dirs.capacity())
+                * std::mem::size_of::<Stamp>()
     }
 
     fn remove_row(&mut self, at: usize) -> Result<(), Refusal> {
@@ -612,6 +631,8 @@ impl Index {
             self.blocks.try_extend_children(dir, &mut dirs)?;
         }
         for dir in dirs {
+            self.stamps
+                .set((dir != EMPTY).then_some(dir), Stamp::default());
             while let Some(row) = self.blocks.first_row(dir) {
                 self.remove_row(row as usize)?;
             }
@@ -634,10 +655,69 @@ impl Index {
                 return;
             }
         }
+        next.carry_stamps(self);
         next.finish();
         next.partial = self.partial;
         next.epoch = self.epoch.wrapping_add(1);
         *self = next;
+    }
+
+    fn directory_rows(&self) -> impl Iterator<Item = (usize, Option<u32>)> + '_ {
+        let blocks: HashMap<(u32, u32), u32> = (0..self.blocks.len() as u32)
+            .map(|dir| {
+                let (name, parent) = self.blocks.record(dir);
+                ((parent, name), dir)
+            })
+            .collect();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.flags().is_dir())
+            .map(move |(at, row)| (at, blocks.get(&(row.parent(), row.name)).copied()))
+    }
+
+    pub(crate) fn indexed_dirs(&self) -> Vec<IndexedDir> {
+        let mut siblings = Siblings::default();
+        let root = IndexedDir {
+            rel: Vec::new(),
+            stamp: self.stamps.root,
+            filled: false,
+        };
+        std::iter::once(root)
+            .chain(self.directory_rows().map(|(row, dir)| IndexedDir {
+                rel: self.sibling_raw(row, &mut siblings).to_vec(),
+                stamp: dir.map_or_else(Stamp::default, |dir| self.stamps.get(Some(dir))),
+                filled: dir.is_some_and(|dir| self.blocks.first_row(dir).is_some()),
+            }))
+            .collect()
+    }
+
+    fn carry_stamps(&mut self, old: &Index) {
+        self.stamps.scanned_at = old.stamps.scanned_at;
+        self.stamps.root = old.stamps.root;
+        for (row, dir) in old.directory_rows() {
+            let Some(dir) = dir else {
+                continue;
+            };
+            if let Ok(next) = self.parent(&old.raw(row)) {
+                self.stamps.set(Some(next), old.stamps.get(Some(dir)));
+            }
+        }
+    }
+
+    pub(crate) fn revalidate(&mut self, rel: &Path, ctx: &PatchContext<'_>) -> bool {
+        let skipped = !rel.as_os_str().is_empty() && ctx.mounts.skip_subdir(&ctx.root.join(rel));
+        if !skipped {
+            match self.patch_dir(rel, ctx) {
+                Patch::Changed => return true,
+                Patch::Skipped | Patch::Unchanged => return false,
+                Patch::Unreadable => {}
+            }
+        }
+        let filled = self
+            .parent(rel.as_os_str().as_bytes())
+            .is_ok_and(|dir| self.blocks.first_row(dir).is_some());
+        filled && self.reset_tree(rel, ctx)
     }
 
     fn has_directory(&self, dir: u32) -> bool {
@@ -703,7 +783,11 @@ impl Index {
         {
             let _ = watch.arm(rel);
         }
-        let listing = match read_dir_local(&full, rel.as_os_str().is_empty()) {
+        let listing = match read_dir_local(
+            &full,
+            rel.as_os_str().is_empty(),
+            ctx.rules.respect_gitignore,
+        ) {
             Ok(read) => Some(read),
             Err(error)
                 if matches!(
@@ -715,7 +799,7 @@ impl Index {
             }
             Err(_) => {
                 self.mark_partial("unreadable");
-                return Patch::Skipped;
+                return Patch::Unreadable;
             }
         };
         if let Some(reason) = listing.as_ref().and_then(|l| l.partial) {
@@ -776,6 +860,8 @@ impl Index {
                 }
             }
         }
+        self.stamps
+            .set((parent != EMPTY).then_some(parent), listing.stamp);
         let mut removed_trees = Vec::new();
         for row in self.blocks.dir_rows(parent) {
             let entry = self.rows[row as usize];
@@ -881,7 +967,11 @@ impl Index {
             {
                 let _ = watch.arm(rel);
             }
-            let entries = match read_dir_local(&full, rel.as_os_str().is_empty()) {
+            let entries = match read_dir_local(
+                &full,
+                rel.as_os_str().is_empty(),
+                ctx.rules.respect_gitignore,
+            ) {
                 Ok(read) => read,
                 Err(error)
                     if !rel.as_os_str().is_empty()
@@ -914,6 +1004,12 @@ impl Index {
                 &dir_ignore,
             ) {
                 return;
+            }
+            if entries.partial.is_none()
+                && let Ok(dir) = self.parent(&raw)
+            {
+                self.stamps
+                    .set((dir != EMPTY).then_some(dir), entries.stamp);
             }
             for (name, flags) in entries.visible_entries(ctx.show_hidden) {
                 if flags.is_dir() && allowed_entry(&full, name, true, ctx.rules, &dir_ignore) {

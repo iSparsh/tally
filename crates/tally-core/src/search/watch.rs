@@ -250,6 +250,15 @@ impl WatchCore {
         }
     }
 
+    pub(crate) fn report(&self, rel: &Path) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.delta.dirs.insert(rel.to_path_buf());
+        self.mark_dirty();
+    }
+
     pub(crate) fn drain(&self) -> Delta {
         let _ = self.read_burst();
         self.dirty.store(false, Ordering::Release);
@@ -413,7 +422,7 @@ impl WatchCore {
         self.dirty.store(true, Ordering::Release);
     }
 
-    fn mark_failed(&self) {
+    pub(crate) fn mark_failed(&self) {
         let mut state = self
             .state
             .lock()
