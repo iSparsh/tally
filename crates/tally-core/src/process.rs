@@ -30,7 +30,7 @@ const LOCALE: &str = "C";
 const NEUTRAL_DIR: &str = "/";
 const LAUNCHER: &str = "tally-launch";
 const LARGE_BLOCK: libc::c_int = 128 * 1024;
-const MAX_RAYON_THREADS: usize = 6;
+const MAX_RAYON_THREADS: usize = 8;
 
 static POOL_CAPPED: std::sync::Once = std::sync::Once::new();
 
