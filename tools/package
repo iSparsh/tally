@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+name=tally-fm
+out=${OUT:-$root/dist}
+arch=$(uname -m)
+binary=${BIN:-${CARGO_TARGET_DIR:-$root/target}/release/tally}
+version=$(sed -n '/^\[workspace\.package\]/,/^$/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")
+stem=$name-$version-linux-$arch
+tarball=$out/$stem.tar.gz
+
+usage() {
+  echo "Usage: tools/package [tarball] [deb] [rpm] [arch]" >&2
+  exit 2
+}
+
+tarball() {
+  [[ -x $binary ]] || (cd "$root" && make build)
+  local stage=$work/$stem
+  local epoch=${SOURCE_DATE_EPOCH:-$(git -C "$root" log -1 --format=%ct 2>/dev/null || date +%s)}
+  make -C "$root" stage BIN="$binary" DESTDIR="$stage" PREFIX=/usr
+  tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
+    -cf - "$stem" | gzip -9n > "$tarball"
+}
+
+deb() {
+  "$root/packaging/deb/build" "$tarball" "$version" "$out"
+}
+
+rpm() {
+  local top=$work/rpm
+  mkdir -p "$top/SOURCES"
+  cp "$tarball" "$top/SOURCES/"
+  rpmbuild -bb "$root/packaging/rpm/$name.spec" \
+    --define "_topdir $top" --define "upstream $version" --define "dist %{nil}"
+  cp "$top/RPMS/$arch/"*.rpm "$out/$name-$version.$arch.rpm"
+}
+
+arch() {
+  local build=$work/arch source machine sum
+  mkdir -p "$build" "$out/aur"
+  sed "s/^_upstream=.*/_upstream=$version/" "$root/packaging/arch/PKGBUILD" > "$build/PKGBUILD"
+  for source in "$out/$name-$version-linux-"*.tar.gz; do
+    cp "$source" "$build/"
+    machine=${source##*-linux-}
+    sum=$(sha256sum "$source" | cut -d' ' -f1)
+    sed -i "s/^sha256sums_${machine%.tar.gz}=.*/sha256sums_${machine%.tar.gz}=('$sum')/" "$build/PKGBUILD"
+  done
+  (cd "$build" && PKGDEST="$out" makepkg --force --nodeps && makepkg --printsrcinfo > .SRCINFO)
+  cp "$build/PKGBUILD" "$build/.SRCINFO" "$out/aur/"
+}
+
+available() {
+  case $1 in
+    deb) command -v dpkg-shlibdeps >/dev/null ;;
+    rpm) command -v rpmbuild >/dev/null ;;
+    arch) command -v makepkg >/dev/null ;;
+  esac
+}
+
+formats=("$@")
+if [[ ${#formats[@]} == 0 ]]; then
+  formats=(tarball)
+  for format in deb rpm arch; do
+    if available "$format"; then formats+=("$format"); fi
+  done
+fi
+for format in "${formats[@]}"; do
+  [[ $format == @(tarball|deb|rpm|arch) ]] || usage
+done
+
+umask 022
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+tarball=$out/$stem.tar.gz
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+for format in "${formats[@]}"; do
+  if [[ $format != tarball && ! -f $tarball ]]; then tarball; fi
+  "$format"
+done

@@ -2,6 +2,7 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
+BIN ?= $(or $(CARGO_TARGET_DIR),target)/release/tally
 PREFIX_ROOT := $(patsubst %/,%,$(PREFIX))
 SYSTEMD_USER_DIR ?= $(if $(filter /usr /usr/local,$(PREFIX_ROOT)),$(PREFIX_ROOT)/lib/systemd/user,$(DATADIR)/systemd/user)
 APPID := dev.tally.Tally
@@ -20,7 +21,7 @@ EXEC_SED_Q := $(subst ','\'',$(EXEC_SED))
 DESKTOP_EXEC_SED_Q := $(subst ','\'',$(DESKTOP_EXEC_SED))
 TRYEXEC_SED_Q := $(subst ','\'',$(TRYEXEC_SED))
 
-.PHONY: all build dev check test fmt fmt-changed install uninstall clean
+.PHONY: all build dev check test fmt fmt-changed install stage uninstall clean
 
 all: build
 
@@ -56,7 +57,10 @@ fmt-changed:
 		xargs -0 -r rustfmt --edition 2024 --check --config skip_children=true --
 
 install: build
-	install -Dm755 target/release/tally "$(DESTDIR)$(BINDIR)/tally"
+	$(MAKE) stage
+
+stage:
+	install -Dm755 "$(BIN)" "$(DESTDIR)$(BINDIR)/tally"
 	install -Dm644 assets/$(APPID).svg "$(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/$(APPID).svg"
 	install -Dm644 assets/$(APPID).metainfo.xml "$(DESTDIR)$(DATADIR)/metainfo/$(APPID).metainfo.xml"
 	install -Dm644 assets/tally.portal "$(DESTDIR)$(DATADIR)/xdg-desktop-portal/portals/tally.portal"
