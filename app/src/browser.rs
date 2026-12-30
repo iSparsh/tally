@@ -801,6 +801,7 @@ fn list(
     let selected_key = cursor_index(pane).map(|i| RowKey::entry(pane.entries.keys()[i]));
     let reveal = s.marquee.as_ref().is_none_or(|m| !m.active_in(pane.id));
     let grouped = pane.shown.headers() > 0;
+    let shown = pane.shown.clone();
     let rows = col()
         .key(list_rows_key(pane))
         .role("listbox")
@@ -862,7 +863,10 @@ fn list(
             }
         })
         .virtual_row_heights_version(version)
-        .virtual_row_set_pos(move |i| (i < count).then_some((i + 1, Some(count))))
+        .virtual_row_set_pos(move |i| match shown.rows.get(i)? {
+            Row::Entry(_) => Some((i - shown.headers_before(i) + 1, Some(shown.order.len()))),
+            Row::Group(_) => None,
+        })
         .reveal_selected(reveal)
         .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
     if pane.shown.rows.is_empty() && !pane.loading {
@@ -1167,6 +1171,8 @@ fn pane_scroll(pane: &Pane) -> El {
                 stick_bottom: false,
             })
             .scroll_anchor_off_top()
+            .role("none")
+            .focusable(false)
             .scroll_margin(if pane.group == GroupKey::None {
                 0.0
             } else {
@@ -1293,6 +1299,7 @@ fn grid(
             None => 0.0,
         })
         .virtual_row_heights_version(version)
+        .virtual_row_set_pos(|_| None)
         .reveal_selected(reveal)
         .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
     if pane.shown.rows.is_empty() && !pane.loading {
@@ -1375,6 +1382,10 @@ fn grid_tile(
         move |s: &mut Ui, tx: &mut Tx| actions::double_click_entry(s, path.to_path_buf(), tx.mods())
     })
     .on_secondary_press(context_handler(pane_id, path.clone()));
+    if let Some(row) = pane.shown.row_of(index) {
+        let place = row - pane.shown.headers_before(row);
+        tile = tile.position_in_set(place + 1, pane.shown.order.len());
+    }
     tile = drag_source(tile, s, k, pane_id, &path, true);
     if dropping {
         tile = tile.border(1.0, k.c.border_focus);
