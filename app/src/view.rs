@@ -502,7 +502,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     crate::tabs::pane_ghost(s, k, &mut layer);
     crate::preview::overlay(s, k, &mut layer);
     crate::operations_ui::overlay(s, k, &mut layer);
-    let asking = s.dialog.is_some();
+    let asking = s.dialog.is_some() || s.palette.is_some() || s.send_picker.is_some();
     if asking {
         toasts(s, k, &mut layer);
     }
