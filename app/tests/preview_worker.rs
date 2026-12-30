@@ -3,6 +3,8 @@ mod own_home;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -10,9 +12,82 @@ use tally_core::{archive, thumbnails, worker};
 
 const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#08f"/></svg>"##;
 const TEXT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="48"><text x="6" y="34" font-family="sans-serif" font-size="28" fill="#000">Hello</text></svg>"##;
+const WORKER_CALLS: usize = 4;
+const CONCURRENT_CALLERS: usize = 8;
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn helper() {
     worker::enable(env!("CARGO_BIN_EXE_tally"));
+}
+
+fn children() -> Vec<(i32, char)> {
+    let parent = std::process::id() as i32;
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(at) = stat.rfind(')') else {
+            continue;
+        };
+        let mut fields = stat[at + 1..].split_whitespace();
+        let Some(state) = fields.next().and_then(|text| text.chars().next()) else {
+            continue;
+        };
+        let Some(ppid) = fields.next().and_then(|text| text.parse::<i32>().ok()) else {
+            continue;
+        };
+        if ppid == parent {
+            found.push((pid, state));
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+fn kill_children() {
+    for (pid, state) in children() {
+        if state != 'Z' {
+            let _ = std::process::Command::new("kill")
+                .arg("-9")
+                .arg(pid.to_string())
+                .status();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if children().iter().all(|(_, state)| *state == 'Z') {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("workers did not stop: {:?}", children());
+}
+
+fn reset_pool() {
+    kill_children();
+}
+
+fn assert_no_zombies() {
+    let zombies: Vec<_> = children()
+        .into_iter()
+        .filter(|(_, state)| *state == 'Z')
+        .collect();
+    assert!(zombies.is_empty(), "{zombies:?}");
 }
 
 fn png(dir: &Path, width: u32, height: u32) -> PathBuf {
@@ -25,6 +100,7 @@ fn png(dir: &Path, width: u32, height: u32) -> PathBuf {
 
 #[test]
 fn pictures_are_decoded_by_the_helper() {
+    let _guard = serial();
     helper();
     let dir = tempfile::tempdir().unwrap();
     let raster = worker::decode_image(&png(dir.path(), 300, 150), 100).unwrap();
@@ -51,6 +127,7 @@ fn pictures_are_decoded_by_the_helper() {
 
 #[test]
 fn broken_pictures_fail_without_harming_the_app() {
+    let _guard = serial();
     helper();
     let dir = tempfile::tempdir().unwrap();
     let broken = dir.path().join("broken.png");
@@ -66,6 +143,7 @@ fn broken_pictures_fail_without_harming_the_app() {
 
 #[test]
 fn archives_are_listed_by_the_helper() {
+    let _guard = serial();
     helper();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bundle.tar.gz");
@@ -94,6 +172,7 @@ fn archives_are_listed_by_the_helper() {
 
 #[test]
 fn animations_cross_the_helper_with_their_frames() {
+    let _guard = serial();
     helper();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("spin.gif");
@@ -118,6 +197,7 @@ fn animations_cross_the_helper_with_their_frames() {
 
 #[test]
 fn zip_times_from_the_helper_match_the_packed_file() {
+    let _guard = serial();
     helper();
     let dir = tempfile::tempdir().unwrap();
     let note = dir.path().join("note.txt");
@@ -144,6 +224,7 @@ fn zip_times_from_the_helper_match_the_packed_file() {
 
 #[test]
 fn more_picture_formats_are_decoded_by_the_helper() {
+    let _guard = serial();
     helper();
     let dir = tempfile::tempdir().unwrap();
     let red = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
@@ -201,4 +282,125 @@ fn more_picture_formats_are_decoded_by_the_helper() {
         std::fs::write(&cut, bytes).unwrap();
         let _ = worker::decode_image(&cut, 32);
     }
+}
+
+#[test]
+fn corrupt_pictures_do_not_poison_the_worker_pool() {
+    let _guard = serial();
+    helper();
+    reset_pool();
+    let dir = tempfile::tempdir().unwrap();
+    let good = png(dir.path(), 16, 16);
+    let truncated = dir.path().join("truncated.png");
+    let mut bytes = std::fs::read(&good).unwrap();
+    bytes.truncate(bytes.len() / 2);
+    bytes[40] ^= 0xff;
+    std::fs::write(&truncated, bytes).unwrap();
+    let garbage = dir.path().join("garbage.png");
+    std::fs::write(&garbage, b"not an image").unwrap();
+    for bad in [&truncated, &garbage] {
+        assert!(worker::decode_image(bad, 64).is_err());
+        assert!(children().is_empty());
+        assert_eq!(worker::image_size(&good).unwrap(), (16, 16));
+        let rgba = worker::decode_image(&good, 8).unwrap();
+        assert_eq!((rgba.width, rgba.height), (8, 8));
+    }
+    assert_no_zombies();
+}
+
+#[test]
+fn killed_workers_are_replaced_without_poisoning_the_pool() {
+    let _guard = serial();
+    helper();
+    reset_pool();
+    let dir = tempfile::tempdir().unwrap();
+    let good = png(dir.path(), 24, 24);
+    assert_eq!(worker::image_size(&good).unwrap(), (24, 24));
+    let before = children();
+    if !worker::landlock_available() {
+        assert!(before.is_empty(), "{before:?}");
+        return;
+    }
+    assert_eq!(before.len(), 1, "{before:?}");
+    kill_children();
+    assert!(children().iter().all(|(_, state)| *state == 'Z'));
+    assert_eq!(worker::image_size(&good).unwrap(), (24, 24));
+    let after = children();
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_ne!(after[0].0, before[0].0);
+    assert_ne!(after[0].1, 'Z');
+    assert_no_zombies();
+}
+
+#[test]
+fn workers_recycle_after_the_job_limit_without_zombies() {
+    let _guard = serial();
+    helper();
+    reset_pool();
+    let dir = tempfile::tempdir().unwrap();
+    let good = png(dir.path(), 16, 16);
+    assert_eq!(worker::image_size(&good).unwrap(), (16, 16));
+    let first = children();
+    if !worker::landlock_available() {
+        assert!(first.is_empty(), "{first:?}");
+        assert_eq!(worker::image_size(&good).unwrap(), (16, 16));
+        assert!(children().is_empty());
+        return;
+    }
+    assert_eq!(first.len(), 1, "{first:?}");
+    let fd_counts = || {
+        [std::process::id() as i32, first[0].0].map(|pid| {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .unwrap()
+                .count()
+        })
+    };
+    let initial = fd_counts();
+    for _ in 1..worker::MAX_JOBS_PER_WORKER - 1 {
+        assert_eq!(worker::image_size(&good).unwrap(), (16, 16));
+    }
+    assert_eq!(fd_counts(), initial);
+    assert_eq!(worker::image_size(&good).unwrap(), (16, 16));
+    let after_limit = children();
+    assert!(after_limit.is_empty(), "{after_limit:?}");
+    assert_no_zombies();
+    assert_eq!(worker::image_size(&good).unwrap(), (16, 16));
+    let respawned = children();
+    assert_eq!(respawned.len(), 1, "{respawned:?}");
+    assert_ne!(respawned[0].0, first[0].0);
+    assert_ne!(respawned[0].1, 'Z');
+    assert_no_zombies();
+}
+
+#[test]
+fn concurrent_callers_share_the_worker_pool_without_deadlock() {
+    let _guard = serial();
+    helper();
+    reset_pool();
+    let dir = tempfile::tempdir().unwrap();
+    let good = png(dir.path(), 64, 64);
+    let barrier = Arc::new(Barrier::new(CONCURRENT_CALLERS));
+    let mut threads = Vec::new();
+    for index in 0..CONCURRENT_CALLERS {
+        let good = good.clone();
+        let barrier = barrier.clone();
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            for round in 0..WORKER_CALLS {
+                if (index + round) % 2 == 0 {
+                    assert_eq!(worker::image_size(&good).unwrap(), (64, 64));
+                } else {
+                    let rgba = worker::decode_image(&good, 32).unwrap();
+                    assert_eq!((rgba.width, rgba.height), (32, 32));
+                }
+            }
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert!(children().len() <= worker::MAX_IDLE_WORKERS);
+    assert_no_zombies();
+    assert_eq!(worker::image_size(&good).unwrap(), (64, 64));
+    assert_no_zombies();
 }
