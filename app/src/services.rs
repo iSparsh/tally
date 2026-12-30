@@ -2626,6 +2626,7 @@ impl Services {
                             let mut catalog = services.plugins.write();
                             catalog.records = records;
                             catalog.watched_dirs = watched_dirs;
+                            services.plugins_gen.fetch_add(1, Ordering::AcqRel);
                         }
                         if store_snapshot.broken {
                             None

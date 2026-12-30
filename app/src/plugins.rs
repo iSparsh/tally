@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rune::Icon;
 use serde_json::{Map, Value};
+use tally_core::listing::Entries;
 use tally_core::location::Location;
 use tally_core::operations::{OpReport, Progress};
 use tally_core::plugins::{
@@ -16,7 +17,7 @@ use crate::actions;
 use crate::diagnostics::ErrorReport;
 use crate::lucide;
 use crate::services::{OpEvent, Services};
-use crate::state::{Dialog, Ui};
+use crate::state::{Dialog, Pane, Ui};
 
 pub const INLINE_MENU_LIMIT: usize = 3;
 const NON_UTF8_ERROR: &str = "This plugin cannot open files whose names are not valid UTF-8.";
@@ -242,14 +243,76 @@ pub fn icon_for(name: Option<&str>, is_script: bool) -> &'static Icon {
     }
 }
 
+#[derive(Default)]
+pub struct MenuMatches {
+    file: Option<HeldMatches>,
+    background: Option<HeldMatches>,
+}
+
+struct HeldMatches {
+    catalog: u64,
+    folder: PathBuf,
+    entries: Weak<Entries>,
+    selection: u64,
+    cursor: Option<PathBuf>,
+    filling: bool,
+    actions: Vec<PluginActionInfo>,
+}
+
+impl HeldMatches {
+    fn new(catalog: u64, folder: &Path, pane: &Pane, actions: Vec<PluginActionInfo>) -> Self {
+        Self {
+            catalog,
+            folder: folder.to_path_buf(),
+            entries: Arc::downgrade(&pane.entries),
+            selection: pane.selection.revision(),
+            cursor: pane.cursor.clone(),
+            filling: pane.filling(),
+            actions,
+        }
+    }
+
+    fn answers(&self, catalog: u64, folder: &Path, pane: &Pane) -> bool {
+        self.catalog == catalog
+            && self.selection == pane.selection.revision()
+            && self.filling == pane.filling()
+            && std::ptr::eq(self.entries.as_ptr(), Arc::as_ptr(&pane.entries))
+            && self.cursor == pane.cursor
+            && self.folder == folder
+    }
+}
+
 pub fn matching_menu_actions(s: &Ui, surface: MenuSurface) -> Vec<PluginActionInfo> {
     if s.chooser.is_some() {
         return Vec::new();
     }
-    let Some(folder) = s.pane().location.native_path() else {
+    let pane = s.pane();
+    let Some(folder) = pane.location.native_path() else {
         return Vec::new();
     };
     let catalog = s.services.plugins();
+    let revision = s.services.plugins_stamp();
+    let mut matches = pane.menu_matches.lock();
+    let held = match surface {
+        MenuSurface::File => &mut matches.file,
+        MenuSurface::Background => &mut matches.background,
+    };
+    if let Some(held) = held
+        && held.answers(revision, folder, pane)
+    {
+        return held.actions.clone();
+    }
+    let actions = match_menu_actions(s, &catalog, surface, folder);
+    *held = Some(HeldMatches::new(revision, folder, pane, actions.clone()));
+    actions
+}
+
+fn match_menu_actions(
+    s: &Ui,
+    catalog: &PluginCatalog,
+    surface: MenuSurface,
+    folder: &Path,
+) -> Vec<PluginActionInfo> {
     let has_surface_actions = catalog.records.iter().any(|r| {
         r.usable()
             && r.manifest
@@ -2645,6 +2708,176 @@ signal.pause()
                     matches!(app.rt.state.dialog, Some(Dialog::Quit)),
                     "Dialog::PluginInput must not overwrite an open dialog"
                 );
+            },
+        );
+    }
+
+    fn offered(app: &TestApp) -> Vec<String> {
+        matching_menu_actions(&app.rt.state, MenuSurface::File)
+            .into_iter()
+            .map(|action| action.full_id)
+            .collect()
+    }
+
+    fn offers(app: &TestApp, id: &str) -> bool {
+        offered(app).iter().any(|offered| offered == id)
+    }
+
+    fn relist(app: &mut TestApp) {
+        let config = app.rt.state.services.config();
+        let pane = app.rt.state.pane_mut();
+        let listing = tally_core::listing::list(&pane.location, Default::default());
+        pane.apply_listing(listing, Default::default(), &config);
+    }
+
+    #[test]
+    fn menu_actions_follow_the_selection_cursor_and_folder_contents() {
+        crate::isolated_test::run(
+            "plugins::tests::menu_actions_follow_the_selection_cursor_and_folder_contents",
+            || {
+                install_fixture_plugins();
+                let mut app = TestApp::new(true);
+                let photo = app.photo.clone();
+                let note = app.dir.path().join("notes.txt");
+
+                assert!(offers(&app, "image-tools:resize"));
+                app.rt.state.pane_mut().select_only(note.clone());
+                assert!(!offers(&app, "image-tools:resize"));
+
+                app.rt.state.pane_mut().selection.clear();
+                app.rt.state.pane_mut().cursor = Some(photo.clone());
+                assert!(offers(&app, "image-tools:resize"));
+                app.rt.state.pane_mut().cursor = Some(note);
+                assert!(!offers(&app, "image-tools:resize"));
+
+                app.rt.state.pane_mut().select_only(photo.clone());
+                assert!(offers(&app, "image-tools:resize"));
+                fs::remove_file(&photo).unwrap();
+                fs::create_dir(&photo).unwrap();
+                relist(&mut app);
+                app.rt.state.pane_mut().select_only(photo);
+                assert!(!offers(&app, "image-tools:resize"));
+            },
+        );
+    }
+
+    #[test]
+    fn menu_actions_are_matched_again_once_details_finish_filling() {
+        crate::isolated_test::run(
+            "plugins::tests::menu_actions_are_matched_again_once_details_finish_filling",
+            || {
+                install_fixture_plugins();
+                let mut app = TestApp::new(true);
+                let photo = app.photo.clone();
+                let names =
+                    tally_core::listing::names(&app.rt.state.pane().location, Default::default())
+                        .unwrap();
+                let (wanted, asked) = crossbeam_channel::unbounded();
+                let pane = app.rt.state.pane_mut();
+                pane.entries = Arc::new(Entries::from(names.entries));
+                pane.wanted = Some(wanted);
+                pane.select_only(photo);
+                assert!(app.rt.state.pane().filling());
+                assert!(offers(&app, "image-tools:resize"));
+
+                let pane = app.rt.state.pane();
+                pane.entries
+                    .fill(names.folder.as_ref(), &asked, &Default::default(), || {});
+                assert!(!pane.filling());
+                let folder = pane.location.native_path().unwrap();
+                let stamp = app.rt.state.services.plugins_stamp();
+                let matches = pane.menu_matches.lock();
+                let held = matches.file.as_ref().unwrap();
+                assert!(!held.answers(stamp, folder, pane));
+            },
+        );
+    }
+
+    #[test]
+    fn menu_actions_follow_plugin_switches_settings_reloads_and_removal() {
+        crate::isolated_test::run(
+            "plugins::tests::menu_actions_follow_plugin_switches_settings_reloads_and_removal",
+            || {
+                let (plugins_root, scripts_root) = install_fixture_plugins();
+                let scoped = plugins_root.join("scoped");
+                fs::create_dir_all(&scoped).unwrap();
+                fs::write(
+                    scoped.join("plugin.toml"),
+                    r#"schema = 1
+name = "Scoped"
+version = "1.0.0"
+run = "run.py"
+
+[[settings]]
+key = "root"
+label = "Folder"
+type = "string"
+default = "/nowhere"
+
+[[actions]]
+id = "here"
+label = "Here"
+menus = ["file"]
+under = [{ setting = "root" }]
+"#,
+                )
+                .unwrap();
+                write_exec(&scoped.join("run.py"), "#!/usr/bin/python3\n");
+                let mut app = TestApp::new(true);
+
+                assert!(offers(&app, "image-tools:resize"));
+                app.rt
+                    .state
+                    .services
+                    .set_plugin_enabled(0, "image-tools", false);
+                assert!(!offers(&app, "image-tools:resize"));
+                app.rt
+                    .state
+                    .services
+                    .set_plugin_enabled(0, "image-tools", true);
+                assert!(offers(&app, "image-tools:resize"));
+
+                assert!(!offers(&app, "scoped:here"));
+                let root = app.dir.path().to_str().unwrap().to_owned();
+                app.rt.state.services.set_plugin_setting(
+                    "scoped",
+                    "root",
+                    SettingValue::String(root),
+                );
+                assert!(offers(&app, "scoped:here"));
+                app.rt.state.services.reset_plugin_settings("scoped");
+                assert!(!offers(&app, "scoped:here"));
+
+                let before = offered(&app);
+                write_exec(
+                    &scripts_root.join("late.sh"),
+                    "#!/bin/sh\n# tally.name = Late\n",
+                );
+                app.rt.state.services.reload_plugins_sync();
+                assert_eq!(offered(&app).len(), before.len() + 1);
+
+                let tools = plugins_root.join("image-tools");
+                app.rt.state.services.trash_plugin(
+                    app.rt.state.id,
+                    tools.clone(),
+                    "image-tools".into(),
+                    "Image Tools".into(),
+                );
+                assert!(app.poll_until(|s| {
+                    s.toasts
+                        .entries()
+                        .iter()
+                        .any(|e| e.options.title == "Moved “Image Tools” to Trash")
+                }));
+                assert!(!offers(&app, "image-tools:resize"));
+
+                app.rt.update(|s, _| {
+                    crate::actions::run_command(s, "undo");
+                });
+                assert!(app.poll_until(|_| tools.exists()));
+                let trash = tally_core::trash::home_trash();
+                fs::remove_dir(trash.join("files")).unwrap();
+                fs::remove_dir(trash.join("info")).unwrap();
             },
         );
     }
