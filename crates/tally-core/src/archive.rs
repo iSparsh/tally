@@ -1541,6 +1541,7 @@ fn extract_zip(
 fn extract_tar_entries<R: Read>(
     entries: io::Result<tar::Entries<'_, R>>,
     selected: &HashSet<&str>,
+    stop: Option<usize>,
     x: &mut Extractor,
 ) -> Result<()> {
     for (i, entry) in entries?.enumerate() {
@@ -1552,58 +1553,61 @@ fn extract_tar_entries<R: Read>(
         let mut entry = entry?;
         let raw_path = entry.path()?.into_owned();
         let raw = raw_path.to_string_lossy();
-        if !selected.contains(normalize_member(&raw).as_str()) {
-            continue;
+        if selected.contains(normalize_member(&raw).as_str()) {
+            let relative = x.placed(safe_relative_path(&raw_path)?);
+            if !relative.as_os_str().is_empty() {
+                x.budget.take_entry()?;
+                let kind = entry.header().entry_type();
+                let mode = entry.header().mode().unwrap_or(if kind.is_dir() {
+                    DEFAULT_FOLDER_MODE
+                } else {
+                    DEFAULT_FILE_MODE
+                });
+                let modified = entry
+                    .header()
+                    .mtime()
+                    .ok()
+                    .filter(|t| *t > 0)
+                    .and_then(|t| system_time_from_unix(t as i64));
+                if kind.is_dir() || raw.ends_with('/') {
+                    let meta = Some(((mode & FILE_MODE_KEEP) | (mode & 0o1000) | 0o500, modified));
+                    if let Err(e) = x.directory(&relative, meta) {
+                        x.fail(&relative, e);
+                    }
+                } else if kind.is_file() || kind.is_contiguous() {
+                    let meta = FileMeta {
+                        mode,
+                        modified,
+                        size: Some(entry.size()),
+                    };
+                    if let EntryOutcome::Cancelled =
+                        x.file(&relative, &mut entry, meta, u64::MAX)?
+                    {
+                        break;
+                    }
+                } else if kind.is_symlink() {
+                    match entry.link_name()? {
+                        Some(target) => x.symlink(relative.clone(), target.into_owned()),
+                        None => x.fail(&relative, "the link has no target"),
+                    }
+                } else if kind.is_hard_link() {
+                    let target = entry.link_name()?.map(|t| t.into_owned());
+                    let linked = match target {
+                        Some(target) => x.hardlink(&relative, &target),
+                        None => Err(anyhow::anyhow!("the link has no target")),
+                    };
+                    if let Err(e) = linked {
+                        x.fail(&relative, e);
+                    }
+                } else {
+                    x.report.skipped += 1;
+                }
+                x.tell(x.dest.join(&relative), 0);
+            }
         }
-        let relative = x.placed(safe_relative_path(&raw_path)?);
-        if relative.as_os_str().is_empty() {
-            continue;
+        if stop == Some(i) {
+            break;
         }
-        x.budget.take_entry()?;
-        let kind = entry.header().entry_type();
-        let mode = entry.header().mode().unwrap_or(if kind.is_dir() {
-            DEFAULT_FOLDER_MODE
-        } else {
-            DEFAULT_FILE_MODE
-        });
-        let modified = entry
-            .header()
-            .mtime()
-            .ok()
-            .filter(|t| *t > 0)
-            .and_then(|t| system_time_from_unix(t as i64));
-        if kind.is_dir() || raw.ends_with('/') {
-            let meta = Some(((mode & FILE_MODE_KEEP) | (mode & 0o1000) | 0o500, modified));
-            if let Err(e) = x.directory(&relative, meta) {
-                x.fail(&relative, e);
-            }
-        } else if kind.is_file() || kind.is_contiguous() {
-            let meta = FileMeta {
-                mode,
-                modified,
-                size: Some(entry.size()),
-            };
-            if let EntryOutcome::Cancelled = x.file(&relative, &mut entry, meta, u64::MAX)? {
-                break;
-            }
-        } else if kind.is_symlink() {
-            match entry.link_name()? {
-                Some(target) => x.symlink(relative.clone(), target.into_owned()),
-                None => x.fail(&relative, "the link has no target"),
-            }
-        } else if kind.is_hard_link() {
-            let target = entry.link_name()?.map(|t| t.into_owned());
-            let linked = match target {
-                Some(target) => x.hardlink(&relative, &target),
-                None => Err(anyhow::anyhow!("the link has no target")),
-            };
-            if let Err(e) = linked {
-                x.fail(&relative, e);
-            }
-        } else {
-            x.report.skipped += 1;
-        }
-        x.tell(x.dest.join(&relative), 0);
     }
     Ok(())
 }
@@ -1611,9 +1615,24 @@ fn extract_tar_entries<R: Read>(
 fn extract_tar(
     catalog: &Catalog,
     selected: &HashSet<&str>,
+    partial: bool,
     limits: &ExtractLimits,
     x: &mut Extractor,
 ) -> Result<()> {
+    let stop = if partial {
+        let last = catalog
+            .members
+            .iter()
+            .filter(|member| selected.contains(member.path.as_str()))
+            .map(|member| member.index)
+            .max();
+        let Some(last) = last else {
+            return Ok(());
+        };
+        Some(last)
+    } else {
+        None
+    };
     if catalog.format == ArchiveFormat::Tar {
         let reader = SeekGuard::new(
             crate::safe_fs::open_regular(&catalog.source)?,
@@ -1621,7 +1640,7 @@ fn extract_tar(
             limits.time,
         )?;
         let mut archive = tar::Archive::new(reader);
-        return extract_tar_entries(archive.entries_with_seek(), selected, x);
+        return extract_tar_entries(archive.entries_with_seek(), selected, stop, x);
     }
     let stream = open_stream(
         &catalog.source,
@@ -1630,7 +1649,7 @@ fn extract_tar(
         limits.time,
     )?;
     let mut archive = tar::Archive::new(stream);
-    extract_tar_entries(archive.entries(), selected, x)
+    extract_tar_entries(archive.entries(), selected, stop, x)
 }
 
 fn extract_stream(catalog: &Catalog, limits: &ExtractLimits, x: &mut Extractor) -> Result<()> {
@@ -2108,7 +2127,7 @@ fn unpack(
         .fold(0u64, u64::saturating_add);
     let outcome = match catalog.format {
         ArchiveFormat::Zip if !sealed => extract_zip(catalog, &selected, limits, &mut x),
-        f if f.is_tar() => extract_tar(catalog, &selected, limits, &mut x),
+        f if f.is_tar() => extract_tar(catalog, &selected, members.is_some(), limits, &mut x),
         ArchiveFormat::Zip | ArchiveFormat::SevenZip | ArchiveFormat::Rar => {
             extract_seven(catalog, members, password, limits, &mut x)
         }
@@ -3417,6 +3436,25 @@ mod hostile_tests {
         encoder.finish().unwrap()
     }
 
+    fn packed(data: &[u8], format: ArchiveFormat) -> Vec<u8> {
+        match format {
+            ArchiveFormat::TarGz => gzip(data),
+            ArchiveFormat::TarZst => {
+                let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+                encoder.write_all(data).unwrap();
+                encoder.finish().unwrap()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn compressed_tar_formats() -> [(&'static str, ArchiveFormat); 2] {
+        [
+            ("archive.tar.gz", ArchiveFormat::TarGz),
+            ("archive.tar.zst", ArchiveFormat::TarZst),
+        ]
+    }
+
     #[test]
     fn single_streams_that_expand_too_much_stop() {
         let s = scene("zeros.gz");
@@ -3954,6 +3992,162 @@ mod hostile_tests {
         for name in folders.iter().rev() {
             let path = s.dest.join(name);
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn compressed_tar_partial_extracts_stop_after_the_last_chosen_entry() {
+        for (name, format) in compressed_tar_formats() {
+            let s = scene(name);
+            let tarball = Tarball::new()
+                .file("first", b"one")
+                .file("second", &vec![9u8; 64 * BLOCK])
+                .file("third", b"three");
+            fs::write(&s.archive, packed(&tarball.0.into_inner().unwrap(), format)).unwrap();
+            let catalog = catalog(&s.archive).unwrap();
+            let limits = ExtractLimits {
+                scan_bytes: 8 * BLOCK as u64,
+                ..ExtractLimits::default()
+            };
+            let chosen = ["first".to_owned()];
+            extract_into(
+                &catalog,
+                Some(&chosen),
+                &s.dest,
+                None,
+                &OpContext::default(),
+                &limits,
+            )
+            .unwrap();
+            assert_eq!(fs::read(s.dest.join("first")).unwrap(), b"one");
+            assert!(!exists(&s.dest.join("second")), "{name}");
+            assert!(!exists(&s.dest.join("third")), "{name}");
+            let _ = fs::remove_dir_all(&s.dest);
+            let error = extract_into(
+                &catalog,
+                None,
+                &s.dest,
+                None,
+                &OpContext::default(),
+                &limits,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("too large to read"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_tar_duplicate_members_keep_the_last_copy() {
+        for (name, format) in compressed_tar_formats() {
+            let s = scene(name);
+            let tarball = Tarball::new()
+                .file("dup.txt", b"older")
+                .file("dup.txt", b"newer")
+                .file("tail", &vec![1u8; 64 * BLOCK]);
+            fs::write(&s.archive, packed(&tarball.0.into_inner().unwrap(), format)).unwrap();
+            let catalog = catalog(&s.archive).unwrap();
+            let chosen = ["dup.txt".to_owned()];
+            extract_into(
+                &catalog,
+                Some(&chosen),
+                &s.dest,
+                None,
+                &OpContext::default(),
+                &ExtractLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(s.dest.join("dup.txt")).unwrap(),
+                b"newer",
+                "{name}"
+            );
+            assert!(!exists(&s.dest.join("tail")), "{name}");
+        }
+    }
+
+    #[test]
+    fn compressed_tar_full_extracts_still_read_to_the_end() {
+        for (name, format) in compressed_tar_formats() {
+            let s = scene(name);
+            let tarball = Tarball::new()
+                .file("a", &vec![3u8; 32 * BLOCK])
+                .file("b", &vec![4u8; 32 * BLOCK]);
+            let whole = packed(&tarball.0.into_inner().unwrap(), format);
+            fs::write(&s.archive, &whole).unwrap();
+            let catalog = catalog(&s.archive).unwrap();
+            fs::write(&s.archive, &whole[..whole.len() - 32]).unwrap();
+            let error = extract_into(
+                &catalog,
+                None,
+                &s.dest,
+                None,
+                &OpContext::default(),
+                &ExtractLimits::default(),
+            )
+            .unwrap_err();
+            assert!(!error.to_string().is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn compressed_tar_nested_directory_members_keep_their_folder_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, format) in compressed_tar_formats() {
+            let s = scene(name);
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o750);
+            header.set_mtime(1_600_000_600);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "top/nested", &[][..])
+                .unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(5);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "top/nested/inside.txt", &b"inner"[..])
+                .unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(5);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "top/outside.txt", &b"outer"[..])
+                .unwrap();
+            fs::write(&s.archive, packed(&builder.into_inner().unwrap(), format)).unwrap();
+            let catalog = catalog(&s.archive).unwrap();
+            let chosen = ["top/nested".to_owned()];
+            extract_into(
+                &catalog,
+                Some(&chosen),
+                &s.dest,
+                None,
+                &OpContext::default(),
+                &ExtractLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(s.dest.join("top/nested/inside.txt")).unwrap(),
+                b"inner",
+                "{name}"
+            );
+            assert!(!exists(&s.dest.join("top/outside.txt")), "{name}");
+            let meta = fs::metadata(s.dest.join("top/nested")).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o750, "{name}");
+            let expected = system_time_from_unix(1_600_000_600).unwrap();
+            let apart = meta
+                .modified()
+                .unwrap()
+                .duration_since(expected)
+                .unwrap_or_else(|e| e.duration());
+            assert!(apart <= Duration::from_secs(2), "{name}: {apart:?}");
         }
     }
 
