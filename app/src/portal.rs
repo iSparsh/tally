@@ -140,6 +140,7 @@ fn item_properties(uris: &[String]) -> Vec<crate::services::AppCommand> {
 
 fn grouped_locations(uris: &[String], folders: bool) -> Vec<(Location, Vec<PathBuf>)> {
     let mut groups: Vec<(Location, Vec<PathBuf>)> = Vec::new();
+    let mut index_by_folder: HashMap<Location, usize> = HashMap::new();
     for item in uris
         .iter()
         .filter_map(|uri| Location::from_desktop_uri(uri))
@@ -147,13 +148,15 @@ fn grouped_locations(uris: &[String], folders: bool) -> Vec<(Location, Vec<PathB
         let parent = (!folders).then(|| item.parent()).flatten();
         let selection = parent.as_ref().and_then(|_| item.transfer_destination());
         let folder = parent.unwrap_or(item);
-        let index = groups
-            .iter()
-            .position(|(dir, _)| dir == &folder)
-            .unwrap_or_else(|| {
+        let index = match index_by_folder.get(&folder) {
+            Some(&index) => index,
+            None => {
+                let index = groups.len();
+                index_by_folder.insert(folder.clone(), index);
                 groups.push((folder, Vec::new()));
-                groups.len() - 1
-            });
+                index
+            }
+        };
         if let Some(path) = selection {
             groups[index].1.push(path);
         }
@@ -500,6 +503,34 @@ pub fn run_daemon() -> Result<()> {
 mod tests {
     use super::*;
     use crate::services::{PortalChoice, PortalFilter};
+
+    #[test]
+    fn reveal_keeps_first_seen_folder_order_across_many_folders() {
+        let order: Vec<usize> = (0..256).map(|i| (i * 37) % 256).collect();
+        let mut uris = Vec::new();
+        for &folder in &order {
+            uris.push(format!("file:///tmp/many/folder-{folder}/item-0"));
+        }
+        for &folder in order.iter().rev() {
+            uris.push(format!("file:///tmp/many/folder-{folder}/item-1"));
+        }
+        let groups = grouped_locations(&uris, false);
+        assert_eq!(groups.len(), order.len());
+        for (index, (folder, selection)) in groups.iter().enumerate() {
+            let wanted = order[index];
+            assert_eq!(
+                folder,
+                &Location::local(format!("/tmp/many/folder-{wanted}"))
+            );
+            assert_eq!(
+                selection,
+                &[
+                    PathBuf::from(format!("/tmp/many/folder-{wanted}/item-0")),
+                    PathBuf::from(format!("/tmp/many/folder-{wanted}/item-1")),
+                ]
+            );
+        }
+    }
 
     #[test]
     fn reveal_preserves_remote_uris_and_refuses_foreign_file_hosts() {
