@@ -3503,9 +3503,65 @@ fn default_shortcut(command: &actions::Command) -> Option<Shortcut> {
     }
 }
 
+fn built_in_use(shortcut: &Shortcut) -> Option<&'static str> {
+    use rune::PhysicalKeyCode as Code;
+    let mods = shortcut.modifiers();
+    let plain_ctrl = mods.ctrl && !mods.alt && !mods.logo;
+    match shortcut.physical_key() {
+        Code::Escape => Some("Cancel"),
+        Code::F10 if mods.shift && !mods.ctrl && !mods.alt && !mods.logo => {
+            Some("the context menu")
+        }
+        Code::Enter | Code::NumpadEnter if plain_ctrl => Some("Open in New Tab"),
+        Code::Space if plain_ctrl => Some("file selection"),
+        Code::ArrowLeft
+        | Code::ArrowRight
+        | Code::ArrowUp
+        | Code::ArrowDown
+        | Code::Home
+        | Code::End
+        | Code::PageUp
+        | Code::PageDown
+            if plain_ctrl =>
+        {
+            Some("file navigation")
+        }
+        Code::Digit1
+        | Code::Digit2
+        | Code::Digit3
+        | Code::Digit4
+        | Code::Digit5
+        | Code::Digit6
+        | Code::Digit7
+        | Code::Digit8
+        | Code::Digit9
+            if plain_ctrl && !mods.shift =>
+        {
+            Some("tab switching")
+        }
+        _ => None,
+    }
+}
+
 fn assign_shortcut(ui: &mut Ui, id: &str, next: Option<&Shortcut>) -> Result<(), ShortcutError> {
     let next = next.cloned();
     let config = ui.services.config();
+    let default = actions::COMMANDS
+        .iter()
+        .find(|command| command.id == id)
+        .and_then(default_shortcut);
+    if let Some(state) = ui.settings.as_mut() {
+        state.conflict_owner.remove(id);
+    }
+    if let Some(shortcut) = next.as_ref().filter(|next| Some(*next) != default.as_ref()) {
+        shortcut.require_modifier()?;
+        if let Some(owner) = built_in_use(shortcut) {
+            if let Some(state) = ui.settings.as_mut() {
+                state.conflict_owner.insert(id.to_owned(), owner.to_owned());
+            }
+            return Err(ShortcutError::Conflict);
+        }
+    }
     if let Some(shortcut) = &next {
         for command in actions::COMMANDS {
             if command.id == id {
@@ -3544,10 +3600,6 @@ fn assign_shortcut(ui: &mut Ui, id: &str, next: Option<&Shortcut>) -> Result<(),
             }
         }
     }
-    let default = actions::COMMANDS
-        .iter()
-        .find(|command| command.id == id)
-        .and_then(default_shortcut);
     let is_builtin = actions::COMMANDS.iter().any(|command| command.id == id);
     let is_plugin = ui
         .services
@@ -4006,6 +4058,60 @@ mod tests {
     use crate::state::Ui;
 
     const NAMED_ROLES: [&str; 4] = ["slider", "radiogroup", "switch", "radio"];
+
+    #[test]
+    fn a_shortcut_cannot_take_a_key_tally_needs() {
+        crate::isolated_test::run(
+            "settings::tests::a_shortcut_cannot_take_a_key_tally_needs",
+            || {
+                let mut f = Fixture::new(&["a.txt"]);
+                f.set(|s| crate::actions::show_settings(s, Some(super::SHORTCUTS_TAB)));
+                let mut takes = |id: &'static str, chord: &'static str| {
+                    let mut taken = false;
+                    f.set(|s| {
+                        let shortcut = chord.parse().unwrap();
+                        taken = super::assign_shortcut(s, id, Some(&shortcut)).is_ok();
+                    });
+                    taken
+                };
+                for chord in [
+                    "Escape",
+                    "Ctrl+Escape",
+                    "Tab",
+                    "Shift+Tab",
+                    "Return",
+                    "Space",
+                    "Backspace",
+                    "Delete",
+                    "A",
+                    "Shift+A",
+                    "5",
+                    "Left",
+                    "Shift+Down",
+                    "Home",
+                    "PageUp",
+                    "Shift+F10",
+                    "Ctrl+Return",
+                    "Ctrl+Space",
+                    "Ctrl+Shift+End",
+                    "Ctrl+3",
+                ] {
+                    assert!(!takes("back", chord), "{chord}");
+                }
+                for chord in ["F7", "Ctrl+B", "Alt+B", "Ctrl+Alt+Left", "Alt+Left"] {
+                    assert!(takes("back", chord), "{chord}");
+                }
+                for (id, chord) in [
+                    ("open", "Return"),
+                    ("glance", "Space"),
+                    ("trash", "Delete"),
+                    ("clear-selection", "Escape"),
+                ] {
+                    assert!(takes(id, chord), "{id}");
+                }
+            },
+        );
+    }
 
     #[test]
     fn every_setting_control_has_a_name() {
