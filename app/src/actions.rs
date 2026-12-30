@@ -37,7 +37,17 @@ const TRASH_FIXED: &[&str] = &[
     "extract-here",
     "extract-to",
 ];
-const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename", "move-to"];
+const WRITE_COMMANDS: &[&str] = &[
+    "paste",
+    "new-folder",
+    "new-file",
+    "rename",
+    "move-to",
+    "cut",
+    "trash",
+    "delete",
+];
+const REMOVES_FROM_PARENT: &[&str] = &["rename", "move-to", "cut", "trash", "delete"];
 use crate::state::{
     AccessEdit, AccessField, Dialog, FocusArea, Glance, InlineEdit, InlineKind, InlineSpot,
     PathSet, PendingArchive, RenameProblem, Renamed, SavePlan, SpringTarget, Ui, plan_save,
@@ -457,7 +467,23 @@ fn open_file(ui: &mut Ui, path: &Path) {
 pub fn go_to_entry(ui: &mut Ui, path: &Path) {
     let Some(parent) = path.parent() else { return };
     ui.navigate(Location::local(parent.to_path_buf()));
+    ui.pane_mut().pending_selection.clear();
     ui.pending_select = Some(path.to_path_buf());
+}
+
+pub fn visit(ui: &mut Ui, location: Location, then: impl FnOnce(&mut Ui) + Send + 'static) {
+    let browse = ui.services.config().general.browse_archives;
+    ui.services.offload(
+        ui.id,
+        move || crate::services::resolve(location, browse),
+        move |ui, _, (location, select)| {
+            ui.navigate(location);
+            if let Some(select) = select {
+                ui.pane_mut().pending_selection = vec![select];
+            }
+            then(ui);
+        },
+    );
 }
 
 pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: PointerPress) {
@@ -638,16 +664,16 @@ pub fn command_allowed(ui: &Ui, id: &str) -> bool {
     if !WRITE_COMMANDS.contains(&id) {
         return true;
     }
-    let folder = match id {
-        "rename" | "move-to" => pane
-            .cursor_entry()
-            .and_then(|entry| entry.path().parent().map(Path::to_path_buf)),
-        "paste" => pane.location.transfer_destination(),
-        _ => pane.location.native_path().map(Path::to_path_buf),
+    let takes_from_parent = REMOVES_FROM_PARENT.contains(&id);
+    let folder = if takes_from_parent {
+        pane.cursor_entry()
+            .and_then(|entry| entry.path().parent().map(Path::to_path_buf))
+    } else if id == "paste" {
+        pane.location.transfer_destination()
+    } else {
+        pane.location.native_path().map(Path::to_path_buf)
     };
-    folder.map_or(matches!(id, "rename" | "move-to"), |folder| {
-        can_write_into(&folder)
-    })
+    folder.map_or(takes_from_parent, |folder| can_write_into(&folder))
 }
 
 pub fn start_rename(ui: &mut Ui) {
@@ -1080,6 +1106,7 @@ pub fn close_glance(ui: &mut Ui, tx: &mut Tx) {
 }
 
 pub fn miller_click(ui: &mut Ui, pane_id: u64, column_location: Location, path: PathBuf) {
+    ui.focus_pane_id(pane_id);
     ui.focus = FocusArea::View;
     if let Some(pane) = ui.find_pane_mut(pane_id) {
         let position = pane

@@ -330,7 +330,8 @@ fn put_away() {
 fn open_files(s: &mut Ui, paths: &[PathBuf], tx: &mut Tx) {
     for (index, path) in paths.iter().enumerate() {
         if index == 0 {
-            actions::go_to_entry(s, path);
+            let place = tally_core::location::Location::local(path.clone());
+            actions::visit(s, place, |_| ());
         } else {
             s.add_tab(tally_core::location::Location::local(path.clone()));
         }
@@ -340,7 +341,7 @@ fn open_files(s: &mut Ui, paths: &[PathBuf], tx: &mut Tx) {
 
 fn open_url(s: &mut Ui, url: &str, _tx: &mut Tx) {
     if let Some(path) = tally_core::location::uri_to_path(url) {
-        actions::go_to_entry(s, &path);
+        actions::visit(s, tally_core::location::Location::local(path), |_| ());
     } else {
         s.navigate(tally_core::location::Location::from_input(url, None));
     }

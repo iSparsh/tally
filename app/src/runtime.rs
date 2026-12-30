@@ -1042,20 +1042,13 @@ fn remote_navigate(s: &mut Ui, args: &Value, reply: RemoteReply) {
         .filter_map(Value::as_str)
         .map(|uri| Location::from_input(uri, None))
         .collect();
-    let browse = s.services.config().general.browse_archives;
-    s.services.offload(
-        s.id,
-        move || crate::services::resolve(location, browse),
-        move |s, _, (location, select)| {
-            s.navigate(location);
-            s.pane_mut().pending_selection.extend(select);
-            s.add_tabs(extra, false);
-            if let Some(reply) = reply {
-                let shown = s.pane().location.display_path();
-                let _ = reply.send(Ok(serde_json::json!({ "location": shown })));
-            }
-        },
-    );
+    actions::visit(s, location, move |s| {
+        s.add_tabs(extra, false);
+        if let Some(reply) = reply {
+            let shown = s.pane().location.display_path();
+            let _ = reply.send(Ok(serde_json::json!({ "location": shown })));
+        }
+    });
 }
 
 fn describe(s: &mut Ui, reply: RemoteReply) {
