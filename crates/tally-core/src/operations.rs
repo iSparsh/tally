@@ -460,16 +460,13 @@ struct Witness {
 }
 
 impl Witness {
-    fn of(path: &Path) -> Option<Self> {
-        let meta = fs::symlink_metadata(path).ok()?;
-        let kind = node_kind(&meta);
-        let link = (kind == NodeKind::Symlink)
-            .then(|| fs::read_link(path).ok())
-            .flatten();
-        let tree = (kind == NodeKind::Directory)
-            .then(|| tree_stamp(path).ok())
-            .flatten();
-        Some(Self {
+    fn from_parts(
+        meta: &fs::Metadata,
+        kind: NodeKind,
+        link: Option<PathBuf>,
+        tree: Option<TreeStamp>,
+    ) -> Self {
+        Self {
             device: meta.dev(),
             inode: meta.ino(),
             kind,
@@ -484,7 +481,19 @@ impl Witness {
                 .flatten(),
             link,
             tree,
-        })
+        }
+    }
+
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        let kind = node_kind(&meta);
+        let link = (kind == NodeKind::Symlink)
+            .then(|| fs::read_link(path).ok())
+            .flatten();
+        let tree = (kind == NodeKind::Directory)
+            .then(|| tree_stamp(path).ok())
+            .flatten();
+        Some(Self::from_parts(&meta, kind, link, tree))
     }
 
     fn matches_same(&self, path: &Path) -> bool {
@@ -583,15 +592,12 @@ impl CopyRecord {
     }
 
     pub(crate) fn capture(source: &Path, destination: &Path) -> Self {
-        let identity = read_identity(destination)
-            .ok()
-            .flatten()
-            .unwrap_or(DestinationIdentity::Unknown);
+        let (identity, witness) = capture_destination(destination);
         Self {
             source: source.to_path_buf(),
             destination: destination.to_path_buf(),
             identity,
-            witness: Witness::of(destination),
+            witness,
             made_dirs: Vec::new(),
         }
     }
@@ -2354,84 +2360,135 @@ fn node_kind_of(file_type: gio::FileType) -> NodeKind {
     }
 }
 
-fn tree_stamp(root: &Path) -> io::Result<TreeStamp> {
-    fn walk(
-        dir: &Path,
-        relative: &Path,
-        stamp: &mut TreeStamp,
-        ancestors: &mut HashSet<(u64, u64)>,
-    ) -> io::Result<()> {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let path = entry.path();
-            let relative = relative.join(&name);
-            let meta = path.symlink_metadata()?;
-            let mut data = relative.as_os_str().as_bytes().to_vec();
-            data.push(node_kind(&meta) as u8);
-            data.extend_from_slice(&meta.dev().to_le_bytes());
-            if !meta.is_dir() {
-                data.extend_from_slice(&meta.size().to_le_bytes());
-            }
-            if meta.is_file()
-                && let Ok(modified) = meta.modified()
-                && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
-            {
-                data.extend_from_slice(&duration.as_secs().to_le_bytes());
-                data.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
-            }
-            if meta.is_symlink() {
-                data.extend_from_slice(fs::read_link(&path)?.as_os_str().as_bytes());
-            }
-            let mut digest = Checksum::new(ChecksumType::Md5)
-                .ok_or_else(|| io::Error::other("could not start a checksum"))?;
-            digest.update(&data);
-            let digest = digest.digest();
-            for (slot, byte) in stamp.digest.iter_mut().zip(&digest) {
-                *slot ^= byte;
-            }
-            let mut sum = [0u8; 8];
-            sum.copy_from_slice(&digest[..8]);
-            stamp.sum = stamp.sum.wrapping_add(u64::from_le_bytes(sum));
-            stamp.count = stamp.count.wrapping_add(1);
-            if meta.is_dir() {
-                let key = (meta.dev(), meta.ino());
-                if !ancestors.insert(key) {
-                    return Err(io::Error::other("folder loop"));
-                }
-                walk(&path, &relative, stamp, ancestors)?;
-                ancestors.remove(&key);
-            }
-        }
-        Ok(())
+fn merge_tree_stamp(mut into: TreeStamp, from: TreeStamp) -> TreeStamp {
+    for (slot, byte) in into.digest.iter_mut().zip(from.digest) {
+        *slot ^= byte;
     }
-    let root_meta = root.symlink_metadata()?;
-    let mut stamp = TreeStamp::default();
-    let mut ancestors = HashSet::from([(root_meta.dev(), root_meta.ino())]);
-    walk(root, Path::new(""), &mut stamp, &mut ancestors)?;
-    Ok(stamp)
+    into.sum = into.sum.wrapping_add(from.sum);
+    into.count = into.count.wrapping_add(from.count);
+    into
 }
 
-fn local_identity(path: &Path, meta: &fs::Metadata) -> io::Result<DestinationIdentity> {
+fn tree_stamp(root: &Path) -> io::Result<TreeStamp> {
+    fn entry_stamp(path: &Path, relative: &Path, meta: &fs::Metadata) -> io::Result<TreeStamp> {
+        let mut data = relative.as_os_str().as_bytes().to_vec();
+        data.push(node_kind(meta) as u8);
+        data.extend_from_slice(&meta.dev().to_le_bytes());
+        if !meta.is_dir() {
+            data.extend_from_slice(&meta.size().to_le_bytes());
+        }
+        if meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            data.extend_from_slice(&duration.as_secs().to_le_bytes());
+            data.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
+        }
+        if meta.is_symlink() {
+            data.extend_from_slice(fs::read_link(path)?.as_os_str().as_bytes());
+        }
+        let mut digest = Checksum::new(ChecksumType::Md5)
+            .ok_or_else(|| io::Error::other("could not start a checksum"))?;
+        digest.update(&data);
+        let digest = digest.digest();
+        let mut stamp = TreeStamp::default();
+        for (slot, byte) in stamp.digest.iter_mut().zip(&digest) {
+            *slot = *byte;
+        }
+        let mut sum = [0u8; 8];
+        sum.copy_from_slice(&digest[..8]);
+        stamp.sum = u64::from_le_bytes(sum);
+        stamp.count = 1;
+        Ok(stamp)
+    }
+    fn walk(dir: &Path, relative: &Path, ancestors: &HashSet<(u64, u64)>) -> io::Result<TreeStamp> {
+        use rayon::prelude::*;
+        let entries: Vec<fs::DirEntry> = fs::read_dir(dir)?.collect::<io::Result<_>>()?;
+        let parts: Vec<io::Result<TreeStamp>> = entries
+            .par_iter()
+            .map(|entry| {
+                let path = entry.path();
+                let relative = relative.join(entry.file_name());
+                let meta = path.symlink_metadata()?;
+                let mut stamp = entry_stamp(&path, &relative, &meta)?;
+                if meta.is_dir() {
+                    let key = (meta.dev(), meta.ino());
+                    if ancestors.contains(&key) {
+                        return Err(io::Error::other("folder loop"));
+                    }
+                    let mut child = ancestors.clone();
+                    child.insert(key);
+                    stamp = merge_tree_stamp(stamp, walk(&path, &relative, &child)?);
+                }
+                Ok(stamp)
+            })
+            .collect();
+        let mut stamp = TreeStamp::default();
+        for part in parts {
+            stamp = merge_tree_stamp(stamp, part?);
+        }
+        Ok(stamp)
+    }
+    let root_meta = root.symlink_metadata()?;
+    let ancestors = HashSet::from([(root_meta.dev(), root_meta.ino())]);
+    walk(root, Path::new(""), &ancestors)
+}
+
+fn capture_destination(destination: &Path) -> (DestinationIdentity, Option<Witness>) {
+    let Some(path) = native_path(destination) else {
+        let identity = read_identity(destination)
+            .ok()
+            .flatten()
+            .unwrap_or(DestinationIdentity::Unknown);
+        return (identity, Witness::of(destination));
+    };
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return (DestinationIdentity::Unknown, None);
+    };
+    let kind = node_kind(&meta);
+    let link = (kind == NodeKind::Symlink)
+        .then(|| fs::read_link(&path))
+        .transpose();
+    let tree = (kind == NodeKind::Directory)
+        .then(|| tree_stamp(&path))
+        .transpose();
+    let identity = match (&link, &tree) {
+        (Ok(link), Ok(tree)) => local_identity_parts(&meta, link.clone(), *tree),
+        _ => DestinationIdentity::Unknown,
+    };
+    let witness = Witness::from_parts(&meta, kind, link.ok().flatten(), tree.ok().flatten());
+    (identity, Some(witness))
+}
+
+fn local_identity_parts(
+    meta: &fs::Metadata,
+    link: Option<PathBuf>,
+    tree: Option<TreeStamp>,
+) -> DestinationIdentity {
     let kind = node_kind(meta);
     let (size, modified) = match kind {
         NodeKind::File | NodeKind::Other => (meta.size(), meta.modified().ok()),
         NodeKind::Directory | NodeKind::Symlink => (0, None),
     };
-    let link = (kind == NodeKind::Symlink)
-        .then(|| fs::read_link(path))
-        .transpose()?;
-    let tree = (kind == NodeKind::Directory)
-        .then(|| tree_stamp(path))
-        .transpose()?;
-    Ok(DestinationIdentity::Local {
+    DestinationIdentity::Local {
         device: meta.dev(),
         kind,
         size,
         modified,
         link,
         tree,
-    })
+    }
+}
+
+fn local_identity(path: &Path, meta: &fs::Metadata) -> io::Result<DestinationIdentity> {
+    let kind = node_kind(meta);
+    let link = (kind == NodeKind::Symlink)
+        .then(|| fs::read_link(path))
+        .transpose()?;
+    let tree = (kind == NodeKind::Directory)
+        .then(|| tree_stamp(path))
+        .transpose()?;
+    Ok(local_identity_parts(meta, link, tree))
 }
 
 fn native_path(path: &Path) -> Option<PathBuf> {
@@ -3836,6 +3893,92 @@ mod tests {
         };
         copy(&[src.join("x.txt")], &dst, &ctx);
         assert!(dst.join("x (2).txt").exists());
+    }
+
+    #[test]
+    fn parallel_tree_stamp_matches_sequential_on_nested_hidden_and_links() {
+        fn sequential(root: &Path) -> io::Result<TreeStamp> {
+            fn walk(
+                dir: &Path,
+                relative: &Path,
+                stamp: &mut TreeStamp,
+                ancestors: &mut HashSet<(u64, u64)>,
+            ) -> io::Result<()> {
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let path = entry.path();
+                    let relative = relative.join(&name);
+                    let meta = path.symlink_metadata()?;
+                    let mut data = relative.as_os_str().as_bytes().to_vec();
+                    data.push(node_kind(&meta) as u8);
+                    data.extend_from_slice(&meta.dev().to_le_bytes());
+                    if !meta.is_dir() {
+                        data.extend_from_slice(&meta.size().to_le_bytes());
+                    }
+                    if meta.is_file()
+                        && let Ok(modified) = meta.modified()
+                        && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+                    {
+                        data.extend_from_slice(&duration.as_secs().to_le_bytes());
+                        data.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
+                    }
+                    if meta.is_symlink() {
+                        data.extend_from_slice(fs::read_link(&path)?.as_os_str().as_bytes());
+                    }
+                    let mut digest = Checksum::new(ChecksumType::Md5)
+                        .ok_or_else(|| io::Error::other("could not start a checksum"))?;
+                    digest.update(&data);
+                    let digest = digest.digest();
+                    for (slot, byte) in stamp.digest.iter_mut().zip(&digest) {
+                        *slot ^= byte;
+                    }
+                    let mut sum = [0u8; 8];
+                    sum.copy_from_slice(&digest[..8]);
+                    stamp.sum = stamp.sum.wrapping_add(u64::from_le_bytes(sum));
+                    stamp.count = stamp.count.wrapping_add(1);
+                    if meta.is_dir() {
+                        let key = (meta.dev(), meta.ino());
+                        if !ancestors.insert(key) {
+                            return Err(io::Error::other("folder loop"));
+                        }
+                        walk(&path, &relative, stamp, ancestors)?;
+                        ancestors.remove(&key);
+                    }
+                }
+                Ok(())
+            }
+            let root_meta = root.symlink_metadata()?;
+            let mut stamp = TreeStamp::default();
+            let mut ancestors = HashSet::from([(root_meta.dev(), root_meta.ino())]);
+            walk(root, Path::new(""), &mut stamp, &mut ancestors)?;
+            Ok(stamp)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        fs::create_dir_all(root.join("nested/deep")).unwrap();
+        fs::create_dir_all(root.join(".hidden-dir")).unwrap();
+        fs::write(root.join("one.txt"), "one").unwrap();
+        fs::write(root.join(".hidden"), "hidden").unwrap();
+        fs::write(root.join(".hidden-dir/inside"), "inside").unwrap();
+        fs::write(root.join("nested/two"), "two").unwrap();
+        fs::write(root.join("nested/deep/three"), "three").unwrap();
+        std::os::unix::fs::symlink("one.txt", root.join("file-link")).unwrap();
+        std::os::unix::fs::symlink("nested", root.join("dir-link")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("broken-link")).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+
+        let expected = sequential(&root).unwrap();
+        assert_eq!(expected.count, 11);
+        for _ in 0..8 {
+            assert_eq!(tree_stamp(&root).unwrap(), expected);
+        }
+        assert_eq!(tree_stamp(&alias).unwrap(), sequential(&alias).unwrap());
+        let missing = dir.path().join("missing");
+        assert!(tree_stamp(&missing).is_err());
+        assert!(sequential(&missing).is_err());
     }
 }
 
