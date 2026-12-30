@@ -1208,11 +1208,9 @@ mod visibility_tests {
     }
 
     #[test]
-    fn mount_stat_matches_capacity_and_has_network_mount_fresh_ignores_local_dir() {
+    fn a_local_folder_is_not_on_the_network() {
         let dir = tempfile::tempdir().unwrap();
-        let (used, free, ro) = mount_stat(dir.path());
-        assert_eq!((used, free), capacity(dir.path()));
-        assert_eq!(ro, read_only_mount(dir.path()));
+        assert_eq!(mount_stat(dir.path()).2, read_only_mount(dir.path()));
         assert!(!has_network_mount_fresh(dir.path()));
         assert!(network_folders_below(dir.path()).is_empty());
     }

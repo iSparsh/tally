@@ -502,6 +502,10 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     crate::tabs::pane_ghost(s, k, &mut layer);
     crate::preview::overlay(s, k, &mut layer);
     crate::operations_ui::overlay(s, k, &mut layer);
+    let asking = s.dialog.is_some() || s.palette.is_some() || s.send_picker.is_some();
+    if asking {
+        toasts(s, k, &mut layer);
+    }
     crate::dialogs::view(s, cx, &mut layer);
     if let Some(palette) = &s.palette {
         crate::palette::view(s, cx, &mut layer, palette);
@@ -523,7 +527,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             layer.push(glance);
         }
     }
-    toasts(s, k, &mut layer);
+    if !asking {
+        toasts(s, k, &mut layer);
+    }
     crate::menus::context_menu(s, k, &mut layer);
     crate::menus::field_menu(s, k, &mut layer);
     landing(rune_kit::root(body, layer), s.pane()).on_button(
