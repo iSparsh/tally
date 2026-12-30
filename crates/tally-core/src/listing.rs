@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::hash::{Hash, Hasher};
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
@@ -12,13 +13,14 @@ use crossbeam_channel::Receiver;
 use rayon::prelude::*;
 use rustix::fs::{FileType, Mode, OFlags, RawDir};
 
-use crate::entry::{Entry, EntryKind, split_path};
+use crate::entry::{Details, Entry, EntryKind, split_path};
 use crate::location::Location;
 
 const READ_BUFFER: usize = 256 * 1024;
 const FILL_WORKERS: usize = 8;
 const FILL_CHUNK: usize = 256;
 pub const PARALLEL_FROM: usize = 4096;
+pub const INCREMENTAL_LIMIT: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListOptions {
@@ -130,14 +132,19 @@ impl Entries {
         })
     }
 
-    pub fn position(&self, path: &Path) -> Option<usize> {
-        let hash = path_key(path);
+    fn position_in(&self, parent: &OsStr, leaf: &OsStr) -> Option<usize> {
+        let hash = parts_key((parent, leaf));
         let (keys, places) = (self.keys(), self.index());
         places[places.partition_point(|&i| keys[i as usize] < hash)..]
             .iter()
             .map(|&i| i as usize)
             .take_while(|&i| keys[i] == hash)
-            .find(|&i| self.list[i].is_at(path))
+            .find(|&i| self.list[i].parts() == (parent, leaf))
+    }
+
+    pub fn position(&self, path: &Path) -> Option<usize> {
+        let (parent, leaf) = split_path(path);
+        self.position_in(parent, leaf)
     }
 
     pub fn find(&self, path: &Path) -> Option<&Entry> {
@@ -273,6 +280,164 @@ impl From<Vec<Entry>> for Names {
     }
 }
 
+fn place_of_pair(places: &[u32], keys: &[u64], key: u64, idx: u32) -> usize {
+    places.partition_point(|&i| (keys[i as usize], i) < (key, idx))
+}
+
+fn folder_prefix(path: &Path) -> Arc<OsStr> {
+    let mut parent = path.as_os_str().to_owned();
+    if !parent.as_bytes().ends_with(b"/") {
+        parent.push("/");
+    }
+    parent.into()
+}
+
+impl Entries {
+    pub fn patch(
+        self: &Arc<Self>,
+        path: &Path,
+        changed: &[OsString],
+        opts: &ListOptions,
+        allow: impl Fn(&Entry) -> bool,
+    ) -> Option<Arc<Entries>> {
+        if changed.is_empty() || changed.len() > INCREMENTAL_LIMIT {
+            return None;
+        }
+        if !self.detailed() || !self.typed() {
+            return None;
+        }
+        let folder = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let parent = folder_prefix(path);
+
+        let mut seen = HashSet::with_capacity(changed.len());
+        let mut replace: Vec<(usize, Entry)> = Vec::new();
+        let mut remove: Vec<usize> = Vec::new();
+        let mut add: Vec<Entry> = Vec::new();
+
+        let links = self
+            .iter()
+            .filter(|entry| opts.follow_links && entry.is_symlink())
+            .map(Entry::raw_name);
+        for name in changed.iter().map(OsString::as_os_str).chain(links) {
+            let bytes = name.as_bytes();
+            if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+                return None;
+            }
+            if !seen.insert(bytes) {
+                continue;
+            }
+            if seen.len() > INCREMENTAL_LIMIT {
+                return None;
+            }
+            let existing = self.position_in(&parent, name);
+            if existing.is_some_and(|i| !self[i].is_dir() && self[i].nlink > 1) {
+                return None;
+            }
+            if !opts.keeps(bytes) {
+                if let Some(pos) = existing {
+                    remove.push(pos);
+                }
+                continue;
+            }
+            let details = match Details::at(&folder, name) {
+                Ok(details) => details,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(pos) = existing {
+                        remove.push(pos);
+                    }
+                    continue;
+                }
+                Err(_) => return None,
+            };
+            let kind = kind_of(FileType::from_raw_mode(details.mode))?;
+            if kind != EntryKind::Dir && details.nlink > 1 {
+                return None;
+            }
+            let entry =
+                Entry::listed_with_details(parent.clone(), name, kind, details, opts.follow_links);
+            if !allow(&entry) {
+                if let Some(pos) = existing {
+                    remove.push(pos);
+                }
+                continue;
+            }
+            match existing {
+                Some(pos) => replace.push((pos, entry)),
+                None => add.push(entry),
+            }
+        }
+
+        if replace.is_empty() && remove.is_empty() && add.is_empty() {
+            return Some(self.clone());
+        }
+
+        let target_cap = self.list.len() + add.len().saturating_sub(remove.len());
+        let mut list = Vec::with_capacity(target_cap);
+        list.extend_from_slice(&self.list);
+        let mut keys = Vec::with_capacity(target_cap);
+        keys.extend_from_slice(self.keys());
+        let mut places = Vec::with_capacity(target_cap);
+        places.extend_from_slice(self.index());
+        let mut total = self.total.get().copied();
+
+        for (pos, entry) in replace {
+            total = total
+                .and_then(|sum| sum.checked_sub(list[pos].size))
+                .and_then(|rest| rest.checked_add(entry.size));
+            list[pos] = entry;
+        }
+
+        remove.sort_unstable_by(|a, b| b.cmp(a));
+        for pos in remove {
+            let last = list.len() - 1;
+            total = total.and_then(|sum| sum.checked_sub(list[pos].size));
+            let old_key = keys[pos];
+            let old_at = place_of_pair(&places, &keys, old_key, pos as u32);
+            places.remove(old_at);
+            if pos != last {
+                let swapped_key = keys[last];
+                let swapped_at = place_of_pair(&places, &keys, swapped_key, last as u32);
+                places.remove(swapped_at);
+                list.swap_remove(pos);
+                keys.swap_remove(pos);
+                let insert_at = place_of_pair(&places, &keys, swapped_key, pos as u32);
+                places.insert(insert_at, pos as u32);
+            } else {
+                list.pop();
+                keys.pop();
+            }
+        }
+
+        for entry in add {
+            let idx = list.len() as u32;
+            total = total.and_then(|sum| sum.checked_add(entry.size));
+            let key = parts_key(entry.parts());
+            list.push(entry);
+            keys.push(key);
+            let at = place_of_pair(&places, &keys, key, idx);
+            places.insert(at, idx);
+        }
+
+        let total_lock = match total {
+            Some(total) => OnceLock::from(total),
+            None => OnceLock::new(),
+        };
+        Some(Arc::new(Entries {
+            list,
+            keys: OnceLock::from(keys),
+            places: OnceLock::from(places),
+            unread: AtomicUsize::new(0),
+            untyped: AtomicUsize::new(0),
+            total: total_lock,
+        }))
+    }
+}
+
 pub fn names(location: &Location, opts: ListOptions) -> anyhow::Result<Names> {
     Ok(match location {
         Location::Local(path) => local_names(path, &opts)?,
@@ -348,11 +513,7 @@ fn local_names(path: &Path, opts: &ListOptions) -> anyhow::Result<Names> {
         text.extend_from_slice(name);
         found.push((text.len(), kind_of(item.file_type())));
     }
-    let mut parent = path.as_os_str().to_owned();
-    if !parent.as_bytes().ends_with(b"/") {
-        parent.push("/");
-    }
-    let parent: Arc<OsStr> = parent.into();
+    let parent = folder_prefix(path);
     let build = |i: usize| {
         let start = i.checked_sub(1).map_or(0, |last| found[last].0);
         let (end, kind) = found[i];
@@ -471,5 +632,285 @@ mod tests {
             || (),
         );
         assert!(!entries.detailed() && !entries[0].has_details());
+    }
+
+    fn assert_entries_match(actual: &Entries, expected: &Entries) {
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual.detailed() && actual.typed());
+        assert_eq!(actual.total(), expected.total());
+        for i in 0..expected.len() {
+            let direct = &expected[i];
+            let found = actual
+                .find(&direct.path())
+                .unwrap_or_else(|| panic!("missing {:?}", direct.path()));
+            assert_eq!(found.kind, direct.kind);
+            assert_eq!(found.link_state, direct.link_state);
+            assert_eq!(found.link_target(), direct.link_target());
+            assert_eq!(found.raw_name(), direct.raw_name());
+            assert_eq!(found.hidden, direct.hidden);
+            assert_eq!(found.backup, direct.backup);
+            assert_eq!(found.mime(), direct.mime());
+            assert_eq!(
+                (found.size, found.modified, found.created, found.mode),
+                (direct.size, direct.modified, direct.created, direct.mode)
+            );
+            assert_eq!(
+                (found.uid, found.gid, found.nlink, found.inode, found.dev),
+                (
+                    direct.uid,
+                    direct.gid,
+                    direct.nlink,
+                    direct.inode,
+                    direct.dev
+                )
+            );
+        }
+        let keys = actual.keys();
+        let places = actual.index();
+        assert_eq!(places.len(), actual.len());
+        for pair in places.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            assert!((keys[a as usize], a) < (keys[b as usize], b));
+        }
+    }
+
+    #[test]
+    fn incremental_patch_matches_full_listing_for_create_modify_rename_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..16 {
+            std::fs::write(root.join(format!("file-{i:02}.txt")), vec![b'a'; i + 1]).unwrap();
+        }
+        let opts = ListOptions::default();
+        let location = Location::local(root);
+        let initial = list(&location, opts.clone()).entries;
+        initial.index();
+        initial.total();
+
+        std::fs::write(root.join("created.md"), b"hello world").unwrap();
+        let after_create = initial
+            .patch(root, &[OsString::from("created.md")], &opts, |_| true)
+            .unwrap();
+        assert_entries_match(&after_create, &list(&location, opts.clone()).entries);
+
+        let untouched_ptr = after_create.find(&root.join("file-03.txt")).unwrap();
+        assert!(untouched_ptr.has_details() && untouched_ptr.has_mime());
+
+        let mod_path = root.join("file-05.txt");
+        std::fs::write(&mod_path, vec![b'z'; 1024]).unwrap();
+        let file = std::fs::File::open(&mod_path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        drop(file);
+        let after_modify = after_create
+            .patch(root, &[OsString::from("file-05.txt")], &opts, |_| true)
+            .unwrap();
+        assert_entries_match(&after_modify, &list(&location, opts.clone()).entries);
+
+        std::fs::rename(root.join("file-02.txt"), root.join("renamed.txt")).unwrap();
+        let after_rename = after_modify
+            .patch(
+                root,
+                &[OsString::from("file-02.txt"), OsString::from("renamed.txt")],
+                &opts,
+                |_| true,
+            )
+            .unwrap();
+        assert!(after_rename.find(&root.join("file-02.txt")).is_none());
+        assert_entries_match(&after_rename, &list(&location, opts.clone()).entries);
+
+        std::fs::remove_file(root.join("file-00.txt")).unwrap();
+        let after_delete = after_rename
+            .patch(root, &[OsString::from("file-00.txt")], &opts, |_| true)
+            .unwrap();
+        assert!(after_delete.find(&root.join("file-00.txt")).is_none());
+        assert_entries_match(&after_delete, &list(&location, opts).entries);
+    }
+
+    #[test]
+    fn a_batch_of_renames_at_the_limit_keeps_raw_names_and_positions() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let location = Location::local(root);
+        let opts = ListOptions::default();
+        for i in 0..INCREMENTAL_LIMIT {
+            std::fs::write(root.join(i.to_string()), i.to_string()).unwrap();
+        }
+        let base = list(&location, opts.clone()).entries;
+        base.total();
+        let mut changed = Vec::new();
+        for i in (0..INCREMENTAL_LIMIT).step_by(2) {
+            let old = OsString::from(i.to_string());
+            let mut new = OsString::from_vec(vec![0xff]);
+            new.push(&old);
+            std::fs::rename(root.join(&old), root.join(&new)).unwrap();
+            changed.extend([old, new]);
+        }
+        let patched = base.patch(root, &changed, &opts, |_| true).unwrap();
+        assert_entries_match(&patched, &list(&location, opts).entries);
+    }
+
+    #[test]
+    fn incremental_patch_handles_symlinks_permissions_and_dotfiles() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("seed.txt"), b"seed").unwrap();
+        std::fs::create_dir(root.join("target_dir")).unwrap();
+        let opts_hidden = everything();
+        let opts_no_hidden = ListOptions::default();
+        let location = Location::local(root);
+
+        let base_hidden = list(&location, opts_hidden.clone()).entries;
+        base_hidden.index();
+        base_hidden.total();
+        let base_no_hidden = list(&location, opts_no_hidden.clone()).entries;
+        base_no_hidden.index();
+        base_no_hidden.total();
+
+        std::os::unix::fs::symlink("missing_target", root.join("broken_link")).unwrap();
+        std::os::unix::fs::symlink("target_dir", root.join("dir_link")).unwrap();
+        let locked = root.join("locked.txt");
+        std::fs::write(&locked, b"secret").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let dotfile = root.join(".secret");
+        std::fs::write(&dotfile, b"hidden").unwrap();
+
+        let names = vec![
+            OsString::from("broken_link"),
+            OsString::from("dir_link"),
+            OsString::from("locked.txt"),
+            OsString::from(".secret"),
+        ];
+
+        let patched_hidden = base_hidden
+            .patch(root, &names, &opts_hidden, |_| true)
+            .unwrap();
+        assert_entries_match(
+            &patched_hidden,
+            &list(&location, opts_hidden.clone()).entries,
+        );
+        assert_eq!(
+            patched_hidden
+                .find(&root.join("broken_link"))
+                .unwrap()
+                .link_state,
+            crate::entry::LinkState::Missing
+        );
+        assert_eq!(
+            patched_hidden
+                .find(&root.join("dir_link"))
+                .unwrap()
+                .link_state,
+            crate::entry::LinkState::Folder
+        );
+        assert!(patched_hidden.find(&dotfile).is_some());
+
+        let patched_no_hidden = base_no_hidden
+            .patch(root, &names, &opts_no_hidden, |_| true)
+            .unwrap();
+        assert_entries_match(&patched_no_hidden, &list(&location, opts_no_hidden).entries);
+        assert!(patched_no_hidden.find(&dotfile).is_none());
+
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644));
+    }
+
+    #[test]
+    fn a_link_tracks_its_target_even_when_only_the_target_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let location = Location::local(root);
+        let opts = ListOptions::default();
+        let target = root.join(".target");
+        std::os::unix::fs::symlink(".target", root.join("link")).unwrap();
+        let base = list(&location, opts.clone()).entries;
+        let changed = [OsString::from(".target")];
+        std::fs::create_dir(&target).unwrap();
+        let live = base.patch(root, &changed, &opts, |_| true).unwrap();
+        assert_entries_match(&live, &list(&location, opts.clone()).entries);
+        std::fs::remove_dir(target).unwrap();
+        let broken = live.patch(root, &changed, &opts, |_| true).unwrap();
+        assert_entries_match(&broken, &list(&location, opts).entries);
+    }
+
+    #[test]
+    fn incremental_patch_falls_back_above_limit_and_on_bad_conditions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        let opts = ListOptions::default();
+        let base = list(&Location::local(root), opts.clone()).entries;
+        base.index();
+
+        let too_many: Vec<OsString> = (0..=INCREMENTAL_LIMIT)
+            .map(|i| OsString::from(format!("f{i}.txt")))
+            .collect();
+        assert!(base.patch(root, &too_many, &opts, |_| true).is_none());
+        assert!(base.patch(root, &[], &opts, |_| true).is_none());
+        assert!(
+            base.patch(root, &[OsString::from("..")], &opts, |_| true)
+                .is_none()
+        );
+        assert!(
+            base.patch(root, &[OsString::from("sub/a")], &opts, |_| true)
+                .is_none()
+        );
+
+        let incomplete =
+            Entries::from(names(&Location::local(root), opts.clone()).unwrap().entries);
+        let incomplete = Arc::new(incomplete);
+        assert!(
+            incomplete
+                .patch(root, &[OsString::from("a.txt")], &opts, |_| { true })
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn incremental_patch_no_op_returns_same_arc_and_respects_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("keep.txt"), b"keep").unwrap();
+        let opts = ListOptions::default();
+        let location = Location::local(root);
+        let base = list(&location, opts.clone()).entries;
+        base.index();
+
+        let unchanged = base
+            .patch(root, &[OsString::from(".ignored")], &opts, |_| true)
+            .unwrap();
+        assert!(Arc::ptr_eq(&base, &unchanged));
+
+        std::fs::write(root.join("skip.bin"), b"skip").unwrap();
+        let filtered = base
+            .patch(root, &[OsString::from("skip.bin")], &opts, |e| {
+                e.name.ends_with(".txt")
+            })
+            .unwrap();
+        assert!(filtered.find(&root.join("skip.bin")).is_none());
+        assert_eq!(filtered.len(), 1);
+    }
+
+    #[test]
+    fn incremental_patch_handles_file_replaced_by_dir_and_delete_then_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("item");
+        std::fs::write(&target, b"file").unwrap();
+        std::fs::write(root.join("other"), b"other").unwrap();
+        let opts = ListOptions::default();
+        let location = Location::local(root);
+        let base = list(&location, opts.clone()).entries;
+        base.index();
+        base.total();
+
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let patched = base
+            .patch(root, &[OsString::from("item")], &opts, |_| true)
+            .unwrap();
+        assert!(patched.find(&target).unwrap().is_dir());
+        assert_entries_match(&patched, &list(&location, opts).entries);
     }
 }

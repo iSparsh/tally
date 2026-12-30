@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll as wait};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use rustix::io::Errno;
+use tally_core::listing::INCREMENTAL_LIMIT;
 use tally_core::location::Location;
 
 use crate::state::Ui;
@@ -43,14 +44,51 @@ struct Known {
     all: HashSet<PathBuf>,
 }
 
+struct FolderChanges {
+    rearranged: bool,
+    names: Option<HashSet<OsString>>,
+}
+
 #[derive(Default)]
 pub struct Dirty {
-    folders: HashMap<PathBuf, bool>,
+    folders: HashMap<PathBuf, FolderChanges>,
     entries: HashMap<PathBuf, bool>,
     rescan: bool,
 }
 
 impl Dirty {
+    fn child(&mut self, path: &Path, moved: bool) {
+        let Some(folder) = path.parent() else {
+            return;
+        };
+        let change = match self.folders.get_mut(folder) {
+            Some(change) => change,
+            None => self
+                .folders
+                .entry(folder.to_owned())
+                .or_insert_with(|| FolderChanges {
+                    rearranged: false,
+                    names: Some(HashSet::new()),
+                }),
+        };
+        change.rearranged |= moved;
+        let Some(names) = &mut change.names else {
+            return;
+        };
+        let Some(name) = path.file_name() else {
+            change.names = None;
+            return;
+        };
+        if names.contains(name) {
+            return;
+        }
+        if names.len() == INCREMENTAL_LIMIT {
+            change.names = None;
+        } else {
+            names.insert(name.to_owned());
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.folders.is_empty() && self.entries.is_empty() && !self.rescan
     }
@@ -193,15 +231,14 @@ impl Shared {
                 continue;
             }
             told = true;
-            if watched || mask.contains(ReadFlags::ISDIR) || self.files.contains(&path) {
+            if name.is_none()
+                || watched
+                || mask.contains(ReadFlags::ISDIR)
+                || self.files.contains(&path)
+            {
                 *dirty.entries.entry(path).or_default() |= moved;
-            } else if let Some(folder) = path.parent() {
-                match dirty.folders.get_mut(folder) {
-                    Some(rearranged) => *rearranged |= moved,
-                    None => {
-                        dirty.folders.insert(folder.to_owned(), moved);
-                    }
-                }
+            } else {
+                dirty.child(&path, moved);
             }
         }
         told
@@ -344,11 +381,18 @@ impl Drop for Watched {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Local,
+    Recent,
+    Other,
+}
+
 pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let Some(changes) = s.changes.as_mut() else {
         return false;
     };
-    if !changed && changes.events.lock().is_empty() {
+    if !changed && changes.late.is_empty() && changes.events.lock().is_empty() {
         return false;
     }
 
@@ -370,39 +414,42 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
             .map(PathBuf::from),
     );
     paths.extend(s.services.plugins().watched_dirs().iter().cloned());
-    let mut add_folder = |id: u64, path: PathBuf, is_recent: bool, loading: bool| {
+    let mut add_folder = |id: u64, path: PathBuf, view: View, loading: bool| {
         if let Some(parent) = path.parent() {
             paths.insert(parent.to_owned());
             outer.extend(parent.ancestors().skip(1).map(PathBuf::from));
         }
         paths.insert(path.clone());
         if seen.insert((id, path.clone())) {
-            folders.push((id, path, is_recent, loading));
+            folders.push((id, path, view, loading));
         }
     };
     for pane in s.tabs.iter().flat_map(|tab| &tab.panes) {
         if pane.search.is_some() {
             continue;
         }
-        let path = match &pane.location {
-            Location::Local(p) => p.clone(),
+        let (path, view) = match &pane.location {
+            Location::Local(p) => (p.clone(), View::Local),
             Location::Recent => match recent.parent() {
-                Some(folder) => folder.to_owned(),
+                Some(folder) => (folder.to_owned(), View::Recent),
                 None => continue,
             },
-            Location::Trash => trash.clone(),
+            Location::Trash => (trash.clone(), View::Other),
             _ => continue,
         };
-        add_folder(pane.id, path, pane.location.is_recent(), pane.loading);
+        add_folder(pane.id, path, view, pane.loading);
         if pane.view == tally_core::config::ViewMode::Miller {
             for column in &pane.miller {
                 if let Some(path) = column.location.native_path() {
-                    add_folder(pane.id, path.to_path_buf(), false, column.loading);
+                    add_folder(pane.id, path.to_path_buf(), View::Other, column.loading);
                 }
             }
         }
     }
     outer.retain(|path| !paths.contains(path));
+    changes
+        .late
+        .retain(|id| folders.iter().any(|(pane, ..)| pane == id));
     let caught_up = folders
         .iter()
         .any(|(id, .., loading)| !loading && changes.late.contains(id));
@@ -416,12 +463,9 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
         return false;
     }
     changes.last = Instant::now();
-    let Dirty {
-        folders: contents,
-        entries,
-        rescan: all,
-    } = std::mem::take(&mut *changes.events.lock());
-    let mut dirty = HashSet::new();
+    let mut dirty = std::mem::take(&mut *changes.events.lock());
+    let all = dirty.rescan;
+    let entries = std::mem::take(&mut dirty.entries);
     let mut around = HashSet::new();
     let mut replaced = HashSet::new();
     let mut pins = false;
@@ -429,34 +473,29 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
     let mut plugins_changed = false;
     let mut recents = false;
     let mut moved = Vec::new();
-    for (folder, rearm) in contents {
-        plugins_changed |= folder.starts_with(&plugins_dir) || folder.starts_with(&scripts_dir);
-        if rearm && let Some(outer) = folder.parent() {
-            around.insert(outer.to_owned());
-        }
-        dirty.insert(folder);
-    }
-    for (path, rearm) in entries {
-        if rearm && (paths.contains(&path) || outer.contains(&path)) {
-            let within = paths.iter().chain(&outer).filter(|p| p.starts_with(&path));
+    for (path, &rearm) in &entries {
+        dirty.child(path, rearm);
+        if rearm && (paths.contains(path) || outer.contains(path)) {
+            let within = paths.iter().chain(&outer).filter(|p| p.starts_with(path));
             replaced.extend(within.cloned());
         }
         if rearm && s.folder_tree_ready {
             moved.push(path.clone());
         }
-        pins |= path == bookmarks;
-        edited |= path == settings;
-        plugins_changed |= path == plugins_state
+        pins |= path == &bookmarks;
+        edited |= path == &settings;
+        plugins_changed |= path == &plugins_state
             || path.starts_with(&plugins_dir)
             || path.starts_with(&scripts_dir);
-        recents |= path == recent;
-        if let Some(dir) = path.parent() {
-            if rearm && let Some(outer) = dir.parent() {
-                around.insert(outer.to_owned());
-            }
-            dirty.insert(dir.to_owned());
+        recents |= path == &recent;
+    }
+    for (folder, change) in &dirty.folders {
+        plugins_changed |= folder.starts_with(&plugins_dir) || folder.starts_with(&scripts_dir);
+        if change.rearranged
+            && let Some(parent) = folder.parent()
+        {
+            around.insert(parent.to_owned());
         }
-        dirty.insert(path);
     }
     changes.update(paths, outer, replaced.clone(), all, shown);
     if pins || all {
@@ -469,26 +508,39 @@ pub fn poll(s: &mut Ui, tx: &mut rune::Tx, changed: bool) -> bool {
         s.services.refresh_plugins();
     }
     let mut late = std::mem::take(&mut changes.late);
-    let mut stale = Vec::new();
-    for (id, path, is_recent, loading) in folders {
-        let touched = if is_recent {
-            recents
-        } else {
-            dirty.contains(&path) || around.contains(&path) || replaced.contains(&path)
-        };
-        if !(all || touched || late.remove(&id)) {
+    let mut stale = HashMap::new();
+    for (id, path, view, loading) in folders {
+        let contents = dirty.folders.get(&path);
+        let full = all
+            || late.remove(&id)
+            || match view {
+                View::Recent => recents,
+                _ => {
+                    entries.contains_key(&path)
+                        || around.contains(&path)
+                        || replaced.contains(&path)
+                }
+            };
+        if !full && (view == View::Recent || contents.is_none()) {
             continue;
         }
         if loading {
             changes.late.insert(id);
-        } else if !stale.contains(&id) {
-            stale.push(id);
+            continue;
+        }
+        let names = contents
+            .filter(|_| view == View::Local && !full && !edited)
+            .and_then(|change| change.names.as_ref());
+        let pending = stale.entry(id).or_insert(names);
+        if names.is_none() {
+            *pending = None;
         }
     }
     crate::actions::refresh_folder_tree(s, moved);
     let config = s.services.config();
-    for id in &stale {
-        s.start_pane_listing(*id, &config);
+    for (&id, names) in &stale {
+        let changed = names.map(|names| names.iter().cloned().collect());
+        s.refresh_pane_listing(id, &config, changed);
     }
     !stale.is_empty()
 }
@@ -516,16 +568,13 @@ mod tests {
     }
 
     fn until(events: &Events, woken: &Woken, done: impl Fn(&Dirty) -> bool) -> Dirty {
-        let mut all = Dirty::default();
         loop {
-            let taken = std::mem::take(&mut *events.lock());
-            all.folders.extend(taken.folders);
-            all.entries.extend(taken.entries);
-            all.rescan |= taken.rescan;
-            if done(&all) {
-                return all;
+            let mut dirty = events.lock();
+            if done(&dirty) {
+                return std::mem::take(&mut *dirty);
             }
-            woken.recv().unwrap();
+            drop(dirty);
+            woken.recv_timeout(Duration::from_secs(10)).unwrap();
         }
     }
 
@@ -568,9 +617,46 @@ mod tests {
         let (mut watched, events, woken) = watching();
         watched.update(only(dir.path()), &HashSet::new(), false);
         std::fs::rename(before, dir.path().join("after")).unwrap();
-        until(&events, &woken, |d| {
-            d.folders.get(dir.path()) == Some(&true)
+        let told = until(&events, &woken, |d| {
+            d.folders
+                .get(dir.path())
+                .and_then(|change| change.names.as_ref())
+                .is_some_and(|names| names.contains(OsStr::new("after")))
         });
+        let change = &told.folders[dir.path()];
+        assert!(change.rearranged);
+        assert_eq!(
+            change.names,
+            Some(HashSet::from(["before".into(), "after".into()]))
+        );
+    }
+
+    #[test]
+    fn only_distinct_names_count_towards_the_patch_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut watched, events, _woken) = watching();
+        watched.update(only(root.path()), &HashSet::new(), false);
+        let wd = watched.armed[root.path()];
+        let note = |name: &str| {
+            watched
+                .shared
+                .note(wd, ReadFlags::MODIFY, Some(OsStr::new(name)))
+        };
+        for i in 0..INCREMENTAL_LIMIT {
+            note(&i.to_string());
+        }
+        note("0");
+        assert_eq!(
+            events.lock().folders[root.path()]
+                .names
+                .as_ref()
+                .unwrap()
+                .len(),
+            INCREMENTAL_LIMIT
+        );
+        note("extra");
+        note("0");
+        assert!(events.lock().folders[root.path()].names.is_none());
     }
 
     #[test]
@@ -690,6 +776,7 @@ mod tests {
         std::fs::create_dir(&last).unwrap();
         let told = until(&events, &woken, |d| d.entries.contains_key(&last));
         assert!(!told.rescan);
+        assert!(told.folders[root.path()].names.is_none());
         assert_eq!(told.folders.into_keys().collect::<Vec<_>>(), [root.path()]);
         assert_eq!(told.entries.len(), 1);
     }
@@ -734,9 +821,11 @@ mod tests {
         ] {
             std::fs::rename(from, to).unwrap();
             let told = until(&events, &woken, |d| {
-                touched
-                    .iter()
-                    .all(|folder| d.folders.get(*folder) == Some(&true))
+                touched.iter().all(|folder| {
+                    d.folders
+                        .get(*folder)
+                        .is_some_and(|change| change.rearranged)
+                })
             });
             assert_eq!(told.folders.len(), touched.len());
             assert!(told.entries.is_empty());
@@ -901,6 +990,44 @@ mod app_tests {
         let next = file.with_extension("next");
         std::fs::write(&next, text).unwrap();
         std::fs::rename(next, file).unwrap();
+    }
+
+    #[test]
+    fn ignored_names_reuse_the_listing_and_changes_during_loading_catch_up() {
+        isolated(
+            "ignored_names_reuse_the_listing_and_changes_during_loading_catch_up",
+            |home| {
+                let mut f = app();
+                open(&mut f, &home);
+                let events = Events::default();
+                f.rt.update(|s, _| {
+                    let changes = s.changes.as_mut().unwrap();
+                    changes.events = events.clone();
+                    changes.late.clear();
+                });
+                let base = f.rt.state.pane().entries.clone();
+                let hidden = home.join(".hidden");
+                std::fs::write(&hidden, "x").unwrap();
+                f.rt.update(|s, tx| {
+                    s.changes.as_mut().unwrap().last = Instant::now() - INTERVAL;
+                    events.lock().child(&hidden, true);
+                    assert!(poll(s, tx, false));
+                });
+                until(&mut f, |s| !s.pane().loading);
+                assert!(Arc::ptr_eq(&base, &f.rt.state.pane().entries));
+                let added = home.join("added");
+                f.rt.update(|s, tx| {
+                    events.lock().child(&hidden, false);
+                    s.changes.as_mut().unwrap().last = Instant::now() - INTERVAL;
+                    assert!(poll(s, tx, false));
+                    std::fs::write(&added, "late").unwrap();
+                    events.lock().child(&added, true);
+                    s.changes.as_mut().unwrap().last = Instant::now() - INTERVAL;
+                    assert!(!poll(s, tx, false));
+                });
+                until(&mut f, |s| size(s, "added") == Some(4));
+            },
+        );
     }
 
     #[test]
