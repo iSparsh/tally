@@ -22,7 +22,8 @@ use crate::marquee;
 use crate::row_key::RowKey;
 use crate::selection::Selection;
 use crate::state::{
-    DropSite, InlineEdit, InlineKind, InlineSpot, Pane, PathSet, Row, SpringTarget, Ui, stray,
+    CursorSeat, DropSite, InlineEdit, InlineKind, InlineSpot, Pane, PathSet, Row, SpringTarget, Ui,
+    stray,
 };
 use crate::thumbs::{Bounds, Cached};
 
@@ -714,19 +715,32 @@ fn cursor_index(pane: &Pane) -> Option<usize> {
 
 pub fn reveal_reordered_cursor(s: &mut Ui, tx: &mut Tx) {
     let pane = s.pane();
-    let position = cursor_index(pane)
-        .and_then(|i| Some((pane.id, pane.entries.keys()[i], pane.shown.row_of(i)?)));
-    let previous = std::mem::replace(&mut s.cursor_position, position);
-    let (Some((id, key, row)), Some((old_id, old_key, old_row))) = (position, previous) else {
+    let seat = cursor_index(pane).and_then(|i| {
+        Some(CursorSeat {
+            pane: pane.id,
+            entry: pane.entries.keys()[i],
+            row: pane.shown.row_of(i)?,
+            sort: pane.sorting(),
+            group: pane.group,
+        })
+    });
+    let place = |seat: &CursorSeat| (seat.pane, seat.entry, seat.row);
+    if seat.is_some() && s.cursor_seat.as_ref().map(place) == seat.as_ref().map(place) {
+        return;
+    }
+    let (Some(old), Some(new)) = (std::mem::replace(&mut s.cursor_seat, seat), seat) else {
         return;
     };
-    if id != old_id
-        || key != old_key
-        || row == old_row
-        || s.marquee.as_ref().is_some_and(|drag| drag.active_in(id))
+    let reordered = (old.sort, old.group) != (new.sort, new.group);
+    if (old.pane, old.entry) != (new.pane, new.entry)
+        || !reordered
+        || s.marquee
+            .as_ref()
+            .is_some_and(|drag| drag.active_in(new.pane))
     {
         return;
     }
+    let row = new.row;
     let pane = s.pane();
     let Some((scroll, mut item)) = cursor_layout_keys(pane) else {
         return;

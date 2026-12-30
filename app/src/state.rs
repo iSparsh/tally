@@ -2098,6 +2098,15 @@ pub fn stray(edit: &mut TextEdit) -> &mut TextEdit {
     edit
 }
 
+#[derive(Clone, Copy)]
+pub struct CursorSeat {
+    pub pane: u64,
+    pub entry: u64,
+    pub row: usize,
+    pub sort: Option<Sort>,
+    pub group: GroupKey,
+}
+
 pub struct Ui {
     pub changes: Option<crate::watch::Changes>,
     pub thumbnail_settings: tally_core::config::Thumbnails,
@@ -2152,7 +2161,7 @@ pub struct Ui {
     pub overlay_was_open: bool,
     pub ring_before: bool,
     pub focus_lost: bool,
-    pub cursor_position: Option<(u64, u64, usize)>,
+    pub cursor_seat: Option<CursorSeat>,
     pub toasts: rune_kit::ToastStack<ToastState>,
     pub toast_clock: Instant,
     pub toast_hovered: bool,
@@ -2458,7 +2467,7 @@ impl Ui {
             overlay_was_open: false,
             ring_before: false,
             focus_lost: false,
-            cursor_position: None,
+            cursor_seat: None,
             toasts: Default::default(),
             toast_clock: Instant::now(),
             toast_hovered: false,
