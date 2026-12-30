@@ -630,6 +630,10 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
     entry.read_details();
     let path = entry.path();
     let stamp = stamp_of(&entry);
+    if let Some(problem) = open_problem(&path) {
+        update_facts(&path, stamp, |facts| facts.kind = Some(Kind::Other));
+        return Prepared::Refused(problem);
+    }
     let detected_mime = tally_core::xdg::detect_mime(&path);
     let kind = kind_of(&entry, Some(&detected_mime));
     let playable = path.is_file();
@@ -700,6 +704,21 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
         playable,
         body,
     }))
+}
+
+fn open_problem(path: &Path) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let error = match std::fs::metadata(path) {
+        Ok(found) if found.is_file() => std::fs::File::open(path).err()?,
+        Ok(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && path.is_symlink() => {
+            return Some(crate::diagnostics::BROKEN_LINK.into());
+        }
+        Err(error) => error,
+    };
+    Some(crate::diagnostics::plain_cause(&error.to_string()))
 }
 
 fn prepare_facts(

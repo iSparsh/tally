@@ -1167,10 +1167,10 @@ fn pane_scroll(pane: &Pane) -> El {
                 stick_bottom: false,
             })
             .scroll_anchor_off_top()
-            .scroll_margin(if pane.group == GroupKey::None {
-                0.0
-            } else {
-                GROUP_HEADER_HEIGHT
+            .scroll_margin(match (&pane.group, pane.layout()) {
+                (GroupKey::None, ViewMode::Grid) => GRID_PAD,
+                (GroupKey::None, _) => LIST_INSET,
+                _ => GROUP_HEADER_HEIGHT,
             })
             .on_press(move |s: &mut Ui| {
                 s.focus_pane_id(id);

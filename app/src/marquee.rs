@@ -235,6 +235,7 @@ fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
             } else if !marquee.active && marquee.mode == Mode::Replace {
                 pane.clear_selection();
             }
+            s.update_window_info();
         }
     })
 }
@@ -828,6 +829,30 @@ mod runtime_tests {
         rt.frame(FRAME);
         rt.update(|s, _| s.pane_mut().clear_selection());
         rt.frame(FRAME);
+    }
+
+    #[test]
+    fn a_marquee_is_what_describe_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir, ViewMode::List);
+        let reported = |rt: &Runtime<Ui>| {
+            let window = rt.state.services.registry.get(rt.state.id);
+            window.map_or(0, |window| {
+                window.definition.tabs[0].panes[0].selection.len()
+            })
+        };
+        let [x, y, w, h] = viewport(&rt);
+        let gutter = x + w - LIST_INSET / 2.0;
+        rt.pointer_move(gutter, y + h * 0.25);
+        rt.pointer_down(gutter, y + h * 0.25);
+        rt.frame(FRAME);
+        rt.pointer_move(x + w / 2.0, y + h * 0.75);
+        rt.frame(FRAME);
+        rt.pointer_up(x + w / 2.0, y + h * 0.75);
+        rt.frame(FRAME);
+        let picked = rt.state.pane().selection.len();
+        assert!(picked > 1);
+        assert_eq!(reported(&rt), picked);
     }
 
     fn row_heights_follow(view: ViewMode, group: GroupKey, change: fn(&mut Config)) {
