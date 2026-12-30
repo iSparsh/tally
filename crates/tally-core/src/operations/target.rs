@@ -32,8 +32,8 @@ impl DeleteTarget {
     pub fn selected(entry: &Entry) -> Self {
         Self {
             path: entry.path(),
-            identity: match &entry.remote_version {
-                Some(version) => Identity::Remote(version.clone()),
+            identity: match entry.remote_version() {
+                Some(version) => Identity::Remote(Box::new(version.clone())),
                 None => Identity::Local(entry.dev, entry.inode, entry.created),
             },
         }

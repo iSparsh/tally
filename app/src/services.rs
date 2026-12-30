@@ -1063,7 +1063,7 @@ fn indexed_entry(
     let gone = |error: std::io::Error| {
         matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
     };
-    if entry.error.is_some() && path.symlink_metadata().is_err_and(gone) {
+    if entry.error().is_some() && path.symlink_metadata().is_err_and(gone) {
         return None;
     }
     entry.hidden = hit.rule_hidden || name.starts_with('.');

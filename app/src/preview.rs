@@ -436,8 +436,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let info = probe.as_ref().map(|probe| &probe.info);
 
     if let Some(error) = entry
-        .error
-        .as_deref()
+        .error()
         .map(str::to_owned)
         .or_else(|| probe.as_ref().and_then(|probe| probe.error.clone()))
     {
