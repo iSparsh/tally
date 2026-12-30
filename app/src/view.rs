@@ -650,9 +650,9 @@ fn browser_pane(s: &Ui, cx: &mut Cx<Ui>, k: &Kit, index: usize) -> El {
                 .role("group")
                 .label(model.location.title())
                 .description(if active && tab.panes.len() > 1 {
-                    "Active pane"
+                    format!("Active pane, {} selected", model.selection.len())
                 } else {
-                    ""
+                    format!("{} selected", model.selection.len())
                 })
                 .active_descendant(
                     crate::browser::cursor_layout_keys(model)

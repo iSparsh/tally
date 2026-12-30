@@ -1202,15 +1202,21 @@ pub fn overlay(s: &Ui, k: &Kit, layer: &mut Vec<El>) {
         job_list = job_list.child(item);
     }
     body = body.child(job_list);
+    let dismiss = |s: &mut Ui| s.operations_open = false;
     Popover::new(POPOVER_KEY)
         .open(true)
         .title(TITLE)
         .placement(Placement::BottomEnd)
         .width(OPERATIONS_WIDTH)
         .padding(OPERATIONS_PADDING)
-        .on_close(|s: &mut Ui| s.operations_open = false)
+        .on_close(dismiss)
         .child(body)
         .build_overlay(k, layer);
+    if !s.modal_open()
+        && let Some(panel) = layer.pop()
+    {
+        layer.push(panel.modal(true, dismiss));
+    }
 }
 
 #[cfg(test)]

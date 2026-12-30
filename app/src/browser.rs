@@ -22,7 +22,8 @@ use crate::marquee;
 use crate::row_key::RowKey;
 use crate::selection::Selection;
 use crate::state::{
-    DropSite, InlineEdit, InlineKind, InlineSpot, Pane, PathSet, Row, SpringTarget, Ui, stray,
+    CursorSeat, DropSite, InlineEdit, InlineKind, InlineSpot, Pane, PathSet, Row, SpringTarget, Ui,
+    stray,
 };
 use crate::thumbs::{Bounds, Cached};
 
@@ -710,6 +711,49 @@ fn list_row_key(pane: Option<&Pane>, row: usize, height: f32) -> RowKey {
 
 fn cursor_index(pane: &Pane) -> Option<usize> {
     pane.entries.position(pane.cursor.as_ref()?)
+}
+
+pub fn reveal_reordered_cursor(s: &mut Ui, tx: &mut Tx) {
+    let pane = s.pane();
+    let seat = cursor_index(pane).and_then(|i| {
+        Some(CursorSeat {
+            pane: pane.id,
+            entry: pane.entries.keys()[i],
+            row: pane.shown.row_of(i)?,
+            sort: pane.sorting(),
+            group: pane.group,
+        })
+    });
+    let place = |seat: &CursorSeat| (seat.pane, seat.entry, seat.row);
+    if seat.is_some() && s.cursor_seat.as_ref().map(place) == seat.as_ref().map(place) {
+        return;
+    }
+    let (Some(old), Some(new)) = (std::mem::replace(&mut s.cursor_seat, seat), seat) else {
+        return;
+    };
+    let reordered = (old.sort, old.group) != (new.sort, new.group);
+    if (old.pane, old.entry) != (new.pane, new.entry)
+        || !reordered
+        || s.marquee
+            .as_ref()
+            .is_some_and(|drag| drag.active_in(new.pane))
+    {
+        return;
+    }
+    let row = new.row;
+    let pane = s.pane();
+    let Some((scroll, mut item)) = cursor_layout_keys(pane) else {
+        return;
+    };
+    if pane.layout() == ViewMode::Grid {
+        let columns = pane.grid_columns.load(Ordering::Relaxed).max(1);
+        let rows = GridRows::new(pane, columns);
+        let Some(key) = rows.holding(row).and_then(|i| grid_row_key(pane, &rows, i)) else {
+            return;
+        };
+        item = format!("{}-grid-rows/{}", pane.scroll_key_for(), key.as_str());
+    }
+    tx.scroll_into_view_in(scroll, item);
 }
 
 pub fn cursor_layout_keys(pane: &Pane) -> Option<(String, String)> {

@@ -28,9 +28,9 @@ use crate::state::{DropSite, FocusArea, Ui, stray};
 fn view_switch(s: &Ui, k: &Kit) -> El {
     use tally_core::config::ViewMode;
     const VIEWS: [(ViewMode, &str, &str); 3] = [
-        (ViewMode::Grid, "Grid", "Alt+1"),
-        (ViewMode::List, "List", "Alt+2"),
-        (ViewMode::Miller, "Columns", "Alt+3"),
+        (ViewMode::Grid, "Grid", "grid"),
+        (ViewMode::List, "List", "list"),
+        (ViewMode::Miller, "Columns", "miller"),
     ];
     let items: Vec<(&str, &'static rune::Icon)> = VIEWS
         .iter()
@@ -41,8 +41,11 @@ fn view_switch(s: &Ui, k: &Kit) -> El {
         .label("View")
         .segment_size(VIEW_SEGMENT[0], VIEW_SEGMENT[1])
         .on_pick(|s: &mut Ui, i, _| actions::set_view(s, VIEWS[i].0));
-    for (i, (_, label, shortcut)) in VIEWS.iter().enumerate() {
-        control = control.help(i, *label).shortcut(i, *shortcut);
+    for (i, (_, label, id)) in VIEWS.iter().enumerate() {
+        control = control.help(i, *label);
+        if let Some(shortcut) = crate::menus::command_shortcut(s, id) {
+            control = control.shortcut(i, shortcut);
+        }
     }
     control.build(k)
 }
@@ -617,7 +620,10 @@ pub fn status_bar(s: &Ui, k: &Kit, pane: &crate::state::Pane, active: bool) -> E
     if let Some(error) = &pane.error {
         status.push_str(&format!(
             " · {}",
-            crate::diagnostics::folder_problem(&pane.location, error)
+            crate::diagnostics::sanitize_inline(&crate::diagnostics::folder_problem(
+                &pane.location,
+                error
+            ))
         ));
     }
     let free = pane
