@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::index::{Index, Patch, Scratch, Siblings};
+use super::index::{Index, Patch, PatchContext, Scratch, Siblings};
 use super::matcher::{Matcher, WORD};
 use super::mounts::MountGuard;
 use super::priors::Priors;
 use super::query::{QueryFilters, parse_query};
-use super::rules::{CompiledRules, SearchRules};
+use super::rules::{CompiledRules, IgnoreChain, SearchRules};
 use super::score::{
     PARALLEL_ROWS_AT, QueryScratch, RankOrder, Rows, class, class_counts, drop_typos, hide_typos,
     last_class, resolve_head, score_cached, score_shown, select_head,
@@ -513,32 +513,26 @@ impl SearchSession {
         self.mounts = Arc::new(MountGuard::from_system());
         let watch_core = self.watch.as_ref().map(|w| w.core.as_ref());
         let mut changed = false;
+        let root_ignore = IgnoreChain::for_root(&self.scope, self.rules.respect_gitignore);
+        let ctx = PatchContext {
+            root: &self.scope,
+            show_hidden: self.show_hidden,
+            mounts: &self.mounts,
+            rules: &self.rules,
+            root_ignore: &root_ignore,
+            watch: watch_core,
+        };
         let mut index = self
             .index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for rel in resets {
-            if index.reset_tree(
-                &self.scope,
-                rel,
-                self.show_hidden,
-                &self.mounts,
-                &self.rules,
-                watch_core,
-            ) {
+            if index.reset_tree(rel, &ctx) {
                 changed = true;
             }
         }
         for rel in dirs {
-            if index.patch_dir(
-                &self.scope,
-                rel,
-                self.show_hidden,
-                &self.mounts,
-                &self.rules,
-                watch_core,
-            ) == Patch::Changed
-            {
+            if index.patch_dir(rel, &ctx) == Patch::Changed {
                 changed = true;
             }
         }

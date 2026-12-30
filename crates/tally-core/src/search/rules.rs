@@ -181,24 +181,26 @@ impl IgnoreChain {
         chain
     }
 
-    pub(crate) fn for_dir(root: &Path, rel: &Path, respect_gitignore: bool) -> Self {
-        if !respect_gitignore {
-            return Self::default();
+    pub(crate) fn for_parent(&self, root: &Path, rel: &Path) -> Self {
+        let mut chain = self.clone();
+        if rel.as_os_str().is_empty() {
+            return chain;
         }
-        let mut chain = Self::for_root(root, true);
         let mut cur = root.to_path_buf();
         chain = chain.enter_dir(
             &cur,
             cur.join(".gitignore").is_file(),
             cur.join(".git").exists(),
         );
-        for comp in rel.components() {
-            cur.push(comp);
-            chain = chain.enter_dir(
-                &cur,
-                cur.join(".gitignore").is_file(),
-                cur.join(".git").exists(),
-            );
+        if let Some(parent) = rel.parent() {
+            for comp in parent.components() {
+                cur.push(comp);
+                chain = chain.enter_dir(
+                    &cur,
+                    cur.join(".gitignore").is_file(),
+                    cur.join(".git").exists(),
+                );
+            }
         }
         chain
     }
