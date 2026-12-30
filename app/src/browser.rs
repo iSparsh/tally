@@ -22,7 +22,7 @@ use crate::marquee;
 use crate::row_key::RowKey;
 use crate::selection::Selection;
 use crate::state::{
-    DropSite, InlineEdit, InlineKind, InlineSpot, Pane, Row, SpringTarget, Ui, stray,
+    DropSite, InlineEdit, InlineKind, InlineSpot, Pane, PathSet, Row, SpringTarget, Ui, stray,
 };
 
 const NEED_WIDTH: f32 = 420.0;
@@ -217,6 +217,7 @@ fn drag_source(
                 .find_pane(pane_id)
                 .map(|pane| dragged(pane, &lifted, whole_selection))
                 .unwrap_or_default();
+            s.carried = Some(PathSet::new(s.dragging.iter().collect()));
             s.tab_drops.dragged_folders = s
                 .find_pane(pane_id)
                 .map(|pane| crate::tabs::dragged_folders(pane, &s.dragging))
@@ -224,6 +225,7 @@ fn drag_source(
         })
         .on_drag_end(|s: &mut Ui, _, _| {
             s.dragging.clear();
+            s.carried = None;
             s.tab_drops.dragged_folders.clear();
         })
 }
@@ -302,7 +304,7 @@ fn folder_drop(e: El, pane_id: u64, target: &Arc<Path>) -> El {
     e.on_drop_files(move |s: &mut Ui, files, tx| {
         actions::drop_files(s, pane_id, Some(target.to_path_buf()), files, tx)
     })
-    .accepts_drag(move |_: &Ui, paths| actions::drop_allowed(&accept, paths))
+    .accepts_drag(move |s: &Ui, paths| actions::drop_allowed(s, &accept, paths))
     .on_drop_hover(move |s: &mut Ui, over, tx: &mut Tx| {
         actions::spring_hover(
             s,
@@ -325,10 +327,10 @@ fn background_drop(e: El, pane_id: u64, current: Option<PathBuf>) -> El {
     e.on_drop_files(move |s: &mut Ui, files, tx| {
         actions::drop_files(s, pane_id, target.clone(), files, tx)
     })
-    .accepts_drag(move |_: &Ui, paths| {
+    .accepts_drag(move |s: &Ui, paths| {
         accept
             .as_deref()
-            .is_some_and(|dest| actions::drop_allowed(dest, paths))
+            .is_some_and(|dest| actions::drop_allowed(s, dest, paths))
     })
     .on_drop_rejected(move |s: &mut Ui, paths, _| {
         actions::refuse_drop(s, rejected.as_deref(), paths)
@@ -448,10 +450,10 @@ pub fn browser(s: &Ui, cx: &mut Cx<Ui>, pane_id: u64, focused: bool) -> El {
         .on_drop_files(move |s: &mut Ui, files, tx| {
             actions::drop_files(s, pane_id, dest.clone(), files, tx)
         })
-        .accepts_drag(move |_: &Ui, paths| {
+        .accepts_drag(move |s: &Ui, paths| {
             accept
                 .as_deref()
-                .is_some_and(|dest| actions::drop_allowed(dest, paths))
+                .is_some_and(|dest| actions::drop_allowed(s, dest, paths))
         })
         .on_drop_rejected(move |s: &mut Ui, paths, _| {
             actions::refuse_drop(s, rejected.as_deref(), paths)

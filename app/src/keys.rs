@@ -922,7 +922,7 @@ pub(crate) mod tests {
     use tally_core::location::Location;
     use tally_core::operations::{Conflict, ConflictChoice, DeleteTarget};
 
-    use crate::state::{Dialog, Ui, pane_focus_key};
+    use crate::state::{Dialog, PathSet, Ui, pane_focus_key};
 
     const SIZE: (f32, f32) = (1280.0, 800.0);
     const STEP: f64 = 0.05;
@@ -4125,12 +4125,132 @@ pub(crate) mod tests {
 
     #[test]
     fn a_folder_never_offers_to_go_inside_itself() {
+        let f = Fixture::new(&[]);
+        let ui = &f.rt.state;
         let folder = std::path::Path::new("/x/top");
         let inside = std::path::Path::new("/x/top/inner");
-        assert!(!crate::actions::takes_from(inside, &[folder.into()]));
-        assert!(!crate::actions::takes_from(folder, &[folder.into()]));
-        assert!(!crate::actions::takes_from(folder, &[inside.into()]));
-        assert!(crate::actions::takes_from(inside, &["/x/other".into()]));
+        assert!(!crate::actions::takes_from(ui, inside, &[folder.into()]));
+        assert!(!crate::actions::takes_from(ui, folder, &[folder.into()]));
+        assert!(!crate::actions::takes_from(ui, folder, &[inside.into()]));
+        assert!(crate::actions::takes_from(ui, inside, &["/x/other".into()]));
+    }
+
+    #[test]
+    fn a_drag_from_this_window_is_judged_like_one_from_outside() {
+        let mut f = Fixture::new(&[]);
+        let files: Vec<PathBuf> = ["/x/one/a", "/x/one/dir", "/y/two/b", "sftp://host/share/c"]
+            .map(PathBuf::from)
+            .into();
+        let folders = [
+            "/",
+            "/x",
+            "/x/one",
+            "/x/one/dir",
+            "/x/one/dir/deep/er",
+            "/x/one/dirt",
+            "/y/two",
+            "/y/two/other",
+            "sftp://host/share",
+            "sftp://host/share/c/in",
+            "",
+        ];
+        for carried in [
+            files.clone(),
+            files[..2].to_vec(),
+            vec![PathBuf::from("/")],
+            vec![],
+        ] {
+            let judged = |ui: &Ui| {
+                folders.map(|folder| {
+                    let folder = std::path::Path::new(folder);
+                    (
+                        crate::actions::holds_itself(ui, folder, &carried),
+                        crate::actions::takes_from(ui, folder, &carried),
+                    )
+                })
+            };
+            f.rt.state.carried = None;
+            let outside = judged(&f.rt.state);
+            f.rt.state.carried = Some(PathSet::new(carried.clone()));
+            assert!(f.rt.state.carried_as(&carried).is_some());
+            assert_eq!(judged(&f.rt.state), outside, "{carried:?}");
+        }
+        f.rt.state.carried = Some(PathSet::new(files.clone()));
+        let mut other = files.clone();
+        other[1] = "/z/elsewhere".into();
+        assert!(f.rt.state.carried_as(&other).is_none());
+        assert!(!crate::actions::takes_from(
+            &f.rt.state,
+            std::path::Path::new("/z"),
+            &other
+        ));
+    }
+
+    #[test]
+    fn a_dragged_folder_is_refused_by_itself_and_its_parent_until_let_go() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let made = folders_in(&mut f, &["held", "other"]);
+        let (held, other) = (made[0].clone(), made[1].clone());
+        f.set(|s| s.reload_current());
+        until(&mut f, |s| s.pane().entry(&other).is_some());
+        let row =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some("held"))
+                .unwrap()
+                .rect;
+        let (x, y) = middle(row);
+        f.rt.pointer_move(x, y);
+        f.rt.pointer_down(x, y);
+        f.frame();
+        f.rt.pointer_move(x + 48.0, y + 48.0);
+        let drag = f.rt.take_drag_out().unwrap();
+        frames(&mut f, 1);
+        let files = vec![held.clone()];
+        let ui = &f.rt.state;
+        assert!(ui.carried_as(&files).is_some());
+        assert!(!crate::actions::drop_allowed(ui, &held, &files));
+        assert!(!crate::actions::drop_allowed(ui, f.dir.path(), &files));
+        assert!(crate::actions::drop_allowed(ui, &other, &files));
+        f.rt.drag_end_sink()
+            .borrow_mut()
+            .push((drag.path, rune::DragOutcome::Cancelled));
+        frames(&mut f, 2);
+        assert!(f.rt.state.carried.is_none());
+    }
+
+    #[test]
+    fn move_to_from_several_folders_offers_every_folder_but_their_own() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let made = folders_in(&mut f, &["one", "two"]);
+        let (one, two) = (made[0].clone(), made[1].clone());
+        let root = f.dir.path().to_path_buf();
+        let move_from = |f: &mut Fixture, files: Vec<PathBuf>| {
+            f.rt.state.moving = Some(PathSet::new(files));
+        };
+        let files = vec![f.path("a.txt"), one.join("b.txt")];
+        move_from(&mut f, files);
+        assert!(crate::actions::move_destination(&f.rt.state).is_ok());
+        let files = vec![f.path("a.txt"), two.clone()];
+        move_from(&mut f, files);
+        assert_eq!(
+            crate::actions::move_destination(&f.rt.state),
+            Err("Open the folder to move to")
+        );
+        let files = vec![one.join("b.txt"), two.join("c.txt")];
+        move_from(&mut f, files);
+        assert_eq!(
+            crate::actions::move_destination(&f.rt.state),
+            Ok(root.clone())
+        );
+        assert!(f.rt.state.moving_away(&two.join("c.txt")));
+        assert!(!f.rt.state.moving_away(&two));
+        let files = vec![one.join("b.txt"), root.clone()];
+        move_from(&mut f, files);
+        assert_eq!(
+            crate::actions::move_destination(&f.rt.state),
+            Err("A folder can’t be moved into itself")
+        );
     }
 
     #[test]
