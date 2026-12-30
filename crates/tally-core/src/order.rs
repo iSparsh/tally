@@ -337,6 +337,7 @@ pub fn order(entries: &[Entry], chosen: Vec<usize>, sort: Sort) -> Vec<usize> {
     };
     let last = |a: &Key, b: &Key| -> Ordering { compare(a, b).then(a.index.cmp(&b.index)) };
     if parallel {
+        crate::process::cap_parallelism();
         let named = names.into_par_iter().enumerate();
         let mut keys: Vec<Key> = named.map(|(at, name)| key(at, name)).collect();
         keys.par_sort_unstable_by(last);

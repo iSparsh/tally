@@ -1073,12 +1073,43 @@ fn indexed_entry(
 
 impl Services {
     pub fn global() -> Arc<Services> {
-        SERVICES.get_or_init(Services::new).clone()
+        SERVICES
+            .get_or_init(|| Services::new_with(Config::load()))
+            .clone()
+    }
+
+    pub fn init_global(loaded: tally_core::config::Loaded) -> Arc<Services> {
+        let mut loaded = Some(loaded);
+        SERVICES
+            .get_or_init(|| {
+                let loaded = loaded.take().unwrap_or_else(Config::load);
+                Services::new_with(loaded)
+            })
+            .clone()
+    }
+
+    pub fn saved_appearance(&self) -> Option<rune::Appearance> {
+        self.state.lock().appearance.map(|saved| rune::Appearance {
+            dark: saved.dark,
+            reduced_motion: saved.reduced_motion,
+        })
+    }
+
+    pub fn save_appearance(&self, appearance: rune::Appearance) {
+        let next = Some(tally_core::state::SavedAppearance {
+            dark: appearance.dark,
+            reduced_motion: appearance.reduced_motion,
+        });
+        let mut state = self.state.lock();
+        if state.appearance != next {
+            state.appearance = next;
+            drop(state);
+            self.save_state();
+        }
     }
 
     #[expect(clippy::expect_used)]
-    fn new() -> Arc<Services> {
-        let loaded = Config::load();
+    fn new_with(loaded: tally_core::config::Loaded) -> Arc<Services> {
         for warning in &loaded.warnings {
             tracing::warn!("{warning}");
         }

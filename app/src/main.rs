@@ -89,7 +89,8 @@ fn main() {
         std::process::exit(tally_core::background::serve(&apart::Desktop::default()));
     }
     tally_core::worker::enable(SELF_EXE);
-    init_logging();
+    let loaded_config = tally_core::config::Config::load();
+    init_logging(&loaded_config.config.advanced.log_level);
     let extra = rune::extra_args();
     let mut args: Vec<String> = extra.to_vec();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -274,8 +275,12 @@ fn main() {
     }
 
     let _ = std::env::set_current_dir("/");
-    let services = Services::global();
+    let services = Services::init_global(loaded_config);
     auth::install();
+    let appearance_services = services.clone();
+    rune::last_appearance(services.saved_appearance(), move |appearance| {
+        appearance_services.save_appearance(appearance);
+    });
     rune::set_app_id(APP_ID);
     let spec = windows::spec();
     let primary = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -357,11 +362,10 @@ fn open_url(s: &mut Ui, url: &str, _tx: &mut Tx) {
     }
 }
 
-fn init_logging() {
+fn init_logging(configured: &str) {
     use tracing_subscriber::filter::Targets;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    let configured = tally_core::config::Config::load().config.advanced.log_level;
     let fallback = format!("tally={configured},rune=warn");
     let filter: Targets = std::env::var("RUST_LOG")
         .ok()

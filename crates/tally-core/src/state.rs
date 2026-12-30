@@ -23,6 +23,14 @@ pub struct State {
     pub folder_views: BTreeMap<String, FolderView>,
     pub column_widths: BTreeMap<String, f32>,
     pub compression: Option<(ArchiveFormat, Compression)>,
+    pub appearance: Option<SavedAppearance>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedAppearance {
+    pub dark: Option<bool>,
+    pub reduced_motion: bool,
 }
 
 impl Default for State {
@@ -39,6 +47,7 @@ impl Default for State {
             folder_views: BTreeMap::new(),
             column_widths: BTreeMap::new(),
             compression: None,
+            appearance: None,
         }
     }
 }
@@ -230,10 +239,15 @@ mod tests {
                 ..FolderView::default()
             },
         );
+        state.appearance = Some(SavedAppearance {
+            dark: Some(true),
+            reduced_motion: true,
+        });
         state.save_to(&path).unwrap();
         let loaded = State::load_from(&path);
         assert_eq!(loaded.recent_locations.len(), 1);
         assert!(loaded.folder_view(&Location::home()).unwrap().show_hidden);
+        assert_eq!(loaded.appearance, state.appearance);
     }
 
     #[test]

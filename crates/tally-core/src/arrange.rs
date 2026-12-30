@@ -70,6 +70,7 @@ fn matching(entries: &[Entry], needle: &str) -> Vec<usize> {
     if entries.len() < PARALLEL_FROM {
         (0..entries.len()).filter(keep).collect()
     } else {
+        crate::process::cap_parallelism();
         (0..entries.len()).into_par_iter().filter(keep).collect()
     }
 }

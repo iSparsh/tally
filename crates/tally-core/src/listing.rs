@@ -110,6 +110,7 @@ impl Entries {
             if self.list.len() < PARALLEL_FROM {
                 self.list.iter().map(|e| parts_key(e.parts())).collect()
             } else {
+                crate::process::cap_parallelism();
                 self.list.par_iter().map(|e| parts_key(e.parts())).collect()
             }
         })
@@ -126,6 +127,7 @@ impl Entries {
             if places.len() < PARALLEL_FROM {
                 places.sort_unstable();
             } else {
+                crate::process::cap_parallelism();
                 places.par_sort_unstable();
             }
             places.into_iter().map(|place| place.1).collect()
@@ -526,6 +528,7 @@ fn local_names(path: &Path, opts: &ListOptions) -> anyhow::Result<Names> {
     let mut entries: Vec<Entry> = if found.len() < PARALLEL_FROM {
         (0..found.len()).map(build).collect()
     } else {
+        crate::process::cap_parallelism();
         (0..found.len()).into_par_iter().map(build).collect()
     };
     if let Some(error) = failure {
