@@ -2,14 +2,17 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
 use crate::lucide;
 use parking_lot::Mutex;
-use rune::{Cx, El, Key, KeyEvent, Player, PlayerState, SurfaceFit, Tx, col, el, row, text};
+use rune::{
+    Cx, El, GrowthSpec, Key, KeyEvent, Player, PlayerState, SurfaceFit, Tx,
+    VirtualDocumentCopyRange, col, el, row, text,
+};
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Preview, PreviewFrame, Slider,
     Spinner,
@@ -41,6 +44,10 @@ const TITLE_TOP: f32 = 16.0;
 const BAR_LIFT: f32 = 24.0;
 const SCRIM_ALPHA: f32 = 0.82;
 const TEXT_MAX_BYTES: usize = 512 * 1024;
+const TEXT_BLOCK_BYTES: usize = 2 * 1024;
+const TEXT_BLOCK_LIMIT: usize = 2 * TEXT_BLOCK_BYTES;
+const TEXT_LINE_MIN_H: f32 = 16.0;
+const TEXT_LINE_MAX_CHARS: usize = 120;
 const TEXT_MIME_HINTS: &[&str] = &["json", "toml", "xml", "shellscript"];
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const PAGE_HEADER_BYTES: usize = 64;
@@ -292,6 +299,104 @@ impl Ahead {
 }
 
 #[derive(Clone)]
+pub struct Document {
+    id: u64,
+    text: Arc<str>,
+    blocks: Arc<[Block]>,
+}
+
+#[derive(Clone, Copy)]
+struct Block {
+    start: usize,
+    least_height: f32,
+}
+
+impl Document {
+    fn new(text: Arc<str>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut blocks = Vec::new();
+        let mut start = 0;
+        while start < text.len() {
+            let end = start + block_len(&text[start..]);
+            let lines: usize = text[start..end]
+                .lines()
+                .map(|line| line.chars().count().div_ceil(TEXT_LINE_MAX_CHARS).max(1))
+                .sum();
+            blocks.push(Block {
+                start,
+                least_height: lines as f32 * TEXT_LINE_MIN_H,
+            });
+            start = end;
+        }
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            text,
+            blocks: blocks.into(),
+        }
+    }
+
+    fn shown_block(&self, index: usize) -> &str {
+        let end = self
+            .blocks
+            .get(index + 1)
+            .map_or(self.text.len(), |next| next.start);
+        let block = &self.text[self.blocks[index].start..end];
+        block
+            .strip_suffix("\r\n")
+            .or_else(|| block.strip_suffix('\n'))
+            .unwrap_or(block)
+    }
+
+    fn selected(&self, range: &VirtualDocumentCopyRange) -> Option<String> {
+        let (first, last) = (range.start(), range.end());
+        let from = self.blocks.get(first.row_index())?.start + first.byte_offset();
+        let last_block = last.row_index();
+        let to = if last_block + 1 == self.blocks.len()
+            && last.byte_offset() == self.shown_block(last_block).len()
+        {
+            self.text.len()
+        } else {
+            self.blocks.get(last_block)?.start + last.byte_offset()
+        };
+        self.text.get(from..to).map(str::to_owned)
+    }
+}
+
+impl std::ops::Deref for Document {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+fn block_len(rest: &str) -> usize {
+    if rest.len() <= TEXT_BLOCK_BYTES {
+        return rest.len();
+    }
+    let bytes = rest.as_bytes();
+    let limit = TEXT_BLOCK_LIMIT.min(bytes.len());
+    let newline = |byte: &u8| *byte == b'\n';
+    let end = if let Some(at) = bytes[TEXT_BLOCK_BYTES - 1..limit].iter().position(newline) {
+        TEXT_BLOCK_BYTES + at
+    } else if let Some(at) = bytes[..TEXT_BLOCK_BYTES].iter().rposition(newline) {
+        at + 1
+    } else if let Some(at) = bytes[..TEXT_BLOCK_BYTES]
+        .iter()
+        .rposition(|byte| matches!(byte, b' ' | b'\t' | b','))
+    {
+        at + 1
+    } else {
+        rest.floor_char_boundary(TEXT_BLOCK_BYTES)
+    };
+    if matches!(&rest[end..], "\n" | "\r\n") {
+        rest.len()
+    } else {
+        end
+    }
+}
+
+#[derive(Clone)]
 enum Prepared {
     Ready(Box<Loaded>),
     Refused(String),
@@ -309,7 +414,7 @@ struct Loaded {
 #[derive(Clone)]
 enum Body {
     Picture(rune::Image),
-    Text { text: Arc<str>, cut: bool },
+    Text { content: Document, cut: bool },
     Table(crate::table::Table),
     Video,
     Failed(String),
@@ -320,10 +425,7 @@ impl From<Body> for GlanceContent {
         match body {
             Body::Picture(image) => Self::Image { image },
             Body::Table(table) => Self::Table(table),
-            Body::Text { text, cut } => Self::Text {
-                content: (&*text).into(),
-                cut,
-            },
+            Body::Text { content, cut } => Self::Text { content, cut },
             Body::Video => Self::Video,
             Body::Failed(error) => Self::Error(error),
         }
@@ -473,7 +575,7 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
             Ok(found) => match crate::table::read(&entry.name, &found.text, found.cut) {
                 Some(table) => Body::Table(table),
                 None => Body::Text {
-                    text: found.text.into(),
+                    content: Document::new(found.text.into()),
                     cut: found.cut,
                 },
             },
@@ -496,7 +598,7 @@ fn load(services: &Arc<crate::services::Services>, request: Request) -> Prepared
                 }
                 Some(match preview {
                     Ok(tally_core::plugins::PreviewContent::Text(text)) => Body::Text {
-                        text: text.into(),
+                        content: Document::new(text.into()),
                         cut: false,
                     },
                     Ok(tally_core::plugins::PreviewContent::Png {
@@ -1830,8 +1932,34 @@ fn audio_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts) -> El {
     body
 }
 
-fn text_card(k: &Kit, content: &rune::TextStr, cut: bool, window: [f32; 2]) -> El {
+fn text_card(k: &'static Kit, content: &Document, cut: bool, window: [f32; 2]) -> El {
     let [width, max_height] = text_room(window);
+    let id = content.id;
+    let shown = content.clone();
+    let sized = content.clone();
+    let copied = content.clone();
+    let blocks = col()
+        .key("glance-text-blocks")
+        .w_full()
+        .selection_group(true)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            content.blocks.len(),
+            TEXT_LINE_MIN_H,
+            move |_: &Ui, i| format!("{id}-{i}").into(),
+            move |_: &Ui, i| {
+                text(shown.shown_block(i).to_owned())
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .selectable(true)
+                    .wrap_anywhere()
+                    .w_full()
+            },
+        )
+        .virtual_rows_version(id)
+        .virtual_row_estimates(move |_: &Ui, i| sized.blocks[i].least_height)
+        .virtual_row_estimates_version(id)
+        .virtual_document_copy(id, move |range| copied.selected(range));
     col()
         .key("glance-text-body")
         .w(width)
@@ -1844,14 +1972,7 @@ fn text_card(k: &Kit, content: &rune::TextStr, cut: bool, window: [f32; 2]) -> E
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
-        .child(
-            text(content.clone())
-                .font(k.ty.mono)
-                .color(k.c.text_base)
-                .selectable(true)
-                .wrap_anywhere()
-                .w_full(),
-        )
+        .child(blocks)
         .children(cut.then(|| cut_note(k)))
 }
 

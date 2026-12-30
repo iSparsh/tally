@@ -1782,8 +1782,13 @@ impl Glance {
 
 pub enum GlanceContent {
     Loading,
-    Image { image: Image },
-    Text { content: rune::TextStr, cut: bool },
+    Image {
+        image: Image,
+    },
+    Text {
+        content: crate::glance::Document,
+        cut: bool,
+    },
     Table(crate::table::Table),
     Video,
     Error(String),
