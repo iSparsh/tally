@@ -1,4 +1,5 @@
 mod access;
+mod batch;
 pub(crate) mod draft;
 mod flush;
 mod target;
@@ -23,6 +24,7 @@ use crate::entry::format_size;
 use crate::journal::{Claim, Earlier, Journal, Landing, Trust};
 use crate::named;
 use crate::trash::{self, TrashItem};
+use batch::{Batch, Staged};
 use draft::{Draft, Spot};
 use flush::{SteadyWriter, Unflushed};
 
@@ -123,6 +125,7 @@ pub struct OpContext {
     pub suspended: Arc<AtomicBool>,
     pub progress: Option<ProgressFn>,
     pub conflict: Option<ConflictFn>,
+    pub replace_all: Arc<AtomicBool>,
     pub journal: Option<Journal>,
     pub drafts: Drafts,
     pub windows_names_only: fn(&Path) -> bool,
@@ -151,6 +154,7 @@ impl Default for OpContext {
             suspended: Arc::new(AtomicBool::new(false)),
             progress: None,
             conflict: None,
+            replace_all: Arc::default(),
             journal: None,
             drafts: Drafts::default(),
             windows_names_only: crate::mounts::takes_windows_names_only,
@@ -902,6 +906,7 @@ struct Transfer<'a> {
     passed: Vec<PathBuf>,
     finished_items: u64,
     fit_names: bool,
+    batch: Batch<'a>,
 }
 
 fn fitted_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
@@ -982,7 +987,12 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
             wanted = unused_path(&wanted, |path| taken.contains(path));
         }
         taken.insert(wanted.clone());
-        if let Err(e) = job.item(source, &wanted, true, false) {
+        let failures = job.report.failed.len();
+        let result = job.item(source, &wanted, true, false);
+        if job.batch.has_children() {
+            job.land_batch();
+        }
+        if let Err(e) = result {
             if ctx.halt(&mut job.report) {
                 break;
             }
@@ -992,11 +1002,14 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
                 job.report.untried = paths[index + 1..].to_vec();
                 break;
             }
-        } else {
-            ctx.done(source);
-            if job.unflushed.settled() {
-                let _ = ctx.note(Journal::flushed);
-            }
+        } else if !job.batch.holds(source)
+            && !job.report.failed[failures..]
+                .iter()
+                .any(|(item, _)| item.starts_with(source))
+            && !job.report.suspended
+            && !job.report.cancelled
+        {
+            job.done(source);
         }
     }
     job.finish(start, destination)
@@ -1044,6 +1057,7 @@ impl<'a> Transfer<'a> {
             passed,
             finished_items: 0,
             fit_names: false,
+            batch: Batch::new(ctx),
         }
     }
 
@@ -1064,7 +1078,15 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
+    fn done(&self, source: &Path) {
+        self.ctx.done(source);
+        if self.unflushed.settled() {
+            let _ = self.ctx.note(Journal::flushed);
+        }
+    }
+
     fn finish(mut self, start: Instant, destination: &Path) -> OpReport {
+        self.land_batch();
         if let Err(e) = self.unflushed.settle() {
             self.report
                 .failed
@@ -1080,6 +1102,14 @@ impl<'a> Transfer<'a> {
         self.check()?;
         if self.published.remove(source) || self.ctx.finished(source) {
             return Ok(());
+        }
+        if self.batch.full()
+            || [source, wanted]
+                .into_iter()
+                .any(|path| self.batch.waits_on(path))
+        {
+            self.land_batch();
+            self.check()?;
         }
         let meta = source.symlink_metadata()?;
         let parent = wanted.parent().context("missing destination folder")?;
@@ -1253,18 +1283,50 @@ impl<'a> Transfer<'a> {
             self.arrived(source, target, None, (top, exact, replace));
             return Ok(());
         }
+        let place = place.unwrap_or_else(|| replaced.map_or(Place::Free, Place::Over));
         let destination = open_folder(parent)?;
+        let above = destination.metadata()?;
+        let small = !self.moving
+            && !exact
+            && replace
+            && self.ctx.replace_all.load(Ordering::Acquire)
+            && !self.ctx.journal.as_ref().is_some_and(Journal::resumed)
+            && meta.is_file()
+            && meta.len() <= batch::FILE_BYTES
+            && matches!(place, Place::Over(_));
+        if !small || !self.batch.fits(above.dev(), meta.len()) {
+            self.land_batch();
+            self.check()?;
+        }
         self.unflushed.begin(&destination)?;
         self.ctx
             .note(|journal| journal.filling(source, &target, replace))?;
-        let above = destination.metadata()?;
+        if small
+            && self.unflushed.together()
+            && self.batch.accepts(&destination)
+            && let Place::Over(old) = &place
+        {
+            let (draft, copied) = self.write_draft(source, &meta, &target)?;
+            self.report.items += 1;
+            self.progress(source);
+            self.batch.push(Staged {
+                copied,
+                draft,
+                source: source.into(),
+                target,
+                old: old.clone(),
+                meta,
+                above,
+                top,
+            });
+            return Ok(());
+        }
         let mut tree = Tree {
             ancestors: HashSet::from([(above.dev(), above.ino())]),
             resumed,
             exact,
             ..Default::default()
         };
-        let place = place.unwrap_or_else(|| replaced.map_or(Place::Free, Place::Over));
         let (base_items, base_bytes) = (self.report.items, self.report.bytes);
         let copied = match place {
             Place::Over(old) if meta.is_dir() => self.folder_over(source, &target, &old, &mut tree),
@@ -1315,6 +1377,106 @@ impl<'a> Transfer<'a> {
         }
         self.arrived(source, target, receipt, (top, exact, replace));
         Ok(())
+    }
+
+    fn land_batch(&mut self) {
+        let staged = self.batch.take();
+        if staged.is_empty() {
+            return;
+        }
+        let synced = if staged.len() > 1
+            && staged
+                .iter()
+                .all(|entry| entry.copied.dev() == entry.above.dev())
+            && self.ctx.wait_here()
+        {
+            self.unflushed
+                .sync_batch(&staged[0].draft.file)
+                .map_err(|e| format!("{e:#}"))
+        } else {
+            Ok(false)
+        };
+        for mut entry in staged {
+            let landed = if self.ctx.wait_here() {
+                match &synced {
+                    Ok(synced) => self
+                        .land_staged(&mut entry, *synced)
+                        .map_err(|e| Some(format!("{e:#}"))),
+                    Err(e) => Err(Some(e.clone())),
+                }
+            } else {
+                self.ctx.halt(&mut self.report);
+                Err(None)
+            };
+            match landed {
+                Ok(folder) => {
+                    let Staged {
+                        source,
+                        target,
+                        draft,
+                        top,
+                        ..
+                    } = entry;
+                    let parent = target.parent().unwrap_or(&target);
+                    let flushed = self
+                        .unflushed
+                        .add(&source, draft.file)
+                        .and_then(|()| self.unflushed.add_folder(parent, &folder));
+                    self.arrived(&source, target, None, (top, false, true));
+                    if let Err(e) = flushed {
+                        self.report.failed.push((source, format!("{e:#}")));
+                        continue;
+                    }
+                    if top {
+                        self.done(&source);
+                    }
+                }
+                Err(error) => {
+                    self.report.items -= 1;
+                    self.report.bytes = self.report.bytes.saturating_sub(entry.meta.len());
+                    if let Some(error) = error {
+                        self.report.failed.push((entry.source.clone(), error));
+                    }
+                    entry.discard(self.ctx);
+                }
+            }
+        }
+    }
+
+    fn land_staged(&self, staged: &mut Staged, synced: bool) -> Result<fs::File> {
+        let Staged {
+            source,
+            target,
+            draft,
+            copied,
+            meta,
+            old,
+            above,
+            ..
+        } = staged;
+        if !synced {
+            flush::flush(target, &draft.file)?;
+        }
+        still_there(old, target)?;
+        let folder = open_folder(target.parent().context("missing destination folder")?)?;
+        anyhow::ensure!(
+            same_identity(above, &folder.metadata()?),
+            "the destination folder changed during the transfer"
+        );
+        anyhow::ensure!(
+            unchanged(meta, &source.symlink_metadata()?),
+            "the source changed during the transfer"
+        );
+        let found = match draft.path() {
+            Some(path) => path.symlink_metadata()?,
+            None => draft.file.metadata()?,
+        };
+        anyhow::ensure!(
+            unchanged(copied, &found),
+            "the partial copy changed during the transfer"
+        );
+        draft.land(&Spot::at(target), true, source, self.ctx)?;
+        Ok(folder)
     }
 
     fn add_work(&mut self, work: Work) {
@@ -1735,6 +1897,34 @@ impl<'a> Transfer<'a> {
         target: &Path,
         place: &Place,
     ) -> Result<fs::Metadata> {
+        let before = self.report.bytes;
+        let (mut draft, copied) = self.write_draft(source, meta, target)?;
+        let landed = self.check().and_then(|()| {
+            if let Place::Over(old) = place {
+                draft.file.sync_all()?;
+                still_there(old, target)?;
+            }
+            let replace = matches!(place, Place::Over(_));
+            draft.land(&Spot::at(target), replace, source, self.ctx)?;
+            Ok(())
+        });
+        if let Err(e) = landed {
+            self.report.bytes = before;
+            if !self.ctx.resting() {
+                draft.discard(rustix::fs::CWD, self.ctx);
+            }
+            return Err(e);
+        }
+        self.unflushed.add(source, draft.file)?;
+        Ok(copied)
+    }
+
+    fn write_draft(
+        &mut self,
+        source: &Path,
+        meta: &fs::Metadata,
+        target: &Path,
+    ) -> Result<(Draft, fs::Metadata)> {
         let mut input = fs::File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1752,31 +1942,19 @@ impl<'a> Transfer<'a> {
             ),
         };
         let before = self.report.bytes;
-        let landed = self
+        let written = self
             .fill(source, meta, &mut input, &mut draft.file, offset)
-            .and_then(|()| self.dress(&input, &draft.file, meta))
-            .and_then(|copied| {
-                self.check()?;
-                if let Place::Over(old) = place {
-                    draft.file.sync_all()?;
-                    still_there(old, target)?;
-                }
-                let replace = matches!(place, Place::Over(_));
-                draft.land(&spot, replace, source, self.ctx)?;
-                Ok(copied)
-            });
-        let copied = match landed {
-            Ok(copied) => copied,
+            .and_then(|()| self.dress(&input, &draft.file, meta));
+        match written {
+            Ok(copied) => Ok((draft, copied)),
             Err(e) => {
                 self.report.bytes = before;
                 if !self.ctx.resting() {
                     draft.discard(rustix::fs::CWD, self.ctx);
                 }
-                return Err(e);
+                Err(e)
             }
-        };
-        self.unflushed.add(source, draft.file)?;
-        Ok(copied)
+        }
     }
 
     fn earlier_draft(
@@ -3662,6 +3840,297 @@ mod tests {
 }
 
 #[cfg(test)]
+mod replace_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+
+    const MANY: usize = 150;
+    const STOP_AT: u64 = 100;
+    const BATCH: usize = 64;
+
+    fn pair(count: usize) -> (tempfile::TempDir, Vec<PathBuf>, PathBuf) {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        let paths = (0..count)
+            .map(|i| {
+                let path = src.join(i.to_string());
+                fs::write(&path, "new").unwrap();
+                fs::write(dst.join(i.to_string()), "old").unwrap();
+                path
+            })
+            .collect();
+        (dir, paths, dst)
+    }
+
+    fn replacing() -> OpContext {
+        OpContext {
+            replace_all: Arc::new(AtomicBool::new(true)),
+            conflict: Some(Arc::new(|conflict: &Conflict| {
+                if conflict.is_dir {
+                    ConflictChoice::Merge
+                } else {
+                    ConflictChoice::Replace
+                }
+            })),
+            drafts: Drafts {
+                nameless: false,
+                ..Drafts::default()
+            },
+            ..OpContext::default()
+        }
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    fn drafts(folder: &Path) -> usize {
+        names(folder)
+            .iter()
+            .filter(|name| name.ends_with(draft::PART_SUFFIX))
+            .count()
+    }
+
+    fn holding(folder: &Path, text: &str) -> usize {
+        names(folder)
+            .iter()
+            .filter(|name| fs::read_to_string(folder.join(name)).unwrap() == text)
+            .count()
+    }
+
+    #[test]
+    fn replacing_one_or_many_files_keeps_their_mode_and_time() {
+        for count in [1, 2, MANY] {
+            let (_dir, paths, dst) = pair(count);
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+            for path in &paths {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o750)).unwrap();
+                let file = fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(time).unwrap();
+            }
+
+            let report = copy(&paths, &dst, &replacing());
+
+            assert!(report.ok(), "{:?}", report.failed);
+            assert_eq!((report.replaced, report.succeeded), (count, count));
+            assert_eq!(report.items, count as u64);
+            assert_eq!(names(&dst).len(), count);
+            assert_eq!(holding(&dst, "new"), count);
+            for name in names(&dst) {
+                let meta = dst.join(name).metadata().unwrap();
+                assert_eq!(meta.mode() & PERMISSIONS, 0o750);
+                assert_eq!(meta.modified().unwrap(), time);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_mid_batch_keeps_the_unreplaced_files_and_leaves_no_drafts() {
+        let (_dir, paths, dst) = pair(MANY);
+        let mut ctx = replacing();
+        let (cancel, watched) = (ctx.cancel.clone(), dst.clone());
+        let staged = Arc::new(AtomicUsize::new(0));
+        let seen = staged.clone();
+        ctx.progress = Some(Arc::new(move |progress: Progress| {
+            if progress.done_items == STOP_AT {
+                seen.store(drafts(&watched), Ordering::Relaxed);
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }));
+
+        let report = copy(&paths, &dst, &ctx);
+
+        assert_eq!(staged.load(Ordering::Relaxed), STOP_AT as usize - BATCH);
+        assert!(report.cancelled);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!((report.replaced, report.items), (BATCH, BATCH as u64));
+        assert_eq!(drafts(&dst), 0);
+        assert_eq!(names(&dst).len(), MANY);
+        assert_eq!(holding(&dst, "new"), BATCH);
+        assert_eq!(holding(&dst, "old"), MANY - BATCH);
+    }
+
+    #[test]
+    fn suspending_a_full_batch_leaves_every_unpublished_file_to_resume() {
+        let (dir, paths, dst) = pair(BATCH * 2);
+        let records = dir.path().join("records");
+        let task = crate::task::Task::Copy {
+            paths,
+            dest: dst.clone(),
+        };
+        let mut ctx = replacing();
+        ctx.journal = Some(Journal::begin_in(&records, &task).unwrap());
+        let suspended = ctx.suspended.clone();
+        ctx.progress = Some(Arc::new(move |progress| {
+            if progress.done_items == (2 * BATCH) as u64 {
+                suspended.store(true, Ordering::Release);
+            }
+        }));
+
+        let first = task.perform(&ctx);
+        assert!(first.suspended);
+        assert_eq!(first.replaced, BATCH);
+        assert_eq!(holding(&dst, "old"), BATCH);
+        ctx.journal.unwrap().paused();
+
+        let mut record = crate::journal::unfinished_in(&records).remove(0);
+        assert_eq!(record.left, BATCH);
+        record.tidy().unwrap();
+        let (task, journal) = record.resume().unwrap();
+        let ctx = OpContext {
+            journal: Some(journal),
+            ..replacing()
+        };
+        let report = task.perform(&ctx);
+        assert!(report.ok(), "{:?}", report.failed);
+        assert_eq!(report.replaced, BATCH * 2);
+        assert_eq!(holding(&dst, "new"), BATCH * 2);
+        assert_eq!(drafts(&dst), 0);
+    }
+
+    #[test]
+    fn a_real_file_named_like_a_pending_draft_is_a_new_copy() {
+        let (dir, mut paths, dst) = pair(2);
+        let source = dir.path().join("src/0.part");
+        fs::write(&source, "third").unwrap();
+        paths.push(source.clone());
+
+        let report = copy(&paths, &dst, &replacing());
+        assert!(report.ok(), "{:?}", report.failed);
+        assert_eq!(report.replaced, 2);
+        assert_eq!(report.copied, [(source, dst.join("0.part"))]);
+        assert_eq!(fs::read_to_string(dst.join("0.part")).unwrap(), "third");
+        assert_eq!(holding(&dst, "new"), 2);
+    }
+
+    #[test]
+    fn a_swapped_draft_is_neither_published_nor_removed() {
+        let (_dir, paths, dst) = pair(2);
+        let mut ctx = replacing();
+        let part = dst.join("0.part");
+        ctx.progress = Some(Arc::new(move |progress| {
+            if progress.done_items == 2 {
+                fs::remove_file(&part).unwrap();
+                fs::write(&part, "unrelated").unwrap();
+            }
+        }));
+
+        let report = copy(&paths, &dst, &ctx);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, paths[0]);
+        assert_eq!(report.created, [dst.join("1")]);
+        assert_eq!(fs::read_to_string(dst.join("0")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(dst.join("0.part")).unwrap(), "unrelated");
+        assert_eq!(fs::read_to_string(dst.join("1")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_destination_changed_while_waiting_is_kept_and_the_rest_are_replaced() {
+        let (_dir, paths, dst) = pair(10);
+        let mut ctx = replacing();
+        let changed = dst.join("3");
+        ctx.progress = Some(Arc::new(move |progress: Progress| {
+            if progress.done_items == 5 {
+                fs::write(&changed, "edited").unwrap();
+            }
+        }));
+
+        let report = copy(&paths, &dst, &ctx);
+
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+        assert_eq!(report.failed[0].0, paths[3]);
+        assert_eq!((report.replaced, report.items), (9, 9));
+        assert_eq!(fs::read_to_string(dst.join("3")).unwrap(), "edited");
+        assert_eq!(holding(&dst, "new"), 9);
+        assert_eq!(drafts(&dst), 0);
+    }
+
+    #[test]
+    fn a_locked_folder_mid_batch_fails_alone_and_leaves_no_drafts() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        for after_staging in [false, true] {
+            let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+            let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+            let folders = ["a", "b", "c"];
+            for folder in folders {
+                for (root, text) in [(&src, "new"), (&dst, "old")] {
+                    let folder = root.join("tree").join(folder);
+                    fs::create_dir_all(&folder).unwrap();
+                    fs::write(folder.join("file"), text).unwrap();
+                }
+            }
+            let locked = dst.join("tree/b");
+            let lock = |path: &Path| {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+            };
+            let mut ctx = replacing();
+            if after_staging {
+                ctx.drafts.nameless = true;
+                let locked = locked.clone();
+                ctx.progress = Some(Arc::new(move |progress: Progress| {
+                    if progress.done_items == 3 {
+                        lock(&locked);
+                    }
+                }));
+            } else {
+                lock(&locked);
+            }
+
+            let report = copy(&[src.join("tree")], &dst, &ctx);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+            let mut replaced = 0;
+            for folder in folders {
+                let folder = dst.join("tree").join(folder);
+                assert_eq!(names(&folder), ["file"]);
+                let wanted = if folder == locked { "old" } else { "new" };
+                let text = fs::read_to_string(folder.join("file")).unwrap();
+                if after_staging || folder == locked {
+                    assert_eq!(text, wanted);
+                }
+                replaced += usize::from(text == "new");
+            }
+            assert_eq!(report.replaced, replaced);
+        }
+    }
+
+    #[test]
+    fn replacing_the_same_path_twice_applies_both_in_order() {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let dst = dir.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        fs::write(dst.join("x"), "old").unwrap();
+        let mut paths: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|name| {
+                let folder = dir.path().join(name);
+                fs::create_dir(&folder).unwrap();
+                fs::write(folder.join("x"), name).unwrap();
+                folder.join("x")
+            })
+            .collect();
+        paths.push(dst.join("x"));
+
+        let report = copy(&paths, &dst, &replacing());
+
+        assert!(report.ok(), "{:?}", report.failed);
+        assert_eq!(report.replaced, 2);
+        assert_eq!(fs::read_to_string(dst.join("x")).unwrap(), "second");
+        assert_eq!(holding(&dst, "second"), 2);
+        assert_eq!(drafts(&dst), 0);
+    }
+}
+
+#[cfg(test)]
 mod merge_tests {
     use super::*;
     use std::sync::Arc;
@@ -4266,7 +4735,13 @@ impl Transfer<'_> {
     ) -> Result<()> {
         let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
         let children = file.enumerate_children("standard::name", flags, gio::Cancellable::NONE)?;
+        let mut entries = Vec::new();
         while let Some(info) = children.next_file(gio::Cancellable::NONE)? {
+            self.check()?;
+            entries.push(info);
+        }
+        entries.sort_by_cached_key(named::name);
+        for info in entries {
             self.check()?;
             let name = named::name(&info).context("invalid folder entry")?;
             let child = children.child(&info);

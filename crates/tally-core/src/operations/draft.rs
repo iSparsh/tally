@@ -191,7 +191,7 @@ impl Draft {
         })
     }
 
-    fn path(&self) -> Option<&Path> {
+    pub(super) fn path(&self) -> Option<&Path> {
         self.part.as_ref().map(|part| part.shown.as_path())
     }
 
@@ -224,12 +224,20 @@ impl Draft {
     }
 
     pub fn discard(self, at: BorrowedFd, ctx: &OpContext) {
-        if let Some(part) = self.part
-            && matches!(
-                unlinkat(at, &part.name, AtFlags::empty()),
-                Ok(()) | Err(Errno::NOENT)
-            )
-        {
+        let Some(part) = self.part else {
+            return;
+        };
+        let Ok(meta) = self.file.metadata() else {
+            return;
+        };
+        let removed = match statat(at, &part.name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(found) if meta.dev() == found.st_dev && meta.ino() == found.st_ino => {
+                unlinkat(at, &part.name, AtFlags::empty())
+            }
+            Ok(_) | Err(Errno::NOENT) => Ok(()),
+            Err(_) => return,
+        };
+        if matches!(removed, Ok(()) | Err(Errno::NOENT)) {
             ctx.settled(&part.shown);
         }
     }
