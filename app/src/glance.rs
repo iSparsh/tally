@@ -998,8 +998,8 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
         Kind::Folder => framed(folder_card(s, k, entry), gallery_key),
         Kind::Pdf => match pdf_picture(s, glance, &facts) {
             Ok(shown) => {
-                let size = natural_size(None, shown);
-                picture(s, chrome, glance, shown, size, pages, window, pdf_key)
+                let size = natural_size(None, &shown);
+                picture(s, chrome, glance, &shown, size, pages, window, pdf_key)
             }
             Err(Some(error)) => framed(failure_card(s, k, error, Some(Need::Poppler)), pdf_key),
             Err(None) => framed(
@@ -1056,11 +1056,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> Option<El> {
     )
 }
 
-fn pane_thumb<'a>(s: &'a Ui, entry: &Entry) -> Option<&'a rune::Image> {
+fn pane_thumb(s: &Ui, entry: &Entry) -> Option<rune::Image> {
     s.pane()
         .thumbnails
-        .get(&entry.path())
-        .and_then(|image| image.as_ref())
+        .original(&entry.path(), |cached| {
+            crate::browser::full_image(s, cached)
+        })
         .filter(|image| image.is_ready())
 }
 
@@ -1092,7 +1093,7 @@ fn image_view(
         return framed(error_card(k, PICTURE_ERROR.into()));
     }
     let shown = if image.is_ready() {
-        image
+        image.clone()
     } else if let Some(thumb) = pane_thumb(s, &glance.entry) {
         thumb
     } else {
@@ -1104,8 +1105,8 @@ fn image_view(
             220.0,
         ));
     };
-    let size = natural_size(facts.info.as_ref(), shown);
-    picture(s, chrome, glance, shown, size, None, window, gallery_key)
+    let size = natural_size(facts.info.as_ref(), &shown);
+    picture(s, chrome, glance, &shown, size, None, window, gallery_key)
 }
 
 fn page_count(facts: &Facts) -> Option<(u32, u32)> {
@@ -1114,10 +1115,10 @@ fn page_count(facts: &Facts) -> Option<(u32, u32)> {
 }
 
 fn pdf_picture<'a>(
-    s: &'a Ui,
+    s: &Ui,
     glance: &'a Glance,
     facts: &Facts,
-) -> Result<&'a rune::Image, Option<&'a str>> {
+) -> Result<rune::Image, Option<&'a str>> {
     let paper = &glance.paper;
     if let Some(error) = &paper.error {
         return Err(Some(error));
@@ -1130,7 +1131,7 @@ fn pdf_picture<'a>(
     paper
         .shown
         .as_ref()
-        .map(|(_, image)| image)
+        .map(|(_, image)| image.clone())
         .or_else(first)
         .ok_or(None)
 }
@@ -1653,7 +1654,7 @@ fn video_card(s: &Ui, k: &Kit, glance: &Glance, facts: &Facts, window: [f32; 2])
             .radius(k.radius.md)
             .clip_rounded(k.radius.md),
         facts.poster.as_deref(),
-        pane_thumb(s, &glance.entry),
+        pane_thumb(s, &glance.entry).as_ref(),
         width,
     );
     let body = col().w(bar).gap(GAP_NOTES).items_center();
