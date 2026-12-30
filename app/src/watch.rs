@@ -999,14 +999,17 @@ mod app_tests {
             |home| {
                 let mut f = app();
                 open(&mut f, &home);
-                let base = f.rt.state.pane().entries.clone();
                 let events = Events::default();
+                f.rt.update(|s, _| {
+                    let changes = s.changes.as_mut().unwrap();
+                    changes.events = events.clone();
+                    changes.late.clear();
+                });
+                let base = f.rt.state.pane().entries.clone();
                 let hidden = home.join(".hidden");
                 std::fs::write(&hidden, "x").unwrap();
                 f.rt.update(|s, tx| {
-                    let changes = s.changes.as_mut().unwrap();
-                    changes.events = events.clone();
-                    changes.last = Instant::now() - INTERVAL;
+                    s.changes.as_mut().unwrap().last = Instant::now() - INTERVAL;
                     events.lock().child(&hidden, true);
                     assert!(poll(s, tx, false));
                 });
