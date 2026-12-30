@@ -237,6 +237,7 @@ fn parse_request(
             option(options, "current_filter")
         },
         choices: option(options, "choices").unwrap_or_default(),
+        show_hidden: option(options, "show_hidden"),
         accept_label: option(options, "accept_label"),
         parent_window: (!parent_window.is_empty()).then_some(parent_window),
         modal: option(options, "modal").unwrap_or(true),
@@ -750,6 +751,49 @@ mod tests {
     }
 
     #[test]
+    fn choosers_keep_hidden_file_preferences_separate() {
+        crate::isolated_test::run(
+            "portal::tests::choosers_keep_hidden_file_preferences_separate",
+            || {
+                use crate::keys::tests::{Fixture, until};
+                use crate::state::Ui;
+
+                let mut f = Fixture::new(&[".private", "public"]);
+                f.rt.state.services.update_config(|c| {
+                    c.chooser.show_hidden = true;
+                    c.views.remember_folder_views = true;
+                });
+                f.rt.state.pane_mut().show_hidden = false;
+                crate::actions::persist_view(&f.rt.state);
+                for hidden in [Some(true), Some(false), None] {
+                    let folder = f.dir.path().to_str().unwrap();
+                    let mut opts = options(vec![
+                        ("current_folder", bytes(folder)),
+                        ("accept_label", "_Open __copy".to_variant()),
+                    ]);
+                    if let Some(value) = hidden {
+                        opts.insert("show_hidden".into(), value.to_variant());
+                    }
+                    let request =
+                        parse_request(Kind::Open, String::new(), String::new(), &opts).unwrap();
+                    let (tx, _rx) = crossbeam_channel::bounded(1);
+                    f.rt.state = Ui::new_chooser(request, tx);
+                    until(&mut f, |s| !s.pane().loading);
+                    let listed = |name: &str| {
+                        f.rt.state
+                            .pane()
+                            .visible_entries()
+                            .any(|entry| entry.path() == f.path(name))
+                    };
+                    assert!(listed("public"));
+                    assert!(f.rt.elements().iter().any(|e| e.role == "button" && e.label.as_deref() == Some("Open _copy")));
+                    assert_eq!(listed(".private"), hidden.unwrap_or(true));
+                }
+            },
+        );
+    }
+
+    #[test]
     fn request_ids_are_unique_and_increasing() {
         let mut threads = Vec::new();
         for _ in 0..8 {
@@ -799,6 +843,7 @@ mod tests {
             filters: Vec::new(),
             current_filter: None,
             choices: Vec::new(),
+            show_hidden: None,
             accept_label: None,
             parent_window: Some("wayland:handle".into()),
             modal: true,
