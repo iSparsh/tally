@@ -40,6 +40,18 @@ const STREAM_OVER: u64 = 64 << 20;
 const MIN_DELAY_MS: u32 = 20;
 const MS_PER_SECOND: f64 = 1000.0;
 const LOOP_FOREVER: u32 = 0;
+const STILL_KEY_TAG: [u8; 8] = *b"tlystill";
+const ANIMATED_KEY_TAG: [u8; 8] = *b"tlyanimg";
+
+static NEXT_IMAGE_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn unique_image_key(tag: [u8; 8]) -> rune::ImageId {
+    let mut key = [0u8; 32];
+    key[..8].copy_from_slice(&tag);
+    let id = NEXT_IMAGE_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    key[8..16].copy_from_slice(&id.to_le_bytes());
+    key
+}
 
 #[derive(Debug)]
 pub enum Shown {
@@ -50,8 +62,17 @@ pub enum Shown {
 impl Shown {
     pub fn image(self, images: &rune::ImageCache) -> rune::Image {
         match self {
-            Self::Still(rgba) => images.rgba(rgba.width, rgba.height, rgba.pixels),
-            Self::Animated(apng) => images.load_with_limits(apng, motion_limits()),
+            Self::Still(rgba) => images.rgba_keyed(
+                unique_image_key(STILL_KEY_TAG),
+                rgba.width,
+                rgba.height,
+                rgba.pixels,
+            ),
+            Self::Animated(apng) => images.load_keyed_with_limits(
+                unique_image_key(ANIMATED_KEY_TAG),
+                apng,
+                motion_limits(),
+            ),
         }
     }
 }
