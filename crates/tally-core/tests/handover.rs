@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tally_core::background::{self, Desk};
 use tally_core::journal::{self, Journal, Kind, Unfinished};
 use tally_core::operations::{Conflict, ConflictChoice, OpContext, OpReport};
-use tally_core::task::Task;
+use tally_core::task::{HistoryDirection, Task};
 
 const WINDOW: &str = "--window";
 const LARGE: usize = 48 * 1024 * 1024;
@@ -283,6 +283,62 @@ fn pauses_when_the_window_asks() {
     place.matches(&Tree::new(), &expected);
 }
 
+fn carry_single(records: &Path, task: &Task) -> OpReport {
+    let mut ctx = OpContext {
+        journal: Some(Journal::begin_in(records, task).unwrap()),
+        ..Default::default()
+    };
+    let report = background::run(task, &mut ctx, || ()).unwrap_or_else(|| task.perform(&ctx));
+    if let Some(journal) = ctx.journal.take() {
+        journal.conclude(task, &report, false);
+    }
+    assert!(report.ok(), "{:?}", report.failed);
+    assert_eq!(fs::read_dir(records).unwrap().count(), 0);
+    report
+}
+
+fn undoes_and_redoes_single_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let [folder, before, after] = ["folder", "before", "after"].map(|name| dir.path().join(name));
+    fs::write(&before, TAKEN).unwrap();
+    let new_folder = Task::CreateDir {
+        parent: dir.path().to_owned(),
+        name: "folder".into(),
+    };
+    let rename = Task::Rename {
+        path: before.clone(),
+        name: "after".into(),
+    };
+    let applied = || (folder.is_dir(), before.exists(), after.exists());
+    for (task, done, undone) in [
+        (new_folder, (true, true, false), (false, true, false)),
+        (rename, (false, false, true), (false, true, false)),
+    ] {
+        let report = carry_single(&records, &task);
+        assert_eq!(applied(), done);
+        let action = task.undoable(&report).unwrap();
+        let undo = Task::History {
+            action,
+            direction: HistoryDirection::Undo,
+        };
+        let report = carry_single(&records, &undo);
+        assert_eq!(applied(), undone);
+        let Task::History { action, .. } = undo else {
+            unreachable!()
+        };
+        let (action, _) = action.reconciled(true, &report);
+        let redo = Task::History {
+            action: action.unwrap(),
+            direction: HistoryDirection::Redo,
+        };
+        carry_single(&records, &redo);
+        assert_eq!(applied(), done);
+        let _ = fs::remove_dir(&folder);
+        let _ = fs::rename(&after, &before);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -304,4 +360,5 @@ fn main() {
     }
     leaves_newer_records_alone();
     pauses_when_the_window_asks();
+    undoes_and_redoes_single_steps();
 }

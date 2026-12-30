@@ -220,6 +220,19 @@ impl Task {
         matches!(self, Self::Compress { .. } | Self::Extract { .. })
     }
 
+    pub(crate) fn single_step(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateDir { .. }
+                | Self::CreateFile { .. }
+                | Self::CreateLink { .. }
+                | Self::Rename { .. }
+                | Self::BatchRename { .. }
+                | Self::Chmod { .. }
+                | Self::Chown { .. }
+        ) && !self.items().iter().any(|item| is_remote(item))
+    }
+
     pub fn destroys(&self) -> bool {
         matches!(self, Self::Delete { .. })
     }

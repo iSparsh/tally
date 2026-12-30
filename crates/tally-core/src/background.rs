@@ -137,6 +137,9 @@ fn converse(stream: &UnixStream, ctx: &OpContext) -> Option<OpReport> {
 }
 
 pub fn run(task: &Task, ctx: &mut OpContext, started: impl FnOnce()) -> Option<OpReport> {
+    if task.single_step() {
+        return None;
+    }
     let program = worker::program()?;
     let record = ctx.journal.as_ref()?.share().ok()?;
     let (stream, theirs) = UnixStream::pair().ok()?;
