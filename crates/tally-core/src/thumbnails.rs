@@ -36,7 +36,7 @@ const THUMBNAILER_CONFIG_BYTES: usize = 64 * 1024;
 const VIDEO_SEEK: &str = "00:00:01";
 const PROBE_BYTES: &str = "10000000";
 const JPEG_QUALITY: u8 = 90;
-const NO_COVER_DIR: &str = "fail/tally";
+const FAIL_DIR: &str = "fail/tally";
 const UTF16_SAMPLE: usize = 4096;
 const UTF8_MARK: &[u8] = b"\xEF\xBB\xBF";
 const LITTLE_UTF16_MARK: &[u8] = b"\xFF\xFE";
@@ -130,8 +130,75 @@ pub fn cache_path(uri: &str, large: bool) -> PathBuf {
         .join(cache_name(uri))
 }
 
-fn no_cover_path(uri: &str) -> PathBuf {
-    thumbnails_root().join(NO_COVER_DIR).join(cache_name(uri))
+fn fail_path(uri: &str) -> PathBuf {
+    thumbnails_root().join(FAIL_DIR).join(cache_name(uri))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Made,
+    Rejected,
+    Unavailable,
+    Interrupted,
+}
+
+impl Outcome {
+    fn combine(self, other: Self) -> Self {
+        if self == Self::Made || other == Self::Made {
+            return Self::Made;
+        }
+        if self == Self::Interrupted || other == Self::Interrupted {
+            return Self::Interrupted;
+        }
+        if self == Self::Rejected || other == Self::Rejected {
+            return Self::Rejected;
+        }
+        Self::Unavailable
+    }
+}
+
+const IMAGE_DECODE_FAILURES: &[&str] = &[
+    "reading the image header",
+    "decoding the image",
+    "the image is too large to preview",
+    "the decoded image has the wrong size",
+];
+
+fn image_failure_is_permanent(error: &anyhow::Error) -> bool {
+    if error.chain().any(|cause| cause.is::<image::ImageError>()) {
+        return true;
+    }
+    let text = format!("{error:#}");
+    IMAGE_DECODE_FAILURES.iter().any(|marker| {
+        text == *marker
+            || text.starts_with(&format!("{marker}:"))
+            || text.contains(&format!(": {marker}"))
+    })
+}
+
+fn image_failure_is_unsupported(error: &anyhow::Error) -> bool {
+    if error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<image::ImageError>(),
+            Some(image::ImageError::Unsupported(_))
+        )
+    }) {
+        return true;
+    }
+    let text = format!("{error:#}");
+    text.contains("Unsupported") || text.contains("format could not be determined")
+}
+
+fn write_fail_marker(source: &Source, path: &Path) -> Result<()> {
+    let marker = fail_path(&source.uri);
+    if let Some(parent) = marker.parent() {
+        safe_fs::ensure_real_dir(parent)?;
+    }
+    source.write(Rgba::new(1, 1, vec![0; 4], 1)?, &marker, path)
+}
+
+fn clear_fail_marker(source: &Source) {
+    let _ = fs::remove_file(fail_path(&source.uri));
 }
 
 fn cache_name(uri: &str) -> String {
@@ -320,31 +387,51 @@ pub fn thumbnail_with_settings(
     let audio = is_audio(path, &mime);
     let video = !audio && mime.starts_with("video/");
     if source.valid(&hit) && !(video && has_film_strip(&hit)) {
+        clear_fail_marker(&source);
         return Ok(Some(hit));
     }
-    if audio && source.valid(&no_cover_path(&source.uri)) {
+    if source.valid(&fail_path(&source.uri)) {
         return Ok(None);
     }
     let size = if large { LARGE } else { NORMAL };
     let out = prepare_output(path, large)?;
     let sandbox = Sandbox::detect();
-    if video && generate_video(sandbox.as_ref(), path, size, &out, &source)? {
-        return Ok(Some(out));
+    let mut outcome = Outcome::Unavailable;
+    if video {
+        outcome = video_attempt(sandbox.as_ref(), path, size, &out, &source)?;
+        if outcome == Outcome::Made {
+            clear_fail_marker(&source);
+            return Ok(Some(out));
+        }
     }
     if mime.starts_with("image/") {
         return generate_image_or_thumbnailer(sandbox.as_ref(), path, &mime, size, &out, &source);
     }
-    if let Some(hit) = installed_thumbnailer(sandbox.as_ref(), path, size, &out, &source)? {
-        return Ok(Some(hit));
+    let tool_outcome = installed_thumbnailer_outcome(sandbox.as_ref(), path, size, &out, &source)?;
+    outcome = outcome.combine(tool_outcome);
+    if outcome == Outcome::Made {
+        clear_fail_marker(&source);
+        return Ok(Some(out));
     }
-    let made = if audio {
-        generate_cover(sandbox.as_ref(), path, size, &out, &source)?
-    } else if mime == "application/pdf" {
-        generate_pdf(sandbox.as_ref(), path, size, &out, &source)?
-    } else {
-        false
-    };
-    Ok(made.then_some(out))
+    if audio {
+        let made = generate_cover(sandbox.as_ref(), path, size, &out, &source)?;
+        if made || outcome == Outcome::Interrupted {
+            clear_fail_marker(&source);
+        }
+        return Ok(made.then_some(out));
+    }
+    if mime == "application/pdf" {
+        let pdf = pdf_attempt(sandbox.as_ref(), path, size, &out, &source)?;
+        outcome = outcome.combine(pdf);
+    }
+    if outcome == Outcome::Made {
+        clear_fail_marker(&source);
+        return Ok(Some(out));
+    }
+    if outcome == Outcome::Rejected {
+        write_fail_marker(&source, path)?;
+    }
+    Ok(None)
 }
 
 pub fn image_limits() -> Limits {
@@ -417,30 +504,57 @@ fn generate_image_or_thumbnailer(
         let error = match worker::decode_image(path, size) {
             Ok(rgba) => {
                 source.write(rgba, out, path)?;
+                clear_fail_marker(source);
                 return Ok(Some(out.to_path_buf()));
             }
             Err(error) => error,
         };
-        if let Some(hit) = installed_thumbnailer(sandbox, path, size, out, source)? {
-            return Ok(Some(hit));
+        let permanent = image_failure_is_permanent(&error);
+        let unsupported = image_failure_is_unsupported(&error);
+        let fallback = installed_thumbnailer_outcome(sandbox, path, size, out, source)?;
+        if fallback == Outcome::Made {
+            clear_fail_marker(source);
+            return Ok(Some(out.to_path_buf()));
+        }
+        if permanent
+            && fallback != Outcome::Interrupted
+            && !(unsupported && fallback == Outcome::Unavailable)
+        {
+            write_fail_marker(source, path)?;
         }
         return Err(error);
     }
-    if let Some(hit) = installed_thumbnailer(sandbox, path, size, out, source)? {
-        return Ok(Some(hit));
+    let fallback = installed_thumbnailer_outcome(sandbox, path, size, out, source)?;
+    if fallback == Outcome::Made {
+        clear_fail_marker(source);
+        return Ok(Some(out.to_path_buf()));
     }
-    Ok(generate_image(path, size, out, source)?.then_some(out.to_path_buf()))
+    let error = match generate_image(path, size, out, source) {
+        Ok(true) => {
+            clear_fail_marker(source);
+            return Ok(Some(out.to_path_buf()));
+        }
+        Ok(false) => return Ok(None),
+        Err(error) => error,
+    };
+    if image_failure_is_permanent(&error)
+        && fallback != Outcome::Unavailable
+        && fallback != Outcome::Interrupted
+    {
+        write_fail_marker(source, path)?;
+    }
+    Err(error)
 }
 
-fn generate_video(
+fn video_attempt(
     sandbox: Option<&Sandbox>,
     path: &Path,
     size: u32,
     out: &Path,
     source: &Source,
-) -> Result<bool> {
+) -> Result<Outcome> {
     let Some(sandbox) = sandbox else {
-        return Ok(false);
+        return Ok(Outcome::Unavailable);
     };
     let input = sandbox_input(path);
     let mut attempts = Vec::new();
@@ -463,6 +577,21 @@ fn generate_video(
         }
     }
     run_generator(sandbox, out, path, attempts, size, source)
+}
+
+#[cfg(test)]
+fn generate_video(
+    sandbox: Option<&Sandbox>,
+    path: &Path,
+    size: u32,
+    out: &Path,
+    source: &Source,
+) -> Result<bool> {
+    let outcome = video_attempt(sandbox, path, size, out, source)?;
+    if outcome == Outcome::Rejected {
+        write_fail_marker(source, path)?;
+    }
+    Ok(outcome == Outcome::Made)
 }
 
 fn ffmpeg_frame_argv(tool: &Path, input: &str, size: u32, seek: Option<&str>) -> Vec<String> {
@@ -512,27 +641,23 @@ fn generate_cover(
     let published = matches!(&ran, Ok(Some(file)) if source.settle(file, out, size, path));
     let _ = fs::remove_dir_all(&work);
     if !published && ran.is_ok() {
-        let marker = no_cover_path(&source.uri);
-        if let Some(parent) = marker.parent() {
-            safe_fs::ensure_real_dir(parent)?;
-        }
-        source.write(Rgba::new(1, 1, vec![0; 4], 1)?, &marker, path)?;
+        write_fail_marker(source, path)?;
     }
     Ok(published)
 }
 
-fn generate_pdf(
+fn pdf_attempt(
     sandbox: Option<&Sandbox>,
     path: &Path,
     size: u32,
     out: &Path,
     source: &Source,
-) -> Result<bool> {
+) -> Result<Outcome> {
     let Some(sandbox) = sandbox else {
-        return Ok(false);
+        return Ok(Outcome::Unavailable);
     };
     let Some(tool) = crate::xdg::which("pdftoppm") else {
-        return Ok(false);
+        return Ok(Outcome::Unavailable);
     };
     let argv = vec![
         tool.to_string_lossy().into_owned(),
@@ -548,6 +673,21 @@ fn generate_pdf(
         SANDBOX_OUTPUT_STEM.into(),
     ];
     run_generator(sandbox, out, path, vec![argv], size, source)
+}
+
+#[cfg(test)]
+fn generate_pdf(
+    sandbox: Option<&Sandbox>,
+    path: &Path,
+    size: u32,
+    out: &Path,
+    source: &Source,
+) -> Result<bool> {
+    let outcome = pdf_attempt(sandbox, path, size, out, source)?;
+    if outcome == Outcome::Rejected {
+        write_fail_marker(source, path)?;
+    }
+    Ok(outcome == Outcome::Made)
 }
 
 fn expand_token(token: &str, input: &str, output: &str, uri: &str, size: u32) -> String {
@@ -622,6 +762,12 @@ impl Sandbox {
         let mut command = sandbox_command(&self.program, argv, input, work);
         let ran = process::run_limited(&mut command, THUMBNAILER_TIMEOUT, TOOL_STDOUT_BYTES)?;
         if !ran.status.success() {
+            if String::from_utf8_lossy(&ran.stderr)
+                .lines()
+                .any(|line| line.starts_with("bwrap:"))
+            {
+                anyhow::bail!("the sandbox could not run the tool");
+            }
             return Ok(None);
         }
         let magic = safe_fs::read_prefix(&produced, PNG_SIGNATURE.len()).unwrap_or_default();
@@ -729,25 +875,36 @@ fn run_generator(
     attempts: Vec<Vec<String>>,
     size: u32,
     source: &Source,
-) -> Result<bool> {
+) -> Result<Outcome> {
     if attempts.is_empty() {
-        return Ok(false);
+        return Ok(Outcome::Unavailable);
     }
     let work = sandbox_work(out)?;
     let mut produced = None;
+    let mut outcome = Outcome::Unavailable;
     for argv in attempts {
         match sandbox.run(&argv, input, &work) {
             Ok(Some(file)) => {
                 produced = Some(file);
                 break;
             }
-            Ok(None) => {}
-            Err(_) => break,
+            Ok(None) => outcome = outcome.combine(Outcome::Rejected),
+            Err(_) => {
+                outcome = outcome.combine(Outcome::Interrupted);
+                break;
+            }
         }
     }
+    let had_output = produced.is_some();
     let published = produced.is_some_and(|file| source.settle(&file, out, size, input));
     let _ = fs::remove_dir_all(&work);
-    Ok(published)
+    if published {
+        Ok(Outcome::Made)
+    } else if had_output {
+        Ok(outcome.combine(Outcome::Interrupted))
+    } else {
+        Ok(outcome)
+    }
 }
 
 fn thumbnailer_exec(text: &str, mime: &str) -> Option<String> {
@@ -778,6 +935,59 @@ fn thumbnailer_exec(text: &str, mime: &str) -> Option<String> {
     exec.filter(|exec| !exec.is_empty())
 }
 
+fn thumbnailer_program(exec: &str) -> Option<String> {
+    let words = xdg::command_words(exec)?;
+    let program = words.first()?;
+    (!program.is_empty() && !program.starts_with('-')).then(|| program.clone())
+}
+
+fn installed_thumbnailer_outcome(
+    sandbox: Option<&Sandbox>,
+    path: &Path,
+    size: u32,
+    out: &Path,
+    source: &Source,
+) -> Result<Outcome> {
+    let Some(sandbox) = sandbox else {
+        return Ok(Outcome::Unavailable);
+    };
+    let mime = crate::xdg::detect_mime(path);
+    let mut outcome = Outcome::Unavailable;
+    for config in thumbnailer_configs().iter() {
+        let Some(exec) = thumbnailer_exec(config, &mime) else {
+            continue;
+        };
+        let Some(program) = thumbnailer_program(&exec) else {
+            continue;
+        };
+        if crate::xdg::which(&program).is_none() {
+            continue;
+        }
+        let work = sandbox_work(out)?;
+        let produced = run_thumbnailer_in(sandbox, &exec, path, size, &work);
+        let current = match &produced {
+            Err(_) => Outcome::Interrupted,
+            Ok(None) => Outcome::Rejected,
+            Ok(Some(file)) => {
+                if source.settle(file, out, size, path) {
+                    Outcome::Made
+                } else if Source::read(path).ok().as_ref() != Some(source) {
+                    Outcome::Interrupted
+                } else {
+                    Outcome::Rejected
+                }
+            }
+        };
+        let _ = fs::remove_dir_all(&work);
+        outcome = outcome.combine(current);
+        if outcome == Outcome::Made {
+            return Ok(Outcome::Made);
+        }
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
 fn installed_thumbnailer(
     sandbox: Option<&Sandbox>,
     path: &Path,
@@ -785,23 +995,8 @@ fn installed_thumbnailer(
     out: &Path,
     source: &Source,
 ) -> Result<Option<PathBuf>> {
-    let Some(sandbox) = sandbox else {
-        return Ok(None);
-    };
-    let mime = crate::xdg::detect_mime(path);
-    for config in thumbnailer_configs().iter() {
-        let Some(exec) = thumbnailer_exec(config, &mime) else {
-            continue;
-        };
-        let work = sandbox_work(out)?;
-        let produced = run_thumbnailer_in(sandbox, &exec, path, size, &work);
-        let published = matches!(&produced, Ok(Some(file)) if source.settle(file, out, size, path));
-        let _ = fs::remove_dir_all(&work);
-        if published {
-            return Ok(Some(out.to_path_buf()));
-        }
-    }
-    Ok(None)
+    let outcome = installed_thumbnailer_outcome(sandbox, path, size, out, source)?;
+    Ok((outcome == Outcome::Made).then(|| out.to_path_buf()))
 }
 
 type Stamps = Vec<(PathBuf, Option<SystemTime>)>;
@@ -1133,7 +1328,7 @@ pub fn clear_cache() -> Result<usize> {
         root.clone(),
         root.join("large"),
         root.join("x-large"),
-        root.join(NO_COVER_DIR),
+        root.join(FAIL_DIR),
     ] {
         if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             continue;
@@ -1731,5 +1926,125 @@ mod tests {
         assert!(!generate_video(Some(&sandbox), &path, NORMAL, &out, &source).unwrap());
         assert!(!out.exists());
         assert_no_leftovers(dir.path());
+    }
+
+    fn marker_for(path: &Path) -> PathBuf {
+        fail_path(&Source::read(path).unwrap().uri)
+    }
+
+    #[test]
+    fn broken_image_failure_is_marked_until_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.png");
+        fs::write(&path, b"\x89PNG\r\n\x1a\nnot-a-valid-png").unwrap();
+        let first = thumbnail_with_settings(&path, false, &Thumbnails::default(), true);
+        assert!(first.is_err());
+        let marker = marker_for(&path);
+        assert!(marker.exists());
+        assert!(Source::read(&path).unwrap().valid(&marker));
+        let second = thumbnail_with_settings(&path, false, &Thumbnails::default(), true).unwrap();
+        assert_eq!(second, None);
+        write_png(&path, 8, 8);
+        assert!(!Source::read(&path).unwrap().valid(&marker));
+        let fixed = thumbnail_with_settings(&path, false, &Thumbnails::default(), true).unwrap();
+        assert!(fixed.is_some());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn broken_pdf_failure_is_marked_until_the_file_changes() {
+        if sandbox().is_none() || crate::xdg::which("pdftoppm").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.pdf");
+        fs::write(&path, b"%PDF-1.4\nnot a real pdf\n").unwrap();
+        let first = thumbnail_with_settings(&path, false, &Thumbnails::default(), true).unwrap();
+        assert_eq!(first, None);
+        let marker = marker_for(&path);
+        assert!(marker.exists());
+        assert!(Source::read(&path).unwrap().valid(&marker));
+        let second = thumbnail_with_settings(&path, false, &Thumbnails::default(), true).unwrap();
+        assert_eq!(second, None);
+        fs::write(&path, minimal_pdf()).unwrap();
+        assert!(!Source::read(&path).unwrap().valid(&marker));
+        let fixed = thumbnail_with_settings(&path, false, &Thumbnails::default(), true).unwrap();
+        assert!(fixed.is_some());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn broken_video_failure_is_marked() {
+        if sandbox().is_none()
+            || (crate::xdg::which("ffmpeg").is_none()
+                && crate::xdg::which("ffmpegthumbnailer").is_none())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.mp4");
+        fs::write(&path, b"definitely not a video").unwrap();
+        let first = thumbnail_with_settings(&path, false, &Thumbnails::default(), true).unwrap();
+        assert_eq!(first, None);
+        let marker = marker_for(&path);
+        assert!(marker.exists());
+        assert!(Source::read(&path).unwrap().valid(&marker));
+        let second = thumbnail_with_settings(&path, false, &Thumbnails::default(), true).unwrap();
+        assert_eq!(second, None);
+    }
+
+    #[test]
+    fn missing_tools_and_unstartable_sandboxes_leave_no_failure_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("page.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nnot a real pdf\n").unwrap();
+        let source = Source::read(&pdf).unwrap();
+        let out = cache_out(dir.path());
+        assert!(!generate_pdf(None, &pdf, NORMAL, &out, &source).unwrap());
+        let missing = Sandbox {
+            program: dir.path().join("no-such-bwrap"),
+        };
+        assert!(!generate_pdf(Some(&missing), &pdf, NORMAL, &out, &source).unwrap());
+        assert!(!fail_path(&source.uri).exists());
+        let clip = dir.path().join("broken.mp4");
+        fs::write(&clip, b"definitely not a video").unwrap();
+        let source = Source::read(&clip).unwrap();
+        assert!(!generate_video(None, &clip, NORMAL, &out, &source).unwrap());
+        assert!(!fail_path(&source.uri).exists());
+    }
+
+    #[test]
+    fn timed_out_tools_leave_no_failure_marker() {
+        if crate::xdg::which("pdftoppm").is_none() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join("slow-bwrap");
+        fs::write(&slow, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o700)).unwrap();
+        let sandbox = Sandbox { program: slow };
+        let pdf = dir.path().join("page.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nnot a real pdf\n").unwrap();
+        let source = Source::read(&pdf).unwrap();
+        let out = cache_out(dir.path());
+        assert!(!generate_pdf(Some(&sandbox), &pdf, NORMAL, &out, &source).unwrap());
+        assert!(!fail_path(&source.uri).exists());
+    }
+
+    #[test]
+    fn unreadable_files_leave_no_failure_marker() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.png");
+        write_png(&path, 8, 8);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = thumbnail_with_settings(&path, false, &Thumbnails::default(), true);
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        assert!(result.is_err());
+        assert!(!fail_path(&file_uri(&path)).exists());
     }
 }
