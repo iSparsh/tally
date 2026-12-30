@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Match the tag to the version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake \
+            libfontconfig1-dev libglib2.0-dev liblzma-dev
+      - name: Install toolchain
+        run: rustup toolchain install
+      - run: cargo build --release --locked -p tally
+      - run: tools/package tarball
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tarball-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  package:
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - { format: deb, arch: x86_64, runner: ubuntu-24.04, image: "ubuntu:24.04" }
+          - { format: deb, arch: aarch64, runner: ubuntu-24.04-arm, image: "ubuntu:24.04" }
+          - { format: rpm, arch: x86_64, runner: ubuntu-24.04, image: "fedora:latest" }
+          - { format: rpm, arch: aarch64, runner: ubuntu-24.04-arm, image: "fedora:latest" }
+          - { format: arch, arch: x86_64, runner: ubuntu-24.04, image: "archlinux:base-devel", tarballs: "tarball-*" }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: ${{ matrix.tarballs || format('tarball-{0}', matrix.arch) }}
+          merge-multiple: true
+          path: dist
+      - name: Package
+        env:
+          FORMAT: ${{ matrix.format }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          case $FORMAT in
+            deb) setup='apt-get update && apt-get install -y --no-install-recommends dpkg-dev libglib2.0-0t64 liblzma5' run='tools/package deb' ;;
+            rpm) setup='dnf install -y rpm-build' run='tools/package rpm' ;;
+            arch) setup='useradd -m builder && cp -a /src /tmp/src && chown -R builder /tmp/src' run='su builder -c "cd /tmp/src && tools/package arch" && cp -a /tmp/src/dist/. dist/' ;;
+          esac
+          docker run --rm -v "$PWD:/src" -w /src "$IMAGE" bash -euc "$setup && $run"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.format }}-${{ matrix.arch }}
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
+            dist/aur
+          include-hidden-files: true
+          if-no-files-found: error
+
+  verify:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { format: deb, image: "ubuntu:24.04" }
+          - { format: deb, image: "ubuntu:26.04" }
+          - { format: deb, image: "debian:13" }
+          - { format: rpm, image: "fedora:latest" }
+          - { format: rpm, image: "opensuse/tumbleweed" }
+          - { format: arch, image: "archlinux:latest" }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ matrix.format }}-x86_64
+          path: dist
+      - name: Install and run
+        env:
+          FORMAT: ${{ matrix.format }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          case $FORMAT in
+            deb) install='apt-get update && apt-get install -y /dist/*.deb' ;;
+            rpm)
+              case $IMAGE in
+                fedora:*) install='dnf install -y /dist/*.rpm' ;;
+                *) install='zypper --non-interactive --no-gpg-checks install /dist/*.rpm' ;;
+              esac ;;
+            arch) install='pacman -Syu --noconfirm && pacman -U --noconfirm /dist/*.pkg.tar.zst' ;;
+          esac
+          docker run --rm -v "$PWD/dist:/dist:ro" "$IMAGE" bash -euc "$install && tally --version"
+
+  release:
+    needs: [build, package, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: artifacts
+      - name: Collect
+        run: |
+          mkdir release
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.rpm' -o -name '*.pkg.tar.zst' \) -exec cp -t release {} +
+          cp artifacts/arch-x86_64/aur/PKGBUILD release/
+          cp artifacts/arch-x86_64/aur/.SRCINFO release/SRCINFO
+          cd release && sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS .
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: release/*
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
+          else
+            tag=v$(basename release/*-linux-x86_64.tar.gz -linux-x86_64.tar.gz | sed 's/^tally-fm-//')
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            test "$(gh release view "$tag" --json isDraft -q .isDraft)" = true
+            gh release upload "$tag" release/* --clobber
+          else
+            gh release create "$tag" release/* --draft --prerelease --target "$GITHUB_SHA" \
+              --title "$tag" --generate-notes
+          fi
