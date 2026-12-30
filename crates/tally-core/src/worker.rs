@@ -4,7 +4,6 @@ use std::io::{Cursor, IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -15,10 +14,11 @@ use crossbeam_channel::Sender;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, ImageReader, RgbaImage};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::{Errno, FdFlags, fcntl_setfd};
+use rustix::io::Errno;
 use rustix::net::{
-    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recvmsg, send, sendmsg, socketpair,
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
+    SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recvmsg, send,
+    sendmsg, socketpair,
 };
 use serde::{Deserialize, Serialize};
 
@@ -244,15 +244,17 @@ pub fn limits() -> Limits {
     }
 }
 
-fn run(job: Job, path: &Path) -> Result<Vec<u8>> {
+fn run<T>(job: Job, path: &Path, parse: impl FnOnce(Vec<u8>) -> Result<T>) -> Result<T> {
     let input = safe_fs::open_regular(path)?;
     match PROGRAM.get() {
-        Some(program) => pool().run(program, job, input),
-        None => job.perform(input, decode_builtin),
+        Some(program) if landlock_available() => {
+            pool().run(program, job, input, job.timeout(), parse)
+        }
+        Some(program) => parse(run_program(program, job, input)?),
+        None => parse(job.perform(input, decode_builtin)?),
     }
 }
 
-#[cfg(test)]
 fn run_program(program: &Path, job: Job, input: File) -> Result<Vec<u8>> {
     let mut command = Command::new(program);
     command.arg(FLAG).arg(serde_json::to_string(&job)?);
@@ -340,72 +342,37 @@ impl WorkerPool {
         }
     }
 
-    fn run(&self, program: &Path, job: Job, input: File) -> Result<Vec<u8>> {
-        self.run_with_timeout(program, job, input, job.timeout())
-    }
-
-    fn run_with_timeout(
+    fn run<T>(
         &self,
         program: &Path,
         job: Job,
         input: File,
         timeout: Duration,
-    ) -> Result<Vec<u8>> {
+        parse: impl FnOnce(Vec<u8>) -> Result<T>,
+    ) -> Result<T> {
         let codecs = input_codecs(&input);
         let mut worker = self
             .checkout(program, codecs)
-            .map_err(|e| anyhow::anyhow!("{STOPPED}: {e}"))?;
-        match worker.perform(job, &input, timeout) {
-            Ok(bytes) => {
-                worker.jobs += 1;
-                if worker.jobs >= MAX_JOBS_PER_WORKER {
-                    retire(worker);
-                } else {
-                    self.checkin(worker);
-                }
-                Ok(bytes)
-            }
-            Err(error) => {
-                retire(worker);
-                Err(error)
+            .map_err(|e| anyhow!("{STOPPED}: {e}"))?;
+        let result = parse(worker.perform(job, &input, timeout)?)?;
+        worker.jobs += 1;
+        if worker.jobs < MAX_JOBS_PER_WORKER {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < MAX_IDLE_WORKERS {
+                idle.push(worker);
             }
         }
+        Ok(result)
     }
 
     fn checkout(&self, program: &Path, codecs: Codecs) -> Result<Worker> {
-        loop {
-            let next = {
-                let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-                let position = idle.iter().position(|worker| worker.codecs == codecs);
-                position.map(|position| idle.swap_remove(position))
-            };
-            let Some(mut worker) = next else {
-                return self.spawner.spawn(program, codecs);
-            };
-            match worker.child.try_wait() {
-                Ok(None) => return Ok(worker),
-                Ok(Some(_)) | Err(_) => retire(worker),
-            }
-        }
-    }
-
-    fn checkin(&self, worker: Worker) {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.len() < MAX_IDLE_WORKERS {
-            idle.push(worker);
-        } else {
-            drop(idle);
-            retire(worker);
+        idle.retain_mut(|worker| matches!(worker.child.try_wait(), Ok(None)));
+        if let Some(index) = idle.iter().position(|worker| worker.codecs == codecs) {
+            return Ok(idle.swap_remove(index));
         }
-    }
-}
-
-impl Drop for WorkerPool {
-    fn drop(&mut self) {
-        let workers = std::mem::take(self.idle.get_mut().unwrap_or_else(|e| e.into_inner()));
-        for worker in workers {
-            retire(worker);
-        }
+        drop(idle);
+        self.spawner.spawn(program, codecs)
     }
 }
 
@@ -423,12 +390,13 @@ impl Worker {
     }
 }
 
-fn retire(mut worker: Worker) {
-    if matches!(worker.child.try_wait(), Ok(Some(_))) {
-        return;
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            process::kill_group(&mut self.child);
+            let _ = self.child.wait();
+        }
     }
-    process::kill_group(&mut worker.child);
-    let _ = worker.child.wait();
 }
 
 fn spawn_worker(program: &Path, codecs: Codecs) -> Result<Worker> {
@@ -438,29 +406,17 @@ fn spawn_worker(program: &Path, codecs: Codecs) -> Result<Worker> {
         SocketFlags::CLOEXEC,
         None,
     )?;
-    let fd = inherited.as_raw_fd();
     let mut command = Command::new(program);
+    process::harden(&mut command, &limits());
     command
         .arg(POOL_FLAG)
-        .arg(fd.to_string())
         .arg(codecs.arg())
-        .stdin(Stdio::null())
+        .stdin(Stdio::from(inherited))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    process::harden(&mut command, &limits());
-    #[cfg_attr(not(test), expect(unsafe_code))]
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
     let child = command
         .spawn()
         .context("the preview helper could not start")?;
-    drop(inherited);
     Ok(Worker {
         child,
         socket: File::from(parent),
@@ -484,14 +440,19 @@ fn send_request(socket: &File, job: Job, input: &File) -> std::io::Result<()> {
     }
     let iov = [IoSlice::new(&frame)];
     let sent = loop {
-        match sendmsg(socket, &iov, &mut control, SendFlags::NOSIGNAL) {
+        match sendmsg(
+            socket,
+            &iov,
+            &mut control,
+            SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
+        ) {
             Ok(sent) => break sent,
             Err(Errno::INTR) => continue,
             Err(error) => return Err(error.into()),
         }
     };
-    if sent < frame.len() {
-        write_socket(socket, &frame[sent..])?;
+    if sent != frame.len() {
+        return Err(std::io::Error::other("the request was incomplete"));
     }
     Ok(())
 }
@@ -590,78 +551,63 @@ fn read_exact_deadline(socket: &File, bytes: &mut [u8], deadline: Instant) -> Re
     Ok(())
 }
 
-fn read_exact_blocking(socket: &File, bytes: &mut [u8]) -> Result<()> {
-    let mut offset = 0;
-    let mut reader = socket;
-    while offset < bytes.len() {
-        match reader.read(&mut bytes[offset..]) {
-            Ok(0) => bail!("the connection closed"),
-            Ok(read) => offset += read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-fn read_request(socket: &File) -> Result<Option<(Job, File)>> {
-    let mut buf = [0u8; REQUEST_MAX_BYTES];
+fn read_request(mut socket: &File) -> Result<Option<(Job, File)>> {
+    let mut header = [0u8; REQUEST_HEADER_BYTES];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
-    let mut iov = [IoSliceMut::new(&mut buf)];
+    let mut iov = [IoSliceMut::new(&mut header)];
     let first = loop {
         match recvmsg(socket, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC) {
-            Ok(result) => break result.bytes,
+            Ok(result) => break result,
             Err(Errno::INTR) => continue,
             Err(error) => return Err(error.into()),
         }
     };
-    if first == 0 {
+    if first.flags.contains(ReturnFlags::CTRUNC) {
+        bail!("the request had too many inputs");
+    }
+    if first.bytes == 0 {
         return Ok(None);
     }
     let mut input = None;
     for message in control.drain() {
         if let RecvAncillaryMessage::ScmRights(fds) = message {
             for fd in fds {
-                if input.is_none() {
-                    input = Some(fd);
+                if input.replace(fd).is_some() {
+                    bail!("the request had too many inputs");
                 }
             }
         }
     }
     let input = input.context("the request had no input")?;
-    let mut header = [0u8; REQUEST_HEADER_BYTES];
-    if first >= REQUEST_HEADER_BYTES {
-        header.copy_from_slice(&buf[..REQUEST_HEADER_BYTES]);
-    } else {
-        header[..first].copy_from_slice(&buf[..first]);
-        read_exact_blocking(socket, &mut header[first..])?;
-    }
+    socket.read_exact(&mut header[first.bytes..])?;
     let size = u32::from_le_bytes(header) as usize;
     if size > REQUEST_MAX_BYTES - REQUEST_HEADER_BYTES {
         bail!("the request was too large");
     }
     let mut payload = vec![0u8; size];
-    let already = first.saturating_sub(REQUEST_HEADER_BYTES);
-    let take = already.min(size);
-    payload[..take].copy_from_slice(&buf[REQUEST_HEADER_BYTES..REQUEST_HEADER_BYTES + take]);
-    if take < size {
-        read_exact_blocking(socket, &mut payload[take..])?;
-    }
+    socket.read_exact(&mut payload)?;
     let job: Job = serde_json::from_slice(&payload)?;
     Ok(Some((job, File::from(input))))
 }
 
 pub fn decode_image(path: &Path, max_px: u32) -> Result<Rgba> {
-    Rgba::decode(run(Job::Image(max_px), path)?, max_px)
+    run(Job::Image(max_px), path, |bytes| {
+        Rgba::decode(bytes, max_px)
+    })
 }
 
 pub fn decode_animation(path: &Path, max_px: u32) -> Result<Rgba> {
-    Rgba::decode(run(Job::Animation(max_px), path)?, max_px)
+    run(Job::Animation(max_px), path, |bytes| {
+        Rgba::decode(bytes, max_px)
+    })
 }
 
 pub fn image_size(path: &Path) -> Result<(u32, u32)> {
-    let bytes = run(Job::Size, path)?;
+    run(Job::Size, path, parse_size)
+}
+
+fn parse_size(bytes: Vec<u8>) -> Result<(u32, u32)> {
     let size = <[u8; HEADER_BYTES]>::try_from(bytes.as_slice()).context("reading the size")?;
     let width = u32::from_le_bytes(size[0..4].try_into()?);
     let height = u32::from_le_bytes(size[4..8].try_into()?);
@@ -669,12 +615,13 @@ pub fn image_size(path: &Path) -> Result<(u32, u32)> {
 }
 
 pub fn archive_members(path: &Path, format: ArchiveFormat) -> Result<Vec<Member>> {
-    let bytes = run(Job::List(format), path)?;
-    let members: Vec<Member> = serde_json::from_slice(&bytes).context("reading the listing")?;
-    if members.len() as u64 > archive::MAX_ENTRIES {
-        bail!("the archive has too many files to list");
-    }
-    Ok(members)
+    run(Job::List(format), path, |bytes| {
+        let members: Vec<Member> = serde_json::from_slice(&bytes).context("reading the listing")?;
+        if members.len() as u64 > archive::MAX_ENTRIES {
+            bail!("the archive has too many files to list");
+        }
+        Ok(members)
+    })
 }
 
 fn read_capped(input: File) -> Result<Vec<u8>> {
@@ -894,16 +841,26 @@ struct RulesetAttr {
 }
 
 #[cfg_attr(not(test), expect(unsafe_code))]
-pub fn lockdown() -> Result<bool> {
-    rustix::thread::set_no_new_privs(true)?;
-    let abi = unsafe {
+fn landlock_abi() -> libc::c_long {
+    unsafe {
         libc::syscall(
             SYS_CREATE_RULESET,
             std::ptr::null::<RulesetAttr>(),
             0usize,
             CREATE_RULESET_VERSION,
         )
-    };
+    }
+}
+
+pub fn landlock_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| landlock_abi() >= 1)
+}
+
+#[cfg_attr(not(test), expect(unsafe_code))]
+pub fn lockdown() -> Result<bool> {
+    rustix::thread::set_no_new_privs(true)?;
+    let abi = landlock_abi();
     if abi < 1 {
         return Ok(false);
     }
@@ -958,22 +915,17 @@ pub fn serve(args: &[String], decode: Decoder) -> i32 {
     }
 }
 
-#[cfg_attr(not(test), expect(unsafe_code))]
 pub fn serve_pool(args: &[String], decode: Decoder) -> i32 {
     let outcome = (|| -> Result<()> {
-        let raw: i32 = args
-            .first()
-            .context("no worker socket was given")?
-            .parse()
-            .context("the worker socket was invalid")?;
         let codecs = args
-            .get(1)
+            .first()
             .and_then(|arg| Codecs::parse(arg))
             .context("the worker codecs were invalid")?;
-        let socket = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
-        fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
+        let socket = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
         load_codecs_profile(codecs);
-        lockdown()?;
+        if !lockdown()? {
+            bail!("Landlock is unavailable");
+        }
         serve_jobs(&socket, decode)
     })();
     match outcome {
@@ -1166,17 +1118,64 @@ mod tests {
     fn fake_pool_helper(dir: &Path, script: &str) -> PathBuf {
         let helper = dir.join("helper");
         let marker = dir.join("first");
-        let reply = "printf '\\000\\000\\000\\000\\010\\000\\000\\000\\002\\000\\000\\000\\002\\000\\000\\000' >&$2";
+        let reply = "printf '\\000\\000\\000\\000\\010\\000\\000\\000\\002\\000\\000\\000\\002\\000\\000\\000' >&0";
         write_exec(
             &helper,
             &format!(
-                "#!/bin/sh\nMARKER='{}'\n{}\n{}\nsleep 1\n",
+                "#!/bin/sh\nMARKER='{}'\n{}\n{}\nexec sleep 10\n",
                 marker.display(),
                 script,
                 reply
             ),
         );
         helper
+    }
+
+    #[test]
+    fn invalid_worker_replies_discard_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = WorkerPool::new();
+        let image = png(dir.path(), 4, 4);
+        for reply in [
+            r"printf '\000\000\000\000\001\000\000\000x' >&0",
+            r"printf '\000\000\000\000\011\000\000\000' >&0",
+            r"printf '\002\000\000\000\000\000\000\000' >&0",
+        ] {
+            let helper = fake_pool_helper(dir.path(), reply);
+            let input = File::open(&image).unwrap();
+            assert!(
+                pool.run(&helper, Job::Size, input, SIZE_TIMEOUT, parse_size)
+                    .is_err()
+            );
+            assert!(pool.idle.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn codec_profiles_use_separate_workers_and_drop_reaps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = fake_pool_helper(dir.path(), r#": > "$MARKER-$2""#);
+        let pool = WorkerPool::new();
+        let mut pids = Vec::new();
+        for (brand, profile) in [("png ", "none"), ("avif", "avif"), ("heic", "heif")] {
+            let path = dir.path().join(profile);
+            std::fs::write(&path, format!("....ftyp{brand}")).unwrap();
+            let input = File::open(path).unwrap();
+            assert_eq!(
+                pool.run(&helper, Job::Size, input, SIZE_TIMEOUT, parse_size)
+                    .unwrap(),
+                (2, 2)
+            );
+            let idle = pool.idle.lock().unwrap();
+            let worker = idle.last().unwrap();
+            let pid = worker.child.id();
+            assert!(dir.path().join(format!("first-{profile}")).exists());
+            pids.push(pid);
+        }
+        drop(pool);
+        for pid in pids {
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        }
     }
 
     #[test]
@@ -1192,18 +1191,22 @@ mod tests {
                 &helper,
                 Job::Size,
                 File::open(png(dir.path(), 4, 4)).unwrap(),
+                SIZE_TIMEOUT,
+                parse_size,
             )
             .unwrap_err();
         assert_eq!(first.to_string(), STOPPED);
         assert!(pool.idle.lock().unwrap().is_empty());
-        let bytes = pool
+        let size = pool
             .run(
                 &helper,
                 Job::Size,
                 File::open(png(dir.path(), 4, 4)).unwrap(),
+                SIZE_TIMEOUT,
+                parse_size,
             )
             .unwrap();
-        assert_eq!(bytes, [2, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(size, (2, 2));
         assert_eq!(pool.idle.lock().unwrap().len(), 1);
     }
 
@@ -1212,29 +1215,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let helper = fake_pool_helper(
             dir.path(),
-            "if [ ! -e \"$MARKER\" ]; then : > \"$MARKER\"; sleep 10; fi",
+            "if [ ! -e \"$MARKER\" ]; then : > \"$MARKER\"; exec sleep 10; fi",
         );
         let pool = WorkerPool::new();
         let error = pool
-            .run_with_timeout(
+            .run(
                 &helper,
                 Job::Size,
                 File::open(png(dir.path(), 4, 4)).unwrap(),
                 Duration::from_millis(200),
+                parse_size,
             )
             .unwrap_err();
         assert!(error.to_string().contains("took too long"), "{error}");
         assert!(dir.path().join("first").exists());
         assert!(pool.idle.lock().unwrap().is_empty());
-        let bytes = pool
-            .run_with_timeout(
+        let size = pool
+            .run(
                 &helper,
                 Job::Size,
                 File::open(png(dir.path(), 4, 4)).unwrap(),
                 Duration::from_secs(5),
+                parse_size,
             )
             .unwrap();
-        assert_eq!(bytes, [2, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(size, (2, 2));
         assert_eq!(pool.idle.lock().unwrap().len(), 1);
     }
 

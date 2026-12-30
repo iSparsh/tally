@@ -300,6 +300,7 @@ fn corrupt_pictures_do_not_poison_the_worker_pool() {
     std::fs::write(&garbage, b"not an image").unwrap();
     for bad in [&truncated, &garbage] {
         assert!(worker::decode_image(bad, 64).is_err());
+        assert!(children().is_empty());
         assert_eq!(worker::image_size(&good).unwrap(), (16, 16));
         let rgba = worker::decode_image(&good, 8).unwrap();
         assert_eq!((rgba.width, rgba.height), (8, 8));
@@ -316,6 +317,10 @@ fn killed_workers_are_replaced_without_poisoning_the_pool() {
     let good = png(dir.path(), 24, 24);
     assert_eq!(worker::image_size(&good).unwrap(), (24, 24));
     let before = children();
+    if !worker::landlock_available() {
+        assert!(before.is_empty(), "{before:?}");
+        return;
+    }
     assert_eq!(before.len(), 1, "{before:?}");
     kill_children();
     assert!(children().iter().all(|(_, state)| *state == 'Z'));
@@ -336,10 +341,26 @@ fn workers_recycle_after_the_job_limit_without_zombies() {
     let good = png(dir.path(), 16, 16);
     assert_eq!(worker::image_size(&good).unwrap(), (16, 16));
     let first = children();
+    if !worker::landlock_available() {
+        assert!(first.is_empty(), "{first:?}");
+        assert_eq!(worker::image_size(&good).unwrap(), (16, 16));
+        assert!(children().is_empty());
+        return;
+    }
     assert_eq!(first.len(), 1, "{first:?}");
-    for _ in 1..worker::MAX_JOBS_PER_WORKER {
+    let fd_counts = || {
+        [std::process::id() as i32, first[0].0].map(|pid| {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .unwrap()
+                .count()
+        })
+    };
+    let initial = fd_counts();
+    for _ in 1..worker::MAX_JOBS_PER_WORKER - 1 {
         assert_eq!(worker::image_size(&good).unwrap(), (16, 16));
     }
+    assert_eq!(fd_counts(), initial);
+    assert_eq!(worker::image_size(&good).unwrap(), (16, 16));
     let after_limit = children();
     assert!(after_limit.is_empty(), "{after_limit:?}");
     assert_no_zombies();
