@@ -17,6 +17,7 @@ use crate::services::PortalRequest;
 
 static ANSWERING: Mutex<Option<MainLoop>> = Mutex::new(None);
 static ANSWERER: Mutex<()> = Mutex::new(());
+pub const HOST_FLAG: &str = "--file-dialogs";
 const CLOSE_POLL: Duration = Duration::from_millis(500);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_RETRY_INITIAL: Duration = Duration::from_millis(2);
@@ -413,6 +414,7 @@ fn connect_or_launch() -> Result<UnixStream> {
     }
     let exe = std::env::current_exe().context("locating Tally")?;
     let mut command = std::process::Command::new(exe);
+    command.arg(HOST_FLAG);
     tally_core::process::spawn_detached(&mut command).context("starting Tally")?;
     connect_with_retry(CONNECT_TIMEOUT, tally_core::ipc::connect)
 }

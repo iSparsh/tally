@@ -190,7 +190,7 @@ fn dispatch(request: Request, services: &Services) -> Response {
             };
             match def {
                 Ok(def) => {
-                    if services.registry.ids().is_empty() {
+                    if !services.answers_commands() {
                         return Response::err(id, "Tally has no window");
                     }
                     let (tx, rx) = crossbeam_channel::bounded(1);
@@ -222,7 +222,7 @@ fn dispatch(request: Request, services: &Services) -> Response {
                     Ok(request) => request,
                     Err(e) => return Response::err(id, format!("invalid chooser request: {e}")),
                 };
-            if services.registry.ids().is_empty() {
+            if !services.answers_commands() {
                 return Response::err(id, "Tally has no window".to_string());
             }
             let (tx, rx) = crossbeam_channel::bounded(1);
@@ -243,7 +243,7 @@ fn dispatch(request: Request, services: &Services) -> Response {
                 if !services.registry.contains(target) {
                     return Response::err(id, "no such window");
                 }
-            } else if services.registry.ids().is_empty() {
+            } else if !services.answers_commands() {
                 return Response::err(id, "Tally has no window");
             }
             services.push_command(AppCommand::Focus { window });
@@ -263,7 +263,8 @@ fn dispatch(request: Request, services: &Services) -> Response {
             {
                 return Response::err(id, "no such window");
             }
-            if services.registry.ids().is_empty() {
+            let opens = matches!(action.as_str(), "navigate" | "open-location");
+            if services.registry.ids().is_empty() && !(opens && services.answers_commands()) {
                 return Response::err(id, "Tally has no window");
             }
             let window = requested.or_else(|| services.registry.focused());
