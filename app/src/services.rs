@@ -3152,38 +3152,64 @@ fn available_parallelism() -> usize {
 }
 
 fn folder_size(path: &Path, limit: u64, cancel: &AtomicBool) -> Measured {
-    let mut partial = false;
-    let mut total = 0u64;
-    let mut items = 0u64;
-    for entry in walkdir::WalkDir::new(path).follow_links(false) {
-        if cancel.load(Ordering::Acquire) {
-            return Measured::default();
-        }
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) if error.path() == Some(path) => return Measured::default(),
-            Err(_) => {
-                partial = true;
-                continue;
+    let total = AtomicU64::new(0);
+    let items = AtomicU64::new(0);
+    let partial = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(false);
+    let root_error = AtomicBool::new(false);
+    let mut builder = ignore::WalkBuilder::new(path);
+    builder
+        .hidden(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
+        .parents(false)
+        .follow_links(false);
+    builder.build_parallel().run(|| {
+        Box::new(|result| {
+            if cancel.load(Ordering::Acquire) {
+                cancelled.store(true, Ordering::Release);
+                return ignore::WalkState::Quit;
             }
-        };
-        if entry.path() == path {
-            continue;
-        }
-        items += 1;
-        if let Ok(meta) = entry.metadata()
-            && meta.is_file()
-        {
-            total += meta.len();
-        }
-        if limit > 0 && items >= limit {
-            partial = true;
-            break;
-        }
+            let entry = match result {
+                Ok(entry) => entry,
+                Err(error) => {
+                    if error.depth() == Some(0) {
+                        root_error.store(true, Ordering::Release);
+                        return ignore::WalkState::Quit;
+                    }
+                    partial.store(true, Ordering::Release);
+                    return ignore::WalkState::Continue;
+                }
+            };
+            if entry.depth() == 0 {
+                return ignore::WalkState::Continue;
+            }
+            let slot = items.fetch_add(1, Ordering::Relaxed) + 1;
+            if limit > 0 && slot > limit {
+                return ignore::WalkState::Quit;
+            }
+            if let Ok(meta) = entry.path().symlink_metadata()
+                && meta.is_file()
+            {
+                total.fetch_add(meta.len(), Ordering::Relaxed);
+            }
+            if limit > 0 && slot == limit {
+                partial.store(true, Ordering::Release);
+                return ignore::WalkState::Quit;
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    if cancelled.load(Ordering::Acquire) || root_error.load(Ordering::Acquire) {
+        return Measured::default();
     }
+    let count = items.load(Ordering::Acquire);
+    let count = if limit > 0 { count.min(limit) } else { count };
     Measured {
-        partial,
-        ..Measured::whole(total, items)
+        partial: partial.load(Ordering::Acquire),
+        ..Measured::whole(total.load(Ordering::Acquire), count)
     }
 }
 
@@ -4089,5 +4115,41 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn folder_size_matches_counts_bytes_links_hidden_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        std::fs::create_dir_all(root.join("nested/deep")).unwrap();
+        std::fs::write(root.join("one.txt"), [b'a'; 10]).unwrap();
+        std::fs::write(root.join(".hidden"), [b'h'; 4]).unwrap();
+        std::fs::write(root.join("nested/two"), [b'b'; 7]).unwrap();
+        std::fs::write(root.join("nested/deep/three"), [b'c'; 3]).unwrap();
+        std::os::unix::fs::symlink(root.join("one.txt"), root.join("file-link")).unwrap();
+        std::os::unix::fs::symlink(root.join("nested"), root.join("dir-link")).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        assert_eq!(folder_size(&root, 0, &cancel), Measured::whole(24, 8));
+        assert_eq!(folder_size(&root, 9, &cancel), Measured::whole(24, 8));
+        let at_limit = folder_size(&root, 8, &cancel);
+        assert_eq!(at_limit.items, Some(8));
+        assert_eq!(at_limit.size, Some(24));
+        assert!(at_limit.partial);
+        let below_limit = folder_size(&root, 3, &cancel);
+        assert_eq!(below_limit.items, Some(3));
+        assert!(below_limit.size.unwrap() <= 24);
+        assert!(below_limit.partial);
+
+        cancel.store(true, Ordering::Release);
+        assert_eq!(folder_size(&root, 0, &cancel), Measured::default());
+        let fresh = AtomicBool::new(false);
+        assert_eq!(
+            folder_size(&root.join("missing"), 0, &fresh),
+            Measured::default()
+        );
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert_eq!(folder_size(&empty, 0, &fresh), Measured::whole(0, 0));
     }
 }

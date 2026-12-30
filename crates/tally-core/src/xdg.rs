@@ -524,9 +524,10 @@ pub fn default_app(mime: &str) -> Option<String> {
 fn guess_filename_mime(path: &Path) -> Option<String> {
     let (mime, uncertain) = gio::content_type_guess(Some(path), None);
     let settled = !uncertain
-        || SETTLED_MIMES
-            .iter()
-            .any(|known| gio::content_type_is_a(&mime, known));
+        || (mime != "application/octet-stream"
+            && SETTLED_MIMES
+                .iter()
+                .any(|known| gio::content_type_is_a(&mime, known)));
     settled.then(|| mime.to_string())
 }
 
