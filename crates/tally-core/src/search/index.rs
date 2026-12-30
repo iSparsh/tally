@@ -275,15 +275,22 @@ impl Index {
         &siblings.scratch.raw
     }
 
-    fn reconstruct(&self, row: usize, scratch: &mut Scratch) {
-        let entry = self.rows[row];
-        self.blocks
-            .ancestors(entry.parent(), &mut scratch.ancestors);
+    pub(crate) fn directory_path_into<'a>(&self, dir: u32, scratch: &'a mut Scratch) -> &'a [u8] {
         scratch.raw.clear();
+        if dir == EMPTY {
+            return &scratch.raw;
+        }
+        self.blocks.ancestors(dir, &mut scratch.ancestors);
         for &name in scratch.ancestors.iter().rev() {
             scratch.raw.extend_from_slice(self.names.get(name));
             scratch.raw.push(b'/');
         }
+        &scratch.raw
+    }
+
+    fn reconstruct(&self, row: usize, scratch: &mut Scratch) {
+        let entry = self.rows[row];
+        self.directory_path_into(entry.parent(), scratch);
         scratch.raw.extend_from_slice(self.names.get(entry.name));
     }
 
@@ -648,18 +655,104 @@ impl Index {
         if !self.needs_reclaim() {
             return;
         }
-        let mut next = Index::new();
-        for row in 0..self.rows.len() {
-            if !next.push_path_flags(&self.raw(row), self.row_flags(row)) {
-                self.mark_partial(next.partial.unwrap_or("allocation"));
-                return;
+        match self.compact() {
+            Ok(mut next) => {
+                next.carry_stamps(self);
+                next.finish();
+                next.partial = self.partial;
+                next.epoch = self.epoch.wrapping_add(1);
+                *self = next;
+            }
+            Err(reason) => self.mark_partial(reason),
+        }
+    }
+
+    fn compact(&self) -> Result<Index, Refusal> {
+        let old_blocks = self.blocks.len();
+        let old_names = self.names.len();
+        let mut live_blocks = Vec::new();
+        live_blocks
+            .try_reserve_exact(old_blocks)
+            .map_err(|_| "allocation")?;
+        live_blocks.resize(old_blocks, 0u8);
+        for row in &self.rows {
+            let mut parent = row.parent();
+            while parent != EMPTY && live_blocks[parent as usize] == 0 {
+                live_blocks[parent as usize] = 1;
+                parent = self
+                    .blocks
+                    .identity(parent)
+                    .map_or(EMPTY, |(above, _)| above);
             }
         }
-        next.carry_stamps(self);
-        next.finish();
-        next.partial = self.partial;
-        next.epoch = self.epoch.wrapping_add(1);
-        *self = next;
+        let mut block_map = Vec::new();
+        block_map
+            .try_reserve_exact(old_blocks)
+            .map_err(|_| "allocation")?;
+        block_map.resize(old_blocks, EMPTY);
+        let mut block_count = 0u32;
+        for (old, live) in live_blocks.iter().enumerate() {
+            if *live == 0 {
+                continue;
+            }
+            if block_count == EMPTY {
+                return Err("capacity");
+            }
+            block_map[old] = block_count;
+            block_count += 1;
+        }
+        let mut live_names = Vec::new();
+        live_names
+            .try_reserve_exact(old_names)
+            .map_err(|_| "allocation")?;
+        live_names.resize(old_names, 0u8);
+        for row in &self.rows {
+            live_names[row.name as usize] = 1;
+        }
+        for (old, live) in live_blocks.iter().enumerate() {
+            if *live == 0 {
+                continue;
+            }
+            let (_, name) = self.blocks.identity(old as u32).ok_or("capacity")?;
+            live_names[name as usize] = 1;
+        }
+        let mut name_map = Vec::new();
+        name_map
+            .try_reserve_exact(old_names)
+            .map_err(|_| "allocation")?;
+        name_map.resize(old_names, EMPTY);
+        let mut name_count = 0u32;
+        for (old, live) in live_names.iter().enumerate() {
+            if *live == 0 {
+                continue;
+            }
+            if name_count == EMPTY {
+                return Err("capacity");
+            }
+            name_map[old] = name_count;
+            name_count += 1;
+        }
+        let names = self.names.compact(&name_map, name_count as usize)?;
+        let mut blocks = self
+            .blocks
+            .compact(block_count as usize, &block_map, &name_map)?;
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(self.rows.len())
+            .map_err(|_| "allocation")?;
+        for row in &self.rows {
+            let parent = row.parent();
+            let parent = if parent == EMPTY {
+                EMPTY
+            } else {
+                block_map[parent as usize]
+            };
+            rows.push(Row::new(name_map[row.name as usize], parent, row.flags())?);
+        }
+        for (id, row) in rows.iter().enumerate() {
+            let id = u32::try_from(id).map_err(|_| "capacity")?;
+            blocks.add_row(row.parent(), id)?;
+        }
+        Ok(Index::from_parts(names, blocks, rows))
     }
 
     fn directory_rows(&self) -> impl Iterator<Item = (usize, Option<u32>)> + '_ {
@@ -1043,4 +1136,121 @@ fn allowed_entry(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::session::SearchSession;
+    use super::super::snapshot::{load_snapshot, save_snapshot};
+    use super::*;
+
+    fn sample_paths() -> Vec<(Vec<u8>, RowFlags)> {
+        let mut paths = Vec::new();
+        let live: &[(&[u8], bool, bool)] = &[
+            (b"root.txt", false, false),
+            (b"a", true, false),
+            (b"a/one.txt", false, false),
+            (b"a/two.rs", false, true),
+            (b"a/b", true, false),
+            (b"a/b/file.rs", false, false),
+            (b"a/b/test_file.txt", false, false),
+            (b"a/b/caf\xc3\xa9.md", false, false),
+            (b"caf\xc3\xa9", true, false),
+            (b"caf\xc3\xa9/dup.rs", false, true),
+            (b"caf\xc3\xa9/sub/deep.txt", false, false),
+            (b"src", true, false),
+            (b"src/core", true, false),
+            (b"src/core/main.rs", false, false),
+            (b"src/lib/mod.rs", false, false),
+            (b"src/lib/other.rs", false, true),
+            (b"test/deep/file.md", false, false),
+            (b"bad/\xff/leaf.rs", false, false),
+            (b"bad/\xff/test.rs", false, false),
+        ];
+        for &(path, is_dir, hidden) in live {
+            paths.push((path.to_vec(), RowFlags::new(is_dir, hidden, false)));
+        }
+        paths
+    }
+
+    #[test]
+    fn reclaim_matches_pre_compaction_paths_and_queries() {
+        let mut index = Index::new();
+        let paths = sample_paths();
+        for &(ref path, flags) in &paths {
+            assert!(index.push_path_flags(path, flags));
+        }
+        for i in 0..64 {
+            let dead = format!("dead/d{i}/gone_{i}.bin");
+            assert!(index.push_path(dead.as_bytes(), false));
+        }
+        index.finish();
+        let dead_start = paths.len();
+        while index.len() > dead_start {
+            index.remove_row(index.len() - 1).unwrap();
+        }
+        let mut row = index.len();
+        while row > 0 {
+            row -= 1;
+            if row % 7 == 0 && !index.is_dir(row) {
+                index.remove_row(row).unwrap();
+            }
+        }
+        index.finish();
+        index.retired_bytes = RECLAIM_MIN_BYTES.max(index.bytes(false) / RECLAIM_DIVISOR);
+        assert!(index.needs_reclaim());
+        let old_names = index.names.len();
+        let old_blocks = index.blocks.len();
+        let old_bytes = index.bytes(false);
+        let pre_rows: Vec<_> = (0..index.len())
+            .map(|row| (index.raw(row), index.row_flags(row), index.path_len(row)))
+            .collect();
+        let root = Path::new("/root/tally");
+        let temp = tempfile::tempdir().unwrap();
+        let snapshot = temp.path().join("pre.bin");
+        save_snapshot(&snapshot, root, false, 7, &index).unwrap();
+        let pre_index = load_snapshot(&snapshot, root, false, 7).unwrap();
+        index.reclaim();
+        assert_eq!(index.len(), pre_rows.len());
+        for (row, (raw, flags, len)) in pre_rows.iter().enumerate() {
+            assert_eq!(index.raw(row), *raw);
+            assert_eq!(index.row_flags(row).0, flags.0);
+            assert_eq!(index.path_len(row), *len);
+        }
+        assert!(index.names.len() < old_names);
+        assert!(index.blocks.len() < old_blocks);
+        assert!(index.bytes(false) < old_bytes);
+        assert_eq!(index.retired_bytes, 0);
+        let queries = [
+            "file",
+            "test",
+            "dir:",
+            "!test",
+            "!a/b",
+            "ext:rs",
+            "café",
+            "café/sub",
+            "file: !test !rs",
+            "no-such-file",
+        ];
+        let mut pre_session = SearchSession::from_index(root.to_path_buf(), false, pre_index);
+        let mut post_session = SearchSession::from_index(root.to_path_buf(), false, index);
+        for query in queries {
+            let before = pre_session.query(query, 1000, root, None);
+            let after = post_session.query(query, 1000, root, None);
+            assert_eq!(after.total, before.total, "query={query}");
+            assert_eq!(after.indexed, before.indexed, "query={query}");
+            let before: Vec<_> = before
+                .hits
+                .into_iter()
+                .map(|hit| (hit.rel_path, hit.is_dir, hit.rule_hidden, hit.score))
+                .collect();
+            let after: Vec<_> = after
+                .hits
+                .into_iter()
+                .map(|hit| (hit.rel_path, hit.is_dir, hit.rule_hidden, hit.score))
+                .collect();
+            assert_eq!(after, before, "query={query}");
+        }
+    }
 }

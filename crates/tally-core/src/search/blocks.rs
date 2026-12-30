@@ -139,6 +139,60 @@ impl Blocks {
         Ok(id)
     }
 
+    pub(crate) fn compact(
+        &self,
+        count: usize,
+        block_map: &[u32],
+        name_map: &[u32],
+    ) -> Result<Self, Refusal> {
+        let mut dirs = Vec::new();
+        dirs.try_reserve_exact(count).map_err(|_| "allocation")?;
+        let mut bits = Vec::new();
+        bits.try_reserve_exact(count).map_err(|_| "allocation")?;
+        for (old, dir) in self.dirs.iter().enumerate() {
+            if block_map[old] == EMPTY {
+                continue;
+            }
+            let parent = if dir.parent == EMPTY {
+                EMPTY
+            } else {
+                block_map[dir.parent as usize]
+            };
+            dirs.push(Directory {
+                name: name_map[dir.name as usize],
+                parent,
+                text_len: dir.text_len,
+                start: 0,
+                end: 0,
+                child: EMPTY,
+                sibling: EMPTY,
+            });
+            bits.push(self.bits[old]);
+        }
+        let mut root_child = EMPTY;
+        for id in 0..dirs.len() {
+            let id = id as u32;
+            let parent = dirs[id as usize].parent;
+            if parent == EMPTY {
+                dirs[id as usize].sibling = root_child;
+                root_child = id;
+            } else {
+                let sibling = dirs[parent as usize].child;
+                dirs[id as usize].sibling = sibling;
+                dirs[parent as usize].child = id;
+            }
+        }
+        Ok(Self {
+            dirs,
+            bits,
+            lookup: Vec::new(),
+            hash: Seeded::default(),
+            root: (0, 0),
+            extra: HashMap::default(),
+            child: root_child,
+        })
+    }
+
     pub(crate) fn finish(&mut self) {
         self.lookup = Vec::new();
         self.dirs.shrink_to_fit();

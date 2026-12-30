@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use foldhash::quality::RandomState as FoldState;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex, Once, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::index::{Index, Scratch};
+use super::names::EMPTY;
 
 const BYTES: usize = 1 << 20;
 const RECORDS: usize = 4096;
@@ -152,52 +154,144 @@ impl Priors {
             return;
         }
         let choice_parent = choice.and_then(parent);
-        let mut path = base.to_vec();
-        if !path.ends_with(b"/") {
-            path.push(b'/');
+        let maps = (hits.len() >= 128).then(|| {
+            let mut folder_map: HashMap<&[u8], FolderInfo, FoldState> =
+                HashMap::with_capacity_and_hasher(
+                    self.folders.len() + self.file_folders.len(),
+                    FoldState::default(),
+                );
+            for (path, &(direct, context)) in &self.folders {
+                folder_map.insert(
+                    path.as_slice(),
+                    FolderInfo {
+                        direct,
+                        context,
+                        files: false,
+                    },
+                );
+            }
+            for path in &self.file_folders {
+                folder_map
+                    .entry(path.as_slice())
+                    .and_modify(|info| info.files = true)
+                    .or_insert(FolderInfo {
+                        direct: 0,
+                        context: 0,
+                        files: true,
+                    });
+            }
+            let file_map: HashMap<&[u8], u8, FoldState> = self
+                .files
+                .iter()
+                .map(|(path, &strength)| (path.as_slice(), strength))
+                .collect();
+            (folder_map, file_map)
+        });
+        let lookup = match &maps {
+            Some((folders, files)) => Lookup::Hash { folders, files },
+            None => Lookup::Tree(self),
+        };
+        let mut base_prefix = base.to_vec();
+        if !base_prefix.ends_with(b"/") {
+            base_prefix.push(b'/');
         }
-        let prefix = path.len();
-        let mut scratch = Scratch::default();
+        let root_ctx = self.context(Some(trimmed_dir(&base_prefix)));
         let folder_bytes = folder.as_os_str().as_bytes();
+        let folder_parts: Vec<&[u8]> = folder_bytes
+            .split(|&b| b == b'/')
+            .filter(|part| !part.is_empty())
+            .collect();
         let mut slots = vec![0u8; index.folder_slots()];
+        let mut contexts = vec![u8::MAX; index.blocks.len()];
+        let mut beside_folders: HashMap<usize, BesideFolder> = HashMap::default();
+        let mut chain: Vec<(u32, i32)> = Vec::new();
+        let mut path = Vec::new();
+        let mut scratch = Scratch::default();
+        let block_ctx = BlockContext {
+            index,
+            lookup,
+            base_prefix: &base_prefix,
+            root_ctx,
+        };
         for (score, row) in hits {
             let row = *row as usize;
             let file = !index.is_dir(row);
-            let slot = if file {
-                slots[index.folder_slot(row)]
-            } else {
-                0
-            };
+            let slot_key = if file { index.folder_slot(row) } else { 0 };
+            let slot = if file { slots[slot_key] } else { 0 };
             let (direct, shared, latched) = if slot != 0 && slot & BESIDE == 0 {
                 (0, i32::from(slot) - 1, false)
-            } else {
-                path.truncate(prefix);
+            } else if !file {
+                path.clear();
+                path.extend_from_slice(&base_prefix);
                 path.extend_from_slice(index.raw_into(row, &mut scratch));
                 let latched = choice.is_some_and(|target| target == path.as_slice());
-                let direct = if file {
-                    self.files.get(&path).copied()
-                } else {
-                    self.folders.get(&path).map(|v| v.0)
-                }
-                .unwrap_or(0);
-                let shared = if slot != 0 {
-                    i32::from(slot & !BESIDE) - 1
-                } else {
-                    self.context(if file {
-                        parent(&path)
-                    } else {
-                        Some(path.as_slice())
-                    }) + parent(&path)
-                        .map_or(0, |dir| 7 - distance(dir, folder_bytes).min(7) as i32)
-                };
-                if file && slot == 0 {
-                    let beside = parent(&path).is_some_and(|dir| {
-                        self.file_folders.contains(dir) || choice_parent == Some(dir)
-                    });
-                    slots[index.folder_slot(row)] =
-                        (shared + 1) as u8 | if beside { BESIDE } else { 0 };
-                }
+                let direct = lookup.folder(path.as_slice()).direct;
+                let shared = self.context(Some(path.as_slice()))
+                    + parent(&path)
+                        .map_or(0, |dir| 7 - distance_to(dir, &folder_parts).min(7) as i32);
                 (direct, shared, latched)
+            } else if slot == 0 {
+                let parent_block = index.rows[row].parent();
+                let leaf = index.names.get(index.rows[row].name);
+                if parent_block == EMPTY && base_prefix == b"/" && leaf.is_empty() {
+                    path.clear();
+                    path.extend_from_slice(&base_prefix);
+                    path.extend_from_slice(leaf);
+                    let latched = choice.is_some_and(|target| target == path.as_slice());
+                    let direct = lookup.file(path.as_slice());
+                    slots[slot_key] = 1;
+                    (direct, 0, latched)
+                } else {
+                    let (ctx, in_files) =
+                        block_ctx.resolve(parent_block, &mut contexts, &mut chain, &mut scratch);
+                    let full_dir = trimmed_dir(&scratch.raw);
+                    let shared = ctx + 7 - distance_to(full_dir, &folder_parts).min(7) as i32;
+                    let choice_here = choice_parent.is_some_and(|dir| dir == full_dir);
+                    let beside = in_files || choice_here;
+                    let mut direct = 0;
+                    let mut latched = false;
+                    if beside {
+                        path.clear();
+                        path.extend_from_slice(&scratch.raw);
+                        path.extend_from_slice(leaf);
+                        if in_files {
+                            direct = lookup.file(path.as_slice());
+                        }
+                        if choice_here {
+                            latched = choice.is_some_and(|target| target == path.as_slice());
+                        }
+                    }
+                    slots[slot_key] = (shared + 1) as u8 | if beside { BESIDE } else { 0 };
+                    if beside {
+                        beside_folders.insert(
+                            slot_key,
+                            BesideFolder {
+                                prefix: scratch.raw.clone(),
+                                files: in_files,
+                                choice: choice_here,
+                            },
+                        );
+                    }
+                    (direct, shared, latched)
+                }
+            } else {
+                let shared = i32::from(slot & !BESIDE) - 1;
+                if let Some(info) = beside_folders.get(&slot_key) {
+                    let leaf = index.names.get(index.rows[row].name);
+                    path.clear();
+                    path.extend_from_slice(&info.prefix);
+                    path.extend_from_slice(leaf);
+                    let direct = if info.files {
+                        lookup.file(path.as_slice())
+                    } else {
+                        0
+                    };
+                    let latched =
+                        info.choice && choice.is_some_and(|target| target == path.as_slice());
+                    (direct, shared, latched)
+                } else {
+                    (0, shared, false)
+                }
             };
             let bonus = if direct > 0 {
                 24 + i32::from(direct) * 3
@@ -222,6 +316,148 @@ impl Priors {
     }
 }
 
+struct BesideFolder {
+    prefix: Vec<u8>,
+    files: bool,
+    choice: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FolderInfo {
+    direct: u8,
+    context: u8,
+    files: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Lookup<'a> {
+    Tree(&'a Priors),
+    Hash {
+        folders: &'a HashMap<&'a [u8], FolderInfo, FoldState>,
+        files: &'a HashMap<&'a [u8], u8, FoldState>,
+    },
+}
+
+impl Lookup<'_> {
+    fn folder(&self, path: &[u8]) -> FolderInfo {
+        match self {
+            Self::Tree(priors) => {
+                let (direct, context) = priors.folders.get(path).copied().unwrap_or((0, 0));
+                FolderInfo {
+                    direct,
+                    context,
+                    files: priors.file_folders.contains(path),
+                }
+            }
+            Self::Hash { folders, .. } => folders.get(path).copied().unwrap_or(FolderInfo {
+                direct: 0,
+                context: 0,
+                files: false,
+            }),
+        }
+    }
+
+    fn file(&self, path: &[u8]) -> u8 {
+        match self {
+            Self::Tree(priors) => priors.files.get(path).copied().unwrap_or(0),
+            Self::Hash { files, .. } => files.get(path).copied().unwrap_or(0),
+        }
+    }
+}
+
+struct BlockContext<'a> {
+    index: &'a Index,
+    lookup: Lookup<'a>,
+    base_prefix: &'a [u8],
+    root_ctx: i32,
+}
+
+impl BlockContext<'_> {
+    fn resolve(
+        &self,
+        block: u32,
+        contexts: &mut [u8],
+        chain: &mut Vec<(u32, i32)>,
+        scratch: &mut Scratch,
+    ) -> (i32, bool) {
+        scratch.raw.clear();
+        scratch.raw.extend_from_slice(self.base_prefix);
+        if block != EMPTY {
+            self.index.blocks.ancestors(block, &mut scratch.ancestors);
+            for &name in scratch.ancestors.iter().rev() {
+                scratch.raw.extend_from_slice(self.index.names.get(name));
+                scratch.raw.push(b'/');
+            }
+        }
+        if block == EMPTY {
+            let files = self.lookup.folder(trimmed_dir(&scratch.raw)).files;
+            return (self.root_ctx, files);
+        }
+        if contexts[block as usize] != u8::MAX {
+            let files = self.lookup.folder(trimmed_dir(&scratch.raw)).files;
+            return (i32::from(contexts[block as usize]), files);
+        }
+        let mut cur = block;
+        let mut len = scratch.raw.len();
+        let mut block_files = false;
+        chain.clear();
+        while cur != EMPTY {
+            let cached = contexts[cur as usize];
+            if cached != u8::MAX {
+                let mut ctx = i32::from(cached);
+                for &(id, own) in chain.iter().rev() {
+                    ctx = own.max(ctx - 4);
+                    contexts[id as usize] = ctx as u8;
+                }
+                return (ctx, block_files);
+            }
+            let dir = trimmed_dir(&scratch.raw[..len]);
+            let info = self.lookup.folder(dir);
+            if cur == block {
+                block_files = info.files;
+            }
+            chain.push((cur, i32::from(info.context) * 2));
+            let Some((parent, name)) = self.index.blocks.identity(cur) else {
+                return (self.root_ctx, block_files);
+            };
+            len = len.saturating_sub(self.index.names.get(name).len() + 1);
+            cur = parent;
+        }
+        let mut ctx = self.root_ctx;
+        for &(id, own) in chain.iter().rev() {
+            ctx = own.max(ctx - 4);
+            contexts[id as usize] = ctx as u8;
+        }
+        (ctx, block_files)
+    }
+}
+
+fn trimmed_dir(prefix: &[u8]) -> &[u8] {
+    if prefix.len() > 1 {
+        &prefix[..prefix.len() - 1]
+    } else {
+        prefix
+    }
+}
+
+fn distance_to(a: &[u8], b: &[&[u8]]) -> usize {
+    let mut a = a
+        .split(|&byte| byte == b'/')
+        .filter(|part| !part.is_empty());
+    let mut at = 0;
+    while at < b.len() {
+        let Some(part) = a.next() else {
+            return b.len() - at;
+        };
+        if part == b[at] {
+            at += 1;
+        } else {
+            return a.count() + b.len() - at + 1;
+        }
+    }
+    a.count()
+}
+
 fn parent(path: &[u8]) -> Option<&[u8]> {
     if path == b"/" {
         return None;
@@ -231,6 +467,7 @@ fn parent(path: &[u8]) -> Option<&[u8]> {
         .map(|at| &path[..at.max(1)])
 }
 
+#[cfg(test)]
 fn distance(a: &[u8], b: &[u8]) -> usize {
     let (mut a, mut b) = (
         a.split(|&c| c == b'/').filter(|p| !p.is_empty()),
@@ -815,5 +1052,189 @@ mod tests {
             priors.choices.get("fir").map(Vec::as_slice),
             Some(second.as_os_str().as_bytes())
         );
+    }
+
+    impl Priors {
+        pub(crate) fn apply_reference(
+            &self,
+            query: &str,
+            scope: &Path,
+            folder: &Path,
+            index: &Index,
+            hits: &mut [(i32, u32)],
+        ) {
+            let priors = self;
+            let base = scope.as_os_str().as_bytes();
+            let inside = |path: &[u8]| {
+                path.strip_prefix(base).is_some_and(|rest| {
+                    rest.is_empty() || base.ends_with(b"/") || rest.starts_with(b"/")
+                })
+            };
+            let choice = priors.choice_for(query).filter(|p| inside(p));
+            let has_near = folder != scope && folder.starts_with(scope);
+            let has_priors = priors
+                .files
+                .keys()
+                .chain(priors.folders.keys())
+                .any(|p| inside(p));
+            if !has_near && choice.is_none() && !has_priors {
+                return;
+            }
+            let choice_parent = choice.and_then(parent);
+            let mut path = base.to_vec();
+            if !path.ends_with(b"/") {
+                path.push(b'/');
+            }
+            let prefix = path.len();
+            let mut scratch = Scratch::default();
+            let folder_bytes = folder.as_os_str().as_bytes();
+            let mut slots = vec![0u8; index.folder_slots()];
+            for (score, row) in hits {
+                let row = *row as usize;
+                let file = !index.is_dir(row);
+                let slot = if file {
+                    slots[index.folder_slot(row)]
+                } else {
+                    0
+                };
+                let (direct, shared, latched) = if slot != 0 && slot & BESIDE == 0 {
+                    (0, i32::from(slot) - 1, false)
+                } else {
+                    path.truncate(prefix);
+                    path.extend_from_slice(index.raw_into(row, &mut scratch));
+                    let latched = choice.is_some_and(|target| target == path.as_slice());
+                    let direct = if file {
+                        priors.files.get(&path).copied()
+                    } else {
+                        priors.folders.get(&path).map(|v| v.0)
+                    }
+                    .unwrap_or(0);
+                    let shared = if slot != 0 {
+                        i32::from(slot & !BESIDE) - 1
+                    } else {
+                        priors.context(if file {
+                            parent(&path)
+                        } else {
+                            Some(path.as_slice())
+                        }) + parent(&path)
+                            .map_or(0, |dir| 7 - distance(dir, folder_bytes).min(7) as i32)
+                    };
+                    if file && slot == 0 {
+                        let beside = parent(&path).is_some_and(|dir| {
+                            priors.file_folders.contains(dir) || choice_parent == Some(dir)
+                        });
+                        slots[index.folder_slot(row)] =
+                            (shared + 1) as u8 | if beside { BESIDE } else { 0 };
+                    }
+                    (direct, shared, latched)
+                };
+                let bonus = if direct > 0 {
+                    24 + i32::from(direct) * 3
+                } else {
+                    0
+                };
+                let choice_boost = if latched { CHOICE_BONUS * SCALE } else { 0 };
+                *score = *score * SCALE + choice_boost + bonus + shared;
+            }
+        }
+    }
+
+    fn test_index() -> Index {
+        let mut index = Index::new();
+        let paths: &[(&[u8], bool)] = &[
+            (b"a", true),
+            (b"a/b", true),
+            (b"a/b/file.rs", false),
+            (b"a/b/other.rs", false),
+            (b"a/b/caf\xc3\xa9.txt", false),
+            (b"a/c.txt", false),
+            (b"caf\xc3\xa9", true),
+            (b"caf\xc3\xa9/dup.txt", false),
+            (b"caf\xc3\xa9/sub/deep.txt", false),
+            (b"root.txt", false),
+            (b"src/lib/mod.rs", false),
+            (b"src/core/main.rs", false),
+            (b"src/other.rs", false),
+            (b"d0/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/deep.rs", false),
+            (b"bad/\xff/leaf.rs", false),
+        ];
+        for &(path, is_dir) in paths {
+            assert!(index.push_path(path, is_dir));
+        }
+        index.finish();
+        index
+    }
+
+    fn test_priors() -> Priors {
+        let files = vec![
+            b"/root/tally/a/b/file.rs".to_vec(),
+            b"/root/tally/a/c.txt".to_vec(),
+            b"/root/tally/caf\xc3\xa9/dup.txt".to_vec(),
+            b"/root/tally/src/lib/mod.rs".to_vec(),
+            b"/root/tally/d0/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/deep.rs".to_vec(),
+            b"/root/tally/root.txt".to_vec(),
+        ];
+        let folders = vec![
+            b"/root/tally/a".to_vec(),
+            b"/root/tally/a/b".to_vec(),
+            b"/root/tally/caf\xc3\xa9".to_vec(),
+            b"/root/tally/src".to_vec(),
+            b"/root/tally/d0/d1".to_vec(),
+            b"/root/tally/d0/d1/d2/d3/d4/d5/d6".to_vec(),
+            b"/root/tally/d0/d1/d2/d3/d4/d5/d6/d7/d8".to_vec(),
+        ];
+        let mut priors = Priors::from_paths(files, folders);
+        priors
+            .choices
+            .insert("rep".into(), b"/root/tally/a/b/other.rs".to_vec());
+        priors
+            .choices
+            .insert("café".into(), b"/root/tally/caf\xc3\xa9/dup.txt".to_vec());
+        priors
+            .choices
+            .insert("folder".into(), b"/root/tally/a/b".to_vec());
+        priors
+            .choices
+            .insert("outside".into(), b"/elsewhere/file".to_vec());
+        priors
+    }
+
+    #[test]
+    fn apply_matches_reference_for_folders_files_choices_and_unicode() {
+        let index = test_index();
+        let priors = test_priors();
+        let scope = Path::new("/root/tally");
+        let folders = [
+            scope,
+            Path::new("/root/tally/src"),
+            Path::new("/root/tally/none"),
+        ];
+        let queries = ["rep", "café", "folder", "outside", "nothing"];
+        let patterns: &[&[u32]] = &[
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+            &[14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+            &[2, 2, 3, 3, 7, 7, 10, 10, 11, 14],
+            &[0, 6, 1, 5, 4, 11, 10, 3, 2, 13],
+            &[9, 2, 10, 7, 14, 0, 12, 3, 6, 11, 4, 8, 1, 5, 13],
+        ];
+        for (case, &pattern) in patterns.iter().enumerate() {
+            let hits: Vec<(i32, u32)> = pattern
+                .iter()
+                .enumerate()
+                .map(|(at, &row)| {
+                    let score = ((at * 7 + case * 13) % 23) as i32 - 4;
+                    (score, row)
+                })
+                .collect();
+            for folder in folders {
+                for query in queries {
+                    let mut expected = hits.clone();
+                    priors.apply_reference(query, scope, folder, &index, &mut expected);
+                    let mut actual = hits.clone();
+                    priors.apply(query, scope, folder, &index, &mut actual);
+                    assert_eq!(actual, expected, "query={query} case={case}");
+                }
+            }
+        }
     }
 }
