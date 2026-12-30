@@ -41,6 +41,7 @@ pub struct SearchEngine {
     cache_dir: PathBuf,
     rules: RwLock<SearchRules>,
     sessions: Mutex<Vec<CachedSession>>,
+    opening: Mutex<Vec<(SessionKey, Arc<Mutex<()>>)>>,
     frecency: FrecencyStore,
     choices: ChoiceStore,
     priors_gen: AtomicU64,
@@ -85,6 +86,7 @@ impl SearchEngine {
             cache_dir: cache_dir.to_path_buf(),
             rules: RwLock::new(rules),
             sessions: Mutex::new(Vec::new()),
+            opening: Mutex::new(Vec::new()),
             frecency,
             choices,
             priors_gen: AtomicU64::new(0),
@@ -273,6 +275,29 @@ impl SearchEngine {
         drop(forgotten);
     }
 
+    fn usable(&self, key: &SessionKey, root: &Path) -> Option<Arc<Mutex<SearchSession>>> {
+        let session = self.cached(key, root)?;
+        let held = locked(&session);
+        let spent = held.is_unmounted() || held.outdated(Instant::now());
+        drop(held);
+        if spent {
+            self.forget(&session);
+            return None;
+        }
+        Some(session)
+    }
+
+    fn opening(&self, key: &SessionKey) -> Arc<Mutex<()>> {
+        let mut opening = locked(&self.opening);
+        opening.retain(|(_, turn)| Arc::strong_count(turn) > 1);
+        if let Some((_, turn)) = opening.iter().find(|(held, _)| held == key) {
+            return Arc::clone(turn);
+        }
+        let turn = Arc::default();
+        opening.push((key.clone(), Arc::clone(&turn)));
+        turn
+    }
+
     fn get_or_open(&self, root: &Path, show_hidden: bool) -> Option<Arc<Mutex<SearchSession>>> {
         if !self.is_indexable(root) {
             return None;
@@ -289,14 +314,13 @@ impl SearchEngine {
             show_hidden,
             rules_fingerprint,
         };
-        if let Some(session) = self.cached(&key, root) {
-            let held = locked(&session);
-            let spent = held.is_unmounted() || held.outdated(Instant::now());
-            drop(held);
-            if !spent {
-                return Some(session);
-            }
-            self.forget(&session);
+        if let Some(session) = self.usable(&key, root) {
+            return Some(session);
+        }
+        let turn = self.opening(&key);
+        let _turn = locked(&turn);
+        if let Some(session) = self.usable(&key, root) {
+            return Some(session);
         }
         let snap = snapshot_path(&self.cache_dir, &canonical, show_hidden, rules_fingerprint);
         let opened =
@@ -304,10 +328,6 @@ impl SearchEngine {
         let session = Arc::new(Mutex::new(opened));
         let overflow = {
             let mut guard = locked(&self.sessions);
-            if let Some(existing) = guard.iter_mut().find(|item| item.key == key) {
-                existing.know_as(root);
-                return Some(Arc::clone(&existing.session));
-            }
             let mut opened = CachedSession {
                 key,
                 aliases: Vec::new(),
