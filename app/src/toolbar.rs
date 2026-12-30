@@ -375,6 +375,8 @@ fn location_bar(s: &Ui, k: &Kit) -> El {
         .items_center()
         .radius(k.radius.md)
         .fill(k.c.layer_01)
+        .role("none")
+        .focusable(false)
         .on_double_press(|s: &mut Ui| start_edit_location(s))
         .on_press(move |s: &mut Ui| {
             if s.services.config().general.single_click_location_edit {

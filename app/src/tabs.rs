@@ -116,6 +116,11 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             .closable(closable)
             .allow_drop_onto(joins && !split);
             let chips = split.then(|| pane_chips(s, k, index, closable));
+            let name = split.then(|| {
+                let titles: Vec<String> =
+                    tab.panes.iter().map(|pane| pane.location.title()).collect();
+                titles.join(" and ")
+            });
             let numbered = numbered(s, index);
             let item = match numbered {
                 Some(n) => item.help_detail(format!("Ctrl+{n}")),
@@ -126,7 +131,15 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 Some(n) => item.avatar(tab_number(k, n, index == s.active_tab)),
                 None => item.icon(&lucide::FOLDER),
             };
-            item.decorate(move |slot, _| {
+            item.decorate(move |mut slot, _| {
+                if let Some(name) = name
+                    && let Some(pill) = slot
+                        .children
+                        .iter_mut()
+                        .find(|child| child.key_ref() == Some("pill"))
+                {
+                    *pill = std::mem::replace(pill, rune::el()).label(name);
+                }
                 slot.on_secondary_press(move |s: &mut Ui, point, _| tab_context(s, index, point))
                     .children(chips)
             })

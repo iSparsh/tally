@@ -291,6 +291,134 @@ fn group_names_are_headings_in_the_file_list() {
 }
 
 #[test]
+fn positions_count_files_and_not_group_headings() {
+    crate::isolated_test::run(
+        "keys::modal_tests::positions_count_files_and_not_group_headings",
+        || {
+            for view in [ViewMode::List, ViewMode::Grid] {
+                let mut f = Fixture::new(&["a.txt", "b.zip", "c.txt"]);
+                f.set(|s: &mut Ui| {
+                    crate::actions::set_view(s, view);
+                    crate::actions::set_group(s, tally_core::entry::GroupKey::Type);
+                });
+                let tree = f.rt.accessibility_tree();
+                let nodes = |role: &'static str| {
+                    tree.nodes
+                        .iter()
+                        .map(|(_, node)| node)
+                        .filter(move |node| format!("{:?}", node.role()) == role)
+                };
+                let list = nodes("ListBox")
+                    .find(|node| node.label().is_some_and(|label| label != "Places"))
+                    .expect("file list");
+                let places: Vec<_> = ["a.txt", "c.txt", "b.zip"]
+                    .into_iter()
+                    .map(|name| {
+                        let (id, file) = tree
+                            .nodes
+                            .iter()
+                            .find(|(_, node)| node.label() == Some(name))
+                            .expect("file");
+                        let size = std::iter::successors(Some(*id), |child| {
+                            tree.nodes
+                                .iter()
+                                .find(|(_, node)| node.children().contains(child))
+                                .map(|(parent, _)| *parent)
+                        })
+                        .find_map(|at| {
+                            tree.nodes
+                                .iter()
+                                .find(|(node, _)| *node == at)
+                                .and_then(|(_, node)| node.size_of_set())
+                        });
+                        (file.position_in_set(), size)
+                    })
+                    .collect();
+                assert_eq!(
+                    places,
+                    [0, 1, 2].map(|place| (Some(place), Some(3))),
+                    "{view:?}"
+                );
+                assert!(
+                    matches!(list.size_of_set(), None | Some(3)),
+                    "{view:?} {:?}",
+                    list.size_of_set()
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn a_split_tab_is_named_and_says_which_pane_is_active() {
+    let mut f = Fixture::new(&["a.txt"]);
+    let title = f.rt.state.pane().location.title();
+    f.press(Key::Function(3));
+    until(&mut f, |s| !s.pane().loading);
+    assert_eq!(names_of(&f, "Tab"), [format!("{title} and {title}")]);
+    let active = |f: &Fixture| {
+        let panes: Vec<bool> =
+            f.rt.accessibility_tree()
+                .nodes
+                .iter()
+                .filter(|(_, node)| format!("{:?}", node.role()) == "Group")
+                .filter(|(_, node)| node.label() == Some(title.as_str()))
+                .map(|(_, node)| {
+                    node.description()
+                        .is_some_and(|words| words.starts_with("Active pane"))
+                })
+                .collect();
+        panes
+    };
+    let before = active(&f);
+    assert_eq!(before.iter().filter(|lit| **lit).count(), 1, "{before:?}");
+    f.press(Key::Function(6));
+    let after = active(&f);
+    assert_eq!(after.iter().filter(|lit| **lit).count(), 1, "{after:?}");
+    assert_ne!(before, after);
+}
+
+#[test]
+fn tab_reaches_the_files_and_moves_on() {
+    let mut f = Fixture::new(&["a.txt"]);
+    let files = pane_key(&f);
+    f.press(Key::Tab);
+    assert_ne!(f.focused_key(), Some(files.clone()));
+    let mut stops = 1;
+    while f.focused_key().as_ref() != Some(&files) {
+        assert!(stops < TAB_LIMIT, "Tab never reached the files");
+        f.press(Key::Tab);
+        stops += 1;
+    }
+    f.press(Key::Down);
+    assert_eq!(active_row(&f).as_deref(), Some("a.txt"));
+}
+
+#[test]
+fn no_button_wraps_the_path_bar_or_the_file_list() {
+    let f = Fixture::new(&["a.txt"]);
+    let tree = f.rt.accessibility_tree();
+    let node = |id| tree.nodes.iter().find(|(at, _)| *at == id).map(|(_, n)| n);
+    for (_, button) in tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| format!("{:?}", node.role()) == "Button")
+    {
+        let mut within = button.children().to_vec();
+        while let Some(child) = within.pop().and_then(node) {
+            let role = format!("{:?}", child.role());
+            assert!(
+                role != "Button" && role != "ListBox",
+                "{:?} wraps a {role} named {:?}",
+                button.label(),
+                child.label()
+            );
+            within.extend_from_slice(child.children());
+        }
+    }
+}
+
+#[test]
 fn the_palette_over_a_picker_takes_the_keyboard_and_leaves_first() {
     crate::isolated_test::run(
         "keys::modal_tests::the_palette_over_a_picker_takes_the_keyboard_and_leaves_first",
