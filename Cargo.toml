@@ -20,13 +20,13 @@ foldhash = "0.2.0"
 rune = { git = "https://github.com/anomalyco/rune", rev = "5f6a44bebfe71ff04f8e9eadd8fa63f0735800f2", default-features = false, features = [
     "accessibility",
     "animated",
-    "animated-icons",
+    "app-drag",
     "autohint",
     "avif",
     "bmp",
     "cpu-boot",
     "dbus",
-    "desktop-shell",
+    "eager-scroll-cull",
     "exr",
     "gif",
     "heif",
@@ -34,7 +34,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "5f6a44bebfe71ff04f8e9
     "ico",
     "icons",
     "jpeg",
-    "json",
     "jxl",
     "layer-effects",
     "media",
@@ -51,7 +50,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "5f6a44bebfe71ff04f8e9
     "uber-shaders",
     "virtual-list",
     "webp",
-    "wgsl-compiler",
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5f6a44bebfe71ff04f8e9eadd8fa63f0735800f2", default-features = false, features = [
     "code-editor",
