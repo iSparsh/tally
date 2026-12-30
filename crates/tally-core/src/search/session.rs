@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::index::{Index, Patch, PatchContext, Scratch, Siblings};
+use super::index::{Index, Patch, PatchContext, Scratch};
 use super::matcher::{Matcher, WORD};
 use super::mounts::MountGuard;
 use super::priors::Priors;
-use super::query::{QueryFilters, parse_query};
+use super::query::{PathFilter, QueryFilters, parse_query};
 use super::reconcile::{Reconciled, reconcile, watch_checked};
 use super::rules::{CompiledRules, IgnoreChain, SearchRules};
 use super::score::{
@@ -809,7 +809,7 @@ impl SearchSession {
 
 fn filter_only_hits(filters: &QueryFilters, index: &Index) -> Vec<(i32, u32)> {
     let needs_path = filters.needs_path();
-    let mut siblings = Siblings::default();
+    let mut path_filter = needs_path.then(|| PathFilter::new(filters, index));
     let mut out = Vec::new();
     for (row_idx, row) in index.rows.iter().enumerate() {
         let is_dir = row.flags().is_dir();
@@ -817,11 +817,10 @@ fn filter_only_hits(filters: &QueryFilters, index: &Index) -> Vec<(i32, u32)> {
         if !filters.matches_leaf(leaf, is_dir) {
             continue;
         }
-        if needs_path {
-            let rel = index.sibling_raw(row_idx, &mut siblings);
-            if !filters.matches_excluded_path(rel) {
-                continue;
-            }
+        if let Some(filter) = path_filter.as_mut()
+            && filter.excludes(index, row_idx, leaf)
+        {
+            continue;
         }
         out.push((WORD, row_idx as u32));
     }
@@ -830,7 +829,7 @@ fn filter_only_hits(filters: &QueryFilters, index: &Index) -> Vec<(i32, u32)> {
 
 fn retain_filtered(filters: &QueryFilters, index: &Index, hits: &mut Vec<(i32, u32)>) {
     let needs_path = filters.needs_path();
-    let mut siblings = Siblings::default();
+    let mut path_filter = needs_path.then(|| PathFilter::new(filters, index));
     hits.retain(|&(_, row_id)| {
         let row_idx = row_id as usize;
         let row = &index.rows[row_idx];
@@ -839,11 +838,10 @@ fn retain_filtered(filters: &QueryFilters, index: &Index, hits: &mut Vec<(i32, u
         if !filters.matches_leaf(leaf, is_dir) {
             return false;
         }
-        if needs_path {
-            let rel = index.sibling_raw(row_idx, &mut siblings);
-            if !filters.matches_excluded_path(rel) {
-                return false;
-            }
+        if let Some(filter) = path_filter.as_mut()
+            && filter.excludes(index, row_idx, leaf)
+        {
+            return false;
         }
         true
     });

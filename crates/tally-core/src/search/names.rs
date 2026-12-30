@@ -261,6 +261,49 @@ impl Names {
         Ok(())
     }
 
+    pub(crate) fn compact(&self, map: &[u32], count: usize) -> Result<Self, Refusal> {
+        let mut out = Self::new();
+        let groups = count.div_ceil(GROUP_NAMES);
+        if groups > 0 {
+            out.columns.reserve_groups(groups)?;
+        }
+        out.refs
+            .try_reserve_exact(count)
+            .map_err(|_| "allocation")?;
+        for (old, name) in self.refs.iter().enumerate() {
+            if map[old] == EMPTY {
+                continue;
+            }
+            let bytes = self.slice(*name);
+            if out
+                .slabs
+                .last()
+                .is_none_or(|slab| slab.len() + bytes.len() > SLAB)
+            {
+                out.slabs.try_reserve(1).map_err(|_| "allocation")?;
+                let mut slab = Vec::new();
+                slab.try_reserve_exact(SLAB).map_err(|_| "allocation")?;
+                out.slabs.push(slab);
+            }
+            let slab_index = out.slabs.len() - 1;
+            let slab = out.slabs.last_mut().ok_or("allocation")?;
+            let off = slab_index
+                .checked_mul(SLAB)
+                .and_then(|off| off.checked_add(slab.len()))
+                .and_then(|off| u32::try_from(off).ok())
+                .ok_or("capacity")?;
+            slab.extend_from_slice(bytes);
+            let id = out.refs.len();
+            out.refs.push(Name {
+                off,
+                len: bytes.len() as u32,
+                bits: name.bits,
+            });
+            out.columns.insert(id, name.bits);
+        }
+        Ok(out)
+    }
+
     pub(crate) fn finish(&mut self) {
         self.lookup = Vec::new();
         self.refs.shrink_to_fit();

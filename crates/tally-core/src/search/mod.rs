@@ -1546,4 +1546,90 @@ mod tests {
         assert_eq!(found(&mut session, "note"), vec!["note"]);
         assert!(SearchSession::load_snapshot_only(root, false, &saved).is_some());
     }
+
+    #[test]
+    fn excluded_terms_with_choice_priors_match_reference_ranking() {
+        use super::matcher::WORD;
+        use super::priors::combined_priors;
+        use super::query::parse_query;
+        use super::score::{RankOrder, class, class_counts, last_class, select_head};
+
+        let cache = tempfile::tempdir().unwrap();
+        let scope = Path::new("/root/tally");
+        let paths: &[(&[u8], bool)] = &[
+            (b"root.txt", false),
+            (b"a", true),
+            (b"a/report.txt", false),
+            (b"a/report_test.txt", false),
+            (b"a/notes.txt", false),
+            (b"caf\xc3\xa9", true),
+            (b"caf\xc3\xa9/report.txt", false),
+            (b"caf\xc3\xa9/other.txt", false),
+            (b"caf\xc3\xa9/test.txt", false),
+            (b"caf\xc3\xa9/sub", true),
+            (b"caf\xc3\xa9/sub/report.md", false),
+            (b"src/core/file.rs", false),
+            (b"src/core/test.rs", false),
+            (b"t\xc3\xa9st/keep.txt", false),
+            (b"t\xc3\xa9st/keep_test.txt", false),
+            (b"b/report.final.txt", false),
+            (b"b/other.txt", false),
+        ];
+        let mut index = Index::new();
+        for &(path, is_dir) in paths {
+            assert!(index.push_path(path, is_dir));
+        }
+        index.finish();
+        let choices = ChoiceStore::open(cache.path());
+        choices.track_choice("!test", &scope.join("café/report.txt"));
+        let frecency = FrecencyStore::open(cache.path());
+        for rel in ["a/report.txt", "café/report.txt", "café/sub/report.md"] {
+            frecency.track_open(&scope.join(rel));
+        }
+        let priors = combined_priors(Some(&frecency), Some(&choices));
+        let query = "!test";
+        let limit = 1000;
+        let parsed = parse_query(query);
+        assert!(parsed.text.is_empty());
+        let mut hits: Vec<(i32, u32)> = (0..index.len())
+            .filter(|&row| {
+                let entry = index.rows[row];
+                let is_dir = entry.flags().is_dir();
+                let leaf = index.names.get(entry.name);
+                parsed.filters.matches_leaf(leaf, is_dir)
+                    && parsed.filters.matches_excluded_path(&index.raw(row))
+            })
+            .map(|row| (WORD, row as u32))
+            .collect();
+        priors.apply_reference(query, scope, scope, &index, &mut hits);
+        let counts = class_counts(&hits);
+        let total = hits.len();
+        let window = limit.min(total);
+        let last = last_class(&counts, window);
+        let mut head: Vec<_> = hits
+            .into_iter()
+            .filter(|hit| last.is_some_and(|last| class(hit.0) <= last))
+            .collect();
+        let order = RankOrder::new(&index, &head, false);
+        let cmp = |a: &(i32, u32), b: &(i32, u32)| order.cmp(&index, a, b);
+        let _ = select_head(&mut head, window, |hit| order.key(&index, hit).1, cmp);
+        let expected: Vec<_> = head
+            .into_iter()
+            .take(window)
+            .map(|(score, row)| {
+                let row = row as usize;
+                let flags = index.row_flags(row);
+                (index.raw(row), flags.is_dir(), flags.rule_hidden(), score)
+            })
+            .collect();
+        let mut session = SearchSession::from_index(scope.to_path_buf(), false, index);
+        let answer = session.query(query, limit, scope, Some(&priors));
+        assert_eq!(answer.total, total);
+        let actual: Vec<_> = answer
+            .hits
+            .into_iter()
+            .map(|hit| (hit.rel_path, hit.is_dir, hit.rule_hidden, hit.score))
+            .collect();
+        assert_eq!(actual, expected);
+    }
 }
