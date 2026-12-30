@@ -37,6 +37,8 @@ struct Control {
     paused: bool,
     cancelled: bool,
     suspended: bool,
+    #[serde(default)]
+    replace_all: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -77,6 +79,7 @@ impl Orders<'_> {
             paused: self.ctx.paused(),
             cancelled: self.ctx.cancelled(),
             suspended: self.ctx.suspended(),
+            replace_all: self.ctx.replace_all.load(Ordering::Acquire),
         };
         if *sent != control {
             *sent = control;
@@ -261,6 +264,9 @@ impl Listener<'_> {
         for text in BufReader::new(stream).lines() {
             match text.ok().and_then(|text| serde_json::from_str(&text).ok()) {
                 Some(Ask::Control(control)) => {
+                    self.ctx
+                        .replace_all
+                        .store(control.replace_all, Ordering::Release);
                     self.ctx.paused.store(control.paused, Ordering::Release);
                     self.ctx.cancel.store(control.cancelled, Ordering::Release);
                     if control.suspended {
@@ -291,6 +297,7 @@ impl Listener<'_> {
             if let Some(journal) = &self.ctx.journal {
                 journal.detached();
             }
+            self.ctx.replace_all.store(false, Ordering::Release);
             self.line.alone.store(true, Ordering::Release);
             if self.ctx.paused() {
                 self.ctx.suspended.store(true, Ordering::Release);

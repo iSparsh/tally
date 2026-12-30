@@ -5,10 +5,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use rustix::io::Errno;
 
 use super::{BCACHEFS, BTRFS, F2FS, XFS};
 
 const ONE_BY_ONE: usize = 16;
+const WITHOUT_SYNCFS: [Errno; 3] = [Errno::NOSYS, Errno::PERM, Errno::OPNOTSUPP];
 const WRITE_WINDOW: u64 = 64 << 20;
 const EXT4: u64 = 0xEF53;
 const TMPFS: u64 = 0x0102_1994;
@@ -64,6 +66,18 @@ impl Unflushed {
         self.together
     }
 
+    pub fn sync_batch(&mut self, file: &File) -> Result<bool> {
+        match rustix::fs::syncfs(file) {
+            Ok(()) => Ok(true),
+            Err(e) if WITHOUT_SYNCFS.contains(&e) => {
+                self.settle()?;
+                self.together = false;
+                Ok(false)
+            }
+            Err(e) => Err(e).context("could not flush the copies to the disk"),
+        }
+    }
+
     pub fn begin(&mut self, folder: &File) -> Result<()> {
         let device = folder.metadata()?.dev();
         if self.volume.as_ref().is_some_and(|(on, _)| *on == device) {
@@ -117,7 +131,7 @@ impl Unflushed {
     }
 }
 
-fn flush(path: &Path, file: &File) -> Result<()> {
+pub(super) fn flush(path: &Path, file: &File) -> Result<()> {
     file.sync_all()
         .with_context(|| format!("could not flush {} to the disk", path.display()))
 }

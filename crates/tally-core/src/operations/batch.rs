@@ -1,10 +1,7 @@
 use std::collections::HashSet;
-use std::fs::{self, File, Metadata};
+use std::fs::{File, Metadata};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-
-use anyhow::{Context, Result};
-use rustix::io::Errno;
 
 use super::OpContext;
 use super::draft::Draft;
@@ -13,12 +10,12 @@ pub const FILE_BYTES: u64 = 8 << 20;
 const FILES: usize = 64;
 const BYTES: u64 = 64 << 20;
 const ROOM: u64 = 4 * BYTES;
-const WITHOUT_SYNCFS: [Errno; 3] = [Errno::NOSYS, Errno::PERM, Errno::OPNOTSUPP];
 
 pub struct Staged {
     pub source: PathBuf,
     pub target: PathBuf,
     pub draft: Draft,
+    pub copied: Metadata,
     pub meta: Metadata,
     pub old: Metadata,
     pub above: Metadata,
@@ -50,6 +47,10 @@ impl<'a> Batch<'a> {
         }
     }
 
+    pub fn has_children(&self) -> bool {
+        self.staged.last().is_some_and(|staged| !staged.top)
+    }
+
     pub fn holds(&self, source: &Path) -> bool {
         self.staged.iter().any(|staged| staged.source == source)
     }
@@ -75,6 +76,10 @@ impl<'a> Batch<'a> {
 
     pub fn push(&mut self, staged: Staged) {
         self.replaced.insert((staged.old.dev(), staged.old.ino()));
+        if staged.draft.path().is_some() {
+            self.replaced
+                .insert((staged.copied.dev(), staged.copied.ino()));
+        }
         self.bytes += staged.meta.len();
         self.staged.push(staged);
     }
@@ -96,20 +101,4 @@ impl Drop for Batch<'_> {
             staged.discard(self.ctx);
         }
     }
-}
-
-pub fn sync_together(staged: &[Staged]) -> Result<bool> {
-    let [first, _, ..] = staged else {
-        return Ok(false);
-    };
-    match rustix::fs::syncfs(&first.draft.file) {
-        Ok(()) => Ok(true),
-        Err(e) if WITHOUT_SYNCFS.contains(&e) => Ok(false),
-        Err(e) => Err(e).context("could not flush the copies to the disk"),
-    }
-}
-
-pub fn sync_alone(path: &Path, file: &fs::File) -> Result<()> {
-    file.sync_all()
-        .with_context(|| format!("could not flush {} to the disk", path.display()))
 }

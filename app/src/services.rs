@@ -2960,6 +2960,7 @@ impl Services {
             suspended: control.suspended.clone(),
             progress: Some(tx_progress),
             conflict: Some(tx_conflict),
+            replace_all: control.replace_all.clone(),
             ..OpContext::default()
         };
         if running.is_none() && !ctx.wait_here() {

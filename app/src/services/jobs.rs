@@ -15,6 +15,7 @@ pub struct OpControl {
     pub(super) begun: Arc<AtomicBool>,
     stop: (Sender<()>, crossbeam_channel::Receiver<()>),
     standing: Arc<Mutex<Standing>>,
+    pub(super) replace_all: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -87,6 +88,7 @@ impl OpControl {
             begun: Arc::default(),
             stop: crossbeam_channel::bounded(1),
             standing: Arc::default(),
+            replace_all: Arc::default(),
         }
     }
 
@@ -110,6 +112,8 @@ impl OpControl {
         let mut standing = self.standing.lock();
         if choice != ConflictChoice::Merge {
             standing.files = Some(choice);
+            self.replace_all
+                .store(choice == ConflictChoice::Replace, Ordering::Release);
         }
         if choice != ConflictChoice::Replace {
             standing.folders = Some(choice);

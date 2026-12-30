@@ -125,6 +125,7 @@ pub struct OpContext {
     pub suspended: Arc<AtomicBool>,
     pub progress: Option<ProgressFn>,
     pub conflict: Option<ConflictFn>,
+    pub replace_all: Arc<AtomicBool>,
     pub journal: Option<Journal>,
     pub drafts: Drafts,
     pub windows_names_only: fn(&Path) -> bool,
@@ -153,6 +154,7 @@ impl Default for OpContext {
             suspended: Arc::new(AtomicBool::new(false)),
             progress: None,
             conflict: None,
+            replace_all: Arc::default(),
             journal: None,
             drafts: Drafts::default(),
             windows_names_only: crate::mounts::takes_windows_names_only,
@@ -985,7 +987,12 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
             wanted = unused_path(&wanted, |path| taken.contains(path));
         }
         taken.insert(wanted.clone());
-        if let Err(e) = job.item(source, &wanted, true, false) {
+        let failures = job.report.failed.len();
+        let result = job.item(source, &wanted, true, false);
+        if job.batch.has_children() {
+            job.land_batch();
+        }
+        if let Err(e) = result {
             if ctx.halt(&mut job.report) {
                 break;
             }
@@ -995,7 +1002,13 @@ fn transfer(paths: &[PathBuf], destination: &Path, moving: bool, ctx: &OpContext
                 job.report.untried = paths[index + 1..].to_vec();
                 break;
             }
-        } else if !job.batch.holds(source) && (!source.is_dir() || job.land_batch()) {
+        } else if !job.batch.holds(source)
+            && !job.report.failed[failures..]
+                .iter()
+                .any(|(item, _)| item.starts_with(source))
+            && !job.report.suspended
+            && !job.report.cancelled
+        {
             job.done(source);
         }
     }
@@ -1090,11 +1103,13 @@ impl<'a> Transfer<'a> {
         if self.published.remove(source) || self.ctx.finished(source) {
             return Ok(());
         }
-        if [source, wanted]
-            .into_iter()
-            .any(|path| self.batch.waits_on(path))
+        if self.batch.full()
+            || [source, wanted]
+                .into_iter()
+                .any(|path| self.batch.waits_on(path))
         {
             self.land_batch();
+            self.check()?;
         }
         let meta = source.symlink_metadata()?;
         let parent = wanted.parent().context("missing destination folder")?;
@@ -1273,11 +1288,15 @@ impl<'a> Transfer<'a> {
         let above = destination.metadata()?;
         let small = !self.moving
             && !exact
+            && replace
+            && self.ctx.replace_all.load(Ordering::Acquire)
+            && !self.ctx.journal.as_ref().is_some_and(Journal::resumed)
             && meta.is_file()
             && meta.len() <= batch::FILE_BYTES
             && matches!(place, Place::Over(_));
         if !small || !self.batch.fits(above.dev(), meta.len()) {
             self.land_batch();
+            self.check()?;
         }
         self.unflushed.begin(&destination)?;
         self.ctx
@@ -1287,8 +1306,11 @@ impl<'a> Transfer<'a> {
             && self.batch.accepts(&destination)
             && let Place::Over(old) = &place
         {
-            let (draft, _) = self.write_draft(source, &meta, &target)?;
-            return self.stage(Staged {
+            let (draft, copied) = self.write_draft(source, &meta, &target)?;
+            self.report.items += 1;
+            self.progress(source);
+            self.batch.push(Staged {
+                copied,
                 draft,
                 source: source.into(),
                 target,
@@ -1297,6 +1319,7 @@ impl<'a> Transfer<'a> {
                 above,
                 top,
             });
+            return Ok(());
         }
         let mut tree = Tree {
             ancestors: HashSet::from([(above.dev(), above.ino())]),
@@ -1356,27 +1379,23 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
-    fn stage(&mut self, staged: Staged) -> Result<()> {
-        self.report.items += 1;
-        self.progress(&staged.source);
-        self.batch.push(staged);
-        if self.batch.full() {
-            self.land_batch();
-        }
-        Ok(())
-    }
-
-    fn land_batch(&mut self) -> bool {
+    fn land_batch(&mut self) {
         let staged = self.batch.take();
         if staged.is_empty() {
-            return true;
+            return;
         }
-        let synced = if self.ctx.wait_here() {
-            batch::sync_together(&staged).map_err(|e| format!("{e:#}"))
+        let synced = if staged.len() > 1
+            && staged
+                .iter()
+                .all(|entry| entry.copied.dev() == entry.above.dev())
+            && self.ctx.wait_here()
+        {
+            self.unflushed
+                .sync_batch(&staged[0].draft.file)
+                .map_err(|e| format!("{e:#}"))
         } else {
             Ok(false)
         };
-        let mut all = true;
         for mut entry in staged {
             let landed = if self.ctx.wait_here() {
                 match &synced {
@@ -1403,18 +1422,16 @@ impl<'a> Transfer<'a> {
                         .unflushed
                         .add(&source, draft.file)
                         .and_then(|()| self.unflushed.add_folder(parent, &folder));
+                    self.arrived(&source, target, None, (top, false, true));
                     if let Err(e) = flushed {
-                        all = false;
                         self.report.failed.push((source, format!("{e:#}")));
                         continue;
                     }
-                    self.arrived(&source, target, None, (top, false, true));
                     if top {
                         self.done(&source);
                     }
                 }
                 Err(error) => {
-                    all = false;
                     self.report.items -= 1;
                     self.report.bytes = self.report.bytes.saturating_sub(entry.meta.len());
                     if let Some(error) = error {
@@ -1424,7 +1441,6 @@ impl<'a> Transfer<'a> {
                 }
             }
         }
-        all
     }
 
     fn land_staged(&self, staged: &mut Staged, synced: bool) -> Result<fs::File> {
@@ -1432,13 +1448,14 @@ impl<'a> Transfer<'a> {
             source,
             target,
             draft,
+            copied,
             meta,
             old,
             above,
             ..
         } = staged;
         if !synced {
-            batch::sync_alone(target, &draft.file)?;
+            flush::flush(target, &draft.file)?;
         }
         still_there(old, target)?;
         let folder = open_folder(target.parent().context("missing destination folder")?)?;
@@ -1449,6 +1466,14 @@ impl<'a> Transfer<'a> {
         anyhow::ensure!(
             unchanged(meta, &source.symlink_metadata()?),
             "the source changed during the transfer"
+        );
+        let found = match draft.path() {
+            Some(path) => path.symlink_metadata()?,
+            None => draft.file.metadata()?,
+        };
+        anyhow::ensure!(
+            unchanged(copied, &found),
+            "the partial copy changed during the transfer"
         );
         draft.land(&Spot::at(target), true, source, self.ctx)?;
         Ok(folder)
@@ -3842,6 +3867,7 @@ mod replace_tests {
 
     fn replacing() -> OpContext {
         OpContext {
+            replace_all: Arc::new(AtomicBool::new(true)),
             conflict: Some(Arc::new(|conflict: &Conflict| {
                 if conflict.is_dir {
                     ConflictChoice::Merge
@@ -3928,6 +3954,80 @@ mod replace_tests {
         assert_eq!(names(&dst).len(), MANY);
         assert_eq!(holding(&dst, "new"), BATCH);
         assert_eq!(holding(&dst, "old"), MANY - BATCH);
+    }
+
+    #[test]
+    fn suspending_a_full_batch_leaves_every_unpublished_file_to_resume() {
+        let (dir, paths, dst) = pair(BATCH * 2);
+        let records = dir.path().join("records");
+        let task = crate::task::Task::Copy {
+            paths,
+            dest: dst.clone(),
+        };
+        let mut ctx = replacing();
+        ctx.journal = Some(Journal::begin_in(&records, &task).unwrap());
+        let suspended = ctx.suspended.clone();
+        ctx.progress = Some(Arc::new(move |progress| {
+            if progress.done_items == (2 * BATCH) as u64 {
+                suspended.store(true, Ordering::Release);
+            }
+        }));
+
+        let first = task.perform(&ctx);
+        assert!(first.suspended);
+        assert_eq!(first.replaced, BATCH);
+        assert_eq!(holding(&dst, "old"), BATCH);
+        ctx.journal.unwrap().paused();
+
+        let mut record = crate::journal::unfinished_in(&records).remove(0);
+        assert_eq!(record.left, BATCH);
+        record.tidy().unwrap();
+        let (task, journal) = record.resume().unwrap();
+        let ctx = OpContext {
+            journal: Some(journal),
+            ..replacing()
+        };
+        let report = task.perform(&ctx);
+        assert!(report.ok(), "{:?}", report.failed);
+        assert_eq!(report.replaced, BATCH * 2);
+        assert_eq!(holding(&dst, "new"), BATCH * 2);
+        assert_eq!(drafts(&dst), 0);
+    }
+
+    #[test]
+    fn a_real_file_named_like_a_pending_draft_is_a_new_copy() {
+        let (dir, mut paths, dst) = pair(2);
+        let source = dir.path().join("src/0.part");
+        fs::write(&source, "third").unwrap();
+        paths.push(source.clone());
+
+        let report = copy(&paths, &dst, &replacing());
+        assert!(report.ok(), "{:?}", report.failed);
+        assert_eq!(report.replaced, 2);
+        assert_eq!(report.copied, [(source, dst.join("0.part"))]);
+        assert_eq!(fs::read_to_string(dst.join("0.part")).unwrap(), "third");
+        assert_eq!(holding(&dst, "new"), 2);
+    }
+
+    #[test]
+    fn a_swapped_draft_is_neither_published_nor_removed() {
+        let (_dir, paths, dst) = pair(2);
+        let mut ctx = replacing();
+        let part = dst.join("0.part");
+        ctx.progress = Some(Arc::new(move |progress| {
+            if progress.done_items == 2 {
+                fs::remove_file(&part).unwrap();
+                fs::write(&part, "unrelated").unwrap();
+            }
+        }));
+
+        let report = copy(&paths, &dst, &ctx);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, paths[0]);
+        assert_eq!(report.created, [dst.join("1")]);
+        assert_eq!(fs::read_to_string(dst.join("0")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(dst.join("0.part")).unwrap(), "unrelated");
+        assert_eq!(fs::read_to_string(dst.join("1")).unwrap(), "new");
     }
 
     #[test]
