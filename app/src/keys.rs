@@ -2401,6 +2401,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn select_all_in_quick_look_copies_the_whole_file() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let mut written: String = (0..2000).map(|line| format!("line {line}\n\n")).collect();
+        written.push_str(&"one long line, ".repeat(2000));
+        written.push_str("\r\nend\n");
+        std::fs::write(f.path("a.txt"), &written).unwrap();
+        let clipboard = rune::clipboard::memory();
+        f.rt.use_clipboard(&clipboard);
+        f.set(|s| s.reload_current());
+        until(&mut f, |s| !s.pane().loading);
+        f.set(crate::actions::open_glance);
+        until(&mut f, |s| {
+            s.glance.as_ref().is_some_and(|glance| {
+                matches!(glance.content, crate::state::GlanceContent::Text { .. })
+            })
+        });
+        let first =
+            f.rt.elements()
+                .into_iter()
+                .find(|e| {
+                    e.text
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with("line 0"))
+                })
+                .expect("the text of the file")
+                .rect;
+        f.rt.pointer_down(first[0] + 2.0, first[1] + 2.0);
+        f.rt.pointer_up(first[0] + 2.0, first[1] + 2.0);
+        f.frame();
+        let ctrl = Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        };
+        f.press_with(Key::Command('a'), ctrl);
+        f.press_with(Key::Command('c'), ctrl);
+        let copied = clipboard.text().expect("something copied");
+        assert_eq!(*copied, written);
+    }
+
+    #[test]
     fn shift_arrows_skip_within_sound_and_plain_arrows_change_file() {
         let mut f = Fixture::new(&["a.wav", "b.wav"]);
         let rate = 8000u32;
