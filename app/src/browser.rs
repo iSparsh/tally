@@ -883,6 +883,7 @@ fn list(
                             &cfg,
                             &cols,
                             icon_size,
+                            viewport[0],
                             height,
                             focused,
                             [joined(i.checked_sub(1)), joined(Some(i + 1))],
@@ -958,6 +959,7 @@ fn list_row(
     config: &Config,
     columns: &[Column],
     icon_size: f32,
+    width: f32,
     height: f32,
     focused: bool,
     joined: [bool; 2],
@@ -966,6 +968,7 @@ fn list_row(
     want(pane, index);
     let path: Arc<Path> = entry.path().into();
     let selected = pane.is_selected(index);
+    let carries = selected && s.marquee.is_none();
     let pane_id = pane.id;
     let dropping = entry.is_dir_like() && is_drop_target(s, pane_id, &path);
     let press = {
@@ -1001,14 +1004,26 @@ fn list_row(
     } else {
         Color::TRANSPARENT
     })
-    .on_press(press)
-    .on_double_press(open)
+    .on_press(press.clone())
+    .on_double_press(open.clone())
     .on_secondary_press(context);
     if selected && !dropping && joined.contains(&true) {
         let [top, bottom] = joined.map(|j| if j { 0.0 } else { k.radius.md });
         r = r.corners([top, top, bottom, bottom]);
     }
-    r = drag_source(r, s, k, pane_id, &path, true);
+    if carries {
+        r = drag_source(r, s, k, pane_id, &path, true);
+    } else {
+        r = marquee::from_row(
+            r,
+            pane_id,
+            format!("{}-scroll", pane.scroll_key_for()),
+            marquee::Layout::List {
+                width,
+                row_height: height,
+            },
+        );
+    }
     if dropping {
         r = r.border(1.0, k.c.border_focus);
     } else if pane.shows_focus_ring(&path) {
@@ -1046,6 +1061,16 @@ fn list_row(
                 .min_w(0.0),
         ),
         None => item.child(name_text(entry, k, config).shrink()),
+    };
+    let item = if carries {
+        item
+    } else {
+        drag_source(item, s, k, pane_id, &path, true)
+            .role("none")
+            .focusable(false)
+            .on_press(press)
+            .on_double_press(open)
+            .on_secondary_press(context_handler(pane_id, path.clone()))
     };
     let located = pane.shows_location();
     let name_cell = row()

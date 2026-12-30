@@ -136,6 +136,7 @@ pub fn attach(
         pane_id,
         scroll_key,
         layout,
+        true,
     ))
 }
 
@@ -156,8 +157,12 @@ fn read_view(tx: &mut Tx, scroll_key: &str, f: impl FnOnce(&mut Ui, View, &mut T
     });
 }
 
-fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
-    rows.on_drag(move |s: &mut Ui, d, tx| match d.phase {
+pub fn from_row(row: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
+    gesture(row, pane_id, scroll_key, layout, false).touch_drag_axis(true)
+}
+
+fn gesture(area: El, pane_id: u64, scroll_key: String, layout: Layout, press_clears: bool) -> El {
+    area.on_drag(move |s: &mut Ui, d, tx| match d.phase {
         rune::Phase::Down => {
             s.focus_pane_id(pane_id);
             let mods = d.press_mods();
@@ -232,7 +237,7 @@ fn gesture(rows: El, pane_id: u64, scroll_key: String, layout: Layout) -> El {
                 pane.cursor = marquee.base_cursor;
                 pane.anchor = marquee.base_anchor;
                 pane.retain_shown();
-            } else if !marquee.active && marquee.mode == Mode::Replace {
+            } else if press_clears && !marquee.active && marquee.mode == Mode::Replace {
                 pane.clear_selection();
             }
             s.update_window_info();
@@ -853,6 +858,103 @@ mod runtime_tests {
         let picked = rt.state.pane().selection.len();
         assert!(picked > 1);
         assert_eq!(reported(&rt), picked);
+    }
+
+    #[test]
+    fn a_drag_from_the_empty_part_of_a_row_draws_a_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir, ViewMode::List);
+        let [x, _, w, _] = viewport(&rt);
+        rt.set_os_drag(true);
+        let row = |rt: &Runtime<Ui>, name: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.role == "option" && e.label.as_deref() == Some(name))
+                .map(|e| e.rect)
+                .expect("row")
+        };
+        let blank = x + w * 0.45;
+        let drag = |rt: &mut Runtime<Ui>, from: [f32; 2], to: [f32; 2]| {
+            rt.pointer_move(from[0], from[1]);
+            rt.pointer_down(from[0], from[1]);
+            rt.frame(FRAME);
+            rt.pointer_move(to[0], to[1]);
+            let carried = rt.take_drag_out().is_some();
+            rt.frame(FRAME);
+            (carried, rt.state.marquee.is_some())
+        };
+        let middle = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
+        let (first, last) = (row(&rt, "file-001.txt"), row(&rt, "file-004.txt"));
+        let held = drag(&mut rt, [blank, middle(first)], [blank + 9.0, middle(last)]);
+        assert_eq!(held, (false, true));
+        rt.pointer_up(blank + 9.0, middle(last));
+        rt.frame(FRAME);
+        assert_eq!(rt.state.pane().selection.len(), 4);
+        hold(&mut rt, 1.0);
+
+        let held = drag(&mut rt, [blank, middle(first)], [blank + 9.0, middle(last)]);
+        assert_eq!(held, (true, false));
+        rt.pointer_up(blank + 9.0, middle(last));
+        hold(&mut rt, 1.0);
+        rt.update(|s, _| s.pane_mut().clear_selection());
+        rt.frame(FRAME);
+
+        let name = [x + 60.0, middle(first)];
+        for spot in [[blank, middle(first)], name] {
+            rt.pointer_move(spot[0], spot[1]);
+            rt.pointer_down(spot[0], spot[1]);
+            rt.pointer_up(spot[0], spot[1]);
+            rt.frame(FRAME);
+            assert_eq!(rt.state.pane().selection.len(), 1, "{spot:?}");
+            rt.update(|s, _| s.pane_mut().clear_selection());
+            hold(&mut rt, 1.0);
+        }
+        let held = drag(&mut rt, name, [name[0], middle(last)]);
+        assert_eq!(held, (true, false));
+    }
+
+    #[test]
+    fn a_finger_swiping_over_rows_still_scrolls() {
+        use rune::TouchPhase;
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir, ViewMode::List);
+        let [x, y, w, h] = viewport(&rt);
+        let (blank, start) = (x + w * 0.45, y + h * 0.8);
+        rt.touch(1, TouchPhase::Started, blank, start, 0.0);
+        for step in 1..=10u8 {
+            let at = f64::from(step) * FRAME;
+            let to = start - f32::from(step) * 20.0;
+            rt.touch(1, TouchPhase::Moved, blank, to, at);
+            rt.frame(FRAME);
+        }
+        assert!(rt.state.marquee.is_none());
+        rt.touch(1, TouchPhase::Ended, blank, start - 200.0, 11.0 * FRAME);
+        rt.frame(FRAME);
+        assert!(rt.scroll_offset_f64(&scroll_key(&rt)).unwrap().1 > 100.0);
+        assert!(rt.state.pane().selection.is_empty());
+    }
+
+    #[test]
+    fn a_box_started_on_a_row_keeps_growing_past_the_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir, ViewMode::List);
+        let [x, y, w, h] = viewport(&rt);
+        let blank = x + w * 0.45;
+        rt.pointer_move(blank, y + 20.0);
+        rt.pointer_down(blank, y + 20.0);
+        rt.frame(FRAME);
+        rt.pointer_move(blank, y + h / 2.0);
+        rt.frame(FRAME);
+        rt.pointer_move(blank, y + h + 40.0);
+        hold(&mut rt, 2.0);
+        let early = rt.state.pane().selection.len();
+        hold(&mut rt, 2.0);
+        let late = rt.state.pane().selection.len();
+        assert!(late > early, "{early} {late}");
+        rt.pointer_up(blank, y + h + 40.0);
+        rt.frame(FRAME);
+        assert!(rt.state.marquee.is_none());
+        assert_eq!(rt.state.pane().selection.len(), late);
     }
 
     fn row_heights_follow(view: ViewMode, group: GroupKey, change: fn(&mut Config)) {
