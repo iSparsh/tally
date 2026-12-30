@@ -2,15 +2,49 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use rune::Image;
+use parking_lot::Mutex;
+use rune::{Image, ImageCache, SurfaceFit};
 
 const IMAGES_KEPT: usize = 1024;
 const FAILURES_KEPT: usize = 8192;
+const ORIGINALS_KEPT: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    pub side: f32,
+    pub fill: bool,
+    pub scale: f32,
+}
+
+impl Bounds {
+    pub fn load(self, images: &ImageCache, cached: &Path) -> Image {
+        let fit = if self.fill {
+            SurfaceFit::Fill
+        } else {
+            SurfaceFit::Fit
+        };
+        images.file_resized(cached, [self.side; 2], self.scale, fit)
+    }
+}
+
+#[derive(Clone)]
+pub struct Cached {
+    pub file: PathBuf,
+    pub natural: f32,
+}
+
+struct Source {
+    cached: Cached,
+    bounds: Bounds,
+    next: Option<(Bounds, Image)>,
+}
 
 #[derive(Default)]
 pub struct Thumbs {
     images: HashMap<PathBuf, Option<Image>>,
     errors: HashMap<PathBuf, String>,
+    sources: Mutex<HashMap<PathBuf, Source>>,
+    originals: Mutex<VecDeque<(PathBuf, Image)>>,
     oldest: VecDeque<(u64, PathBuf)>,
     failed: VecDeque<(u64, PathBuf)>,
     stamps: HashMap<PathBuf, u64>,
@@ -86,6 +120,7 @@ impl Thumbs {
             self.stamps.remove(&path);
             self.images.remove(&path);
             self.errors.remove(&path);
+            self.forget(&path);
             if holds {
                 self.live_images = self.live_images.saturating_sub(1);
             } else {
@@ -95,8 +130,85 @@ impl Thumbs {
         self.trim(holds);
     }
 
+    fn forget(&mut self, path: &Path) {
+        self.sources.get_mut().remove(path);
+        self.originals.get_mut().retain(|(held, _)| held != path);
+    }
+
+    pub fn insert_sized(&mut self, path: PathBuf, cached: Cached, bounds: Bounds, image: Image) {
+        self.insert(path.clone(), Some(image));
+        let source = Source {
+            cached,
+            bounds,
+            next: None,
+        };
+        self.sources.get_mut().insert(path, source);
+    }
+
+    pub fn sized(
+        &self,
+        path: &Path,
+        bounds: Bounds,
+        load: impl FnOnce(&Path) -> Image,
+    ) -> Option<Image> {
+        let held = self.images.get(path)?.as_ref()?;
+        let mut sources = self.sources.lock();
+        let Some(source) = sources.get_mut(path) else {
+            return Some(held.clone());
+        };
+        if source.bounds == bounds {
+            source.next = None;
+            return Some(held.clone());
+        }
+        if source
+            .next
+            .as_ref()
+            .is_none_or(|(asked, _)| *asked != bounds)
+        {
+            source.next = Some((bounds, load(&source.cached.file)));
+        }
+        let ready = source.next.as_ref().filter(|(_, image)| image.is_ready());
+        Some(ready.map_or(held, |(_, image)| image).clone())
+    }
+
+    pub fn original(&self, path: &Path, load: impl FnOnce(&Cached) -> Image) -> Option<Image> {
+        let held = self.images.get(path)?.as_ref()?;
+        let Some(cached) = self.sources.lock().get(path).map(|s| s.cached.clone()) else {
+            return Some(held.clone());
+        };
+        let mut originals = self.originals.lock();
+        let image = originals
+            .iter()
+            .position(|(held, _)| held == path)
+            .and_then(|at| originals.remove(at))
+            .map_or_else(|| load(&cached), |(_, image)| image);
+        originals.push_back((path.to_path_buf(), image.clone()));
+        if originals.len() > ORIGINALS_KEPT {
+            originals.pop_front();
+        }
+        Some(image)
+    }
+
+    pub fn sharpest(&self, path: &Path, load: impl FnOnce(&Cached) -> Image) -> Option<Image> {
+        let original = self.original(path, load)?;
+        if original.is_ready() {
+            return Some(original);
+        }
+        self.images.get(path)?.clone()
+    }
+
+    pub fn settle(&mut self) {
+        for (path, source) in self.sources.get_mut() {
+            if let Some((bounds, image)) = source.next.take_if(|(_, image)| image.is_ready()) {
+                source.bounds = bounds;
+                self.images.insert(path.clone(), Some(image));
+            }
+        }
+    }
+
     pub fn insert(&mut self, path: PathBuf, image: Option<Image>) {
         self.errors.remove(&path);
+        self.forget(&path);
         let holds = image.is_some();
         let moved = match self.images.get_mut(&path) {
             Some(held) => {
@@ -147,6 +259,9 @@ impl Thumbs {
         self.images
             .retain(|path, image| keep(path, image.is_some()));
         let images = &self.images;
+        let ready = |path: &Path| images.get(path).is_some_and(Option::is_some);
+        self.sources.get_mut().retain(|path, _| ready(path));
+        self.originals.get_mut().retain(|(path, _)| ready(path));
         self.stamps.retain(|path, _| images.contains_key(path));
         let stamps = &self.stamps;
         self.oldest
@@ -163,6 +278,8 @@ impl Thumbs {
     pub fn clear(&mut self) {
         self.images.clear();
         self.errors.clear();
+        self.sources.get_mut().clear();
+        self.originals.get_mut().clear();
         self.oldest.clear();
         self.failed.clear();
         self.stamps.clear();
@@ -202,6 +319,35 @@ mod tests {
         assert_eq!(thumbs.oldest.len(), IMAGES_KEPT);
         assert!(thumbs.get(&path).is_some_and(Option::is_some));
         assert_eq!(thumbs.len(), IMAGES_KEPT);
+    }
+
+    #[test]
+    fn a_thumbnail_is_resized_when_the_display_scale_changes() {
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cached");
+        image::RgbaImage::new(256, 256)
+            .save_with_format(&file, image::ImageFormat::Png)
+            .unwrap();
+        let at = |scale| Bounds {
+            side: 16.0,
+            fill: false,
+            scale,
+        };
+        let cached = Cached {
+            file: file.clone(),
+            natural: 256.0,
+        };
+        let path = PathBuf::from("/tmp/tally-thumbs-scaled");
+        let mut thumbs = Thumbs::default();
+        thumbs.insert_sized(path.clone(), cached, at(1.0), at(1.0).load(&cache, &file));
+        let sharper = at(2.0).load(&cache, &file);
+        sharper.wait().unwrap();
+        thumbs.sized(&path, at(2.0), |file| at(2.0).load(&cache, file));
+        thumbs.settle();
+        assert_eq!(thumbs[&path].as_ref().and_then(Image::size), Some([32, 32]));
+        thumbs.retain(|_, _| false);
+        assert!(thumbs.original(&path, |_| sharper.clone()).is_none());
     }
 
     #[test]

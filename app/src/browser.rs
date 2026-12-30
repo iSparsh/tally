@@ -24,6 +24,7 @@ use crate::selection::Selection;
 use crate::state::{
     DropSite, InlineEdit, InlineKind, InlineSpot, Pane, Row, SpringTarget, Ui, stray,
 };
+use crate::thumbs::{Bounds, Cached};
 
 const NEED_WIDTH: f32 = 420.0;
 const ROW_HEIGHT_COMPACT: f32 = 28.0;
@@ -281,9 +282,32 @@ fn find_entry<'a>(pane: &'a Pane, path: &Path) -> Option<&'a Entry> {
         .find_map(|entries| entries.find(path))
 }
 
+pub(crate) fn thumb_bounds(view: ViewMode, zoom: Option<f32>, config: &Config) -> Bounds {
+    let (side, fill) = match view {
+        ViewMode::List => (config.list_icon_size(), false),
+        ViewMode::Grid => (zoom.unwrap_or(config.views.grid_icon_size), true),
+        ViewMode::Miller => (config.miller_icon_size(), false),
+    };
+    Bounds {
+        side,
+        fill,
+        scale: display_scale(),
+    }
+}
+
+pub(crate) fn full_image(s: &Ui, cached: &Cached) -> rune::Image {
+    s.services
+        .images()
+        .file(&cached.file, cached.natural, display_scale())
+}
+
 fn drag_visual(s: &Ui, pane: &Pane, entry: &Entry) -> drag_card::Visual {
-    if let Some(Some(image)) = pane.thumbnails.get(&entry.path()) {
-        return drag_card::Visual::Picture(image.clone());
+    let original = |cached: &Cached| full_image(s, cached);
+    if let Some(image) = pane.thumbnails.original(&entry.path(), original) {
+        image.pixels();
+        if image.wait().is_ok() {
+            return drag_card::Visual::Picture(image);
+        }
     }
     if let Some(image) = system_icon(s, &s.services.config(), entry, drag_card::VISUAL)
         && image.size().is_some()
@@ -1476,9 +1500,15 @@ fn entry_visual(
     size: f32,
     tile: bool,
 ) -> El {
-    let held = pane.thumbnails.get(path);
-    let thumb = held.and_then(|i| i.as_ref());
-    if held.is_none()
+    let bounds = Bounds {
+        side: size,
+        fill: tile,
+        scale: display_scale(),
+    };
+    let thumb = pane.thumbnails.sized(path, bounds, |cached| {
+        bounds.load(s.services.images(), cached)
+    });
+    if pane.thumbnails.get(path).is_none()
         && entry.has_details()
         && !entry.is_dir_like()
         && (entry.is_symlink() || config.thumbnails.allows(entry.size))
@@ -1492,7 +1522,7 @@ fn entry_visual(
             (entry.size, entry.modified),
         );
     }
-    let visual = match thumb {
+    let visual = match &thumb {
         Some(image) if tile => el()
             .size(size, size)
             .radius(k.radius.md)

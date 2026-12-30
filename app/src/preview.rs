@@ -88,6 +88,10 @@ fn shown_entry(pane: &Pane) -> Option<&Entry> {
     }
 }
 
+pub(crate) fn shows(s: &Ui, path: &Path) -> bool {
+    s.preview_open && shown_entry(s.pane()).is_some_and(|entry| entry.path() == path)
+}
+
 fn changeable(s: &Ui, entry: &Entry) -> bool {
     let path = entry.path();
     s.chooser.is_none()
@@ -527,10 +531,9 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     }
 
     let kind = crate::glance::kind_of(&entry, None);
-    let thumb = pane
-        .thumbnails
-        .get(&entry.path())
-        .and_then(|image| image.as_ref());
+    let thumb = pane.thumbnails.sharpest(&entry.path(), |cached| {
+        crate::browser::full_image(s, cached)
+    });
     let blocked = local && thumbnail_blocked(&config.thumbnails, &entry, kind);
     let pending = local && !blocked && !pane.thumbnails.contains_key(&entry.path());
     if pending {
@@ -544,7 +547,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         );
     }
     let (visual_w, visual_h) = visual_size(info, thumb_size);
-    let visual = if let Some(image) = thumb {
+    let visual = if let Some(image) = &thumb {
         k.elevate(
             el().size(visual_w, visual_h)
                 .radius(k.radius.md)

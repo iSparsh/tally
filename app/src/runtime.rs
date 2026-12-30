@@ -9,6 +9,7 @@ use crate::actions;
 use crate::services::newest::Lane;
 use crate::services::{AppCommand, OpEvent, PortalRequest, PortalResponse};
 use crate::state::{Dialog, StatusNote, Ui};
+use crate::thumbs::Cached;
 
 pub const STATUS_NOTE_TTL: Duration = Duration::from_secs(4);
 const SUGGESTION_LIMIT: usize = 8;
@@ -95,10 +96,13 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         s.scale_seen = scale;
         changed = true;
     }
+    for pane in s.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+        pane.thumbnails.settle();
+    }
     let events = s.services.drain(s.id);
     let mut sizes = std::collections::HashMap::new();
     for event in events {
-        changed = true;
+        changed |= repaints(s, &event);
         handle_event(s, event, tx, &mut sizes);
     }
     if s.dialog.is_none()
@@ -299,6 +303,23 @@ pub fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn repaints(s: &Ui, event: &crate::services::Event) -> bool {
+    let crate::services::Event::Thumbnail {
+        path,
+        result: Ok(None),
+        ..
+    } = event
+    else {
+        return true;
+    };
+    s.glance.as_ref().is_some_and(|g| g.entry.path() == *path)
+        || crate::preview::shows(s, path)
+        || s.tabs
+            .iter()
+            .flat_map(|tab| &tab.panes)
+            .any(|pane| matches!(pane.thumbnails.get(path), Some(Some(_))))
+}
+
 fn handle_event(
     s: &mut Ui,
     event: crate::services::Event,
@@ -461,14 +482,23 @@ fn handle_event(
             match &result {
                 Ok(Some(cached)) => {
                     let natural = if large { 512.0 } else { 256.0 };
-                    let image =
-                        s.services
-                            .images()
-                            .file(cached, natural, crate::browser::display_scale());
+                    let cached = Cached {
+                        file: cached.clone(),
+                        natural,
+                    };
+                    let config = s.services.config();
+                    let zoom = s.icon_size;
                     for tab in &mut s.tabs {
                         for pane in &mut tab.panes {
                             if pane.shows_file(&path, stamp) {
-                                pane.thumbnails.insert(path.clone(), Some(image.clone()));
+                                let bounds = crate::browser::thumb_bounds(pane.view, zoom, &config);
+                                let image = bounds.load(s.services.images(), &cached.file);
+                                pane.thumbnails.insert_sized(
+                                    path.clone(),
+                                    cached.clone(),
+                                    bounds,
+                                    image,
+                                );
                             }
                         }
                     }
@@ -1436,3 +1466,5 @@ mod listing_tear;
 mod search_tests;
 #[cfg(test)]
 mod suggestion_tests;
+#[cfg(test)]
+mod thumbnail_tests;
