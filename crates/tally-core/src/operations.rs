@@ -2408,6 +2408,7 @@ fn tree_stamp(root: &Path) -> io::Result<TreeStamp> {
     }
     fn walk(dir: &Path, relative: &Path, ancestors: &HashSet<(u64, u64)>) -> io::Result<TreeStamp> {
         use rayon::prelude::*;
+        crate::process::cap_parallelism();
         let entries: Vec<fs::DirEntry> = fs::read_dir(dir)?.collect::<io::Result<_>>()?;
         let parts: Vec<io::Result<TreeStamp>> = entries
             .par_iter()

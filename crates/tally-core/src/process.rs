@@ -30,10 +30,28 @@ const LOCALE: &str = "C";
 const NEUTRAL_DIR: &str = "/";
 const LAUNCHER: &str = "tally-launch";
 const LARGE_BLOCK: libc::c_int = 128 * 1024;
+const MAX_RAYON_THREADS: usize = 8;
+
+static POOL_CAPPED: std::sync::Once = std::sync::Once::new();
 
 #[cfg_attr(not(test), expect(unsafe_code))]
 pub fn return_large_blocks() {
     unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, LARGE_BLOCK) };
+}
+
+pub fn cap_parallelism() {
+    POOL_CAPPED.call_once(|| {
+        if std::env::var_os("RAYON_NUM_THREADS").is_some() {
+            return;
+        }
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, MAX_RAYON_THREADS);
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("tally-pool-{i}"))
+            .build_global();
+    });
 }
 
 #[derive(Clone, Copy, Debug)]
