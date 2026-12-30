@@ -673,33 +673,36 @@ mod tests {
 
     #[test]
     fn return_never_trusts_an_unknown_host_and_escape_cancels_the_prompt() {
-        let mut f = crate::keys::tests::Fixture::new(&["a.txt"]);
-        let window = f.rt.state.id;
-        let request = Request::Question(prompt::Question {
-            location: "sftp://host".into(),
-            message: "The host key is unknown.".into(),
-            choices: vec!["Log In Anyway".into(), "Cancel".into()],
-        });
-        let (send, receive) = bounded(1);
-        let worker = std::thread::spawn(move || {
-            ask_in(
-                request,
-                &Cancel::default(),
-                PATIENCE,
-                window,
-                move |_, id| send.send(id).unwrap(),
-                |_, _| {},
-            )
-        });
-        let id = receive.recv().unwrap();
-        let form = take(id).unwrap();
-        f.set(|s| s.dialog = Some(Dialog::RemoteAuth { id, form }));
-        let open = |s: &Ui| matches!(s.dialog, Some(Dialog::RemoteAuth { .. }));
-        f.assert_return_never_answers(open);
-        f.assert_return_never_confirms("Log In Anyway", open);
-        f.press(rune::Key::Escape);
-        assert!(f.rt.state.dialog.is_none());
-        assert!(matches!(worker.join().unwrap(), Reply::Cancel));
+        for key in [rune::Key::Enter, rune::Key::Escape] {
+            let mut f = crate::keys::tests::Fixture::new(&["a.txt"]);
+            let window = f.rt.state.id;
+            let request = Request::Question(prompt::Question {
+                location: "sftp://host".into(),
+                message: "The host key is unknown.".into(),
+                choices: vec!["Log In Anyway".into(), "Cancel".into()],
+            });
+            let (send, receive) = bounded(1);
+            let worker = std::thread::spawn(move || {
+                ask_in(
+                    request,
+                    &Cancel::default(),
+                    PATIENCE,
+                    window,
+                    move |_, id| send.send(id).unwrap(),
+                    |_, _| {},
+                )
+            });
+            let id = receive.recv().unwrap();
+            let form = take(id).unwrap();
+            f.set(|s| s.dialog = Some(Dialog::RemoteAuth { id, form }));
+            let open = |s: &Ui| matches!(s.dialog, Some(Dialog::RemoteAuth { .. }));
+            f.assert_return_never_answers(open);
+            f.assert_return_never_confirms("Log In Anyway", open);
+            f.focus_button("Cancel");
+            f.press(key);
+            assert!(f.rt.state.dialog.is_none());
+            assert!(matches!(worker.join().unwrap(), Reply::Cancel));
+        }
     }
 
     #[test]
