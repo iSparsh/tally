@@ -149,6 +149,15 @@ pub(crate) enum Patch {
     Changed,
 }
 
+pub(crate) struct PatchContext<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) show_hidden: bool,
+    pub(crate) mounts: &'a MountGuard,
+    pub(crate) rules: &'a CompiledRules,
+    pub(crate) root_ignore: &'a IgnoreChain,
+    pub(crate) watch: Option<&'a WatchCore>,
+}
+
 pub struct Index {
     pub(crate) names: Names,
     pub(crate) blocks: Blocks,
@@ -641,15 +650,7 @@ impl Index {
         })
     }
 
-    pub(crate) fn reset_tree(
-        &mut self,
-        root: &Path,
-        rel: &Path,
-        show_hidden: bool,
-        mounts: &MountGuard,
-        rules: &CompiledRules,
-        watch: Option<&WatchCore>,
-    ) -> bool {
+    pub(crate) fn reset_tree(&mut self, rel: &Path, ctx: &PatchContext<'_>) -> bool {
         let parent = match self.parent(rel.as_os_str().as_bytes()) {
             Ok(parent) => parent,
             Err(reason) => {
@@ -665,34 +666,24 @@ impl Index {
             self.mark_partial(reason);
             return true;
         }
-        let full = root.join(rel);
-        if !rel.as_os_str().is_empty() && mounts.skip_subdir(&full) {
+        let full = ctx.root.join(rel);
+        if !rel.as_os_str().is_empty() && ctx.mounts.skip_subdir(&full) {
             self.reclaim();
             return true;
         }
         if full.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-            self.fill_subtrees(
-                root,
-                &[rel.as_os_str().as_bytes().to_vec()],
-                show_hidden,
-                mounts,
-                rules,
-                watch,
-            );
+            let parent_ignore = if ctx.rules.respect_gitignore {
+                ctx.root_ignore.for_parent(ctx.root, rel)
+            } else {
+                IgnoreChain::default()
+            };
+            self.fill_subtrees(&[rel.as_os_str().as_bytes().to_vec()], &parent_ignore, ctx);
         }
         self.reclaim();
         true
     }
 
-    pub(crate) fn patch_dir(
-        &mut self,
-        root: &Path,
-        rel: &Path,
-        show_hidden: bool,
-        mounts: &MountGuard,
-        rules: &CompiledRules,
-        watch: Option<&WatchCore>,
-    ) -> Patch {
+    pub(crate) fn patch_dir(&mut self, rel: &Path, ctx: &PatchContext<'_>) -> Patch {
         let parent = match self.parent(rel.as_os_str().as_bytes()) {
             Ok(parent) => parent,
             Err(reason) => {
@@ -703,12 +694,12 @@ impl Index {
         if !self.has_directory(parent) {
             return Patch::Skipped;
         }
-        let full = root.join(rel);
-        if !rel.as_os_str().is_empty() && mounts.skip_subdir(&full) {
+        let full = ctx.root.join(rel);
+        if !rel.as_os_str().is_empty() && ctx.mounts.skip_subdir(&full) {
             return Patch::Skipped;
         }
-        if let Some(watch) = watch
-            && mounts.can_watch_dir(&full)
+        if let Some(watch) = ctx.watch
+            && ctx.mounts.can_watch_dir(&full)
         {
             let _ = watch.arm(rel);
         }
@@ -761,10 +752,18 @@ impl Index {
             return Patch::Changed;
         };
 
-        let dir_ignore = IgnoreChain::for_dir(root, rel, rules.respect_gitignore);
+        let dir_ignore = if ctx.rules.respect_gitignore {
+            ctx.root_ignore.for_parent(ctx.root, rel).enter_dir(
+                &full,
+                listing.has_gitignore,
+                listing.has_git_dir,
+            )
+        } else {
+            IgnoreChain::default()
+        };
         let mut wanted = HashMap::new();
-        for (name, flags) in listing.visible_entries(show_hidden) {
-            if !allowed_entry(&full, name, flags.is_dir(), rules, &dir_ignore) {
+        for (name, flags) in listing.visible_entries(ctx.show_hidden) {
+            if !allowed_entry(&full, name, flags.is_dir(), ctx.rules, &dir_ignore) {
                 continue;
             }
             match self.names.intern(name.as_bytes()) {
@@ -788,7 +787,7 @@ impl Index {
         }
         let mut mutated = !removed_trees.is_empty();
         for name in removed_trees {
-            if let Some(watch) = watch {
+            if let Some(watch) = ctx.watch {
                 watch.forget(&rel.join(OsStr::from_bytes(self.names.get(name))));
             }
             let dir = match self.blocks.directory(&self.names, parent, name) {
@@ -853,32 +852,32 @@ impl Index {
             self.epoch = epoch_before;
             return Patch::Unchanged;
         }
-        self.fill_subtrees(root, &added_dirs, show_hidden, mounts, rules, watch);
+        self.fill_subtrees(&added_dirs, &dir_ignore, ctx);
         self.reclaim();
         Patch::Changed
     }
 
     fn fill_subtrees(
         &mut self,
-        root: &Path,
         added: &[Vec<u8>],
-        show_hidden: bool,
-        mounts: &MountGuard,
-        rules: &CompiledRules,
-        watch: Option<&WatchCore>,
+        parent_ignore: &IgnoreChain,
+        ctx: &PatchContext<'_>,
     ) {
-        let mut pending = added.to_vec();
-        while let Some(raw) = pending.pop() {
+        let mut pending: Vec<(Vec<u8>, IgnoreChain)> = added
+            .iter()
+            .map(|raw| (raw.clone(), parent_ignore.clone()))
+            .collect();
+        while let Some((raw, parent)) = pending.pop() {
             if self.storage_refused() {
                 return;
             }
             let rel = Path::new(OsStr::from_bytes(&raw));
-            let full = root.join(rel);
-            if !rel.as_os_str().is_empty() && mounts.skip_subdir(&full) {
+            let full = ctx.root.join(rel);
+            if !rel.as_os_str().is_empty() && ctx.mounts.skip_subdir(&full) {
                 continue;
             }
-            if let Some(watch) = watch
-                && mounts.can_watch_dir(&full)
+            if let Some(watch) = ctx.watch
+                && ctx.mounts.can_watch_dir(&full)
             {
                 let _ = watch.arm(rel);
             }
@@ -901,13 +900,27 @@ impl Index {
             if let Some(reason) = entries.partial {
                 self.mark_partial(reason);
             }
-            let dir_ignore = IgnoreChain::for_dir(root, rel, rules.respect_gitignore);
-            if !self.push_directory_read(root, rel, &entries, show_hidden, rules, &dir_ignore) {
+            let dir_ignore = if ctx.rules.respect_gitignore {
+                parent.enter_dir(&full, entries.has_gitignore, entries.has_git_dir)
+            } else {
+                IgnoreChain::default()
+            };
+            if !self.push_directory_read(
+                ctx.root,
+                rel,
+                &entries,
+                ctx.show_hidden,
+                ctx.rules,
+                &dir_ignore,
+            ) {
                 return;
             }
-            for (name, flags) in entries.visible_entries(show_hidden) {
-                if flags.is_dir() && allowed_entry(&full, name, true, rules, &dir_ignore) {
-                    pending.push(rel.join(name).as_os_str().as_bytes().to_vec());
+            for (name, flags) in entries.visible_entries(ctx.show_hidden) {
+                if flags.is_dir() && allowed_entry(&full, name, true, ctx.rules, &dir_ignore) {
+                    pending.push((
+                        rel.join(name).as_os_str().as_bytes().to_vec(),
+                        dir_ignore.clone(),
+                    ));
                 }
             }
         }

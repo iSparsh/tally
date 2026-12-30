@@ -1078,6 +1078,134 @@ mod tests {
         paths
     }
 
+    fn walked_paths(root: &Path, rules: &SearchRules) -> Vec<(Vec<u8>, bool)> {
+        let mounts = MountGuard::from_system();
+        let compiled = CompiledRules::new(root, rules);
+        let index = std::sync::Mutex::new(Index::new());
+        let cancel = AtomicBool::new(false);
+        let indexed = std::sync::atomic::AtomicUsize::new(0);
+        let ctx = crate::search::walk::WalkContext {
+            index: &index,
+            root,
+            show_hidden: false,
+            mounts: &mounts,
+            rules: &compiled,
+            cancel: &cancel,
+            indexed: &indexed,
+            watch: None,
+        };
+        crate::search::walk::walk_local(&ctx);
+        let index = index.into_inner().unwrap();
+        let mut paths: Vec<_> = (0..index.len())
+            .map(|row| (index.raw(row), index.is_dir(row)))
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn indexed_paths(session: &mut SearchSession) -> Vec<(Vec<u8>, bool)> {
+        let root = session.scope().to_path_buf();
+        let mut paths: Vec<_> = session
+            .query("file:", 10_000, &root, None)
+            .hits
+            .into_iter()
+            .map(|hit| (hit.rel_path, hit.is_dir))
+            .collect();
+        paths.extend(
+            session
+                .query("dir:", 10_000, &root, None)
+                .hits
+                .into_iter()
+                .map(|hit| (hit.rel_path, hit.is_dir)),
+        );
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn nested_gitignore_exclude_and_subtree_patches_match_walk_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(
+            root.join(".git/info/exclude"),
+            "*.excluded\n!keep.excluded\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".gitignore"), "*.log\n!important.log\nbuild/\n").unwrap();
+        for rel in [
+            "keep.txt",
+            "drop.log",
+            "important.log",
+            "drop.excluded",
+            "keep.excluded",
+            "build/ignored.txt",
+            "sub/note.md",
+            "sub/drop.tmp",
+            "sub/saved.tmp",
+            "sub/local_only.txt",
+            "sub/sub.log",
+            "sub/deep/item.txt",
+            "sub/deep/drop.tmp",
+        ] {
+            let full = root.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "x").unwrap();
+        }
+        std::fs::write(
+            root.join("sub/.gitignore"),
+            "*.tmp\n!saved.tmp\nlocal_only.txt\n!sub.log\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("keep.txt", root.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("keep.txt", root.join("link.log")).unwrap();
+
+        let rules = SearchRules {
+            respect_gitignore: true,
+            exclude: Vec::new(),
+        };
+        let mut session =
+            SearchSession::open_with_rules(root.clone(), false, false, rules.clone(), None)
+                .unwrap();
+        session.wait_walk();
+        assert_eq!(indexed_paths(&mut session), walked_paths(&root, &rules));
+
+        let fresh = root.join("fresh");
+        std::fs::create_dir_all(fresh.join("nested")).unwrap();
+        std::fs::write(fresh.join(".gitignore"), "*.skip\n!keep.skip\n").unwrap();
+        std::fs::write(fresh.join("nested/.gitignore"), "!nested.skip\n*.deep\n").unwrap();
+        for rel in [
+            "keep.skip",
+            "drop.skip",
+            "nested/nested.skip",
+            "nested/other.deep",
+            "nested/visible.txt",
+            "nested/ignored.log",
+            "nested/drop.excluded",
+            "nested/keep.excluded",
+        ] {
+            std::fs::write(fresh.join(rel), "x").unwrap();
+        }
+        session.patch_paths(std::slice::from_ref(&fresh));
+        assert_eq!(indexed_paths(&mut session), walked_paths(&root, &rules));
+
+        std::fs::write(fresh.join(".gitignore"), "*.skip\nnested/\n").unwrap();
+        session.patch_paths(&[fresh.join(".gitignore")]);
+        assert_eq!(indexed_paths(&mut session), walked_paths(&root, &rules));
+
+        std::fs::remove_file(fresh.join(".gitignore")).unwrap();
+        session.patch_paths(&[fresh.join(".gitignore")]);
+        assert_eq!(indexed_paths(&mut session), walked_paths(&root, &rules));
+
+        std::fs::write(root.join("sub/deep/.gitignore"), "item.txt\n").unwrap();
+        session.patch_paths(&[root.join("sub/deep/.gitignore")]);
+        assert_eq!(indexed_paths(&mut session), walked_paths(&root, &rules));
+
+        std::fs::remove_file(root.join("sub/deep/.gitignore")).unwrap();
+        session.patch_paths(&[root.join("sub/deep/.gitignore")]);
+        assert_eq!(indexed_paths(&mut session), walked_paths(&root, &rules));
+    }
+
     #[test]
     fn excluded_words_hide_paths_in_any_case_and_folder() {
         let dir = tempfile::tempdir().unwrap();
