@@ -1,4 +1,4 @@
-%{!?upstream:%global upstream 0.1.0-alpha.3}
+%{!?upstream:%global upstream 0.1.0-alpha.4}
 %global debug_package %{nil}
 %global __strip /bin/true
 

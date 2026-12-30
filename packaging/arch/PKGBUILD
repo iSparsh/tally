@@ -1,6 +1,6 @@
 pkgname=tally-fm-bin
 _name=tally-fm
-_upstream=0.1.0-alpha.3
+_upstream=0.1.0-alpha.4
 pkgver=${_upstream/-/}
 pkgrel=1
 pkgdesc='Fast, native file manager for Wayland'
