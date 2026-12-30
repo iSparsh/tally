@@ -4735,7 +4735,13 @@ impl Transfer<'_> {
     ) -> Result<()> {
         let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
         let children = file.enumerate_children("standard::name", flags, gio::Cancellable::NONE)?;
+        let mut entries = Vec::new();
         while let Some(info) = children.next_file(gio::Cancellable::NONE)? {
+            self.check()?;
+            entries.push(info);
+        }
+        entries.sort_by_cached_key(named::name);
+        for info in entries {
             self.check()?;
             let name = named::name(&info).context("invalid folder entry")?;
             let child = children.child(&info);
