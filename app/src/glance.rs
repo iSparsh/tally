@@ -30,6 +30,7 @@ use crate::state::{Glance, GlanceContent, Playhead, Ui};
 
 const PREVIEW_MIN_PX: f32 = 960.0;
 const PREVIEW_MAX_PX: f32 = 3200.0;
+const SHOWN_LIMITS: rune::ImageLimits = rune::ImageLimits::new().with_gpu_only(true);
 const FALLBACK_LONG_SIDE: f32 = 1600.0;
 const DEFAULT_PIXEL_RATIO: f32 = 2.0;
 const PAGE_DETAIL_PX: u32 = 4800;
@@ -190,7 +191,9 @@ fn keep_image(services: &crate::services::Services, path: &Path, points: f32) ->
         if let Some(image) = handles.get(path) {
             return image.clone();
         }
-        let image = services.images().file(path, points, 2.0);
+        let image = services
+            .images()
+            .file_scaled_with_limits(path, points, 2.0, SHOWN_LIMITS);
         if handles.len() > 8 {
             handles.clear();
         }
@@ -752,10 +755,12 @@ pub fn on_thumbnail(
             if kind == Kind::Image {
                 let replace = !matches!(glance.content, GlanceContent::Image { .. });
                 if replace {
-                    let image =
-                        ui.services
-                            .images()
-                            .file_scaled(cached, preview_px(ui.window_size), 1.0);
+                    let image = ui.services.images().file_scaled_with_limits(
+                        cached,
+                        preview_px(ui.window_size),
+                        1.0,
+                        SHOWN_LIMITS,
+                    );
                     glance.content = GlanceContent::Image { image };
                 }
             } else {

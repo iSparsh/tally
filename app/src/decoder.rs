@@ -62,6 +62,7 @@ fn still_limits() -> rune::ImageLimits {
         .with_max_source_pixels(IMAGE_MAX_PIXELS)
         .with_max_source_alloc(IMAGE_MAX_ALLOC)
         .with_first_frame_only(true)
+        .with_mips(false)
 }
 
 fn motion_limits() -> rune::ImageLimits {
@@ -268,12 +269,12 @@ fn needs_image_crate(bytes: &[u8]) -> bool {
 }
 
 fn draw_svg(bytes: &[u8], max_px: u32) -> Result<Rgba> {
-    let options = rune_theme_opencode::FONTS.iter().fold(
-        rune::image::SvgRasterOptions::new(max_px).fallback_family(SVG_FALLBACK_FONT),
-        |options, &font| options.font_bytes(font),
+    rune::ImageCache::seed_default_svg_fonts_if_unset(
+        rune_theme_opencode::FONTS,
+        SVG_FALLBACK_FONT,
     );
     let (width, height, pixels) =
-        rune::image::svg_rgba_with_options(bytes, &options).map_err(|e| anyhow!("{e}"))?;
+        rune::image::svg_rgba(bytes, max_px).map_err(|e| anyhow!("{e}"))?;
     Rgba::new(width, height, pixels, max_px)
 }
 
