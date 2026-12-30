@@ -3327,6 +3327,107 @@ mod tests {
     }
 
     #[test]
+    fn single_step_operations_need_no_helper_process() {
+        crate::isolated_test::run(
+            "services::tests::single_step_operations_need_no_helper_process",
+            || {
+                tally_core::worker::enable("/bin/false");
+                let services = Services::global();
+                let window = services.registry.next_id();
+                services.attach(window, Arc::new(|| {}));
+                let finish = |operation: Operation, cancelled: bool| {
+                    let id = next_id();
+                    let control = OpControl::new(window, None, Arc::default());
+                    control.cancel.store(cancelled, Ordering::Release);
+                    services.op_controls.lock().insert(id, control);
+                    let journal = tally_core::journal::Journal::begin(&operation).unwrap();
+                    let record = Record::Open(Box::new(journal));
+                    services.execute_operation(window, id, operation, record);
+                    let records = std::fs::read_dir(tally_core::journal::folder()).unwrap();
+                    assert_eq!(records.count(), 0);
+                    assert!(!services.working());
+                    services
+                        .drain(window)
+                        .into_iter()
+                        .find_map(|event| match event {
+                            Event::Op {
+                                event: OpEvent::Done { report },
+                                ..
+                            } => Some(*report),
+                            _ => None,
+                        })
+                        .unwrap()
+                };
+                let dir = tempfile::tempdir().unwrap();
+                let parent = dir.path().to_owned();
+                let [folder, note, renamed, link] =
+                    ["folder", "note", "renamed", "link"].map(|name| parent.join(name));
+                let new_folder = Operation::CreateDir {
+                    parent: parent.clone(),
+                    name: "folder".into(),
+                };
+
+                let report = finish(new_folder.clone(), true);
+                assert!(report.cancelled && !folder.exists());
+                assert!(services.history.lock().undo.is_empty());
+
+                for operation in [
+                    new_folder.clone(),
+                    Operation::CreateFile {
+                        parent: parent.clone(),
+                        name: "note".into(),
+                        contents: Arc::from(&b"text"[..]),
+                        mode: operations::new_file_mode(),
+                    },
+                    Operation::CreateLink {
+                        target: note.clone(),
+                        link: link.clone(),
+                        hard: false,
+                    },
+                    Operation::Rename {
+                        path: note.clone(),
+                        name: "renamed".into(),
+                    },
+                    Operation::BatchRename {
+                        pairs: vec![(renamed.clone(), note.clone())],
+                    },
+                ] {
+                    let report = finish(operation, false);
+                    assert!(report.ok(), "{:?}", report.failed);
+                }
+                assert!(folder.is_dir());
+                assert_eq!(std::fs::read(&link).unwrap(), b"text");
+
+                let entry = tally_core::Entry::from_path(&note, false);
+                let report = finish(
+                    Operation::Chmod {
+                        target: operations::DeleteTarget::selected(&entry),
+                        seen: entry.mode,
+                        mode: 0o600,
+                    },
+                    false,
+                );
+                assert!(report.ok(), "{:?}", report.failed);
+                assert_eq!(report.access[0].after.mode & 0o777, 0o600);
+                assert_eq!(services.history.lock().undo.len(), 6);
+
+                let report = finish(new_folder, false);
+                assert_eq!(report.failed[0].0, folder);
+                let report = finish(
+                    Operation::Rename {
+                        path: note.clone(),
+                        name: "folder".into(),
+                    },
+                    false,
+                );
+                assert_eq!(report.failed[0].0, note);
+                assert_eq!(std::fs::read(&note).unwrap(), b"text");
+                assert_eq!(services.history.lock().undo.len(), 6);
+            },
+        );
+    }
+
+    #[test]
     fn restore_reports_the_renamed_path_and_each_failure() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Trash");
