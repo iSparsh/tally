@@ -447,7 +447,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                     || probe.as_ref().is_some_and(|probe| probe.dangling) =>
             {
                 (
-                    "This link is broken",
+                    crate::diagnostics::BROKEN_LINK,
                     format!("{} is no longer there", target.display()),
                 )
             }

@@ -22,7 +22,8 @@ use crate::marquee;
 use crate::row_key::RowKey;
 use crate::selection::Selection;
 use crate::state::{
-    DropSite, InlineEdit, InlineKind, InlineSpot, Pane, PathSet, Row, SpringTarget, Ui, stray,
+    CursorSeat, DropSite, InlineEdit, InlineKind, InlineSpot, Pane, PathSet, Row, SpringTarget, Ui,
+    stray,
 };
 use crate::thumbs::{Bounds, Cached};
 
@@ -712,6 +713,49 @@ fn cursor_index(pane: &Pane) -> Option<usize> {
     pane.entries.position(pane.cursor.as_ref()?)
 }
 
+pub fn reveal_reordered_cursor(s: &mut Ui, tx: &mut Tx) {
+    let pane = s.pane();
+    let seat = cursor_index(pane).and_then(|i| {
+        Some(CursorSeat {
+            pane: pane.id,
+            entry: pane.entries.keys()[i],
+            row: pane.shown.row_of(i)?,
+            sort: pane.sorting(),
+            group: pane.group,
+        })
+    });
+    let place = |seat: &CursorSeat| (seat.pane, seat.entry, seat.row);
+    if seat.is_some() && s.cursor_seat.as_ref().map(place) == seat.as_ref().map(place) {
+        return;
+    }
+    let (Some(old), Some(new)) = (std::mem::replace(&mut s.cursor_seat, seat), seat) else {
+        return;
+    };
+    let reordered = (old.sort, old.group) != (new.sort, new.group);
+    if (old.pane, old.entry) != (new.pane, new.entry)
+        || !reordered
+        || s.marquee
+            .as_ref()
+            .is_some_and(|drag| drag.active_in(new.pane))
+    {
+        return;
+    }
+    let row = new.row;
+    let pane = s.pane();
+    let Some((scroll, mut item)) = cursor_layout_keys(pane) else {
+        return;
+    };
+    if pane.layout() == ViewMode::Grid {
+        let columns = pane.grid_columns.load(Ordering::Relaxed).max(1);
+        let rows = GridRows::new(pane, columns);
+        let Some(key) = rows.holding(row).and_then(|i| grid_row_key(pane, &rows, i)) else {
+            return;
+        };
+        item = format!("{}-grid-rows/{}", pane.scroll_key_for(), key.as_str());
+    }
+    tx.scroll_into_view_in(scroll, item);
+}
+
 pub fn cursor_layout_keys(pane: &Pane) -> Option<(String, String)> {
     let cursor = pane.cursor.as_ref()?;
     let row = RowKey::entry(pane.entries.keys()[pane.entries.position(cursor)?]);
@@ -801,6 +845,7 @@ fn list(
     let selected_key = cursor_index(pane).map(|i| RowKey::entry(pane.entries.keys()[i]));
     let reveal = s.marquee.as_ref().is_none_or(|m| !m.active_in(pane.id));
     let grouped = pane.shown.headers() > 0;
+    let shown = pane.shown.clone();
     let rows = col()
         .key(list_rows_key(pane))
         .role("listbox")
@@ -838,6 +883,7 @@ fn list(
                             &cfg,
                             &cols,
                             icon_size,
+                            viewport[0],
                             height,
                             focused,
                             [joined(i.checked_sub(1)), joined(Some(i + 1))],
@@ -862,7 +908,10 @@ fn list(
             }
         })
         .virtual_row_heights_version(version)
-        .virtual_row_set_pos(move |i| (i < count).then_some((i + 1, Some(count))))
+        .virtual_row_set_pos(move |i| match shown.rows.get(i)? {
+            Row::Entry(_) => Some((i - shown.headers_before(i) + 1, Some(shown.order.len()))),
+            Row::Group(_) => None,
+        })
         .reveal_selected(reveal)
         .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
     if pane.shown.rows.is_empty() && !pane.loading {
@@ -910,6 +959,7 @@ fn list_row(
     config: &Config,
     columns: &[Column],
     icon_size: f32,
+    width: f32,
     height: f32,
     focused: bool,
     joined: [bool; 2],
@@ -918,6 +968,7 @@ fn list_row(
     want(pane, index);
     let path: Arc<Path> = entry.path().into();
     let selected = pane.is_selected(index);
+    let carries = selected && s.marquee.is_none();
     let pane_id = pane.id;
     let dropping = entry.is_dir_like() && is_drop_target(s, pane_id, &path);
     let press = {
@@ -953,14 +1004,26 @@ fn list_row(
     } else {
         Color::TRANSPARENT
     })
-    .on_press(press)
-    .on_double_press(open)
+    .on_press(press.clone())
+    .on_double_press(open.clone())
     .on_secondary_press(context);
     if selected && !dropping && joined.contains(&true) {
         let [top, bottom] = joined.map(|j| if j { 0.0 } else { k.radius.md });
         r = r.corners([top, top, bottom, bottom]);
     }
-    r = drag_source(r, s, k, pane_id, &path, true);
+    if carries {
+        r = drag_source(r, s, k, pane_id, &path, true);
+    } else {
+        r = marquee::from_row(
+            r,
+            pane_id,
+            format!("{}-scroll", pane.scroll_key_for()),
+            marquee::Layout::List {
+                width,
+                row_height: height,
+            },
+        );
+    }
     if dropping {
         r = r.border(1.0, k.c.border_focus);
     } else if pane.shows_focus_ring(&path) {
@@ -998,6 +1061,16 @@ fn list_row(
                 .min_w(0.0),
         ),
         None => item.child(name_text(entry, k, config).shrink()),
+    };
+    let item = if carries {
+        item
+    } else {
+        drag_source(item, s, k, pane_id, &path, true)
+            .role("none")
+            .focusable(false)
+            .on_press(press)
+            .on_double_press(open)
+            .on_secondary_press(context_handler(pane_id, path.clone()))
     };
     let located = pane.shows_location();
     let name_cell = row()
@@ -1167,10 +1240,12 @@ fn pane_scroll(pane: &Pane) -> El {
                 stick_bottom: false,
             })
             .scroll_anchor_off_top()
-            .scroll_margin(if pane.group == GroupKey::None {
-                0.0
-            } else {
-                GROUP_HEADER_HEIGHT
+            .role("none")
+            .focusable(false)
+            .scroll_margin(match (&pane.group, pane.layout()) {
+                (GroupKey::None, ViewMode::Grid) => GRID_PAD,
+                (GroupKey::None, _) => LIST_INSET,
+                _ => GROUP_HEADER_HEIGHT,
             })
             .on_press(move |s: &mut Ui| {
                 s.focus_pane_id(id);
@@ -1293,6 +1368,7 @@ fn grid(
             None => 0.0,
         })
         .virtual_row_heights_version(version)
+        .virtual_row_set_pos(|_| None)
         .reveal_selected(reveal)
         .virtual_selected_row(selected_key.as_ref().map(RowKey::as_str));
     if pane.shown.rows.is_empty() && !pane.loading {
@@ -1375,6 +1451,10 @@ fn grid_tile(
         move |s: &mut Ui, tx: &mut Tx| actions::double_click_entry(s, path.to_path_buf(), tx.mods())
     })
     .on_secondary_press(context_handler(pane_id, path.clone()));
+    if let Some(row) = pane.shown.row_of(index) {
+        let place = row - pane.shown.headers_before(row);
+        tile = tile.position_in_set(place + 1, pane.shown.order.len());
+    }
     tile = drag_source(tile, s, k, pane_id, &path, true);
     if dropping {
         tile = tile.border(1.0, k.c.border_focus);

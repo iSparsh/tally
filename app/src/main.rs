@@ -227,6 +227,7 @@ fn main() {
         .iter()
         .any(|a| a == tally_core::defaults::SHOW_FILES_FLAG);
     let new_window = args.iter().any(|a| a == "--new-window" || a == "-n");
+    let hosting = args.iter().any(|a| a == portal::HOST_FLAG);
     args.retain(|a| !a.starts_with("--new-window") && a != "-n" && a != "--no-portal");
     let cwd = std::env::current_dir().ok();
     let inputs: Vec<_> = args
@@ -240,6 +241,9 @@ fn main() {
         .map(|s| Location::from_input(s, None));
 
     let running = ipc::answers();
+    if running && hosting {
+        return;
+    }
     if running && initial.is_none() && !new_window && ipc::focus().is_ok() {
         return;
     }
@@ -279,6 +283,11 @@ fn main() {
         .init({
             let slot = primary.clone();
             move || {
+                if hosting {
+                    let ui = Ui::new_host();
+                    slot.store(ui.id, std::sync::atomic::Ordering::Release);
+                    return ui;
+                }
                 let mut ui = Ui::new(initial.clone(), None);
                 ui.waiting_for_files = show_files;
                 if initial.is_none() && !new_window && !show_files {
@@ -311,6 +320,7 @@ fn main() {
         .on_open_files(open_files)
         .on_open_url(open_url)
         .on_field_menu(menus::open_field_menu);
+    let app = if hosting { app.windowless() } else { app };
     #[cfg(target_os = "linux")]
     let _ = &services;
     rune::fast_exit(put_away);
@@ -330,7 +340,8 @@ fn put_away() {
 fn open_files(s: &mut Ui, paths: &[PathBuf], tx: &mut Tx) {
     for (index, path) in paths.iter().enumerate() {
         if index == 0 {
-            actions::go_to_entry(s, path);
+            let place = tally_core::location::Location::local(path.clone());
+            actions::visit(s, place, |_| ());
         } else {
             s.add_tab(tally_core::location::Location::local(path.clone()));
         }
@@ -340,7 +351,7 @@ fn open_files(s: &mut Ui, paths: &[PathBuf], tx: &mut Tx) {
 
 fn open_url(s: &mut Ui, url: &str, _tx: &mut Tx) {
     if let Some(path) = tally_core::location::uri_to_path(url) {
-        actions::go_to_entry(s, &path);
+        actions::visit(s, tally_core::location::Location::local(path), |_| ());
     } else {
         s.navigate(tally_core::location::Location::from_input(url, None));
     }

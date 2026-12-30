@@ -23,8 +23,8 @@ use tally_core::thumbnails::MediaInfo;
 
 use crate::selection::Selection;
 use crate::services::{
-    JobView, ListRequest, PortalRequest, PortalResponse, Reply, Services, WindowInfo, discard,
-    next_id,
+    AppCommand, JobView, ListRequest, PortalRequest, PortalResponse, Reply, Services, WindowInfo,
+    discard, next_id,
 };
 use crate::thumbs::Thumbs;
 
@@ -2098,6 +2098,15 @@ pub fn stray(edit: &mut TextEdit) -> &mut TextEdit {
     edit
 }
 
+#[derive(Clone, Copy)]
+pub struct CursorSeat {
+    pub pane: u64,
+    pub entry: u64,
+    pub row: usize,
+    pub sort: Option<Sort>,
+    pub group: GroupKey,
+}
+
 pub struct Ui {
     pub changes: Option<crate::watch::Changes>,
     pub thumbnail_settings: tally_core::config::Thumbnails,
@@ -2152,6 +2161,7 @@ pub struct Ui {
     pub overlay_was_open: bool,
     pub ring_before: bool,
     pub focus_lost: bool,
+    pub cursor_seat: Option<CursorSeat>,
     pub toasts: rune_kit::ToastStack<ToastState>,
     pub toast_clock: Instant,
     pub toast_hovered: bool,
@@ -2181,6 +2191,8 @@ pub struct Ui {
     pub dropbox_folders: Vec<tally_core::nearby::rclone::DropboxFolder>,
     pub missing: tally_core::needs::Missing,
     pub waiting_for_files: bool,
+    pub hosting: Option<Instant>,
+    pub first_command: Option<AppCommand>,
     pub window_focused: std::cell::Cell<bool>,
     pub drive_busy: HashSet<PathBuf>,
     pub remote_busy: HashSet<String>,
@@ -2340,15 +2352,16 @@ impl Ui {
         let id = services.registry.next_id();
         let location = initial.unwrap_or_else(Location::home);
         let mut pane = Pane::new(id * 16 + 1, location, &config);
-        if chooser.is_some() {
+        if let Some(chooser) = &chooser {
             pane.view = config.chooser.view_mode;
             pane.sort.key = config.chooser.sort_by;
             pane.sort.descending = config.chooser.sort_descending;
-            pane.show_hidden = config.chooser.show_hidden;
+            pane.show_hidden = chooser
+                .request
+                .show_hidden
+                .unwrap_or(config.chooser.show_hidden);
             pane.auto_select = false;
-            pane.single = chooser
-                .as_ref()
-                .is_some_and(|chooser| !chooser.request.multiple);
+            pane.single = !chooser.request.multiple;
         }
         let mut ui = Ui::with_tabs(id, services, &config, chooser, vec![Tab::new(pane)]);
         ui.start_listing();
@@ -2456,6 +2469,7 @@ impl Ui {
             overlay_was_open: false,
             ring_before: false,
             focus_lost: false,
+            cursor_seat: None,
             toasts: Default::default(),
             toast_clock: Instant::now(),
             toast_hovered: false,
@@ -2485,6 +2499,8 @@ impl Ui {
             dropbox_folders: Vec::new(),
             missing: Default::default(),
             waiting_for_files: false,
+            hosting: None,
+            first_command: None,
             window_focused: std::cell::Cell::new(true),
             drive_busy: HashSet::new(),
             remote_busy: HashSet::new(),
@@ -2512,6 +2528,13 @@ impl Ui {
         };
         ui.tuck_panels();
         ui.update_window_info();
+        ui
+    }
+
+    pub fn new_host() -> Ui {
+        let mut ui = Ui::new(None, None);
+        ui.hosting = Some(Instant::now());
+        ui.services.registry.remove(ui.id);
         ui
     }
 
@@ -2652,7 +2675,7 @@ impl Ui {
         config: &Config,
         changed: Option<Vec<std::ffi::OsString>>,
     ) {
-        let saved = if config.views.remember_folder_views {
+        let saved = if !self.chooser_mode && config.views.remember_folder_views {
             let uri = self
                 .find_pane(pane_id)
                 .filter(|pane| pane.visited.as_ref() != Some(&pane.location))
@@ -2838,7 +2861,7 @@ impl Ui {
     }
 
     pub fn remember_arrival(&mut self, pane_id: u64) {
-        let remembers = self.chooser_request.is_none();
+        let remembers = self.browses();
         let Some(pane) = self.find_pane_mut(pane_id) else {
             return;
         };
@@ -3235,11 +3258,15 @@ impl Ui {
         self.update_window_info();
     }
 
+    pub fn browses(&self) -> bool {
+        self.chooser_request.is_none() && self.hosting.is_none()
+    }
+
     pub fn update_window_info(&mut self) {
         if self.closed {
             return;
         }
-        if self.chooser_request.is_some() {
+        if !self.browses() {
             return;
         }
         let mut def = WindowDef {

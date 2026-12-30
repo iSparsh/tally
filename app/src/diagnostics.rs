@@ -29,6 +29,7 @@ const CAUSES: &[(Errno, &str)] = &[
     (Errno::PERM, "This isn’t allowed here"),
     (Errno::BUSY, "It is in use"),
 ];
+pub const BROKEN_LINK: &str = "This link is broken";
 const MAX_REPORT_ITEMS: usize = 20;
 const TOAST_TOKEN_MAX_CHARS: usize = 32;
 const REDACTED: &str = "[redacted]";
@@ -423,7 +424,7 @@ fn patterns() -> &'static Patterns {
         )
         .unwrap(),
         auth_header: Regex::new(
-            r"(?i)\b(authorization|proxy-authorization)\s*:\s*(?:bearer|basic|token|digest)\s+[^\s,;]+",
+            r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie)[ \t]*:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*",
         )
         .unwrap(),
         bearer: Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}").unwrap(),
@@ -459,7 +460,12 @@ pub(crate) fn sanitize_with_context(input: &str, home: Option<&str>, user: Optio
     let stripped = p.ansi.replace_all(input, "");
     let cleaned: String = stripped
         .chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .map(|c| match c {
+            '\u{85}' | '\u{2028}' | '\u{2029}' => '\n',
+            _ => c,
+        })
+        .filter(|&c| matches!(c, '\n' | '\t' | '\r') || !c.is_control())
+        .filter(|&c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .collect();
     let s = p.pem.replace_all(&cleaned, REDACTED_KEY);
     let s = p.encoded_uri.replace_all(&s, REDACTED);
@@ -670,6 +676,22 @@ partial-key"#;
         assert!(out.contains("sftp://host:22/a@b"), "{out}");
         assert!(out.contains("sftp://[fe80::1]:22/x"), "{out}");
         assert!(out.contains("gphoto2://[usb:001,002]/DCIM"), "{out}");
+    }
+
+    #[test]
+    fn backend_headers_and_filename_controls_cannot_change_a_report() {
+        let message = concat!(
+            "Authorization: Digest username=alice, response=hidden1,\r\n",
+            " nonce=hidden2\r\nCookie: a=hidden3; b=hidden4\r\n",
+            "Proxy-Authorization: Negotiate hidden5\nConnection refused"
+        );
+        let mut report = ErrorReport::new("Copy failed", message);
+        report.push_item_str(Some("a\rfile\u{2028}Target: b\u{202e}txt"), message);
+        let prompt = report.prompt();
+        assert!(!prompt.contains("hidden"), "{prompt}");
+        assert!(!prompt.contains(['\r', '\u{2028}', '\u{202e}']));
+        assert!(prompt.contains(r"a\rfile\nTarget: btxt"));
+        assert!(prompt.contains("Connection refused"));
     }
 
     #[test]

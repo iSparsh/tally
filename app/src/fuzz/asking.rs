@@ -1327,6 +1327,7 @@ fn chooser_request(kind: u8, name: u8, folder: u8, filter: u8, choice: u8) -> Po
         filters,
         current_filter,
         choices,
+        show_hidden: None,
         accept_label: (kind & 16 != 0).then(|| format!("_{}", text_at(name.wrapping_add(3)))),
         parent_window: None,
         modal: true,
@@ -2557,6 +2558,7 @@ fn save_chooser_request(name: &str) -> PortalRequest {
         filters: Vec::new(),
         current_filter: None,
         choices: Vec::new(),
+        show_hidden: None,
         accept_label: None,
         parent_window: None,
         modal: true,
@@ -3485,6 +3487,7 @@ fn open_chooser_expect(
         filters: Vec::new(),
         current_filter: None,
         choices: Vec::new(),
+        show_hidden: None,
         accept_label: None,
         parent_window: None,
         modal: true,
@@ -4029,6 +4032,55 @@ fn context_menu_new_folder_cancels_cleanly_and_preserves_focus() {
                 config_before,
                 "cancelled new folder changed settings"
             );
+        },
+    );
+}
+
+#[test]
+fn a_refused_shortcut_says_why_and_keeps_listening() {
+    sealed(
+        "fuzz::asking::a_refused_shortcut_says_why_and_keeps_listening",
+        || {
+            fixture();
+            reset_config();
+            let mut app = window_app(true);
+            open_shortcuts(&mut app);
+            assert!(start_recorder(&mut app, "back"));
+            let ctrl = Mods {
+                ctrl: true,
+                cmd: true,
+                ..Default::default()
+            };
+            for (key, mods, words) in [
+                (Key::Tab, Mods::default(), "Add Ctrl, Alt or Super."),
+                (
+                    Key::Text(" ".into()),
+                    ctrl,
+                    "Ctrl Space is used by file selection.",
+                ),
+                (Key::Enter, Mods::default(), "Add Ctrl, Alt or Super."),
+                (Key::Function(5), Mods::default(), "F5 is used by Refresh."),
+            ] {
+                physical_press(&mut app, key, mods);
+                for _ in 0..4 {
+                    app.tick(FRAMES[1]);
+                }
+                let settings = app.rt.state.settings.as_ref().unwrap();
+                assert!(settings.recorders["back"].is_recording(), "{words}");
+                let shown: Vec<String> = app
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .filter_map(|e| e.text)
+                    .collect();
+                assert!(shown.iter().any(|text| text == words), "{words} {shown:?}");
+            }
+            physical_press(&mut app, Key::Function(7), Mods::default());
+            for _ in 0..4 {
+                app.tick(FRAMES[1]);
+            }
+            let config = Services::global().config();
+            assert_eq!(config.keybinds["back"], ["f7"]);
         },
     );
 }

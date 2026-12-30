@@ -116,6 +116,11 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
             .closable(closable)
             .allow_drop_onto(joins && !split);
             let chips = split.then(|| pane_chips(s, k, index, closable));
+            let name = split.then(|| {
+                let titles: Vec<String> =
+                    tab.panes.iter().map(|pane| pane.location.title()).collect();
+                titles.join(" and ")
+            });
             let numbered = numbered(s, index);
             let item = match numbered {
                 Some(n) => item.help_detail(format!("Ctrl+{n}")),
@@ -126,7 +131,15 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
                 Some(n) => item.avatar(tab_number(k, n, index == s.active_tab)),
                 None => item.icon(&lucide::FOLDER),
             };
-            item.decorate(move |slot, _| {
+            item.decorate(move |mut slot, _| {
+                if let Some(name) = name
+                    && let Some(pill) = slot
+                        .children
+                        .iter_mut()
+                        .find(|child| child.key_ref() == Some("pill"))
+                {
+                    *pill = std::mem::replace(pill, rune::el()).label(name);
+                }
                 slot.on_secondary_press(move |s: &mut Ui, point, _| tab_context(s, index, point))
                     .children(chips)
             })
@@ -210,19 +223,38 @@ pub fn tab_bar(s: &Ui, k: &Kit, layer: &mut Vec<El>) -> El {
         )
 }
 
+fn is_known_dir(pane: &crate::state::Pane, path: &Path) -> bool {
+    if pane.location.is_trash() || pane.location.is_archive() {
+        return false;
+    }
+    std::iter::once(&pane.entries)
+        .chain(pane.miller.iter().map(|column| &column.entries))
+        .find_map(|entries| entries.find(path))
+        .is_some_and(|entry| entry.is_dir_like())
+}
+
 pub fn dragged_folders(pane: &crate::state::Pane, paths: &Selection) -> HashSet<PathBuf> {
     if pane.location.is_trash() || pane.location.is_archive() {
         return HashSet::new();
     }
     paths
         .iter()
-        .filter(|path| {
-            std::iter::once(&pane.entries)
-                .chain(pane.miller.iter().map(|column| &column.entries))
-                .find_map(|entries| entries.find(path))
-                .is_some_and(|entry| entry.is_dir_like())
-        })
+        .filter(|path| is_known_dir(pane, path))
         .collect()
+}
+
+fn remote_folder_known(s: &Ui, path: &Path) -> bool {
+    !path.is_absolute()
+        && path
+            .to_str()
+            .and_then(Location::from_desktop_uri)
+            .is_some_and(|location| location.is_remote())
+        && (s.tab_drops.dragged_folders.contains(path)
+            || s.tabs
+                .iter()
+                .flat_map(|tab| &tab.panes)
+                .filter(|pane| pane.location.is_remote())
+                .any(|pane| is_known_dir(pane, path)))
 }
 
 fn folder_drop(s: &mut Ui, files: &[PathBuf], _: &mut Tx) {
@@ -230,25 +262,11 @@ fn folder_drop(s: &mut Ui, files: &[PathBuf], _: &mut Tx) {
     if s.chooser_mode || files.is_empty() {
         return;
     }
-    let mut remote: HashSet<_> = files
+    let remote: HashSet<_> = files
         .iter()
-        .filter(|p| !p.is_absolute() && s.tab_drops.dragged_folders.contains(*p))
+        .filter(|p| remote_folder_known(s, p))
         .cloned()
         .collect();
-    if files
-        .iter()
-        .any(|p| !p.is_absolute() && !remote.contains(p))
-    {
-        let paths = files.iter().filter(|p| !p.is_absolute()).cloned().collect();
-        for pane in s
-            .tabs
-            .iter()
-            .flat_map(|tab| &tab.panes)
-            .filter(|pane| pane.location.is_remote())
-        {
-            remote.extend(dragged_folders(pane, &paths));
-        }
-    }
     s.services.probe_folders(s.id, files.to_vec(), remote);
 }
 
@@ -256,11 +274,7 @@ fn opens_in_tab(s: &Ui, path: &Path) -> bool {
     if path.is_absolute() {
         !trash_path(path) && path.is_dir()
     } else {
-        s.tab_drops.dragged_folders.contains(path)
-            && path
-                .to_str()
-                .and_then(Location::from_desktop_uri)
-                .is_some_and(|location| location.is_remote())
+        remote_folder_known(s, path)
     }
 }
 
@@ -531,7 +545,10 @@ pub fn panes_area(child: El) -> El {
 pub fn pane_close(s: &Ui, k: &Kit, index: usize) -> El {
     crate::toolbar::command_button(s, "close-pane", &lucide::X, "Close Pane")
         .control_size(ControlSize::Small)
-        .on_press(move |s: &mut Ui| s.close_pane(s.active_tab, index))
+        .on_press(move |s: &mut Ui, tx: &mut Tx| {
+            s.close_pane(s.active_tab, index);
+            crate::keys::back_to_pane(s, tx);
+        })
         .build(k)
         .press_scale(crate::view::PRESS_SCALE)
         .key(format!("pane-close-{index}"))
@@ -880,6 +897,365 @@ mod tests {
                         .map(|toast| (&toast.options.title, &toast.options.detail))
                         .collect::<Vec<_>>()
                 );
+            },
+        );
+    }
+
+    fn remote_entry(parent: &Path, name: &str, is_dir: bool) -> tally_core::Entry {
+        let mut entry =
+            tally_core::Entry::from_archive(parent, &[], name.to_owned(), is_dir, 0, None, 0);
+        entry.set_archive_index(None);
+        entry
+    }
+
+    #[test]
+    fn pane_listed_remote_folders_are_accepted_while_remote_files_are_refused() {
+        isolated_test::run(
+            "tabs::tests::pane_listed_remote_folders_are_accepted_while_remote_files_are_refused",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let mut rt = drop_runtime(dir.path());
+                let remote_root = Path::new("sftp://host/root");
+                let remote_parent = Path::new("sftp://host/parent");
+                let sub = remote_root.join("sub");
+                let file = remote_root.join("note.txt");
+                let miller_dir = remote_parent.join("miller-sub");
+                let unknown = PathBuf::from("sftp://host/other/unknown");
+                let location = Location::from_desktop_uri("sftp://host/root").unwrap();
+                let parent_location = Location::from_desktop_uri("sftp://host/parent").unwrap();
+                let config = rt.state.services.config();
+                {
+                    let pane = &mut rt.state.tabs[0].panes[0];
+                    pane.location = location;
+                    pane.entries = std::sync::Arc::new(tally_core::listing::Entries::from(vec![
+                        remote_entry(remote_root, "sub", true),
+                        remote_entry(remote_root, "note.txt", false),
+                    ]));
+                    let mut column = pane.current_column(&config, None);
+                    column.location = parent_location;
+                    column.entries = std::sync::Arc::new(tally_core::listing::Entries::from(vec![
+                        remote_entry(remote_parent, "miller-sub", true),
+                    ]));
+                    pane.miller.push(column);
+                }
+                rt.state.tab_drops.dragged_folders.clear();
+                rt.frame(1.0 / 60.0);
+                let at = tab_bar_center(&rt);
+
+                for refused in [file, unknown] {
+                    rt.drag_files(vec![refused.clone()], Some(at));
+                    for _ in 0..3 {
+                        rt.frame(1.0 / 60.0);
+                    }
+                    assert_eq!(
+                        rt.drop_feedback().and_then(|f| f.operation()),
+                        None,
+                        "{refused:?}"
+                    );
+                    assert!(!rt.state.tab_drops.folder_over, "{refused:?}");
+                    rt.drop_files(vec![refused], Some(at));
+                    for _ in 0..3 {
+                        rt.frame(1.0 / 60.0);
+                    }
+                    assert_eq!(rt.state.tabs.len(), 2);
+                }
+
+                for accepted in [sub.clone(), miller_dir] {
+                    rt.drag_files(vec![accepted.clone()], Some(at));
+                    for _ in 0..3 {
+                        rt.frame(1.0 / 60.0);
+                    }
+                    let feedback = rt.drop_feedback().expect("remote folder feedback");
+                    assert_eq!(
+                        feedback.operation(),
+                        Some(rune::DragOperation::Copy),
+                        "{accepted:?}"
+                    );
+                    assert_eq!(
+                        feedback.accepted_operations(),
+                        rune::DragOperations::COPY,
+                        "{accepted:?}"
+                    );
+                    assert!(rt.state.tab_drops.folder_over, "{accepted:?}");
+                    rt.drag_files_leave();
+                    rt.frame(1.0 / 60.0);
+                }
+
+                let (folders, skipped) = dropped_folders(
+                    std::slice::from_ref(&sub),
+                    &rt.state
+                        .tabs
+                        .iter()
+                        .flat_map(|tab| &tab.panes)
+                        .filter(|pane| pane.location.is_remote())
+                        .flat_map(|pane| {
+                            dragged_folders(pane, &std::iter::once(sub.clone()).collect())
+                        })
+                        .collect(),
+                );
+                assert_eq!(
+                    folders,
+                    vec![Location::from_desktop_uri("sftp://host/root/sub").unwrap()]
+                );
+                assert_eq!(skipped, 0);
+            },
+        );
+    }
+
+    #[test]
+    fn read_only_tab_drops_open_folders_as_copy_and_refuse_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Unlock(PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        isolated_test::run(
+            "tabs::tests::read_only_tab_drops_open_folders_as_copy_and_refuse_files",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let locked = dir.path().join("locked");
+                let open = dir.path().join("open");
+                std::fs::create_dir(&locked).unwrap();
+                std::fs::create_dir(&open).unwrap();
+                std::fs::write(locked.join("keep.txt"), "ro").unwrap();
+                std::fs::write(open.join("keep.txt"), "rw").unwrap();
+                let file = dir.path().join("note.txt");
+                std::fs::write(&file, "x").unwrap();
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+                let _unlock = Unlock(locked.clone());
+
+                let mut rt = drop_runtime(&locked);
+                rt.state
+                    .services
+                    .update_config(|c| c.general.switch_to_new_tab = false);
+                rt.frame(1.0 / 60.0);
+                let at = tab_bar_center(&rt);
+                let original_tab = rt.state.active_tab;
+
+                rt.drag_files(vec![file.clone()], Some(at));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert_eq!(rt.drop_feedback().and_then(|f| f.operation()), None);
+                assert!(!rt.state.tab_drops.folder_over);
+                rt.drop_files(vec![file], Some(at));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert_eq!(rt.state.tabs.len(), 2);
+                assert!(
+                    rt.state
+                        .toasts
+                        .entries()
+                        .iter()
+                        .any(|toast| toast.options.title == "Only folders open in new tabs")
+                );
+
+                let mods = rune::Mods {
+                    shift: true,
+                    ..rune::Mods::default()
+                };
+                let allowed = rune::DragOperations::COPY | rune::DragOperations::MOVE;
+                rt.drag_files_with(vec![locked.clone(), open.clone()], Some(at), mods, allowed);
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                let feedback = rt.drop_feedback().expect("folder drop feedback");
+                assert_eq!(feedback.operation(), Some(rune::DragOperation::Copy));
+                assert_eq!(feedback.accepted_operations(), rune::DragOperations::COPY);
+                assert!(rt.state.tab_drops.folder_over);
+
+                rt.drop_files_with(
+                    vec![locked.clone(), open.clone()],
+                    Some(at),
+                    mods,
+                    allowed,
+                    Some(rune::DragOperation::Move),
+                );
+                crate::patience::wait_shown("read-only and writable tabs", || {
+                    rt.update(|s, tx| {
+                        crate::runtime::poll(s, 0.0, tx);
+                    });
+                    rt.frame(1.0 / 60.0);
+                    rt.state.tabs.len() == 4 && rt.state.services.quiet(rt.state.id)
+                });
+                assert_eq!(rt.state.active_tab, original_tab);
+                assert_eq!(
+                    rt.state.tabs[2].panes[0].location,
+                    Location::local(locked.clone())
+                );
+                assert_eq!(
+                    rt.state.tabs[3].panes[0].location,
+                    Location::local(open.clone())
+                );
+                assert_eq!(
+                    std::fs::metadata(&locked).unwrap().permissions().mode() & 0o777,
+                    0o555
+                );
+                assert_eq!(
+                    std::fs::read_to_string(locked.join("keep.txt")).unwrap(),
+                    "ro"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(open.join("keep.txt")).unwrap(),
+                    "rw"
+                );
+
+                rt.state
+                    .services
+                    .update_config(|c| c.general.switch_to_new_tab = true);
+                rt.drop_files(vec![open.clone()], Some(at));
+                crate::patience::wait_shown("focused new tab", || {
+                    rt.update(|s, tx| {
+                        crate::runtime::poll(s, 0.0, tx);
+                    });
+                    rt.frame(1.0 / 60.0);
+                    rt.state.tabs.len() == 5 && rt.state.services.quiet(rt.state.id)
+                });
+                assert_eq!(rt.state.active_tab, 4);
+                assert_eq!(rt.state.tabs[4].panes[0].location, Location::local(open));
+            },
+        );
+    }
+
+    #[test]
+    fn columns_drag_and_navigation_preserve_folder_tab_drops() {
+        isolated_test::run(
+            "tabs::tests::columns_drag_and_navigation_preserve_folder_tab_drops",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let source = dir.path().join("source");
+                let other = dir.path().join("other");
+                std::fs::create_dir(&source).unwrap();
+                std::fs::create_dir(&other).unwrap();
+                let mut rt = drop_runtime(dir.path());
+                let remote_parent = Path::new("sftp://host/parent");
+                let col_dir = remote_parent.join("col-dir");
+                let col_file = remote_parent.join("col-file");
+                let config = rt.state.services.config();
+                let dragged = {
+                    let pane = rt.state.pane_mut();
+                    pane.view = tally_core::config::ViewMode::Miller;
+                    pane.location = Location::from_desktop_uri("sftp://host/child").unwrap();
+                    let mut column = pane.current_column(&config, None);
+                    column.location = Location::from_desktop_uri("sftp://host/parent").unwrap();
+                    column.entries = std::sync::Arc::new(tally_core::listing::Entries::from(vec![
+                        remote_entry(remote_parent, "col-dir", true),
+                        remote_entry(remote_parent, "col-file", false),
+                    ]));
+                    pane.miller.push(column);
+                    let selection: Selection =
+                        [col_dir.clone(), col_file.clone()].into_iter().collect();
+                    dragged_folders(pane, &selection)
+                };
+                assert_eq!(dragged, HashSet::from([col_dir.clone()]));
+                rt.state.tab_drops.dragged_folders = dragged;
+
+                rt.state.navigate(Location::local(other));
+                rt.frame(1.0 / 60.0);
+                let at = tab_bar_center(&rt);
+
+                rt.drag_files(vec![col_dir.clone()], Some(at));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert_eq!(
+                    rt.drop_feedback().and_then(|f| f.operation()),
+                    Some(rune::DragOperation::Copy)
+                );
+                assert!(rt.state.tab_drops.folder_over);
+
+                rt.drag_files(vec![col_file], Some(at));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert_eq!(rt.drop_feedback().and_then(|f| f.operation()), None);
+                assert!(!rt.state.tab_drops.folder_over);
+
+                rt.state.navigate(Location::Trash);
+                rt.frame(1.0 / 60.0);
+                rt.drag_files(vec![source.clone()], Some(at));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert_eq!(
+                    rt.drop_feedback().and_then(|f| f.operation()),
+                    Some(rune::DragOperation::Copy)
+                );
+                assert!(rt.state.tab_drops.folder_over);
+                rt.drop_files(vec![source.clone()], Some(at));
+                crate::patience::wait_shown("dragged folder tab after navigation", || {
+                    rt.update(|s, tx| {
+                        crate::runtime::poll(s, 0.0, tx);
+                    });
+                    rt.frame(1.0 / 60.0);
+                    rt.state.tabs.len() == 3 && rt.state.services.quiet(rt.state.id)
+                });
+                assert_eq!(
+                    rt.state.tabs.last().unwrap().panes[0].location,
+                    Location::local(source.clone())
+                );
+                assert!(source.is_dir());
+            },
+        );
+    }
+
+    #[test]
+    fn hidden_single_tab_bar_has_no_drop_target() {
+        isolated_test::run(
+            "tabs::tests::hidden_single_tab_bar_has_no_drop_target",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let folder = dir.path().join("folder");
+                std::fs::create_dir(&folder).unwrap();
+                let location = Location::local(dir.path().to_path_buf());
+                let mut ui = Ui::new(Some(location), None);
+                ui.window_size = [1280.0, 800.0];
+                ui.last_frame_size = [1280.0, 800.0];
+                ui.services
+                    .update_config(|c| c.appearance.always_show_tab_bar = false);
+                let mut rt =
+                    Runtime::new(ui, crate::view::view, (1280.0, 800.0), Env::new(true, 1.0));
+                rt.poll = Some(crate::runtime::poll);
+                rt.frame(0.0);
+
+                assert!(!crate::view::tab_bar_shown(&rt.state));
+                assert!(
+                    rt.elements()
+                        .into_iter()
+                        .all(|element| element.key.as_deref() != Some("tab-bar"))
+                );
+                rt.drag_files(vec![folder.clone()], Some((640.0, 12.0)));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert!(!rt.state.tab_drops.folder_over);
+                assert_eq!(rt.drop_feedback().and_then(|f| f.operation()), None);
+                rt.drop_files(vec![folder.clone()], Some((640.0, 12.0)));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert_eq!(rt.state.tabs.len(), 1);
+                assert!(folder.is_dir());
+
+                rt.update(|s, _| s.add_tab(Location::local(dir.path().to_path_buf())));
+                rt.frame(1.0 / 60.0);
+                let at = tab_bar_center(&rt);
+                rt.drag_files(vec![folder], Some(at));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert!(rt.state.tab_drops.folder_over);
+                rt.update(|s, _| s.close_tab(1));
+                rt.frame(1.0 / 60.0);
+                assert!(!crate::view::tab_bar_shown(&rt.state));
+                rt.drag_files_leave();
+                rt.frame(1.0 / 60.0);
+                assert!(!rt.state.tab_drops.folder_over);
             },
         );
     }

@@ -33,13 +33,14 @@ searches files, folders and settings, and Undo for most operations. See
 
 - Linux with a Wayland session and a Vulkan, OpenGL or software renderer.
 - Rust `1.101.0` or newer (pinned in `rust-toolchain.toml`).
-- `git`, `pkg-config`, `cmake`, a C toolchain, and Fontconfig headers:
+- `git`, `pkg-config`, `cmake`, a C toolchain, and the GLib, Fontconfig and
+  liblzma headers:
 
 ```sh
-sudo pacman -S --needed base-devel git pkg-config cmake fontconfig        # Arch
-sudo apt install build-essential git pkg-config cmake libfontconfig1-dev  # Debian / Ubuntu
-sudo dnf install gcc gcc-c++ make git pkgconf-pkg-config cmake fontconfig-devel  # Fedora
-sudo zypper install gcc gcc-c++ make git pkg-config cmake fontconfig-devel       # openSUSE
+sudo pacman -S --needed base-devel git pkg-config cmake fontconfig glib2 xz                      # Arch
+sudo apt install build-essential git pkg-config cmake libfontconfig1-dev libglib2.0-dev liblzma-dev  # Debian / Ubuntu
+sudo dnf install gcc gcc-c++ make git pkgconf-pkg-config cmake fontconfig-devel glib2-devel xz-devel  # Fedora
+sudo zypper install gcc gcc-c++ make git pkg-config cmake fontconfig-devel glib2-devel xz-devel       # openSUSE
 ```
 
 ## Build and install
@@ -47,7 +48,7 @@ sudo zypper install gcc gcc-c++ make git pkg-config cmake fontconfig-devel      
 Clone the latest alpha (or drop `--branch` for `main`) and build:
 
 ```sh
-git clone --branch v0.1.0-alpha.4 https://github.com/iSparsh/tally.git
+git clone --branch v0.1.0-alpha.3 https://github.com/iSparsh/tally.git
 cd tally
 cargo build --release --locked
 ./target/release/tally

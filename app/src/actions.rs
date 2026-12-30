@@ -37,7 +37,17 @@ const TRASH_FIXED: &[&str] = &[
     "extract-here",
     "extract-to",
 ];
-const WRITE_COMMANDS: &[&str] = &["paste", "new-folder", "new-file", "rename", "move-to"];
+const WRITE_COMMANDS: &[&str] = &[
+    "paste",
+    "new-folder",
+    "new-file",
+    "rename",
+    "move-to",
+    "cut",
+    "trash",
+    "delete",
+];
+const REMOVES_FROM_PARENT: &[&str] = &["rename", "move-to", "cut", "trash", "delete"];
 use crate::state::{
     AccessEdit, AccessField, Dialog, FocusArea, Glance, InlineEdit, InlineKind, InlineSpot,
     PathSet, PendingArchive, RenameProblem, Renamed, SavePlan, SpringTarget, Ui, plan_save,
@@ -198,7 +208,7 @@ pub fn follow_view_settings(ui: &mut Ui, before: &Views, config: &Config) {
 
 pub fn persist_view(ui: &Ui) {
     let config = ui.services.config();
-    if ui.chooser_request.is_none() && config.views.remember_folder_views {
+    if ui.browses() && config.views.remember_folder_views {
         let state = ui.pane().view_folder_state(&config);
         ui.services
             .state
@@ -457,7 +467,23 @@ fn open_file(ui: &mut Ui, path: &Path) {
 pub fn go_to_entry(ui: &mut Ui, path: &Path) {
     let Some(parent) = path.parent() else { return };
     ui.navigate(Location::local(parent.to_path_buf()));
+    ui.pane_mut().pending_selection.clear();
     ui.pending_select = Some(path.to_path_buf());
+}
+
+pub fn visit(ui: &mut Ui, location: Location, then: impl FnOnce(&mut Ui) + Send + 'static) {
+    let browse = ui.services.config().general.browse_archives;
+    ui.services.offload(
+        ui.id,
+        move || crate::services::resolve(location, browse),
+        move |ui, _, (location, select)| {
+            ui.navigate(location);
+            if let Some(select) = select {
+                ui.pane_mut().pending_selection = vec![select];
+            }
+            then(ui);
+        },
+    );
 }
 
 pub fn context_for(ui: &mut Ui, pane_id: u64, target: Option<PathBuf>, point: PointerPress) {
@@ -590,14 +616,19 @@ pub fn cancel_inline_edit(ui: &mut Ui) {
     ui.inline_edit = None;
 }
 
-pub fn can_write_into(folder: &Path) -> bool {
-    match WRITABLE.get(folder) {
+fn check_destination(folder: &Path) -> Result<(), &'static str> {
+    let writable = match WRITABLE.get(folder) {
         Some(writable) => writable,
-        None if folder.is_absolute() && !tally_core::operations::is_remote(folder) => {
-            WRITABLE.learn(folder)
-        }
-        None => true,
-    }
+        None if folder.is_absolute() && !operations::is_remote(folder) => WRITABLE.learn(folder),
+        None => return Err("Checking folder permissions. Try again in a moment."),
+    };
+    writable
+        .then_some(())
+        .ok_or("You can’t add files to this folder")
+}
+
+pub fn can_write_into(folder: &Path) -> bool {
+    check_destination(folder).is_ok()
 }
 
 pub fn refused_in_archive(ui: &mut Ui) -> bool {
@@ -638,16 +669,16 @@ pub fn command_allowed(ui: &Ui, id: &str) -> bool {
     if !WRITE_COMMANDS.contains(&id) {
         return true;
     }
-    let folder = match id {
-        "rename" | "move-to" => pane
-            .cursor_entry()
-            .and_then(|entry| entry.path().parent().map(Path::to_path_buf)),
-        "paste" => pane.location.transfer_destination(),
-        _ => pane.location.native_path().map(Path::to_path_buf),
+    let takes_from_parent = REMOVES_FROM_PARENT.contains(&id);
+    let folder = if takes_from_parent {
+        pane.cursor_entry()
+            .and_then(|entry| entry.path().parent().map(Path::to_path_buf))
+    } else if id == "paste" {
+        pane.location.transfer_destination()
+    } else {
+        pane.location.native_path().map(Path::to_path_buf)
     };
-    folder.map_or(matches!(id, "rename" | "move-to"), |folder| {
-        can_write_into(&folder)
-    })
+    folder.map_or(takes_from_parent, |folder| can_write_into(&folder))
 }
 
 pub fn start_rename(ui: &mut Ui) {
@@ -906,9 +937,7 @@ pub fn move_destination(ui: &Ui) -> Result<PathBuf, &'static str> {
     if moving.is_none_or(|moving| moving.all_in(&dest)) {
         return Err("Open the folder to move to");
     }
-    if !can_write_into(&dest) {
-        return Err("You can’t add files to this folder");
-    }
+    check_destination(&dest)?;
     Ok(dest)
 }
 
@@ -1080,6 +1109,7 @@ pub fn close_glance(ui: &mut Ui, tx: &mut Tx) {
 }
 
 pub fn miller_click(ui: &mut Ui, pane_id: u64, column_location: Location, path: PathBuf) {
+    ui.focus_pane_id(pane_id);
     ui.focus = FocusArea::View;
     if let Some(pane) = ui.find_pane_mut(pane_id) {
         let position = pane
@@ -2910,8 +2940,8 @@ pub fn refuse_drop(ui: &mut Ui, dest: Option<&Path>, files: &[PathBuf]) {
         toast(ui, "Drops need a folder", None);
         return;
     };
-    if !can_write_into(dest) {
-        toast(ui, "You can’t add files to this folder", None);
+    if let Err(reason) = check_destination(dest) {
+        toast(ui, reason, None);
     } else if holds_itself(ui, dest, files) {
         toast(ui, "A folder can’t be moved into itself", None);
     }
@@ -3001,8 +3031,8 @@ fn place_files(ui: &mut Ui, dest: PathBuf, files: &[PathBuf], asked: Option<rune
     if files.is_empty() {
         return;
     }
-    if !can_write_into(&dest) {
-        toast(ui, "You can’t add files to this folder", None);
+    if let Err(reason) = check_destination(&dest) {
+        toast(ui, reason, None);
         return;
     }
     if asked.is_none()
@@ -4352,6 +4382,24 @@ mod tests {
     }
 
     #[test]
+    fn a_drop_waits_for_the_first_gio_permission_reply() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let dest = PathBuf::from(tally_core::location::file_uri(&locked));
+        let files = [root.path().join("source")];
+        let ui = Ui::new(None, None);
+        assert!(!drop_allowed(&ui, &dest, &files));
+        crate::patience::wait_shown("folder permissions", || WRITABLE.get(&dest).is_some());
+        assert!(!drop_allowed(&ui, &dest, &files));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        WRITABLE.learn(&dest);
+        assert!(drop_allowed(&ui, &dest, &files));
+    }
+
+    #[test]
     fn a_read_only_folder_background_refuses_drops_and_says_why() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -4589,6 +4637,7 @@ mod tests {
                 accept_label: None,
                 parent_window: None,
                 files: Vec::new(),
+                show_hidden: None,
                 modal: false,
             },
             reply,

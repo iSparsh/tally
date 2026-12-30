@@ -409,6 +409,42 @@ fn copied_hard_links_share_a_new_inode_independent_of_the_source() {
 }
 
 #[test]
+fn losing_write_access_mid_copy_keeps_the_source_and_reports_the_path() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("large");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let size = 32 * 1024 * 1024;
+    fs::File::create(&source).unwrap().set_len(size).unwrap();
+    let changed = Arc::new(AtomicBool::new(false));
+    let ctx = OpContext {
+        progress: Some(Arc::new({
+            let changed = changed.clone();
+            let dest = dest.clone();
+            move |progress| {
+                if progress.done_bytes > 0
+                    && progress.done_bytes < size
+                    && !changed.swap(true, Ordering::Relaxed)
+                {
+                    fs::set_permissions(&dest, fs::Permissions::from_mode(0o555)).unwrap();
+                }
+            }
+        })),
+        ..Default::default()
+    };
+    let report = operations::copy(std::slice::from_ref(&source), &dest, &ctx);
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(changed.load(Ordering::Relaxed));
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.failed[0].0, source);
+    assert_eq!(report.succeeded, 0);
+    assert_eq!(source.metadata().unwrap().len(), size);
+    assert!(!dest.join("large").exists());
+}
+
+#[test]
 fn cancelling_mid_file_leaves_no_partial_destination() {
     use std::sync::atomic::Ordering;
     let tmp = tempfile::tempdir().unwrap();
@@ -658,6 +694,67 @@ fn ftp_move_redoes_immediately_without_a_view_refresh() {
     assert!(!source.exists());
     assert!(action.reverse().unwrap().ok());
     assert_eq!(fs::read(&source).unwrap(), b"original");
+    tally_core::remote::unmount(&url).unwrap();
+}
+
+#[test]
+#[ignore = "requires an isolated session with GVfs and a writable anonymous loopback FTP fixture on TALLY_TEST_FTP_PORT"]
+fn ftp_rename_history_and_unavailable_trash_preserve_the_file() {
+    let port: u16 = std::env::var("TALLY_TEST_FTP_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let url = format!("ftp://127.0.0.1:{port}/");
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join("before.txt");
+    fs::write(&source, b"original").unwrap();
+    tally_core::remote::mount(&url).unwrap();
+    let ctx = OpContext::default();
+    let copied = operations::copy(std::slice::from_ref(&source), Path::new(&url), &ctx);
+    assert!(copied.ok(), "{copied:?}");
+    let path = copied.copied[0].1.clone();
+    let rename = Task::Rename {
+        path: path.clone(),
+        name: "after # café.txt".into(),
+    };
+    let report = rename.perform(&ctx);
+    assert!(report.ok(), "{report:?}");
+    let renamed = report.moved[0].1.clone();
+    let trash = Task::Trash {
+        paths: vec![renamed.clone()],
+    };
+    let failed = trash.perform(&ctx);
+    assert!(
+        !failed.ok() && trash.undoable(&failed).is_none(),
+        "{failed:?}"
+    );
+    assert_eq!(failed.failed[0].0, renamed);
+    let history = rename.undoable(&report).expect("rename history");
+    fs::write(&source, b"occupied").unwrap();
+    let replacement = operations::copy(std::slice::from_ref(&source), Path::new(&url), &ctx);
+    assert!(replacement.ok(), "{replacement:?}");
+    assert!(!history.reverse().unwrap().ok());
+    let old_copy = HistoryAction::Copy {
+        copies: copied.copy_records(),
+    };
+    assert!(!old_copy.reverse().unwrap().ok());
+    let occupied = folder.path().join("occupied");
+    fs::create_dir(&occupied).unwrap();
+    let kept = operations::move_paths(&[path], &occupied, &ctx);
+    assert!(kept.ok(), "{kept:?}");
+    assert_eq!(fs::read(occupied.join("before.txt")).unwrap(), b"occupied");
+    let undo = history.reverse().unwrap();
+    assert!(undo.ok(), "{undo:?}");
+    let redo = history.forward(&ctx).unwrap();
+    assert!(redo.ok(), "{redo:?}");
+    let back = folder.path().join("back");
+    fs::create_dir(&back).unwrap();
+    let result = operations::move_paths(&[renamed], &back, &ctx);
+    assert!(result.ok(), "{result:?}");
+    assert_eq!(
+        fs::read(back.join("after # café.txt")).unwrap(),
+        b"original"
+    );
     tally_core::remote::unmount(&url).unwrap();
 }
 

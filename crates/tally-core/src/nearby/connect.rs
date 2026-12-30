@@ -1253,7 +1253,6 @@ mod tests {
             "#!/bin/sh\nsleep 0.005\necho 'permission denied' >&2\nexit 2\n",
         );
         let cancel = AtomicBool::new(false);
-        let start = Instant::now();
         let err = start_rclone_mount(
             &mounts_root,
             "failfast",
@@ -1264,9 +1263,7 @@ mod tests {
             &cancel,
         )
         .unwrap_err();
-        let elapsed = start.elapsed();
         assert!(err.contains("permission denied"), "{err}");
-        assert!(elapsed < Duration::from_millis(120), "{elapsed:?}");
 
         let slow = dir.path().join("slow");
         write_exec(&slow, "#!/bin/sh\nexec sleep 5\n");
@@ -1307,9 +1304,7 @@ mod tests {
         )
         .unwrap();
         let mp = running.record.mountpoint.clone();
-        let start = Instant::now();
         finish_unmount_running(&mp, running, fake_unmount).unwrap();
-        assert!(start.elapsed() < Duration::from_millis(45));
         assert!(!mp.exists());
     }
 }

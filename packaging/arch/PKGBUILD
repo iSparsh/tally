@@ -1,0 +1,48 @@
+pkgname=tally-fm-bin
+_name=tally-fm
+_upstream=0.1.0-alpha.4
+pkgver=${_upstream/-/}
+pkgrel=1
+pkgdesc='Fast, native file manager for Wayland'
+arch=('x86_64' 'aarch64')
+url='https://github.com/iSparsh/tally'
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'glib2>=2.76' 'xz' 'fontconfig' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'vulkan-driver' 'shared-mime-info' 'hicolor-icon-theme')
+optdepends=('noto-fonts: text in more scripts'
+            'bubblewrap: sandboxed thumbnails'
+            'gvfs: trash and remote locations'
+            'gvfs-smb: SMB shares'
+            'gvfs-nfs: NFS shares'
+            'gvfs-mtp: phones'
+            'udisks2: removable and encrypted drives'
+            'libheif: HEIF images'
+            'dav1d: AVIF images'
+            'gstreamer: media playback'
+            'gst-plugins-base: media playback'
+            'gst-plugins-good: MP4 playback'
+            'gst-plugins-bad: MPEG-TS playback'
+            'gst-plugins-ugly: WMV playback'
+            'gst-libav: more codecs'
+            'poppler: PDF previews'
+            'ffmpeg: video thumbnails and media details'
+            'ffmpegthumbnailer: video thumbnails'
+            '7zip: 7z archives'
+            'xdg-desktop-portal: system file chooser'
+            'icu: locale-aware name sorting'
+            'fuse3: mounting remote storage'
+            'sshfs: SSH folders'
+            'rclone: cloud storage'
+            'tailscale: sending to your devices'
+            'zoxide: frequent folders')
+provides=("$_name=$pkgver")
+conflicts=("$_name" 'tally')
+options=('!strip' '!debug')
+source_x86_64=("$url/releases/download/v$_upstream/$_name-$_upstream-linux-x86_64.tar.gz")
+source_aarch64=("$url/releases/download/v$_upstream/$_name-$_upstream-linux-aarch64.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  cp -a "$srcdir/$_name-$_upstream-linux-$CARCH/usr" "$pkgdir/"
+  install -Dm644 "$pkgdir/usr/share/doc/tally/LICENSE" -t "$pkgdir/usr/share/licenses/$pkgname"
+}

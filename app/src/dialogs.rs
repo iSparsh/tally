@@ -384,8 +384,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
         DialogState::Unlock { .. } => unlock(s, cx, layer),
         DialogState::Eject { drive } => {
             let content = body().child(body_text(k, drive.name.clone()));
-            let waiting = s.services.removal_waiting(&drive.device);
-            let content = if waiting || crate::sidebar::drive_has_active_job(s, drive) {
+            let content = if drive_waiting(s, drive) {
                 content.child(eject_waits(k))
             } else {
                 content.child(muted_text(k, "Close any open files first."))
@@ -448,11 +447,11 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                     format!("{items} in this drive's Trash, {}.", format_size(*size)),
                 ))
                 .child(muted_text(k, "They stay in Trash after ejecting."))
-                .children(crate::sidebar::drive_has_active_job(s, drive).then(|| eject_waits(k)));
+                .children(drive_waiting(s, drive).then(|| eject_waits(k)));
             eject(s, k, layer, "eject-drive-trash", drive, content);
         }
         DialogState::EjectWarning { drive, error } => {
-            let drive_for_eject = drive.clone();
+            let queued = drive_waiting(s, drive);
             let drive_for_info = drive.clone();
             let sanitized = crate::diagnostics::sanitize_text(error);
             let raw_error = error.clone();
@@ -462,11 +461,12 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                 .child(muted_text(
                     k,
                     "This drive's Trash could not be checked. Items are left untouched.",
-                ));
+                ))
+                .children(queued.then(|| eject_waits(k)));
             base("eject-drive-warning", "Eject Drive", WIDTH_NARROW)
                 .child(content)
                 .footer(footer(vec![
-                    cancel_button(k),
+                    cancel_button(k).autofocus(),
                     action_button(
                         k,
                         "More Info",
@@ -492,17 +492,7 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>, layer: &mut Vec<El>) {
                             actions::open_error_report(s, report);
                         },
                     ),
-                    action_button(
-                        k,
-                        "Eject",
-                        ButtonVariant::Submit,
-                        true,
-                        move |s: &mut Ui| {
-                            actions::eject_drive(s, drive_for_eject.clone());
-                            s.dialog = None;
-                        },
-                    )
-                    .autofocus(),
+                    eject_button(k, drive, queued),
                 ]))
                 .build(k, layer);
         }
@@ -729,6 +719,14 @@ fn error_details(
         .build(k, layer);
 }
 
+fn drive_waiting(s: &Ui, drive: &Drive) -> bool {
+    let waiting = match drive.root_uri() {
+        Some(root) => s.services.removal_waiting(Path::new(root)),
+        None => s.services.removal_waiting(&drive.device),
+    };
+    waiting || crate::sidebar::drive_has_active_job(s, drive)
+}
+
 fn eject_waits(k: &Kit) -> El {
     Callout::warning()
         .title("Operations in progress")
@@ -736,19 +734,27 @@ fn eject_waits(k: &Kit) -> El {
         .build(k)
 }
 
-fn eject(s: &Ui, k: &Kit, layer: &mut Vec<El>, key: &'static str, drive: &Drive, content: El) {
-    let queued = crate::sidebar::drive_has_active_job(s, drive);
+fn eject_button(k: &Kit, drive: &Drive, queued: bool) -> El {
     let drive = drive.clone();
+    action_button(
+        k,
+        if queued { "Queue Eject" } else { "Eject" },
+        ButtonVariant::Submit,
+        true,
+        move |s: &mut Ui| {
+            actions::eject_drive(s, drive.clone());
+            s.dialog = None;
+        },
+    )
+}
+
+fn eject(s: &Ui, k: &Kit, layer: &mut Vec<El>, key: &'static str, drive: &Drive, content: El) {
     base(key, "Eject Drive", WIDTH_NARROW)
         .child(content)
-        .footer(question_footer(
-            k,
-            if queued { "Queue Eject" } else { "Eject" },
-            move |s: &mut Ui| {
-                actions::eject_drive(s, drive.clone());
-                s.dialog = None;
-            },
-        ))
+        .footer(footer(vec![
+            cancel_button(k).autofocus(),
+            eject_button(k, drive, drive_waiting(s, drive)),
+        ]))
         .build(k, layer);
 }
 
@@ -1497,7 +1503,7 @@ fn filtered_apps(s: &Ui) -> Vec<AppEntry> {
         .collect()
 }
 
-fn dismiss_open_with(s: &mut Ui) {
+pub(crate) fn dismiss_open_with(s: &mut Ui) {
     s.open_with_filter = rune::TextEdit::new("");
     s.open_with_selected = 0;
     s.dialog = None;
